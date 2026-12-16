@@ -1,6 +1,6 @@
 // Pull request jobs run on GitHub-hosted runners (with seven reviewed self-hosted macOS CI
-// opt-in exceptions, all on orbit-nick behind ORBIT_NICK_CI_ENABLED: ci.yml macos-agent and
-// release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos, conn-ios-checks.yml
+// opt-in exceptions, all behind ORBIT_NICK_CI_ENABLED: ci.yml macos-agent and
+// release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos (temporarily on orbit-mini-vm), conn-ios-checks.yml
 // apple, and apple-signing-inputs.yml build-station/build-commander; plus the two reviewed
 // conn-server-release.yml macOS jobs macos and verify-signed on orbit-nick):
 // node --test tools/release/workflows.test.mjs
@@ -112,8 +112,8 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   for (const reviewed of reviewedList) {
     const flagVar = "ORBIT_NICK_CI_ENABLED";
     const otherFlagVar = "ORBIT_MINI_VM_ENABLED";
-    const runnerLabel = "orbit-nick";
-    const otherRunnerLabel = "orbit-mini-vm";
+    const runnerLabel = trustedMacLabel(reviewed);
+    const otherRunnerLabel = runnerLabel === "orbit-nick" ? "orbit-mini-vm" : "orbit-nick";
     NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false, reviewed.workflow);
     const makeDoc = (jobName = reviewed.job, expr = reviewed.runsOn) =>
       (reviewed.allowWorkflowCall ? callable : workflow)(`  ${jobName}:\n    runs-on: ${expr}\n`);
@@ -186,7 +186,7 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
       reviewed.runsOn.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
       reviewed.runsOn.replace("&& github.actor_id == '331678173' ", ""),
-      reviewed.runsOn.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+      reviewed.runsOn.replace("&& (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') ", ""),
       reviewed.runsOn.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' ", "&& github.event.sender.login == 'orbit-nckrtl[bot]' "),
       reviewed.runsOn.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
       reviewed.runsOn.replace(" && github.event.sender.id == 331678173", ""),
@@ -205,9 +205,6 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
       reviewed.runsOn.replace("&& github.actor_id == '118344674' ", ""),
       reviewed.runsOn.replace("&& (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') ", ""),
-      reviewed.runsOn.replace("|| github.triggering_actor == 'nckrtl'", "|| github.triggering_actor == 'other-user'"),
-      reviewed.runsOn.replace("|| github.triggering_actor == 'nckrtl'", "|| github.triggering_actor != ''"),
-      reviewed.runsOn.replace("|| github.triggering_actor == 'nckrtl'", "|| !endsWith(github.triggering_actor, '[bot]')"),
       reviewed.runsOn.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' ", "&& github.event.sender.login == 'github-merge-queue[bot]' "),
       reviewed.runsOn.replace("&& github.event.sender.login == 'github-merge-queue[bot]' ", ""),
       reviewed.runsOn.replace(" && github.event.sender.id == 118344674", ""),
@@ -217,6 +214,12 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replace(`'${runnerLabel}'`, `'${otherRunnerLabel}'`),
       reviewed.runsOn.replace(`'${runnerLabel}'`, "'other-vm'"),
     ];
+    for (const bot of ["orbit-nckrtl[bot]", "github-merge-queue[bot]"]) {
+      const trigger = `github.triggering_actor == '${bot}' || github.triggering_actor == 'nckrtl'`;
+      for (const other of ["github.triggering_actor == 'other-user'", "github.triggering_actor != ''", "!endsWith(github.triggering_actor, '[bot]')"]) {
+        alteredList.push(reviewed.runsOn.replace(trigger, `github.triggering_actor == '${bot}' || ${other}`));
+      }
+    }
     for (const altered of alteredList) {
       NodeAssert.notEqual(altered, reviewed.runsOn, reviewed.workflow);
       NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, makeDoc(reviewed.job, altered)).length, 1, `${reviewed.workflow}: ${altered}`);
@@ -241,6 +244,33 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   }
 });
 
+function trustedMacLabel({ workflow, job }) {
+  return workflow === ".github/workflows/conn-gpui-checks.yml" && job === "macos" ? "orbit-mini-vm" : "orbit-nick";
+}
+
+test("workflows: only the owner can rerun a verified app PR on a self-hosted Mac", () => {
+  const normalized = new Set();
+  for (const reviewed of R.REVIEWED_PR_SELF_HOSTED_RUNS_ON) {
+    const { job, runsOn } = reviewed;
+    const trusted = trustedMacLabel(reviewed);
+    normalized.add(runsOn.replace(`'${trusted}'`, "'orbit-nick'"));
+    NodeAssert.equal(normalized.size, 1, job);
+    // All other checks pass for a verified same-repo app PR. Read its trigger alternatives
+    // and runner labels from the reviewed expression, independently of the merge queue.
+    const triggers = runsOn.match(/github\.actor_id == '331678173' && \(github\.triggering_actor == '([^']+)' \|\| github\.triggering_actor == '([^']+)'\) && github\.event\.sender\.type/);
+    const labels = runsOn.match(/&& '([^']+)' \|\| '([^']+)' \}\}$/);
+    NodeAssert.ok(triggers && labels, job);
+    for (const [actor, expected] of [
+      ["orbit-nckrtl[bot]", trusted],
+      ["nckrtl", trusted],
+      ["maintainer", "xcode-27"],
+      ["github-merge-queue[bot]", "xcode-27"],
+    ]) {
+      NodeAssert.equal(triggers.slice(1).includes(actor) ? labels[1] : labels[2], expected, `${job} ${actor}`);
+    }
+  }
+});
+
 /** Every workflow file above this folder, by its path from the repository that holds it. */
 function workflowFiles() {
   return workflowFolders().flatMap((folder) => NodeFS.readdirSync(folder).filter((f) => /\.ya?ml$/.test(f)).map((f) => NodePath.join(folder, f)));
@@ -252,7 +282,7 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  * - Orbit's nightly Core YAML job (schedule and manual runs on main, an isolated task runner that
  *   is not the signing Mac, contents: read only);
  * - The seven reviewed macOS CI/build opt-in jobs under `REVIEWED_PR_SELF_HOSTED_RUNS_ON`
- *   (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
+ *   (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`, temporarily `orbit-mini-vm` for GPUI):
  *   - `.github/workflows/ci.yml` `macos-agent`,
  *   - `.github/workflows/ci.yml` `release-agent-darwin`,
  *   - `.github/workflows/macos-ipc.yml` `swift`,

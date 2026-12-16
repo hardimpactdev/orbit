@@ -57,7 +57,7 @@ SELF_HOSTED_TRUST_CONDITION = (
     " && github.event.pull_request.user.id == 331678173"
     " && github.actor == 'orbit-nckrtl[bot]'"
     " && github.actor_id == '331678173'"
-    " && github.triggering_actor == 'orbit-nckrtl[bot]'"
+    " && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl')"
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'orbit-nckrtl[bot]'"
     " && github.event.sender.id == 331678173)"
@@ -104,12 +104,13 @@ def _self_hosted_release_mac_runs_on(flag_var, runner_label):
 
 
 ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
+ORBIT_MINI_VM_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-mini-vm")
 ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("ci.yml", "macos-agent"): ORBIT_NICK_RUNS_ON,
     ("ci.yml", "release-agent-darwin"): ORBIT_NICK_RUNS_ON,
     ("macos-ipc.yml", "swift"): ORBIT_NICK_RUNS_ON,
-    ("conn-gpui-checks.yml", "macos"): ORBIT_NICK_RUNS_ON,
+    ("conn-gpui-checks.yml", "macos"): ORBIT_MINI_VM_RUNS_ON,
     ("conn-ios-checks.yml", "apple"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_NICK_RUNS_ON,
@@ -439,7 +440,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_hosted_runners_only_and_no_secrets(self):
         # Every checked workflow stays secret-free and GitHub-hosted, except the nine reviewed
-        # macOS self-hosted opt-ins on orbit-nick behind ORBIT_NICK_CI_ENABLED.
+        # macOS self-hosted opt-ins behind ORBIT_NICK_CI_ENABLED.
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-nick"))
         for path in WORKFLOWS.glob("*.yml"):
@@ -504,8 +505,9 @@ class WorkflowTests(unittest.TestCase):
         for (wf_name, job_name), expected_expr in REVIEWED_PR_SELF_HOSTED_RUNS_ON.items():
             flag_var = "ORBIT_NICK_CI_ENABLED"
             other_flag_var = "ORBIT_MINI_VM_ENABLED"
-            runner_label = "orbit-nick"
-            other_runner_label = "orbit-mini-vm"
+            runner_label, other_runner_label = "orbit-nick", "orbit-mini-vm"
+            if (wf_name, job_name) == ("conn-gpui-checks.yml", "macos"):
+                runner_label, other_runner_label = other_runner_label, runner_label
             self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
             # Never derive runner labels from caller inputs or upstream job outputs.
             self.assertNotIn("inputs.", expected_expr)
@@ -564,7 +566,7 @@ class WorkflowTests(unittest.TestCase):
                 expected_expr.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
                 expected_expr.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
                 expected_expr.replace("&& github.actor_id == '331678173' ", ""),
-                expected_expr.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') ", ""),
                 expected_expr.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' ", "&& github.event.sender.login == 'orbit-nckrtl[bot]' "),
                 expected_expr.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
                 expected_expr.replace(" && github.event.sender.id == 331678173", ""),
@@ -678,13 +680,21 @@ class WorkflowTests(unittest.TestCase):
             ("ci.yml", "macos-agent", "ORBIT_NICK_CI_ENABLED", "orbit-nick", True),
             ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
             ("macos-ipc.yml", "swift", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
-            ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", True),
+            ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-mini-vm", True),
             ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-nick", True),
             ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
         )
 
+        # Compare the source before YAML folds whitespace. Only the trusted label may vary.
+        blocks = set()
         for wf_name, job_name, flag_var, target_runner, has_full_diag in job_specs:
+            source = (WORKFLOWS / wf_name).read_bytes().split(f"\n  {job_name}:\n".encode(), 1)[1]
+            block = re.search(rb"^    runs-on: >-\n(?:      .+\n)+", source, re.MULTILINE)
+            self.assertIsNotNone(block, (wf_name, job_name))
+            blocks.add(block[0].replace(f"'{target_runner}'".encode(), b"'orbit-nick'"))
+            self.assertEqual(len(blocks), 1, (wf_name, job_name))
+
             job = load(wf_name)["jobs"][job_name]
             expr = job["runs-on"]
             self.assertEqual(expr, REVIEWED_SELF_HOSTED_RUNS_ON[(wf_name, job_name)], (wf_name, job_name))
@@ -728,6 +738,7 @@ class WorkflowTests(unittest.TestCase):
                 "github.event.pull_request.user.id": 331678173,
                 "github.event.pull_request.author_association": "CONTRIBUTOR",
             }
+            owner_bot_pr_rerun = official_app_bot_pr | {"github.triggering_actor": "nckrtl"}
             push_base = {
                 flag_key: "true",
                 "github.repository": "hardimpactdev/orbit",
@@ -790,6 +801,11 @@ class WorkflowTests(unittest.TestCase):
                             "github.event.pull_request.user.login": "Orbit-Nckrtl[bot]",
                         },
                     )),
+                    target_runner,
+                )
+                self.assertEqual(str(eval_github_expression(expr, owner_bot_pr_rerun)), target_runner)
+                self.assertEqual(
+                    str(eval_github_expression(expr, official_app_bot_pr | {"github.triggering_actor": "NCKRTL"})),
                     target_runner,
                 )
                 self.assertEqual(str(eval_github_expression(expr, push_base)), target_runner)
@@ -1088,8 +1104,18 @@ class WorkflowTests(unittest.TestCase):
                         "github.event.pull_request.user.login": "orbit-other[bot]",
                         "github.event.pull_request.user.id": 331678999,
                     }),
-                    ("mismatched trigger: human re-running official app bot PR", official_app_bot_pr | {
-                        "github.triggering_actor": "nckrtl",
+                    ("owner rerun of fork PR", owner_bot_pr_rerun | {
+                        "github.event.pull_request.head.repo.full_name": "outsider/orbit",
+                    }),
+                    ("owner rerun on alternate repo", owner_bot_pr_rerun | {"github.repository": "other-org/orbit"}),
+                    ("owner rerun of pull_request_target", owner_bot_pr_rerun | {"github.event_name": "pull_request_target"}),
+                    ("owner rerun with flag off", owner_bot_pr_rerun | {flag_key: "false"}),
+                    ("owner rerun with wrong author", owner_bot_pr_rerun | {"github.event.pull_request.user.id": 331678174}),
+                    ("owner rerun with wrong actor", owner_bot_pr_rerun | {"github.actor": "dependabot[bot]"}),
+                    ("owner rerun with wrong actor_id", owner_bot_pr_rerun | {"github.actor_id": "331678174"}),
+                    ("owner rerun with wrong sender", owner_bot_pr_rerun | {"github.event.sender.id": 331678174}),
+                    ("other human re-running official app bot PR", official_app_bot_pr | {
+                        "github.triggering_actor": "maintainer",
                     }),
                     ("mismatched trigger: other bot re-running official app bot PR", official_app_bot_pr | {
                         "github.triggering_actor": "github-actions[bot]",
@@ -1171,6 +1197,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertIs(eval_github_expression(account_match_expr, ctx), False, label)
 
                 self.assertIs(eval_github_expression(app_bot_match_expr, official_app_bot_pr), True)
+                self.assertIs(eval_github_expression(app_bot_match_expr, owner_bot_pr_rerun), True)
                 for label, ctx in (
                     ("human OWNER PR", pr_base),
                     ("verified human PR", verified_id_pr),
@@ -1191,7 +1218,7 @@ class WorkflowTests(unittest.TestCase):
                     ("wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
                     ("wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
                     ("leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
-                    ("mismatched triggering_actor", official_app_bot_pr | {"github.triggering_actor": "nckrtl"}),
+                    ("other human rerun", official_app_bot_pr | {"github.triggering_actor": "maintainer"}),
                     ("wrong sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
                     ("wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
                     ("wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
@@ -2117,7 +2144,7 @@ class WorkflowTests(unittest.TestCase):
     def test_apple_jobs_run_on_macos_27_and_target_27(self):
         """Only the latest Apple releases: every GitHub-hosted Apple job runs on xcode-27 (GitHub's GA
         macOS 27 arm64 image) — with the nine reviewed self-hosted macOS CI/release jobs opting into
-        orbit-nick only under their reviewed expressions — checks that it got macOS 27
+        orbit-nick or orbit-mini-vm only under their reviewed expressions — checks that it got macOS 27
         with the macOS 27 SDK, and keeps compiled caches to 27. The apps' minimums are 27.0."""
         for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 ", "orbit-mini-vm", "orbit-nick"):
             self.assertIsNone(HOSTED_RUNNER_RE.fullmatch(label), label)
@@ -2151,7 +2178,7 @@ class WorkflowTests(unittest.TestCase):
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
                                  "conn-server-release.yml verify-signed", "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
-                         ["ubuntu-26.04", "xcode-27", "orbit-nick"])
+                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-mini-vm"])
         ios = ROOT / "conn/apps/ios"
         self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
         self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),

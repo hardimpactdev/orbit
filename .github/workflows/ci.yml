@@ -6,12 +6,13 @@ name: CI
 # other check job to be skipped. The release jobs build only after that verdict passes; Required
 # checks then judges the checks and the release jobs together. Conn's checks are callable
 # workflows beside this file. Every job runs without secrets on a GitHub-hosted runner, except
-# the reviewed macOS self-hosted opt-ins on `orbit-nick` (`ci.yml`'s `macos-agent` and
+# the reviewed macOS self-hosted opt-ins (`ci.yml`'s `macos-agent` and
 # `release-agent-darwin`, `macos-ipc.yml`'s `swift`, `conn-gpui-checks.yml`'s `macos`,
 # `conn-ios-checks.yml`'s `apple`, and `apple-signing-inputs.yml`'s `build-station` and
-# `build-commander`, gated on `ORBIT_NICK_CI_ENABLED`), enabled only on hardimpactdev/orbit for
-# trusted human same-repo PRs, same-repo PRs authored and triggered by the official
-# `orbit-nckrtl[bot]` GitHub App user ID 331678173, human pushes to main, or verified
+# `build-commander`). GPUI uses `orbit-mini-vm` temporarily. The other six use `orbit-nick`.
+# All require `ORBIT_NICK_CI_ENABLED` on hardimpactdev/orbit for
+# trusted human same-repo PRs, same-repo PRs from `orbit-nckrtl[bot]` (user ID 331678173)
+# including reruns by owner `nckrtl`, human pushes to main, or verified
 # `github-merge-queue[bot]` (user ID 118344674) pushes to main (including reruns by owner `nckrtl`); hosted `xcode-27` otherwise. Only a
 # main push that changed an Orbit binary publishes, and only Orbit binaries, and only while the
 # reviewed switch tools/ci-plan/publishing.json turns `builds-main` on (on: Orbit's existing main
@@ -263,8 +264,8 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'macos-agent') && needs.plan.outputs.proved != 'true'
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when enabled on
-    # hardimpactdev/orbit for trusted human same-repo PRs, same-repo PRs authored and triggered
-    # by the official `orbit-nckrtl[bot]` GitHub App (user ID 331678173, type Bot), human pushes
+    # hardimpactdev/orbit for trusted human same-repo PRs, same-repo PRs from the official
+    # `orbit-nckrtl[bot]` (user ID 331678173) including reruns by owner `nckrtl`, human pushes
     # to main, or verified `github-merge-queue[bot]` (user ID 118344674, type Bot) pushes to main
     # (including reruns triggered by owner `nckrtl`);
     # hosted xcode-27 for forks, untrusted users, all other bots, mismatched triggers, other
@@ -297,7 +298,8 @@ jobs:
       && github.event.pull_request.user.id == 331678173
       && github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
-      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && (github.triggering_actor == 'orbit-nckrtl[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)
@@ -364,7 +366,8 @@ jobs:
             && github.event.pull_request.user.id == 331678173
             && github.actor == 'orbit-nckrtl[bot]'
             && github.actor_id == '331678173'
-            && github.triggering_actor == 'orbit-nckrtl[bot]'
+            && (github.triggering_actor == 'orbit-nckrtl[bot]'
+            || github.triggering_actor == 'nckrtl')
             && github.event.sender.type == 'Bot'
             && github.event.sender.login == 'orbit-nckrtl[bot]'
             && github.event.sender.id == 331678173
@@ -841,7 +844,8 @@ jobs:
       && github.event.pull_request.user.id == 331678173
       && github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
-      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && (github.triggering_actor == 'orbit-nckrtl[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)

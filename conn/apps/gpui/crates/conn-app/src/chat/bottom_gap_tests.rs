@@ -479,3 +479,273 @@ fn history_splices_and_thread_switch_keep_the_visible_line() {
         );
     }
 }
+
+/// Pausing stationary on `LoadEarlier` (full or partial) must preserve every shared row's exact
+/// viewport Y across `loading_earlier` toggles, older-page prepends, and `LoadEarlier` removal.
+#[test]
+fn stationary_pause_on_load_earlier_keeps_painted_rows_still_across_prepend_and_disappearance() {
+    fn page(start: usize, end: usize, has_more: bool, loading: bool) -> ThreadState {
+        let mut thread = ThreadState::new("thread-selected");
+        thread.synchronized = true;
+        thread.has_more_history = has_more;
+        thread.loading_earlier = loading;
+        thread.entries = (start..end)
+            .map(|n| assistant(&format!("row-{n}"), LONG, &format!("run-{n}")))
+            .collect();
+        thread
+    }
+
+    let mut ctx = headless();
+    let (window, app) = open(&mut ctx, "dark-ocean", page(32, 64, true, false));
+    let chat = ctx.update(|cx| app.read(cx).chat_for_test());
+
+    // Position flush on `LoadEarlier` at ix 0 (zero input from here on).
+    ctx.update(|cx| {
+        chat.update(cx, |chat, cx| {
+            chat.set_scroll_top_for_test(
+                gpui_kit::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                },
+                cx,
+            );
+        });
+    });
+    settle(&mut ctx, window);
+
+    let pos = ctx
+        .update(|cx| chat.read(cx).reading_position())
+        .unwrap_or_else(|| panic!("reading position while paused on LoadEarlier"));
+    assert_eq!(
+        pos.item, "row-32",
+        "anchors to first real item below LoadEarlier"
+    );
+    assert!(
+        pos.offset < px(-20.),
+        "records negative offset from measured LoadEarlier height, got {:?}",
+        pos.offset
+    );
+
+    let capture_tops = |ctx: &mut HeadlessAppContext, ids: &[&str]| -> Vec<(String, f32)> {
+        ctx.update(|cx| {
+            let view = chat.read(cx);
+            ids.iter()
+                .map(|id| {
+                    let bounds = view
+                        .entry_bounds_for_test(id)
+                        .unwrap_or_else(|| panic!("expected painted bounds for {id}"));
+                    ((*id).to_owned(), f32::from(bounds.top()))
+                })
+                .collect()
+        })
+    };
+
+    let shared = ["row-32", "row-33", "row-34"];
+    let before = capture_tops(&mut ctx, &shared);
+
+    // 1. Toggling `loading_earlier = true` must not shift any painted row.
+    set_thread(&mut ctx, window, &app, page(32, 64, true, true));
+    let during_load = capture_tops(&mut ctx, &shared);
+    for ((id, y0), (_, y1)) in before.iter().zip(&during_load) {
+        assert!(
+            (y1 - y0).abs() <= 0.5,
+            "{id} jumped from {y0} to {y1} when loading_earlier toggled"
+        );
+    }
+
+    // 2. Prepending an older page (with LoadEarlier still present) must keep every shared row at
+    //    its exact screen Y and fill the space above row-32 with row-31 (no blank gap).
+    set_thread(&mut ctx, window, &app, page(16, 64, true, false));
+    let after_prepend = capture_tops(&mut ctx, &shared);
+    for ((id, y0), (_, y1)) in before.iter().zip(&after_prepend) {
+        assert!(
+            (y1 - y0).abs() <= 0.5,
+            "{id} jumped from {y0} to {y1} on stationary older-page prepend"
+        );
+    }
+    let scroll_after = ctx.update(|cx| chat.read(cx).scroll_top_for_test());
+    assert!(
+        scroll_after.item_ix > 0,
+        "resolved anchor must move off LoadEarlier into the newly prepended rows: {scroll_after:?}"
+    );
+    let row_31 = ctx
+        .update(|cx| chat.read(cx).entry_bounds_for_test("row-31"))
+        .unwrap_or_else(|| panic!("newly prepended row-31 fills the space above row-32"));
+    assert!(
+        f32::from(row_31.bottom()) <= after_prepend[0].1 + 0.5,
+        "row-31 bottom ({:?}) sits directly above row-32 top ({})",
+        row_31.bottom(),
+        after_prepend[0].1
+    );
+
+    // 3. Partial `LoadEarlier` visibility + final page arrival (`has_more_history = false`,
+    //    `LoadEarlier` disappears): shared rows still keep their exact screen Y.
+    ctx.update(|cx| {
+        chat.update(cx, |chat, cx| {
+            chat.set_scroll_top_for_test(
+                gpui_kit::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(12.),
+                },
+                cx,
+            );
+        });
+    });
+    settle(&mut ctx, window);
+    let partial_pos = ctx
+        .update(|cx| chat.read(cx).reading_position())
+        .unwrap_or_else(|| panic!("reading position on partial LoadEarlier"));
+    assert_eq!(
+        partial_pos.item, "row-16",
+        "anchors to row-16 below partial LoadEarlier"
+    );
+    assert!(
+        partial_pos.offset < px(0.) && partial_pos.offset > pos.offset,
+        "partial LoadEarlier offset ({:?}) should be strictly between full ({:?}) and 0",
+        partial_pos.offset,
+        pos.offset
+    );
+    let partial_shared = ["row-16", "row-17", "row-18"];
+    let before_final = capture_tops(&mut ctx, &partial_shared);
+    set_thread(&mut ctx, window, &app, page(0, 64, false, false));
+    let after_final = capture_tops(&mut ctx, &partial_shared);
+    for ((id, y0), (_, y1)) in before_final.iter().zip(&after_final) {
+        assert!(
+            (y1 - y0).abs() <= 0.5,
+            "{id} jumped from {y0} to {y1} when partial LoadEarlier disappeared on final page"
+        );
+    }
+
+    // 4. `LoadEarlier` disappearing with 0 prepended rows clamps cleanly to top `(0, 0)`.
+    set_thread(&mut ctx, window, &app, page(0, 32, true, false));
+    ctx.update(|cx| {
+        chat.update(cx, |chat, cx| {
+            chat.set_scroll_top_for_test(
+                gpui_kit::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                },
+                cx,
+            );
+        });
+    });
+    settle(&mut ctx, window);
+    set_thread(&mut ctx, window, &app, page(0, 32, false, false));
+    let clamped = ctx.update(|cx| chat.read(cx).scroll_top_for_test());
+    assert_eq!(
+        clamped,
+        gpui_kit::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        },
+        "empty final page clamps cleanly to list top without leaving a blank gap"
+    );
+}
+
+/// Prefetch triggers early enough for typical turns, short turns, and oversized partial turns
+/// without firing on open or evicting the reader's visible page when 3 pages are retained.
+#[test]
+fn older_prefetch_triggers_early_for_typical_short_and_partial_turns() {
+    let mut ctx = headless();
+
+    // Case 1: 10 typical multi-row turns (like `pager`). Opening at tail fires nothing;
+    // scrolling up with 6 turns still above triggers `Older` ahead of delayed responses.
+    let mut typical = ThreadState::new("thread-selected");
+    typical.synchronized = true;
+    typical.has_more_history = true;
+    for turn in 0..12 {
+        let run = format!("run-{turn}");
+        typical
+            .entries
+            .push(user(&format!("u-{turn}"), &format!("Turn {turn}"), &run));
+        typical
+            .entries
+            .push(assistant(&format!("a-{turn}"), LONG, &run));
+    }
+    let (window, app) = open(&mut ctx, "dark-ocean", typical);
+    let chat = ctx.update(|cx| app.read(cx).chat_for_test());
+    let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = requests.clone();
+    let _events = ctx.update(|cx| {
+        cx.subscribe(&chat, move |_, event: &super::ChatEvent, _| {
+            if let super::ChatEvent::History { action, .. } = event {
+                record.borrow_mut().push(action.clone());
+            }
+        })
+    });
+    settle(&mut ctx, window);
+    assert!(
+        requests.borrow().is_empty(),
+        "opening at tail must not prefetch"
+    );
+    ctx.update(|cx| {
+        chat.update(cx, |chat, cx| {
+            assert!(
+                chat.restore_position(&super::ReadingPosition {
+                    item: "u-6".into(),
+                    offset: px(0.),
+                }),
+                "anchor at turn 6 (6 turns remaining above)"
+            );
+            cx.notify();
+        });
+    });
+    settle(&mut ctx, window);
+    requests.borrow_mut().clear();
+    scroll_timeline(&mut ctx, window, 10.);
+    assert!(
+        requests.borrow().contains(&super::HistoryAction::Older),
+        "typical turns should prefetch with 6 turns still above the reader"
+    );
+
+    // Case 2: 40 short 1-line turns. Even with 10 turns above (> PREFETCH_TURNS),
+    // the vertical runway is well below PREFETCH_RUNWAY_PX so prefetch fires early.
+    let mut short = ThreadState::new("thread-selected");
+    short.synchronized = true;
+    short.has_more_history = true;
+    for turn in 0..40 {
+        let run = format!("short-{turn}");
+        short.entries.push(user(&format!("su-{turn}"), "ok", &run));
+        short
+            .entries
+            .push(assistant(&format!("sa-{turn}"), "done", &run));
+    }
+    set_thread(&mut ctx, window, &app, short);
+    ctx.update(|cx| {
+        chat.update(cx, |chat, cx| {
+            assert!(
+                chat.restore_position(&super::ReadingPosition {
+                    item: "su-10".into(),
+                    offset: px(0.),
+                }),
+                "anchor with 10 short turns above"
+            );
+            cx.notify();
+        });
+    });
+    settle(&mut ctx, window);
+    requests.borrow_mut().clear();
+    scroll_timeline(&mut ctx, window, 10.);
+    assert!(
+        requests.borrow().contains(&super::HistoryAction::Older),
+        "short turns should prefetch by vertical runway before reaching 6 turns"
+    );
+
+    // Case 3: Oversized partial turn (no user prompt loaded yet, long assistant content).
+    let mut partial = ThreadState::new("thread-selected");
+    partial.synchronized = true;
+    partial.has_more_history = true;
+    let giant = format!("{LONG}\n\n{LONG}\n\n{LONG}\n\n{LONG}\n\n{LONG}");
+    for idx in 0..8 {
+        partial
+            .entries
+            .push(assistant(&format!("pa-{idx}"), &giant, "partial-run"));
+    }
+    set_thread(&mut ctx, window, &app, partial);
+    requests.borrow_mut().clear();
+    scroll_timeline(&mut ctx, window, 40.);
+    assert!(
+        requests.borrow().contains(&super::HistoryAction::Older),
+        "oversized partial turn with 0 loaded prompts should prefetch on first upward scroll"
+    );
+}

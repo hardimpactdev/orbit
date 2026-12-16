@@ -10,14 +10,16 @@
 
 mod classify;
 pub mod model;
+pub mod preflight;
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use laravel::http::client::reqwest::Method;
+use laravel::http::client::reqwest::{Method, header::HeaderMap};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -130,12 +132,36 @@ impl std::error::Error for ReadError {}
 
 pub type Result<T> = std::result::Result<T, ReadError>;
 
+/// GitHub's rate-limit headers on an answer: the hourly budget, what is left and used of it, and when it resets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub limit: u64,
+    pub remaining: u64,
+    pub used: u64,
+    /// Unix seconds.
+    pub reset: i64,
+}
+
+impl Budget {
+    /// The budget `x-ratelimit-limit`, `-remaining`, `-used` and `-reset` name, when all four are numbers.
+    fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse().ok();
+        Some(Self {
+            limit: number("x-ratelimit-limit")?,
+            remaining: number("x-ratelimit-remaining")?,
+            used: number("x-ratelimit-used")?,
+            reset: i64::try_from(number("x-ratelimit-reset")?).ok()?,
+        })
+    }
+}
+
 /// A read-only Actions client for one source, holding a short-lived `actions: read` token.
 pub struct ActionsClient {
     api: String,
     source: Source,
     token: String,
     cache: ReadCache,
+    budget: Mutex<Option<Budget>>,
 }
 
 impl std::fmt::Debug for ActionsClient {
@@ -175,7 +201,13 @@ impl ActionsClient {
             source,
             token,
             cache,
+            budget: Mutex::new(None),
         })
+    }
+
+    /// The rate-limit budget of the last answer that carried one.
+    pub fn budget(&self) -> Option<Budget> {
+        *self.budget.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Recent discovery: every run created at or after `since`, newest first, across at most [`RUN_PAGES`] pages.
@@ -326,6 +358,9 @@ impl ActionsClient {
                 .query(query),
         )
         .await?;
+        if let Some(budget) = Budget::from_headers(answer.headers()) {
+            *self.budget.lock().unwrap_or_else(PoisonError::into_inner) = Some(budget);
+        }
         if let Some(refusal) = classify::refusal(
             answer.status(),
             answer.headers(),

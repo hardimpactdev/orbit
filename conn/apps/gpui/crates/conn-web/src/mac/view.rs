@@ -319,10 +319,17 @@ impl fmt::Debug for MacBrowserView {
 }
 
 impl MacBrowserView {
-    pub(crate) fn create(bounds: Rect, scale: f32, url: &str) -> Result<Self, WebError> {
+    pub(crate) fn create(
+        bounds: Rect,
+        scale: f32,
+        url: &str,
+        profile: &crate::BrowserProfile,
+    ) -> Result<Self, WebError> {
         if super::host::state() != WebRuntimeState::Running {
             return Err(WebError::NotRunning);
         }
+        // First, so a profile that cannot be opened opens no view at all.
+        let mut context = super::profile::request_context(profile)?;
 
         let width = (bounds.width.max(1.0).round() as i32).max(1);
         let height = (bounds.height.max(1.0).round() as i32).max(1);
@@ -393,14 +400,13 @@ impl MacBrowserView {
             ViewDialogHandler::new(shared.clone()),
         );
 
-        let mut context = request_context_get_global_context();
         let browser = browser_host_create_browser_sync(
             Some(&window_info),
             Some(&mut client),
             Some(&CefString::from(url)),
             Some(&settings),
             None,
-            context.as_mut(),
+            Some(&mut context),
         )
         .ok_or_else(|| WebError::Runtime("CEF failed to create offscreen browser view".into()))?;
 

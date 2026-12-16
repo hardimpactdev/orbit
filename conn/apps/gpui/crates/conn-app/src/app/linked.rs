@@ -2813,10 +2813,14 @@ impl ConnApp {
                 .any(|id| self.linked_change_reaches_chat(id))
             || (shells_changed && self.child_approvals_moved());
         let subagents_changed = std::mem::take(&mut self.threads.subagents_changed);
+        let probe_settled = std::mem::take(&mut self.threads.probe_settled);
         if subagents_changed {
             self.schedule_work_demand(cx);
         }
         if chat {
+            if subagents_changed || probe_settled {
+                self.sync_open_threads(cx);
+            }
             self.linked.batches.chat_syncs += 1;
             self.linked.batches.redraws += 1;
             self.sync_chat(cx);
@@ -2833,7 +2837,14 @@ impl ConnApp {
             self.linked.batches.redraws += 1;
             cx.notify();
         } else if subagents_changed {
-            // A background parent can make another projection necessary even with the sidebar hidden.
+            // A background parent's live subagents changed (held or non-held engine stream):
+            // update watched/nested streams and redraw the visible sidebar without changing focus.
+            self.sync_open_threads(cx);
+            if self.layout.sidebar_open {
+                self.linked.batches.redraws += 1;
+                cx.notify();
+            }
+        } else if probe_settled {
             self.sync_open_threads(cx);
         }
     }
@@ -3078,6 +3089,7 @@ impl ConnApp {
                 // again (a reconnect loop reporting Connecting each try) shows nothing new.
                 batch.shows |= self.linked.statuses.get(&environment_id) != Some(&status);
                 if matches!(status, ConnectionStatus::Connected) {
+                    self.clear_checked_agent_parents_for(&environment_id);
                     self.clear_stream_retries_for_env(Some(&environment_id));
                 } else {
                     self.linked_shell_synced(&environment_id, false);
@@ -3125,6 +3137,12 @@ impl ConnApp {
                 batch.shows = true;
             }
             ClientEvent::Shell(item) => {
+                if matches!(
+                    item,
+                    conn_contract::OrchestrationV2ShellStreamItem::Snapshot(_)
+                ) {
+                    self.clear_checked_agent_parents_for(&environment_id);
+                }
                 let synchronized = matches!(
                     item,
                     conn_contract::OrchestrationV2ShellStreamItem::Synchronized(_)
