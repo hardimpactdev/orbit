@@ -4,7 +4,7 @@
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
-//! - Lifecycle: `POST /tasks/{task}/start`, `/cancel` and `/complete`.
+//! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete` and `/request-changes` (`task:request-changes`).
 //! - MCP exposes the same routes and JSON.
 //! - Project setting: `task_orchestration`, shown by `project:show` and set with `project:update`.
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
@@ -12,6 +12,7 @@
 
 mod brief;
 mod check;
+mod correction;
 mod deliverable;
 mod feedback;
 mod groups;
@@ -84,6 +85,11 @@ impl Extension for Tasks {
         route.post("task:finish", "/tasks/{task}/finish", finish_route);
         route.post("task:cancel", "/tasks/{task}/cancel", cancel_route);
         route.post("task:complete", "/tasks/{task}/complete", complete_route);
+        route.post(
+            "task:request-changes",
+            "/tasks/{task}/request-changes",
+            request_changes_route,
+        );
         route.get("model-price:list", "/model-prices", pricing::list);
         route.post("model-price:create", "/model-prices", pricing::create);
     }
@@ -100,7 +106,7 @@ impl Extension for Tasks {
             let host = laravel::resolve::<dyn Host>()
                 .await
                 .map_err(database_error)?;
-            workflow::observe(host.into(), observation).await
+            Box::pin(workflow::observe(host.into(), observation)).await
         })
     }
 
@@ -452,6 +458,15 @@ async fn complete_route(host: Inject<dyn Host>, Path(task): Path<String>) -> Hos
         lifecycle::End::Complete,
     )
     .await
+}
+
+async fn request_changes_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
+    let task = tasks::task_id(&json!(task))?;
+    correction::request(host.into(), task, correction::Input::parse(&body)?).await
 }
 
 #[cfg(test)]

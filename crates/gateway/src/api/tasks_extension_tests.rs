@@ -121,7 +121,8 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
     assert_eq!(
         shown.as_object_mut().unwrap().remove("hub").unwrap(),
         json!({
-            "power": "unknown", "setup": "unknown", "station": "unknown", "available_actions": ["cancel"]
+            "power": "unknown", "setup": "unknown", "station": "unknown", "available_actions": ["cancel"],
+            "review_approval_id": null,
         })
     );
     assert_eq!(shown, *task);
@@ -1914,14 +1915,14 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert!(!error);
             assert_eq!(shown["data"], show(&s, task).await);
             assert_eq!(shown["data"]["hub"], json!({
-                "power": "awake", "setup": "ready", "station": "usable", "available_actions": ["start", "cancel"]
+                "power": "awake", "setup": "ready", "station": "usable", "available_actions": ["start", "cancel"], "review_approval_id": null,
             }));
             if ending == "complete" {
                 let now = chrono::Utc::now();
                 db::instances::set_power(instance, "asleep", now).await.unwrap();
                 let sleeping = show(&s, task).await;
                 assert_eq!(sleeping["hub"], json!({
-                    "power": "asleep", "setup": "ready", "station": "unavailable", "available_actions": ["start", "cancel"]
+                    "power": "asleep", "setup": "ready", "station": "unavailable", "available_actions": ["start", "cancel"], "review_approval_id": null,
                 }));
                 assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
                 db::instances::set_power(instance, "awake", now).await.unwrap();
@@ -2275,6 +2276,9 @@ mod vm_queue;
 
 #[path = "tasks_interactive_tests.rs"]
 mod interactive;
+
+#[path = "tasks_request_changes_tests.rs"]
+mod request_changes;
 
 /// A promotion or a rollback replaces the default whose seed gate holds requested starts: once the swap commits, the
 /// copy-admission signal resumes them through normal admission against the new default. Here the promoted nested
