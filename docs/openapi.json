@@ -23848,9 +23848,11 @@
             "enum": [
               "busy",
               "running",
+              "deferred",
               "succeeded",
               "failed"
-            ]
+            ],
+            "description": "`busy` waits for a held target without an Operation; `deferred` waits to retry a busy agent swap."
           },
           "operation_id": {
             "type": [
@@ -23900,6 +23902,82 @@
               "string",
               "null"
             ]
+          },
+          "attempts": {
+            "type": "array",
+            "description": "Fleet converges of a deferred or failed busy-swap attempt, in order.",
+            "items": {
+              "type": "object",
+              "required": [
+                "operation_id",
+                "finished_at",
+                "error_code",
+                "nodes"
+              ],
+              "properties": {
+                "operation_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "finished_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "error_code": {
+                  "type": "string"
+                },
+                "nodes": {
+                  "type": "object",
+                  "description": "Each failed or held Node's structured outcome.",
+                  "additionalProperties": {
+                    "type": "object",
+                    "required": [
+                      "error_code"
+                    ],
+                    "properties": {
+                      "error_code": {
+                        "type": "string"
+                      },
+                      "busy_reason": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "enum": [
+                          "replica_transfer",
+                          "swap_pending",
+                          null
+                        ]
+                      },
+                      "held_by": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "The Node of the same Operation that held this one."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "retries": {
+            "type": "object",
+            "description": "Busy-swap retries used per Node for this Agent commit, out of 3.",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3
+            }
+          },
+          "next_retry_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a deferred attempt retries."
           }
         }
       },

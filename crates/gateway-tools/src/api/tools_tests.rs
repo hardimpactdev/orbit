@@ -929,6 +929,7 @@ async fn agent_update_records_the_version_and_binary_after_the_swap_is_confirmed
         outcome: InstallOutcome::Swapping,
         error: None,
         error_code: None,
+        busy_reason: None,
         at: Utc::now(),
     });
     put_heartbeat(&state, &hb).await;

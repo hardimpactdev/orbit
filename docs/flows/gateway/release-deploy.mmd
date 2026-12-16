@@ -50,7 +50,35 @@ sequenceDiagram
     else No Gateway change or verified handover
       G->>G: Select the Agent by the same history and check rules
       G->>D: Verify Linux Agent pin and commit pins with fleet converge when needed
-      Note over G,D: A failed Linux converge pauses automation
+      alt A target Node is held by another Operation
+        Note over G,D: Admission deferral · status busy · no Operation, no attempt used
+        %%> Requirements:
+        %%> - `operation.target_busy` at admission records `fleet.latest.status` `busy`, leaves pins and watermarks unchanged and waits for the lock to clear
+        %%> - it never pauses and never consumes a busy-swap retry
+        %%> - any other admission refusal, `node.busy` included, fails the rollout and pauses
+      else Fleet converge admitted
+        G->>D: Settle the node.converge Operation when it ends
+        alt Succeeded
+          G->>D: Advance both rolled-out watermarks once and clear the retry record
+        else Retryable busy swap
+          G->>D: Keep the failed Operation, record deferred with attempt and next retry time
+          %%> Requirements:
+          %%> - retryable only when every failed Node in this Operation is busy or held by a busy Node
+          %%> - busy: `result.nodes.<node>.error_code` is `tool.agent_update_busy` with `busy_reason` `replica_transfer`
+          %%> - held by a busy Node: `node.converge_held` whose `held_by` names a Node of this same Operation whose own outcome is that busy swap
+          %%> - at least one Node is busy; Nodes that converged or stayed `unchanged` are already current and count for nothing
+          %%> - any other code, a missing or other `busy_reason` (`swap_pending`), a generic hold, a hold whose `held_by` is not busy, or an unreadable result is a failure; text and timestamps are never read
+          %%> - retries are counted per `(node, agent_sha)` in the rollout record: at most 3 more fleet converges after 30, 60 and 120 s; each busy Node uses its next slot and the wait is the longest of their delays
+          %%> - the record survives a Gateway restart; the timer resumes from `next_retry_at`, at once if that passed
+          %%> - pins, watermarks and the pause stay unchanged; the failed Operation keeps its error in history
+        else Busy swap with no retry left, or any other failure
+          G->>D: Fail and pause · fleet_rollout_failed with the original error code and attempt history
+          %%> Requirements:
+          %%> - another failure pauses with that failure's `error_code`: the first Node in target order that is neither busy nor held, even when a busy Node comes first; the Operation's own code only when no Node outcome names one
+          %%> - `tool.agent_update_busy` in a pause means the busy retries ran out
+          Note over G,D: A failed Linux converge pauses automation
+        end
+      end
       opt Online managed macOS Nodes need signed Darwin Technician rollout
         G->>D: Resolve verified retained signed darwin-arm64 pin (no unsigned fallback)
         %%> Requirements:
@@ -61,6 +89,21 @@ sequenceDiagram
         %%> - Interrupted or transient errors (`operation.interrupted`, `tool.node_offline`, `tool.agent_swap_unconfirmed`, `tool.agent_update_busy`) retry up to 3 times per `(node, commit)` with a 5 s cooldown; terminal errors halt that Mac without pausing Linux
         G->>D: Dispatch per-Node macOS tool.update with node-bound signed grant
       end
+    end
+  else Deferred busy-swap retry is due
+    G->>D: Reread the rollout record, controls, pins and newest verified release
+    alt Disabled, paused, newer release selected, or pins changed
+      G->>D: Cancel the retry · keep the failed Operation and attempt history
+      %%> Requirements:
+      %%> - manual disable or an operator pause stops the retry and admits nothing; resume or enable rechecks from the record without resetting used attempts for the same `(node, agent_sha)`
+      %%> - a newer verified release, or a Gateway commit or Agent pin that no longer matches the deferred attempt, cancels it; the newer release starts its own attempt
+    else Same verified release still selected
+      G->>D: Admit one fleet converge for the same pins and attempt number
+      %%> Requirements:
+      %%> - the attempt number and the Operation are recorded in one transaction with `Idempotency-Key` `auto-release:<gateway_sha>:<agent_sha>:retry-<n>`, so webhooks, periodic checks and restarts admit at most one Operation per attempt
+      %%> - the retry converges only the busy and held Nodes of the deferred attempt, in canary order: a deferred canary still goes first and its wave waits behind it; Nodes that succeeded are never admitted again, and a waiting Node that already runs the target finds nothing to swap
+      %%> - a waiting Node that left the fleet or lost the target pin starts a fresh attempt for the same release instead, keeping its used retries
+      %%> - the Operation settles as above; a busy target at admission defers without using the attempt
     end
   end
   opt Admitted Gateway release
