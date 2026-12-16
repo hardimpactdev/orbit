@@ -1,0 +1,447 @@
+//! The Hub's read-only view of GitHub Actions on one source: recent and active workflow runs, one run or run
+//! attempt, and every job of an attempt, read through the installed GitHub App (chart `docs/flows/ci/actions-observe.mmd`,
+//! the REST reads of step 1.2).
+//!
+//! A source is one repository of one installation, both by ID, so a rename changes nothing. Every read uses an
+//! installation token minted for that one repository ID with only `actions: read` (GitHub adds `metadata: read`),
+//! kept in the Gateway's read cache and never logged or returned. Each read ends in one [`ReadError`] or a complete
+//! answer: a page set that runs out early, changes while it is read or passes the page bound is
+//! [`ReadError::Incomplete`], never a shorter full answer.
+
+mod classify;
+pub mod model;
+pub mod preflight;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, PoisonError};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use laravel::http::client::reqwest::{Method, header::HeaderMap};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+pub use model::{Conclusion, Job, Run, Runner, Status};
+use model::{JobPage, JobRow, RunPage, RunRow};
+
+use super::checks::{PageFault, PageProgress, PageTally};
+use super::read_cache::{Permission, ReadCache};
+use super::token::{Token, checked};
+use super::{Credentials, GitHubError, PAGE_SIZE, PAGES, request, send};
+
+/// Pages of a run listing read before discovery reports itself incomplete.
+const RUN_PAGES: usize = PAGES;
+
+/// Pages of an attempt's jobs read before the read reports itself incomplete.
+const JOB_PAGES: usize = PAGES;
+
+/// One repository the Hub observes through its GitHub App installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Source {
+    pub installation_id: i64,
+    pub repository_id: i64,
+}
+
+/// Why a read did not give the full answer. None of them carries a token or GitHub's own text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    /// The page set was not read in full; nothing from it is the whole answer.
+    Incomplete(Incomplete),
+    /// GitHub refused the App, the installation, or this repository.
+    NotAuthorized(Denial),
+    /// GitHub's primary or secondary rate limit; retry no sooner than its time.
+    RateLimited(RateLimit),
+    /// GitHub could not be reached, timed out, failed (5xx) or answered something the Hub does not accept.
+    Unavailable,
+}
+
+/// Why a page set is incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Incomplete {
+    /// The pages ran out before GitHub's `total_count`.
+    Truncated,
+    /// The set changed while it was read: the count moved, a row repeated, or more rows came than counted.
+    Changed,
+    /// The page bound was reached before `total_count`.
+    PageLimit,
+}
+
+/// What GitHub refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Denial {
+    /// The Gateway has no GitHub App, or its stored key cannot sign.
+    NoApp,
+    /// `401`: the App JWT or the token was not accepted.
+    Unauthenticated,
+    /// `403` without a rate limit: the installation is suspended or lacks the permission.
+    Forbidden,
+    /// `404`: the installation, the repository or the run is gone or not visible to the App.
+    NotFound,
+    /// `422` on the token request: the installation does not cover the repository.
+    NotGranted,
+}
+
+/// A rate limit and when GitHub says the Hub may try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimit {
+    pub kind: RateLimitKind,
+    pub retry_at: DateTime<Utc>,
+}
+
+/// Which of GitHub's limits applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitKind {
+    /// The hourly request budget is spent until `x-ratelimit-reset`.
+    Primary,
+    /// A secondary (abuse) limit, with `retry-after` or a minute.
+    Secondary,
+}
+
+impl From<GitHubError> for ReadError {
+    fn from(error: GitHubError) -> Self {
+        match error {
+            GitHubError::Missing | GitHubError::Key => Self::NotAuthorized(Denial::NoApp),
+            GitHubError::NotInstalled => Self::NotAuthorized(Denial::NotGranted),
+            GitHubError::Invalid(_) | GitHubError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Incomplete(reason) => {
+                write!(f, "the GitHub Actions read was incomplete ({reason:?})")
+            }
+            Self::NotAuthorized(denial) => {
+                write!(f, "GitHub did not authorize the Actions read ({denial:?})")
+            }
+            Self::RateLimited(limit) => write!(
+                f,
+                "GitHub's {:?} rate limit applies until {}",
+                limit.kind, limit.retry_at
+            ),
+            Self::Unavailable => f.write_str("GitHub did not give a usable Actions answer"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+pub type Result<T> = std::result::Result<T, ReadError>;
+
+/// GitHub's rate-limit headers on an answer: the hourly budget, what is left and used of it, and when it resets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub limit: u64,
+    pub remaining: u64,
+    pub used: u64,
+    /// Unix seconds.
+    pub reset: i64,
+}
+
+impl Budget {
+    /// The budget `x-ratelimit-limit`, `-remaining`, `-used` and `-reset` name, when all four are numbers.
+    fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse().ok();
+        Some(Self {
+            limit: number("x-ratelimit-limit")?,
+            remaining: number("x-ratelimit-remaining")?,
+            used: number("x-ratelimit-used")?,
+            reset: i64::try_from(number("x-ratelimit-reset")?).ok()?,
+        })
+    }
+}
+
+/// A read-only Actions client for one source, holding a short-lived `actions: read` token.
+pub struct ActionsClient {
+    api: String,
+    source: Source,
+    token: String,
+    cache: ReadCache,
+    budget: Mutex<Option<Budget>>,
+}
+
+impl std::fmt::Debug for ActionsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionsClient")
+            .field("api", &self.api)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ActionsClient {
+    /// A client for `source` with a reused or freshly minted token that holds only `actions: read` on its one
+    /// repository.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::NotAuthorized`] when there is no App or GitHub refuses the token, [`ReadError::RateLimited`]
+    /// and [`ReadError::Unavailable`] as for any read.
+    pub async fn connect(api: &str, source: Source) -> Result<Self> {
+        let cache = ReadCache::clone(&*super::read_cache::resolve().await?);
+        let credentials = Credentials::stored().await?;
+        let token = cache
+            .source_token(
+                credentials.app_id,
+                source.installation_id,
+                source.repository_id,
+                Permission::Actions,
+                |grant| async move {
+                    let jwt = credentials.jwt()?;
+                    mint(api, &jwt, source, grant).await
+                },
+            )
+            .await?;
+        Ok(Self {
+            api: api.to_owned(),
+            source,
+            token,
+            cache,
+            budget: Mutex::new(None),
+        })
+    }
+
+    /// The rate-limit budget of the last answer that carried one.
+    pub fn budget(&self) -> Option<Budget> {
+        *self.budget.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Recent discovery: every run created at or after `since`, newest first, across at most [`RUN_PAGES`] pages.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Incomplete`] when the listing does not reach GitHub's count within the bound, and any refusal.
+    pub async fn recent_runs(&self, since: DateTime<Utc>) -> Result<Vec<Run>> {
+        let created = format!(">={}", since.to_rfc3339_opts(SecondsFormat::Secs, true));
+        self.runs(vec![("created", created)]).await
+    }
+
+    /// Active-status discovery: every run GitHub lists as requested, pending, waiting, queued or in progress. A run
+    /// that moves between statuses while they are read appears once, as its latest answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::recent_runs`], for any of the status listings.
+    pub async fn active_runs(&self) -> Result<Vec<Run>> {
+        let mut runs: BTreeMap<i64, Run> = BTreeMap::new();
+        for status in Status::ACTIVE {
+            for run in self
+                .runs(vec![("status", status.as_str().to_owned())])
+                .await?
+            {
+                match runs.get(&run.id) {
+                    Some(seen) if seen.updated_at > run.updated_at => {}
+                    _ => {
+                        runs.insert(run.id, run);
+                    }
+                }
+            }
+        }
+        Ok(runs.into_values().collect())
+    }
+
+    /// A known run as it is now, with its latest attempt (`GET /repositories/{id}/actions/runs/{run_id}`).
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::NotAuthorized`] with [`Denial::NotFound`] when the run is gone, and any refusal.
+    pub async fn run(&self, run_id: i64) -> Result<Run> {
+        let row: RunRow = self
+            .get(&format!("{}/{run_id}", self.runs_path()), &[])
+            .await?;
+        row.into_run(self.source.repository_id)
+            .filter(|run| run.id == run_id)
+            .ok_or(ReadError::Unavailable)
+    }
+
+    /// One attempt of a known run (`GET /repositories/{id}/actions/runs/{run_id}/attempts/{attempt}`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`].
+    pub async fn attempt(&self, run_id: i64, attempt: u32) -> Result<Run> {
+        let path = format!("{}/{run_id}/attempts/{attempt}", self.runs_path());
+        let row: RunRow = self.get(&path, &[]).await?;
+        row.into_run(self.source.repository_id)
+            .filter(|run| run.id == run_id && run.attempt == attempt)
+            .ok_or(ReadError::Unavailable)
+    }
+
+    /// Every job of one run attempt, across pages until GitHub's `total_count`, at most [`JOB_PAGES`] pages.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Incomplete`] for a short, changing or over-long page set, and any refusal.
+    pub async fn jobs(&self, run_id: i64, attempt: u32) -> Result<Vec<Job>> {
+        let path = format!("{}/{run_id}/attempts/{attempt}/jobs", self.runs_path());
+        let rows = self.paged::<JobPage>(&path, &[], JOB_PAGES).await?;
+        let mut seen = HashSet::new();
+        let mut jobs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let job = row
+                .into_job(run_id, attempt)
+                .ok_or(ReadError::Unavailable)?;
+            if !seen.insert(job.id) {
+                return Err(ReadError::Incomplete(Incomplete::Changed));
+            }
+            jobs.push(job);
+        }
+        Ok(jobs)
+    }
+
+    async fn runs(&self, filter: Vec<(&'static str, String)>) -> Result<Vec<Run>> {
+        let rows = self
+            .paged::<RunPage>(&self.runs_path(), &filter, RUN_PAGES)
+            .await?;
+        let mut seen = HashSet::new();
+        let mut runs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let run = row
+                .into_run(self.source.repository_id)
+                .ok_or(ReadError::Unavailable)?;
+            if !seen.insert(run.id) {
+                return Err(ReadError::Incomplete(Incomplete::Changed));
+            }
+            runs.push(run);
+        }
+        Ok(runs)
+    }
+
+    fn runs_path(&self) -> String {
+        format!("/repositories/{}/actions/runs", self.source.repository_id)
+    }
+
+    /// Every row of a listing, read with GitHub's page-completeness rule.
+    async fn paged<P: Page>(
+        &self,
+        path: &str,
+        filter: &[(&'static str, String)],
+        pages: usize,
+    ) -> Result<Vec<P::Row>> {
+        let mut tally = PageTally::default();
+        let mut rows = Vec::new();
+        for page in 1..=pages {
+            let mut query = filter.to_vec();
+            query.push(("per_page", PAGE_SIZE.to_string()));
+            query.push(("page", page.to_string()));
+            let (total, page_rows) = self.get::<P>(path, &query).await?.split();
+            let total = usize::try_from(total).map_err(|_| ReadError::Unavailable)?;
+            let progress = tally.add(total, page_rows.len()).map_err(|fault| {
+                ReadError::Incomplete(match fault {
+                    PageFault::RanOut => Incomplete::Truncated,
+                    PageFault::Oversized | PageFault::CountChanged | PageFault::Overrun => {
+                        Incomplete::Changed
+                    }
+                })
+            })?;
+            rows.extend(page_rows);
+            if progress == PageProgress::Complete {
+                return Ok(rows);
+            }
+        }
+        Err(ReadError::Incomplete(Incomplete::PageLimit))
+    }
+
+    /// A GET with the source's token. A refusal that ends the token's use drops it from the cache.
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&'static str, String)],
+    ) -> Result<T> {
+        let answer = send(
+            request(Method::GET, &self.api, path)
+                .token(&self.token)
+                .query(query),
+        )
+        .await?;
+        if let Some(budget) = Budget::from_headers(answer.headers()) {
+            *self.budget.lock().unwrap_or_else(PoisonError::into_inner) = Some(budget);
+        }
+        if let Some(refusal) = classify::refusal(
+            answer.status(),
+            answer.headers(),
+            &answer.json().unwrap_or(Value::Null),
+            Utc::now(),
+        ) {
+            if matches!(
+                refusal,
+                ReadError::NotAuthorized(Denial::Unauthenticated | Denial::Forbidden)
+            ) {
+                self.cache
+                    .forget_source(self.source.installation_id, self.source.repository_id);
+            }
+            return Err(refusal);
+        }
+        answer.json().map_err(|_| ReadError::Unavailable)
+    }
+}
+
+/// A page of a listing: GitHub's count and the page's rows.
+trait Page: DeserializeOwned {
+    type Row;
+    fn split(self) -> (u64, Vec<Self::Row>);
+}
+
+impl Page for RunPage {
+    type Row = RunRow;
+    fn split(self) -> (u64, Vec<RunRow>) {
+        (self.total_count, self.workflow_runs)
+    }
+}
+
+impl Page for JobPage {
+    type Row = JobRow;
+    fn split(self) -> (u64, Vec<JobRow>) {
+        (self.total_count, self.jobs)
+    }
+}
+
+/// Asks GitHub for a token on `source`'s one repository ID with exactly `grant`, and accepts it only when the
+/// answer grants exactly that (and `metadata: read`) for at most an hour, on that repository alone.
+async fn mint(
+    api: &str,
+    jwt: &str,
+    source: Source,
+    grant: BTreeMap<String, String>,
+) -> Result<Token> {
+    let answer = send(
+        request(
+            Method::POST,
+            api,
+            &format!(
+                "/app/installations/{}/access_tokens",
+                source.installation_id
+            ),
+        )
+        .token(jwt)
+        .json(json!({"repository_ids": [source.repository_id], "permissions": grant})),
+    )
+    .await?;
+    if answer.status().as_u16() == 422 {
+        return Err(ReadError::NotAuthorized(Denial::NotGranted));
+    }
+    let body: Value = answer.json().unwrap_or(Value::Null);
+    if let Some(refusal) = classify::refusal(answer.status(), answer.headers(), &body, Utc::now()) {
+        return Err(refusal);
+    }
+    let one_repository = match &body["repositories"] {
+        Value::Null => true,
+        Value::Array(repositories) => {
+            matches!(repositories.as_slice(), [only] if only["id"].as_i64() == Some(source.repository_id))
+        }
+        _ => false,
+    };
+    let (token, expires_at) = checked(&body, &grant, Utc::now())
+        .filter(|_| one_repository)
+        .ok_or(ReadError::Unavailable)?;
+    Ok(Token {
+        token,
+        expires_at,
+        repository: source.repository_id.to_string(),
+        permissions: grant,
+    })
+}

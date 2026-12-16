@@ -62,14 +62,46 @@ Alongside native GPUI panels, Conn Desktop supports two kinds of web-panel add-o
 1. **Bundled Bun panels:** Listed in `apps/gpui/panels/bundled-panels.txt` (`apps/gpui/panels/api`, `apps/gpui/panels/mcp`, `apps/gpui/panels/linked-items`, `apps/gpui/panels/tasks`, `apps/gpui/panels/pull-request`). Each pins its Bun version in `package.json`, declares a `conn-panel.json` manifest, and is staged by `apps/gpui/scripts/stage-panels.sh` into `Conn GPUI.app/Contents/Resources/panels/<manifest id>`.
 2. **Orbit profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 descriptors). Agents can inspect their schemas with `panel_list_tools`, call them live with `panel_call_tool`, or temporarily point an Orbit-backed panel to a feature instance URL with `panel_set_route`.
 
+### A registration takes over a packaged panel
+
+A profile row whose `id` is a packaged panel's id (`tasks-addon`, `pull-request-addon`, `linked-items-addon`, `api-addon`, `mcp-addon`) decides what serves that place (decision 2026-12-16). Nothing falls back to the packaged copy.
+
+| Profile row for the id | What the panel's place shows |
+| --- | --- |
+| None, and the profile is known (live or cached) | The packaged copy |
+| `driver: "orbit"` with a usable `url` (`https://`, or loopback `http://`) | The registered address: menu row, shortcut, the Tasks and Pull request tabs, chat task cards, linked pull requests and agent tools, including `mcp_connect` and `mcp_call` |
+| `driver: "orbit"` without a usable address, or a driver Conn cannot load | A configuration error, also returned to agents |
+| `enabled: false`, or `platforms` without `desktop` | Hidden: no menu row, no shortcut, not in `panel_list_tools` |
+| `driver: "builtin"` | The packaged copy, customized by the row (name, order, settings) |
+
+Before Conn has read or cached any profile, a packaged panel's place says the profile has not loaded yet. A cached profile decides at once. A registered address that fails to load shows the panel's load error. When a profile update changes what serves an id, every open, parked or hidden page for it is replaced, and its tools and bridge session stop. A local panel folder never shadows an id the app bundle or a profile row names.
+
+A registration with `webmcp: true` is found and called like a packaged panel: listing its tools starts it hidden, a cold call may name a tool the page registers at run time, and the tool hints the page reports reach agents. On the Tasks tab and both Pull request tabs, a registered panel shows the route controls (served panel or a live-edit instance, reset) and Reload. Saved API requests and the Laravel toolbar still work only in the packaged API Client.
+
 ### Panel bridge capabilities
 
-Conn Desktop exposes one generic HTTP relay capability, **`api.send`** (`POST /api/send` on the panel's authenticated loopback `WebBridge`), replacing the former scoped `orbit.gateway` capability (decision 2026-12-16):
+A panel's bridge has one switch, **`api.send`** (decision 2026-12-16). A registration that declares it, packaged or not, gets the whole bridge at the address it is mounted at:
 
-- **Registration-based origin grant:** Every panel source follows one rule — a panel holds the `api.send` capability its registration declares whenever the page is at an origin that registration names (for an Orbit profile row, only the origins of `url` and `dev.url`; for a local or bundled manifest, its configured origin or bundled bridge origin). Routing a panel to another origin with `panel_set_route` (which writes `previewUrl`) gives that page no bridge; to preview at a new origin with the bridge, put it in the row's `dev.url`.
-- **One origin rule on every bridge endpoint:** `/api/send`, saved requests, `/conn/*` and `/mcp` serve a request only when it carries no `Origin` (native callers and agent tools holding the token) or when its `Origin` is the registered address the panel is mounted at (the bridge's own origin for bundled files). Any other origin is refused, even with a valid token. The Nodes relay always requires that mounted origin explicitly. A profile row with only a `previewUrl` has no registered address and gets no bridge.
-- **No host/TLD allowlist:** Relayed requests can target any URL through the desktop app regardless of where the panel is served from. When a relayed request targets host `gateway.orbit`, `WebBridge` strips caller routing headers (`Host`, `:authority`, `Origin`, `Referer`, `Forwarded`, `X-Forwarded-*`) and does not follow redirects.
-- **Bundled-only host grants and script isolation:** `conn.*` and `mcp.*` capabilities remain restricted to their owning bundled panels served from `Contents/Resources/panels`. Any panel holding a bridge capability runs no agent scripts on its desktop tabs. Unknown capability strings (including retired `orbit.gateway`) are ignored.
+- **Requests from the Mac:** `POST /api/send` relays any HTTP request through the desktop app.
+- **Conn data:** `POST /conn/rpc` runs the allowed Conn calls through the owning thread's server connection (primary or linked environment), and `POST /conn/pull-requests/diff` returns a pull request diff page. Server tokens never enter the page.
+- **Events:** `GET /conn/events` streams every feed: linked pull request refreshes, pull request refreshes, shell updates and Orbit Tasks status and invalidations.
+- **Host actions:** `POST /conn/host-action` opens pull requests, the inbox, issues, external links and tabs, sends prompts and opens or closes task agents. There is no second, per-domain grant.
+- **MCP:** `POST /mcp` lists, configures, connects and calls MCP servers in the owner's MCP scope, including starting a local MCP program, without a confirmation prompt. Agents' `mcp_connect` and `mcp_call` go to the panel registered as `mcp-addon` when it holds the bridge, whether that is the packaged MCP Client or a registration.
+
+Rules that decide who holds the switch:
+
+- **Registration-based origin grant:** Every panel source follows one rule. A panel holds `api.send` when its registration declares it and the page is at an origin that registration names (for an Orbit profile row, only the origins of `url` and `dev.url`; for a local or packaged manifest, its configured origin or its bridge origin). Routing a panel to another origin with `panel_set_route` (which writes `previewUrl`) gives that page no bridge; to preview at a new origin with the bridge, put it in the row's `dev.url`.
+- **One switch, no ids:** No grant depends on a panel id or on the panel being served from the app bundle. The older names `conn.rpc.*`, `conn.events.*`, `conn.host.actions` and `mcp.*`, and the retired `orbit.gateway`, are accepted in a registration and grant nothing by themselves. A panel without the switch gets no bridge address and no token. A panel that should not have this power does not enable the bridge.
+- **One origin rule on every bridge endpoint:** `/api/send`, saved requests, `/conn/*` and `/mcp` serve a request only when it carries no `Origin` (native callers and agent tools holding the token) or when its `Origin` is the registered address the panel is mounted at (the bridge's own origin for static files). Any other origin is refused, even with a valid token. The Nodes relay always requires that mounted origin explicitly. A profile row with only a `previewUrl` has no registered address and gets no bridge.
+
+Safety checks that hold for every bridged panel:
+
+- The allowed Conn calls are one fixed list, and `orchestration.dispatchCommand` runs only the pull request link, unlink and watch commands. Requests are parsed as their types and are size-limited. Host action URLs must be clean `http` or `https` URLs, and prompts and task agent ids are validated.
+- MCP actions run only in the owner and project the host bound the panel to (environment, thread, project), whatever its panel id, in the foreground and when parked in a background thread. Settings edits need a visible panel, and answers never carry saved secret values. When an edit gives a saved server another destination (another address or transport for a remote server, another command or folder for a local one), its saved header and environment values are dropped and must be entered again, so a page can never point saved credentials at a destination it chose.
+- A panel that holds the bridge runs no agent scripts on its desktop tabs.
+- **No host/TLD allowlist on `/api/send`:** When a relayed request targets host `gateway.orbit`, `WebBridge` strips caller routing headers (`Host`, `:authority`, `Origin`, `Referer`, `Forwarded`, `X-Forwarded-*`) and does not follow redirects.
+
+Still tied to one packaged panel: saved API requests and the Laravel toolbar feed (the API Client), the Desktop Nodes relay (the Orbit panel) and the legacy MCP server recovery banner (the MCP Client).
 
 <Warning>
   Web-panel hosts can outlive closed tabs. Explicit tab close revokes the panel's Nodes session, whereas switching tabs keeps the session alive.

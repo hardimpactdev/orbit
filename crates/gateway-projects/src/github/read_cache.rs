@@ -9,9 +9,9 @@ use chrono::Utc;
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
 use super::{
-    Credentials, Repository, Result,
+    Credentials, GitHubError, Repository, Result,
     repository::repository_installation,
-    token::{CACHE_TTL, CachedToken, mint},
+    token::{CACHE_TTL, CachedToken, Token, mint},
 };
 
 /// Each source read requests only the permission it uses.
@@ -19,13 +19,16 @@ use super::{
 pub enum Permission {
     Contents,
     Checks,
+    /// GitHub Actions runs and jobs, for the Hub's Actions observation.
+    Actions,
 }
 
 impl Permission {
-    fn grant(self) -> BTreeMap<String, String> {
+    pub(super) fn grant(self) -> BTreeMap<String, String> {
         let name = match self {
             Self::Contents => "contents",
             Self::Checks => "checks",
+            Self::Actions => "actions",
         };
         BTreeMap::from([(name.to_owned(), "read".to_owned())])
     }
@@ -52,7 +55,7 @@ impl ReadCache {
         repository: &Repository,
         permission: Permission,
     ) -> Result<String> {
-        let slot = self.slot(repository);
+        let slot = self.slot(key(repository));
         let mut entry = slot.lock().await;
         let credentials = Credentials::stored().await?;
         let installation = match entry.as_mut() {
@@ -97,6 +100,69 @@ impl ReadCache {
         }
     }
 
+    /// Gets a token for one repository of a known installation, both by ID, so a rename changes nothing. `mint` asks
+    /// GitHub for a token with the grant it is handed; the cache only reuses what it minted, per App, installation,
+    /// repository ID and permission, and serializes mints for the same repository.
+    pub(super) async fn source_token<E, F>(
+        &self,
+        app_id: i64,
+        installation_id: i64,
+        repository_id: i64,
+        permission: Permission,
+        mint: impl FnOnce(BTreeMap<String, String>) -> F,
+    ) -> std::result::Result<String, E>
+    where
+        F: Future<Output = std::result::Result<Token, E>>,
+        E: From<GitHubError>,
+    {
+        let slot = self.slot(source_key(installation_id, repository_id));
+        let mut entry = slot.lock().await;
+        let installation = match entry.as_mut() {
+            Some(installation)
+                if installation.app_id == app_id
+                    && installation.id == installation_id
+                    && Instant::now() < installation.valid_until =>
+            {
+                installation
+            }
+            _ => entry.insert(Installation {
+                app_id,
+                id: installation_id,
+                valid_until: Instant::now() + CACHE_TTL,
+                tokens: HashMap::new(),
+            }),
+        };
+        if let Some(token) = installation
+            .tokens
+            .get(&permission)
+            .filter(|token| token.usable(Instant::now(), Utc::now()))
+        {
+            return Ok(token.secret().to_owned());
+        }
+        match mint(permission.grant())
+            .await
+            .and_then(|token| CachedToken::new(token).map_err(E::from))
+        {
+            Ok(token) => {
+                let secret = token.secret().to_owned();
+                installation.tokens.insert(permission, token);
+                Ok(secret)
+            }
+            Err(error) => {
+                *entry = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Drops the tokens of one repository of an installation, by ID, after GitHub refused one.
+    pub(super) fn forget_source(&self, installation_id: i64, repository_id: i64) {
+        self.0
+            .lock()
+            .expect("GitHub read cache lock poisoned")
+            .remove(&source_key(installation_id, repository_id));
+    }
+
     /// A rejected credential should force the next read to resolve the current installation.
     pub fn forget(&self, repository: &Repository) {
         self.0
@@ -113,7 +179,7 @@ impl ReadCache {
             .clear();
     }
 
-    fn slot(&self, repository: &Repository) -> Slot {
+    fn slot(&self, key: String) -> Slot {
         let mut entries = self.0.lock().expect("GitHub read cache lock poisoned");
         let now = Instant::now();
         entries.retain(|_, slot| {
@@ -122,7 +188,7 @@ impl ReadCache {
                     .try_lock()
                     .is_ok_and(|entry| entry.as_ref().is_some_and(|entry| now < entry.valid_until))
         });
-        Arc::clone(entries.entry(key(repository)).or_default())
+        Arc::clone(entries.entry(key).or_default())
     }
 }
 
@@ -132,6 +198,11 @@ fn key(repository: &Repository) -> String {
         repository.owner.to_ascii_lowercase(),
         repository.name.to_ascii_lowercase()
     )
+}
+
+/// A repository name never holds `#`, so a source's key never meets a name's.
+fn source_key(installation_id: i64, repository_id: i64) -> String {
+    format!("#{installation_id}/{repository_id}")
 }
 
 pub async fn resolve() -> Result<laravel::container::Inject<ReadCache>> {

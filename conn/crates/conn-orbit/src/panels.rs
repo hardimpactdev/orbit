@@ -117,6 +117,10 @@ pub struct OrbitPanelDescriptor {
     pub platforms: Vec<OrbitPanelPlatform>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// The page registers its tools at run time through WebMCP (`navigator.modelContext`), so
+    /// Conn may start it hidden to list them and may call a tool the row does not declare.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub webmcp: bool,
     #[serde(default)]
     pub tools: Vec<OrbitPanelTool>,
 }
@@ -321,6 +325,7 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
         .unwrap_or(false);
     let platforms = decode_platforms(obj.get("platforms"));
     let capabilities = decode_capabilities(obj.get("capabilities"));
+    let webmcp = obj.get("webmcp").and_then(Value::as_bool).unwrap_or(false);
     let tools = obj
         .get("tools")
         .and_then(Value::as_array)
@@ -337,6 +342,7 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
         needs_project,
         platforms,
         capabilities,
+        webmcp,
         tools,
     })
 }
@@ -419,6 +425,9 @@ pub fn panel_to_wire(panel: &OrbitPanelDescriptor) -> Value {
                 Value::Array(deduped.into_iter().map(Value::String).collect()),
             );
         }
+    }
+    if panel.webmcp {
+        obj.insert("webmcp".to_owned(), Value::Bool(true));
     }
     if !panel.tools.is_empty() {
         let tools: Vec<Value> = panel

@@ -160,6 +160,16 @@ pub(crate) enum Page {
     Later,
 }
 
+struct ThreadDetailSummary<'a> {
+    thread: &'a Value,
+    updated_at: &'a Value,
+    latest: Option<&'a Value>,
+    active: Option<&'a Value>,
+    run_count: usize,
+    item_count: usize,
+    pending_request_count: usize,
+}
+
 /// `OrchestratorMcpThreadDetail` from a projection.
 pub(crate) fn thread_detail(
     config: &McpConfig,
@@ -168,16 +178,68 @@ pub(crate) fn thread_detail(
     now: &str,
     page: Page,
 ) -> Value {
-    let thread = &projection["thread"];
-    let id = thread["id"].as_str().unwrap_or_default();
-    let title = thread["title"].as_str().unwrap_or_default();
-    let latest = latest_run(projection);
-    let active = active_run(projection);
-    let (settled, settled_at) = settled(thread);
-    let (snoozed, snoozed_until) = snoozed(thread, now);
     let pending = projection["runtimeRequests"]
         .as_array()
         .map_or(0, |r| r.iter().filter(|r| r["status"] == "pending").count());
+    thread_detail_with(
+        config,
+        caller,
+        ThreadDetailSummary {
+            thread: &projection["thread"],
+            updated_at: &projection["updatedAt"],
+            latest: latest_run(projection),
+            active: active_run(projection),
+            run_count: projection["runs"].as_array().map_or(0, Vec::len),
+            item_count: projection["visibleTurnItems"]
+                .as_array()
+                .map_or(0, Vec::len),
+            pending_request_count: pending,
+        },
+        now,
+        page,
+    )
+}
+
+/// `OrchestratorMcpThreadDetail` from a bounded [`conn_engine::ThreadReadPage`].
+pub(crate) fn thread_detail_from_read(
+    config: &McpConfig,
+    caller: &Caller,
+    read: &conn_engine::ThreadReadPage,
+    now: &str,
+    page: Page,
+) -> Value {
+    let updated_at = Value::String(read.updated_at.clone());
+    let mut detail = thread_detail_with(
+        config,
+        caller,
+        ThreadDetailSummary {
+            thread: &read.thread,
+            updated_at: &updated_at,
+            latest: read.latest_run.as_ref(),
+            active: read.active_run.as_ref(),
+            run_count: read.run_count,
+            item_count: read.item_count,
+            pending_request_count: read.pending_request_count,
+        },
+        now,
+        page,
+    );
+    detail["pendingRequests"] = Value::Array(read.pending_requests.clone());
+    detail
+}
+
+fn thread_detail_with(
+    config: &McpConfig,
+    caller: &Caller,
+    summary: ThreadDetailSummary<'_>,
+    now: &str,
+    page: Page,
+) -> Value {
+    let thread = summary.thread;
+    let id = thread["id"].as_str().unwrap_or_default();
+    let title = thread["title"].as_str().unwrap_or_default();
+    let (settled, settled_at) = settled(thread);
+    let (snoozed, snoozed_until) = snoozed(thread, now);
     let mut detail = json!({
         "threadId": id,
         "projectId": thread["projectId"],
@@ -185,9 +247,9 @@ pub(crate) fn thread_detail(
         "link": thread_link(config, caller, id, title),
         "createdBy": thread["createdBy"],
         "creationSource": thread["creationSource"],
-        "status": active.or(latest).map_or(json!("idle"), |run| run["status"].clone()),
-        "latestRunId": latest.map_or(Value::Null, |run| run["id"].clone()),
-        "activeRunId": active.map_or(Value::Null, |run| run["id"].clone()),
+        "status": summary.active.or(summary.latest).map_or(json!("idle"), |run| run["status"].clone()),
+        "latestRunId": summary.latest.map_or(Value::Null, |run| run["id"].clone()),
+        "activeRunId": summary.active.map_or(Value::Null, |run| run["id"].clone()),
         "providerInstanceId": thread["modelSelection"]["instanceId"],
         "model": thread["modelSelection"]["model"],
         "runtimeMode": thread["runtimeMode"],
@@ -203,9 +265,9 @@ pub(crate) fn thread_detail(
         "worktreePath": thread["worktreePath"],
         "parentThreadId": thread["lineage"]["parentThreadId"],
         "relationshipToParent": thread["lineage"]["relationshipToParent"],
-        "runCount": projection["runs"].as_array().map_or(0, Vec::len),
-        "itemCount": projection["visibleTurnItems"].as_array().map_or(0, Vec::len),
-        "pendingRequestCount": pending,
+        "runCount": summary.run_count,
+        "itemCount": summary.item_count,
+        "pendingRequestCount": summary.pending_request_count,
         "archived": !thread["archivedAt"].is_null(),
         "settled": settled,
         "settledAt": settled_at,
@@ -215,7 +277,7 @@ pub(crate) fn thread_detail(
         "blockedOnThreadWait": false,
         "pendingBackgroundTasks": [],
         "createdAt": thread["createdAt"],
-        "updatedAt": projection["updatedAt"],
+        "updatedAt": summary.updated_at,
     });
     if thread["orbitProject"].is_object() {
         detail["orbitProject"] = thread["orbitProject"].clone();
@@ -312,25 +374,29 @@ fn title_regeneration(running: &Value) -> Value {
 /// The model the provider reported for the run, if any: T3's `runExecutedModel`, the model of
 /// the latest provider turn of the run's active attempt (`latestProviderTurnForAttempt`).
 pub(crate) fn executed_model(projection: &Value, run: &Value) -> Value {
+    let turns = projection["providerTurns"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    executed_model_from_turns(turns, run)
+}
+
+pub(crate) fn executed_model_from_turns(turns: &[Value], run: &Value) -> Value {
     let attempt = &run["activeAttemptId"];
     if attempt.is_null() {
         return Value::Null;
     }
-    projection["providerTurns"]
-        .as_array()
-        .and_then(|turns| {
-            turns
-                .iter()
-                .filter(|turn| &turn["runAttemptId"] == attempt)
-                // The first of equal ordinals, as T3's loop keeps it.
-                .reduce(|latest, turn| {
-                    let ordinal = |t: &Value| t["ordinal"].as_u64().unwrap_or(0);
-                    if ordinal(turn) > ordinal(latest) {
-                        turn
-                    } else {
-                        latest
-                    }
-                })
+    turns
+        .iter()
+        .filter(|turn| &turn["runAttemptId"] == attempt)
+        // The first of equal ordinals, as T3's loop keeps it.
+        .reduce(|latest, turn| {
+            let ordinal = |t: &Value| t["ordinal"].as_u64().unwrap_or(0);
+            if ordinal(turn) > ordinal(latest) {
+                turn
+            } else {
+                latest
+            }
         })
         .map_or(Value::Null, |turn| match &turn["model"] {
             Value::String(model) => json!(model),
@@ -339,14 +405,14 @@ pub(crate) fn executed_model(projection: &Value, run: &Value) -> Value {
 }
 
 /// `OrchestratorMcpThreadRun`.
-pub(crate) fn thread_run(projection: &Value, run: &Value) -> Value {
+pub(crate) fn thread_run(turns: &[Value], run: &Value) -> Value {
     json!({
         "runId": run["id"],
         "ordinal": run["ordinal"],
         "status": run["status"],
         "providerInstanceId": run["modelSelection"]["instanceId"],
         "model": run["modelSelection"]["model"],
-        "executedModel": executed_model(projection, run),
+        "executedModel": executed_model_from_turns(turns, run),
         "requestedAt": run["requestedAt"],
         "startedAt": run["startedAt"],
         "completedAt": run["completedAt"],

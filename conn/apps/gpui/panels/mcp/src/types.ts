@@ -6,6 +6,13 @@ export interface ConnPanelContext {
   readonly threadId?: string | null;
   readonly projectId?: string | null;
   readonly workspaceRoot?: string | null;
+  /** The owner's MCP scope, sent by the host to every bridged panel. Wins over the two above. */
+  readonly mcp?: ConnPanelMcpScope | null;
+}
+
+export interface ConnPanelMcpScope {
+  readonly projectKey?: string | null;
+  readonly workspaceRoot?: string | null;
 }
 
 export interface ConnPanelTheme {

@@ -1105,3 +1105,58 @@ async fn gateway_start_does_not_wait_for_a_wake_and_the_step_goes_out_after_it(_
         &store::workflow(group.id).await.unwrap().unwrap()
     ));
 }
+
+#[laravel::test(app = app)]
+async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases_it(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    // The reviewer requested changes three times: the implementer's next turn is held for task:start.
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Fix the findings.",
+    )
+    .await
+    .unwrap();
+    workflow.review.count = REVIEW_LIMIT;
+    workflow.review.held = true;
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::ReviewLimit,
+        Some(REVIEW_LIMIT_MESSAGE),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+
+    // Neither a dispatch nor the Gateway's start sends the held turn, and nothing wakes the task instance for it.
+    dispatch_with_host(&host, group.id).await.unwrap();
+    reconcile(&host).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    assert!(
+        store::workflow(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .review
+            .held
+    );
+
+    // task:start releases the one round: the task instance is woken first, then the turn goes out.
+    start(&host, group.id).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(!workflow.review.held);
+    assert_eq!(workflow.review.count, REVIEW_LIMIT);
+    assert!(turn_accepted(&workflow));
+}

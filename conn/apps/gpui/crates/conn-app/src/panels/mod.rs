@@ -134,25 +134,53 @@ pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
 /// agents' `api` id).
 #[must_use]
 pub(crate) fn api_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
+    offered_addon(addons, addons::API_CLIENT_ADDON_ID)
+}
+
+/// Add-on `id` unless the profile hides it.
+fn offered_addon<'a>(addons: &'a [addons::PanelAddon], id: &str) -> Option<&'a addons::PanelAddon> {
     addons
         .iter()
-        .find(|addon| addon.manifest.id == addons::API_CLIENT_ADDON_ID)
+        .find(|addon| addon.manifest.id == id && !addon.is_hidden())
+}
+
+/// The web panel a native surface shows: Tasks shows `tasks-addon`, Pull request and the
+/// Pull requests inbox show `pull-request-addon`, and the retired native API, MCP and Linked
+/// items surfaces their add-ons.
+#[must_use]
+pub(crate) fn surface_addon_id(tab: &RightPanelTab) -> Option<&str> {
+    Some(match tab {
+        RightPanelTab::Tasks => addons::TASKS_ADDON_ID,
+        RightPanelTab::PullRequest | RightPanelTab::PullRequests => addons::PULL_REQUEST_ADDON_ID,
+        RightPanelTab::Api => addons::API_CLIENT_ADDON_ID,
+        RightPanelTab::Mcp => addons::MCP_ADDON_ID,
+        RightPanelTab::LinkedItems => addons::LINKED_ITEMS_ADDON_ID,
+        RightPanelTab::Addon(id) => id.as_str(),
+        _ => return None,
+    })
+}
+
+/// True when the profile hides the web panel `tab` shows: the tab leaves the menu, its shortcut
+/// and the offered tabs.
+#[must_use]
+pub(crate) fn tab_hidden_by_profile(tab: &RightPanelTab, addons: &[addons::PanelAddon]) -> bool {
+    surface_addon_id(tab).is_some_and(|id| {
+        addons
+            .iter()
+            .any(|addon| addon.manifest.id == id && addon.is_hidden())
+    })
 }
 
 /// The MCP add-on that stands in for the retired native MCP panel (menu row and `I` shortcut).
 #[must_use]
 pub(crate) fn mcp_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
-    addons
-        .iter()
-        .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
+    offered_addon(addons, addons::MCP_ADDON_ID)
 }
 
 /// The Linked items add-on that stands in for the retired native Linked items panel (menu row and `L` shortcut).
 #[must_use]
 pub(crate) fn linked_items_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
-    addons
-        .iter()
-        .find(|addon| addon.manifest.id == addons::LINKED_ITEMS_ADDON_ID)
+    offered_addon(addons, addons::LINKED_ITEMS_ADDON_ID)
 }
 
 /// What the right panel asks of the shell.
@@ -1543,20 +1571,28 @@ impl RightPanel {
             project_id: self.project_id.clone(),
             workspace_root: self.workspace_root.clone(),
             settings: None,
+            mcp: self.web_panel_mcp_scope(),
         }
+    }
+
+    /// The shown owner's MCP scope, the same for every bridged panel.
+    #[cfg(feature = "panel-mcp")]
+    fn web_panel_mcp_scope(&self) -> web_panel::WebPanelMcpScope {
+        let local_project = matches!(self.mcp_editor_scope, McpEditorScope::Project(_))
+            && self.linked_environment.is_none();
+        web_panel::WebPanelMcpScope {
+            project_key: self.mcp_project_key.clone(),
+            workspace_root: self.workspace_root.clone().filter(|_| local_project),
+        }
+    }
+
+    #[cfg(not(feature = "panel-mcp"))]
+    fn web_panel_mcp_scope(&self) -> web_panel::WebPanelMcpScope {
+        web_panel::WebPanelMcpScope::default()
     }
 
     fn web_panel_context_for_addon(&self, id: &str) -> web_panel::WebPanelContext {
         let mut context = self.web_panel_context();
-        #[cfg(feature = "panel-mcp")]
-        if id == addons::MCP_ADDON_ID {
-            context.project_id = self.mcp_project_key.clone();
-            if !matches!(self.mcp_editor_scope, McpEditorScope::Project(_))
-                || self.linked_environment.is_some()
-            {
-                context.workspace_root = None;
-            }
-        }
         context.settings =
             addons::find_addon(id, &self.addons).and_then(|a| a.manifest.settings.clone());
         context
@@ -1710,7 +1746,11 @@ impl RightPanel {
         if let Some(host) = self.addon_hosts.get(id) {
             return Some(host.clone());
         }
-        let addon = self.addons.iter().find(|a| a.manifest.id == id)?.clone();
+        let addon = self
+            .addons
+            .iter()
+            .find(|a| a.manifest.id == id && a.placeholder.is_none())?
+            .clone();
         let tokens = self.tokens.clone();
         let context = self.web_panel_context_for_addon(id);
         let config = web_panel::WebPanelConfig::for_addon(&addon);
@@ -1934,7 +1974,16 @@ impl RightPanel {
         let shown = self.owner.as_ref() == Some(owner);
         let config = match tab {
             RightPanelTab::Addon(id) => {
-                let missing = || format!("Add-on panel '{id}' is not installed.");
+                let unavailable = self
+                    .addons
+                    .iter()
+                    .find(|a| a.manifest.id == *id)
+                    .and_then(addons::PanelAddon::unavailable_reason);
+                let missing = || {
+                    unavailable
+                        .clone()
+                        .unwrap_or_else(|| format!("Add-on panel '{id}' is not installed."))
+                };
                 if shown {
                     return self.ensure_addon_host(id, window, cx).ok_or_else(missing);
                 }
@@ -1943,13 +1992,17 @@ impl RightPanel {
                     .iter()
                     .find(|a| a.manifest.id == *id)
                     .ok_or_else(missing)?;
+                if let Some(reason) = addon.unavailable_reason() {
+                    return Err(reason);
+                }
                 web_panel::WebPanelConfig::for_addon(addon)
             }
             _ => return Err("Expected a web-based panel.".into()),
         };
         #[cfg(feature = "panel-mcp")]
         let scope = context
-            .project_id
+            .mcp
+            .project_key
             .clone()
             .map_or(McpEditorScope::General, McpEditorScope::Project);
         let host = if let Some(host) = self
@@ -1996,12 +2049,12 @@ impl RightPanel {
             }
             host
         };
+        // Every bridged host takes its MCP scope from its owner, whatever its panel id. The
+        // owner's local folder is already filtered out of `context.mcp` for a linked owner.
         #[cfg(feature = "panel-mcp")]
-        if matches!(tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID) {
-            host.update(cx, |host, _| {
-                host.bind_mcp_editor(&scope, false, Some(&owner.environment))
-            });
-        }
+        host.update(cx, |host, _| {
+            host.bind_mcp_editor(&scope, false, Some(&owner.environment))
+        });
         host.update(cx, |page, _| page.last_used = std::time::Instant::now());
         // The caller starts its tool or preview operation in this same update.
         let panel = cx.weak_entity();
@@ -3366,10 +3419,10 @@ impl Render for RightPanel {
             RightPanelTab::Api => {
                 match self.ensure_addon_host(addons::API_CLIENT_ADDON_ID, window, cx) {
                     Some(host) => host.into_any_element(),
-                    None => {
-                        chrome::empty_state(&self.tokens, "The API panel add-on is not installed.")
-                            .into_any_element()
-                    }
+                    None => self.missing_addon_state(
+                        addons::API_CLIENT_ADDON_ID,
+                        "The API panel add-on is not installed.",
+                    ),
                 }
             }
             #[cfg(feature = "panel-database")]
@@ -3382,8 +3435,10 @@ impl Render for RightPanel {
             .into_any_element(),
             RightPanelTab::Mcp => match self.ensure_addon_host(addons::MCP_ADDON_ID, window, cx) {
                 Some(host) => host.into_any_element(),
-                None => chrome::empty_state(&self.tokens, "The MCP panel add-on is not installed.")
-                    .into_any_element(),
+                None => self.missing_addon_state(
+                    addons::MCP_ADDON_ID,
+                    "The MCP panel add-on is not installed.",
+                ),
             },
             RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
             RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
@@ -3391,11 +3446,10 @@ impl Render for RightPanel {
             RightPanelTab::LinkedItems => {
                 match self.ensure_addon_host(addons::LINKED_ITEMS_ADDON_ID, window, cx) {
                     Some(host) => host.into_any_element(),
-                    None => chrome::empty_state(
-                        &self.tokens,
+                    None => self.missing_addon_state(
+                        addons::LINKED_ITEMS_ADDON_ID,
                         "The Linked items panel add-on is not installed.",
-                    )
-                    .into_any_element(),
+                    ),
                 }
             }
             RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
@@ -3408,11 +3462,10 @@ impl Render for RightPanel {
                 } else {
                     match self.ensure_addon_host(&id, window, cx) {
                         Some(host) => host.into_any_element(),
-                        None => chrome::empty_state(
-                            &self.tokens,
+                        None => self.missing_addon_state(
+                            &id,
                             format!("Add-on panel \"{id}\" is not installed."),
-                        )
-                        .into_any_element(),
+                        ),
                     }
                 }
             }
@@ -3468,7 +3521,7 @@ impl RightPanel {
                 || matches!(&self.tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID))
                 && matches!(
                     addons::current_mcp_addon_route(&self.addons),
-                    addons::McpAddonRoute::Official(_)
+                    addons::McpAddonRoute::Ready(_)
                 );
             if !is_mcp_surface {
                 return None;
@@ -3607,7 +3660,7 @@ impl RightPanel {
     }
 }
 
-/// Handles trusted bundled web-panel host actions.
+/// Handles host actions from bridged web panels, whatever their panel id.
 impl RightPanel {
     fn handle_web_panel_host_action(
         &mut self,
@@ -3779,8 +3832,10 @@ impl RightPanel {
                 }
                 host.into_any_element()
             }
-            None => chrome::empty_state(&self.tokens, "The Tasks panel add-on is not installed.")
-                .into_any_element(),
+            None => self.missing_addon_state(
+                addons::TASKS_ADDON_ID,
+                "The Tasks panel add-on is not installed.",
+            ),
         }
     }
 
@@ -3798,16 +3853,50 @@ impl RightPanel {
                 self.flush_pending_pr_command(&host, cx);
                 host.into_any_element()
             }
-            None => chrome::empty_state(
-                &self.tokens,
+            None => self.missing_addon_state(
+                addons::PULL_REQUEST_ADDON_ID,
                 if inbox {
                     "The Pull requests panel add-on is not installed."
                 } else {
                     "The Pull request panel add-on is not installed."
                 },
-            )
-            .into_any_element(),
+            ),
         }
+    }
+
+    /// What a web panel's place shows without a page: why the profile left it without one
+    /// (not loaded yet, a configuration error, turned off), else `missing`.
+    fn missing_addon_state(
+        &self,
+        id: &str,
+        missing: impl Into<gpui_kit::SharedString>,
+    ) -> AnyElement {
+        let reason = self
+            .addons
+            .iter()
+            .find(|addon| addon.manifest.id == id)
+            .and_then(addons::PanelAddon::unavailable_reason);
+        let message: gpui_kit::SharedString = match reason {
+            Some(reason) => reason.into(),
+            None => missing.into(),
+        };
+        div()
+            .id(gpui_kit::SharedString::from(format!(
+                "panel.unavailable.{id}"
+            )))
+            .a11y_group(format!("panel.unavailable.{id}"), message.clone())
+            .size_full()
+            .child(chrome::empty_state(&self.tokens, message))
+            .into_any_element()
+    }
+
+    /// The message a web panel's place shows instead of a page, if any.
+    #[cfg(test)]
+    pub(crate) fn addon_unavailable_for_test(&self, id: &str) -> Option<String> {
+        self.addons
+            .iter()
+            .find(|addon| addon.manifest.id == id)
+            .and_then(addons::PanelAddon::unavailable_reason)
     }
 }
 
@@ -3892,20 +3981,16 @@ mod right_panel_bridge_tests {
 
         let temp = tempfile::TempDir::new().expect("tempdir");
         let bundled = temp.path().join("bundled");
-        let pr_dir = bundled.join(web_host_bridge::PULL_REQUEST_ADDON_ID);
+        let pr_dir = bundled.join(addons::PULL_REQUEST_ADDON_ID);
         std::fs::create_dir_all(pr_dir.join("dist")).expect("mkdir");
         std::fs::write(pr_dir.join("dist/index.html"), "<!doctype html>").expect("write html");
         std::fs::write(
             pr_dir.join("conn-panel.json"),
             json!({
-                "id": web_host_bridge::PULL_REQUEST_ADDON_ID,
+                "id": addons::PULL_REQUEST_ADDON_ID,
                 "name": "Pull request",
                 "entry": "dist/index.html",
-                "capabilities": [
-                    web_host_bridge::CAPABILITY_CONN_RPC_PULL_REQUESTS,
-                    web_host_bridge::CAPABILITY_CONN_EVENTS_PULL_REQUESTS,
-                    web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS
-                ]
+                "capabilities": ["api.send"]
             })
             .to_string(),
         )
@@ -3930,7 +4015,7 @@ mod right_panel_bridge_tests {
 
         let owner_a = PanelOwner::new("env-a", "thread-a");
         let owner_b = PanelOwner::new("env-b", "thread-b");
-        let addon_id = web_host_bridge::PULL_REQUEST_ADDON_ID;
+        let addon_id = addons::PULL_REQUEST_ADDON_ID;
         let prompts_received = Arc::new(AtomicUsize::new(0));
         let prompts_clone = Arc::clone(&prompts_received);
 

@@ -64,8 +64,43 @@ impl ChatView {
 
     /// Scrolls the timeline by `delta` pixels (negative scrolls up, toward older messages).
     pub(crate) fn scroll_timeline_by_for_test(&mut self, delta: f32, cx: &mut Context<'_, Self>) {
+        *self.pending_anchor.get_mut() = None;
         self.list_state.scroll_by(gpui_kit::px(delta));
         cx.notify();
+    }
+
+    /// Current logical scroll top of the timeline list.
+    pub(crate) fn scroll_top_for_test(&self) -> gpui_kit::ListOffset {
+        self.list_state.logical_scroll_top()
+    }
+
+    /// Directly positions the timeline list (for deterministic anchor/prefetch tests).
+    pub(crate) fn set_scroll_top_for_test(
+        &mut self,
+        offset: gpui_kit::ListOffset,
+        cx: &mut Context<'_, Self>,
+    ) {
+        *self.pending_anchor.get_mut() = None;
+        self.list_state.scroll_to(offset);
+        cx.notify();
+    }
+
+    /// Measured window bounds of the virtual item owning `entry_id`, if painted.
+    pub(crate) fn entry_bounds_for_test(
+        &self,
+        entry_id: &str,
+    ) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+        let row = self
+            .cache
+            .rows()
+            .iter()
+            .position(|row| row.entry.id() == entry_id)?;
+        let ix = self
+            .cache
+            .items()
+            .iter()
+            .position(|item| item.rows().is_some_and(|range| range.contains(&row)))?;
+        self.list_state.bounds_for_item(ix)
     }
 
     /// The timeline's scroll offset: zero at the top of its content, more negative further down.
@@ -94,6 +129,38 @@ impl ChatView {
     /// The driver the subagent card `id` shows its child running, as the last chat sync set it.
     pub(crate) fn subagent_driver_for_test(&self, id: &str) -> Option<String> {
         self.subagent_children.get(id)?.driver.clone()
+    }
+
+    /// Whether pending question card `entry_id` is currently locked awaiting confirmation.
+    pub(crate) fn user_input_responding_for_test(&self, entry_id: &str) -> Option<bool> {
+        self.user_input_cards
+            .get(entry_id)
+            .map(|state| state.responding)
+    }
+
+    /// The error shown on pending question card `entry_id`, if any.
+    pub(crate) fn user_input_error_for_test(&self, entry_id: &str) -> Option<String> {
+        self.user_input_cards
+            .get(entry_id)
+            .and_then(|state| state.error.clone())
+    }
+
+    /// Triggers Skip (`thread.user-input.dismiss`) on pending question card `entry_id`.
+    pub(crate) fn dismiss_user_input_for_test(
+        &mut self,
+        entry_id: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.dismiss_user_input(entry_id, cx);
+    }
+
+    /// Submits a synthetic text answer to the active pending question card.
+    pub(crate) fn answer_pending_question_for_test(
+        &mut self,
+        text: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.answer_pending_question(text, cx);
     }
 }
 

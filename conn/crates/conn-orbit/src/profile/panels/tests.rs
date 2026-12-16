@@ -567,3 +567,73 @@ fn registered_origins_come_from_url_and_dev_url_never_from_a_preview_route() {
     let elsewhere = crate::panels::panel_url_origin(&routes["both"]).unwrap();
     assert!(!origins["both"].contains(&elsewhere));
 }
+
+#[test]
+fn webmcp_on_a_row_reaches_the_descriptor_through_the_shared_decoder() {
+    let wire = json!({"schema":2,"items":[
+        {"id":"tasks-addon","driver":"orbit","url":"https://tasks.test","webmcp":true},
+        {"id":"plain","driver":"orbit","url":"https://plain.test"},
+        {"id":"not-bool","driver":"orbit","url":"https://odd.test","webmcp":"yes"}
+    ]});
+    let section = parse_profile_panels(&wire).unwrap();
+    let descriptors = section.orbit_descriptors();
+    let flags: Vec<_> = descriptors
+        .iter()
+        .map(|d| (d.id.as_str(), d.webmcp))
+        .collect();
+    assert_eq!(
+        flags,
+        [("tasks-addon", true), ("plain", false), ("not-bool", false)]
+    );
+    // The camelCase wire shape carries it only when set.
+    assert_eq!(panel_to_wire(&descriptors[0])["webmcp"], json!(true));
+    assert!(panel_to_wire(&descriptors[1]).get("webmcp").is_none());
+    // A Gateway `/panels` row decodes the same way.
+    assert!(
+        decode_panel(&json!({"id":"g","name":"G","url":"https://g.test","webmcp":true}))
+            .unwrap()
+            .webmcp
+    );
+}
+
+#[test]
+fn webmcp_survives_property_edits_of_its_row() {
+    let wire = json!({"schema":2,"items":[
+        {"id":"tasks-addon","driver":"orbit","url":"https://tasks.test","webmcp":true}
+    ]});
+    let mut section = parse_profile_panels(&wire).unwrap();
+    for edit in [
+        ProfilePanelEdit::PreviewUrl(Some("https://feat.tasks.test".into())),
+        ProfilePanelEdit::Name(Some("Tasks".into())),
+        ProfilePanelEdit::Tools(vec![json!({"name":"open_task"})]),
+        ProfilePanelEdit::PreviewUrl(None),
+    ] {
+        section.edit("tasks-addon", &edit).unwrap();
+        let encoded = profile_panels_to_wire(&section).unwrap();
+        let reparsed = ProfilePanelsSection::from_json(encoded.get()).unwrap();
+        assert!(reparsed.orbit_descriptors()[0].webmcp, "{edit:?}");
+    }
+}
+
+#[tokio::test]
+async fn upserting_a_descriptor_writes_and_keeps_webmcp() {
+    let store = Gateway::new();
+    store.0.lock().unwrap().section = r#"{"schema":2,"items":[]}"#.into();
+    let client = OrbitProfileClient::new(store.clone());
+    let mut panel = decode_panel(
+        &json!({"id":"tasks-addon","name":"Tasks","url":"https://tasks.test","webmcp":true}),
+    )
+    .unwrap();
+    let saved = client.upsert_profile_panel(7, panel.clone()).await.unwrap();
+    assert_eq!(saved.document["panels"]["items"][0]["webmcp"], json!(true));
+    // A later edit of another field leaves the flag in place.
+    panel.name = "Board".into();
+    let saved = client.upsert_profile_panel(7, panel.clone()).await.unwrap();
+    let descriptors = saved.profile_panels().unwrap().unwrap().orbit_descriptors();
+    assert_eq!(descriptors, [panel.clone()]);
+    assert!(descriptors[0].webmcp);
+    // Turning it off removes the key.
+    panel.webmcp = false;
+    let saved = client.upsert_profile_panel(7, panel).await.unwrap();
+    assert!(saved.document["panels"]["items"][0].get("webmcp").is_none());
+}

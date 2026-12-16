@@ -995,6 +995,50 @@ pub struct RemoteChildWork {
     pub thread_id: String,
 }
 
+/// Live subagent records stored for `env`, excluding runs that were rolled back.
+/// Uses `rows_control_live` so startup seeds only currently live subagents without loading
+/// transcripts.
+pub(crate) async fn read_live_subagents(
+    pool: &SqlitePool,
+    env: &str,
+) -> Result<HashMap<String, HashMap<String, conn_state::SubagentRecord>>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT s.thread, s.body
+         FROM rows AS s INDEXED BY rows_control_live
+         WHERE s.env = ?
+           AND s.ord IS NULL
+           AND s.live = 1
+           AND s.kind = 'subagents'
+           AND NOT EXISTS (
+             SELECT 1 FROM rows r
+             WHERE r.env = s.env
+               AND r.thread = s.thread
+               AND r.kind = 'runs'
+               AND r.id = s.run
+               AND json_extract(r.body, '$.status') = 'rolled_back'
+           )",
+    )
+    .bind(env)
+    .fetch_all(pool)
+    .await?;
+    let mut out: HashMap<String, HashMap<String, conn_state::SubagentRecord>> = HashMap::new();
+    for row in rows {
+        let thread: String = row.get(0);
+        let body: String = row.get(1);
+        let Ok(subagent) = serde_json::from_str::<conn_contract::OrchestrationV2Subagent>(&body)
+        else {
+            continue;
+        };
+        let record = conn_state::SubagentRecord::from_subagent(&subagent);
+        if record.live() {
+            out.entry(thread)
+                .or_default()
+                .insert(record.id.clone(), record);
+        }
+    }
+    Ok(out)
+}
+
 /// The remote subagents still at work that the device holds, for every environment it stored
 /// threads of: a parent whose own machine sleeps (its engine stopped) still counts. The rows
 /// persist, so this answers across a relaunch and while the child's machine is not connected.

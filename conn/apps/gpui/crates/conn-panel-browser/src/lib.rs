@@ -7,6 +7,8 @@ mod address;
 pub mod annotator_surfaces;
 #[cfg(feature = "panel-api")]
 pub mod api_send_guard;
+#[cfg(all(test, feature = "panel-api", feature = "panel-mcp"))]
+mod bridge_switch_tests;
 pub mod browser;
 mod browser_context_menu;
 pub mod browser_inline_logins;

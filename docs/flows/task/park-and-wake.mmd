@@ -68,6 +68,7 @@ sequenceDiagram
     %%> What it does:
     %%> - every step that talks to the task instance asks one helper first: each agent turn (a fix-up round from trusted feedback, a merge round, a correction from `task:request-changes`, a turn resent by `task:start`), a merge round's fetch of the base, the Project check, and the export that starts a publication or republication, also the one `task:complete` runs for a held approval today
     %%> - nothing waits for a wake while it holds the task lock or the task instance: the step only reads the task instance's facts under the task lock, and a step that needs a wake records that and returns, so its caller lets go of the task lock at once
+    %%> - a turn the review round guard holds (`review_limit`) is no step yet: no dispatch, wake end or Gateway start sends it or wakes the task instance for it; `task:start` releases the one round first, then wakes the task instance if it sleeps, and the wake's end sends that turn
     %%> - opening a parked task in Station does not wake it: `task:show` reports the power without waking
     G->>D: Read the task instance's facts<br/>awake · asleep · held by an Operation · no lock taken
     alt task instance awake and no Operation holds it

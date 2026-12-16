@@ -555,7 +555,7 @@ impl ConnApp {
         if !shown && canonical_id == crate::panels::addons::MCP_ADDON_ID {
             use crate::panels::addons::{McpAddonRoute, current_mcp_addon_route};
             match current_mcp_addon_route(&self.panel_addons) {
-                McpAddonRoute::Official(_) => {}
+                McpAddonRoute::Ready(_) => {}
                 McpAddonRoute::Ineligible(error) => return Err(error),
                 McpAddonRoute::Absent => {
                     return Err(format!(
@@ -597,7 +597,7 @@ impl ConnApp {
             if canonical_id == crate::panels::addons::MCP_ADDON_ID
                 && matches!(
                     crate::panels::addons::current_mcp_addon_route(&self.panel_addons),
-                    crate::panels::addons::McpAddonRoute::Official(_)
+                    crate::panels::addons::McpAddonRoute::Ready(_)
                 )
                 && let Err(error) = conn_mcp_client::disk::verify_store_readable()
             {
@@ -778,7 +778,7 @@ impl ConnApp {
                 let is_shown = app.thread_panels.owner() == Some(&owner);
                 let target = app.owner_panel_target(&owner, MCP_ADDON_ID)?;
                 let addon = match current_mcp_addon_route(&app.panel_addons) {
-                    McpAddonRoute::Official(addon) => addon.clone(),
+                    McpAddonRoute::Ready(addon) => addon.clone(),
                     McpAddonRoute::Ineligible(error) => return Err(error),
                     McpAddonRoute::Absent => {
                         return Err(format!("Add-on panel '{MCP_ADDON_ID}' is not installed."));
@@ -991,21 +991,16 @@ impl ConnApp {
                 project_root.as_deref(),
             );
         let project_id = Some(thread.project_id.clone());
-        #[cfg(feature = "panel-mcp")]
-        let project_id = if addon_id == crate::panels::addons::MCP_ADDON_ID {
-            (!thread.project_id.trim().is_empty())
-                .then(|| format!("{}:{}", owner.environment, thread.project_id))
-        } else {
-            project_id
-        };
         // Match the foreground panel context: remote roots are valid metadata for web
-        // panels. Only MCP's local editor must omit a linked or non-project workspace.
+        // panels. Only the MCP scope omits a linked or non-project workspace.
         let workspace_root = thread.worktree_path.clone().or(project_root);
-        #[cfg(feature = "panel-mcp")]
-        let workspace_root = if addon_id == crate::panels::addons::MCP_ADDON_ID {
-            workspace_root.filter(|_| has_project && linked_env.is_none())
-        } else {
-            workspace_root
+        // Every bridged host takes this MCP scope from its owner, whatever its panel id.
+        let mcp = crate::panels::web_panel::WebPanelMcpScope {
+            project_key: (!thread.project_id.trim().is_empty())
+                .then(|| format!("{}:{}", owner.environment, thread.project_id)),
+            workspace_root: workspace_root
+                .clone()
+                .filter(|_| has_project && linked_env.is_none()),
         };
         Ok(OwnerPanelTarget {
             context: crate::panels::web_panel::WebPanelContext {
@@ -1021,6 +1016,7 @@ impl ConnApp {
                 workspace_root,
                 settings: crate::panels::addons::find_addon(addon_id, &self.panel_addons)
                     .and_then(|a| a.manifest.settings.clone()),
+                mcp,
             },
             has_project,
         })
@@ -1048,6 +1044,9 @@ impl ConnApp {
         let Some(addon) = addon else {
             return Err(format!("Add-on panel '{addon_id}' is not installed."));
         };
+        if let Some(reason) = addon.unavailable_reason() {
+            return Err(reason);
+        }
 
         if addon.manifest.needs_project && !has_project {
             return Err(format!(
@@ -1081,7 +1080,8 @@ pub(super) struct OwnerPanelTarget {
 impl OwnerPanelTarget {
     fn storage_project_key(&self) -> &str {
         self.context
-            .project_id
+            .mcp
+            .project_key
             .as_deref()
             .unwrap_or(conn_mcp_client::bridge::DEFAULT_PROJECT_KEY)
     }
