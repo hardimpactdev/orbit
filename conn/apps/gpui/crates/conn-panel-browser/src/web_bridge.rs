@@ -34,12 +34,8 @@ const MAX_STATIC_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Timeout for reading headers or body bytes from a local panel client.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Capability required to call `POST /api/send` for arbitrary URLs (loopback panels only).
+/// Single generic bridge capability allowing a panel to relay HTTP requests via `POST /api/send`.
 pub const CAPABILITY_API_SEND: &str = "api.send";
-
-/// Scoped capability allowing trusted Orbit-hosted panels (`https://*.orbit` / `https://*.test`)
-/// to call `POST /api/send` strictly for `https://gateway.orbit/api/v1/*` requests.
-pub const CAPABILITY_ORBIT_GATEWAY: &str = "orbit.gateway";
 
 /// Static directory registration for one web-panel add-on.
 #[derive(Clone, Debug)]
@@ -194,7 +190,7 @@ impl WebBridge {
         #[cfg(feature = "panel-mcp")]
         let mcp_for_drop = mcp.clone();
         #[cfg(feature = "panel-api")]
-        let nodes = (config.orbit_panel && config.capabilities.contains(CAPABILITY_ORBIT_GATEWAY))
+        let nodes = (config.orbit_panel && config.capabilities.contains(CAPABILITY_API_SEND))
             .then(super::nodes_relay::Relay::default);
         let own_origin = format!("http://127.0.0.1:{port}");
         let host = config
@@ -437,70 +433,44 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Returns `true` only when `raw` targets the Orbit Gateway API (`https://gateway.orbit/api/v1/...`)
-/// with no embedded credentials or non-default port.
-#[cfg(any(test, feature = "test-support", feature = "panel-api"))]
-pub fn is_allowed_orbit_gateway_url(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw.trim()) else {
-        return false;
-    };
-    if parsed.scheme() != "https" {
-        return false;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
-        return false;
-    }
-    if !parsed
-        .host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case("gateway.orbit"))
-    {
-        return false;
-    }
-    // The parser already resolves some dot segments, so check the path as written too.
-    let after_scheme = raw.trim().split_once("://").map_or("", |(_, rest)| rest);
-    let raw_path = after_scheme
-        .find(['/', '\\'])
-        .map_or("", |start| &after_scheme[start..]);
-    let raw_path = raw_path.split(['?', '#']).next().unwrap_or("");
-    parsed.path().starts_with("/api/v1/")
-        && !has_unsafe_path_segment(parsed.path())
-        && !has_unsafe_path_segment(raw_path)
-}
-
-/// True when a path segment percent-decodes to `.` or `..`, holds `/` or `\`, or fails to
-/// decode. Orbit's Caddy decodes and resolves these before routing. Mirrors
-/// `conn_orbit::gateway::has_unsafe_segment`, which conn-app does not depend on.
-#[cfg(any(test, feature = "test-support", feature = "panel-api"))]
-fn has_unsafe_path_segment(path: &str) -> bool {
-    path.split('/')
-        .any(|segment| match percent_decode_segment(segment) {
-            None => true,
-            Some(decoded) => {
-                decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\')
-            }
+/// Returns `true` when `raw` targets the Orbit Gateway host (`gateway.orbit`).
+#[cfg(feature = "panel-api")]
+fn targets_orbit_gateway_host(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).ok().is_some_and(|parsed| {
+        parsed.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case("gateway.orbit")
         })
+    })
 }
 
-#[cfg(any(test, feature = "test-support", feature = "panel-api"))]
-fn percent_decode_segment(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
+/// Redirect policy for a relayed `POST /api/send` request.
+#[cfg(feature = "panel-api")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApiSendRedirectPolicy {
+    Follow,
+    NoFollow,
+}
+
+/// Prepares a relayed `POST /api/send` request for execution and selects its redirect policy.
+///
+/// Requests targeting `gateway.orbit` strip caller routing headers and never follow redirects so
+/// callers (such as Tasks) observe Gateway `3xx` responses directly. All other targets keep
+/// following redirects.
+#[cfg(feature = "panel-api")]
+fn prepare_api_send_request(
+    api_request: &mut conn_api_client::ApiRequest,
+) -> ApiSendRedirectPolicy {
+    if targets_orbit_gateway_host(&api_request.url) {
+        strip_orbit_gateway_routing_headers(&mut api_request.headers);
+        ApiSendRedirectPolicy::NoFollow
+    } else {
+        ApiSendRedirectPolicy::Follow
     }
-    String::from_utf8(out).ok()
 }
 
-/// Drops caller headers that could change where a scoped `orbit.gateway` request is routed or
-/// what it claims to come from, so `Host` always comes from the validated URL.
+/// Drops caller headers that could change where a relayed `gateway.orbit` request is routed or
+/// what it claims to come from, so `Host` always comes from the request URL.
 #[cfg(feature = "panel-api")]
 fn strip_orbit_gateway_routing_headers(headers: &mut Vec<conn_api_client::ApiHeader>) {
     headers.retain(|header| {
@@ -1175,9 +1145,7 @@ async fn handle_connection(
             )
         }
         ("POST", "/api/send") => {
-            let has_api_send = state.capabilities.contains(CAPABILITY_API_SEND);
-            let has_orbit_gateway = state.capabilities.contains(CAPABILITY_ORBIT_GATEWAY);
-            if !has_api_send && !has_orbit_gateway {
+            if !state.capabilities.contains(CAPABILITY_API_SEND) {
                 build_http_response(
                     403,
                     "Forbidden",
@@ -1215,63 +1183,39 @@ async fn handle_connection(
                                     &json_error_body(&format!("Invalid request payload: {err}")),
                                 ),
                                 Ok(mut api_request) => {
-                                    if !has_api_send && has_orbit_gateway {
-                                        if !is_allowed_orbit_gateway_url(&api_request.url) {
-                                            build_http_response(
-                                                403,
-                                                "Forbidden",
-                                                Some("application/json; charset=utf-8"),
-                                                &cors,
-                                                &json_error_body(
-                                                    "Target URL is outside the orbit.gateway capability (only https://gateway.orbit/api/v1/* is permitted)",
-                                                ),
-                                            )
-                                        } else {
-                                            strip_orbit_gateway_routing_headers(
-                                                &mut api_request.headers,
-                                            );
-                                            let api_response =
+                                    let api_response =
+                                        match prepare_api_send_request(&mut api_request) {
+                                            ApiSendRedirectPolicy::NoFollow => {
                                                 conn_api_client::send_without_redirects(
                                                     &api_request,
                                                 )
-                                                .await;
-                                            let body = serde_json::to_vec(&api_response)
-                                                .unwrap_or_else(|_| {
-                                                    json_error_body("Failed to serialize response")
-                                                });
-                                            build_http_response(
-                                                200,
-                                                "OK",
-                                                Some("application/json; charset=utf-8"),
-                                                &cors,
-                                                &body,
-                                            )
-                                        }
-                                    } else {
-                                        let api_response =
-                                            conn_api_client::send(&api_request).await;
-                                        if let Some(access) = &state.requests
-                                            && origin_ref.is_none_or(|o| o == access.origin)
-                                            && let Some(tx) = &state.api_response_tx
-                                        {
-                                            let _ = tx.try_send((
-                                                api_request.method.clone(),
-                                                api_request.url.clone(),
-                                                api_response.clone(),
-                                            ));
-                                        }
-                                        let body = serde_json::to_vec(&api_response)
-                                            .unwrap_or_else(|_| {
-                                                json_error_body("Failed to serialize response")
-                                            });
-                                        build_http_response(
-                                            200,
-                                            "OK",
-                                            Some("application/json; charset=utf-8"),
-                                            &cors,
-                                            &body,
-                                        )
+                                                .await
+                                            }
+                                            ApiSendRedirectPolicy::Follow => {
+                                                conn_api_client::send(&api_request).await
+                                            }
+                                        };
+                                    if let Some(access) = &state.requests
+                                        && origin_ref.is_none_or(|o| o == access.origin)
+                                        && let Some(tx) = &state.api_response_tx
+                                    {
+                                        let _ = tx.try_send((
+                                            api_request.method.clone(),
+                                            api_request.url.clone(),
+                                            api_response.clone(),
+                                        ));
                                     }
+                                    let body =
+                                        serde_json::to_vec(&api_response).unwrap_or_else(|_| {
+                                            json_error_body("Failed to serialize response")
+                                        });
+                                    build_http_response(
+                                        200,
+                                        "OK",
+                                        Some("application/json; charset=utf-8"),
+                                        &cors,
+                                        &body,
+                                    )
                                 }
                             }
                         }
@@ -1702,57 +1646,98 @@ mod tests {
         assert_eq!(names, ["Accept", "X-Request-Id"]);
     }
 
+    #[cfg(feature = "panel-api")]
     #[test]
-    fn orbit_gateway_url_policy_allows_only_gateway_api_v1() {
-        assert!(is_allowed_orbit_gateway_url(
-            "https://gateway.orbit/api/v1/nodes"
-        ));
-        assert!(is_allowed_orbit_gateway_url(
-            "https://gateway.orbit/api/v1/processes/12/logs?lines=100"
-        ));
-        assert!(is_allowed_orbit_gateway_url(
-            "https://GATEWAY.ORBIT/api/v1/broadcasting/auth"
-        ));
-        assert!(is_allowed_orbit_gateway_url(
-            "https://gateway.orbit/api/v1/nodes?x=1"
-        ));
-        for bypass in [
-            "https://gateway.orbit/api/v1/..%2f..%2fadmin",
-            "https://gateway.orbit/api/v1/..%2F..%2Fadmin",
-            "https://gateway.orbit/api/v1/%2e%2e/x",
-            "https://gateway.orbit/api/v1/%2E%2e/x",
-            "https://gateway.orbit/api/v1/.%2e/x",
-            "https://gateway.orbit/api/v1/%2e/x",
-            "https://gateway.orbit/api/v1/..%5c",
-            "https://gateway.orbit/api/v1/..%5Cadmin",
-            "https://gateway.orbit/api/v1/nodes%2f..%2f..%2fadmin",
-            "https://gateway.orbit/api/v1/bad%zz",
+    fn targets_orbit_gateway_host_matches_only_gateway_orbit() {
+        assert!(
+            targets_orbit_gateway_host("https://gateway.orbit/api/v1/nodes"),
+            "canonical gateway.orbit host matches"
+        );
+        assert!(
+            targets_orbit_gateway_host("https://GATEWAY.ORBIT/api/v1/tasks"),
+            "uppercase gateway.orbit host matches"
+        );
+        assert!(
+            targets_orbit_gateway_host("https://gateway.orbit./api/v1/nodes"),
+            "trailing-dot gateway.orbit FQDN matches"
+        );
+        assert!(
+            !targets_orbit_gateway_host("https://metrics.orbit/api/datasources"),
+            "other .orbit services do not match"
+        );
+        assert!(
+            !targets_orbit_gateway_host("https://evil.gateway.orbit/api/v1/nodes"),
+            "subdomains of gateway.orbit do not match"
+        );
+        assert!(
+            !targets_orbit_gateway_host("https://example.com/api/v1/nodes"),
+            "external hosts do not match"
+        );
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn prepare_api_send_request_disables_redirects_and_strips_headers_only_for_gateway() {
+        use conn_api_client::{ApiHeader, ApiRequest};
+
+        let sample_headers = || {
+            vec![
+                ApiHeader::new("Accept", "application/json"),
+                ApiHeader::new("Host", "evil.example"),
+                ApiHeader::new("Origin", "https://orbit-panel.test"),
+                ApiHeader::new("X-Forwarded-For", "10.0.0.1"),
+            ]
+        };
+
+        for url in [
+            "https://gateway.orbit/api/v1/tasks",
+            "https://GATEWAY.ORBIT/api/v1/nodes",
+            "https://gateway.orbit./api/v1/nodes",
         ] {
-            assert!(!is_allowed_orbit_gateway_url(bypass), "{bypass}");
+            let mut req = ApiRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: sample_headers(),
+                body: None,
+                timeout_ms: None,
+            };
+            assert_eq!(
+                prepare_api_send_request(&mut req),
+                ApiSendRedirectPolicy::NoFollow,
+                "{url}: gateway.orbit requests must not follow redirects"
+            );
+            let names: Vec<&str> = req.headers.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["Accept"],
+                "{url}: gateway.orbit requests must strip routing headers"
+            );
         }
 
-        assert!(!is_allowed_orbit_gateway_url(
-            "http://gateway.orbit/api/v1/nodes"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://gateway.orbit:8443/api/v1/nodes"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://user:pass@gateway.orbit/api/v1/nodes"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://gateway.orbit/api/v1/../admin"
-        ));
-        assert!(!is_allowed_orbit_gateway_url("https://gateway.orbit/"));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://evil.orbit/api/v1/nodes"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "http://127.0.0.1:3773/health"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://example.com/api/v1/nodes"
-        ));
+        for url in [
+            "https://metrics.orbit/api/datasources",
+            "https://example.com/redirect",
+            "http://127.0.0.1:5181/ping",
+        ] {
+            let mut req = ApiRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: sample_headers(),
+                body: None,
+                timeout_ms: None,
+            };
+            assert_eq!(
+                prepare_api_send_request(&mut req),
+                ApiSendRedirectPolicy::Follow,
+                "{url}: non-gateway targets keep following redirects"
+            );
+            let names: Vec<&str> = req.headers.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["Accept", "Host", "Origin", "X-Forwarded-For"],
+                "{url}: non-gateway targets keep caller headers untouched"
+            );
+        }
     }
 
     #[test]
@@ -2099,7 +2084,7 @@ mod tests {
             let bridge = WebBridge::start_with_config(WebBridgeConfig {
                 orbit_panel: is_orbit,
                 capabilities: if has_grant {
-                    HashSet::from([CAPABILITY_ORBIT_GATEWAY.to_owned()])
+                    HashSet::from([CAPABILITY_API_SEND.to_owned()])
                 } else {
                     HashSet::new()
                 },
@@ -2205,37 +2190,95 @@ mod tests {
 
     #[cfg(feature = "panel-api")]
     #[test]
-    fn orbit_gateway_capability_restricts_targets_and_allows_panel_cors_origin() {
-        let mut capabilities = HashSet::new();
-        capabilities.insert(CAPABILITY_ORBIT_GATEWAY.to_owned());
-        let mut allowed_origins = HashSet::new();
-        allowed_origins.insert("https://orbit-panel.test".to_owned());
+    fn profile_panel_api_send_relays_any_url_from_registered_https_origin() {
+        use crate::addons::{
+            MANIFEST_FILENAME, addon_from_orbit_panel, load_addons, set_test_bundled_panels_dir,
+            set_test_panels_dir,
+        };
+        use crate::web_panel::WebPanelConfig;
+        use conn_desktop::orbit::OrbitPanelDescriptor;
 
-        let bridge = WebBridge::start_with_config(WebBridgeConfig {
-            capabilities,
-            allowed_origins,
-            ..WebBridgeConfig::default()
-        })
-        .expect("start scoped orbit.gateway bridge");
+        let descriptor = OrbitPanelDescriptor {
+            id: "orbit".to_owned(),
+            name: "Orbit".to_owned(),
+            icon: Some("orbit".to_owned()),
+            url: "https://orbit-panel.test".to_owned(),
+            preview_url: None,
+            orbit_project: Some("orbit-panel".to_owned()),
+            needs_project: false,
+            platforms: Vec::new(),
+            // During rollout, rows may declare both `api.send` and the retired `orbit.gateway`.
+            capabilities: vec![CAPABILITY_API_SEND.to_owned(), "orbit.gateway".to_owned()],
+            tools: Vec::new(),
+        };
+        let addon = addon_from_orbit_panel(&descriptor).expect("orbit profile panel");
+        let panel_cfg = WebPanelConfig::for_addon(&addon);
+        let bridge_cfg = panel_cfg.bridge_config();
+        assert_eq!(
+            bridge_cfg.capabilities,
+            HashSet::from([CAPABILITY_API_SEND.to_owned()]),
+            "profile panel keeps api.send and ignores retired orbit.gateway"
+        );
+        assert!(
+            bridge_cfg
+                .allowed_origins
+                .contains("https://orbit-panel.test"),
+            "registered HTTPS origin must be allowed by CORS"
+        );
+        let bridge =
+            WebBridge::start_with_config(bridge_cfg).expect("start profile api.send bridge");
+
+        // Set up bundled Tasks panel synchronously on the test thread so thread-local dir guards
+        // never cross async boundaries.
+        let tasks_temp = TempDir::new().expect("tempdir");
+        let tasks_bridge = {
+            let bundled_dir = tasks_temp.path().join("Conn.app/Contents/Resources/panels");
+            let tasks_dir = bundled_dir.join("tasks-addon");
+            fs::create_dir_all(tasks_dir.join("dist")).expect("tasks dist");
+            fs::write(
+                tasks_dir.join(MANIFEST_FILENAME),
+                include_str!("../../../panels/tasks/conn-panel.json"),
+            )
+            .expect("tasks manifest");
+            fs::write(tasks_dir.join("dist/index.html"), "<!doctype html>").expect("tasks entry");
+            let _bundled_guard = set_test_bundled_panels_dir(Some(bundled_dir));
+            let _user_guard = set_test_panels_dir(tasks_temp.path().join("empty-user"));
+            let addons = load_addons();
+            let tasks_addon = addons
+                .iter()
+                .find(|a| a.manifest.id == "tasks-addon")
+                .expect("bundled tasks addon");
+            let tasks_bridge_cfg = WebPanelConfig::for_addon(tasks_addon).bridge_config();
+            assert!(
+                tasks_bridge_cfg.capabilities.contains(CAPABILITY_API_SEND),
+                "bundled tasks panel must hold api.send"
+            );
+            WebBridge::start_with_config(tasks_bridge_cfg).expect("start tasks bridge")
+        };
 
         let result: Result<(), String> = conn_ui::RT.block_on(async {
             let client = reqwest::Client::new();
             let send_url = format!("{}/api/send", bridge.url());
 
-            // 1. CORS preflight accepts the panel's exact Orbit origin and rejects others.
+            // 1. CORS preflight accepts the panel's registered HTTPS origin and rejects others.
             let ok_preflight = client
                 .request(reqwest::Method::OPTIONS, &send_url)
                 .header("Origin", "https://orbit-panel.test")
                 .send()
                 .await
                 .map_err(|e| format!("ok preflight failed: {e}"))?;
-            assert_eq!(ok_preflight.status().as_u16(), 204);
+            assert_eq!(
+                ok_preflight.status().as_u16(),
+                204,
+                "registered HTTPS origin preflight must succeed"
+            );
             assert_eq!(
                 ok_preflight
                     .headers()
                     .get("access-control-allow-origin")
                     .and_then(|v| v.to_str().ok()),
-                Some("https://orbit-panel.test")
+                Some("https://orbit-panel.test"),
+                "registered HTTPS origin must receive ACAO header"
             );
 
             let bad_preflight = client
@@ -2244,13 +2287,16 @@ mod tests {
                 .send()
                 .await
                 .map_err(|e| format!("bad preflight failed: {e}"))?;
-            assert_eq!(bad_preflight.status().as_u16(), 403);
+            assert_eq!(
+                bad_preflight.status().as_u16(),
+                403,
+                "unregistered origin preflight must be rejected"
+            );
 
-            // 2. Non-gateway target URLs are refused with 403 even with a valid bearer token.
-            for forbidden_url in [
-                "http://127.0.0.1:3773/health",
-                "https://example.com/api/v1/nodes",
-                "https://gateway.orbit/api/v1/../admin",
+            // 2. Relaying to both metrics.orbit and gateway.orbit is permitted (never 403).
+            for target_url in [
+                "https://metrics.orbit/api/datasources",
+                "https://gateway.orbit/api/v1/nodes",
             ] {
                 let res = client
                     .post(&send_url)
@@ -2258,25 +2304,103 @@ mod tests {
                     .header("Origin", "https://orbit-panel.test")
                     .json(&serde_json::json!({
                         "method": "GET",
-                        "url": forbidden_url,
+                        "url": target_url,
                         "headers": [],
-                        "body": null
+                        "body": null,
+                        "timeoutMs": 500
                     }))
                     .send()
                     .await
-                    .map_err(|e| format!("forbidden send failed: {e}"))?;
+                    .map_err(|e| format!("send to {target_url} failed: {e}"))?;
                 assert_eq!(
                     res.status().as_u16(),
+                    200,
+                    "api.send must relay {target_url} without 403"
+                );
+                assert_eq!(
+                    res.headers()
+                        .get("access-control-allow-origin")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("https://orbit-panel.test"),
+                    "relayed response must carry CORS header for registered HTTPS origin"
+                );
+                let _parsed: conn_api_client::ApiResponse = res
+                    .json()
+                    .await
+                    .map_err(|e| format!("decode ApiResponse for {target_url}: {e}"))?;
+            }
+
+            // 3. A profile row declaring nothing or only the retired `orbit.gateway` gets 403.
+            for (label, caps) in [
+                ("empty", Vec::new()),
+                ("retired-only", vec!["orbit.gateway".to_owned()]),
+            ] {
+                let mut denied_desc = descriptor.clone();
+                denied_desc.capabilities = caps.clone();
+                let denied_addon =
+                    addon_from_orbit_panel(&denied_desc).expect("denied profile panel");
+                let denied_cfg = WebPanelConfig::for_addon(&denied_addon);
+                assert!(
+                    !denied_cfg.needs_bridge(),
+                    "{label}: panel without api.send must not need a bridge"
+                );
+                assert!(
+                    denied_cfg.bridge_config().capabilities.is_empty(),
+                    "{label}: panel without api.send must hold zero capabilities"
+                );
+                let denied_bridge = WebBridge::start_with_config(WebBridgeConfig {
+                    capabilities: caps.into_iter().collect(),
+                    allowed_origins: HashSet::from(["https://orbit-panel.test".to_owned()]),
+                    ..WebBridgeConfig::default()
+                })
+                .expect("start denied bridge");
+                let denied_res = client
+                    .post(format!("{}/api/send", denied_bridge.url()))
+                    .header("Authorization", format!("Bearer {}", denied_bridge.token()))
+                    .header("Origin", "https://orbit-panel.test")
+                    .json(&serde_json::json!({
+                        "method": "GET",
+                        "url": "https://gateway.orbit/api/v1/nodes",
+                        "headers": [],
+                        "body": null,
+                        "timeoutMs": 500
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("{label} send failed: {e}"))?;
+                assert_eq!(
+                    denied_res.status().as_u16(),
                     403,
-                    "orbit.gateway must reject {forbidden_url}"
+                    "{label}: /api/send must return 403 without api.send"
                 );
             }
+
+            // 4. Bundled Tasks panel declares `api.send` and still reaches Gateway through /api/send.
+            let tasks_res = client
+                .post(format!("{}/api/send", tasks_bridge.url()))
+                .header("Authorization", format!("Bearer {}", tasks_bridge.token()))
+                .json(&serde_json::json!({
+                    "method": "GET",
+                    "url": "https://gateway.orbit/api/v1/tasks",
+                    "headers": [],
+                    "body": null,
+                    "timeoutMs": 500
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("tasks gateway send failed: {e}"))?;
+            assert_eq!(
+                tasks_res.status().as_u16(),
+                200,
+                "bundled tasks panel must reach https://gateway.orbit/api/v1/tasks without 403"
+            );
+
             Ok(())
         });
 
         assert!(
             result.is_ok(),
-            "orbit.gateway bridge test failed: {result:?}"
+            "profile api.send bridge test failed: {result:?}"
         );
     }
 
