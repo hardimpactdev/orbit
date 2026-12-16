@@ -9,8 +9,8 @@ pub mod ipc;
 mod metrics;
 pub mod nats;
 pub(crate) mod polar_release;
-// Native macOS CI Scale Set runner: compiled on macOS and tested offline, kept disabled with no activation path.
-mod scaleset;
+// Native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
+pub(crate) mod scaleset;
 pub mod sync;
 mod vmpal;
 pub mod wireguard;
@@ -394,6 +394,48 @@ async fn serve(
         .subject_prefix
         .unwrap_or_else(|| DEFAULT_SUBJECT_PREFIX.into());
     let primary_user = enrolled.primary_user;
+    let scaleset_cfg =
+        build_scaleset_config(&node, primary_user.clone(), enrolled.ci_scaleset.as_ref());
+    let scaleset = Arc::new(scaleset::NativeRunner::new(
+        Path::new(&state_dir),
+        scaleset_cfg,
+    ));
+    if scaleset.should_recover_on_startup() {
+        let recover_runner = Arc::clone(&scaleset);
+        match tokio::task::spawn_blocking(move || recover_runner.recover_on_startup()).await {
+            Ok(Ok(report)) => {
+                let snapshot = scaleset.status();
+                let quarantined = snapshot.quarantine_diagnostics();
+                if quarantined.is_empty() {
+                    tracing::info!(
+                        ?report,
+                        free_slots = snapshot.free_count(),
+                        "completed native macOS CI Scale Set startup recovery"
+                    );
+                } else {
+                    tracing::warn!(
+                        ?report,
+                        free_slots = snapshot.free_count(),
+                        quarantined_slots = snapshot.quarantined_count(),
+                        diagnostics = ?quarantined,
+                        "native macOS CI Scale Set startup recovery left slot(s) quarantined; inspect remaining ci-runner processes or reboot and retry"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::error!(
+                    %err,
+                    "native macOS CI Scale Set startup recovery failed; slots remain fail-closed"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    %err,
+                    "native macOS CI Scale Set startup recovery task panicked"
+                );
+            }
+        }
+    }
 
     let seed = credentials::nats_seed(&config::nats_key_path(&state_dir))?;
     let seal = Arc::new(credentials::seal_key(&credentials::seal_key_path(
@@ -502,6 +544,7 @@ async fn serve(
             },
             nats_url.clone(),
         ))),
+        scaleset: Arc::clone(&scaleset),
     });
 
     let mut presence_loop = tokio::spawn({
@@ -689,6 +732,45 @@ async fn serve(
     Ok(())
 }
 
+/// Builds the disabled-by-default [`scaleset::NativeRunnerConfig`] from persisted `config.json`.
+fn build_scaleset_config(
+    node: &str,
+    primary_user: Option<String>,
+    saved: Option<&config::NativeScalesetConfig>,
+) -> scaleset::NativeRunnerConfig {
+    let mut cfg = scaleset::NativeRunnerConfig {
+        node: Some(node.to_owned()),
+        primary_user,
+        ..scaleset::NativeRunnerConfig::default()
+    };
+    if let Some(opt_in) = saved {
+        if opt_in.enabled {
+            cfg.execution = scaleset::NativeExecution::Enabled;
+        }
+        if opt_in.trusted_host {
+            cfg.trust = scaleset::HostTrust::Trusted;
+        }
+        if let Some(path) = opt_in
+            .runner_entrypoint
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            cfg.runner_entrypoint = PathBuf::from(path);
+        }
+        if let Some(path) = opt_in
+            .runner_source_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            cfg.runner_source_dir = PathBuf::from(path);
+        }
+        if let Some(path) = opt_in.jobs_root.as_deref().filter(|s| !s.is_empty()) {
+            cfg.jobs_root = PathBuf::from(path);
+        }
+    }
+    cfg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,6 +860,10 @@ mod tests {
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
             runtime_version: None,
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
+            scaleset: Arc::new(scaleset::NativeRunner::new(
+                Path::new("/tmp/orbit-mac-unused"),
+                scaleset::NativeRunnerConfig::default(),
+            )),
         };
         let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
@@ -845,6 +931,7 @@ mod tests {
             subject_prefix: Some("orbit".into()),
             primary_user: Some("nckrtl".into()),
             auto_maintain: true,
+            ci_scaleset: None,
         };
         config::save(&dir_str, &cfg).unwrap();
         assert_eq!(config::load(&dir_str).unwrap(), cfg);
@@ -1157,6 +1244,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             subject_prefix: Some("orbit".into()),
             primary_user: Some("daemon".into()),
             auto_maintain: false,
+            ci_scaleset: None,
         };
         config::save(&state_dir, &saved).unwrap();
 

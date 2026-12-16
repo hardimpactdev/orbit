@@ -50,6 +50,14 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
             );
             job.into()
         }
+        kinds::CI_SCALESET_MACOS_NATIVE => {
+            let job: orbit_gateway_core::operations::Job = Box::pin(
+                orbit_gateway_projects::github::scaleset::resume_interrupted_macos_assignment(
+                    s, op.id,
+                ),
+            );
+            job.into()
+        }
         kinds::MACOS_POLAR_RELEASE => return crate::gateway_release::polar::resume(state, op),
         _ => return orbit_gateway_instances::operations::resumable(state, op).map(Resumed::from),
     })
@@ -200,6 +208,10 @@ mod resume_tests {
             (
                 kinds::CI_SCALESET_PROOF,
                 json!({"node": "n1", "run_id": "proof-1"}),
+            ),
+            (
+                kinds::CI_SCALESET_MACOS_NATIVE,
+                json!({"node": "nick", "run_id": "nick-1"}),
             ),
         ];
         for (kind, input) in &durable {

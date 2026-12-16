@@ -32,6 +32,7 @@ pub mod projects;
 pub mod replicas;
 pub mod routes;
 pub mod scaleset;
+pub mod scaleset_macos;
 pub mod schedules;
 pub mod secrets;
 pub mod steps;

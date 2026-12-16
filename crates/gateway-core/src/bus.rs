@@ -144,6 +144,39 @@ impl Bus {
         }
     }
 
+    /// Delivers a single held receipt matching `order_id` while leaving all other held receipts
+    /// in flight.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn release_order(&self, order_id: &str) -> bool {
+        if let Some(agent) = &self.agent
+            && let Some((node, receipt)) = agent.take_pending(order_id)
+        {
+            self.deliver(&node, receipt);
+            return true;
+        }
+        false
+    }
+
+    /// Drops a held receipt and its waiter to simulate a lost Technician reply without waiting
+    /// for the full order timeout.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn lose_order_reply(&self, order_id: &str) -> bool {
+        if let Some(agent) = &self.agent {
+            let _ = agent.take_pending(order_id);
+        }
+        self.waiters
+            .lock()
+            .expect("waiters")
+            .remove(order_id)
+            .is_some()
+    }
+
+    /// Delivers a synthetic receipt directly to an active receipt waiter (e.g. `wait_receipt`).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn deliver_receipt(&self, node: &str, receipt: Receipt) -> bool {
+        matches!(self.deliver(node, receipt), Delivery::Taken)
+    }
+
     /// Tests: the agent [`Bus::with_agent`] set.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn agent(&self) -> Option<&std::sync::Arc<fake::Agent>> {
@@ -259,6 +292,26 @@ impl Bus {
             }
         }
         match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(_)) => Err("the receipt waiter was dropped".into()),
+            Err(_) => Err(orbit_proto::ActionError::coded(
+                "operation.timed_out",
+                format_args!("node {node} did not answer within {}s", wait.as_secs()),
+            )),
+        }
+    }
+
+    /// Waits up to `wait` for a receipt of an already-published `order_id` from `node` without
+    /// publishing or replaying an order.
+    pub async fn wait_receipt(
+        &self,
+        node: &str,
+        order_id: &str,
+        wait: Duration,
+    ) -> Result<ActionResult, orbit_proto::ActionError> {
+        let rx = self.wait_for(node, order_id);
+        let _forget = Forget(self, order_id);
+        match tokio::time::timeout(wait, rx).await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => Err("the receipt waiter was dropped".into()),
             Err(_) => Err(orbit_proto::ActionError::coded(
@@ -748,6 +801,13 @@ pub mod fake {
             std::mem::take(&mut *self.pending.lock().expect("fake agent lock poisoned"))
         }
 
+        /// Removes and returns one held receipt matching `order_id`, leaving others held.
+        pub fn take_pending(&self, order_id: &str) -> Option<(String, super::Receipt)> {
+            let mut pending = self.pending.lock().expect("fake agent lock poisoned");
+            let pos = pending.iter().position(|(_, r)| r.order == order_id)?;
+            Some(pending.remove(pos))
+        }
+
         /// Waits for the fake agent to hold a receipt before a test releases it.
         pub async fn wait_for_held_receipt(&self) {
             tokio::time::timeout(
@@ -810,6 +870,7 @@ pub mod fake {
                     node: node.to_owned(),
                     order: order.clone(),
                 });
+            let expired_probe = chrono::Utc::now() > order.expires_at;
             let mut journal = self.journal.lock().expect("fake agent lock poisoned");
             let result = if let Some((kind, done)) = journal.get(&order.id) {
                 self.resent
@@ -828,6 +889,8 @@ pub mod fake {
                         ),
                     )
                 }
+            } else if expired_probe {
+                ActionResult::failure(uuid::Uuid::nil(), "order expired before the node ran it")
             } else {
                 let params = {
                     let keys = self.keys.lock().expect("fake agent lock poisoned");
@@ -863,13 +926,14 @@ pub mod fake {
                         .count()
                         >= nth
                 });
-            let held = self.hold.load(Ordering::SeqCst)
-                || self
-                    .hold_kinds
-                    .lock()
-                    .expect("fake agent lock poisoned")
-                    .contains(&order.kind)
-                || nth_held;
+            let held = !expired_probe
+                && (self.hold.load(Ordering::SeqCst)
+                    || self
+                        .hold_kinds
+                        .lock()
+                        .expect("fake agent lock poisoned")
+                        .contains(&order.kind)
+                    || nth_held);
             if held {
                 self.pending
                     .lock()

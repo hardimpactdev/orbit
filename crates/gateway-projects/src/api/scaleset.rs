@@ -21,9 +21,14 @@ use axum::{body::Bytes, response::Response};
 use chrono::Utc;
 use laravel::container::Inject;
 use orbit_gateway_core::api::{ApiError, ApiResult, accepted};
-use orbit_gateway_core::db::{self, scaleset as sdb};
+use orbit_gateway_core::db::{self, scaleset as sdb, scaleset_macos as mdb};
 use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::operations;
+use orbit_gateway_core::scaleset_macos::{
+    MACOS_NATIVE_APPROVED_APP_ID, MACOS_NATIVE_APPROVED_INSTALLATION_ID,
+    MACOS_NATIVE_APPROVED_ORGANIZATION, MACOS_NATIVE_HOST_SLOT_COUNT, MACOS_NATIVE_NODE,
+    MacosNativeMatch, valid_macos_scale_set_name, validate_private_repository_identity,
+};
 use orbit_proto::scaleset::{
     APPROVED_INSTALLATION_ID, APPROVED_ORGANIZATION, APPROVED_REPOSITORY, APPROVED_REPOSITORY_ID,
     DEFAULT_CLEANUP_TIMEOUT_SECONDS, DEFAULT_JOB_TIMEOUT_SECONDS, MAX_CLEANUP_TIMEOUT_SECONDS,
@@ -37,12 +42,13 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::github::scaleset::client::DEFAULT_RUNNER_GROUP_ID;
 use crate::github::scaleset::{
-    ApprovedJob, PRIVATE_PROOF_APP_ID, PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA,
-    PRIVATE_PROOF_INSTALLATION_ID, PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_NODE,
-    PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_REPOSITORY_NAME,
-    PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH,
-    ProofConfig, ScaleSetScope, pinned_private_proof_repository_id, run_proof, run_proof_cleanup,
-    validate_cleanup_target,
+    ApprovedJob, MacosApprovedJob, MacosAssignmentConfig, MacosScaleSetHub, PRIVATE_PROOF_APP_ID,
+    PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA, PRIVATE_PROOF_INSTALLATION_ID,
+    PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_NODE, PRIVATE_PROOF_ORGANIZATION,
+    PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_REPOSITORY_NAME, PRIVATE_PROOF_RUN_ATTEMPT,
+    PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH, PrivateRepoTarget, ProofConfig,
+    ScaleSetScope, pinned_private_proof_repository_id, reconcile_quarantined_macos_state,
+    run_macos_assignment, run_proof, run_proof_cleanup, validate_cleanup_target,
 };
 
 /// Operation kind recorded in SQLite for `ci:scaleset:proof`.
@@ -51,17 +57,26 @@ pub const KIND: &str = orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF;
 /// Operation kind recorded in SQLite for `ci:scaleset:proof:cleanup`.
 pub const CLEANUP_KIND: &str = orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF_CLEANUP;
 
+/// Operation kind recorded in SQLite for `ci:scaleset:macos-native`.
+pub const MACOS_NATIVE_KIND: &str = orbit_gateway_core::operations::kinds::CI_SCALESET_MACOS_NATIVE;
+
 const MIN_WAIT_TIMEOUT_SECONDS: u64 = 1;
 const MAX_WAIT_TIMEOUT_SECONDS: u64 = 300;
 const DEFAULT_WAIT_TIMEOUT_SECONDS: u64 = 120;
 
-/// Registers the bounded Scale Set proof routes behind WireGuard Gateway admission.
+/// Registers the bounded Scale Set proof and opt-in native macOS routes behind WireGuard Gateway
+/// admission.
 pub fn routes(route: &mut super::Api<'_>) {
     route.post("ci:scaleset:proof", "/ci/scaleset/proof", start_proof);
     route.post(
         "ci:scaleset:proof:cleanup",
         "/ci/scaleset/proof/cleanup",
         start_proof_cleanup,
+    );
+    route.post(
+        "ci:scaleset:macos-native",
+        "/ci/scaleset/macos-native",
+        start_macos_native,
     );
 }
 
@@ -362,6 +377,415 @@ async fn start_proof_cleanup(state: Inject<AppState>, body: Bytes) -> ApiResult<
     });
 
     Ok(accepted(op))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MacosNativeRequest {
+    node: String,
+    opt_in: bool,
+    scale_set_name: String,
+    organization: String,
+    installation_id: i64,
+    repository: String,
+    repository_id: i64,
+    workflow_path: String,
+    git_ref: String,
+    head_sha: String,
+    run_id: i64,
+    run_attempt: u32,
+    job_name: String,
+    job_id: i64,
+    #[serde(default)]
+    wait_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    job_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    teardown_timeout_seconds: Option<u64>,
+}
+
+async fn start_macos_native(
+    state: Inject<AppState>,
+    hub: Inject<MacosScaleSetHub>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let req: MacosNativeRequest = serde_json::from_slice(&body).map_err(|err| {
+        ApiError::validation("body", format!("invalid macos_native request: {err}"))
+    })?;
+    let validated = validate_macos_native_request(&state, req)?;
+
+    let Some(node) = db::get_node(&validated.node).await? else {
+        return Err(ApiError::not_found(format!(
+            "Node {} not found.",
+            validated.node
+        )));
+    };
+    let has_seal_key = db::node_seal_key(&node.name).await?.flatten().is_some();
+    if node.platform != "macos"
+        || !node.agent
+        || !state.presence.is_online(&node.name)
+        || !has_seal_key
+    {
+        return Err(ApiError::conflict(
+            "ci.node_unavailable",
+            "Target native macOS node nick must be an online enrolled macOS agent with an active seal key.",
+        ));
+    }
+
+    let Some(app) = db::github::app().await? else {
+        return Err(ApiError::conflict(
+            "github.app_missing",
+            "Configure the Gateway's GitHub App before running a native macOS Scale Set assignment.",
+        ));
+    };
+    if app.identity.app_id != MACOS_NATIVE_APPROVED_APP_ID {
+        return Err(ApiError::conflict(
+            "scaleset.not_authorized",
+            format!(
+                "Configured GitHub App {} does not match approved App {MACOS_NATIVE_APPROVED_APP_ID} for private native macOS workloads.",
+                app.identity.app_id
+            ),
+        ));
+    }
+
+    let repository_full = validated.approved_job.repository_full_name();
+    let input = json!({
+        "run_id": validated.run_id,
+        "node": validated.node,
+        "target": "macos_native",
+        "scale_set_name": validated.approved_job.scale_set_name,
+        "organization": validated.approved_job.target.organization,
+        "installation_id": validated.approved_job.target.installation_id,
+        "repository": repository_full,
+        "repository_id": validated.approved_job.target.repository_id,
+        "workflow_path": validated.approved_job.workflow_path,
+        "git_ref": validated.approved_job.git_ref,
+        "head_sha": validated.approved_job.head_sha,
+        "workflow_run_id": validated.approved_job.run_id,
+        "run_attempt": validated.approved_job.run_attempt,
+        "job_name": validated.approved_job.job_name,
+        "job_id": validated.approved_job.job_id,
+        "wait_timeout_seconds": validated.wait_timeout.as_secs(),
+        "job_timeout_seconds": validated.job_timeout.as_secs(),
+        "teardown_timeout_seconds": validated.teardown_timeout.as_secs(),
+    });
+
+    // Verified quarantine recovery pre-admission: short-circuits with zero NATS/GitHub calls when
+    // no quarantined records exist; clears quarantine ONLY when both Technician and Hub cleanup
+    // positively verify.
+    reconcile_quarantined_macos_state(
+        &state,
+        &hub,
+        &node.name,
+        Some(&validated.approved_job.scale_set_name),
+    )
+    .await
+    .map_err(|err| ApiError::conflict("scaleset.state_error", err.to_string()))?;
+
+    let op_claim = db::transaction(async |_| {
+        let occupancy = mdb::host_slot_occupancy(&node.name).await?;
+        if occupancy.quarantined_slots >= MACOS_NATIVE_HOST_SLOT_COUNT {
+            return Ok(Err(ApiError::conflict(
+                "ci.scaleset_quarantined",
+                format!(
+                    "All {MACOS_NATIVE_HOST_SLOT_COUNT} host-wide native macOS slots on {} are quarantined pending verified cleanup.",
+                    node.name
+                ),
+            )));
+        }
+        let existing_set =
+            mdb::active_or_quarantined_set_by_label(&validated.approved_job.scale_set_name).await?;
+        if let Some(ref set_rec) = existing_set
+            && set_rec.phase == mdb::SetPhase::Quarantined
+        {
+            return Ok(Err(ApiError::conflict(
+                "ci.scaleset_quarantined",
+                format!(
+                    "Previous Scale Set {} for {} is quarantined pending verified cleanup: {}",
+                    set_rec.scale_set_name,
+                    set_rec.repository,
+                    set_rec
+                        .quarantine_reason
+                        .as_deref()
+                        .unwrap_or("ambiguous teardown")
+                ),
+            )));
+        }
+        let existing_label =
+            mdb::find_active_or_quarantined_by_label(&validated.approved_job.scale_set_name)
+                .await?;
+        if let Some(ref assign_rec) = existing_label
+            && assign_rec.phase == mdb::AssignmentPhase::Quarantined
+        {
+            return Ok(Err(ApiError::conflict(
+                "ci.scaleset_quarantined",
+                format!(
+                    "Previous assignment {} for label {} is quarantined pending verified cleanup: {}",
+                    assign_rec.run_id,
+                    assign_rec.scale_set_name,
+                    assign_rec
+                        .quarantine_reason
+                        .as_deref()
+                        .unwrap_or("ambiguous cleanup")
+                ),
+            )));
+        }
+        if let Some(dup) = mdb::find_duplicate_active_job(
+            validated.approved_job.target.repository_id,
+            validated.approved_job.run_id,
+            validated.approved_job.run_attempt,
+            validated.approved_job.job_id,
+            &validated.approved_job.job_name,
+        )
+        .await?
+        {
+            return Ok(Err(ApiError::conflict(
+                "ci.scaleset_duplicate_job",
+                format!(
+                    "Workflow job {} (id {}) in run {} attempt {} is already tracked by assignment {}.",
+                    dup.job_name, dup.job_id, dup.workflow_run_id, dup.run_attempt, dup.run_id
+                ),
+            )));
+        }
+        if let Some(ref assign_rec) = existing_label {
+            return Ok(Err(ApiError::conflict(
+                "ci.scaleset_busy",
+                format!(
+                    "Scale Set label {} is already in use by active assignment {} (single-job per label).",
+                    assign_rec.scale_set_name, assign_rec.run_id
+                ),
+            )));
+        }
+        if let Some(ref set_rec) = existing_set {
+            return Ok(Err(ApiError::conflict(
+                "ci.scaleset_busy",
+                format!(
+                    "Scale Set {} is still active or tearing down ({:?}); retry after cleanup settles.",
+                    set_rec.scale_set_name, set_rec.phase
+                ),
+            )));
+        }
+
+        let has_waiters = mdb::has_waiting_assignments(&node.name).await?;
+        let assigned_slot = if has_waiters {
+            None
+        } else {
+            occupancy.free_slot
+        };
+        let wake_existing = has_waiters && occupancy.free_slot.is_some();
+
+        let op = operations::record(&node.name, MACOS_NATIVE_KIND, input.clone()).await?;
+        mdb::insert_assignment(
+            &mdb::NewAssignmentRecord {
+                operation_id: op.id,
+                run_id: &validated.run_id,
+                node: &validated.node,
+                host_slot: assigned_slot,
+                organization: &validated.approved_job.target.organization,
+                organization_id: validated.approved_job.target.organization_id,
+                installation_id: validated.approved_job.target.installation_id,
+                repository: &repository_full,
+                repository_id: validated.approved_job.target.repository_id,
+                scale_set_name: &validated.approved_job.scale_set_name,
+                runner_group_id: DEFAULT_RUNNER_GROUP_ID,
+                workflow_path: &validated.approved_job.workflow_path,
+                git_ref: &validated.approved_job.git_ref,
+                head_sha: &validated.approved_job.head_sha,
+                workflow_run_id: validated.approved_job.run_id,
+                run_attempt: validated.approved_job.run_attempt,
+                job_name: &validated.approved_job.job_name,
+                job_id: validated.approved_job.job_id,
+            },
+            Utc::now(),
+        )
+        .await?;
+        Ok(Ok((op, assigned_slot, wake_existing)))
+    })
+    .await??;
+
+    let (op, claimed_slot, wake_existing) = op_claim;
+    if wake_existing {
+        state.macos_scaleset_slot_wake.send_modify(|v| {
+            *v = v.wrapping_add(1);
+        });
+    }
+
+    let mut cfg = validated;
+    cfg.host_slot = claimed_slot;
+    let op_id = op.id;
+    let hub = (*hub).clone();
+    operations::run(&state, op.clone(), move |state| async move {
+        let outcome = run_macos_assignment(&state, &hub, op_id, cfg).await?;
+        serde_json::to_value(outcome)
+            .map_err(|err| operations::JobError::from(format!("encode macos outcome: {err}")))
+    });
+
+    Ok(accepted(op))
+}
+
+fn validate_macos_native_request(
+    state: &AppState,
+    req: MacosNativeRequest,
+) -> ApiResult<MacosAssignmentConfig> {
+    if !req.opt_in {
+        return Err(ApiError::validation(
+            "opt_in",
+            "explicit opt_in: true is required for native macOS bare-host execution",
+        ));
+    }
+    if req.node != MACOS_NATIVE_NODE {
+        return Err(ApiError::validation(
+            "node",
+            format!("native macOS Scale Set workloads are restricted to node {MACOS_NATIVE_NODE}"),
+        ));
+    }
+    if !valid_macos_scale_set_name(&req.scale_set_name) {
+        return Err(ApiError::validation(
+            "scale_set_name",
+            "scale_set_name must start with 'orbit-ci-nick-' and use 1..=63 lowercase letters, digits or '-'",
+        ));
+    }
+    if !req
+        .organization
+        .eq_ignore_ascii_case(MACOS_NATIVE_APPROVED_ORGANIZATION)
+    {
+        return Err(ApiError::validation(
+            "organization",
+            format!(
+                "organization must be approved organization {MACOS_NATIVE_APPROVED_ORGANIZATION}"
+            ),
+        ));
+    }
+    if req.installation_id != MACOS_NATIVE_APPROVED_INSTALLATION_ID {
+        return Err(ApiError::validation(
+            "installation_id",
+            format!(
+                "installation_id must be approved installation {MACOS_NATIVE_APPROVED_INSTALLATION_ID}"
+            ),
+        ));
+    }
+    validate_private_repository_identity(&req.organization, &req.repository, req.repository_id)
+        .map_err(|msg| ApiError::validation("repository", msg))?;
+    if !valid_workflow_path(&req.workflow_path) {
+        return Err(ApiError::validation(
+            "workflow_path",
+            "workflow_path must be a clean .github/workflows/*.yml or .yaml path",
+        ));
+    }
+    if !valid_git_ref(&req.git_ref) {
+        return Err(ApiError::validation(
+            "git_ref",
+            "git_ref must be a valid refs/heads/<branch> or refs/tags/<tag> reference",
+        ));
+    }
+    if !valid_commit_sha(&req.head_sha) {
+        return Err(ApiError::validation(
+            "head_sha",
+            "head_sha must be a 40-character lowercase hex commit SHA",
+        ));
+    }
+    if req.run_id <= 0 {
+        return Err(ApiError::validation(
+            "run_id",
+            "run_id must be a positive GitHub Actions workflow run ID",
+        ));
+    }
+    if req.run_attempt == 0 {
+        return Err(ApiError::validation(
+            "run_attempt",
+            "run_attempt must be at least 1",
+        ));
+    }
+    if !valid_job_name(&req.job_name) {
+        return Err(ApiError::validation(
+            "job_name",
+            "job_name must be 1..=128 printable ASCII characters without control characters",
+        ));
+    }
+    if req.job_id <= 0 {
+        return Err(ApiError::validation(
+            "job_id",
+            "job_id must be a positive GitHub Actions workflow job ID",
+        ));
+    }
+
+    let wait_secs = req
+        .wait_timeout_seconds
+        .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECONDS);
+    if !(MIN_WAIT_TIMEOUT_SECONDS..=MAX_WAIT_TIMEOUT_SECONDS).contains(&wait_secs) {
+        return Err(ApiError::validation(
+            "wait_timeout_seconds",
+            "wait_timeout_seconds must be within 1..=300",
+        ));
+    }
+    let job_secs = req
+        .job_timeout_seconds
+        .unwrap_or(DEFAULT_JOB_TIMEOUT_SECONDS);
+    if !(MIN_JOB_TIMEOUT_SECONDS..=MAX_JOB_TIMEOUT_SECONDS).contains(&job_secs) {
+        return Err(ApiError::validation(
+            "job_timeout_seconds",
+            "job_timeout_seconds must be within 5..=900",
+        ));
+    }
+    let teardown_secs = req
+        .teardown_timeout_seconds
+        .unwrap_or(DEFAULT_CLEANUP_TIMEOUT_SECONDS);
+    if !(MIN_CLEANUP_TIMEOUT_SECONDS..=MAX_CLEANUP_TIMEOUT_SECONDS).contains(&teardown_secs) {
+        return Err(ApiError::validation(
+            "teardown_timeout_seconds",
+            "teardown_timeout_seconds must be within 10..=120",
+        ));
+    }
+
+    if !state.macos_scaleset_policy.is_enabled() {
+        return Err(ApiError::conflict(
+            "ci.macos_native_disabled",
+            "Native macOS CI Scale Set execution is disabled on the Gateway.",
+        ));
+    }
+    let Some(entry) = state
+        .macos_scaleset_policy
+        .match_request(&MacosNativeMatch {
+            organization: &req.organization,
+            installation_id: req.installation_id,
+            repository: &req.repository,
+            repository_id: req.repository_id,
+            scale_set_name: &req.scale_set_name,
+            workflow_path: &req.workflow_path,
+            git_ref: &req.git_ref,
+            head_sha: &req.head_sha,
+            job_name: &req.job_name,
+        })
+    else {
+        return Err(ApiError::validation(
+            "repository",
+            "request does not match any allowlisted private native macOS workload on nick",
+        ));
+    };
+    let target = PrivateRepoTarget::from_macos_allowlist(entry)
+        .map_err(|err| ApiError::validation("repository", err.to_string()))?;
+
+    let run_id = format!("nick-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    Ok(MacosAssignmentConfig {
+        run_id,
+        node: req.node,
+        host_slot: None,
+        approved_job: MacosApprovedJob {
+            target,
+            scale_set_name: entry.scale_set_name.clone(),
+            workflow_path: entry.workflow_path.clone(),
+            git_ref: entry.git_ref.clone(),
+            head_sha: entry.head_sha.clone(),
+            run_id: req.run_id,
+            run_attempt: req.run_attempt,
+            job_name: req.job_name,
+            job_id: req.job_id,
+            allowed_actors: entry.allowed_actors.clone(),
+        },
+        wait_timeout: Duration::from_secs(wait_secs),
+        job_timeout: Duration::from_secs(job_secs),
+        teardown_timeout: Duration::from_secs(teardown_secs),
+    })
 }
 
 struct ResolvedTarget {

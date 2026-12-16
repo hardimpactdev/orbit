@@ -19974,6 +19974,180 @@
         }
       }
     },
+    "/api/v1/ci/scaleset/macos-native": {
+      "post": {
+        "operationId": "ci-scaleset-macos-native",
+        "summary": "Run an opt-in private native macOS GitHub Actions Scale Set assignment",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Starts a bounded, explicitly opted-in private repository-scoped GitHub Actions Scale Set assignment targeting the sealed macos_native runner on nick. Enforces a host-wide hard cap of 2 concurrent slots across all allowlisted private repositories without VM or Incus dependencies; a third assignment waits reactively for a verified clean slot. Rejects public repositories, the Sabre Linux fixture, unknown fields, and Linux Incus metadata.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node",
+                  "opt_in",
+                  "scale_set_name",
+                  "organization",
+                  "installation_id",
+                  "repository",
+                  "repository_id",
+                  "workflow_path",
+                  "git_ref",
+                  "head_sha",
+                  "run_id",
+                  "run_attempt",
+                  "job_name",
+                  "job_id"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "Pinned native macOS Technician node (nick)."
+                  },
+                  "opt_in": {
+                    "type": "boolean",
+                    "description": "Explicit per-request opt-in for native macOS bare-host execution (must be true)."
+                  },
+                  "scale_set_name": {
+                    "type": "string",
+                    "description": "Allowlisted unique Scale Set name and sole runner label starting with orbit-ci-nick-."
+                  },
+                  "organization": {
+                    "type": "string",
+                    "description": "Allowlisted GitHub organization login."
+                  },
+                  "installation_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Allowlisted GitHub App installation ID."
+                  },
+                  "repository": {
+                    "type": "string",
+                    "description": "Allowlisted private repository slug (owner/name)."
+                  },
+                  "repository_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Allowlisted immutable positive numeric GitHub repository ID."
+                  },
+                  "workflow_path": {
+                    "type": "string",
+                    "description": "Allowlisted workflow file under .github/workflows/."
+                  },
+                  "git_ref": {
+                    "type": "string",
+                    "description": "Allowlisted full git ref (refs/heads/... or refs/tags/...)."
+                  },
+                  "head_sha": {
+                    "type": "string",
+                    "description": "Allowlisted 40-character lowercase hex commit SHA."
+                  },
+                  "run_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "GitHub Actions workflow run ID."
+                  },
+                  "run_attempt": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Workflow run attempt number."
+                  },
+                  "job_name": {
+                    "type": "string",
+                    "description": "Allowlisted workflow job display name."
+                  },
+                  "job_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Exact positive numeric GitHub Actions workflow job ID."
+                  },
+                  "wait_timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "maximum": 300
+                  },
+                  "job_timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 5,
+                    "maximum": 900
+                  },
+                  "teardown_timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 10,
+                    "maximum": 120
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The private native macOS Scale Set assignment Operation was started (or queued for the next verified available slot).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The pinned macOS node was not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Native macOS Scale Set execution is disabled, the node is unavailable, the GitHub App is missing or unauthorized, the job is already active, or both host slots or the target Scale Set are quarantined pending verified cleanup.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The assignment request failed explicit opt-in, allowlist, or field validation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/task-insights": {
       "get": {
         "operationId": "task-insights",

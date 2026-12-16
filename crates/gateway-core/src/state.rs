@@ -1,6 +1,6 @@
 use crate::{
     access, api, app, bootstrap, bus, converge, firewall, locks, logs, nats_auth, nats_config,
-    operations, presence, realtime, release_alerts,
+    operations, presence, realtime, release_alerts, scaleset_macos,
 };
 use anyhow::Context;
 use std::sync::Arc;
@@ -33,6 +33,8 @@ pub struct Config {
     pub github_api: String,
     pub release_keep: usize,
     pub release_alert_webhook: Option<release_alerts::WebhookConfig>,
+    /// Explicit opt-in policy and private repository allowlist for `ci:scaleset:macos-native`.
+    pub macos_scaleset_policy: scaleset_macos::MacosNativePolicy,
 }
 
 /// The name and WireGuard address configured for the host that serves the Gateway.
@@ -154,6 +156,7 @@ impl Config {
             github_api: var("ORBIT_GITHUB_API_URL", DEFAULT_GITHUB_API),
             release_keep,
             release_alert_webhook: release_alerts::WebhookConfig::from_env()?,
+            macos_scaleset_policy: scaleset_macos::MacosNativePolicy::from_env()?,
         })
     }
 
@@ -272,6 +275,10 @@ pub struct AppState {
     pub events: realtime::Outbox,
     /// Configured ports used by the deny guard and managed list.
     pub firewall_ports: firewall::GatewayPorts,
+    /// Explicit opt-in policy and private repository allowlist for `ci:scaleset:macos-native`.
+    pub macos_scaleset_policy: scaleset_macos::MacosNativePolicy,
+    /// Reactive wakeup channel bumped whenever a native macOS host slot is cleaned or quarantined.
+    pub macos_scaleset_slot_wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl AppState {
@@ -325,6 +332,8 @@ impl AppState {
             release_alert_webhook: config.release_alert_webhook.clone(),
             events: realtime::Outbox::default(),
             firewall_ports: config.firewall_ports,
+            macos_scaleset_policy: config.macos_scaleset_policy.clone(),
+            macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
         })
     }
 }
@@ -378,6 +387,8 @@ impl AppState {
             release_alert_webhook: None,
             events: realtime::Outbox::default(),
             firewall_ports: firewall::GatewayPorts::default(),
+            macos_scaleset_policy: scaleset_macos::MacosNativePolicy::disabled(),
+            macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
         }
     }
 }

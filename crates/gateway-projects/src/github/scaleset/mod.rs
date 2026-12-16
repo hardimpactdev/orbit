@@ -17,6 +17,7 @@
 pub mod auth;
 pub mod client;
 pub mod correlate;
+pub mod macos;
 pub mod orchestrator;
 
 use std::fmt;
@@ -26,6 +27,11 @@ use reqwest::Url;
 use zeroize::Zeroizing;
 
 pub use correlate::{ApprovedJob, QueueJobIdentity, VerifiedJob};
+pub use macos::{
+    MacosApprovedJob, MacosAssignmentConfig, MacosAssignmentOutcome, MacosScaleSetHub,
+    reconcile_quarantined_macos_on_startup, reconcile_quarantined_macos_state,
+    resume_interrupted_macos_assignment, run_macos_assignment,
+};
 pub use orchestrator::{
     CleanupTarget, HubTeardownReport, ProofCleanupOutcome, ProofConfig, ProofOutcome,
     ScaleSetLookupOutcome, resume_interrupted_proof, run_proof, run_proof_cleanup,

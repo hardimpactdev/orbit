@@ -14,7 +14,7 @@
 //!   teardown (preventing signals to recycled PIDs), and durable quarantine of escaped pipe
 //!   holders or uncertain cleanup state
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
@@ -35,7 +35,8 @@ use super::host::{
     SpawnedProcess,
 };
 use super::policy::{
-    NativeRunnerConfig, RunnerAccount, verify_config, verify_host_profile, verify_runner_account,
+    NativeRunnerConfig, RunnerAccount, verify_config, verify_host_profile, verify_no_home_overlap,
+    verify_primary_user, verify_runner_account,
 };
 use super::state::{
     DurableStore, LedgerRecord, QuarantineScope, RunRecordError, SlotLoad, SlotRecord,
@@ -45,7 +46,7 @@ use super::types::{
     CancelOrderReply, CleanupDisposition, HOST_SLOT_COUNT, HostSlotSnapshot, JobAssignment,
     JobDirs, JobOutcome, MAX_OUTPUT_TAIL_BYTES, MacosCleanupEvidence, RUNNER_UID, RUNNER_USER,
     RunAssignment, ScalesetError, SlotId, SlotRecoveryOutcome, SlotStatus, StartupRecoveryReport,
-    TARGET_MISMATCH_CODE,
+    TARGET_MISMATCH_CODE, valid_run_id, valid_runner_name,
 };
 
 /// Grace period after `SIGTERM` before escalating to `SIGKILL` (capped by `cleanup / 4`).
@@ -54,7 +55,15 @@ const MAX_SIGTERM_GRACE: Duration = Duration::from_secs(2);
 /// Maximum time waited for stdout/stderr reader threads to observe EOF after the process group is
 /// killed. If any pipe remains open past this bound, an escaped descendant is assumed and the slot
 /// is durably quarantined.
-const PIPE_CLOSE_GRACE: Duration = Duration::from_millis(250);
+const PIPE_CLOSE_GRACE: Duration = Duration::from_millis(500);
+
+/// Maximum bounded read-only grace period waited for transient detached `ci-runner` helpers or
+/// reparented exiting zombies to finish exiting naturally before durably quarantining a slot
+/// (capped by `cleanup / 4` and `cleanup_deadline`). Never sends any signal to unknown PIDs.
+const MAX_TRANSIENT_PROCESS_GRACE: Duration = Duration::from_secs(2);
+
+/// Operator-facing safe recovery guidance included in quarantine diagnostics.
+const OPERATOR_QUARANTINE_RECOVERY_HINT: &str = "safe recovery: inspect remaining ci-runner (uid 503) processes (ps -u ci-runner), wait for or stop only verified stray ci-runner helpers (never signal unrelated processes), remove leftover files under /opt/orbit-ci/jobs/<slot> only once zero ci-runner processes remain, or reboot; orbit-agent will automatically verify absence and clear quarantine on restart or next job admission";
 
 /// Maximum time allowed for the private stdin JIT-config write before aborting the writer thread.
 const STDIN_WRITE_MAX_WAIT: Duration = Duration::from_secs(5);
@@ -76,6 +85,10 @@ pub struct NativeRunner<H: Host = SystemHost> {
     config: NativeRunnerConfig,
     store: DurableStore,
     host: H,
+    /// Serializes quarantine-clear verification probes and directory cleanup so concurrent
+    /// pre-admission checks do not duplicate scans or race directory removal.
+    /// Lock order: `quarantine_clear_lock` -> `state`.
+    quarantine_clear_lock: Mutex<()>,
     state: Mutex<RuntimeState>,
 }
 
@@ -108,6 +121,7 @@ impl<H: Host> NativeRunner<H> {
             config,
             store,
             host,
+            quarantine_clear_lock: Mutex::new(()),
             state: Mutex::new(state),
         }
     }
@@ -117,6 +131,30 @@ impl<H: Host> NativeRunner<H> {
     pub fn status(&self) -> HostSlotSnapshot {
         let state = self.state.lock().expect("scaleset runtime lock poisoned");
         state.snapshot()
+    }
+
+    /// Returns whether startup recovery should run for this Technician instance (either native
+    /// execution is explicitly opted in, or durable slot state exists on disk from a prior run).
+    #[must_use]
+    pub fn should_recover_on_startup(&self) -> bool {
+        verify_config(&self.config).is_ok()
+            || SlotId::ALL
+                .into_iter()
+                .any(|slot| !matches!(self.store.load_slot(slot), SlotLoad::Absent))
+    }
+
+    /// Triggers cancellation for an in-flight order (either during preflight or active slot
+    /// execution) purely in memory without touching the host lock or disk.
+    ///
+    /// Returns `true` when the order was active in this runner and signaled immediately.
+    #[must_use]
+    pub fn signal_active_order(&self, order_id: &str) -> bool {
+        let state = self.state.lock().expect("scaleset runtime lock poisoned");
+        if let Some(handle) = state.active_cancels.get(order_id) {
+            handle.trigger();
+            return true;
+        }
+        false
     }
 
     /// Ensures this controller holds the canonical host-wide exclusive lock across processes
@@ -140,10 +178,12 @@ impl<H: Host> NativeRunner<H> {
     /// - Runs at most once before any job is admitted; any late call after startup or while jobs
     ///   have been admitted is refused with [`ScalesetError::RecoveryRefused`] and never touches
     ///   or kills active jobs.
-    /// - Already-quarantined slots stay quarantined with their original scope.
-    /// - `Starting` slots (crash before PGID recorded) fail closed into durable
-    ///   [`QuarantineScope::UnknownProcessSameBoot`], and corrupt slot files fail closed into
-    ///   [`QuarantineScope::UnknownBoot`].
+    /// - Already-quarantined slots (and newly quarantined `Starting`/corrupt slots) keep their
+    ///   durable quarantine record on disk while startup recovery runs read-only positive-absence
+    ///   verification and directory cleanup via [`Self::try_clear_quarantine`]. If positive absence
+    ///   and cleanup succeed (including after a verified reboot), the slot clears to free; if any
+    ///   process or directory state remains live or uncertain, the durable quarantine record is
+    ///   preserved untouched without signalling unrelated processes.
     /// - `Active` slots from a prior boot (different `boot_id`) clean up their `job_dir` via
     ///   descriptor-relative nofollow removal and release only after directory absence is
     ///   verified.
@@ -162,6 +202,7 @@ impl<H: Host> NativeRunner<H> {
         {
             let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
             if state.phase != LifecyclePhase::Fresh
+                || !state.in_preflight_orders.is_empty()
                 || state
                     .slots
                     .iter()
@@ -187,13 +228,18 @@ impl<H: Host> NativeRunner<H> {
             (SlotId::Slot0, SlotRecoveryOutcome::Clean),
             (SlotId::Slot1, SlotRecoveryOutcome::Clean),
         ];
+        let mut eligible_for_quarantine_clear = [false; HOST_SLOT_COUNT];
         let mut pending_same_boot = Vec::new();
 
         // Phase 1: classify each slot and terminate any verified-owned leftover same-boot PGIDs.
         for slot in SlotId::ALL {
             match self.recover_single_slot_phase1(slot, boot_id.as_deref(), verified_runner_uid) {
-                Phase1Recovery::Resolved(outcome) => {
+                Phase1Recovery::Resolved {
+                    outcome,
+                    try_clear_quarantine,
+                } => {
                     outcomes[slot.index()] = (slot, outcome);
+                    eligible_for_quarantine_clear[slot.index()] = try_clear_quarantine;
                 }
                 Phase1Recovery::PendingSameBootHostScan(pending) => {
                     pending_same_boot.push(pending);
@@ -262,6 +308,61 @@ impl<H: Host> NativeRunner<H> {
             }
         }
 
+        // Phase 3: attempt read-only positive-absence verification and cleanup for pre-existing
+        // quarantined slots (and durable quarantines persisted from interrupted Starting/Corrupt
+        // records). Slots that just failed Active recovery in Phase 1/2 stay quarantined without
+        // immediately re-probing in the same startup pass. Never sends signals; preserves durable
+        // quarantine untouched if verification fails.
+        for slot in SlotId::ALL {
+            if !eligible_for_quarantine_clear[slot.index()] {
+                continue;
+            }
+            let quarantined_run_id = {
+                let state = self.state.lock().expect("scaleset runtime lock poisoned");
+                match &state.slots[slot.index()] {
+                    SlotEntry::Quarantined(entry) => Some(entry.run_id.clone()),
+                    SlotEntry::Free | SlotEntry::Active(_) => None,
+                }
+            };
+            let Some(run_id) = quarantined_run_id else {
+                continue;
+            };
+            match self.try_clear_quarantine_inner(slot, true, None) {
+                Ok(()) => {
+                    tracing::info!(
+                        %slot,
+                        ?run_id,
+                        "cleared quarantined macOS CI slot during startup recovery after positive absence verification"
+                    );
+                    outcomes[slot.index()] =
+                        (slot, SlotRecoveryOutcome::ClearedQuarantine { run_id });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %slot,
+                        ?run_id,
+                        blocker = %err,
+                        recovery = OPERATOR_QUARANTINE_RECOVERY_HINT,
+                        "macOS CI slot remained durably quarantined after startup verification"
+                    );
+                    let updated = match &outcomes[slot.index()].1 {
+                        SlotRecoveryOutcome::RemainedQuarantined { reason } => {
+                            SlotRecoveryOutcome::RemainedQuarantined {
+                                reason: format!("{reason}; startup clear check blocked: {err}"),
+                            }
+                        }
+                        SlotRecoveryOutcome::Quarantined { reason } => {
+                            SlotRecoveryOutcome::Quarantined {
+                                reason: format!("{reason}; startup clear check blocked: {err}"),
+                            }
+                        }
+                        other => other.clone(),
+                    };
+                    outcomes[slot.index()] = (slot, updated);
+                }
+            }
+        }
+
         {
             let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
             state.phase = LifecyclePhase::Running;
@@ -282,7 +383,10 @@ impl<H: Host> NativeRunner<H> {
                 if !matches!(state.slots[slot.index()], SlotEntry::Active(_)) {
                     state.slots[slot.index()] = SlotEntry::Free;
                 }
-                Phase1Recovery::Resolved(SlotRecoveryOutcome::Clean)
+                Phase1Recovery::Resolved {
+                    outcome: SlotRecoveryOutcome::Clean,
+                    try_clear_quarantine: false,
+                }
             }
             SlotLoad::Corrupt(detail) => {
                 let reason = format!("corrupt durable slot state: {detail}");
@@ -295,7 +399,10 @@ impl<H: Host> NativeRunner<H> {
                     None,
                     &reason,
                 );
-                Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason })
+                Phase1Recovery::Resolved {
+                    outcome: SlotRecoveryOutcome::Quarantined { reason },
+                    try_clear_quarantine: true,
+                }
             }
             SlotLoad::Present(SlotRecord::Quarantined {
                 order_id,
@@ -316,7 +423,10 @@ impl<H: Host> NativeRunner<H> {
                     reason: reason.clone(),
                     quarantined_at,
                 });
-                Phase1Recovery::Resolved(SlotRecoveryOutcome::RemainedQuarantined { reason })
+                Phase1Recovery::Resolved {
+                    outcome: SlotRecoveryOutcome::RemainedQuarantined { reason },
+                    try_clear_quarantine: true,
+                }
             }
             SlotLoad::Present(SlotRecord::Starting {
                 order_id,
@@ -338,7 +448,10 @@ impl<H: Host> NativeRunner<H> {
                     Some(job_dir),
                     &reason,
                 );
-                Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason })
+                Phase1Recovery::Resolved {
+                    outcome: SlotRecoveryOutcome::Quarantined { reason },
+                    try_clear_quarantine: true,
+                }
             }
             SlotLoad::Present(SlotRecord::Active {
                 order_id,
@@ -414,7 +527,10 @@ impl<H: Host> NativeRunner<H> {
                     Some(job_dir.to_path_buf()),
                     &reason,
                 );
-                return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
+                return Phase1Recovery::Resolved {
+                    outcome: SlotRecoveryOutcome::Quarantined { reason },
+                    try_clear_quarantine: false,
+                };
             }
             Err(err) => {
                 let reason = format!(
@@ -429,13 +545,18 @@ impl<H: Host> NativeRunner<H> {
                     Some(job_dir.to_path_buf()),
                     &reason,
                 );
-                return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
+                return Phase1Recovery::Resolved {
+                    outcome: SlotRecoveryOutcome::Quarantined { reason },
+                    try_clear_quarantine: false,
+                };
             }
             Ok(_) => {}
         }
 
         let same_boot = match current_boot_id {
-            Some(cur) if !cur.is_empty() => cur == record_boot_id,
+            Some(cur) if !cur.trim().is_empty() && !record_boot_id.trim().is_empty() => {
+                cur == record_boot_id
+            }
             _ => {
                 let reason =
                     "cannot verify host boot_id during startup recovery; process ownership uncertain"
@@ -449,7 +570,10 @@ impl<H: Host> NativeRunner<H> {
                     Some(job_dir.to_path_buf()),
                     &reason,
                 );
-                return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
+                return Phase1Recovery::Resolved {
+                    outcome: SlotRecoveryOutcome::Quarantined { reason },
+                    try_clear_quarantine: false,
+                };
             }
         };
 
@@ -463,7 +587,10 @@ impl<H: Host> NativeRunner<H> {
                 record_boot_id,
                 job_dir,
             );
-            return Phase1Recovery::Resolved(outcome);
+            return Phase1Recovery::Resolved {
+                outcome,
+                try_clear_quarantine: false,
+            };
         }
 
         let Some(uid) = runner_uid else {
@@ -479,7 +606,10 @@ impl<H: Host> NativeRunner<H> {
                 Some(job_dir.to_path_buf()),
                 &reason,
             );
-            return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
+            return Phase1Recovery::Resolved {
+                outcome: SlotRecoveryOutcome::Quarantined { reason },
+                try_clear_quarantine: false,
+            };
         };
 
         let deadline = Instant::now() + STARTUP_RECOVERY_CLEANUP_BUDGET;
@@ -493,7 +623,10 @@ impl<H: Host> NativeRunner<H> {
                 Some(job_dir.to_path_buf()),
                 &reason,
             );
-            return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
+            return Phase1Recovery::Resolved {
+                outcome: SlotRecoveryOutcome::Quarantined { reason },
+                try_clear_quarantine: false,
+            };
         }
 
         Phase1Recovery::PendingSameBootHostScan(PendingActiveRecovery {
@@ -518,7 +651,14 @@ impl<H: Host> NativeRunner<H> {
         let scope = QuarantineScope::UnknownProcessSameBoot {
             boot_id: record_boot_id.to_owned(),
         };
-        if let Err(reason) = self.remove_and_verify_dir_absent(job_dir) {
+        if let Err(reason) = self
+            .validate_recovery_path(slot, run_id, runner_name, job_dir)
+            .and_then(|()| self.remove_and_verify_dir_absent(job_dir))
+            .and_then(|()| {
+                self.store
+                    .record_recovery(slot, order_id, run_id, runner_name)
+            })
+        {
             self.quarantine_slot_record(
                 slot,
                 Some(order_id.to_owned()),
@@ -554,6 +694,22 @@ impl<H: Host> NativeRunner<H> {
         }
     }
 
+    fn validate_recovery_path(
+        &self,
+        slot: SlotId,
+        run: &str,
+        runner: &str,
+        dir: &Path,
+    ) -> Result<(), String> {
+        if !valid_run_id(run)
+            || !valid_runner_name(runner)
+            || dir != self.expected_job_dir(slot, run)
+        {
+            return Err("inconsistent native slot cleanup identity".into());
+        }
+        Ok(())
+    }
+
     /// Explicitly attempts to clear a quarantined slot after positively proving absence according
     /// to its [`QuarantineScope`] and verifying directory absence.
     ///
@@ -569,10 +725,29 @@ impl<H: Host> NativeRunner<H> {
     /// lock, [`ScalesetError::CleanupUnverified`] if positive absence cannot be proved, or
     /// [`ScalesetError::StateError`] on persistence/probe failure.
     pub fn try_clear_quarantine(&self, slot: SlotId) -> Result<(), ScalesetError> {
+        self.try_clear_quarantine_inner(slot, false, None)
+    }
+
+    fn try_clear_quarantine_inner(
+        &self,
+        slot: SlotId,
+        during_startup_recovery: bool,
+        expected_order: Option<&str>,
+    ) -> Result<(), ScalesetError> {
         self.ensure_host_lock()?;
+
+        let _clear_guard = self
+            .quarantine_clear_lock
+            .lock()
+            .expect("scaleset quarantine clear lock poisoned");
 
         let (entry, any_active) = {
             let state = self.state.lock().expect("scaleset runtime lock poisoned");
+            if !during_startup_recovery && state.phase == LifecyclePhase::Recovering {
+                return Err(ScalesetError::StateError(
+                    "cannot clear quarantine while startup recovery is running".into(),
+                ));
+            }
             let active = state
                 .slots
                 .iter()
@@ -586,9 +761,30 @@ impl<H: Host> NativeRunner<H> {
                     )));
                 }
             };
+            if expected_order.is_some() && entry.order_id.as_deref() != expected_order {
+                return Ok(());
+            }
             (entry, active)
         };
 
+        let identity = match (
+            &entry.order_id,
+            &entry.run_id,
+            &entry.runner_name,
+            &entry.job_dir,
+        ) {
+            (Some(order), Some(run), Some(runner), Some(dir)) => {
+                self.validate_recovery_path(slot, run, runner, dir)
+                    .map_err(ScalesetError::StateError)?;
+                Some((order, run, runner))
+            }
+            (None, None, None, None) if matches!(entry.scope, QuarantineScope::UnknownBoot) => None,
+            _ => {
+                return Err(ScalesetError::StateError(
+                    "incomplete quarantine record".into(),
+                ));
+            }
+        };
         let current_boot = self
             .host
             .probe_host()
@@ -607,6 +803,14 @@ impl<H: Host> NativeRunner<H> {
         }
 
         let requires_zero_active_at_commit = match &entry.scope {
+            QuarantineScope::KnownPgid { boot_id, .. }
+            | QuarantineScope::UnknownProcessSameBoot { boot_id }
+                if boot_id.trim().is_empty() =>
+            {
+                return Err(ScalesetError::StateError(
+                    "missing quarantine boot identity".into(),
+                ));
+            }
             QuarantineScope::KnownPgid {
                 pgid,
                 boot_id,
@@ -724,6 +928,11 @@ impl<H: Host> NativeRunner<H> {
                         .into(),
             });
         }
+        if let Some((order, run, runner)) = identity {
+            self.store
+                .record_recovery(slot, order, run, runner)
+                .map_err(ScalesetError::StateError)?;
+        }
         self.store
             .clear_slot(slot)
             .map_err(ScalesetError::StateError)?;
@@ -731,6 +940,44 @@ impl<H: Host> NativeRunner<H> {
             state.slots[slot.index()] = SlotEntry::Free;
         }
         Ok(())
+    }
+
+    /// Attempts read-only positive-absence verification and directory cleanup on any currently
+    /// quarantined slot before job admission so slots stranded by transient helpers recover
+    /// automatically once processes exit. Never signals any process and preserves uncertain
+    /// quarantine durably on disk.
+    fn try_clear_quarantined_slots_before_admission(&self) -> Vec<(SlotId, String)> {
+        let quarantined_slots: Vec<SlotId> = {
+            let state = self.state.lock().expect("scaleset runtime lock poisoned");
+            SlotId::ALL
+                .into_iter()
+                .filter(|slot| matches!(state.slots[slot.index()], SlotEntry::Quarantined(_)))
+                .collect()
+        };
+        if quarantined_slots.is_empty() {
+            return Vec::new();
+        }
+        let mut blockers = Vec::new();
+        for slot in quarantined_slots {
+            match self.try_clear_quarantine_inner(slot, false, None) {
+                Ok(()) => {
+                    tracing::info!(
+                        %slot,
+                        "cleared quarantined macOS CI slot before job admission after positive absence verification"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %slot,
+                        blocker = %err,
+                        recovery = OPERATOR_QUARANTINE_RECOVERY_HINT,
+                        "quarantined macOS CI slot remained blocked before job admission"
+                    );
+                    blockers.push((slot, err.to_string()));
+                }
+            }
+        }
+        blockers
     }
 
     fn require_positive_host_wide_runner_absence(
@@ -777,6 +1024,131 @@ impl<H: Host> NativeRunner<H> {
                 ),
             }),
         }
+    }
+
+    /// Called only while the macOS consumer holds the exclusive claim for this idle order.
+    /// The Hub cannot send another job to trigger local recovery when both slots are blocked.
+    /// Retry this order's quarantine here, then let its usual expired journal probe read the
+    /// original failure with the new cleanup evidence. Never re-open the JIT payload.
+    pub(crate) fn cancel_idle_order(
+        &self,
+        journal: &crate::journal::Journal,
+        order: &str,
+    ) -> Result<CancelOrderReply, String> {
+        use crate::journal::Recall;
+        use CancelOrderReply::{Fenced, Finished, Recovering};
+
+        self.ensure_host_lock().map_err(|err| err.to_string())?;
+        let kind = action::CI_SCALESET_RUN;
+        let entry = journal.get(order).map_err(|err| err.to_string())?;
+        if entry.as_ref().is_some_and(|e| e.kind != kind) {
+            return Err("order kind mismatch".into());
+        }
+
+        let pending = {
+            let state = self.state.lock().expect("scaleset runtime lock poisoned");
+            SlotId::ALL.into_iter().find(|slot| {
+                matches!(&state.slots[slot.index()],
+                SlotEntry::Quarantined(q) if q.order_id.as_deref() == Some(order))
+            })
+        };
+        let Some(entry) = entry else {
+            // The common journal is pruned. A surviving native order is never a pre-start fence.
+            if pending.is_some() || self.store.load_order(order)?.is_some() {
+                return Ok(Recovering);
+            }
+            journal
+                .put(
+                    order,
+                    kind,
+                    &ActionResult::failure(Uuid::nil(), rpc::cancelled()),
+                )
+                .map_err(|err| err.to_string())?;
+            return Ok(Fenced);
+        };
+        if let Some(slot) = pending {
+            self.try_clear_quarantine_inner(slot, false, Some(order))
+                .map_err(|err| err.to_string())?;
+        }
+        let ledger = self.store.load_order(order)?;
+        let Some(LedgerRecord::Finished {
+            order_id,
+            run_id,
+            runner_name,
+            slot,
+            cleanup_verified: true,
+            ..
+        }) = ledger
+        else {
+            // A genuine pre-start refusal or fence may have a receipt but no native ledger.
+            return Ok(if ledger.is_none() && entry.result.is_some() {
+                Finished
+            } else {
+                Recovering
+            });
+        };
+        if order_id != order
+            || !valid_runner_name(&runner_name)
+            || !self.store.matches_run(order, &run_id, &runner_name, slot)?
+        {
+            return Ok(Recovering);
+        }
+        let Some(local_slot) = SlotId::ALL.get(usize::from(slot)) else {
+            return Ok(Recovering);
+        };
+        if self
+            .host
+            .path_exists(&self.expected_job_dir(*local_slot, &run_id))?
+        {
+            return Ok(Recovering);
+        }
+        // A crash between saving the proof and removing the slot must be reconciled first.
+        {
+            let state = self.state.lock().expect("scaleset runtime lock poisoned");
+            if state.phase == LifecyclePhase::Recovering
+                || state.slots.iter().any(|s| match s {
+                    SlotEntry::Active(a) => a.order_id == order || a.run_id == run_id,
+                    SlotEntry::Quarantined(q) => {
+                        q.order_id.as_deref() == Some(order) || q.run_id.as_ref() == Some(&run_id)
+                    }
+                    SlotEntry::Free => false,
+                })
+            {
+                return Ok(Recovering);
+            }
+        }
+        // recall turns a started at-most-once order into its normal interrupted failure.
+        let Recall::Answer(mut result) =
+            journal.recall(order, kind).map_err(|err| err.to_string())?
+        else {
+            return Ok(Recovering);
+        };
+        if result.ok {
+            return Ok(Finished);
+        }
+        if !result.output.is_null() {
+            let Ok(prior) = serde_json::from_value::<MacosCleanupEvidence>(result.output.clone())
+            else {
+                return Ok(Recovering);
+            };
+            if prior.run_id != run_id || prior.runner_name != runner_name {
+                return Ok(Recovering);
+            }
+            if prior.cleanup_verified {
+                return Ok(Finished);
+            }
+        }
+        result.output = serde_json::to_value(MacosCleanupEvidence {
+            run_id,
+            runner_name,
+            cleanup_verified: true,
+            disposition: CleanupDisposition::RemovedAndAbsent,
+        })
+        .map_err(|err| err.to_string())?;
+        journal
+            .put(order, kind, &result)
+            .map_err(|err| err.to_string())?;
+        Ok(Finished)
     }
 
     /// Signals cancellation for one exact `order_id`, or durably fences it if it has not started.
@@ -860,6 +1232,20 @@ impl<H: Host> NativeRunner<H> {
         action_id: Uuid,
         params: &mut serde_json::Value,
     ) -> ActionResult {
+        self.execute_order_action_with_cancel(order_id, action_id, params, None)
+    }
+
+    /// Executes one opened [`action::CI_SCALESET_RUN`] order payload while observing an external
+    /// in-flight cancellation flag (bridged from [`crate::macos::nats::InFlight`]) with zero race
+    /// window between order claim and slot acquisition.
+    #[must_use]
+    pub fn execute_order_action_with_cancel(
+        &self,
+        order_id: &str,
+        action_id: Uuid,
+        params: &mut serde_json::Value,
+        external_cancel: Option<Arc<AtomicBool>>,
+    ) -> ActionResult {
         let parsed = RunAssignment::deserialize(&*params);
         orbit_proto::seal::zeroize_value(params);
         *params = serde_json::Value::Null;
@@ -889,7 +1275,7 @@ impl<H: Host> NativeRunner<H> {
         };
         let common = req.common();
         let job = JobAssignment::from_common(order_id, common);
-        match self.execute_inner(job) {
+        match self.execute_inner(job, external_cancel.as_ref()) {
             Ok(outcome) => {
                 let result = outcome.into_macos_result(common.run_id, common.runner_name);
                 match serde_json::to_value(result) {
@@ -942,11 +1328,15 @@ impl<H: Host> NativeRunner<H> {
     /// third waits upstream), replay refusal, cancellation, startup failure, timeout, execution
     /// failure, or unverified cleanup (which durably quarantines the slot).
     pub fn execute(&self, assignment: JobAssignment<'_>) -> Result<JobOutcome, ScalesetError> {
-        self.execute_inner(assignment)
+        self.execute_inner(assignment, None)
             .map_err(|failure| failure.error)
     }
 
-    fn execute_inner(&self, assignment: JobAssignment<'_>) -> Result<JobOutcome, ExecutionFailure> {
+    fn execute_inner(
+        &self,
+        assignment: JobAssignment<'_>,
+        external_cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<JobOutcome, ExecutionFailure> {
         assignment
             .validate(&self.config.timeout_bounds)
             .map_err(|msg| {
@@ -954,28 +1344,63 @@ impl<H: Host> NativeRunner<H> {
             })?;
 
         if let Err(err) = verify_config(&self.config) {
-            return Err(self.pre_claim_failure(&assignment, err));
-        }
-
-        if let Err(err) = self.host.verify_production_bootstrap() {
-            return Err(self.pre_claim_failure(
-                &assignment,
-                ScalesetError::UnsupportedProductionBootstrap(err),
-            ));
+            return Err(self.pre_claim_failure(&assignment, err, false));
         }
 
         self.ensure_host_lock()
             .map_err(ExecutionFailure::unverified)?;
+
+        // Enforce durable + in-flight duplicate exclusion and cancellation fencing BEFORE running
+        // any host/bootstrap preflight checks, keeping `(order_id, run_id)` excluded continuously
+        // from before preflight through cleanup.
+        let preflight = self.enter_preflight(&assignment, external_cancel)?;
+
+        if let Err(err) = self.host.verify_production_bootstrap(
+            &self.config.runner_entrypoint,
+            &self.config.runner_source_dir,
+        ) {
+            return Err(self.pre_claim_failure(
+                &assignment,
+                ScalesetError::UnsupportedProductionBootstrap(err),
+                true,
+            ));
+        }
+
+        if preflight.cancel.is_cancelled() {
+            return Err(self.preflight_cancelled(&assignment));
+        }
+
+        let primary_user = match self.config.primary_user.as_deref() {
+            Some(name) => {
+                let probed = match self.host.probe_primary_user(name) {
+                    Ok(acct) => acct,
+                    Err(err) => {
+                        return Err(self.pre_claim_failure(
+                            &assignment,
+                            ScalesetError::InvalidRunnerAccount(format!(
+                                "probe primary_user '{name}': {err}"
+                            )),
+                            true,
+                        ));
+                    }
+                };
+                match verify_primary_user(Some(name), probed) {
+                    Ok(acct) => acct,
+                    Err(err) => return Err(self.pre_claim_failure(&assignment, err, true)),
+                }
+            }
+            None => None,
+        };
 
         let profile = self.host.probe_host().map_err(|err| {
             ExecutionFailure::unverified(ScalesetError::StateError(format!(
                 "probe host profile: {err}"
             )))
         })?;
-        if let Err(err) = verify_host_profile(&profile) {
+        if let Err(err) = verify_host_profile(&profile, primary_user.as_ref()) {
             return Err(match err {
                 ScalesetError::StateError(_) => ExecutionFailure::unverified(err),
-                other => self.pre_claim_failure(&assignment, other),
+                other => self.pre_claim_failure(&assignment, other, true),
             });
         }
 
@@ -985,13 +1410,29 @@ impl<H: Host> NativeRunner<H> {
                 return Err(self.pre_claim_failure(
                     &assignment,
                     ScalesetError::InvalidRunnerAccount(format!("probe account: {err}")),
+                    true,
                 ));
             }
         };
         let account = match verify_runner_account(account) {
             Ok(account) => account,
-            Err(err) => return Err(self.pre_claim_failure(&assignment, err)),
+            Err(err) => return Err(self.pre_claim_failure(&assignment, err, true)),
         };
+
+        if let Err(err) = verify_no_home_overlap(&self.config, &account, primary_user.as_ref()) {
+            return Err(self.pre_claim_failure(&assignment, err, true));
+        }
+
+        if let Err(err) = self
+            .host
+            .verify_personal_home_isolation(&account, primary_user.as_ref())
+        {
+            return Err(self.pre_claim_failure(
+                &assignment,
+                ScalesetError::PersonalHomeNotIsolated(err),
+                true,
+            ));
+        }
 
         let entrypoint = match self
             .host
@@ -999,9 +1440,11 @@ impl<H: Host> NativeRunner<H> {
         {
             Ok(entrypoint) => entrypoint,
             Err(err) => {
-                return Err(
-                    self.pre_claim_failure(&assignment, ScalesetError::UntrustedRunnerInstall(err))
-                );
+                return Err(self.pre_claim_failure(
+                    &assignment,
+                    ScalesetError::UntrustedRunnerInstall(err),
+                    true,
+                ));
             }
         };
 
@@ -1011,19 +1454,36 @@ impl<H: Host> NativeRunner<H> {
         {
             Ok(runner_source) => runner_source,
             Err(err) => {
-                return Err(
-                    self.pre_claim_failure(&assignment, ScalesetError::UntrustedRunnerInstall(err))
-                );
+                return Err(self.pre_claim_failure(
+                    &assignment,
+                    ScalesetError::UntrustedRunnerInstall(err),
+                    true,
+                ));
             }
         };
 
         if let Err(err) = self.host.verify_jobs_root(&self.config.jobs_root) {
-            return Err(
-                self.pre_claim_failure(&assignment, ScalesetError::UntrustedRunnerInstall(err))
-            );
+            return Err(self.pre_claim_failure(
+                &assignment,
+                ScalesetError::UntrustedRunnerInstall(err),
+                true,
+            ));
         }
 
-        let claim = self.claim_slot(&assignment, &profile.boot_id)?;
+        if preflight.cancel.is_cancelled() {
+            return Err(self.preflight_cancelled(&assignment));
+        }
+
+        // Before admitting a new job, re-verify any quarantined slots so transient helpers that
+        // exited after an earlier cleanup deadline recover cleanly without stranding the node.
+        let quarantine_blockers = self.try_clear_quarantined_slots_before_admission();
+
+        let claim = self.claim_slot(
+            preflight,
+            &assignment,
+            &profile.boot_id,
+            &quarantine_blockers,
+        )?;
 
         if claim.cancel.is_cancelled() {
             return self
@@ -1105,6 +1565,7 @@ impl<H: Host> NativeRunner<H> {
                 reaped.is_ok(),
                 false,
                 &claim.boot_id,
+                assignment.timeouts.cleanup,
                 cleanup_deadline,
             );
             return self
@@ -1135,6 +1596,7 @@ impl<H: Host> NativeRunner<H> {
             run_result.child_reaped,
             run_result.escaped_pipe_open,
             &claim.boot_id,
+            assignment.timeouts.cleanup,
             run_result.cleanup_deadline,
         );
 
@@ -1174,12 +1636,187 @@ impl<H: Host> NativeRunner<H> {
         &self,
         assignment: &JobAssignment<'_>,
         error: ScalesetError,
+        allow_own_preflight: bool,
     ) -> ExecutionFailure {
         let state = self.state.lock().expect("scaleset runtime lock poisoned");
         let disposition = self
-            .prove_not_created_locked(&state, assignment)
+            .prove_not_created_locked(&state, assignment, allow_own_preflight)
             .then_some(CleanupDisposition::NotCreated);
         ExecutionFailure::with_disposition(error, disposition)
+    }
+
+    fn preflight_cancelled(&self, assignment: &JobAssignment<'_>) -> ExecutionFailure {
+        let state = self.state.lock().expect("scaleset runtime lock poisoned");
+        let proved = self.prove_not_created_locked(&state, assignment, true);
+        let disposition = proved.then_some(CleanupDisposition::NotCreated);
+        let detail = if proved {
+            "order was cancelled during preflight before execution started".into()
+        } else {
+            "order was cancelled during preflight; durable absence could not be verified".into()
+        };
+        ExecutionFailure::with_disposition(
+            ScalesetError::Cancelled {
+                cleanup_verified: proved,
+                disposition,
+                quarantined_slot: None,
+                detail,
+            },
+            disposition,
+        )
+    }
+
+    /// Enforces durable and in-flight duplicate exclusion + cancellation fencing BEFORE any host
+    /// or bootstrap preflight probe runs, holding `(order_id, run_id)` excluded continuously until
+    /// `claim_slot` transfers ownership into a slot or the returned [`PreflightGuard`] drops.
+    fn enter_preflight<'a>(
+        &'a self,
+        assignment: &JobAssignment<'_>,
+        external_cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<PreflightGuard<'a, H>, ExecutionFailure> {
+        let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
+
+        if state.phase == LifecyclePhase::Recovering {
+            return Err(ExecutionFailure::unverified(ScalesetError::StateError(
+                "cannot admit jobs while startup recovery is running".into(),
+            )));
+        }
+
+        // Refuse duplicate in-preflight, active, or slot-tracked order_id or run_id.
+        if state.in_preflight_orders.contains(assignment.order_id)
+            || state.active_cancels.contains_key(assignment.order_id)
+            || state.slots.iter().any(|entry| match entry {
+                SlotEntry::Active(active) => active.order_id == assignment.order_id,
+                SlotEntry::Quarantined(q) => q.order_id.as_deref() == Some(assignment.order_id),
+                SlotEntry::Free => false,
+            })
+        {
+            return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                code: "ci.scaleset_duplicate_order",
+                detail: format!("order {} is already running", assignment.order_id),
+            }));
+        }
+        if state.in_preflight_runs.contains(assignment.run_id)
+            || state.slots.iter().any(|entry| match entry {
+                SlotEntry::Active(active) => active.run_id == assignment.run_id,
+                SlotEntry::Quarantined(q) => q.run_id.as_deref() == Some(assignment.run_id),
+                SlotEntry::Free => false,
+            })
+        {
+            return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                code: "ci.scaleset_replay_refused",
+                detail: format!("run {} is already running", assignment.run_id),
+            }));
+        }
+
+        // Check durable order fence / replay ledger (fail closed on corrupt/unreadable ledger).
+        match self
+            .store
+            .load_order(assignment.order_id)
+            .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?
+        {
+            Some(LedgerRecord::Fenced { .. }) => {
+                let proved = self.prove_not_created_locked(&state, assignment, false);
+                let disposition = proved.then_some(CleanupDisposition::NotCreated);
+                let detail = if proved {
+                    "order was cancelled before execution started".into()
+                } else {
+                    "order was cancelled before execution started; durable absence could not be verified"
+                        .into()
+                };
+                return Err(ExecutionFailure::with_disposition(
+                    ScalesetError::Cancelled {
+                        cleanup_verified: proved,
+                        disposition,
+                        quarantined_slot: None,
+                        detail,
+                    },
+                    disposition,
+                ));
+            }
+            Some(LedgerRecord::Started { .. }) => {
+                return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                    code: "ci.scaleset_interrupted",
+                    detail: format!(
+                        "order {} already started in an earlier run; one-use JIT config cannot be replayed",
+                        assignment.order_id
+                    ),
+                }));
+            }
+            Some(LedgerRecord::Finished { .. }) => {
+                return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                    code: "ci.scaleset_replay_refused",
+                    detail: format!(
+                        "order {} already finished; one-use JIT config cannot be replayed",
+                        assignment.order_id
+                    ),
+                }));
+            }
+            None => {}
+        }
+
+        if self
+            .store
+            .has_run(assignment.run_id)
+            .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?
+        {
+            return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                code: "ci.scaleset_replay_refused",
+                detail: format!(
+                    "run {} was already recorded on this host; one-use JIT config cannot be replayed",
+                    assignment.run_id
+                ),
+            }));
+        }
+
+        // Fail closed immediately before preflight if any durable slot file on disk is corrupt.
+        for slot in SlotId::ALL {
+            if let SlotLoad::Corrupt(detail) = self.store.load_slot(slot) {
+                return Err(ExecutionFailure::unverified(ScalesetError::StateError(
+                    format!("ambiguous durable slot state for {slot}: {detail}"),
+                )));
+            }
+        }
+
+        let cancel = Arc::new(OrderCancelHandle::new());
+        state
+            .in_preflight_orders
+            .insert(assignment.order_id.to_owned());
+        state.in_preflight_runs.insert(assignment.run_id.to_owned());
+        state
+            .active_cancels
+            .insert(assignment.order_id.to_owned(), Arc::clone(&cancel));
+
+        if external_cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            cancel.trigger();
+            let proved = self.prove_not_created_locked(&state, assignment, true);
+            let disposition = proved.then_some(CleanupDisposition::NotCreated);
+            state.in_preflight_orders.remove(assignment.order_id);
+            state.in_preflight_runs.remove(assignment.run_id);
+            state.active_cancels.remove(assignment.order_id);
+            let detail = if proved {
+                "order was cancelled before preflight started".into()
+            } else {
+                "order was cancelled before preflight started; durable absence could not be verified"
+                    .into()
+            };
+            return Err(ExecutionFailure::with_disposition(
+                ScalesetError::Cancelled {
+                    cleanup_verified: proved,
+                    disposition,
+                    quarantined_slot: None,
+                    detail,
+                },
+                disposition,
+            ));
+        }
+
+        Ok(PreflightGuard {
+            runner: self,
+            order_id: assignment.order_id.to_owned(),
+            run_id: assignment.run_id.to_owned(),
+            cancel,
+            disarmed: false,
+        })
     }
 
     /// Positively proves durable absence (`NotCreated`) for `assignment` while holding both
@@ -1194,11 +1831,19 @@ impl<H: Host> NativeRunner<H> {
         &self,
         state: &RuntimeState,
         assignment: &JobAssignment<'_>,
+        allow_own_preflight: bool,
     ) -> bool {
         if state.host_lock.is_none() || state.phase == LifecyclePhase::Recovering {
             return false;
         }
-        if state.active_cancels.contains_key(assignment.order_id) {
+        let own_preflight = allow_own_preflight
+            && state.in_preflight_orders.contains(assignment.order_id)
+            && state.in_preflight_runs.contains(assignment.run_id);
+        if !own_preflight
+            && (state.active_cancels.contains_key(assignment.order_id)
+                || state.in_preflight_orders.contains(assignment.order_id)
+                || state.in_preflight_runs.contains(assignment.run_id))
+        {
             return false;
         }
 
@@ -1269,8 +1914,10 @@ impl<H: Host> NativeRunner<H> {
 
     fn claim_slot(
         &self,
+        mut preflight: PreflightGuard<'_, H>,
         assignment: &JobAssignment<'_>,
         boot_id: &str,
+        quarantine_blockers: &[(SlotId, String)],
     ) -> Result<SlotClaim, ExecutionFailure> {
         let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
 
@@ -1280,14 +1927,32 @@ impl<H: Host> NativeRunner<H> {
             )));
         }
 
-        // Refuse duplicate in-flight or slot-tracked order_id or run_id.
-        if state.active_cancels.contains_key(assignment.order_id)
-            || state.slots.iter().any(|entry| match entry {
-                SlotEntry::Active(active) => active.order_id == assignment.order_id,
-                SlotEntry::Quarantined(q) => q.order_id.as_deref() == Some(assignment.order_id),
-                SlotEntry::Free => false,
-            })
-        {
+        if preflight.cancel.is_cancelled() {
+            let proved = self.prove_not_created_locked(&state, assignment, true);
+            let disposition = proved.then_some(CleanupDisposition::NotCreated);
+            let detail = if proved {
+                "order was cancelled before execution started".into()
+            } else {
+                "order was cancelled before execution started; durable absence could not be verified"
+                    .into()
+            };
+            return Err(ExecutionFailure::with_disposition(
+                ScalesetError::Cancelled {
+                    cleanup_verified: proved,
+                    disposition,
+                    quarantined_slot: None,
+                    detail,
+                },
+                disposition,
+            ));
+        }
+
+        // Refuse duplicate slot-tracked order_id or run_id.
+        if state.slots.iter().any(|entry| match entry {
+            SlotEntry::Active(active) => active.order_id == assignment.order_id,
+            SlotEntry::Quarantined(q) => q.order_id.as_deref() == Some(assignment.order_id),
+            SlotEntry::Free => false,
+        }) {
             return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
                 code: "ci.scaleset_duplicate_order",
                 detail: format!("order {} is already running", assignment.order_id),
@@ -1304,14 +1969,14 @@ impl<H: Host> NativeRunner<H> {
             }));
         }
 
-        // Check durable order fence / replay ledger.
+        // Re-check durable order fence / replay ledger right before slot claim.
         match self
             .store
             .load_order(assignment.order_id)
             .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?
         {
             Some(LedgerRecord::Fenced { .. }) => {
-                let proved = self.prove_not_created_locked(&state, assignment);
+                let proved = self.prove_not_created_locked(&state, assignment, true);
                 let disposition = proved.then_some(CleanupDisposition::NotCreated);
                 let detail = if proved {
                     "order was cancelled before execution started".into()
@@ -1379,8 +2044,24 @@ impl<H: Host> NativeRunner<H> {
                 .iter()
                 .filter(|s| matches!(s, SlotEntry::Quarantined(_)))
                 .count();
+            if active == 0 && quarantined > 0 {
+                let mut diagnostics = state.snapshot().quarantine_diagnostics();
+                for (blocked_slot, blocker) in quarantine_blockers {
+                    diagnostics.push(format!("{blocked_slot} clear check: {blocker}"));
+                }
+                let detail = format!(
+                    "{}; {OPERATOR_QUARANTINE_RECOVERY_HINT}",
+                    diagnostics.join(" | ")
+                );
+                return Err(ExecutionFailure::unverified(
+                    ScalesetError::SlotsQuarantined {
+                        quarantined,
+                        detail,
+                    },
+                ));
+            }
             let disposition = self
-                .prove_not_created_locked(&state, assignment)
+                .prove_not_created_locked(&state, assignment, true)
                 .then_some(CleanupDisposition::NotCreated);
             return Err(ExecutionFailure::with_disposition(
                 ScalesetError::SlotsFull {
@@ -1397,6 +2078,7 @@ impl<H: Host> NativeRunner<H> {
         match self.store.record_run_started(
             assignment.run_id,
             assignment.order_id,
+            assignment.runner_name,
             slot,
             started_at,
         ) {
@@ -1416,18 +2098,6 @@ impl<H: Host> NativeRunner<H> {
         }
 
         self.store
-            .save_order(
-                assignment.order_id,
-                &LedgerRecord::Started {
-                    order_id: assignment.order_id.to_owned(),
-                    run_id: assignment.run_id.to_owned(),
-                    slot: u8::try_from(slot.index()).unwrap_or(0),
-                    started_at,
-                },
-            )
-            .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?;
-
-        self.store
             .save_slot(
                 slot,
                 &SlotRecord::Starting {
@@ -1444,7 +2114,8 @@ impl<H: Host> NativeRunner<H> {
         // Once any job is admitted, one-time startup recovery is permanently closed.
         state.phase = LifecyclePhase::Running;
 
-        let cancel = Arc::new(OrderCancelHandle::new());
+        // Atomically transfer ownership of the cancel handle from `PreflightGuard` to `SlotClaim`.
+        let cancel = preflight.disarm_locked(&mut state);
         state.slots[slot.index()] = SlotEntry::Active(ActiveEntry {
             order_id: assignment.order_id.to_owned(),
             run_id: assignment.run_id.to_owned(),
@@ -1452,9 +2123,6 @@ impl<H: Host> NativeRunner<H> {
             pgid: ActivePgid::PreSpawn,
             started_at,
         });
-        state
-            .active_cancels
-            .insert(assignment.order_id.to_owned(), Arc::clone(&cancel));
 
         Ok(SlotClaim {
             slot,
@@ -1512,16 +2180,14 @@ impl<H: Host> NativeRunner<H> {
             Some(dir) => self.remove_and_verify_dir_absent(dir),
             None => Ok(()),
         };
-        let cleanup_ok = match dir_result {
-            Ok(()) => self.release_slot(&claim, None),
-            Err(err) => {
-                let scope = QuarantineScope::UnknownProcessSameBoot {
-                    boot_id: claim.boot_id.clone(),
-                };
-                self.quarantine_claim(&claim, scope, maybe_dir.clone(), None, &err);
-                Err(err)
-            }
-        };
+        let cleanup_ok = dir_result.and_then(|()| self.release_slot(&claim, None));
+        if let Err(err) = &cleanup_ok {
+            let scope = QuarantineScope::UnknownProcessSameBoot {
+                boot_id: claim.boot_id.clone(),
+            };
+            let dir = self.expected_job_dir(claim.slot, &claim.run_id);
+            self.quarantine_claim(&claim, scope, Some(dir), None, err);
+        }
         match (reason, cleanup_ok) {
             (PreSpawnAbort::Cancelled, Ok(())) => Err(ScalesetError::Cancelled {
                 cleanup_verified: true,
@@ -1838,8 +2504,10 @@ impl<H: Host> NativeRunner<H> {
         child_reaped: bool,
         escaped_pipe_open: bool,
         boot_id: &str,
+        cleanup_budget: Duration,
         cleanup_deadline: Instant,
     ) -> Result<(), CleanupFailure> {
+        let transient_grace = (cleanup_budget / 4).min(MAX_TRANSIENT_PROCESS_GRACE);
         let known_scope = QuarantineScope::KnownPgid {
             pgid,
             boot_id: boot_id.to_owned(),
@@ -1876,36 +2544,60 @@ impl<H: Host> NativeRunner<H> {
             });
         }
 
-        // Read-only post-reap verification: never signal after reap!
-        match self.host.inspect_process_group(pgid, runner_uid, leader) {
-            ProcessGroupState::Absent => {}
-            ProcessGroupState::OwnedAlive => {
-                return Err(CleanupFailure {
-                    scope: known_scope,
-                    detail: format!(
-                        "process group {pgid} still observed alive after reap; refusing to signal potentially recycled PGID"
-                    ),
-                });
-            }
-            ProcessGroupState::OwnedZombieOnly => {
-                return Err(CleanupFailure {
-                    scope: known_scope,
-                    detail: format!(
-                        "process group {pgid} still had unreaped zombie members after reap; refusing to free slot"
-                    ),
-                });
-            }
-            ProcessGroupState::Uncertain(detail) => {
-                return Err(CleanupFailure {
-                    scope: known_scope,
-                    detail: format!("process group {pgid} state uncertain after reap: {detail}"),
-                });
+        // Read-only post-reap verification: never signal after reap! Allow a bounded read-only
+        // grace wait ONLY for `OwnedZombieOnly` (reparented zombies awaiting `init`/`launchd`
+        // collection); `OwnedAlive` and `Uncertain` fail closed immediately.
+        let mut zombie_grace_end: Option<Instant> = None;
+        loop {
+            match self.host.inspect_process_group(pgid, runner_uid, leader) {
+                ProcessGroupState::Absent => break,
+                ProcessGroupState::OwnedAlive => {
+                    return Err(CleanupFailure {
+                        scope: known_scope,
+                        detail: format!(
+                            "process group {pgid} still observed alive after reap; refusing to signal potentially recycled PGID"
+                        ),
+                    });
+                }
+                ProcessGroupState::OwnedZombieOnly => {
+                    let now = Instant::now();
+                    let grace_end = *zombie_grace_end
+                        .get_or_insert_with(|| (now + transient_grace).min(cleanup_deadline));
+                    if now >= grace_end {
+                        return Err(CleanupFailure {
+                            scope: known_scope,
+                            detail: format!(
+                                "process group {pgid} still had unreaped zombie members after reap grace; refusing to free slot"
+                            ),
+                        });
+                    }
+                    let step = ABSENCE_PROBE_INTERVAL.min(grace_end.saturating_duration_since(now));
+                    if !step.is_zero() {
+                        thread::sleep(step);
+                    }
+                }
+                ProcessGroupState::Uncertain(detail) => {
+                    return Err(CleanupFailure {
+                        scope: known_scope,
+                        detail: format!(
+                            "process group {pgid} state uncertain after reap: {detail}"
+                        ),
+                    });
+                }
             }
         }
 
-        // Conservative host-wide accounting: catches fully detached `setsid` descendants that
-        // closed all inherited pipes. Never signals unknown PIDs and never frees ambiguous slots.
-        self.verify_no_unaccounted_runner_processes(slot, runner_uid, boot_id, cleanup_deadline)?;
+        // Conservative host-wide accounting with bounded read-only transient grace: catches fully
+        // detached `setsid` descendants that closed all inherited pipes without immediately
+        // quarantining transient build/runtime helpers that exit within the grace window. Never
+        // signals unknown PIDs and never frees ambiguous slots.
+        self.verify_no_unaccounted_runner_processes(
+            slot,
+            runner_uid,
+            boot_id,
+            transient_grace,
+            cleanup_deadline,
+        )?;
 
         self.remove_and_verify_dir_absent(job_dir)
             .map_err(|detail| CleanupFailure {
@@ -1915,20 +2607,22 @@ impl<H: Host> NativeRunner<H> {
     }
 
     /// Positively verifies that zero `ci-runner` processes exist outside currently pinned active
-    /// sibling slot PGIDs. Never signals any process and fails closed into
-    /// [`QuarantineScope::UnknownProcessSameBoot`] whenever evidence is uncertain or an
-    /// unaccounted `ci-runner` process is observed.
+    /// sibling slot PGIDs. Waits bounded (`transient_grace`, capped by `deadline`) without sending
+    /// any signal so short-lived transient helpers can exit cleanly before failing closed into
+    /// [`QuarantineScope::UnknownProcessSameBoot`].
     fn verify_no_unaccounted_runner_processes(
         &self,
         slot: SlotId,
         runner_uid: u32,
         boot_id: &str,
+        transient_grace: Duration,
         deadline: Instant,
     ) -> Result<(), CleanupFailure> {
         let unknown_scope = || QuarantineScope::UnknownProcessSameBoot {
             boot_id: boot_id.to_owned(),
         };
-        let mut scan_attempt = 0_usize;
+        let mut sibling_shift_retries = 0_usize;
+        let mut transient_grace_end: Option<Instant> = None;
 
         loop {
             let pinned_siblings: Vec<(SlotId, String, i32)> = {
@@ -1971,7 +2665,6 @@ impl<H: Host> NativeRunner<H> {
 
             let allowed_pgids: Vec<i32> =
                 pinned_siblings.iter().map(|(_, _, pgid)| *pgid).collect();
-            scan_attempt += 1;
 
             match self
                 .host
@@ -1997,7 +2690,8 @@ impl<H: Host> NativeRunner<H> {
                     if siblings_unchanged {
                         return Ok(());
                     }
-                    if scan_attempt < MAX_ACCOUNTING_SCANS && Instant::now() < deadline {
+                    sibling_shift_retries += 1;
+                    if sibling_shift_retries < MAX_ACCOUNTING_SCANS && Instant::now() < deadline {
                         continue;
                     }
                     return Err(CleanupFailure {
@@ -2025,15 +2719,28 @@ impl<H: Host> NativeRunner<H> {
                         })
                     };
                     if sibling_spawned_mid_scan
-                        && scan_attempt < MAX_ACCOUNTING_SCANS
+                        && sibling_shift_retries < MAX_ACCOUNTING_SCANS
                         && Instant::now() < deadline
                     {
+                        sibling_shift_retries += 1;
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let grace_end = *transient_grace_end
+                        .get_or_insert_with(|| (now + transient_grace).min(deadline));
+                    if now < grace_end {
+                        let step =
+                            ABSENCE_PROBE_INTERVAL.min(grace_end.saturating_duration_since(now));
+                        if !step.is_zero() {
+                            thread::sleep(step);
+                        }
                         continue;
                     }
                     return Err(CleanupFailure {
                         scope: unknown_scope(),
                         detail: format!(
-                            "unaccounted {RUNNER_USER} (uid {runner_uid}) process observed outside active slot process groups (e.g. detached setsid descendant); refusing to signal unknown PID or free slot"
+                            "unaccounted {RUNNER_USER} (uid {runner_uid}) process remained alive outside active slot process groups past {}ms cleanup grace (e.g. detached setsid descendant); refusing to signal unknown PID or free slot",
+                            transient_grace.as_millis()
                         ),
                     });
                 }
@@ -2253,18 +2960,19 @@ impl<H: Host> NativeRunner<H> {
     }
 
     fn release_slot(&self, claim: &SlotClaim, exit_code: Option<i64>) -> Result<(), String> {
-        self.store.clear_slot(claim.slot)?;
-        let _ = self.store.save_order(
+        self.store.save_order(
             &claim.order_id,
             &LedgerRecord::Finished {
                 order_id: claim.order_id.clone(),
                 run_id: claim.run_id.clone(),
+                runner_name: claim.runner_name.clone(),
                 slot: u8::try_from(claim.slot.index()).unwrap_or(0),
                 exit_code,
                 cleanup_verified: true,
                 finished_at: Utc::now(),
             },
-        );
+        )?;
+        self.store.clear_slot(claim.slot)?;
         let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
         state.active_cancels.remove(&claim.order_id);
         state.slots[claim.slot.index()] = SlotEntry::Free;
@@ -2284,6 +2992,7 @@ impl<H: Host> NativeRunner<H> {
             &LedgerRecord::Finished {
                 order_id: claim.order_id.clone(),
                 run_id: claim.run_id.clone(),
+                runner_name: claim.runner_name.clone(),
                 slot: u8::try_from(claim.slot.index()).unwrap_or(0),
                 exit_code,
                 cleanup_verified: false,
@@ -2363,6 +3072,12 @@ fn build_spawn_spec(
     let runner_exec = dirs.runner.join("run.sh");
     let mut env = BTreeMap::new();
     env.insert("HOME".into(), dirs.home.to_string_lossy().into_owned());
+    // Redirect macOS CoreFoundation / Foundation (`NSHomeDirectory`, `~/Library/Caches`,
+    // `~/Library/Developer`) into the per-job home instead of `/Users/ci-runner`.
+    env.insert(
+        "CFFIXED_USER_HOME".into(),
+        dirs.home.to_string_lossy().into_owned(),
+    );
     env.insert("TMPDIR".into(), dirs.tmp.to_string_lossy().into_owned());
     env.insert("TEMP".into(), dirs.tmp.to_string_lossy().into_owned());
     env.insert("TMP".into(), dirs.tmp.to_string_lossy().into_owned());
@@ -2389,6 +3104,58 @@ fn build_spawn_spec(
             .join("share")
             .to_string_lossy()
             .into_owned(),
+    );
+    env.insert(
+        "XDG_STATE_HOME".into(),
+        dirs.home
+            .join(".local")
+            .join("state")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    // Scope per-job Apple / Homebrew / compiler / .NET / git caches inside `dirs.{home,cache,tmp}`
+    // to prevent collisions between the two concurrent UID 503 slots and avoid leaving residue
+    // under `/Users/ci-runner`.
+    env.insert(
+        "CLANG_MODULE_CACHE_PATH".into(),
+        dirs.cache
+            .join("clang-module-cache")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env.insert(
+        "SWIFTPM_MODULECACHE_OVERRIDE".into(),
+        dirs.cache
+            .join("swift-module-cache")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env.insert(
+        "HOMEBREW_CACHE".into(),
+        dirs.cache.join("homebrew").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "HOMEBREW_TEMP".into(),
+        dirs.tmp.join("homebrew").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "HOMEBREW_LOGS".into(),
+        dirs.tmp
+            .join("homebrew-logs")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env.insert(
+        "DOTNET_CLI_HOME".into(),
+        dirs.home.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "GIT_CONFIG_GLOBAL".into(),
+        dirs.home.join(".gitconfig").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "NPM_CONFIG_CACHE".into(),
+        dirs.cache.join("npm").to_string_lossy().into_owned(),
     );
     env.insert(
         "ORBIT_CI_WORK_DIR".into(),
@@ -2425,6 +3192,10 @@ fn build_spawn_spec(
     env.insert("PATH".into(), RUNNER_PATH.to_owned());
     env.insert("LANG".into(), "en_US.UTF-8".into());
     env.insert("LC_ALL".into(), "en_US.UTF-8".into());
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+    env.insert("HOMEBREW_NO_AUTO_UPDATE".into(), "1".into());
+    env.insert("HOMEBREW_NO_ENV_HINTS".into(), "1".into());
 
     SpawnSpec {
         program: entrypoint,
@@ -2447,7 +3218,10 @@ pub(crate) fn redact_runner_output(text: &str, jit_config: &str) -> String {
 }
 
 enum Phase1Recovery {
-    Resolved(SlotRecoveryOutcome),
+    Resolved {
+        outcome: SlotRecoveryOutcome,
+        try_clear_quarantine: bool,
+    },
     PendingSameBootHostScan(PendingActiveRecovery),
 }
 
@@ -2546,6 +3320,41 @@ struct DrivenProcess {
     child_reaped: bool,
     escaped_pipe_open: bool,
     cleanup_deadline: Instant,
+}
+
+/// RAII guard keeping `(order_id, run_id)` excluded during preflight until either transferred
+/// atomically into [`SlotClaim`] or dropped on pre-claim exit.
+struct PreflightGuard<'a, H: Host> {
+    runner: &'a NativeRunner<H>,
+    order_id: String,
+    run_id: String,
+    cancel: Arc<OrderCancelHandle>,
+    disarmed: bool,
+}
+
+impl<H: Host> PreflightGuard<'_, H> {
+    fn disarm_locked(&mut self, state: &mut RuntimeState) -> Arc<OrderCancelHandle> {
+        self.disarmed = true;
+        state.in_preflight_orders.remove(&self.order_id);
+        state.in_preflight_runs.remove(&self.run_id);
+        Arc::clone(&self.cancel)
+    }
+}
+
+impl<H: Host> Drop for PreflightGuard<'_, H> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut state = self
+            .runner
+            .state
+            .lock()
+            .expect("scaleset runtime lock poisoned");
+        state.in_preflight_orders.remove(&self.order_id);
+        state.in_preflight_runs.remove(&self.run_id);
+        state.active_cancels.remove(&self.order_id);
+    }
 }
 
 struct SlotClaim {
@@ -2664,6 +3473,8 @@ struct RuntimeState {
     phase: LifecyclePhase,
     slots: [SlotEntry; HOST_SLOT_COUNT],
     active_cancels: HashMap<String, Arc<OrderCancelHandle>>,
+    in_preflight_orders: HashSet<String>,
+    in_preflight_runs: HashSet<String>,
 }
 
 impl RuntimeState {
@@ -2744,6 +3555,8 @@ impl RuntimeState {
             phase: LifecyclePhase::Fresh,
             slots,
             active_cancels: HashMap::new(),
+            in_preflight_orders: HashSet::new(),
+            in_preflight_runs: HashSet::new(),
         }
     }
 

@@ -159,16 +159,35 @@ pub trait Host: Send + Sync + 'static {
     /// `state_dir`. Must fail immediately (`EWOULDBLOCK`) if another controller holds it.
     fn acquire_host_lock(&self) -> Result<HostLock, String>;
 
-    /// Verifies that the production macOS Runner 2.339.0 bootstrap contract is supported and
-    /// verified on this host. Production [`super::system::SystemHost`] fails closed until real
-    /// Apple Silicon Runner 2.339.0 execution is verified.
-    fn verify_production_bootstrap(&self) -> Result<(), String>;
+    /// Verifies that the installed root-owned bootstrap script and pinned pristine macOS arm64
+    /// GitHub Actions runner bundle (2.339.0) + integrity manifest match their pinned digests.
+    fn verify_production_bootstrap(
+        &self,
+        entrypoint: &Path,
+        source_dir: &Path,
+    ) -> Result<(), String>;
 
-    /// Probes OS, architecture, console session state, effective UID, and boot ID.
+    /// Probes OS, architecture, console session state, `ci-runner` headless state, effective UID,
+    /// and boot ID.
     fn probe_host(&self) -> Result<HostProfile, String>;
 
     /// Looks up the local runner account (`ci-runner`) and its privilege status.
     fn probe_runner_account(&self, username: &str) -> Result<Option<RunnerAccount>, String>;
+
+    /// Looks up the configured interactive `primary_user` account (when set) to verify active
+    /// personal desktop console logins stay distinct from `ci-runner` (UID 503).
+    fn probe_primary_user(&self, username: &str) -> Result<Option<RunnerAccount>, String>;
+
+    /// Verifies effective personal home directory isolation under `runner`'s actual reduced
+    /// execution identity (`setgroups([gid])`, `setgid(gid)`, `setuid(uid)`). Must fail closed
+    /// whenever `ci-runner` can list, traverse, enter, or write any personal home directory (such
+    /// as `primary_user.home` or other non-root/non-runner homes under `/Users`) or when
+    /// verification is ambiguous.
+    fn verify_personal_home_isolation(
+        &self,
+        runner: &RunnerAccount,
+        primary_user: Option<&RunnerAccount>,
+    ) -> Result<(), String>;
 
     /// Verifies via descriptor-relative `O_NOFOLLOW` traversal that `path` and all of its
     /// ancestors are trusted, non-symlink, non-group/world-writable, and executable.

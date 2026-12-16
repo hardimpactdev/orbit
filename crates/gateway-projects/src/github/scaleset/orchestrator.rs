@@ -1957,7 +1957,7 @@ async fn verify_private_scale_set_absent_after_204(
     Ok(ScaleSetLookupOutcome::AbsentCrossCheckedAfter204)
 }
 
-async fn verify_and_remove_runner_by_id(
+pub(super) async fn verify_and_remove_runner_by_id(
     client: &ScaleSetClient,
     scale_set_id: i64,
     runner_id: i64,
@@ -1990,7 +1990,7 @@ async fn verify_and_remove_runner_by_id(
     Ok(())
 }
 
-async fn verify_and_remove_runner_by_name(
+pub(super) async fn verify_and_remove_runner_by_name(
     client: &ScaleSetClient,
     scale_set_id: i64,
     runner_name: &str,

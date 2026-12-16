@@ -23,6 +23,7 @@ use uuid::Uuid;
 use super::ai_forwarder;
 use super::app_sign;
 use super::polar_release;
+use super::scaleset;
 use super::vmpal;
 use super::wireguard::WireGuardManager;
 use super::{config, host, metrics, sync::MacSync};
@@ -46,6 +47,8 @@ pub struct MacContext {
     pub runtime_version: Option<String>,
     /// The private routes that publish the clones' Conn Servers on the node's Orbit address.
     pub(crate) routes: Arc<vmpal::Routes>,
+    /// Host-wide native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
+    pub(crate) scaleset: Arc<scaleset::NativeRunner>,
 }
 
 impl MacContext {
@@ -268,7 +271,22 @@ impl rpc::Handler for MacRpcHandler {
     }
 
     fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
-        self.in_flight.cancel(&self.journal, call)
+        if call.kind != action::CI_SCALESET_RUN {
+            return self.in_flight.cancel(&self.journal, call);
+        }
+        if !orbit_proto::is_order_id(&call.id) {
+            return Err("validation.failed: invalid order id".into());
+        }
+        // Serialize journal recovery with delivery of this order only. Other orders remain
+        // cancellable while we check process and directory absence.
+        let Some(_claim) = self.in_flight.claim_or_signal(&call.id, true) else {
+            self.ctx.scaleset.signal_active_order(&call.id);
+            return Ok(rpc::CancelOrderReply::Signaled);
+        };
+        self.ctx
+            .scaleset
+            .cancel_idle_order(&self.journal, &call.id)
+            .map_err(|err| format!("operation.cancel_failed: {err}"))
     }
 
     fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
@@ -740,6 +758,12 @@ fn dispatch_order_with(
                 ),
             ),
         },
+        action::CI_SCALESET_RUN => {
+            let mut owned = params.clone();
+            let order_id = format!("direct.{run_id}");
+            ctx.scaleset
+                .execute_order_action_with_cancel(&order_id, run_id, &mut owned, None)
+        }
         action::MACOS_POLAR_RELEASE => match macos_polar_host_state(ctx) {
             Ok((host_state, run_as_uid)) => {
                 let runner = app_sign::SystemToolRunner {
@@ -925,11 +949,18 @@ pub struct InFlight(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
 
 impl InFlight {
     fn claim(&self, order: &str) -> Option<Claim> {
+        self.claim_or_signal(order, false)
+    }
+
+    fn claim_or_signal(&self, order: &str, signal: bool) -> Option<Claim> {
         let mut map = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.contains_key(order) {
+        if let Some(cancel) = map.get(order) {
+            if signal {
+                cancel.store(true, Ordering::Release);
+            }
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1098,7 +1129,7 @@ impl OrderHandler for MacOrderHandler {
         claim: &Self::Claim,
         resuming: bool,
         expires_at: DateTime<Utc>,
-        request: orbit_proto::ActionRequest,
+        mut request: orbit_proto::ActionRequest,
         ack_wait: Duration,
     ) -> (ActionResult, Option<Self::After>) {
         if resuming && request.kind == action::MACOS_APP_SIGN {
@@ -1108,6 +1139,19 @@ impl OrderHandler for MacOrderHandler {
                     ActionError::coded(
                         "operation.interrupted",
                         "macos.app_sign never resumes an interrupted order; send a fresh order with a new output key",
+                    ),
+                ),
+                None,
+            );
+        }
+        if resuming && request.kind == action::CI_SCALESET_RUN {
+            orbit_proto::seal::zeroize_value(&mut request.params);
+            return (
+                ActionResult::failure(
+                    request.id,
+                    ActionError::coded(
+                        "ci.scaleset_interrupted",
+                        "the agent stopped while the ci.scaleset_run ran; the one-use JIT configuration cannot be replayed",
                     ),
                 ),
                 None,
@@ -1124,6 +1168,38 @@ impl OrderHandler for MacOrderHandler {
                 ),
                 None,
             );
+        }
+        if request.kind == action::CI_SCALESET_RUN {
+            let ctx = Arc::clone(&self.ctx);
+            let order_id = claim.order.clone();
+            let cancel_flag = claim.cancel_flag();
+            return with_progress_ack(delivery, ack_wait, async move {
+                let action_id = request.id;
+                let mut params = request.params;
+                tokio::task::spawn_blocking(move || {
+                    let result = ctx.scaleset.execute_order_action_with_cancel(
+                        &order_id,
+                        action_id,
+                        &mut params,
+                        Some(cancel_flag),
+                    );
+                    (result, None)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        ActionResult::failure(
+                            action_id,
+                            ActionError::coded(
+                                "ci.runner_exec_failed",
+                                "scaleset order task panicked",
+                            ),
+                        ),
+                        None,
+                    )
+                })
+            })
+            .await;
         }
         let ctx = Arc::clone(&self.ctx);
         let sink = vmpal::JetStreamSink {
@@ -1306,14 +1382,20 @@ mod tests {
 
     fn ctx() -> MacContext {
         let state_dir = std::env::temp_dir().display().to_string();
+        let sync = Arc::new(MacSync::new(&state_dir));
+        let scaleset = Arc::new(scaleset::NativeRunner::new(
+            Path::new(&state_dir),
+            scaleset::NativeRunnerConfig::default(),
+        ));
         MacContext {
             node: "mac".into(),
-            sync: Arc::new(MacSync::new(&state_dir)),
+            sync,
             state_dir,
             primary_user: None,
             started_at: Utc::now(),
             runtime_version: None,
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
+            scaleset,
         }
     }
 
