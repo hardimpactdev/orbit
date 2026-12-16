@@ -292,41 +292,259 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
 
+/// Maximum entries retained in the thread-local Markdown parse cache.
 const MARKDOWN_CACHE_LIMIT: usize = 256;
-const HIGHLIGHT_CACHE_LIMIT: usize = 512;
+/// Aggregate byte budget (source text, parsed blocks, inline spans, and highlights) for the
+/// thread-local Markdown parse cache.
+const MARKDOWN_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum single-entry byte size admitted to the thread-local Markdown parse cache.
+const MARKDOWN_CACHE_ENTRY_MAX_BYTES: usize = 512 * 1024;
+/// Recent one-shot keys tracked before admitting a repeated Markdown source, so evolving
+/// streaming prefixes neither bloat the cache nor evict stable entries.
+const MARKDOWN_SEEN_LIMIT: usize = 512;
 
-struct BoundedCache<K, V> {
-    map: HashMap<K, V>,
-    order: VecDeque<K>,
-    limit: usize,
+/// Maximum entries retained in the thread-local syntax-highlight cache.
+const HIGHLIGHT_CACHE_LIMIT: usize = 512;
+/// Aggregate byte budget (code text and [`SyntaxSpan`]s) for the thread-local syntax-highlight
+/// cache.
+const HIGHLIGHT_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum single-entry byte size admitted to the thread-local syntax-highlight cache.
+const HIGHLIGHT_CACHE_ENTRY_MAX_BYTES: usize = 512 * 1024;
+/// Recent one-shot keys tracked before admitting a repeated code block to the highlight cache.
+const HIGHLIGHT_SEEN_LIMIT: usize = 1024;
+
+type MarkdownCacheKey = (u64, usize);
+type HighlightCacheKey = (&'static str, u64, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HighlightCachePolicy {
+    ReadWrite,
+    ReadOnly,
 }
 
-impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
-    fn new(limit: usize) -> Self {
+struct CacheEntry<V> {
+    value: V,
+    bytes: usize,
+}
+
+struct BoundedCache<K, V> {
+    map: HashMap<K, CacheEntry<V>>,
+    order: VecDeque<K>,
+    seen: HashSet<K>,
+    seen_order: VecDeque<K>,
+    limit: usize,
+    seen_limit: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V> BoundedCache<K, V> {
+    fn new(limit: usize, seen_limit: usize, max_bytes: usize) -> Self {
         Self {
             map: HashMap::with_capacity(limit.min(64)),
             order: VecDeque::with_capacity(limit.min(64)),
+            seen: HashSet::with_capacity(seen_limit.min(64)),
+            seen_order: VecDeque::with_capacity(seen_limit.min(64)),
             limit,
+            seen_limit,
+            max_bytes,
+            total_bytes: 0,
         }
     }
 
-    fn get(&self, key: &K) -> Option<V> {
-        self.map.get(key).cloned()
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key).map(|entry| &entry.value)
     }
 
-    fn insert(&mut self, key: K, value: V) {
-        if let Some(existing) = self.map.get_mut(&key) {
-            *existing = value;
+    /// Records `key` and returns `true` once it has been observed before, keeping one-shot
+    /// streaming updates out of the cache while admitting repeated stable entries.
+    fn record_seen(&mut self, key: K) -> bool {
+        if self.seen_limit == 0 || self.seen.contains(&key) {
+            return true;
+        }
+        if self.seen.len() >= self.seen_limit
+            && let Some(oldest) = self.seen_order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen_order.push_back(key);
+        self.seen.insert(key);
+        false
+    }
+
+    fn insert(&mut self, key: K, value: V, bytes: usize) {
+        if self.limit == 0 || bytes > self.max_bytes {
             return;
         }
-        if self.map.len() >= self.limit
-            && let Some(oldest) = self.order.pop_front()
+        if self.seen.remove(&key)
+            && let Some(pos) = self.seen_order.iter().position(|k| *k == key)
         {
-            self.map.remove(&oldest);
+            self.seen_order.remove(pos);
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
+        if let Some(existing) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.bytes);
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.map.len() >= self.limit
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.map.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, CacheEntry { value, bytes });
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
     }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.seen.clear();
+        self.seen_order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+}
+
+fn slice_bytes<T>(items: &[T]) -> usize {
+    items.len().saturating_mul(std::mem::size_of::<T>())
+}
+
+fn inline_spans_bytes(spans: &[InlineSpan]) -> usize {
+    let mut total = slice_bytes(spans);
+    for span in spans {
+        total = total.saturating_add(span.text.len());
+        if let Some(link) = &span.link {
+            total = total.saturating_add(link.len());
+        }
+    }
+    total
+}
+
+fn markdown_blocks_bytes(blocks: &[MarkdownBlock]) -> usize {
+    let mut total = slice_bytes(blocks);
+    for block in blocks {
+        let extra = match block {
+            MarkdownBlock::Paragraph(spans) | MarkdownBlock::Heading { spans, .. } => {
+                inline_spans_bytes(spans)
+            }
+            MarkdownBlock::CodeBlock {
+                language,
+                code,
+                highlights,
+            } => language
+                .as_ref()
+                .map_or(0, String::len)
+                .saturating_add(code.len())
+                .saturating_add(slice_bytes(highlights)),
+            MarkdownBlock::List { items, .. } => {
+                items.iter().fold(slice_bytes(items), |acc, item| {
+                    acc.saturating_add(markdown_blocks_bytes(&item.blocks))
+                })
+            }
+            MarkdownBlock::Blockquote(inner) => markdown_blocks_bytes(inner),
+            MarkdownBlock::Table { headers, rows } => {
+                let mut table_bytes = slice_bytes(headers).saturating_add(slice_bytes(rows));
+                for cell in headers {
+                    table_bytes = table_bytes.saturating_add(inline_spans_bytes(cell));
+                }
+                for row in rows {
+                    table_bytes = table_bytes.saturating_add(slice_bytes(row));
+                    for cell in row {
+                        table_bytes = table_bytes.saturating_add(inline_spans_bytes(cell));
+                    }
+                }
+                table_bytes
+            }
+            MarkdownBlock::ThematicBreak => 0,
+            MarkdownBlock::ArtifactTemplate(template) => template
+                .display_name
+                .len()
+                .saturating_add(template.skill_name.len()),
+        };
+        total = total.saturating_add(extra);
+    }
+    total
+}
+
+fn markdown_entry_bytes(src: &str, blocks: &[MarkdownBlock]) -> usize {
+    const OVERHEAD: usize = std::mem::size_of::<MarkdownCacheKey>() * 2
+        + std::mem::size_of::<CacheEntry<(String, Vec<MarkdownBlock>)>>();
+    OVERHEAD
+        .saturating_add(src.len())
+        .saturating_add(markdown_blocks_bytes(blocks))
+}
+
+fn highlight_entry_bytes(code: &str, spans: &[SyntaxSpan]) -> usize {
+    const OVERHEAD: usize = std::mem::size_of::<HighlightCacheKey>() * 2
+        + std::mem::size_of::<CacheEntry<(String, Vec<SyntaxSpan>)>>();
+    OVERHEAD
+        .saturating_add(code.len())
+        .saturating_add(slice_bytes(spans))
+}
+
+/// Returns whether `raw` (the source slice of an `mdast::Code` node) opens a fenced code block
+/// without a matching closing fence, such as a block still streaming in.
+fn is_open_fenced_code(raw: &str) -> bool {
+    let first_line = raw
+        .split('\n')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+    let leading_spaces = first_line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let trimmed = &first_line[leading_spaces..];
+    let Some(&fence_char) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if fence_char != b'`' && fence_char != b'~' {
+        return false;
+    }
+    let fence_len = trimmed.bytes().take_while(|&b| b == fence_char).count();
+    if fence_len < 3 {
+        return false;
+    }
+    let Some((_, rest)) = raw.split_once('\n') else {
+        return true;
+    };
+    let rest = rest.trim_end_matches(['\r', '\n']);
+    let last_line = rest
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+    let mut closing = last_line.trim_start_matches([' ', '\t']);
+    while let Some(after) = closing.strip_prefix('>') {
+        closing = after.trim_start_matches([' ', '\t']);
+    }
+    let closing_len = closing.bytes().take_while(|&b| b == fence_char).count();
+    !(closing_len >= fence_len
+        && closing[closing_len..]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t'))
 }
 
 fn quick_hash(text: &str) -> u64 {
@@ -336,10 +554,18 @@ fn quick_hash(text: &str) -> u64 {
 }
 
 thread_local! {
-    static MARKDOWN_CACHE: RefCell<BoundedCache<(u64, usize), (String, Vec<MarkdownBlock>)>> =
-        RefCell::new(BoundedCache::new(MARKDOWN_CACHE_LIMIT));
-    static HIGHLIGHT_CACHE: RefCell<BoundedCache<(String, u64, usize), (String, Vec<SyntaxSpan>)>> =
-        RefCell::new(BoundedCache::new(HIGHLIGHT_CACHE_LIMIT));
+    static MARKDOWN_CACHE: RefCell<BoundedCache<MarkdownCacheKey, (String, Vec<MarkdownBlock>)>> =
+        RefCell::new(BoundedCache::new(
+            MARKDOWN_CACHE_LIMIT,
+            MARKDOWN_SEEN_LIMIT,
+            MARKDOWN_CACHE_MAX_BYTES,
+        ));
+    static HIGHLIGHT_CACHE: RefCell<BoundedCache<HighlightCacheKey, (String, Vec<SyntaxSpan>)>> =
+        RefCell::new(BoundedCache::new(
+            HIGHLIGHT_CACHE_LIMIT,
+            HIGHLIGHT_SEEN_LIMIT,
+            HIGHLIGHT_CACHE_MAX_BYTES,
+        ));
 }
 
 /// Parses GitHub-flavored Markdown into a list of render-ready [`MarkdownBlock`]s. Top-level
@@ -351,14 +577,19 @@ pub fn parse_markdown(src: &str) -> Vec<MarkdownBlock> {
         cache
             .borrow()
             .get(&key)
-            .and_then(|(cached_src, blocks)| (cached_src == src).then_some(blocks))
+            .and_then(|(cached_src, blocks)| (cached_src == src).then(|| blocks.clone()))
     }) {
         return hit;
     }
     let mut blocks = Vec::new();
+    let mut has_open_fence = false;
     for segment in artifact_template::split_segments(src) {
         match segment {
-            Segment::Markdown(text) => blocks.extend(parse_markdown_segment(text)),
+            Segment::Markdown(text) => {
+                let (segment_blocks, open_fence) = parse_markdown_segment(text);
+                has_open_fence |= open_fence;
+                blocks.extend(segment_blocks);
+            }
             Segment::Template(template) => blocks.push(MarkdownBlock::ArtifactTemplate(template)),
             Segment::Literal(text) => blocks.push(MarkdownBlock::Paragraph(vec![InlineSpan {
                 text: text.to_owned(),
@@ -367,44 +598,54 @@ pub fn parse_markdown(src: &str) -> Vec<MarkdownBlock> {
             }])),
         }
     }
-    // Skip caching huge transient strings (> 256 KiB) to keep UI thread-local memory bounded.
-    if src.len() <= 256 * 1024 {
-        MARKDOWN_CACHE.with(|cache| {
-            cache
-                .borrow_mut()
-                .insert(key, (src.to_owned(), blocks.clone()));
-        });
-    }
-    blocks
-}
-
-fn parse_markdown_segment(src: &str) -> Vec<MarkdownBlock> {
-    if src.trim().is_empty() {
-        return Vec::new();
-    }
-    let Ok(root) = markdown::to_mdast(src, &markdown::ParseOptions::gfm()) else {
-        return vec![MarkdownBlock::Paragraph(vec![InlineSpan {
-            text: src.to_owned(),
-            style: InlineStyle::default(),
-            link: None,
-        }])];
-    };
-    let mut blocks = Vec::new();
-    if let Node::Root(root) = root {
-        for child in &root.children {
-            collect_block(child, &mut blocks);
+    // Skip caching open fences and oversized entries, and admit only repeated sources so evolving
+    // streaming prefixes do not accumulate or evict stable entries.
+    if !has_open_fence && src.len() <= MARKDOWN_CACHE_ENTRY_MAX_BYTES {
+        let entry_bytes = markdown_entry_bytes(src, &blocks);
+        if entry_bytes <= MARKDOWN_CACHE_ENTRY_MAX_BYTES {
+            MARKDOWN_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.record_seen(key) {
+                    cache.insert(key, (src.to_owned(), blocks.clone()), entry_bytes);
+                }
+            });
         }
     }
     blocks
 }
 
-fn collect_block(node: &Node, out: &mut Vec<MarkdownBlock>) {
+fn parse_markdown_segment(src: &str) -> (Vec<MarkdownBlock>, bool) {
+    if src.trim().is_empty() {
+        return (Vec::new(), false);
+    }
+    let Ok(root) = markdown::to_mdast(src, &markdown::ParseOptions::gfm()) else {
+        return (
+            vec![MarkdownBlock::Paragraph(vec![InlineSpan {
+                text: src.to_owned(),
+                style: InlineStyle::default(),
+                link: None,
+            }])],
+            false,
+        );
+    };
+    let mut blocks = Vec::new();
+    let mut has_open_fence = false;
+    if let Node::Root(root) = root {
+        for child in &root.children {
+            has_open_fence |= collect_block(child, src, &mut blocks);
+        }
+    }
+    (blocks, has_open_fence)
+}
+
+fn collect_block(node: &Node, src: &str, out: &mut Vec<MarkdownBlock>) -> bool {
     match node {
         Node::Paragraph(p) => {
             let spans = collect_inlines(&p.children, InlineStyle::default(), None);
             if !spans.is_empty() {
                 out.push(MarkdownBlock::Paragraph(spans));
             }
+            false
         }
         Node::Heading(h) => {
             let spans = collect_inlines(&h.children, InlineStyle::default(), None);
@@ -414,8 +655,18 @@ fn collect_block(node: &Node, out: &mut Vec<MarkdownBlock>) {
                     spans,
                 });
             }
+            false
         }
         Node::Code(c) => {
+            let open_fence = node
+                .position()
+                .and_then(|pos| src.get(pos.start.offset..pos.end.offset))
+                .is_some_and(is_open_fenced_code);
+            let policy = if open_fence {
+                HighlightCachePolicy::ReadOnly
+            } else {
+                HighlightCachePolicy::ReadWrite
+            };
             let language = c
                 .lang
                 .as_deref()
@@ -424,21 +675,23 @@ fn collect_block(node: &Node, out: &mut Vec<MarkdownBlock>) {
                 .map(ToOwned::to_owned);
             let highlights = language
                 .as_deref()
-                .map(|lang| highlight_code_spans(lang, &c.value))
+                .map(|lang| highlight_code_spans_with_policy(lang, &c.value, policy))
                 .unwrap_or_default();
             out.push(MarkdownBlock::CodeBlock {
                 language,
                 code: c.value.clone(),
                 highlights,
             });
+            open_fence
         }
         Node::List(list) => {
             let mut items = Vec::with_capacity(list.children.len());
+            let mut has_open_fence = false;
             for child in &list.children {
                 if let Node::ListItem(item) = child {
                     let mut item_blocks = Vec::new();
                     for inner in &item.children {
-                        collect_block(inner, &mut item_blocks);
+                        has_open_fence |= collect_block(inner, src, &mut item_blocks);
                     }
                     items.push(ListItem {
                         checked: item.checked,
@@ -451,15 +704,18 @@ fn collect_block(node: &Node, out: &mut Vec<MarkdownBlock>) {
                 start: list.start.unwrap_or(1),
                 items,
             });
+            has_open_fence
         }
         Node::Blockquote(bq) => {
             let mut inner_blocks = Vec::new();
+            let mut has_open_fence = false;
             for child in &bq.children {
-                collect_block(child, &mut inner_blocks);
+                has_open_fence |= collect_block(child, src, &mut inner_blocks);
             }
             if !inner_blocks.is_empty() {
                 out.push(MarkdownBlock::Blockquote(inner_blocks));
             }
+            has_open_fence
         }
         Node::Table(table) => {
             let mut headers = Vec::new();
@@ -488,8 +744,12 @@ fn collect_block(node: &Node, out: &mut Vec<MarkdownBlock>) {
             if !headers.is_empty() || !rows.is_empty() {
                 out.push(MarkdownBlock::Table { headers, rows });
             }
+            false
         }
-        Node::ThematicBreak(_) => out.push(MarkdownBlock::ThematicBreak),
+        Node::ThematicBreak(_) => {
+            out.push(MarkdownBlock::ThematicBreak);
+            false
+        }
         Node::Html(html) => {
             let trimmed = html.value.trim();
             if !trimmed.is_empty() && !(trimmed.starts_with("<!--") && trimmed.ends_with("-->")) {
@@ -499,8 +759,9 @@ fn collect_block(node: &Node, out: &mut Vec<MarkdownBlock>) {
                     link: None,
                 }]));
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -644,15 +905,23 @@ fn push_span(out: &mut Vec<InlineSpan>, text: &str, style: InlineStyle, link: Op
 
 /// Runs syntect over `code` for `language` and returns non-overlapping [`SyntaxSpan`]s.
 pub fn highlight_code_spans(language: &str, code: &str) -> Vec<SyntaxSpan> {
+    highlight_code_spans_with_policy(language, code, HighlightCachePolicy::ReadWrite)
+}
+
+fn highlight_code_spans_with_policy(
+    language: &str,
+    code: &str,
+    policy: HighlightCachePolicy,
+) -> Vec<SyntaxSpan> {
     let Some(syntax) = find_syntax(language) else {
         return Vec::new();
     };
-    let cache_key = (syntax.name.clone(), quick_hash(code), code.len());
+    let cache_key = (syntax.name.as_str(), quick_hash(code), code.len());
     if let Some(hit) = HIGHLIGHT_CACHE.with(|cache| {
         cache
             .borrow()
             .get(&cache_key)
-            .and_then(|(cached_code, spans)| (cached_code == code).then_some(spans))
+            .and_then(|(cached_code, spans)| (cached_code == code).then(|| spans.clone()))
     }) {
         return hit;
     }
@@ -699,12 +968,22 @@ pub fn highlight_code_spans(language: &str, code: &str) -> Vec<SyntaxSpan> {
             span.range = span.range.start.saturating_sub(skip)..span.range.end - skip;
         }
     }
-    if original_code.len() <= 256 * 1024 {
-        HIGHLIGHT_CACHE.with(|cache| {
-            cache
-                .borrow_mut()
-                .insert(cache_key, (original_code.to_owned(), spans.clone()));
-        });
+    if policy == HighlightCachePolicy::ReadWrite
+        && original_code.len() <= HIGHLIGHT_CACHE_ENTRY_MAX_BYTES
+    {
+        let entry_bytes = highlight_entry_bytes(original_code, &spans);
+        if entry_bytes <= HIGHLIGHT_CACHE_ENTRY_MAX_BYTES {
+            HIGHLIGHT_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.record_seen(cache_key) {
+                    cache.insert(
+                        cache_key,
+                        (original_code.to_owned(), spans.clone()),
+                        entry_bytes,
+                    );
+                }
+            });
+        }
     }
     spans
 }
@@ -4112,5 +4391,212 @@ mod tests {
 
         let (_, vcx) = cx.add_window_view(|_, _| Probe);
         vcx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[test]
+    fn streaming_partials_and_open_fences_skip_caches_while_stable_entries_hit() {
+        use std::fmt::Write as _;
+
+        MARKDOWN_CACHE.with(|cache| cache.borrow_mut().clear());
+        HIGHLIGHT_CACHE.with(|cache| cache.borrow_mut().clear());
+
+        let mut prose = String::from("Streaming reply");
+        for i in 0..80 {
+            write!(&mut prose, " token_{i}").expect("write prose");
+            let _ = parse_markdown(&prose);
+        }
+        assert_eq!(
+            MARKDOWN_CACHE.with(|cache| cache.borrow().entry_count()),
+            0,
+            "one-shot growing streaming prose must not accumulate in MARKDOWN_CACHE"
+        );
+        assert_eq!(
+            MARKDOWN_CACHE.with(|cache| cache.borrow().total_bytes()),
+            0,
+            "empty MARKDOWN_CACHE must account for zero bytes"
+        );
+
+        let mut open_fence = String::from("```rust\n");
+        for i in 0..80 {
+            writeln!(&mut open_fence, "let line_{i} = {i};").expect("write code");
+            let _ = parse_markdown(&open_fence);
+        }
+        // Even repeating the same unclosed fence must not retain it in either cache.
+        let _ = parse_markdown(&open_fence);
+        assert_eq!(
+            MARKDOWN_CACHE.with(|cache| cache.borrow().entry_count()),
+            0,
+            "open fenced code blocks must not be retained in MARKDOWN_CACHE"
+        );
+        assert_eq!(
+            HIGHLIGHT_CACHE.with(|cache| cache.borrow().entry_count()),
+            0,
+            "open fenced code blocks must not be retained in HIGHLIGHT_CACHE"
+        );
+
+        let mut direct_code = String::new();
+        for i in 0..50 {
+            writeln!(&mut direct_code, "const V_{i}: usize = {i};").expect("write direct code");
+            let _ = highlight_code_spans("rust", &direct_code);
+        }
+        assert_eq!(
+            HIGHLIGHT_CACHE.with(|cache| cache.borrow().entry_count()),
+            0,
+            "one-shot growing snippets passed to highlight_code_spans must not be retained"
+        );
+
+        // Once a fence closes, streaming prose after it caches the stable code block while
+        // keeping evolving message prefixes out of MARKDOWN_CACHE.
+        let mut with_closed =
+            String::from("```rust\nfn stable(x: usize) -> usize { x + 1 }\n```\n");
+        let mut last_blocks = Vec::new();
+        for i in 0..40 {
+            write!(&mut with_closed, " word_{i}").expect("write trailing prose");
+            last_blocks = parse_markdown(&with_closed);
+        }
+        assert_eq!(
+            MARKDOWN_CACHE.with(|cache| cache.borrow().entry_count()),
+            0,
+            "evolving prose after a closed fence must not be retained in MARKDOWN_CACHE"
+        );
+        let Some(MarkdownBlock::CodeBlock { code, .. }) = last_blocks.first() else {
+            panic!("expected closed code block first");
+        };
+        let rust_syntax = find_syntax("rust").expect("rust syntax").name.as_str();
+        let highlight_key = (rust_syntax, quick_hash(code), code.len());
+        assert_eq!(
+            HIGHLIGHT_CACHE.with(|cache| cache.borrow().entry_count()),
+            1,
+            "closed code block repeated across streaming updates should occupy one cache entry"
+        );
+        assert!(
+            HIGHLIGHT_CACHE.with(|cache| cache.borrow().contains_key(&highlight_key)),
+            "closed code block key must be cached for reuse"
+        );
+
+        // A repeated stable Markdown document is admitted on the second call and hits thereafter.
+        let stable = "Stable card summary with **emphasis** and `inline`.";
+        let first = parse_markdown(stable);
+        assert_eq!(
+            MARKDOWN_CACHE.with(|cache| cache.borrow().entry_count()),
+            0,
+            "first parse of a closed document should only record it as seen"
+        );
+        let second = parse_markdown(stable);
+        let stable_key = (quick_hash(stable), stable.len());
+        assert_eq!(
+            MARKDOWN_CACHE.with(|cache| cache.borrow().entry_count()),
+            1,
+            "second parse of a stable document should admit it to MARKDOWN_CACHE"
+        );
+        assert!(
+            MARKDOWN_CACHE.with(|cache| cache.borrow().contains_key(&stable_key)),
+            "stable document key must be stored in MARKDOWN_CACHE"
+        );
+        assert_eq!(
+            MARKDOWN_CACHE.with(|cache| cache.borrow().total_bytes()),
+            markdown_entry_bytes(stable, &second),
+            "tracked MARKDOWN_CACHE bytes must match entry byte accounting"
+        );
+        let third = parse_markdown(stable);
+        assert_eq!(first, second, "first and second parses must agree");
+        assert_eq!(second, third, "cached parse must match uncached parse");
+    }
+
+    #[test]
+    fn cache_byte_budgets_account_for_parsed_content_spans_and_fence_state() {
+        assert!(is_open_fenced_code("```rust"), "single-line fence is open");
+        assert!(
+            is_open_fenced_code("```rust\nlet x = 1;"),
+            "fence without closing line is open"
+        );
+        assert!(
+            !is_open_fenced_code("```rust\nlet x = 1;\n```"),
+            "matching backtick fence is closed"
+        );
+        assert!(
+            !is_open_fenced_code("```rust\nlet x = 1;\n```\r\n"),
+            "matching fence ending with CRLF is closed"
+        );
+        assert!(
+            is_open_fenced_code("~~~rust\nlet x = 1;"),
+            "unclosed tilde fence is open"
+        );
+        assert!(
+            !is_open_fenced_code("~~~rust\nlet x = 1;\n~~~"),
+            "matching tilde fence is closed"
+        );
+        assert!(
+            is_open_fenced_code("```rust\n> let x = 1;"),
+            "unclosed blockquote fence is open"
+        );
+        assert!(
+            !is_open_fenced_code("```rust\n> let x = 1;\n> ```"),
+            "closed blockquote fence is closed"
+        );
+        assert!(
+            !is_open_fenced_code("    ```rust\n    indented"),
+            "four-space indented code block is not an open fence"
+        );
+
+        let sample = "```rust\nfn count(items: &[usize]) -> usize { items.len() }\n```";
+        let blocks = parse_markdown(sample);
+        let Some(MarkdownBlock::CodeBlock {
+            code, highlights, ..
+        }) = blocks.first()
+        else {
+            panic!("expected code block");
+        };
+        assert!(
+            !highlights.is_empty(),
+            "sample rust block should produce syntax spans"
+        );
+        let md_bytes = markdown_entry_bytes(sample, &blocks);
+        assert!(
+            md_bytes > sample.len() + code.len() + slice_bytes(highlights),
+            "markdown_entry_bytes ({md_bytes}) must include source, parsed code, spans, and overhead"
+        );
+        let hl_bytes = highlight_entry_bytes(code, highlights);
+        assert!(
+            hl_bytes > code.len() + slice_bytes(highlights),
+            "highlight_entry_bytes ({hl_bytes}) must include code, spans, and overhead"
+        );
+
+        let budget = md_bytes * 2 + 64;
+        let mut cache: BoundedCache<usize, usize> = BoundedCache::new(64, 0, budget);
+        for id in 0..5 {
+            cache.insert(id, id, md_bytes);
+        }
+        assert!(
+            cache.total_bytes() <= budget,
+            "aggregate bytes ({}) must stay within budget ({budget})",
+            cache.total_bytes()
+        );
+        assert_eq!(
+            cache.entry_count(),
+            2,
+            "byte budget should evict older entries before hitting the entry-count cap"
+        );
+        assert!(
+            !cache.contains_key(&0),
+            "oldest entry must be evicted when aggregate byte budget is exceeded"
+        );
+        assert!(
+            cache.contains_key(&4),
+            "newest entry must remain cached after byte-budget eviction"
+        );
+
+        let before_bytes = cache.total_bytes();
+        cache.insert(99, 99, budget + 1);
+        assert_eq!(
+            cache.entry_count(),
+            2,
+            "oversized entry must be rejected without evicting existing entries"
+        );
+        assert_eq!(
+            cache.total_bytes(),
+            before_bytes,
+            "rejecting an oversized entry must preserve tracked byte total"
+        );
     }
 }
