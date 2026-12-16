@@ -80,7 +80,8 @@ needs the Developer ID identity.
   `orbit-nckrtl[bot]` GitHub App (immutable bot user ID `331678173`, `type: Bot`, matching PR
   author, actor, `actor_id`, `triggering_actor` and `sender`), human pushes to `refs/heads/main`,
   or verified `github-merge-queue[bot]` pushes to `refs/heads/main` (immutable bot user ID
-  `118344674`, `type: Bot`, matching `actor`, `actor_id`, `triggering_actor` and `sender`), and
+  `118344674`, `type: Bot`, matching `actor`, `actor_id` and `sender`, with `triggering_actor`
+  matching `github-merge-queue[bot]` or owner `nckrtl` on reruns), and
   falls back to GitHub-hosted `xcode-27` for forks, untrusted users, all other bots (including
   Dependabot), mismatched triggers, other automated pushes (including pushes by
   `orbit-nckrtl[bot]`), `merge_group`, `workflow_dispatch`, other events, alternate repositories,

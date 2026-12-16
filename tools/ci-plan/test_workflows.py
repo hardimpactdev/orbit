@@ -64,7 +64,7 @@ SELF_HOSTED_TRUST_CONDITION = (
     " && github.ref == 'refs/heads/main'"
     " && github.actor == 'github-merge-queue[bot]'"
     " && github.actor_id == '118344674'"
-    " && github.triggering_actor == 'github-merge-queue[bot]'"
+    " && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl')"
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'github-merge-queue[bot]'"
     " && github.event.sender.id == 118344674))"
@@ -581,7 +581,10 @@ class WorkflowTests(unittest.TestCase):
                 ),
                 expected_expr.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
                 expected_expr.replace("&& github.actor_id == '118344674' ", ""),
-                expected_expr.replace("&& github.triggering_actor == 'github-merge-queue[bot]' ", ""),
+                expected_expr.replace("&& (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') ", ""),
+                expected_expr.replace("|| github.triggering_actor == 'nckrtl'", "|| github.triggering_actor == 'other-user'"),
+                expected_expr.replace("|| github.triggering_actor == 'nckrtl'", "|| github.triggering_actor != ''"),
+                expected_expr.replace("|| github.triggering_actor == 'nckrtl'", "|| !endsWith(github.triggering_actor, '[bot]')"),
                 expected_expr.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' ", "&& github.event.sender.login == 'github-merge-queue[bot]' "),
                 expected_expr.replace("&& github.event.sender.login == 'github-merge-queue[bot]' ", ""),
                 expected_expr.replace(" && github.event.sender.id == 118344674", ""),
@@ -791,6 +794,14 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(str(eval_github_expression(expr, push_base)), target_runner)
                 self.assertEqual(str(eval_github_expression(expr, merge_queue_bot_push)), target_runner)
                 self.assertEqual(
+                    str(eval_github_expression(expr, merge_queue_bot_push | {"github.triggering_actor": "nckrtl"})),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(expr, merge_queue_bot_push | {"github.triggering_actor": "NCKRTL"})),
+                    target_runner,
+                )
+                self.assertEqual(
                     str(eval_github_expression(
                         expr,
                         merge_queue_bot_push | {
@@ -935,9 +946,35 @@ class WorkflowTests(unittest.TestCase):
                     ("merge queue bot leading-zero actor_id", merge_queue_bot_push | {"github.actor_id": "0118344674"}),
                     ("merge queue bot empty actor_id", merge_queue_bot_push | {"github.actor_id": ""}),
                     ("merge queue bot missing actor_id", {k: v for k, v in merge_queue_bot_push.items() if k != "github.actor_id"}),
-                    ("merge queue bot mismatched human triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "nckrtl"}),
+                    ("merge queue bot mismatched other human triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "maintainer"}),
+                    ("merge queue bot mismatched official app bot triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "orbit-nckrtl[bot]"}),
                     ("merge queue bot mismatched other bot triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "github-actions[bot]"}),
                     ("merge queue bot missing triggering_actor", {k: v for k, v in merge_queue_bot_push.items() if k != "github.triggering_actor"}),
+                    ("owner rerun of merge queue bot push on alternate repo", merge_queue_bot_push | {
+                        "github.repository": "other-org/orbit",
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of merge queue bot push to feature branch", merge_queue_bot_push | {
+                        "github.ref": "refs/heads/feature",
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of merge_group event", merge_queue_bot_push | {
+                        "github.event_name": "merge_group",
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of merge queue bot wrong actor_id", merge_queue_bot_push | {
+                        "github.actor_id": "118344675",
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of merge queue bot wrong sender.id", merge_queue_bot_push | {
+                        "github.event.sender.id": 118344675,
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of other bot push to main", merge_queue_bot_push | {
+                        "github.actor": "github-actions[bot]",
+                        "github.event.sender.login": "github-actions[bot]",
+                        "github.triggering_actor": "nckrtl",
+                    }),
                     ("merge queue bot User sender.type", merge_queue_bot_push | {"github.event.sender.type": "User"}),
                     ("merge queue bot missing sender.type", {k: v for k, v in merge_queue_bot_push.items() if k != "github.event.sender.type"}),
                     ("merge queue bot wrong sender.login", merge_queue_bot_push | {"github.event.sender.login": "github-actions[bot]"}),
@@ -1164,6 +1201,8 @@ class WorkflowTests(unittest.TestCase):
                     self.assertIs(eval_github_expression(app_bot_match_expr, ctx), False, label)
 
                 self.assertIs(eval_github_expression(mq_bot_match_expr, merge_queue_bot_push), True)
+                self.assertIs(eval_github_expression(mq_bot_match_expr, merge_queue_bot_push | {"github.triggering_actor": "nckrtl"}), True)
+                self.assertIs(eval_github_expression(mq_bot_match_expr, merge_queue_bot_push | {"github.triggering_actor": "NCKRTL"}), True)
                 for label, ctx in (
                     ("human push", push_base),
                     ("human PR", pr_base),
@@ -1173,7 +1212,8 @@ class WorkflowTests(unittest.TestCase):
                     ("wrong actor", merge_queue_bot_push | {"github.actor": "github-actions[bot]"}),
                     ("wrong actor_id", merge_queue_bot_push | {"github.actor_id": "118344675"}),
                     ("leading-zero actor_id", merge_queue_bot_push | {"github.actor_id": "0118344674"}),
-                    ("mismatched triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "nckrtl"}),
+                    ("mismatched other human triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "maintainer"}),
+                    ("mismatched other bot triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "github-actions[bot]"}),
                     ("wrong sender.type", merge_queue_bot_push | {"github.event.sender.type": "User"}),
                     ("wrong sender.login", merge_queue_bot_push | {"github.event.sender.login": "github-actions[bot]"}),
                     ("wrong sender.id", merge_queue_bot_push | {"github.event.sender.id": 118344675}),

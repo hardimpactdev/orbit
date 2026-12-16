@@ -124,7 +124,8 @@ jobs:
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
-      && github.triggering_actor == 'github-merge-queue[bot]'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
@@ -1090,7 +1091,8 @@ jobs:
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
-      && github.triggering_actor == 'github-merge-queue[bot]'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))

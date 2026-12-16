@@ -1096,7 +1096,7 @@ const SELF_HOSTED_TRUST_CONDITION =
   "github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || " +
   "(github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor))))) || " +
   "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173 && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173) || " +
-  "(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && github.triggering_actor == 'github-merge-queue[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && github.event.sender.id == 118344674))";
+  "(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && github.event.sender.id == 118344674))";
 
 const RELEASE_SELF_HOSTED_TRUST_CONDITION =
   "github.repository == 'hardimpactdev/orbit' && " +
@@ -1128,7 +1128,8 @@ function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
  * Each routes to its fixed self-hosted runner label only under its exact expression on
  * `hardimpactdev/orbit` for trusted human same-repo PRs, same-repo PRs authored and triggered by
  * the official `orbit-nckrtl[bot]` GitHub App user ID 331678173, human pushes to `main`, or
- * verified `github-merge-queue[bot]` (user ID 118344674) pushes to `main`, falling back to
+ * verified `github-merge-queue[bot]` (user ID 118344674) pushes to `main` (including reruns
+ * triggered by owner `nckrtl`), falling back to
  * `xcode-27` otherwise. Never treated as GitHub-hosted: `hostedRunsOn` stays false and
  * `selfHostedJobs` still reports them. Each job also runs a guarded `Reset self-hosted workspace`
  * step from `runner.temp` before `actions/checkout` when `runner.environment != 'github-hosted'`
