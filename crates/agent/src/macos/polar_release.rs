@@ -8,7 +8,7 @@
 //! or VMPal tool.
 //!
 //! - Embedded trusted `conn/apps/ios/scripts/ios_release.py` is staged into root-owned immutable
-//!   `in/ios_release.py` (`0440 root:gid`) and run under `/usr/local/bin/python3 -I`; untrusted
+//!   `in/ios_release.py` (`0400 root:wheel` + signing-user-only Darwin ACL) and run under `/usr/local/bin/python3 -I`; untrusted
 //!   source code is never executed on the host.
 //! - `phase = "prepare"` reads live Polar installed version/build and ledger high-water via
 //!   `ios_release.py status`, allocates and persists a strictly monotonic decimal build number
