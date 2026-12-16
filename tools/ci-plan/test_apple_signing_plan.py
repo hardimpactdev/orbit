@@ -238,7 +238,7 @@ class SelectionTests(unittest.TestCase):
         )
         self.assertTrue(asp.TARGETS[rs.STATION_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.TECHNICIAN_DARWIN]["signing_enabled"])
-        self.assertTrue(asp.TARGETS[rs.COMMANDER_MACOS]["signing_enabled"])
+        self.assertFalse(asp.TARGETS[rs.COMMANDER_MACOS]["signing_enabled"])
         self.assertEqual(
             asp.COMMANDER_AUTHORIZE_STEP_NAME,
             "Authorize pinned Commander signing input",

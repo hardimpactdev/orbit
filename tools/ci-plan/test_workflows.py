@@ -2209,9 +2209,17 @@ class WorkflowTests(unittest.TestCase):
         for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl"):
             self.assertNotIn(forbidden, auth_step["run"])
 
-        # Truthful messaging: eligible pinned summary no longer says signing disabled/gated.
+        # Truthful messaging: verified eligible pinned input while Hub signing activation remains gated pending proof.
         self.assertNotIn("Signing Disabled / Gated on Chromium", confirm_step["run"])
+        self.assertIn("verified eligible pinned signing input", confirm_step["run"])
+        self.assertIn("Hub signing activation remains gated", confirm_step["run"])
         self.assertIn("never eligible for Hub signing", unpinned_step["run"])
+        workflow_text = (ROOT / ".github/workflows/apple-signing-inputs.yml").read_text(encoding="utf-8")
+        self.assertNotIn("apple-signing-activation", workflow_text)
+        self.assertNotIn("Hub admission prepared", workflow_text)
+        status_text = (ROOT / "conn/apps/gpui/docs/status.md").read_text(encoding="utf-8")
+        self.assertNotIn("apple-signing-activation", status_text)
+        self.assertNotIn("Hub admission prepared", status_text)
 
         # Evaluate exact step `if:` conditions across pinned, unpinned-bootstrap, empty, and bogus states.
         for status, expect_pinned, expect_unpinned in (
@@ -2663,8 +2671,10 @@ class WorkflowTests(unittest.TestCase):
         )
 
         sample_cef_version = "156.0.26+g8ea0c73+chromium-156.0.8078.88"
+        sample_cef_tag = "cef-156.0.26-g8ea0c73"
         sample_cef_sha = "f" * 64
         sample_cef_bytes = 142345678
+        sample_cef_url = f"https://github.com/hardimpactdev/orbit/releases/download/{sample_cef_tag}/conn-cef-macos-arm64.zip"
 
         def run_commander(mutate=None, *, pin_status="pinned"):
             with tempfile.TemporaryDirectory() as tmp:
@@ -2696,8 +2706,12 @@ class WorkflowTests(unittest.TestCase):
                         plist_obj["OrbitCefArchiveBytes"] = 139_999_999
                     else:
                         plist_obj["OrbitCefArchiveBytes"] = sample_cef_bytes
+                    if mutate == "pinned_extra_cef_key":
+                        plist_obj["OrbitCefExtra"] = "unexpected"
                 elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_stray_cef_key":
                     plist_obj["OrbitCefVersion"] = sample_cef_version
+                elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_extra_cef_key":
+                    plist_obj["OrbitCefExtra"] = "unexpected"
                 plist_bytes = plistlib.dumps(plist_obj)
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w") as zf:
@@ -2732,6 +2746,10 @@ class WorkflowTests(unittest.TestCase):
                     "RUNNER_TEMP": str(runner_temp),
                     "VERSION": version,
                     "CEF_PIN_STATUS": "bogus" if mutate == "unknown_pin_status" else pin_status,
+                    "CEF_RELEASE_TAG": (
+                        "cef-999.0.0-gdeadbee" if mutate == "pinned_wrong_release_tag"
+                        else ("" if mutate == "unpinned_empty_release_tag" else sample_cef_tag)
+                    ),
                     "CEF_VERSION": sample_cef_version if pin_status == "pinned" else "",
                     "CEF_ARCHIVE_SHA256": sample_cef_sha if pin_status == "pinned" else "",
                     "CEF_ARCHIVE_BYTES": (
@@ -2760,7 +2778,11 @@ class WorkflowTests(unittest.TestCase):
             ("pinned_wrong_cef_sha", "pinned"),
             ("pinned_bytes_as_string", "pinned"),
             ("pinned_bytes_below_min", "pinned"),
+            ("pinned_extra_cef_key", "pinned"),
+            ("pinned_wrong_release_tag", "pinned"),
             ("unpinned_stray_cef_key", "unpinned-bootstrap"),
+            ("unpinned_extra_cef_key", "unpinned-bootstrap"),
+            ("unpinned_empty_release_tag", "unpinned-bootstrap"),
             ("unknown_pin_status", "pinned"),
         ):
             with self.subTest(commander_negative=bad):
@@ -2804,12 +2826,13 @@ class WorkflowTests(unittest.TestCase):
                 return proc, parsed
 
         good_release = {
-            "tag_name": "cef-156.0.26-g8ea0c73",
+            "tag_name": sample_cef_tag,
             "draft": False,
             "prerelease": True,
             "assets": [{
                 "name": "conn-cef-macos-arm64.zip",
                 "state": "uploaded",
+                "browser_download_url": sample_cef_url,
                 "digest": f"sha256:{sample_cef_sha}",
                 "size": sample_cef_bytes,
             }],
@@ -2845,6 +2868,10 @@ class WorkflowTests(unittest.TestCase):
             ("non-prerelease", 200, good_release | {"prerelease": False}, 0),
             ("wrong tag", 200, good_release | {"tag_name": "cef-other"}, 0),
             ("missing asset", 200, good_release | {"assets": []}, 0),
+            ("extra release asset", 200, good_release | {"assets": [good_release["assets"][0], {"name": "extra.txt", "state": "uploaded"}]}, 0),
+            ("wrong asset name", 200, good_release | {"assets": [good_release["assets"][0] | {"name": "other.zip"}]}, 0),
+            ("wrong browser_download_url", 200, good_release | {"assets": [good_release["assets"][0] | {"browser_download_url": "https://evil.example/conn-cef-macos-arm64.zip"}]}, 0),
+            ("missing browser_download_url", 200, good_release | {"assets": [{k: v for k, v in good_release["assets"][0].items() if k != "browser_download_url"}]}, 0),
             ("un-uploaded asset", 200, good_release | {"assets": [good_release["assets"][0] | {"state": "starter"}]}, 0),
             ("missing digest", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": None}]}, 0),
             ("bad digest prefix", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": sample_cef_sha}]}, 0),
