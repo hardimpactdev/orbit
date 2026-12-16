@@ -8,6 +8,7 @@
 //!
 //! Commands:
 //! - `{"cmd":"dump"}`: theme, connection status, projects, threads, selection, timeline.
+//! - `{"cmd":"painted"}`: the chat items painted from the viewport top, with window Y and text.
 //! - `{"cmd":"screenshot","path":"..png"}`: the window's latest frame, flattened onto the
 //!   theme background (GPUI's capture has no desktop blur behind the translucent frame).
 //! - `{"cmd":"theme","id":"t3-code-light"}`
@@ -175,6 +176,9 @@ pub(crate) async fn run(
         }
         "dump" => app
             .read_with(cx, |app, cx| app.automation_dump(cx))
+            .map_err(|e| err(e.into())),
+        "painted" => app
+            .read_with(cx, |app, cx| app.automation_painted(cx))
             .map_err(|e| err(e.into())),
         "connect-saved-environment" => {
             app.update(cx, |app, cx| {
