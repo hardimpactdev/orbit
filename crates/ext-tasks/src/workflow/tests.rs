@@ -1006,6 +1006,86 @@ async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application)
     );
 }
 
+/// A failed run wrote a receipt; `task:start` retries the turn and the retry writes none. In
+/// the relay's order (the retry's end, then its settle) the settle decides: the one nudge,
+/// not a handoff of the failed run's receipt, which an earlier work prompt dispatched.
+#[laravel::test(app = app)]
+async fn after_a_retry_an_earlier_runs_receipt_does_not_hand_off(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    let initial = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Implement first.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    let (_, thread) = accept(
+        group.id,
+        "delivery-1",
+        Role::Implementer,
+        "Implement first.",
+    )
+    .await;
+    let failed = Event::TurnFailed {
+        run_id: "delivery-1".into(),
+        error_class: Some("provider_error".into()),
+        error_code: None,
+    };
+    assert!(apply(group.id, &observation(&thread, "failed-delivery-1", failed)).await);
+    assert!(
+        tasks::transaction(async { prepare_start(group.id).await })
+            .await
+            .unwrap()
+    );
+    accept(
+        group.id,
+        "delivery-2",
+        Role::Implementer,
+        "Retry the previous failed turn",
+    )
+    .await;
+    assert!(
+        apply(
+            group.id,
+            &observation(&thread, "finished-delivery-2", finished("delivery-2"))
+        )
+        .await
+    );
+    let done = observation(
+        &thread,
+        "settled-delivery-2",
+        settled(
+            "delivery-2",
+            &[
+                ("delivery-1", present(&delivery())),
+                ("delivery-2", ReceiptFile::Missing),
+            ],
+        ),
+    );
+    assert!(apply(group.id, &done).await);
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the implementer, got {:?}", workflow.step);
+    };
+    assert!(active.nudged);
+    assert!(matches!(
+        &active.turn,
+        Turn::Pending { prompt: Some(prompt), .. } if prompt.contains("without a valid delivery receipt")
+    ));
+    let handoffs = tasks_store::sql("SELECT run_id FROM task_handoffs WHERE task_id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .select()
+        .await
+        .unwrap();
+    assert!(handoffs.is_empty());
+}
+
 #[laravel::test(app = app)]
 async fn reconcile_resends_unacknowledged_pending_turns(_app: Application) {
     project().await;

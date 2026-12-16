@@ -297,8 +297,9 @@ struct ActiveAgent {
     /// settle of one of them (a replay, a reconnect, a relay restart) decides nothing again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     settled: Vec<String>,
-    /// The runs Orbit dispatched to this agent in this step (its role prompt, nudges and
-    /// retries), oldest first. A valid receipt named after any of them hands off.
+    /// The runs Orbit dispatched to this agent since its latest work prompt (the role prompt,
+    /// a retry or recovery start, a correction), with the nudges after it, oldest first. A
+    /// valid receipt named after any of them hands off; an older run's does not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     runs: Vec<String>,
 }
@@ -820,6 +821,8 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                     None => instruction,
                 };
                 active.nudged = false;
+                // A new work prompt: only receipts of runs dispatched from here on count.
+                active.runs.clear();
                 active.turn = Turn::Pending {
                     request_id: Uuid::new_v4(),
                     prompt: Some(prompt(

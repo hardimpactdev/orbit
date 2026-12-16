@@ -255,6 +255,10 @@ impl<I: Instances> Relay<I> {
         let mut data = None;
         let mut snapshot = Some(Vec::new());
         let end = loop {
+            // A settle held for its run's end event goes out now that the end has.
+            for (open, run) in std::mem::take(&mut sink.state.released) {
+                sink.publish_settle(&open, run).await;
+            }
             waits.open(&self.http, observe, sink.state, self.wait_slots);
             tokio::select! {
                 line = lines.next() => {
@@ -281,6 +285,13 @@ impl<I: Instances> Relay<I> {
                                 sink.reconcile(initial, event.occurred_at).await;
                             }
                         }
+                        // An interrupted run is not relayed, but it ended: a settle held for it
+                        // goes out.
+                        Notification::Thread(WireThread {
+                            thread_id,
+                            event: WireKind::TurnInterrupted { run_id },
+                            ..
+                        }) => sink.state.end_seen(&thread_id, &run_id),
                         Notification::Thread(thread) => {
                             let Some(observation) =
                                 thread.observation(sink.id, event.event_id, event.occurred_at)
@@ -302,12 +313,7 @@ impl<I: Instances> Relay<I> {
                     let Ok((thread, outcome)) = done else { continue };
                     let Some(open) = waits.open.remove(&thread) else { continue };
                     match outcome {
-                        Ok(run) => {
-                            if sink.settled(&open, run).await.is_err() {
-                                // The receipts could not be listed: the replay asks again.
-                                break http::EventError::Disconnected;
-                            }
-                        }
+                        Ok(run) => sink.settled(open, run).await,
                         Err(WaitEnd::Refused(message)) => sink.refused(&open, message).await,
                         // Conn refused a session it had just issued, before accepting any
                         // wait on it: a refusal for good.
@@ -351,6 +357,7 @@ struct Waits {
     open: HashMap<String, Open>,
 }
 
+#[derive(Clone)]
 struct Open {
     end: Observation,
     /// The newest end event of the thread since the wait opened, and its run.
@@ -512,6 +519,50 @@ struct State {
     answered: HashMap<String, String>,
     /// The end whose wait Conn refused the session for: asked again on the next session.
     reauth: Option<Observation>,
+    /// Per thread, the runs whose end event the relay has seen, newest last.
+    ends: HashMap<String, Vec<String>>,
+    /// Per thread, a settle Conn answered before the relay saw its result run end.
+    held: HashMap<String, (Open, String)>,
+    /// Held settles whose run's end the relay has now seen and relayed: to publish next.
+    released: Vec<(Open, String)>,
+}
+
+impl State {
+    /// Whether the relay has seen `run`'s end on `thread`, or the end of a later run of the
+    /// thread (Conn's `run:<thread>:<n>`), so `run` has ended too.
+    fn ended(&self, thread: &str, run: &str) -> bool {
+        let prefix = format!("run:{thread}:");
+        let ordinal = |run: &str| {
+            run.strip_prefix(&prefix)
+                .and_then(|n| n.parse::<u64>().ok())
+        };
+        self.ends.get(thread).is_some_and(|ends| {
+            ends.iter()
+                .any(|end| end == run || ordinal(end).zip(ordinal(run)).is_some_and(|(e, r)| e > r))
+        })
+    }
+
+    /// `run` ended on `thread`: a settle held for it is released.
+    fn end_seen(&mut self, thread: &str, run: &str) {
+        if self.ends.len() >= ANSWERED && !self.ends.contains_key(thread) {
+            self.ends.clear();
+        }
+        let ends = self.ends.entry(thread.to_owned()).or_default();
+        if !ends.iter().any(|end| end == run) {
+            if ends.len() == SETTLED_RECEIPTS {
+                ends.remove(0);
+            }
+            ends.push(run.to_owned());
+        }
+        if self
+            .held
+            .get(thread)
+            .is_some_and(|(_, held)| self.ended(thread, held))
+            && let Some(held) = self.held.remove(thread)
+        {
+            self.released.push(held);
+        }
+    }
 }
 
 /// The receipt files to read for a settle of `thread`: Conn's runs of this thread
@@ -550,18 +601,49 @@ impl<I: Instances, O: Outbox> Sink<'_, I, O> {
             .insert(open.end.thread_id.clone(), open.latest.clone());
     }
 
-    /// The thread's work is settled with `run` as Conn's result: relay it once, with the
-    /// receipt files on disk now. Its event ID names the result run, so a replayed or repeated
-    /// wait relays nothing new. `Err` when the receipts could not be listed.
-    async fn settled(&mut self, open: &Open, run: String) -> Result<(), ()> {
+    /// The thread's work is settled with `run` as Conn's result: relay it once, after `run`'s
+    /// end event, with the receipt files on disk then. Its event ID names the result run, so a
+    /// replayed or repeated wait relays nothing new.
+    async fn settled(&mut self, open: Open, run: String) {
+        self.answer(&open);
+        if self
+            .state
+            .ids
+            .contains(&format!("{}:work_settled:{run}", open.end.thread_id))
+        {
+            return;
+        }
+        // Conn can answer before the relay reads `run`'s end from the stream: the end goes
+        // out first, so the Tasks extension sees the turn end before its settle.
+        if !self.state.ended(&open.end.thread_id, &run) {
+            self.state
+                .held
+                .insert(open.end.thread_id.clone(), (open, run));
+            return;
+        }
+        self.publish_settle(&open, run).await;
+    }
+
+    /// Relays the settle with the receipt files on disk now. A listing that fails is tried
+    /// once more; failing again, it is reported on the task as a refusal, with its error.
+    async fn publish_settle(&mut self, open: &Open, run: String) {
         let event_id = format!("{}:work_settled:{run}", open.end.thread_id);
         if self.state.ids.contains(&event_id) {
-            self.answer(open);
-            return Ok(());
+            return;
         }
-        let names = self.instances.receipt_names(self.id).await.map_err(|error| {
-            tracing::debug!(instance = self.id, %error, "Conn receipts unreadable; asking again");
-        })?;
+        let names = match self.instances.receipt_names(self.id).await {
+            Ok(names) => names,
+            Err(_) => match self.instances.receipt_names(self.id).await {
+                Ok(names) => names,
+                Err(error) => {
+                    let message = format!(
+                        "Orbit could not read the agent's receipts in the task Instance: {error}"
+                    );
+                    self.refused(open, message).await;
+                    return;
+                }
+            },
+        };
         let mut receipts = Vec::new();
         let mut bytes = 0;
         for name in receipt_order(&open.end.thread_id, names) {
@@ -577,7 +659,6 @@ impl<I: Instances, O: Outbox> Sink<'_, I, O> {
                 receipt,
             });
         }
-        self.answer(open);
         self.emit(Observation {
             event_id,
             occurred_at: Utc::now(),
@@ -589,7 +670,6 @@ impl<I: Instances, O: Outbox> Sink<'_, I, O> {
             ..open.end.clone()
         })
         .await;
-        Ok(())
     }
 
     /// Conn refused the wait for good: the task must show it.
@@ -648,9 +728,20 @@ impl<I: Instances, O: Outbox> Sink<'_, I, O> {
             self.state.wanted.push(observation.clone());
         }
         if self.state.ids.contains(&observation.event_id) {
+            if let Event::TurnFinished { run_id } | Event::TurnFailed { run_id, .. } =
+                &observation.event
+            {
+                self.state.end_seen(&observation.thread_id, run_id);
+            }
             return;
         }
         self.publisher.publish(&observation).await;
+        // Only after the end event is relayed may a settle held for its run follow.
+        if let Event::TurnFinished { run_id } | Event::TurnFailed { run_id, .. } =
+            &observation.event
+        {
+            self.state.end_seen(&observation.thread_id, run_id);
+        }
         let id = observation.event_id.clone();
         if pending(&observation.event).is_some() {
             self.state
@@ -743,6 +834,10 @@ enum WireKind {
         error_class: Option<String>,
         error_code: Option<String>,
     },
+    /// Not relayed; the relay only notes that the run ended.
+    TurnInterrupted {
+        run_id: String,
+    },
     WaitingForInput {
         kind: WaitKind,
         run_id: Option<String>,
@@ -798,6 +893,8 @@ impl WireThread {
                 request_id,
             } => Event::Approval { run_id, request_id },
             WireKind::InputResolved { request_id } => Event::Cleared { request_id },
+            // Noted by the stream, never relayed.
+            WireKind::TurnInterrupted { .. } => return None,
         };
         let request_id = match &event {
             Event::Input { request_id, .. }
@@ -977,6 +1074,8 @@ mod tests {
             pub sessions: Mutex<u32>,
             pub disk: Arc<Mutex<Vec<String>>>,
             pub receipts: Arc<Mutex<Vec<String>>>,
+            /// Listings to fail before one succeeds.
+            pub list_failures: Mutex<usize>,
         }
 
         impl Instances for Guest {
@@ -1000,6 +1099,13 @@ mod tests {
             }
 
             async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
+                {
+                    let mut failures = self.list_failures.lock().unwrap();
+                    if *failures > 0 {
+                        *failures -= 1;
+                        return Err("ls: cannot open directory: Permission denied".into());
+                    }
+                }
                 Ok(self.disk.lock().unwrap().clone())
             }
         }
@@ -1462,6 +1568,90 @@ mod tests {
             ("t2", "x1")
         );
         task.abort();
+    }
+
+    /// A wait opened after R1 failed is answered "settled, result R2" before the stream
+    /// delivers R2's end: the end goes out first, then exactly one settle, also when the wait
+    /// R2's end opens is answered the same.
+    #[tokio::test]
+    async fn a_settle_answered_before_its_runs_end_follows_the_end() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _, _relay) = relay(&conn, disk(&["run:t1:2"]), MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        frame(
+            &stream,
+            "t1:turn_failed:run:t1:1",
+            "turn_failed",
+            "t1",
+            json!({"runId": "run:t1:1", "errorClass": "provider", "errorCode": null}),
+        );
+        assert!(matches!(
+            next(&mut seen).await.event,
+            Event::TurnFailed { .. }
+        ));
+        let held = next(&mut conn.waits).await;
+        held.reply.send(settled("run:t1:2")).unwrap();
+        // Conn answered first: nothing goes out before R2's end.
+        reaches(&conn.calls.closed, 1).await;
+        assert!(seen.try_recv().is_err(), "no settle before its run's end");
+        ended(&stream, "t1", "run:t1:2");
+        assert_eq!(finished_run(&next(&mut seen).await), "run:t1:2");
+        let settle = next(&mut seen).await;
+        assert_eq!(settle.event_id, "t1:work_settled:run:t1:2");
+        let receipt = ReceiptFile::Present("receipt of run:t1:2".into());
+        assert_eq!(
+            settled_run(&settle),
+            ("run:t1:2", vec![("run:t1:2", &receipt)])
+        );
+        // R2's end opens a wait too; Conn answers R2 again; nothing more goes out.
+        next(&mut conn.waits)
+            .await
+            .reply
+            .send(settled("run:t1:2"))
+            .unwrap();
+        ended(&stream, "t2", "x1");
+        assert_eq!(finished_run(&next(&mut seen).await), "x1");
+        assert!(seen.try_recv().is_err(), "exactly one settle");
+        task.abort();
+    }
+
+    /// Receipts that cannot be listed are tried once more; failing again, the task shows the
+    /// failure with its error, and the relay stops asking for that settle. Failing once, the
+    /// settle goes out as usual.
+    #[tokio::test]
+    async fn receipts_that_cannot_be_listed_show_on_the_task() {
+        for (failures, settles) in [(2, false), (1, true)] {
+            let mut conn = fake_conn::start().await;
+            let (task, mut seen, _, relay) = relay(&conn, disk(&["r1"]), MAX_WAITS);
+            *relay.instances.list_failures.lock().unwrap() = failures;
+            let stream = next(&mut conn.streams).await;
+            synchronized(&stream);
+            ended(&stream, "t1", "r1");
+            next(&mut seen).await;
+            next(&mut conn.waits)
+                .await
+                .reply
+                .send(settled("r1"))
+                .unwrap();
+            let answer = next(&mut seen).await;
+            if settles {
+                assert_eq!(settled_run(&answer).0, "r1");
+            } else {
+                assert!(
+                    matches!(&answer.event, Event::WaitRefused { run_id, message }
+                        if run_id == "r1" && message.ends_with("ls: cannot open directory: Permission denied")),
+                    "{answer:?}"
+                );
+            }
+            // No reconnect and no further listing for that settle.
+            ended(&stream, "t2", "x1");
+            assert_eq!(finished_run(&next(&mut seen).await), "x1");
+            assert!(seen.try_recv().is_err());
+            assert_eq!(*relay.instances.sessions.lock().unwrap(), 1);
+            drop(stream);
+            task.abort();
+        }
     }
 
     /// The receipts a settle reads: this thread's runs newest first, then the rest.
