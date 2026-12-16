@@ -1,9 +1,9 @@
 import { decode, esc } from './renderer.ts';
-import { DEFAULT_ARROWHEAD_RADIUS, arrowOriginPoint, edgeHeadTrim, edgeTargetOutwardOffset, renderEdgeHead, subgraphEdgeTarget, trimEdgePoints } from './flowchart-renderer.ts';
+import { DEFAULT_ARROWHEAD_RADIUS, arrowOriginPoint, edgeHeadTrim, edgeTargetOutwardOffset, renderEdgeHead, subgraphEdgeTarget, trimEdgePoints } from './arrows.ts';
 import { fmt, renderNodeShape, toneVar } from './flowchart-shapes.ts';
 import { parseStateDiagram } from './state-parser.ts';
 import { layoutStateDiagram } from './state-layout.ts';
-import type { EdgeHeadTarget } from './flowchart-renderer.ts';
+import type { EdgeHeadTarget } from './arrows.ts';
 import type { CanvasStyle, EdgeRoutingStyle, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, NodeShape, OutcomeLabelStyle, Point } from './flowchart-types.ts';
 import type { LaidOutStateDiagram, LayoutStateNote, RenderedStateDiagram, StateLimits, StateNodeMeta, StateRenderOptions } from './state-types.ts';
 

@@ -16,9 +16,9 @@ import {
   DEFAULT_ARROWHEAD_SIDE,
   buildRoundedArrowheadPath,
   edgeTargetOutwardOffset,
-  renderFlowchartSvg,
   targetBorderStrokeWidth,
-} from '../src/flowchart-renderer.ts';
+} from '../src/arrows.ts';
+import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
 import { assertRenderedArrowheads, parseRoundedArrowhead } from './arrowhead-check.mjs';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
 import { ICONS_IMAGES_ANIMATION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from '../playground/samples.js';

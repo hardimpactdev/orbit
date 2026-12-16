@@ -5,8 +5,8 @@ import {
   arrowheadTrim,
   buildRoundedArrowheadPath,
   edgeTargetOutwardOffset,
-  renderFlowchartSvg,
-} from './src/flowchart-renderer.ts';
+} from './src/arrows.ts';
+import { renderFlowchartSvg } from './src/flowchart-renderer.ts';
 import { nodeFillStyle } from './src/flowchart-shapes.ts';
 import { renderStateDiagramSvg } from './src/state-renderer.ts';
 import { ICONS_IMAGES_ANIMATION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from './samples.js';
