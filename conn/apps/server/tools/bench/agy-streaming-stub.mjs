@@ -17,6 +17,7 @@ if (!process.argv.includes("acp")) {
 
 const logPath = process.env.CONN_BENCH_EVENTS_LOG;
 const tokenIntervalMs = Number(process.env.CONN_BENCH_TOKEN_INTERVAL_MS ?? 25);
+const initDelayMs = Number(process.env.CONN_BENCH_INIT_DELAY_MS ?? 0);
 const sessionNewDelayMs = Number(process.env.CONN_BENCH_SESSION_NEW_MS ?? 150);
 const sessionResumeDelayMs = Number(process.env.CONN_BENCH_SESSION_RESUME_MS ?? 40);
 
@@ -109,18 +110,21 @@ rl.on("line", (line) => {
 
   if (method === "initialize") {
     logEvent({ kind: "initialize" });
-    send({
-      id,
-      result: {
-        protocolVersion: 2,
-        agentInfo: { name: "antigravity", version: "1.5.26" },
-        agentCapabilities: {
-          loadSession: true,
-          sessionCapabilities: { resume: {} },
+    void (async () => {
+      if (initDelayMs > 0) await sleep(initDelayMs);
+      send({
+        id,
+        result: {
+          protocolVersion: 2,
+          agentInfo: { name: "antigravity", version: "1.5.26" },
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { resume: {} },
+          },
+          authMethods: [{ id: "google", name: "Google", type: "agent" }],
         },
-        authMethods: [{ id: "google", name: "Google", type: "agent" }],
-      },
-    });
+      });
+    })();
     return;
   }
 

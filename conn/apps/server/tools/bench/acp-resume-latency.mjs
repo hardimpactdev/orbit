@@ -242,8 +242,10 @@ function summarizeTurn(stubEvents, sendNs, fast, legacy) {
     fastMetrics.finalText === legacyMetrics.finalText &&
     legacyMetrics.liveFrames === 0;
 
+  const initCount = stubEvents.filter((e) => e.kind === "initialize").length;
   return {
     sendToPromptMs: promptEvt ? Number(nsToMs(BigInt(promptEvt.ns) - sendNs).toFixed(2)) : null,
+    initCount,
     sessionNewCount: sessionNews.length,
     sessionResumeCount: sessionResumes.length,
     parityOk,
@@ -312,8 +314,13 @@ const env = {
   PATH: `${binDir}:${sealedEnv(root).PATH}`,
   CONN_BENCH_EVENTS_LOG: eventsLog,
   CONN_BENCH_TOKEN_INTERVAL_MS: process.env.CONN_BENCH_TOKEN_INTERVAL_MS ?? "25",
+  CONN_BENCH_INIT_DELAY_MS: process.env.CONN_BENCH_INIT_DELAY_MS ?? "0",
   CONN_BENCH_SESSION_NEW_MS: process.env.CONN_BENCH_SESSION_NEW_MS ?? "150",
   CONN_BENCH_SESSION_RESUME_MS: process.env.CONN_BENCH_SESSION_RESUME_MS ?? "40",
+  CONN_WARM_POOL: process.env.CONN_WARM_POOL ?? "1",
+  ...(process.env.CONN_WARM_POOL_IDLE_MS
+    ? { CONN_WARM_POOL_IDLE_MS: process.env.CONN_WARM_POOL_IDLE_MS }
+    : {}),
 };
 delete env.T3CODE_PORT;
 delete env.T3CODE_HOST;
@@ -520,8 +527,30 @@ try {
   activeServer = await startServer();
   debug("server 2 ready; subscribing phase 2");
   const sub2 = await subscribePair(activeServer.origin, activeServer.port, token, threadId);
+  // Keep a shell stream open on Server #2 so presence-driven WarmPool sees a connected client.
+  const shellSock2 = await openWs(activeServer.origin, activeServer.port, token);
+  openSockets.push(shellSock2, sub2.fastSock, sub2.legacySock);
+  let shell2Synced;
+  const shell2Ready = new Promise((r) => (shell2Synced = r));
+  shellSock2.subscribe(
+    "orchestration.subscribeShell",
+    { requestCompletionMarker: true },
+    (values) => {
+      if (values.some((v) => v.kind === "synchronized") && shell2Synced) {
+        shell2Synced();
+        shell2Synced = null;
+      }
+    },
+  );
+  await shell2Ready;
+  // Re-subscribe fast thread AFTER shell presence is active so pre-warm triggers identically to desktop.
+  const preSendWaitMs = Number(process.env.CONN_BENCH_PRE_SEND_WAIT_MS ?? 0);
+  if (preSendWaitMs > 0) {
+    const sub2Warm = await subscribePair(activeServer.origin, activeServer.port, token, threadId);
+    openSockets.push(sub2Warm.fastSock, sub2Warm.legacySock);
+    await sleep(preSendWaitMs);
+  }
   debug("subscribed phase 2; starting turn 2");
-  openSockets.push(sub2.fastSock, sub2.legacySock);
 
   const phase2StartCount = readStubEvents(eventsLog).length;
   sub2.fast.resetTurn();

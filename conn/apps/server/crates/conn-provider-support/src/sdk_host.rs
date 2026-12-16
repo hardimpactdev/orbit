@@ -209,6 +209,36 @@ struct Inner {
     state: Mutex<State>,
 }
 
+/// Default idle grace before shutting down a presence-warmed SDK host after all clients disconnect.
+const DEFAULT_WARM_IDLE_GRACE: Duration = Duration::from_secs(180);
+
+fn warm_pool_enabled() -> bool {
+    std::env::var_os("CONN_WARM_POOL").is_none_or(|v| v != "0")
+}
+
+fn warm_idle_grace() -> Duration {
+    std::env::var("CONN_WARM_POOL_IDLE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_WARM_IDLE_GRACE)
+}
+
+fn helper_is_runnable(command: &HelperCommand) -> bool {
+    if let Some(script) = command.args.first().map(Path::new)
+        && script
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "mjs" | "js" | "cjs"))
+    {
+        return script.is_file()
+            && script
+                .parent()
+                .is_some_and(|dir| dir.join("node_modules").is_dir());
+    }
+    command.program.is_file()
+}
+
 #[derive(Default)]
 struct State {
     running: Option<Running>,
@@ -220,6 +250,10 @@ struct State {
     replies: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
     /// Session-file calls in flight; they keep the helper up.
     holds: usize,
+    /// True while at least one Conn client is connected (`WarmPool` standby keepalive).
+    warm_client_present: bool,
+    /// Monotonic generation cancelling pending warm-idle shutdown timers when clients reconnect.
+    warm_generation: u64,
     /// Why the current host was stopped, for the sessions it ends.
     failure: Option<String>,
 }
@@ -346,11 +380,54 @@ impl Helper {
         })
     }
 
-    /// Stops the helper when no query is open and no call runs. Waits for it to exit.
+    /// Presence-driven standby pre-warm: when a Conn client connects, lazily starts the single
+    /// shared SDK host (if installed on disk) so the first Claude turn skips Node/SDK boot; when
+    /// all clients disconnect, tears it down after [`warm_idle_grace`] so idle containers stay at
+    /// 0 standby processes.
+    pub fn set_client_presence(&self, present: bool) {
+        self.set_client_presence_with_grace(present, warm_idle_grace());
+    }
+
+    fn set_client_presence_with_grace(&self, present: bool, grace: Duration) {
+        if present {
+            if !warm_pool_enabled() || !helper_is_runnable(&self.inner.command) {
+                return;
+            }
+            let mut state = self.inner.lock();
+            state.warm_client_present = true;
+            state.warm_generation = state.warm_generation.wrapping_add(1);
+            let _ = self.inner.ensure_running(&mut state);
+        } else {
+            let target_gen = {
+                let mut state = self.inner.lock();
+                if !state.warm_client_present {
+                    return;
+                }
+                state.warm_client_present = false;
+                state.warm_generation = state.warm_generation.wrapping_add(1);
+                state.warm_generation
+            };
+            let helper = self.clone();
+            tokio::spawn(async move {
+                if !grace.is_zero() {
+                    tokio::time::sleep(grace).await;
+                }
+                let still_idle = {
+                    let state = helper.inner.lock();
+                    state.warm_generation == target_gen && !state.warm_client_present
+                };
+                if still_idle {
+                    helper.stop_if_idle().await;
+                }
+            });
+        }
+    }
+
+    /// Stops the helper when no query is open, no call runs, and no client warm hold is active.
     pub async fn stop_if_idle(&self) {
         let running = {
             let mut state = self.inner.lock();
-            if !state.queries.is_empty() || state.holds > 0 {
+            if !state.queries.is_empty() || state.holds > 0 || state.warm_client_present {
                 return;
             }
             state.running.take()
@@ -362,7 +439,12 @@ impl Helper {
 
     /// Stops the helper now, open queries or not (server stop). Their drivers get an `End`.
     pub async fn stop(&self) {
-        let running = self.inner.lock().running.take();
+        let running = {
+            let mut state = self.inner.lock();
+            state.warm_client_present = false;
+            state.warm_generation = state.warm_generation.wrapping_add(1);
+            state.running.take()
+        };
         if let Some(running) = running {
             running.process.shutdown().await;
         }
@@ -1201,5 +1283,35 @@ exec sleep 30
             "{error:?}"
         );
         assert_eq!(helper.pid(), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn presence_warm_starts_helper_and_cools_when_clients_leave() {
+        let dir = std::env::temp_dir().join(format!("conn-host-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("host");
+        conn_support::test_util::executable(&fake, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        let helper = Helper::new(
+            HelperCommand::from_path(&fake),
+            "claudeAgent",
+            plain_driver("claude"),
+        );
+        assert_eq!(helper.pid(), None, "idle server starts with 0 helpers");
+        helper.set_client_presence_with_grace(true, Duration::from_millis(20));
+        let pid = helper.pid().expect("client presence warms standby helper");
+        // stop_if_idle must keep the helper alive while a client is connected.
+        helper.stop_if_idle().await;
+        assert_eq!(helper.pid(), Some(pid));
+        // When all clients disconnect, the helper shuts down cleanly after the grace period.
+        helper.set_client_presence_with_grace(false, Duration::from_millis(30));
+        for _ in 0..40 {
+            if helper.pid().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(helper.pid(), None, "helper cools to 0 standby when idle");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

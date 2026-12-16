@@ -346,6 +346,14 @@ pub(crate) struct Inner {
     pub(crate) command_output: crate::output::CommandOutputHub,
     /// Ephemeral live text previews for opt-in `subscribeThread` subscribers; bounded, never stored.
     pub(crate) live_preview: crate::live_preview::LivePreviewHub,
+    /// Number of connected clients holding an active `subscribeShell` stream (drives `WarmPool`).
+    pub(crate) connected_clients: std::sync::atomic::AtomicUsize,
+    /// At most one idle pre-warmed ACP thread session kept ready while a client is connected.
+    pub(crate) warm_thread: Mutex<Option<String>>,
+    /// In-flight background pre-warm handles so a turn arriving mid-open adopts the warm session.
+    pub(crate) warm_inflight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Monotonic generation cancelling pending warm-idle shutdown timers when clients reconnect.
+    pub(crate) warm_generation: std::sync::atomic::AtomicU64,
     /// Set when shutdown begins (`begin_shutdown` or `shutdown`); no provider session opens after it.
     pub(crate) shutting_down: std::sync::atomic::AtomicBool,
     /// Set once `shutdown()` itself begins closing sessions (not during `begin_shutdown()` drain).
@@ -656,6 +664,10 @@ impl SqliteEngine {
                 thread_gates: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
                 live_preview: crate::live_preview::LivePreviewHub::default(),
+                connected_clients: std::sync::atomic::AtomicUsize::new(0),
+                warm_thread: Mutex::new(None),
+                warm_inflight: Mutex::new(HashMap::new()),
+                warm_generation: std::sync::atomic::AtomicU64::new(0),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 shutdown_entered,
                 steer_commit_gate,

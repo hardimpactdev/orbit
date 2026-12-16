@@ -204,6 +204,16 @@ impl LiveThread {
         !lock(&self.state).background_turns.is_empty() || self.session.has_pending_background_work()
     }
 
+    /// True if the session has an active turn or pending background work (must not be evicted
+    /// as an idle pre-warmed standby).
+    pub(crate) fn is_busy(&self) -> bool {
+        let state = lock(&self.state);
+        state.active.is_some()
+            || !state.background_turns.is_empty()
+            || !state.mcp_sign_ins.is_empty()
+            || self.session.has_pending_background_work()
+    }
+
     fn active(&self) -> Option<ActiveRun> {
         lock(&self.state).active.clone()
     }
@@ -692,6 +702,199 @@ impl Inner {
         if let Err(e) = result {
             eprintln!("conn-engine: could not mark a provider thread broken: {e}");
         }
+    }
+
+    /// Default grace period before tearing down idle pre-warmed sessions after all clients leave.
+    const DEFAULT_WARM_IDLE_GRACE: Duration = Duration::from_secs(180);
+
+    fn warm_pool_enabled() -> bool {
+        std::env::var_os("CONN_WARM_POOL").is_none_or(|v| v != "0")
+    }
+
+    fn warm_idle_grace() -> Duration {
+        std::env::var("CONN_WARM_POOL_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Self::DEFAULT_WARM_IDLE_GRACE)
+    }
+
+    /// Handles transitions between 0 and >0 connected Conn clients (`WarmPool` lifecycle).
+    pub(crate) fn on_client_presence_changed(self: &Arc<Self>, present: bool) {
+        let generation = self.warm_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.shutting_down() {
+            return;
+        }
+        self.providers.set_client_presence(present);
+        if !present {
+            let inner = Arc::clone(self);
+            let grace = Self::warm_idle_grace();
+            tokio::spawn(async move {
+                if !grace.is_zero() {
+                    tokio::time::sleep(grace).await;
+                }
+                if inner.warm_generation.load(Ordering::Acquire) != generation
+                    || inner.connected_clients.load(Ordering::Acquire) > 0
+                {
+                    return;
+                }
+                let idle_thread = lock(&inner.warm_thread).take();
+                if let Some(tid) = idle_thread
+                    && inner.live_thread(&tid).is_some_and(|live| !live.is_busy())
+                {
+                    inner.close_session(&tid).await;
+                }
+            });
+        }
+    }
+
+    /// Waits for any in-flight pre-warm open for `thread_id` so a turn adopts it directly.
+    pub(crate) async fn wait_for_prewarm(&self, thread_id: &str) {
+        let notify = lock(&self.warm_inflight).get(thread_id).cloned();
+        if let Some(notify) = notify {
+            notify.notified().await;
+        }
+    }
+
+    /// Lazily pre-warms at most one standby lazy-open ACP (`antigravity`) session when a client
+    /// opens a foreground thread (`acceptLivePreviews: true`), so hitting Enter skips process
+    /// spawn + `initialize` + `authenticate`.
+    pub(crate) fn maybe_prewarm_thread(self: &Arc<Self>, thread_id: String) {
+        if !Self::warm_pool_enabled()
+            || self.shutting_down()
+            || self.connected_clients.load(Ordering::Acquire) == 0
+            || self.live_thread(&thread_id).is_some()
+        {
+            return;
+        }
+        {
+            let mut inflight = lock(&self.warm_inflight);
+            if inflight.contains_key(&thread_id) {
+                return;
+            }
+            inflight.insert(thread_id.clone(), Arc::new(tokio::sync::Notify::new()));
+        }
+        struct InflightGuard {
+            inner: Arc<Inner>,
+            thread_id: String,
+        }
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                if let Some(notify) = lock(&self.inner.warm_inflight).remove(&self.thread_id) {
+                    notify.notify_waiters();
+                }
+            }
+        }
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = InflightGuard {
+                inner: Arc::clone(&inner),
+                thread_id: thread_id.clone(),
+            };
+            if inner.shutting_down()
+                || inner.connected_clients.load(Ordering::Acquire) == 0
+                || inner.live_thread(&thread_id).is_some()
+            {
+                return;
+            }
+            let tid = thread_id.clone();
+            let loaded = inner
+                .read(
+                    move |store| -> Result<Option<(Value, Option<Value>)>, String> {
+                        let Some(thread) = store.thread_record(&tid)? else {
+                            return Ok(None);
+                        };
+                        let project = thread["projectId"]
+                            .as_str()
+                            .map(|pid| store.project(pid))
+                            .transpose()?
+                            .flatten();
+                        Ok(Some((thread, project)))
+                    },
+                )
+                .await;
+            let Ok(Some((thread, project))) = loaded else {
+                return;
+            };
+            if !thread["archivedAt"].is_null() || !thread["deletedAt"].is_null() {
+                return;
+            }
+            let instance = thread["modelSelection"]["instanceId"]
+                .as_str()
+                .or_else(|| thread["providerInstanceId"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            if instance.is_empty() {
+                return;
+            }
+            let Some(provider) = inner.providers.resolve(&instance) else {
+                return;
+            };
+            // Only pre-warm providers whose `open_session` is lazy (no wasted `session/new`).
+            if provider.driver() != "antigravity" {
+                return;
+            }
+            let project_id = thread["projectId"].as_str();
+            if let Some(host) = &inner.host
+                && !host.provider_instance_enabled(project_id, &instance)
+            {
+                return;
+            }
+            let Ok(model_selection) =
+                from_json::<conn_contract::ModelSelection>(thread["modelSelection"].clone())
+            else {
+                return;
+            };
+            let cwd = thread["worktreePath"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    project
+                        .as_ref()
+                        .and_then(|p| p["workspaceRoot"].as_str())
+                        .map(str::to_owned)
+                });
+            let mut runtime_policy: RuntimePolicy = match from_json(json!({
+                "runtimeMode": thread["runtimeMode"],
+                "interactionMode": thread["interactionMode"],
+                "cwd": cwd,
+            })) {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            if let Some(policy) = &inner.policy_override {
+                policy.apply(&mut runtime_policy);
+            }
+            // Enforce hard cap = 1 standby warm session: evict any previous idle warm thread.
+            let previous_warm = {
+                let mut warm = lock(&inner.warm_thread);
+                warm.take().filter(|prev| prev != &thread_id)
+            };
+            if let Some(prev) = previous_warm
+                && inner.live_thread(&prev).is_some_and(|live| !live.is_busy())
+            {
+                inner.close_session(&prev).await;
+            }
+            if inner.shutting_down()
+                || inner.connected_clients.load(Ordering::Acquire) == 0
+                || inner.live_thread(&thread_id).is_some()
+            {
+                return;
+            }
+            let session_id = format!("provider-session:{thread_id}:warm");
+            if let Ok(Some(_)) = inner
+                .open_live(
+                    &thread_id,
+                    &instance,
+                    &session_id,
+                    &model_selection,
+                    &runtime_policy,
+                )
+                .await
+            {
+                *lock(&inner.warm_thread) = Some(thread_id.clone());
+            }
+        });
     }
 
     /// Opens a provider session for the thread on `instance` and makes it the thread's live
@@ -1203,6 +1406,9 @@ impl Inner {
             );
             context.provider_thread = None;
         }
+        // If a foreground-thread warm open is already in flight for this thread, wait for it so
+        // we adopt the warm session instead of spawning a second CLI process.
+        self.wait_for_prewarm(thread_id).await;
         // A live session of another instance closes; the run opens one on its own instance.
         // A fresh run releases the session too: each holds one native conversation
         // (`sessionsReleasedByFreshContext`). One still running background work stays open
