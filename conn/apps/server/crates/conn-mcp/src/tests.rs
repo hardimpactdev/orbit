@@ -1530,7 +1530,7 @@ async fn background_wait_marks_the_callers_tasks() {
     assert_eq!(code, "parent_not_active");
 }
 
-/// A provider without a background roster (Codex, Grok) answers `invalid_request`, as T3's
+/// A provider without a background roster (Grok) answers `invalid_request`, as T3's
 /// `unsupported` reason.
 #[tokio::test(flavor = "current_thread")]
 async fn background_wait_on_a_provider_without_a_roster() {

@@ -29,6 +29,7 @@ use serde_json::{Map, Value, json};
 
 use crate::protocol::{Inbound, reply, reply_error};
 
+mod background;
 mod goals;
 mod subagents;
 
@@ -326,6 +327,9 @@ pub struct Mapper<E: Env> {
     /// Completed turns whose background commands still run (`settledTurns`), oldest first; at
     /// most [`SETTLED_TURNS_KEPT`].
     settled: VecDeque<Settled>,
+    /// Running root-turn commands the agent waits on (`conn_background_wait`), by item id.
+    /// Only running commands stay ([`Mapper::publish_background`]).
+    awaited: HashSet<String>,
     /// Interrupted root turns' terminals that wait for their running descendants
     /// (`deferredRootTerminals`), by the root's lineage roots (provider turn ids), oldest
     /// first. Each entry has a running child turn, so the mapper's bounded turns bound it; the
@@ -488,6 +492,7 @@ impl<E: Env> Mapper<E> {
             abandoned: None,
             abandoned_seq: 0,
             settled: VecDeque::new(),
+            awaited: HashSet::new(),
             deferred_terminals: VecDeque::new(),
             closing: false,
             stop_processes: VecDeque::new(),
@@ -527,6 +532,7 @@ impl<E: Env> Mapper<E> {
             ("ended", self.ended.len()),
             ("abandoned", usize::from(self.abandoned.is_some())),
             ("settled", self.settled.len()),
+            ("awaited", self.awaited.len()),
             ("deferred_terminals", self.deferred_terminals.len()),
             ("stop_processes", self.stop_processes.len()),
             ("goals", self.goals.sizes().iter().sum()),
@@ -954,6 +960,7 @@ impl<E: Env> Mapper<E> {
             let now = self.env.now();
             self.finalize(&native, "interrupted", now, None, None, &mut out);
         }
+        self.publish_background(&mut out);
         out
     }
 
@@ -1048,6 +1055,7 @@ impl<E: Env> Mapper<E> {
         for (_, terminal) in std::mem::take(&mut self.deferred_terminals) {
             push_event(&mut out, terminal);
         }
+        self.publish_background(&mut out);
         out
     }
 
@@ -1075,6 +1083,7 @@ impl<E: Env> Mapper<E> {
             Inbound::Response { .. } => {}
             Inbound::Invalid(detail) => out.push(Out::Skipped(format!("invalid frame: {detail}"))),
         }
+        self.publish_background(&mut out);
         out
     }
 
@@ -2037,6 +2046,7 @@ impl<E: Env> Mapper<E> {
             );
             out.push(Out::InterruptAbandoned { thread, turn: id });
         }
+        self.publish_background(&mut out);
         out
     }
 
@@ -2078,12 +2088,14 @@ impl<E: Env> Mapper<E> {
         {
             next.continues = earlier;
         }
+        self.publish_background(&mut out);
         out
     }
 
     pub fn capacity_failed(&mut self, completion: &Value) -> Vec<Out> {
         let mut out = Vec::new();
         self.turn_completed(completion, &mut out);
+        self.publish_background(&mut out);
         out
     }
 
@@ -2588,6 +2600,7 @@ impl<E: Env> Mapper<E> {
                 }
             }
         }
+        self.publish_background(&mut out);
         out
     }
 
@@ -2628,6 +2641,7 @@ impl<E: Env> Mapper<E> {
         }
         self.settled
             .retain(|s| !s.turn.running_commands.is_empty() || !s.unknown_outcome.is_empty());
+        self.publish_background(&mut out);
         out
     }
 

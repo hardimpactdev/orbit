@@ -273,6 +273,23 @@ ordinary `turn/start`.
   outcome and exit code, with the command as `detail`). `thread/closed` ends a settled turn's
   commands as interrupted, with no wake. A root turn's command rows carry `completionWake:
   "always"`, as T3's; the replay compares it now.
+- **A background command the agent waits on** (`conn_background_wait`, 2026-12-16): Codex
+  has no background roster, so `Session::await_background_tasks` marks the running commands
+  of the thread's root turns, while their turn runs or after it completed. An id names a
+  command by its process id (the `session ID` Codex's tool output shows) or its item id;
+  the answer lists the ids that matched, as Claude's does. An id that names no running
+  command (one that already exited, another thread's, a subagent's) does not match. The
+  marked commands go on the provider thread's `pendingBackgroundTasks` as `{kind: "command",
+  awaited: true}` with a `provider_thread.updated`, so the thread's settled work
+  (`untilDelegatedWorkSettled`) waits for them, as for Claude's. The list goes out through
+  the session's inbox, in order with Codex's frames. A command leaves it in the same batch
+  as its wake, after `continuation.requested`, so the engine queues the wake run before the
+  thread can read settled. An interrupted or failed turn, `thread/closed`, a Stop and the
+  process's exit take their commands off it. An unmarked command (a dev server) never goes
+  on it, even with `completionWake: "always"`. Proof: unit tests
+  `an_awaited_command_stays_on_the_roster_until_its_wake_is_requested` and
+  `only_a_marked_running_command_is_on_the_roster`, and through the engine and `/mcp`,
+  `conn-server/tests/codex_background_wait.rs`.
 
 The notice text is `conn_provider_support::notification`, shared with Claude. Proof:
 conformance scenarios `subagentWake` and `commandWake` (T3's recordings with the child or the

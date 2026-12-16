@@ -3256,6 +3256,22 @@ instruction texts and still unserved (13): `create_threads`, `device_list`, `dev
 other `preview_*`), `request_secret`, `conn_environment_link`, `conn_environment_links`,
 `watch_pull_request`, `unwatch_pull_request`.
 
+## Codex: `conn_background_wait` (2026-12-16)
+
+A Codex agent can now wait on its own background command, as a Claude agent can. Before, the
+call failed as `unsupported`, and `untilDelegatedWorkSettled` reported the thread settled
+while the command still ran; its end then woke the agent in a second run. Now
+`await_background_tasks` marks the running commands of the thread's root turns, by process id
+or item id, and the provider thread lists them as `{kind: "command", awaited: true}`. A
+command leaves the list right after its wake is requested, so the engine queues the wake run
+first and the thread reads settled only when that run ends. An unmarked command, such as a
+dev server, holds nothing. This differs from T3, whose Codex adapter has no
+`awaitBackgroundTasks`; nothing Codex receives changes. Proof: the mapper tests
+`an_awaited_command_stays_on_the_roster_until_its_wake_is_requested` and
+`only_a_marked_running_command_is_on_the_roster`, and
+`crates/conn-server/tests/codex_background_wait.rs` (real provider, engine and `/mcp` on a
+scripted app-server). Not yet checked against a live Codex CLI.
+
 ## Codex: the abandoned start and the status probe (2026-11-15)
 
 **A Stop that abandons a start stops a turn that still reached Codex** (Nick, 2026-11-15:
