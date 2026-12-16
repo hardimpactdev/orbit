@@ -186,7 +186,7 @@ const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKFLOW_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 /// The helper's session-file calls (T3's worker timeout).
 const FUNCTION_TIMEOUT: Duration = Duration::from_secs(30);
-const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 pub const EVENT_CAPACITY: usize = 256;
 const LOGGED_SKIPS_CAP: usize = 64;
 

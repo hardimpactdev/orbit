@@ -344,6 +344,8 @@ pub(crate) struct Inner {
     preparing: Mutex<std::collections::HashSet<String>>,
     /// Live output of running commands for `subscribeCommandOutput`; bounded, never stored.
     pub(crate) command_output: crate::output::CommandOutputHub,
+    /// Ephemeral live text previews for opt-in `subscribeThread` subscribers; bounded, never stored.
+    pub(crate) live_preview: crate::live_preview::LivePreviewHub,
     /// Set when shutdown begins (`begin_shutdown` or `shutdown`); no provider session opens after it.
     pub(crate) shutting_down: std::sync::atomic::AtomicBool,
     /// Set once `shutdown()` itself begins closing sessions (not during `begin_shutdown()` drain).
@@ -653,6 +655,7 @@ impl SqliteEngine {
                 kept_tools: Mutex::new(HashMap::new()),
                 thread_gates: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
+                live_preview: crate::live_preview::LivePreviewHub::default(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 shutdown_entered,
                 steer_commit_gate,

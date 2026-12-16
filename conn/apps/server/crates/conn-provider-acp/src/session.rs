@@ -28,7 +28,7 @@ use crate::protocol::{RequestId, RpcError};
 
 pub(crate) const EVENT_CAPACITY: usize = 256;
 /// `ACP_TEXT_FLUSH_INTERVAL`.
-pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 /// `ACP_SUBAGENT_TEXT_FLUSH_INTERVAL`: the server's paragraph throttle cadence.
 const SUBAGENT_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
 /// `ACP_DEFERRED_FINALIZE_DEBOUNCE`.

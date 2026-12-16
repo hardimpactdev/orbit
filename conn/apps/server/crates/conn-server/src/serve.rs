@@ -604,6 +604,7 @@ pub async fn serve_with_instances(
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+        let _ = stream.set_nodelay(true);
         crate::session::keep_alive(stream);
     });
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {

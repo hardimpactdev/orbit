@@ -136,7 +136,8 @@ pub(crate) fn extract_thread_sequence(item: &OrchestrationV2ThreadStreamItem) ->
         OrchestrationV2ThreadStreamItem::Snapshot(s) => Some(s.snapshot_sequence),
         OrchestrationV2ThreadStreamItem::Event(e) => Some(e.sequence),
         OrchestrationV2ThreadStreamItem::Event2(e) => Some(e.sequence),
-        OrchestrationV2ThreadStreamItem::Synchronized(_) => None,
+        OrchestrationV2ThreadStreamItem::Synchronized(_)
+        | OrchestrationV2ThreadStreamItem::LivePreview(_) => None,
     }
 }
 
@@ -161,6 +162,7 @@ pub(crate) fn decode_thread_stream_item(
 ) -> Result<OrchestrationV2ThreadStreamItem, serde_json::Error> {
     use conn_contract::{
         OrchestrationV2ThreadStreamItemEvent as Event,
+        OrchestrationV2ThreadStreamItemLivePreview as LivePreview,
         OrchestrationV2ThreadStreamItemSnapshot as Snapshot,
     };
     let head: ThreadItemHead<'_> = serde_json::from_str(raw)?;
@@ -168,6 +170,8 @@ pub(crate) fn decode_thread_stream_item(
         "snapshot" => {
             serde_json::from_str::<Snapshot>(raw).map(OrchestrationV2ThreadStreamItem::Snapshot)
         }
+        "livePreview" => serde_json::from_str::<LivePreview>(raw)
+            .map(OrchestrationV2ThreadStreamItem::LivePreview),
         "event" => match serde_json::from_str::<Event>(raw) {
             Ok(event) => Ok(OrchestrationV2ThreadStreamItem::Event(event)),
             // Unknown domain event types fall back to the untyped `Event2` member.

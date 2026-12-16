@@ -619,6 +619,15 @@ impl Engine {
         if !self.is_current_generation(thread, generation) {
             return (false, false);
         }
+        // Ephemeral live preview frames never touch SQLite, never advance resume cursors,
+        // and apply straight into the in-memory `ThreadState` overlay if held.
+        if matches!(item, Item::LivePreview(_)) {
+            let changed = self
+                .held
+                .get_mut(thread)
+                .is_some_and(|held| held.state.apply(item));
+            return (changed, false);
+        }
         let was_fill_eligible = self.is_fill_eligible(thread);
         let mut live_subagents_changed = self.update_live_subagents(thread, &item);
         let mut write = ThreadWrite::default();
@@ -627,7 +636,7 @@ impl Engine {
         // The thread's own timeline row this event replaces: its id and place.
         let mut own_row: Option<(String, Option<f64>)> = None;
         match &item {
-            Item::Synchronized(_) => {}
+            Item::Synchronized(_) | Item::LivePreview(_) => {}
             Item::Snapshot(snapshot) => {
                 let mut projection =
                     serde_json::to_value(&snapshot.projection).unwrap_or(Value::Null);
@@ -767,7 +776,7 @@ impl Engine {
         };
 
         match item {
-            Item::Synchronized(_) => false,
+            Item::Synchronized(_) | Item::LivePreview(_) => false,
             Item::Snapshot(snapshot) => {
                 let rolled_back: HashSet<&str> = snapshot
                     .projection

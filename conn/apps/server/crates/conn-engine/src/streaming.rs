@@ -306,6 +306,11 @@ impl AssistantStreaming {
         self.mode = mode;
     }
 
+    /// Current streaming mode (used to ensure `Turn` mode suppresses live previews too).
+    pub(crate) fn mode(&self) -> ResponseStreamingMode {
+        self.mode
+    }
+
     fn track(&mut self, track: Track) {
         match self.tracks.iter_mut().find(|t| t.key == track.key) {
             Some(slot) => *slot = track,

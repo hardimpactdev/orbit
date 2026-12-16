@@ -525,14 +525,26 @@ impl Tx<'_> {
 
     /// Takes the next turn item position for an item whose text is held and not stored yet
     /// (T3's `TurnItemPositionStore.allocate`). The item gets it when it is written; nothing
-    /// changes when the item has a position already.
+    /// changes when the item has a position already. Returns the reserved or existing ordinal.
     pub(crate) fn reserve_turn_item_position(
         &mut self,
         thread_id: &str,
         item_id: &str,
-    ) -> StoreResult<()> {
-        if self.entity(thread_id, "turnItems", item_id)?.is_some() {
-            return Ok(());
+    ) -> StoreResult<Option<i64>> {
+        if let Some(existing) = self.entity(thread_id, "turnItems", item_id)? {
+            return Ok(existing["ordinal"].as_i64());
+        }
+        let existing_reserved: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT ordinal FROM turn_item_positions WHERE thread_id = ?1 AND item_id = ?2",
+                params![thread_id, item_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        if existing_reserved.is_some() {
+            return Ok(existing_reserved);
         }
         let next = next_turn_item_ordinal(&self.tx, thread_id)?;
         self.tx
@@ -540,8 +552,8 @@ impl Tx<'_> {
                 "INSERT OR IGNORE INTO turn_item_positions (thread_id, item_id, ordinal) VALUES (?1, ?2, ?3)",
                 params![thread_id, item_id, next],
             )
-            .map(|_| ())
-            .map_err(err)
+            .map_err(err)?;
+        Ok(Some(next))
     }
 
     /// Drops the positions of a thread's held items that were never written (a run ended).

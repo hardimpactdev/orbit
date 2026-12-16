@@ -183,7 +183,12 @@ pub(crate) async fn subscribe_thread(
     let omit_local = input["acceptCompactTurnItems"] == true;
     // Conn's own resume: the rows changed after this sequence, never "too old" (`wire.md`).
     let changes_after = input["changesAfterSequence"].as_u64();
+    // Opt-in additive live preview frames (`livePreview`, cursor-free, never persisted).
+    let live_previews = input["acceptLivePreviews"] == true;
     let wake = inner.thread_wakes.subscribe(&thread_id);
+    // Subscribe to the ephemeral live preview hub BEFORE the consistent SQLite read so no
+    // preview transition can be missed between snapshot/replay and live streaming.
+    let preview_rx = live_previews.then(|| inner.live_preview.subscribe());
     let id = thread_id.clone();
     let first = inner
         .read(move |store| -> Result<Option<Opening>, String> {
@@ -257,6 +262,8 @@ pub(crate) async fn subscribe_thread(
     tokio::spawn(async move {
         // The whole hold, not only its receiver: the sender lives as long as this stream.
         let mut wake = wake;
+        let mut preview_rx = preview_rx;
+        let mut preview_cursor = crate::live_preview::PreviewCursor::new();
         let error = |message: String| thread_error(&thread_id, message);
         for item in first {
             if !send(&tx, item, error).await {
@@ -298,32 +305,109 @@ pub(crate) async fn subscribe_thread(
         if marker && !send(&tx, json!({"kind": "synchronized"}), error).await {
             return;
         }
-        loop {
-            tokio::select! {
-                _ = tx.closed() => return,
-                changed = wake.rx.changed() => if changed.is_err() { return },
+        // Sample any currently active live previews right after synchronization so a client
+        // opening or reconnecting mid-turn immediately sees in-flight text.
+        if let Some(rx) = preview_rx.as_mut() {
+            let _ = rx.borrow_and_update();
+            for frame in inner
+                .live_preview
+                .frames_for(&thread_id, &mut preview_cursor)
+            {
+                if !send(&tx, frame, error).await {
+                    return;
+                }
             }
-            loop {
-                let (id, after) = (thread_id.clone(), cursor);
-                let events = match inner
-                    .read(move |store| store.thread_events_after(&id, after, LIVE_READ_BATCH))
-                    .await
-                {
-                    Ok(events) => events,
-                    Err(e) => {
-                        fail(&tx, error(e)).await;
-                        return;
+        }
+        const PREVIEW_PACE: std::time::Duration = std::time::Duration::from_millis(16);
+        let mut next_preview_at: Option<tokio::time::Instant> = None;
+        let mut preview_dirty = false;
+        loop {
+            let preview_wait = async {
+                match (&mut preview_rx, preview_dirty, next_preview_at) {
+                    (Some(_), true, Some(at)) => {
+                        tokio::time::sleep_until(at).await;
+                        true
                     }
-                };
-                let full = events.len() == LIVE_READ_BATCH;
-                for event in events {
-                    cursor = event.0;
-                    if !send(&tx, event_item(event), error).await {
-                        return;
+                    (Some(_), true, None) => true,
+                    (Some(rx), false, _) => rx.changed().await.is_ok(),
+                    (None, _, _) => std::future::pending().await,
+                }
+            };
+            enum WakeKind {
+                Closed,
+                Durable,
+                Preview,
+            }
+            let event_kind = tokio::select! {
+                biased;
+                _ = tx.closed() => WakeKind::Closed,
+                changed = wake.rx.changed() => {
+                    if changed.is_err() {
+                        WakeKind::Closed
+                    } else {
+                        WakeKind::Durable
                     }
                 }
-                if !full {
-                    break;
+                ok = preview_wait => {
+                    if ok {
+                        WakeKind::Preview
+                    } else {
+                        WakeKind::Closed
+                    }
+                }
+            };
+            match event_kind {
+                WakeKind::Closed => return,
+                WakeKind::Durable => {
+                    loop {
+                        let (id, after) = (thread_id.clone(), cursor);
+                        let events = match inner
+                            .read(move |store| {
+                                store.thread_events_after(&id, after, LIVE_READ_BATCH)
+                            })
+                            .await
+                        {
+                            Ok(events) => events,
+                            Err(e) => {
+                                fail(&tx, error(e)).await;
+                                return;
+                            }
+                        };
+                        let full = events.len() == LIVE_READ_BATCH;
+                        for event in events {
+                            cursor = event.0;
+                            if !send(&tx, event_item(event), error).await {
+                                return;
+                            }
+                        }
+                        if !full {
+                            break;
+                        }
+                    }
+                }
+                WakeKind::Preview => {
+                    if let Some(rx) = preview_rx.as_mut() {
+                        let _ = rx.borrow_and_update();
+                    }
+                    let now = tokio::time::Instant::now();
+                    if let Some(at) = next_preview_at
+                        && now < at
+                    {
+                        preview_dirty = true;
+                        continue;
+                    }
+                    preview_dirty = false;
+                    let frames = inner
+                        .live_preview
+                        .frames_for(&thread_id, &mut preview_cursor);
+                    if !frames.is_empty() {
+                        for frame in frames {
+                            if !send(&tx, frame, error).await {
+                                return;
+                            }
+                        }
+                        next_preview_at = Some(tokio::time::Instant::now() + PREVIEW_PACE);
+                    }
                 }
             }
         }

@@ -902,6 +902,21 @@ fn model_option_strings(options: &serde_json::Value) -> HashMap<String, String> 
     }
 }
 
+/// Ephemeral in-memory live preview overlay for one streaming assistant or reasoning item.
+///
+/// Kept strictly separate from durable [`ThreadState::entries`]: never persisted, never
+/// counted as server echo evidence, and dropped cleanly on settlement, snapshot, rollback,
+/// or reconnect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LivePreviewOverlay {
+    pub item_id: String,
+    pub run_id: Option<String>,
+    pub item_type: String,
+    pub ordinal: Option<i64>,
+    pub epoch: u64,
+    pub text: String,
+}
+
 /// One thread's timeline from `orchestration.subscribeThread`.
 #[derive(Clone, Debug, Default)]
 pub struct ThreadState {
@@ -973,9 +988,107 @@ pub struct ThreadState {
     ordinals: HashMap<String, i64>,
     /// What keeps [`Self::pending_requests`] from going back to an older state.
     requests: RequestLedger,
+    /// Ephemeral live text previews keyed by `item_id`, strictly separate from durable `entries`.
+    live_previews: HashMap<String, LivePreviewOverlay>,
 }
 
 impl ThreadState {
+    /// Returns the active ephemeral live preview for `item_id`, if any.
+    #[must_use]
+    pub fn live_preview(&self, item_id: &str) -> Option<&LivePreviewOverlay> {
+        self.live_previews.get(item_id)
+    }
+
+    /// Iterates over all active ephemeral live previews on this thread.
+    pub fn live_previews(&self) -> impl Iterator<Item = &LivePreviewOverlay> {
+        self.live_previews.values()
+    }
+
+    /// Returns the text to display for `item_id`: uses the ephemeral live preview only while
+    /// it strictly extends `durable_text`, otherwise falls back to `durable_text`.
+    #[must_use]
+    pub fn displayed_text<'a>(&'a self, item_id: &str, durable_text: &'a str) -> &'a str {
+        match self.live_previews.get(item_id) {
+            Some(overlay)
+                if overlay.text.len() > durable_text.len()
+                    && overlay.text.starts_with(durable_text) =>
+            {
+                &overlay.text
+            }
+            _ => durable_text,
+        }
+    }
+
+    /// Drops every ephemeral live preview (e.g. on reconnect or reset).
+    pub fn clear_live_previews(&mut self) -> bool {
+        if self.live_previews.is_empty() {
+            false
+        } else {
+            self.live_previews.clear();
+            true
+        }
+    }
+
+    fn apply_live_preview(
+        &mut self,
+        preview: conn_contract::OrchestrationV2ThreadStreamItemLivePreview,
+    ) -> bool {
+        if self.has_newer_history {
+            return false;
+        }
+        match preview.action.as_str() {
+            "replace" => {
+                let text = preview.text.unwrap_or_default();
+                let item_type = preview
+                    .item_type
+                    .unwrap_or_else(|| "assistant_message".to_owned());
+                let next = LivePreviewOverlay {
+                    item_id: preview.item_id.clone(),
+                    run_id: preview.run_id,
+                    item_type,
+                    ordinal: preview.ordinal,
+                    epoch: preview.epoch,
+                    text,
+                };
+                if self.live_previews.get(&preview.item_id) == Some(&next) {
+                    false
+                } else {
+                    self.live_previews.insert(preview.item_id, next);
+                    true
+                }
+            }
+            "append" => {
+                let Some(delta) = preview.delta else {
+                    return false;
+                };
+                if delta.is_empty() {
+                    return false;
+                }
+                let Some(offset) = preview.offset.and_then(|o| usize::try_from(o).ok()) else {
+                    return false;
+                };
+                let Some(existing) = self.live_previews.get_mut(&preview.item_id) else {
+                    return false;
+                };
+                if existing.epoch != preview.epoch || existing.text.len() != offset {
+                    // Gap or stale epoch: discard overlay and fall back to durable state.
+                    self.live_previews.remove(&preview.item_id);
+                    return true;
+                }
+                existing.text.push_str(&delta);
+                true
+            }
+            "clear" => match self.live_previews.get(&preview.item_id) {
+                Some(existing) if existing.epoch <= preview.epoch => {
+                    self.live_previews.remove(&preview.item_id);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Creates an empty thread state for `thread_id`.
     #[must_use]
     pub fn new(thread_id: impl Into<String>) -> Self {
@@ -1763,6 +1876,7 @@ impl ThreadState {
             }
             ThreadStreamItem::Snapshot(snapshot) => {
                 // The stream's snapshot is the server's thread now, as when it was created again.
+                self.live_previews.clear();
                 self.deleted = false;
                 self.apply_snapshot_projection(
                     snapshot.projection,
@@ -1790,6 +1904,7 @@ impl ThreadState {
                 self.bound_live(before);
                 changed
             }
+            ThreadStreamItem::LivePreview(preview) => self.apply_live_preview(preview),
         }
     }
 
@@ -2192,6 +2307,14 @@ impl ThreadState {
                 self.entry_timings.insert(item_id.clone(), timing);
                 if let Some((id, place)) = place_of_turn_item(&ev.payload) {
                     self.places.insert(id, place);
+                }
+                let settled_text_item = match &ev.payload {
+                    TurnItem::AssistantMessage(i) => !i.streaming,
+                    TurnItem::Reasoning(i) => !i.streaming,
+                    _ => false,
+                };
+                if settled_text_item {
+                    self.live_previews.remove(&item_id);
                 }
                 let ordinal = turn_item_ordinal(&ev.payload);
                 if let Some(mut entry) = map_turn_item(ev.payload) {
@@ -5511,6 +5634,68 @@ mod agent_origin_tests {
     }
 }
 
+#[cfg(test)]
+mod live_preview_tests {
+    use super::{ThreadState, ThreadStreamItem};
+    use conn_contract::{OrchestrationV2ThreadStreamItemLivePreview as LivePreview, lit};
+
+    fn preview(
+        action: &str,
+        item_id: &str,
+        epoch: u64,
+        offset: Option<u64>,
+        delta: Option<&str>,
+        text: Option<&str>,
+    ) -> ThreadStreamItem {
+        ThreadStreamItem::LivePreview(LivePreview {
+            kind: lit::LivePreview,
+            action: action.to_owned(),
+            item_id: item_id.to_owned(),
+            run_id: Some("run-1".to_owned()),
+            item_type: Some("assistant_message".to_owned()),
+            epoch,
+            ordinal: Some(2),
+            offset,
+            delta: delta.map(str::to_owned),
+            text: text.map(str::to_owned),
+            item: None,
+        })
+    }
+
+    #[test]
+    fn overlay_stays_separate_from_entries_and_cursor() {
+        let mut state = ThreadState::new("t1");
+        state.sequence = Some(10);
+
+        assert!(state.apply(preview("replace", "i1", 1, None, None, Some("Hello"))));
+        assert_eq!(state.sequence, Some(10), "live preview must not advance sequence");
+        assert!(state.entries.is_empty(), "live preview must not mutate durable entries");
+        assert_eq!(state.displayed_text("i1", ""), "Hello");
+
+        assert!(state.apply(preview("append", "i1", 1, Some(5), Some(" world"), None)));
+        assert_eq!(state.displayed_text("i1", "Hello"), "Hello world");
+        // If durable text diverged from overlay prefix, durable text wins.
+        assert_eq!(state.displayed_text("i1", "Different"), "Different");
+
+        // Offset mismatch discards overlay cleanly rather than corrupting text.
+        assert!(state.apply(preview("append", "i1", 1, Some(99), Some("bad"), None)));
+        assert!(state.live_preview("i1").is_none());
+        assert_eq!(state.displayed_text("i1", "Hello"), "Hello");
+    }
+
+    #[test]
+    fn clear_and_epoch_rewrite_behave_cleanly() {
+        let mut state = ThreadState::new("t1");
+        assert!(state.apply(preview("replace", "i1", 2, None, None, Some("v2"))));
+        // Stale clear from older epoch is ignored.
+        assert!(!state.apply(preview("clear", "i1", 1, None, None, None)));
+        assert_eq!(state.displayed_text("i1", ""), "v2");
+        // Matching epoch clears overlay.
+        assert!(state.apply(preview("clear", "i1", 2, None, None, None)));
+        assert!(state.live_preview("i1").is_none());
+    }
+}
+
 /// Whether a thread stream item can change which of the thread's subagents are at work: its
 /// snapshot or a subagent update. A client that connects to the machines remote subagents run
 /// on works out again which ones it needs on these.
@@ -5520,6 +5705,6 @@ pub fn touches_subagents(item: &ThreadStreamItem) -> bool {
         ThreadStreamItem::Snapshot(_) => true,
         ThreadStreamItem::Event(event) => matches!(event.event, DomainEvent::SubagentUpdated(_)),
         ThreadStreamItem::Event2(event) => event.event.r#type == "subagent.updated",
-        ThreadStreamItem::Synchronized(_) => false,
+        ThreadStreamItem::Synchronized(_) | ThreadStreamItem::LivePreview(_) => false,
     }
 }

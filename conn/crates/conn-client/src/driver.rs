@@ -1315,6 +1315,11 @@ where
     } else {
         (after_sequence, None)
     };
+    let is_foreground = !store_owned
+        || state
+            .thread_subs
+            .get(thread_id)
+            .is_some_and(|s| s.priority == 0);
     let input = OrchestrationV2SubscribeThreadInput {
         thread_id: thread_id.to_owned(),
         after_sequence,
@@ -1332,6 +1337,9 @@ where
         // A store fills deduped bodies in from the same snapshot before it writes rows.
         accept_deduped_bodies: Some(true),
         accept_compact_ids: None,
+        // Opt in to ephemeral in-memory live text previews for the foreground thread only
+        // so background subscriptions stay quiet and save bandwidth/battery.
+        accept_live_previews: is_foreground.then_some(true),
     };
     let payload = serde_json::to_value(&input)
         .map_err(|err| format!("failed to encode subscribeThread payload: {err}"))?;
@@ -1768,6 +1776,7 @@ fn log_thread_item_decoded(
     let kind = match item {
         OrchestrationV2ThreadStreamItem::Snapshot(_) => "snapshot",
         OrchestrationV2ThreadStreamItem::Synchronized(_) => "synchronized",
+        OrchestrationV2ThreadStreamItem::LivePreview(_) => "livePreview",
         OrchestrationV2ThreadStreamItem::Event(_) | OrchestrationV2ThreadStreamItem::Event2(_) => {
             "event"
         }
