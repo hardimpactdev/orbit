@@ -227,6 +227,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("POST", "/api/v1/tasks/{}/complete", "tasks.cancel"),
     endpoint("PUT", "/api/v1/ci/runners/{}", "ci.runners_reconcile"),
     endpoint("POST", "/api/v1/ci/scaleset/proof", "ci.scaleset_proof"),
+    endpoint(
+        "POST",
+        "/api/v1/ci/scaleset/proof/cleanup",
+        "ci.scaleset_proof_cleanup",
+    ),
     secret_endpoint(
         "PUT",
         "/api/v1/vault",

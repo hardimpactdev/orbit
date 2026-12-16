@@ -19893,6 +19893,87 @@
         }
       }
     },
+    "/api/v1/ci/scaleset/proof/cleanup": {
+      "post": {
+        "operationId": "ci-scaleset-proof-cleanup",
+        "summary": "Clean up a quarantined private Sabre pre-JIT Scale Set proof",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Starts a guarded cleanup-only reconciliation Operation (`ci.scaleset_proof_cleanup`) for one terminal failed, quarantined private Sabre pre-JIT GitHub Actions Scale Set proof selected strictly by its original `ci.scaleset_proof` Operation UUID. Accepts no target pins, override flags, or credentials. Validates all private Sabre pins across the original Operation and durable `ci_scaleset_proofs` row, stored GitHub App ID `5011494`, persisted Scale Set and session identity, zero acquisition/JIT/order intent, and `technician_cleanup_verified = 1`. Uses repo-limited recovery authentication and a fresh live private repository visibility check, removes ONLY the verified exact owned persisted session and Scale Set if present (requiring strict `200 OK` `ListRunnerScaleSets` and exact-name `GetRunnerScaleSet` agreement on any by-ID HTTP `204`), never contacts the Technician or alters the original failed Operation, preserves quarantine on any uncertainty, foreign resource, timeout, or error, and conditionally releases the unchanged quarantined row only after positively proving absence.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "operation_id"
+                ],
+                "properties": {
+                  "operation_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "UUID of the terminal failed, quarantined private Sabre pre-JIT `ci.scaleset_proof` Operation to clean up."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The guarded Scale Set proof cleanup Operation was started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The selected Operation UUID was not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No GitHub App is configured (`github.app_missing`), the configured App does not match pinned App `5011494` (`scaleset.not_authorized`), another proof or cleanup holds the Max-1 slot (`ci.scaleset_busy`), the proof is already cleaned (`scaleset.already_cleaned`), or the selected Operation is ineligible for guarded pre-JIT cleanup (`scaleset.cleanup_ineligible`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The cleanup request failed JSON or UUID validation (including unknown fields or nil UUID).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/task-insights": {
       "get": {
         "operationId": "task-insights",

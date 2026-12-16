@@ -485,7 +485,7 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
                 );
             }
         }
-        kinds::CI_SCALESET_PROOF => {
+        kinds::CI_SCALESET_PROOF | kinds::CI_SCALESET_PROOF_CLEANUP => {
             keys.push(Key::new(ResourceKind::CiScaleSet, "global"));
             if let Some(node) = input["node"].as_str() {
                 keys.push(Key::new(ResourceKind::CiScaleSet, format!("node:{node}")));

@@ -41,19 +41,34 @@ use crate::github::scaleset::{
     PRIVATE_PROOF_INSTALLATION_ID, PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_NODE,
     PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_REPOSITORY_NAME,
     PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH,
-    ProofConfig, ScaleSetScope, pinned_private_proof_repository_id, run_proof,
+    ProofConfig, ScaleSetScope, pinned_private_proof_repository_id, run_proof, run_proof_cleanup,
+    validate_cleanup_target,
 };
 
 /// Operation kind recorded in SQLite for `ci:scaleset:proof`.
 pub const KIND: &str = orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF;
 
+/// Operation kind recorded in SQLite for `ci:scaleset:proof:cleanup`.
+pub const CLEANUP_KIND: &str = orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF_CLEANUP;
+
 const MIN_WAIT_TIMEOUT_SECONDS: u64 = 1;
 const MAX_WAIT_TIMEOUT_SECONDS: u64 = 300;
 const DEFAULT_WAIT_TIMEOUT_SECONDS: u64 = 120;
 
-/// Registers the bounded Scale Set proof route behind WireGuard Gateway admission.
+/// Registers the bounded Scale Set proof routes behind WireGuard Gateway admission.
 pub fn routes(route: &mut super::Api<'_>) {
     route.post("ci:scaleset:proof", "/ci/scaleset/proof", start_proof);
+    route.post(
+        "ci:scaleset:proof:cleanup",
+        "/ci/scaleset/proof/cleanup",
+        start_proof_cleanup,
+    );
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProofCleanupRequest {
+    operation_id: Uuid,
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,6 +240,125 @@ async fn start_proof(state: Inject<AppState>, body: Bytes) -> ApiResult<Response
         let outcome = run_proof(&state, op_id, cfg).await?;
         serde_json::to_value(outcome)
             .map_err(|err| operations::JobError::from(format!("encode proof outcome: {err}")))
+    });
+
+    Ok(accepted(op))
+}
+
+async fn start_proof_cleanup(state: Inject<AppState>, body: Bytes) -> ApiResult<Response> {
+    let req: ProofCleanupRequest = serde_json::from_slice(&body).map_err(|err| {
+        ApiError::validation("body", format!("invalid proof cleanup request: {err}"))
+    })?;
+    if req.operation_id.is_nil() {
+        return Err(ApiError::validation(
+            "operation_id",
+            "operation_id must be a non-nil UUID",
+        ));
+    }
+    if pinned_private_proof_repository_id().is_none() {
+        return Err(ApiError::conflict(
+            "scaleset.not_authorized",
+            "private repository proof cleanup is disabled until PRIVATE_PROOF_REPOSITORY_ID is pinned",
+        ));
+    }
+
+    let Some(app) = db::github::app().await? else {
+        return Err(ApiError::conflict(
+            "github.app_missing",
+            "Configure the Gateway's GitHub App before running Scale Set proof cleanup.",
+        ));
+    };
+    if app.identity.app_id != PRIVATE_PROOF_APP_ID {
+        return Err(ApiError::conflict(
+            "scaleset.not_authorized",
+            format!(
+                "Configured GitHub App {} does not match approved App {PRIVATE_PROOF_APP_ID} for private repository proof cleanup.",
+                app.identity.app_id
+            ),
+        ));
+    }
+
+    // Lock out concurrent proof admission and concurrent cleanup across the Hub and Sabre.
+    let claim = state
+        .locks
+        .try_claim([
+            Key::new(ResourceKind::CiScaleSet, "global"),
+            Key::new(
+                ResourceKind::CiScaleSet,
+                format!("node:{PRIVATE_PROOF_NODE}"),
+            ),
+        ])
+        .map_err(|_| {
+            ApiError::conflict(
+                "ci.scaleset_busy",
+                "Another CI Scale Set proof or cleanup is already running (Max 1).",
+            )
+        })?;
+
+    let target_op_id = req.operation_id;
+    let op = db::transaction(async |_| {
+        let Some(orig_op) = db::get_operation(target_op_id).await? else {
+            return Ok(Err(ApiError::not_found(format!(
+                "Operation {target_op_id} not found."
+            ))));
+        };
+        if orig_op.kind != KIND {
+            return Ok(Err(ApiError::conflict(
+                "scaleset.cleanup_ineligible",
+                format!(
+                    "Operation {target_op_id} has kind {:?}, expected {KIND}.",
+                    orig_op.kind
+                ),
+            )));
+        }
+        let Some(record) = sdb::get(target_op_id).await? else {
+            return Ok(Err(ApiError::conflict(
+                "scaleset.cleanup_ineligible",
+                format!("Operation {target_op_id} has no durable CI Scale Set proof record."),
+            )));
+        };
+        let validated = match validate_cleanup_target(&orig_op, &record) {
+            Ok(validated) => validated,
+            Err(err) => return Ok(Err(ApiError::conflict(err.code(), err.to_string()))),
+        };
+        if let Some(active) = sdb::active_or_quarantined().await?
+            && active.operation_id != target_op_id
+        {
+            return Ok(Err(ApiError::conflict(
+                "scaleset.cleanup_ineligible",
+                format!(
+                    "Another non-cleaned CI Scale Set proof ({}) occupies the single-proof slot.",
+                    active.operation_id
+                ),
+            )));
+        }
+
+        // Store strictly secret-free auditable metadata; never alter the original failed Operation
+        // or release quarantine before verified teardown positively proves absence.
+        let input = json!({
+            "operation_id": target_op_id.to_string(),
+            "target_operation_id": target_op_id.to_string(),
+            "run_id": record.run_id,
+            "node": record.node,
+            "organization": record.organization,
+            "installation_id": record.installation_id,
+            "repository": record.repository,
+            "repository_id": record.repository_id,
+            "scale_set_name": record.scale_set_name,
+            "runner_group_id": record.runner_group_id,
+            "scale_set_id": validated.scale_set_id,
+            "session_id": validated.session_id,
+        });
+        let op = operations::record(PRIVATE_PROOF_NODE, CLEANUP_KIND, input).await?;
+        Ok(Ok(op))
+    })
+    .await??;
+
+    operations::run_held(&state, op.clone(), claim, move |state| async move {
+        let outcome = run_proof_cleanup(&state, target_op_id).await?;
+        serde_json::to_value(outcome).map_err(|err| {
+            operations::JobError::from(format!("encode proof cleanup outcome: {err}"))
+        })
     });
 
     Ok(accepted(op))

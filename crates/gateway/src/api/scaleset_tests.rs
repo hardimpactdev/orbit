@@ -145,6 +145,26 @@ struct MockRunner {
     deleted: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+enum GetByIdMode {
+    #[default]
+    Normal,
+    Return204WhenAbsent,
+    Return204Always,
+    Return200NullWhenAbsent,
+    ReturnMismatchedName(String),
+    ReturnMismatchedGroup(i64),
+    ReturnMismatchedId(i64),
+    RemainPresentAfterDelete,
+}
+
+#[derive(Debug, Clone)]
+struct MockListOverride {
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+    raw_body: String,
+}
+
 #[derive(Debug)]
 struct MockGitHubState {
     base_url: String,
@@ -161,7 +181,12 @@ struct MockGitHubState {
     emit_utf8_bom: bool,
     expire_first_acquire_once: bool,
     fail_delete_scale_set: bool,
+    fail_delete_session: bool,
     fail_get_scale_set_by_id: bool,
+    get_scale_set_by_id_mode: GetByIdMode,
+    list_group_only_override: Option<MockListOverride>,
+    list_by_name_override: Option<MockListOverride>,
+    pause_get_by_id: Option<(Arc<Notify>, Arc<Notify>)>,
     omit_runner_scale_set_id_on_get: bool,
     repo_installation_redirect: bool,
     repo_metadata_redirect: bool,
@@ -196,6 +221,13 @@ struct MockGitHubState {
     poll_wait: Duration,
     session_created: Arc<Notify>,
     message_ready: Arc<Notify>,
+    get_by_id_calls: usize,
+    list_group_only_calls: usize,
+    list_by_name_calls: usize,
+    create_scale_set_calls: usize,
+    create_session_calls: usize,
+    delete_scale_set_calls: Vec<i64>,
+    delete_session_calls: Vec<(i64, String)>,
 }
 
 impl MockGitHubState {
@@ -218,7 +250,12 @@ impl MockGitHubState {
             emit_utf8_bom: false,
             expire_first_acquire_once: false,
             fail_delete_scale_set: false,
+            fail_delete_session: false,
             fail_get_scale_set_by_id: false,
+            get_scale_set_by_id_mode: GetByIdMode::Normal,
+            list_group_only_override: None,
+            list_by_name_override: None,
+            pause_get_by_id: None,
             omit_runner_scale_set_id_on_get: false,
             repo_installation_redirect: false,
             repo_metadata_redirect: false,
@@ -253,6 +290,13 @@ impl MockGitHubState {
             poll_wait: Duration::from_secs(15),
             session_created: Arc::new(Notify::new()),
             message_ready: Arc::new(Notify::new()),
+            get_by_id_calls: 0,
+            list_group_only_calls: 0,
+            list_by_name_calls: 0,
+            create_scale_set_calls: 0,
+            create_session_calls: 0,
+            delete_scale_set_calls: Vec::new(),
+            delete_session_calls: Vec::new(),
         }
     }
 
@@ -789,19 +833,35 @@ async fn ss_list(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<axum::response::Response, StatusCode> {
-    let st = mock.lock().unwrap();
+    let mut st = mock.lock().unwrap();
     if bearer_token(&headers) != Some(st.admin_jwt.as_str()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     if q.get("api-version").map(String::as_str) != Some("6.0-preview") {
         return Err(StatusCode::BAD_REQUEST);
     }
-    // actions/scaleset v0.5.0 client.go:432-435 sends runnerGroupId and name.
+    // actions/scaleset v0.5.0 client.go:431-493 sends runnerGroupId (and optional name).
     let group_id: i64 = q
         .get("runnerGroupId")
         .and_then(|v| v.parse().ok())
         .ok_or(StatusCode::BAD_REQUEST)?;
     let name_filter = q.get("name").map(String::as_str);
+    let override_resp = if name_filter.is_some() {
+        st.list_by_name_calls += 1;
+        st.list_by_name_override.clone()
+    } else {
+        st.list_group_only_calls += 1;
+        st.list_group_only_override.clone()
+    };
+    if let Some(ov) = override_resp {
+        let mut builder = axum::response::Response::builder()
+            .status(ov.status)
+            .header("content-type", "application/json");
+        for (k, v) in ov.headers {
+            builder = builder.header(k, v);
+        }
+        return Ok(builder.body(axum::body::Body::from(ov.raw_body)).unwrap());
+    }
     let list: Vec<Value> = st
         .scale_sets
         .values()
@@ -830,26 +890,94 @@ async fn ss_get_by_id(
     Path(id): Path<i64>,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
+    let pause = {
+        let mut st = mock.lock().unwrap();
+        if bearer_token(&headers) != Some(st.admin_jwt.as_str()) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if q.get("api-version").map(String::as_str) != Some("6.0-preview") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        st.get_by_id_calls += 1;
+        st.pause_get_by_id.clone()
+    };
+    if let Some((entered, resume)) = pause {
+        entered.notify_waiters();
+        resume.notified().await;
+    }
     let st = mock.lock().unwrap();
-    if bearer_token(&headers) != Some(st.admin_jwt.as_str()) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    if q.get("api-version").map(String::as_str) != Some("6.0-preview") {
-        return Err(StatusCode::BAD_REQUEST);
-    }
     if st.fail_get_scale_set_by_id {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
+    match &st.get_scale_set_by_id_mode {
+        GetByIdMode::Return204Always => {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        GetByIdMode::ReturnMismatchedName(other_name) => {
+            return Ok(Json(json!({
+                "id": id,
+                "name": other_name,
+                "runnerGroupId": 1,
+                "labels": [{ "name": other_name, "type": "System" }]
+            }))
+            .into_response());
+        }
+        GetByIdMode::ReturnMismatchedGroup(other_group) => {
+            let name = st
+                .scale_sets
+                .get(&id)
+                .map_or(PRIVATE_PROOF_SCALE_SET_NAME, |s| s.name.as_str());
+            return Ok(Json(json!({
+                "id": id,
+                "name": name,
+                "runnerGroupId": other_group,
+                "labels": [{ "name": name, "type": "System" }]
+            }))
+            .into_response());
+        }
+        GetByIdMode::ReturnMismatchedId(other_id) => {
+            let name = st
+                .scale_sets
+                .get(&id)
+                .map_or(PRIVATE_PROOF_SCALE_SET_NAME, |s| s.name.as_str());
+            return Ok(Json(json!({
+                "id": other_id,
+                "name": name,
+                "runnerGroupId": 1,
+                "labels": [{ "name": name, "type": "System" }]
+            }))
+            .into_response());
+        }
+        GetByIdMode::RemainPresentAfterDelete => {
+            if let Some(set) = st.scale_sets.get(&id) {
+                return Ok(Json(json!({
+                    "id": set.id,
+                    "name": set.name,
+                    "runnerGroupId": set.runner_group_id,
+                    "labels": [{ "name": set.name, "type": "System" }]
+                }))
+                .into_response());
+            }
+        }
+        GetByIdMode::Normal
+        | GetByIdMode::Return204WhenAbsent
+        | GetByIdMode::Return200NullWhenAbsent => {}
+    }
     let Some(set) = st.scale_sets.get(&id).filter(|s| !s.deleted) else {
-        return Err(StatusCode::NOT_FOUND);
+        return match st.get_scale_set_by_id_mode {
+            GetByIdMode::Return204WhenAbsent => Ok(StatusCode::NO_CONTENT.into_response()),
+            GetByIdMode::Return200NullWhenAbsent => Ok(Json(Value::Null).into_response()),
+            _ => Err(StatusCode::NOT_FOUND),
+        };
     };
     Ok(Json(json!({
         "id": set.id,
         "name": set.name,
         "runnerGroupId": set.runner_group_id,
         "labels": [{ "name": set.name, "type": "System" }]
-    })))
+    }))
+    .into_response())
 }
 
 async fn ss_create(
@@ -884,6 +1012,7 @@ async fn ss_create(
     if st.scale_sets.values().any(|s| !s.deleted && s.name == name) {
         return Err(StatusCode::CONFLICT);
     }
+    st.create_scale_set_calls += 1;
     let id = st.next_scale_set_id;
     st.next_scale_set_id += 1;
     st.scale_sets.insert(
@@ -919,6 +1048,7 @@ async fn ss_delete(
     if st.fail_delete_scale_set {
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
+    st.delete_scale_set_calls.push(id);
     if let Some(set) = st.scale_sets.get_mut(&id) {
         set.deleted = true;
         StatusCode::NO_CONTENT
@@ -952,6 +1082,7 @@ async fn ss_create_session(
         .as_str()
         .ok_or(StatusCode::BAD_REQUEST)?
         .to_owned();
+    st.create_session_calls += 1;
     let session_id = Uuid::new_v4().to_string();
     st.sessions.insert(
         session_id.clone(),
@@ -1023,6 +1154,11 @@ async fn ss_delete_session(
     if q.get("api-version").map(String::as_str) != Some("6.0-preview") {
         return StatusCode::BAD_REQUEST;
     }
+    if st.fail_delete_session {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    st.delete_session_calls
+        .push((scale_set_id, session_id.clone()));
     if let Some(sess) = st.sessions.get_mut(&session_id)
         && sess.scale_set_id == scale_set_id
     {
@@ -4759,6 +4895,1341 @@ async fn private_repo_direct_zero_id_negative_controls_and_teardown_failure() {
             assert_eq!(blocked_body["error"]["code"], "ci.scaleset_quarantined");
             assert_operations_hold_none_of(&all_canaries()).await;
             assert_scaleset_table_holds_no_canaries().await;
+        })
+        .await;
+    }
+}
+
+const INCIDENT_OPERATION_ID: &str = "1d8998a2-e691-4fe1-9aa9-b55af651ac21";
+const INCIDENT_WORKFLOW_RUN_ID: i64 = 49_670_751_100;
+const INCIDENT_JOB_ID: i64 = 152_993_940_910;
+
+fn incident_proof_input(run_id: &str) -> Value {
+    json!({
+        "run_id": run_id,
+        "node": PRIVATE_PROOF_NODE,
+        "scale_set_name": PRIVATE_PROOF_SCALE_SET_NAME,
+        "organization": PRIVATE_PROOF_ORGANIZATION,
+        "installation_id": PRIVATE_PROOF_INSTALLATION_ID,
+        "repository": PRIVATE_PROOF_REPOSITORY,
+        "repository_id": PRIVATE_PROOF_REPOSITORY_ID,
+        "workflow_path": PRIVATE_PROOF_WORKFLOW_PATH,
+        "git_ref": PRIVATE_PROOF_GIT_REF,
+        "head_sha": PRIVATE_PROOF_HEAD_SHA,
+        "workflow_run_id": INCIDENT_WORKFLOW_RUN_ID,
+        "run_attempt": PRIVATE_PROOF_RUN_ATTEMPT,
+        "job_name": PRIVATE_PROOF_JOB_NAME,
+        "job_id": INCIDENT_JOB_ID,
+        "image_alias": IMAGE_ALIAS,
+        "image_fingerprint": IMAGE_FP,
+        "limits": {
+            "cpu": 2,
+            "memory_mib": 2048,
+            "processes": 256,
+            "root_disk_gib": 10
+        },
+        "wait_timeout_seconds": 120,
+        "job_timeout_seconds": 300,
+        "teardown_timeout_seconds": 60
+    })
+}
+
+async fn seed_incident_quarantined_proof(
+    op_id: Uuid,
+    run_id: &str,
+    scale_set_id: i64,
+    session_id: &str,
+) -> db::Operation {
+    let now = Utc::now();
+    let now_ts = db::ts(now);
+    let input = incident_proof_input(run_id);
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, error, error_code, created_at, finished_at)
+         VALUES (?1, ?2, ?3, ?4, 'failed', ?5, 'scaleset.correlation_mismatch', ?6, ?6)",
+    )
+    .unwrap()
+    .bind(op_id.to_string())
+    .bind(PRIVATE_PROOF_NODE)
+    .bind(orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF)
+    .bind(input.to_string())
+    .bind("JobAssigned had zero runnerRequestId before direct UUID support")
+    .bind(&now_ts)
+    .insert()
+    .await
+    .unwrap();
+
+    let owner_name = format!("orbit-gateway-{run_id}");
+    sdb::insert(
+        &NewProofRecord {
+            operation_id: op_id,
+            run_id,
+            node: PRIVATE_PROOF_NODE,
+            organization: PRIVATE_PROOF_ORGANIZATION,
+            installation_id: PRIVATE_PROOF_INSTALLATION_ID,
+            repository: PRIVATE_PROOF_REPOSITORY,
+            repository_id: PRIVATE_PROOF_REPOSITORY_ID,
+            scale_set_name: PRIVATE_PROOF_SCALE_SET_NAME,
+            runner_group_id: 1,
+            owner_name: &owner_name,
+            image_alias: IMAGE_ALIAS,
+            image_fingerprint: IMAGE_FP,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    sdb::record_scale_set_id(op_id, scale_set_id, now)
+        .await
+        .unwrap();
+    sdb::record_session_id(op_id, session_id, now)
+        .await
+        .unwrap();
+    sdb::mark_quarantined(
+        op_id,
+        false,
+        true,
+        &format!("hub cleanup unverified: get runner scale set {scale_set_id} failed (HTTP 204)"),
+        now,
+    )
+    .await
+    .unwrap();
+
+    db::get_operation(op_id).await.unwrap().unwrap()
+}
+
+fn assert_original_failed_op_unchanged(before: &db::Operation, after: &db::Operation) {
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.node, before.node);
+    assert_eq!(after.kind, before.kind);
+    assert_eq!(after.input, before.input);
+    assert_eq!(after.status, db::Status::Failed);
+    assert_eq!(after.error, before.error);
+    assert_eq!(after.error_code, before.error_code);
+    assert_eq!(after.result, before.result);
+    assert_eq!(after.created_at, before.created_at);
+    assert_eq!(after.finished_at, before.finished_at);
+}
+
+#[tokio::test]
+async fn guarded_cleanup_synthetic_incident_reproduction_verified_absence_and_owned_present() {
+    let incident_id: Uuid = INCIDENT_OPERATION_ID.parse().unwrap();
+
+    // 1. Exact incident reproduction: initial GET by ID returns HTTP 204, both strict 200
+    //    ListRunnerScaleSets (group only) and exact-name GetRunnerScaleSet agree on absence
+    //    (tested both on empty scope and with an unrelated valid scale set present).
+    for with_unrelated_set in [false, true] {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        let session_id = Uuid::new_v4().to_string();
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+            if with_unrelated_set {
+                st.scale_sets.insert(
+                    99,
+                    MockScaleSet {
+                        id: 99,
+                        name: "orbit-ci-unrelated-other".into(),
+                        runner_group_id: 1,
+                        deleted: false,
+                    },
+                );
+            }
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let orig_before =
+                seed_incident_quarantined_proof(incident_id, "proof-1d8998a2e691", 1, &session_id)
+                    .await;
+
+            // Before cleanup, normal proof admission is blocked by quarantine.
+            let (blocked_status, blocked_body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(blocked_status, StatusCode::CONFLICT, "{blocked_body}");
+            assert_eq!(blocked_body["error"]["code"], "ci.scaleset_quarantined");
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let cleanup_op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            assert_ne!(cleanup_op_id, INCIDENT_OPERATION_ID);
+
+            let settled = finished(&s, &cleanup_op_id).await;
+            assert_eq!(settled["status"], "succeeded", "{settled}");
+            assert_eq!(settled["kind"], "ci.scaleset_proof_cleanup");
+            let result = &settled["result"];
+            assert_eq!(result["target_operation_id"], INCIDENT_OPERATION_ID);
+            assert_eq!(result["scale_set_id"], 1);
+            assert_eq!(result["scale_set_name"], PRIVATE_PROOF_SCALE_SET_NAME);
+            assert_eq!(result["runner_group_id"], 1);
+            assert_eq!(result["session_id"], session_id);
+            assert_eq!(result["initial_lookup"], "absent_cross_checked_after204");
+            assert_eq!(result["session_delete_attempted"], false);
+            assert_eq!(result["scale_set_delete_attempted"], false);
+            assert!(result.get("post_delete_lookup").is_none());
+            assert_eq!(result["hub_cleanup_verified"], true);
+            assert_eq!(result["technician_cleanup_verified"], true);
+            assert_eq!(result["quarantine_released"], true);
+
+            // Original failed Operation is completely untouched.
+            let orig_after = db::get_operation(incident_id).await.unwrap().unwrap();
+            assert_original_failed_op_unchanged(&orig_before, &orig_after);
+
+            // Durable proof record is conditionally released to `cleaned`.
+            let rec = sdb::get(incident_id).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+            assert!(rec.hub_cleanup_verified);
+            assert!(rec.technician_cleanup_verified);
+            assert_eq!(rec.quarantine_reason, None);
+
+            // Verify repo-limited recovery auth ONLY, strict 200 cross-check, zero mutations,
+            // zero JIT, zero Technician orders.
+            {
+                let st = gh.state.lock().unwrap();
+                assert_eq!(st.org_installation_calls, 0);
+                assert_eq!(st.registration_token_calls, 0);
+                assert_eq!(st.repo_installation_calls, 1);
+                assert_eq!(st.repo_metadata_calls, 1);
+                assert_eq!(st.repo_registration_token_calls, 1);
+                assert_eq!(st.get_by_id_calls, 1);
+                assert_eq!(st.list_group_only_calls, 1);
+                assert_eq!(st.list_by_name_calls, 1);
+                assert_eq!(st.create_scale_set_calls, 0);
+                assert_eq!(st.create_session_calls, 0);
+                assert!(st.delete_session_calls.is_empty());
+                assert!(st.delete_scale_set_calls.is_empty());
+                assert!(st.acquired_jobs.is_empty());
+                assert_eq!(st.jit_configs_minted, 0);
+                if with_unrelated_set {
+                    assert!(!st.scale_sets[&99].deleted);
+                }
+            }
+            assert!(
+                s.bus.agent().unwrap().wire_orders().is_empty(),
+                "pre-JIT cleanup must never dispatch any Technician order"
+            );
+
+            // Safe duplicate handling: calling cleanup again returns 409 scaleset.already_cleaned
+            // without creating a new Operation or contacting GitHub.
+            let ops_before_dup = operation_count().await;
+            let (dup_status, dup_body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(dup_status, StatusCode::CONFLICT, "{dup_body}");
+            assert_eq!(dup_body["error"]["code"], "scaleset.already_cleaned");
+            assert_eq!(operation_count().await, ops_before_dup);
+            assert_eq!(gh.state.lock().unwrap().repo_installation_calls, 1);
+
+            assert_operations_hold_none_of(&all_canaries()).await;
+            assert_scaleset_table_holds_no_canaries().await;
+        })
+        .await;
+    }
+
+    // 2. Owned Scale Set & session ARE present on GitHub -> deletes exact owned session and set,
+    //    leaves foreign Scale Set untouched, and confirms post-delete absence on both HTTP 204
+    //    (strict 200 cross-check) and HTTP 404.
+    for (post_delete_mode, expected_post_lookup) in [
+        (
+            GetByIdMode::Return204WhenAbsent,
+            "absent_cross_checked_after204",
+        ),
+        (GetByIdMode::Normal, "absent_not_found"),
+    ] {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        let session_id = Uuid::new_v4().to_string();
+        let run_id = "proof-owned-present-1";
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.get_scale_set_by_id_mode = post_delete_mode;
+            st.scale_sets.insert(
+                55,
+                MockScaleSet {
+                    id: 55,
+                    name: "orbit-ci-foreign-untouched".into(),
+                    runner_group_id: 1,
+                    deleted: false,
+                },
+            );
+            st.scale_sets.insert(
+                1,
+                MockScaleSet {
+                    id: 1,
+                    name: PRIVATE_PROOF_SCALE_SET_NAME.into(),
+                    runner_group_id: 1,
+                    deleted: false,
+                },
+            );
+            st.sessions.insert(
+                session_id.clone(),
+                MockSession {
+                    scale_set_id: 1,
+                    owner_name: format!("orbit-gateway-{run_id}"),
+                    active_token: CANARY_QUEUE_TOKEN.into(),
+                    deleted: false,
+                },
+            );
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let orig_before =
+                seed_incident_quarantined_proof(incident_id, run_id, 1, &session_id).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let cleanup_op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let settled = finished(&s, &cleanup_op_id).await;
+            assert_eq!(settled["status"], "succeeded", "{settled}");
+            let result = &settled["result"];
+            assert_eq!(result["initial_lookup"], "present_owned");
+            assert_eq!(result["session_delete_attempted"], true);
+            assert_eq!(result["scale_set_delete_attempted"], true);
+            assert_eq!(result["post_delete_lookup"], expected_post_lookup);
+            assert_eq!(result["quarantine_released"], true);
+
+            let orig_after = db::get_operation(incident_id).await.unwrap().unwrap();
+            assert_original_failed_op_unchanged(&orig_before, &orig_after);
+            let rec = sdb::get(incident_id).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+
+            let st = gh.state.lock().unwrap();
+            assert!(st.scale_sets[&1].deleted, "owned Scale Set must be deleted");
+            assert!(st.sessions[&session_id].deleted, "owned session deleted");
+            assert!(
+                !st.scale_sets[&55].deleted,
+                "foreign Scale Set must remain untouched"
+            );
+            assert_eq!(st.delete_scale_set_calls, vec![1]);
+            assert_eq!(st.delete_session_calls, vec![(1, session_id.clone())]);
+            assert_eq!(st.create_scale_set_calls, 0);
+            assert_eq!(st.create_session_calls, 0);
+            assert_eq!(st.jit_configs_minted, 0);
+            assert!(s.bus.agent().unwrap().wire_orders().is_empty());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn guarded_cleanup_204_variants_same_name_replacement_and_foreign_preserve_quarantine() {
+    let incident_id: Uuid = INCIDENT_OPERATION_ID.parse().unwrap();
+
+    type MockSetup = Box<dyn Fn(&mut MockGitHubState)>;
+    let cases: Vec<(&str, MockSetup, &str)> = vec![
+        (
+            "same_name_replacement_on_204",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.scale_sets.insert(
+                    2,
+                    MockScaleSet {
+                        id: 2,
+                        name: PRIVATE_PROOF_SCALE_SET_NAME.into(),
+                        runner_group_id: 1,
+                        deleted: false,
+                    },
+                );
+            }),
+            "foreign same-name scale set id 2",
+        ),
+        (
+            "moved_or_renamed_id_on_204",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204Always;
+                st.scale_sets.insert(
+                    1,
+                    MockScaleSet {
+                        id: 1,
+                        name: "orbit-ci-renamed-elsewhere".into(),
+                        runner_group_id: 1,
+                        deleted: false,
+                    },
+                );
+            }),
+            "still contains scale set id 1",
+        ),
+        (
+            "exact_owned_still_listed_contradicting_204",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204Always;
+                st.scale_sets.insert(
+                    1,
+                    MockScaleSet {
+                        id: 1,
+                        name: PRIVATE_PROOF_SCALE_SET_NAME.into(),
+                        runner_group_id: 1,
+                        deleted: false,
+                    },
+                );
+            }),
+            "conflicting evidence",
+        ),
+        (
+            "list_empty_but_exact_name_returns_replacement",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_by_name_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: json!({
+                        "count": 1,
+                        "value": [{
+                            "id": 2,
+                            "name": PRIVATE_PROOF_SCALE_SET_NAME,
+                            "runnerGroupId": 1
+                        }]
+                    })
+                    .to_string(),
+                });
+            }),
+            "exact-name lookup",
+        ),
+        (
+            "list_returns_204_instead_of_200",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::NO_CONTENT,
+                    headers: vec![],
+                    raw_body: String::new(),
+                });
+            }),
+            "HTTP 204",
+        ),
+        (
+            "malformed_empty_object",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: "{}".into(),
+                });
+            }),
+            "missing or invalid integer count",
+        ),
+        (
+            "malformed_null_value",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: r#"{"count":0,"value":null}"#.into(),
+                });
+            }),
+            "missing or non-array value",
+        ),
+        (
+            "malformed_missing_count",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_by_name_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: r#"{"value":[]}"#.into(),
+                });
+            }),
+            "missing or invalid integer count",
+        ),
+        (
+            "contradictory_count_1_with_empty_value",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: r#"{"count":1,"value":[]}"#.into(),
+                });
+            }),
+            "contradictory count",
+        ),
+        (
+            "contradictory_count_0_with_non_empty_value",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: json!({
+                        "count": 0,
+                        "value": [{"id": 99, "name": "orbit-ci-other", "runnerGroupId": 1}]
+                    })
+                    .to_string(),
+                });
+            }),
+            "contradictory count",
+        ),
+        (
+            "pagination_header_continuation_token",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![("x-ms-continuationtoken".into(), "next-page-token".into())],
+                    raw_body: r#"{"count":0,"value":[]}"#.into(),
+                });
+            }),
+            "pagination",
+        ),
+        (
+            "pagination_header_link",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![("link".into(), "<https://example/p2>; rel=\"next\"".into())],
+                    raw_body: r#"{"count":0,"value":[]}"#.into(),
+                });
+            }),
+            "pagination",
+        ),
+        (
+            "pagination_body_has_more",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: r#"{"count":0,"value":[],"hasMore":true}"#.into(),
+                });
+            }),
+            "truncated",
+        ),
+        (
+            "pagination_header_total_count_mismatch",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![("x-total-count".into(), "2".into())],
+                    raw_body: r#"{"count":0,"value":[]}"#.into(),
+                });
+            }),
+            "x-total-count",
+        ),
+        (
+            "duplicate_ids_in_list",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: json!({
+                        "count": 2,
+                        "value": [
+                            {"id": 99, "name": "orbit-ci-a", "runnerGroupId": 1},
+                            {"id": 99, "name": "orbit-ci-b", "runnerGroupId": 1}
+                        ]
+                    })
+                    .to_string(),
+                });
+            }),
+            "duplicate scale set id",
+        ),
+        (
+            "invalid_item_missing_group_id",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: json!({
+                        "count": 1,
+                        "value": [{"id": 99, "name": "orbit-ci-a"}]
+                    })
+                    .to_string(),
+                });
+            }),
+            "runnerGroupId",
+        ),
+        (
+            "out_of_group_item_in_list",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_group_only_override = Some(MockListOverride {
+                    status: StatusCode::OK,
+                    headers: vec![],
+                    raw_body: json!({
+                        "count": 1,
+                        "value": [{"id": 99, "name": "orbit-ci-a", "runnerGroupId": 2}]
+                    })
+                    .to_string(),
+                });
+            }),
+            "out-of-group",
+        ),
+        (
+            "get_by_id_500_upstream_error",
+            Box::new(|st| {
+                st.fail_get_scale_set_by_id = true;
+            }),
+            "initial get runner scale set 1 failed (HTTP 500)",
+        ),
+        (
+            "get_by_id_204_with_exact_name_lookup_500",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+                st.list_by_name_override = Some(MockListOverride {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    headers: vec![],
+                    raw_body: String::new(),
+                });
+            }),
+            "initial get runner scale set 1 returned HTTP 204 and exact-name lookup failed",
+        ),
+        (
+            "get_by_id_200_null_body",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::Return200NullWhenAbsent;
+            }),
+            "initial get runner scale set 1 returned null body",
+        ),
+        (
+            "foreign_mismatched_name_on_200",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode =
+                    GetByIdMode::ReturnMismatchedName("orbit-ci-foreign".into());
+            }),
+            "refusing to delete foreign resource",
+        ),
+        (
+            "foreign_mismatched_group_on_200",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::ReturnMismatchedGroup(2);
+            }),
+            "refusing to delete foreign resource",
+        ),
+        (
+            "foreign_mismatched_id_on_200",
+            Box::new(|st| {
+                st.get_scale_set_by_id_mode = GetByIdMode::ReturnMismatchedId(2);
+            }),
+            "refusing to delete foreign resource",
+        ),
+    ];
+
+    for (label, setup, expected_substr) in cases {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        setup(&mut gh.state.lock().unwrap());
+        let session_id = Uuid::new_v4().to_string();
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let orig_before =
+                seed_incident_quarantined_proof(incident_id, "proof-guard-case", 1, &session_id)
+                    .await;
+            let rec_before = sdb::get(incident_id).await.unwrap().unwrap();
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{label}: {reply}");
+            let cleanup_op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let settled = finished(&s, &cleanup_op_id).await;
+            assert_eq!(settled["status"], "failed", "{label}: {settled}");
+            let err_text = settled["error"].as_str().unwrap_or_default();
+            assert!(
+                err_text.contains(expected_substr),
+                "{label}: expected {expected_substr:?} in {err_text:?}"
+            );
+
+            // Quarantine and original failed Operation MUST remain completely untouched, with ZERO
+            // deletions of any Scale Set or session.
+            let rec_after = sdb::get(incident_id).await.unwrap().unwrap();
+            assert_eq!(rec_after, rec_before, "{label}: quarantine row changed");
+            let orig_after = db::get_operation(incident_id).await.unwrap().unwrap();
+            assert_original_failed_op_unchanged(&orig_before, &orig_after);
+            let st = gh.state.lock().unwrap();
+            assert!(
+                st.delete_scale_set_calls.is_empty(),
+                "{label}: must NEVER delete Scale Set on 204/name/foreign mismatch"
+            );
+            assert!(
+                st.delete_session_calls.is_empty(),
+                "{label}: must NEVER delete session on 204/name/foreign mismatch"
+            );
+            assert!(
+                st.scale_sets.values().all(|ss| !ss.deleted),
+                "{label}: no scale set may be marked deleted"
+            );
+        })
+        .await;
+    }
+
+    // Post-delete diagnostics & quarantine preservation:
+    // A) Post-delete 204 with failing/paginated listing carries "post-delete" and preserves quarantine.
+    // B) Post-delete still-present carries "post-delete" and preserves quarantine.
+    for (label, mode, list_ov, expected_substr) in [
+        (
+            "post_delete_204_with_paginated_listing",
+            GetByIdMode::Return204WhenAbsent,
+            Some(MockListOverride {
+                status: StatusCode::OK,
+                headers: vec![("x-ms-continuationtoken".into(), "tok".into())],
+                raw_body: r#"{"count":0,"value":[]}"#.into(),
+            }),
+            "post-delete get runner scale set 1",
+        ),
+        (
+            "post_delete_still_exists",
+            GetByIdMode::RemainPresentAfterDelete,
+            None,
+            "post-delete get runner scale set 1 still exists",
+        ),
+    ] {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        let session_id = Uuid::new_v4().to_string();
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.get_scale_set_by_id_mode = mode;
+            st.list_group_only_override = list_ov;
+            st.scale_sets.insert(
+                1,
+                MockScaleSet {
+                    id: 1,
+                    name: PRIVATE_PROOF_SCALE_SET_NAME.into(),
+                    runner_group_id: 1,
+                    deleted: false,
+                },
+            );
+            st.sessions.insert(
+                session_id.clone(),
+                MockSession {
+                    scale_set_id: 1,
+                    owner_name: "orbit-gateway-proof-post-del".into(),
+                    active_token: CANARY_QUEUE_TOKEN.into(),
+                    deleted: false,
+                },
+            );
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let orig_before =
+                seed_incident_quarantined_proof(incident_id, "proof-post-del", 1, &session_id)
+                    .await;
+            let rec_before = sdb::get(incident_id).await.unwrap().unwrap();
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{label}: {reply}");
+            let cleanup_op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let settled = finished(&s, &cleanup_op_id).await;
+            assert_eq!(settled["status"], "failed", "{label}: {settled}");
+            let err_text = settled["error"].as_str().unwrap_or_default();
+            assert!(
+                err_text.contains(expected_substr),
+                "{label}: expected {expected_substr:?} in {err_text:?}"
+            );
+            assert_eq!(sdb::get(incident_id).await.unwrap().unwrap(), rec_before);
+            let orig_after = db::get_operation(incident_id).await.unwrap().unwrap();
+            assert_original_failed_op_unchanged(&orig_before, &orig_after);
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_interruption() {
+    let incident_id: Uuid = INCIDENT_OPERATION_ID.parse().unwrap();
+
+    // 1. Authorization, input validation, missing/wrong App ID, and eligibility guards.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            record_serving().await;
+
+            // Ungranted enrolled peer -> 403 node_access.required, zero Operations.
+            let now = Utc::now();
+            db::insert_node_with_settings(
+                "ungranted-peer",
+                "10.99.0.55",
+                &[],
+                &orbit_proto::RoleSettings::default(),
+                Some("10.44.0.55"),
+                now,
+            )
+            .await
+            .unwrap();
+            let res_ungranted = s
+                .app
+                .post("/api/v1/ci/scaleset/proof/cleanup")
+                .with_ip([10, 44, 0, 55])
+                .json(json!({ "operation_id": INCIDENT_OPERATION_ID }))
+                .await;
+            assert_eq!(
+                res_ungranted.status(),
+                StatusCode::FORBIDDEN,
+                "{}",
+                res_ungranted.text()
+            );
+            let ungranted_body: Value = serde_json::from_str(&res_ungranted.text()).unwrap();
+            assert_eq!(ungranted_body["error"]["code"], "node_access.required");
+
+            // Invalid inputs (unknown fields, nil UUID, missing operation_id) -> 422.
+            for bad in [
+                json!({}),
+                json!({ "operation_id": Uuid::nil().to_string() }),
+                json!({ "operation_id": INCIDENT_OPERATION_ID, "force": true }),
+                json!({ "operation_id": INCIDENT_OPERATION_ID, "repository": PRIVATE_PROOF_REPOSITORY }),
+                json!({ "operation_id": INCIDENT_OPERATION_ID, "token": "secret" }),
+            ] {
+                let (st_code, body) = call(
+                    &s,
+                    Method::POST,
+                    "/api/v1/ci/scaleset/proof/cleanup",
+                    Some(bad),
+                )
+                .await;
+                assert_eq!(st_code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                assert_eq!(body["error"]["code"], "validation.failed");
+            }
+
+            // Missing GitHub App -> 409 github.app_missing.
+            let (st_code, body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(st_code, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "github.app_missing");
+
+            // Wrong GitHub App ID -> 409 scaleset.not_authorized.
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID + 1).await;
+            let (st_code, body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(st_code, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "scaleset.not_authorized");
+
+            // Switch to pinned App ID 5011494: unknown UUID -> 404 not_found.
+            db::github::delete_app().await.unwrap();
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let (st_code, body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(st_code, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(body["error"]["code"], "not_found");
+
+            // Non-scaleset Operation -> 409 scaleset.cleanup_ineligible.
+            let other_op = crate::operations::record(
+                PRIVATE_PROOF_NODE,
+                orbit_gateway_core::operations::kind::ACTION,
+                json!({}),
+            )
+            .await
+            .unwrap();
+            let (st_code, body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": other_op.id.to_string() })),
+            )
+            .await;
+            assert_eq!(st_code, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "scaleset.cleanup_ineligible");
+
+            // Seed eligible incident proof, then mutate each guard invariant in SQLite and verify
+            // every single one is refused with 409 scaleset.cleanup_ineligible and zero GitHub calls.
+            let session_id = Uuid::new_v4().to_string();
+            seed_incident_quarantined_proof(incident_id, "proof-ineligible", 1, &session_id).await;
+
+            let guard_mutations: [(&str, &str, &str); 13] = [
+                (
+                    "running_status",
+                    "UPDATE operations SET status = 'running' WHERE id = ?1",
+                    "UPDATE operations SET status = 'failed' WHERE id = ?1",
+                ),
+                (
+                    "succeeded_status",
+                    "UPDATE operations SET status = 'succeeded' WHERE id = ?1",
+                    "UPDATE operations SET status = 'failed' WHERE id = ?1",
+                ),
+                (
+                    "public_repo",
+                    "UPDATE ci_scaleset_proofs SET repository = 'hardimpactdev/orbit', repository_id = 1486801149 WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET repository = 'hardimpactdev/orbit-ci-sabre-proof-20261215', repository_id = 1498393018 WHERE operation_id = ?1",
+                ),
+                (
+                    "wrong_owner_name",
+                    "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-gateway-other' WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-gateway-proof-ineligible' WHERE operation_id = ?1",
+                ),
+                (
+                    "missing_scale_set_id",
+                    "UPDATE ci_scaleset_proofs SET scale_set_id = NULL WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET scale_set_id = 1 WHERE operation_id = ?1",
+                ),
+                (
+                    "invalid_session_id",
+                    "UPDATE ci_scaleset_proofs SET session_id = 'not-a-uuid' WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET session_id = '11111111-1111-4111-8111-111111111111' WHERE operation_id = ?1",
+                ),
+                (
+                    "has_runner_request_id",
+                    "UPDATE ci_scaleset_proofs SET runner_request_id = 42 WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET runner_request_id = NULL WHERE operation_id = ?1",
+                ),
+                (
+                    "has_runner_name",
+                    "UPDATE ci_scaleset_proofs SET runner_name = 'orbit-ci-runner-abc' WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET runner_name = NULL WHERE operation_id = ?1",
+                ),
+                (
+                    "has_container_name",
+                    "UPDATE ci_scaleset_proofs SET container_name = 'orbit-ci-abc' WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET container_name = NULL WHERE operation_id = ?1",
+                ),
+                (
+                    "has_runner_id",
+                    "UPDATE ci_scaleset_proofs SET runner_id = 500 WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET runner_id = NULL WHERE operation_id = ?1",
+                ),
+                (
+                    "has_order_id",
+                    "UPDATE ci_scaleset_proofs SET order_id = 'order-1' WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET order_id = NULL WHERE operation_id = ?1",
+                ),
+                (
+                    "technician_not_verified",
+                    "UPDATE ci_scaleset_proofs SET technician_cleanup_verified = 0 WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET technician_cleanup_verified = 1 WHERE operation_id = ?1",
+                ),
+                (
+                    "hub_already_verified_while_quarantined",
+                    "UPDATE ci_scaleset_proofs SET hub_cleanup_verified = 1 WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET hub_cleanup_verified = 0 WHERE operation_id = ?1",
+                ),
+            ];
+
+            let ops_before = operation_count().await;
+            for (label, mutate_sql, restore_sql) in guard_mutations {
+                db::sql(mutate_sql)
+                    .unwrap()
+                    .bind(INCIDENT_OPERATION_ID)
+                    .update()
+                    .await
+                    .unwrap();
+                let (st_code, body) = call(
+                    &s,
+                    Method::POST,
+                    "/api/v1/ci/scaleset/proof/cleanup",
+                    Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+                )
+                .await;
+                assert_eq!(st_code, StatusCode::CONFLICT, "{label}: {body}");
+                assert_eq!(body["error"]["code"], "scaleset.cleanup_ineligible", "{label}");
+                db::sql(restore_sql)
+                    .unwrap()
+                    .bind(INCIDENT_OPERATION_ID)
+                    .update()
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(operation_count().await, ops_before);
+            assert_eq!(gh.state.lock().unwrap().repo_installation_calls, 0);
+        })
+        .await;
+    }
+
+    // 2. Live private repo became public during recovery auth -> fails closed & preserves quarantine.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.private_repo_response["private"] = json!(false);
+            st.private_repo_response["visibility"] = json!("public");
+        }
+        let session_id = Uuid::new_v4().to_string();
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            seed_incident_quarantined_proof(incident_id, "proof-public-flip", 1, &session_id).await;
+            let rec_before = sdb::get(incident_id).await.unwrap().unwrap();
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let cleanup_op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let settled = finished(&s, &cleanup_op_id).await;
+            assert_eq!(settled["status"], "failed", "{settled}");
+            assert_eq!(settled["error_code"], "scaleset.not_authorized");
+            assert_eq!(sdb::get(incident_id).await.unwrap().unwrap(), rec_before);
+            assert!(gh.state.lock().unwrap().delete_scale_set_calls.is_empty());
+        })
+        .await;
+    }
+
+    // 3. Concurrency lock-out, Idempotency-Key replay & conflict, and mid-flight DB drift guard.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let session_id = Uuid::new_v4().to_string();
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+            st.pause_get_by_id = Some((Arc::clone(&entered), Arc::clone(&resume)));
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            seed_incident_quarantined_proof(incident_id, "proof-lock-idem", 1, &session_id).await;
+
+            let res1 = s
+                .app
+                .post("/api/v1/ci/scaleset/proof/cleanup")
+                .header("Idempotency-Key", "cleanup-idem-key-1")
+                .json(json!({ "operation_id": INCIDENT_OPERATION_ID }))
+                .await;
+            assert_eq!(res1.status(), StatusCode::ACCEPTED, "{}", res1.text());
+            let body1: Value = serde_json::from_str(&res1.text()).unwrap();
+            let cleanup_op_id = body1["data"]["id"].as_str().unwrap().to_owned();
+
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("cleanup entered GET by ID");
+
+            // Same Idempotency-Key + same body replays the same Operation.
+            let replay = s
+                .app
+                .post("/api/v1/ci/scaleset/proof/cleanup")
+                .header("Idempotency-Key", "cleanup-idem-key-1")
+                .json(json!({ "operation_id": INCIDENT_OPERATION_ID }))
+                .await;
+            assert_eq!(replay.status(), StatusCode::ACCEPTED, "{}", replay.text());
+            let replay_body: Value = serde_json::from_str(&replay.text()).unwrap();
+            assert_eq!(replay_body["data"]["id"], cleanup_op_id);
+
+            // Same Idempotency-Key + different operation_id -> 409 operation.idempotency_conflict.
+            let conflict = s
+                .app
+                .post("/api/v1/ci/scaleset/proof/cleanup")
+                .header("Idempotency-Key", "cleanup-idem-key-1")
+                .json(json!({ "operation_id": Uuid::new_v4().to_string() }))
+                .await;
+            assert_eq!(conflict.status(), StatusCode::CONFLICT, "{}", conflict.text());
+            let conflict_body: Value = serde_json::from_str(&conflict.text()).unwrap();
+            assert_eq!(
+                conflict_body["error"]["code"],
+                "operation.idempotency_conflict"
+            );
+
+            // Concurrent cleanup without key -> 409 ci.scaleset_busy.
+            let (busy_cleanup_status, busy_cleanup_body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(busy_cleanup_status, StatusCode::CONFLICT, "{busy_cleanup_body}");
+            assert_eq!(busy_cleanup_body["error"]["code"], "ci.scaleset_busy");
+
+            // Concurrent proof admission while cleanup runs -> 409 ci.scaleset_busy.
+            let (busy_proof_status, busy_proof_body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(busy_proof_status, StatusCode::CONFLICT, "{busy_proof_body}");
+            assert_eq!(busy_proof_body["error"]["code"], "ci.scaleset_busy");
+
+            // Simulate unexpected DB drift on the quarantined proof row mid-flight: conditional
+            // release MUST fail closed and preserve quarantine!
+            db::sql(
+                "UPDATE ci_scaleset_proofs SET quarantine_reason = 'changed mid-flight' WHERE operation_id = ?1",
+            )
+            .unwrap()
+            .bind(INCIDENT_OPERATION_ID)
+            .update()
+            .await
+            .unwrap();
+            resume.notify_waiters();
+
+            let settled = finished(&s, &cleanup_op_id).await;
+            assert_eq!(settled["status"], "failed", "{settled}");
+            assert_eq!(settled["error_code"], "scaleset.quarantined");
+            let rec = sdb::get(incident_id).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            assert!(!rec.hub_cleanup_verified);
+        })
+        .await;
+    }
+
+    // 4. Gateway startup / interruption while `ci.scaleset_proof_cleanup` was running marks the
+    //    cleanup Operation failed (`operation.interrupted`), leaves original failed proof and
+    //    quarantine intact, and allows a clean retry afterwards.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        let session_id = Uuid::new_v4().to_string();
+        gh.state.lock().unwrap().get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let orig_before = seed_incident_quarantined_proof(
+                incident_id,
+                "proof-interrupted-cleanup",
+                1,
+                &session_id,
+            )
+            .await;
+
+            // Simulate an in-flight `ci.scaleset_proof_cleanup` cut off by Gateway restart.
+            let interrupted_cleanup = crate::operations::record(
+                PRIVATE_PROOF_NODE,
+                orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF_CLEANUP,
+                json!({
+                    "operation_id": INCIDENT_OPERATION_ID,
+                    "target_operation_id": INCIDENT_OPERATION_ID,
+                    "node": PRIVATE_PROOF_NODE,
+                }),
+            )
+            .await
+            .unwrap();
+
+            crate::operations::resume(&s).await.unwrap();
+
+            let settled = db::get_operation(interrupted_cleanup.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(settled.status, db::Status::Failed);
+            assert_eq!(settled.error_code.as_deref(), Some("operation.interrupted"));
+
+            // Original proof and quarantine MUST remain intact.
+            let orig_after = db::get_operation(incident_id).await.unwrap().unwrap();
+            assert_original_failed_op_unchanged(&orig_before, &orig_after);
+            let rec = sdb::get(incident_id).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            assert!(!rec.hub_cleanup_verified);
+
+            // Clean caller retry succeeds and releases quarantine.
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof/cleanup",
+                Some(json!({ "operation_id": INCIDENT_OPERATION_ID })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let retry_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let retry_settled = finished(&s, &retry_id).await;
+            assert_eq!(retry_settled["status"], "succeeded", "{retry_settled}");
+            assert_eq!(
+                sdb::get(incident_id).await.unwrap().unwrap().phase,
+                Phase::Cleaned
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn normal_private_proof_cleanup_protects_204_and_public_proof_keeps_fail_closed_204() {
+    // 1. Future private proof normal cleanup: post-delete GET by ID returns HTTP 204, and strict
+    //    200 ListRunnerScaleSets + exact-name GetRunnerScaleSet agree on absence -> marks `cleaned`.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+            st.run_response["actor"]["login"] = json!("untrusted-writer");
+            st.enqueue_message(private_job_available_message(1));
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.correlation_mismatch");
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+            assert!(rec.hub_cleanup_verified);
+            assert!(rec.technician_cleanup_verified);
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.list_group_only_calls, 1);
+            assert!(st.list_by_name_calls >= 2); // pre-create check + post-delete 204 cross-check
+        })
+        .await;
+    }
+
+    // 2. Future private proof normal cleanup: post-delete GET by ID returns HTTP 204, but listing
+    //    indicates pagination -> fails closed into `quarantined` with `"post-delete"` diagnostic.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+            st.list_group_only_override = Some(MockListOverride {
+                status: StatusCode::OK,
+                headers: vec![("x-ms-continuationtoken".into(), "page-2".into())],
+                raw_body: r#"{"count":0,"value":[]}"#.into(),
+            });
+            st.run_response["actor"]["login"] = json!("untrusted-writer");
+            st.enqueue_message(private_job_available_message(1));
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.correlation_mismatch");
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            assert!(!rec.hub_cleanup_verified);
+            assert!(
+                rec.quarantine_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("post-delete get runner scale set"),
+                "{:?}",
+                rec.quarantine_reason
+            );
+        })
+        .await;
+    }
+
+    // 3. Public organization proof preserves fail-closed HTTP 204 behavior (does NOT cross-check
+    //    or treat 204 as absent) and emits `"post-delete"` diagnostic.
+    {
+        let gh = SyntheticGitHub::start();
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.get_scale_set_by_id_mode = GetByIdMode::Return204WhenAbsent;
+            st.run_response["head_sha"] = json!("0000000000000000000000000000000000000000");
+            st.enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.correlation_mismatch");
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            assert!(!rec.hub_cleanup_verified);
+            assert!(
+                rec.quarantine_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("post-delete get runner scale set 100 failed (HTTP 204)"),
+                "{:?}",
+                rec.quarantine_reason
+            );
+            assert_eq!(
+                gh.state.lock().unwrap().list_group_only_calls,
+                0,
+                "public org proof must NOT use group-only 204 cross-check"
+            );
         })
         .await;
     }
