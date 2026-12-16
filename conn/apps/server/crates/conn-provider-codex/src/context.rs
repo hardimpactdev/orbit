@@ -129,6 +129,11 @@ mod tests {
                 "No card or host fallback. For an existing thread, use the destination environment's `threadId`.",
             );
             edit(
+                &mut expected["conn_orchestration_02"],
+                "Try the name once before you call it absent.",
+                "Try the name once before you call it absent.\n- To wait for a background command you started (tests, a build), call `conn_background_wait` with its session ID before you end your turn. Do not mark work you leave running, or PRs.",
+            );
+            edit(
                 &mut expected["conn_orchestration_03"],
                 "Never start a server for it.",
                 "Never start a server for it. Use absolute paths to original, unresized local images within the limits of 10 MiB per image and 25 MiB per page after inlining.",
@@ -240,6 +245,35 @@ mod tests {
             ] {
                 assert_eq!(text.contains(phrase), device, "{phrase}");
             }
+        }
+    }
+
+    /// Every Codex agent, a child too, learns to wait on its background command with
+    /// `conn_background_wait` and the session ID Codex shows it, as Claude's text says.
+    #[test]
+    fn codex_agents_learn_to_wait_on_their_background_commands() {
+        for desktop in [
+            DesktopAccess::WithBrowser,
+            DesktopAccess::WithoutBrowser,
+            DesktopAccess::Unavailable,
+        ] {
+            let context = additional_context(
+                "gpt-6-astra",
+                None,
+                ToolAvailability {
+                    desktop,
+                    device: false,
+                },
+            );
+            let text = context["conn_orchestration_02"]["value"].as_str().unwrap();
+            assert!(
+                text.contains(
+                    "call `conn_background_wait` with its session ID before you end your turn"
+                ),
+                "{desktop:?}: {text}"
+            );
+            assert!(text.contains("Do not mark work you leave running"));
+            assert!(text.len() <= 4000);
         }
     }
 

@@ -13,10 +13,11 @@ use conn_contract::{
     ProviderInstanceId, ProviderSessionId, ProviderThread, RunId, from_json, to_json,
 };
 use conn_provider::{
-    BoxFuture, Closed, EnsureThreadInput, ForkThreadInput, InjectHistoryInput, InterruptInput,
-    McpServer, ProviderError, ProviderEvent, ProviderResult, RestartLoadInput, ResumeThreadInput,
-    RetryRestartLoadInput, RollbackTarget, RollbackThreadInput, RuntimeRequestResponse, Session,
-    SteerInput, ThreadSnapshot, TurnInput, UploadFeedbackInput,
+    AwaitBackgroundTasksInput, BoxFuture, Closed, EnsureThreadInput, ForkThreadInput,
+    InjectHistoryInput, InterruptInput, McpServer, ProviderError, ProviderEvent, ProviderResult,
+    RestartLoadInput, ResumeThreadInput, RetryRestartLoadInput, RollbackTarget,
+    RollbackThreadInput, RuntimeRequestResponse, Session, SteerInput, ThreadSnapshot, TurnInput,
+    UploadFeedbackInput,
 };
 use conn_provider_support::ids::{self, Env, SystemEnv, iso_from_ms};
 use serde_json::{Value, json};
@@ -1871,6 +1872,11 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                     state.mapper.reconcile_terminals(&turn, &live)
                 }
                 SessionMsg::AccountLimits => state.mapper.update_reset(inner.server.limit_reset()),
+                SessionMsg::PublishBackground => {
+                    let mut out = Vec::new();
+                    state.mapper.publish_background(&mut out);
+                    out
+                }
                 SessionMsg::AccountChanged => {
                     state.mapper.forget_account();
                     vec![]
@@ -2856,6 +2862,36 @@ impl Session for CodexSession {
 
     fn injects_history(&self) -> bool {
         true
+    }
+
+    /// `hasPendingBackgroundWork`: a command the agent waits on still runs, so the idle
+    /// session stays open for its end and wake (the engine's idle pin).
+    fn has_pending_background_work(&self) -> bool {
+        self.inner.lock().mapper.has_awaited_background_work()
+    }
+
+    /// `awaitBackgroundTasks`: marks the running commands of this thread's root turns that
+    /// the agent waits on (by process id or item id), and publishes them on the provider
+    /// thread, so the thread's work stays unsettled until each ends and its wake run ends.
+    /// The roster goes out through the session's inbox, in order with Codex's frames.
+    fn await_background_tasks(
+        &self,
+        input: AwaitBackgroundTasksInput,
+    ) -> BoxFuture<'_, ProviderResult<Vec<String>>> {
+        Box::pin(async move {
+            let Some(native) = native_thread_id(&input.provider_thread) else {
+                return Ok(Vec::new());
+            };
+            let matched = self.inner.lock().mapper.await_background_tasks(
+                &native,
+                &input.task_ids,
+                input.awaited,
+            );
+            if !matched.is_empty() {
+                let _ = self.inner.inbox.send(SessionMsg::PublishBackground).await;
+            }
+            Ok(matched)
+        })
     }
 
     /// `injectHistory`: `thread/inject_items` on the thread's native id. Only an unknown

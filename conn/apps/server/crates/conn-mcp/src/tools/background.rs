@@ -1,7 +1,9 @@
 //! `conn_background_wait` (`toolkits/orchestrator`): the calling thread's agent marks the
 //! background tasks it waits on, so its thread stays Working while they run; `waiting: false`
 //! clears the mark. The engine asks the thread's live provider session
-//! (`ThreadManagementService.awaitBackgroundTasks`); only Claude keeps such a roster.
+//! (`ThreadManagementService.awaitBackgroundTasks`). Claude and Antigravity mark tasks on their
+//! background roster; Codex marks its running background commands (by session ID) and lists
+//! them. Grok and other ACP flavors answer `unsupported`.
 
 use conn_contract::ThreadId;
 use conn_engine::BackgroundWaitError;

@@ -301,9 +301,10 @@ which unserved tools the agent instructions mention.
 (`Expected a non-blank string` at its index). `waiting` defaults to `true`. The engine
 (`Engine::await_background_tasks`) asks the live session of the caller's active provider
 thread, with a 15 s limit; Claude marks (or clears) the ids on its roster and reports it, so
-the thread stays Working. The answer is `{matched, unmatched}`: matched ids once each, the
+the thread stays Working. Codex marks the running background commands the ids name (process
+id or item id) and reports them as awaited commands until each ends and asks for its wake. The answer is `{matched, unmatched}`: matched ids once each, the
 others in the given order. Refusals, with T3's messages: no live session `orchestration_error`
-(`unavailable`); a provider without a roster (Codex, Grok) `invalid_request`
+(`unavailable`); a provider without a roster (Grok) `invalid_request`
 (`unsupported`); marking that matches nothing `invalid_request` (`unmatched`); a provider
 failure or timeout `orchestration_error` (`failed`). Clearing that matches nothing succeeds.
 

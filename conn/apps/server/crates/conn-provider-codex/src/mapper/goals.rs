@@ -242,6 +242,11 @@ impl<E: Env> Mapper<E> {
         self.goals.threads.get(native)
     }
 
+    /// The root threads' provider thread rows, as last shown.
+    pub(super) fn root_threads_mut(&mut self) -> impl Iterator<Item = (&String, &mut Value)> {
+        self.goals.threads.iter_mut()
+    }
+
     pub fn hold_goal_updates(&mut self, native: &str) {
         self.goals.updates_held.insert(native.to_owned());
     }
