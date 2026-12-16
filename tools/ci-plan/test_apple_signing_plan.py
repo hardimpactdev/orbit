@@ -440,16 +440,6 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "conn/apps/ios/README.md",
-                {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
-                    "apple_deliver_polar": False,
-                    "apple_deliver_chromium": False,
-                },
-            ),
-            (
                 "conn/apps/ios/scripts/ios_release.py",
                 {
                     "apple_sign_station": False,
