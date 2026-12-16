@@ -41,14 +41,15 @@ use orbit_gateway_core::db::{
 };
 use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::macos_signing::{
-    ApprovedArtifact, ApprovedChromiumRelease, RetainedOutcome, SignArtifactRequest, SignError,
-    SigningTimeouts, error_code, hub_caller, sign_artifact_retained_with_timeouts,
+    ApprovedArtifact, ApprovedChromiumRelease, ChromiumTarget, RetainedOutcome,
+    SignArtifactRequest, SignError, SignedCefRuntimeBinding, SigningTimeouts, error_code,
+    hub_caller, sign_artifact_retained_with_timeouts,
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
-    CEF_ASSET_NAME, CEF_FRAMEWORK_IDENTIFIER, CEF_FRAMEWORK_NAME, CEF_PLATFORM, CEF_RELEASE_TAG,
-    CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA256, CEF_VERSION, MAX_CEF_SIGNED_ZIP_BYTES, SIGNING_HOST,
-    Sha256Hex, is_valid_source_commit,
+    ApprovedChromium, CEF_ASSET_NAME, CEF_FRAMEWORK_IDENTIFIER, CEF_FRAMEWORK_NAME, CEF_PLATFORM,
+    CEF_RELEASE_TAG, CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA256, CEF_VERSION, ChromiumSignReceipt,
+    MAX_CEF_SIGNED_ZIP_BYTES, SIGNING_HOST, Sha256Hex, TRUSTED_TEAM_ID, is_valid_source_commit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,9 +58,9 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::auto::{
-    ReconcileOutcome, RecoveryPolicy, SigningFleetReadiness, ensure_protected_private_dir,
-    is_recoverable_environment_error, retention_storage_root, snapshot_mini_presence,
-    staging_storage_root,
+    DEFAULT_MAX_RECOVERY_ATTEMPTS, ReconcileOutcome, RecoveryPolicy, SigningFleetReadiness,
+    ensure_protected_private_dir, is_recoverable_environment_error, retention_storage_root,
+    snapshot_mini_presence, staging_storage_root,
 };
 use crate::AppState;
 use crate::github::release::{
@@ -1771,6 +1772,260 @@ async fn prepare_private_roots(
     .await
     .map_err(|err| laravel::Error::msg(format!("prepare Chromium private dirs: {err}")))?;
     Ok(res)
+}
+
+/// Hub-local verified published Chromium (CEF) runtime state consumed by Commander Desktop signing
+/// with zero fresh CEF network traffic on an unchanged pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PublishedCefRuntime {
+    /// No publicly verified published Chromium record exists yet for the compiled-in CEF pin.
+    Missing,
+    /// Private metadata JSON, SQLite `published` activity, and the settled `Succeeded` retained
+    /// Chromium signing Operation receipt all match and pass static `SignedCefRuntimeBinding`
+    /// invariants.
+    Verified(SignedCefRuntimeBinding),
+    /// Stored metadata or Operation receipt is corrupted, tampered, or inconsistent; fail closed!
+    Invalid { code: &'static str, message: String },
+}
+
+/// Resolves Commander's approved [`SignedCefRuntimeBinding`] strictly from local private Hub state
+/// (zero network calls):
+///
+/// 1. Private `0600` metadata `<ORBIT_DB_dir>/macos-signing-retained/chromium-<pin_hash>.json`
+///    matching the compiled-in `CEF_*` policy.
+/// 2. SQLite `activities` `outcome = 'published'` row confirming unauthenticated public GitHub
+///    download verification succeeded for that exact `(operation_id, signed_sha256, signed_bytes)`.
+/// 3. Settled `Status::Succeeded` retained Chromium `Operation` referenced by a valid
+///    `auto:chromium:<pin_hash>` (or `:r{k}`) idempotency slot under `caller_scope`, whose
+///    `ChromiumSignReceipt` matches `version`, `platform`, `team_id == 9SVJ4SYB9B`, input
+///    `upstream_sha256`/`upstream_bytes`, and output `sha256`/`bytes`.
+pub(crate) async fn resolve_verified_published_cef_binding(
+    database_path: &Path,
+    caller_scope: &str,
+    policy: &ChromiumPinPolicy,
+) -> db::Result<PublishedCefRuntime> {
+    let db_owned = database_path.to_path_buf();
+    let policy_owned = policy.clone();
+    let meta_result = tokio::task::spawn_blocking(move || {
+        read_verified_chromium_metadata(&db_owned, &policy_owned)
+    })
+    .await
+    .map_err(|err| laravel::Error::msg(format!("read Chromium metadata task: {err}")))?;
+
+    let meta = match meta_result {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Ok(PublishedCefRuntime::Missing),
+        Err(err) => {
+            return Ok(PublishedCefRuntime::Invalid {
+                code: error_code::OUTPUT_MISMATCH,
+                message: format!("private published Chromium metadata invalid: {err}"),
+            });
+        }
+    };
+
+    let pin_key = policy.idempotency_key();
+    let row = db::sql(
+        "SELECT operation_id,
+                json_extract(properties, '$.idempotency_key'),
+                json_extract(properties, '$.signed_sha256'),
+                json_extract(properties, '$.signed_bytes')
+         FROM activities
+         WHERE command = ?1
+           AND target_type = 'macos_signing'
+           AND target_id = ?2
+           AND json_extract(properties, '$.outcome') = 'published'
+           AND json_extract(properties, '$.cef_version') = ?3
+           AND json_extract(properties, '$.platform') = ?4
+           AND json_extract(properties, '$.release_tag') = ?5
+           AND json_extract(properties, '$.asset_name') = ?6
+           AND json_extract(properties, '$.public_url') = ?7
+         ORDER BY id DESC
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&pin_key)
+    .bind(&policy.cef_version)
+    .bind(&policy.platform)
+    .bind(&policy.release_tag)
+    .bind(&policy.asset_name)
+    .bind(policy.public_download_url())
+    .select_one()
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(PublishedCefRuntime::Missing);
+    };
+    let op_id_str: Option<String> = row.try_get(0)?;
+    let recorded_key: Option<String> = row.try_get(1)?;
+    let recorded_sha: Option<String> = row.try_get(2)?;
+    let recorded_bytes: Option<i64> = row.try_get(3)?;
+    let (Some(op_id_str), Some(recorded_key), Some(recorded_sha), Some(recorded_bytes)) =
+        (op_id_str, recorded_key, recorded_sha, recorded_bytes)
+    else {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message: "published Chromium activity row is missing required binding fields".into(),
+        });
+    };
+    let Ok(op_id) = Uuid::parse_str(&op_id_str) else {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message: "published Chromium activity row has invalid operation_id".into(),
+        });
+    };
+    let recorded_bytes = u64::try_from(recorded_bytes).unwrap_or(0);
+    if op_id != meta.operation_id
+        || !constant_time_eq(recorded_sha.as_bytes(), meta.signed_sha256.as_bytes())
+        || recorded_bytes != meta.signed_bytes
+    {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message:
+                "private Chromium metadata disagreed with SQLite publicly verified published record"
+                    .into(),
+        });
+    }
+
+    let valid_slot = (0..=DEFAULT_MAX_RECOVERY_ATTEMPTS)
+        .any(|attempt| slot_idempotency_key(policy, attempt) == recorded_key);
+    if !valid_slot {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::POLICY_VIOLATION,
+            message: format!(
+                "published Chromium key {recorded_key:?} does not belong to compiled-in CEF pin"
+            ),
+        });
+    }
+
+    let Some(rec) = idb::find(caller_scope, action::MACOS_APP_SIGN, &recorded_key).await? else {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message: "published Chromium idempotency record missing from SQLite".into(),
+        });
+    };
+    if rec.operation_id != meta.operation_id {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message: "published Chromium idempotency key points to a different Operation".into(),
+        });
+    }
+
+    let Some(op) = db::get_operation(meta.operation_id).await? else {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message: format!("settled Chromium operation {} not found", meta.operation_id),
+        });
+    };
+    if op.status != Status::Succeeded {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message: format!(
+                "Chromium operation {} is not succeeded (status={:?})",
+                op.id, op.status
+            ),
+        });
+    }
+
+    let expected_policy_id = ChromiumTarget::CefFrameworkArm64.policy().id;
+    let input_ok = op.input.get("policy").and_then(Value::as_str) == Some(expected_policy_id)
+        && op.input.get("retained").and_then(Value::as_bool) == Some(true)
+        && op
+            .input
+            .get("input")
+            .and_then(|v| v.get("sha256"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| constant_time_eq(s.as_bytes(), policy.upstream_sha256.as_bytes()))
+        && op
+            .input
+            .get("input")
+            .and_then(|v| v.get("bytes"))
+            .and_then(Value::as_u64)
+            == Some(policy.upstream_bytes);
+    if !input_ok {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message: format!(
+                "settled Chromium operation {} input did not match retained compiled-in CEF upstream pin",
+                op.id
+            ),
+        });
+    }
+
+    let Some(result) = op.result.as_ref() else {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::BAD_RECEIPT,
+            message: format!("settled Chromium operation {} missing result", op.id),
+        });
+    };
+    if result.get("retained").and_then(Value::as_bool) != Some(true) {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::ARTIFACT_NOT_RETAINED,
+            message: format!(
+                "settled Chromium operation {} was not durably retained",
+                op.id
+            ),
+        });
+    }
+    let Some(receipt_val) = result.get("receipt") else {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::BAD_RECEIPT,
+            message: format!("settled Chromium operation {} missing receipt", op.id),
+        });
+    };
+    let receipt: ChromiumSignReceipt = match serde_json::from_value(receipt_val.clone()) {
+        Ok(receipt) => receipt,
+        Err(err) => {
+            return Ok(PublishedCefRuntime::Invalid {
+                code: error_code::BAD_RECEIPT,
+                message: format!(
+                    "settled Chromium operation {} receipt failed to decode: {err}",
+                    op.id
+                ),
+            });
+        }
+    };
+
+    let expected_package_root = format!("conn-cef-{}-{}", policy.cef_version, policy.platform);
+    let receipt_ok = receipt.chromium == ApprovedChromium::CefFrameworkArm64
+        && receipt.cef_version == policy.cef_version
+        && receipt.cef_version == meta.cef_version
+        && receipt.platform == policy.platform
+        && receipt.platform == meta.platform
+        && receipt.team_id == TRUSTED_TEAM_ID
+        && receipt.package_root_name == expected_package_root
+        && receipt.framework_name == CEF_FRAMEWORK_NAME
+        && receipt.identifier == CEF_FRAMEWORK_IDENTIFIER
+        && constant_time_eq(
+            receipt.upstream_sha256.as_str().as_bytes(),
+            policy.upstream_sha256.as_bytes(),
+        )
+        && constant_time_eq(
+            receipt.sha256.as_str().as_bytes(),
+            meta.signed_sha256.as_bytes(),
+        )
+        && receipt.bytes == meta.signed_bytes;
+    if !receipt_ok {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message: format!(
+                "settled Chromium operation {} receipt disagreed with published metadata or team/version/platform/input/output policy",
+                op.id
+            ),
+        });
+    }
+
+    match SignedCefRuntimeBinding::new(
+        receipt.cef_version,
+        receipt.platform,
+        receipt.sha256,
+        receipt.bytes,
+    ) {
+        Ok(binding) => Ok(PublishedCefRuntime::Verified(binding)),
+        Err(message) => Ok(PublishedCefRuntime::Invalid {
+            code: error_code::POLICY_VIOLATION,
+            message,
+        }),
+    }
 }
 
 async fn is_pin_published_and_verified(
