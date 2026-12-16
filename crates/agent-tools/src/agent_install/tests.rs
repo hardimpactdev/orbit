@@ -583,3 +583,159 @@ fn a_swap_that_still_runs_keeps_its_record() {
     assert_eq!(recover_with(&b.node, Some("v1"), || false), None);
     assert_eq!(record_of(&b), settled);
 }
+
+#[test]
+fn macos_signature_policy_gates_new_candidates_before_activation() {
+    let b = Box_::new();
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("v2 signed binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+
+    // An ad-hoc candidate with a valid tarball SHA-256 is refused before runtime::build.
+    let err = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), |binary| {
+        macos_signature::verify_binary_with(binary, |_| {
+            macos_signature::test_support::fail(
+                3,
+                "test-requirement: code failed to satisfy specified code requirement(s)",
+            )
+        })
+    })
+    .unwrap_err();
+    assert_eq!(err.code, macos_signature::SIGNATURE_INVALID);
+    assert_eq!(only_entries(b.root()), ["current", "v1"]);
+    assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
+
+    // A candidate with extra entitlements is also refused before runtime::build.
+    let err = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), |binary| {
+        macos_signature::verify_binary_with(
+            binary,
+            macos_signature::test_support::valid_runner(
+                binary,
+                "<plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>",
+            ),
+        )
+    })
+    .unwrap_err();
+    assert_eq!(err.code, macos_signature::SIGNATURE_INVALID);
+    assert_eq!(only_entries(b.root()), ["current", "v1"]);
+
+    // A properly signed Developer ID Application candidate stages cleanly without flipping current.
+    let staged = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), |binary| {
+        macos_signature::verify_binary_with(
+            binary,
+            macos_signature::test_support::valid_runner(binary, ""),
+        )
+    });
+    assert_eq!(
+        staged,
+        Ok(Staged::Ready {
+            previous: "v1".into()
+        })
+    );
+    assert_eq!(only_entries(b.root()), ["current", "v1", "v2"]);
+    assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
+    assert_eq!(
+        runtime::marker(b.root(), "v2", SHA256_MARKER),
+        Some(sha.clone())
+    );
+}
+
+#[test]
+fn existing_adhoc_predecessor_stays_unchanged_and_remains_rollback_target_on_first_failure() {
+    use std::time::Instant;
+
+    let b = Box_::new();
+    fs::create_dir_all(&b.node.state).unwrap();
+    let fake = Fake::default();
+
+    // 1. Existing running ad-hoc v1 is never re-verified when pinned to itself.
+    let (v1_bytes, v1_sha) = tarball("v1 binary");
+    *fake.tarball.borrow_mut() = Some(v1_bytes);
+    let unchanged = prepare(&fake, &b.node, &b.exe(), &tool("v1", &v1_sha), |_| {
+        panic!("running predecessor must not be rejected by new-candidate verification")
+    });
+    assert_eq!(
+        unchanged,
+        Ok(Staged::Unchanged {
+            version: "v1".into()
+        })
+    );
+
+    // 2. Stage a valid signed v2 candidate alongside ad-hoc v1.
+    let (v2_bytes, v2_sha) = tarball("v2 signed binary");
+    *fake.tarball.borrow_mut() = Some(v2_bytes);
+    let staged = prepare(&fake, &b.node, &b.exe(), &tool("v2", &v2_sha), |binary| {
+        macos_signature::verify_binary_with(
+            binary,
+            macos_signature::test_support::valid_runner(binary, ""),
+        )
+    });
+    assert_eq!(
+        staged,
+        Ok(Staged::Ready {
+            previous: "v1".into()
+        })
+    );
+
+    // 3. When v2 fails its health check during swap, rollback restores ad-hoc predecessor v1.
+    struct FirstFailureHost {
+        root: PathBuf,
+        start: Instant,
+        elapsed: Duration,
+        pid: u32,
+        running: Option<String>,
+        restarts: Vec<String>,
+    }
+
+    impl swap::Host for FirstFailureHost {
+        fn restart(&mut self, _unit: &str) -> bool {
+            let current = runtime::current(&self.root).unwrap().unwrap();
+            self.restarts.push(current.clone());
+            self.pid += 1;
+            self.running = (current == "v1").then_some(current);
+            true
+        }
+        fn main_pid(&mut self, _unit: &str) -> Option<u32> {
+            Some(self.pid)
+        }
+        fn active(&mut self, _unit: &str) -> bool {
+            self.running.is_some()
+        }
+        fn exe(&mut self, _pid: u32) -> Option<PathBuf> {
+            self.running
+                .as_deref()
+                .map(|ver| runtime::agent(&self.root, ver))
+        }
+        fn health(&mut self) -> Option<Health> {
+            self.running.clone().map(|version| Health {
+                pid: self.pid,
+                runtime_version: Some(version),
+                sent_at: Utc::now(),
+            })
+        }
+        fn now(&self) -> Instant {
+            self.start + self.elapsed
+        }
+        fn sleep(&mut self, duration: Duration) {
+            self.elapsed += duration;
+        }
+    }
+
+    let plan = plan_for(&b, "v2");
+    let mut host = FirstFailureHost {
+        root: b.root().to_path_buf(),
+        start: Instant::now(),
+        elapsed: Duration::ZERO,
+        pid: 100,
+        running: Some("v1".into()),
+        restarts: Vec::new(),
+    };
+    let record = swap::run(&plan, &mut host);
+    assert_eq!(record.outcome, InstallOutcome::RolledBack);
+    assert_eq!(
+        record.error_code.as_deref(),
+        Some("tool.agent_health_check_failed")
+    );
+    assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
+    assert_eq!(host.restarts, ["v2", "v1"]);
+}

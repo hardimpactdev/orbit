@@ -4,8 +4,9 @@
 //! `launchctl kickstart -k` ends the agent's whole process group, so the swap cannot be a child of the agent. It runs as
 //! its own one-shot LaunchDaemon `<unit>-install`, bootstrapped from a plist in the agent's state folder, from the
 //! running version's binary. The swap reads the agent's job through `launchctl print` and process binaries through
-//! `proc_pidpath`. A new binary must pass `codesign --verify --strict` before it is built in, so an arm64 Mac never
-//! kills the swapped agent for a bad signature.
+//! `proc_pidpath`. A new binary must pass Apple Developer ID Application verification (team `9SVJ4SYB9B`,
+//! identifier `dev.hardimpact.orbit-agent`, hardened runtime, secure timestamp, zero entitlements) before it is
+//! built in, so an arm64 Mac never activates an unsigned, tampered, or ad-hoc agent.
 
 use std::ffi::OsString;
 use std::io;
@@ -85,17 +86,10 @@ pub(super) fn swap_running(node: &Node) -> bool {
     print(&node.swap_unit).is_some_and(|service| service.running())
 }
 
-/// Requires a valid code signature on the unpacked binary.
+/// Requires a valid Apple Developer ID Application signature matching the Darwin Technician
+/// signing policy on the unpacked binary before it is built into the runtime folder.
 pub(super) fn verify_binary(binary: &Path) -> Result<(), ToolError> {
-    let mut command = Command::new("/usr/bin/codesign");
-    command.args(["--verify", "--strict"]).arg(binary);
-    match super::run_bounded(&mut command) {
-        Ok(status) if status.success() => Ok(()),
-        other => Err(ToolError::new(
-            "tool.agent_signature_invalid",
-            format!("codesign --verify --strict refused the new orbit-agent: {other:?}"),
-        )),
-    }
+    super::macos_signature::verify_binary(binary)
 }
 
 /// The swap's job as the answer names it.
