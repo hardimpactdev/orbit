@@ -1,12 +1,13 @@
 // Pull request jobs run on GitHub-hosted runners (with seven reviewed self-hosted macOS CI
 // opt-in exceptions, all on orbit-nick behind ORBIT_NICK_CI_ENABLED: ci.yml macos-agent and
 // release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos, conn-ios-checks.yml
-// apple, and apple-signing-inputs.yml build-station/build-commander):
+// apple, and apple-signing-inputs.yml build-station/build-commander; plus the two owner-only
+// conn-server-release.yml macOS jobs macos and verify-signed on orbit-nick):
 // node --test tools/release/workflows.test.mjs
 // Reads every workflow of the repository that holds this folder (Orbit's .github and the Conn
 // tree's own .github, or Conn's alone in nckrtl/conn). The signer's prerequisites (README.md)
-// depend on it: no conn-server-release job runs on a self-hosted runner, no workflow names
-// conn-mac-release, and no other pull request job may use a self-hosted runner.
+// depend on it: attest/draft/intake/publish and all Linux jobs stay GitHub-hosted, no workflow
+// names conn-mac-release, and no other pull request job may use a self-hosted runner.
 import * as NodeAssert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -218,6 +219,23 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, makeDoc(reviewed.job, altered)).length, 1, `${reviewed.workflow}: ${altered}`);
     }
   }
+
+  // The two conn-server-release.yml self-hosted expressions are never treated as hosted and are
+  // always rejected on any pull_request / pull_request_target / workflow_call workflow.
+  NodeAssert.equal(R.REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON.length, 2);
+  for (const reviewed of R.REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON) {
+    NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false, `${reviewed.workflow} ${reviewed.job}`);
+    NodeAssert.equal(
+      R.pullRequestRunnerProblems(reviewed.workflow, workflow(`  ${reviewed.job}:\n    runs-on: ${reviewed.runsOn}\n`)).length,
+      1,
+      `PR trigger must reject release expression for ${reviewed.job}`,
+    );
+    NodeAssert.equal(
+      R.pullRequestRunnerProblems(reviewed.workflow, callable(`  ${reviewed.job}:\n    runs-on: ${reviewed.runsOn}\n`)).length,
+      1,
+      `workflow_call must reject release expression for ${reviewed.job}`,
+    );
+  }
 });
 
 /** Every workflow file above this folder, by its path from the repository that holds it. */
@@ -238,9 +256,13 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  *   - `.github/workflows/conn-gpui-checks.yml` `macos`,
  *   - `.github/workflows/conn-ios-checks.yml` `apple`,
  *   - `.github/workflows/apple-signing-inputs.yml` `build-station`,
- *   - `.github/workflows/apple-signing-inputs.yml` `build-commander`.
+ *   - `.github/workflows/apple-signing-inputs.yml` `build-commander`;
+ * - The two reviewed owner-only `conn-server-release.yml` macOS jobs under
+ *   `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
+ *   - `.github/workflows/conn-server-release.yml` `macos`,
+ *   - `.github/workflows/conn-server-release.yml` `verify-signed`.
  * None runs on the signing Mac, none uses secrets, and no workflow names `conn-mac-release`.
- * `conn-server-release.yml`, attest/verify jobs, and all Linux jobs stay GitHub-hosted for every event.
+ * Attest/draft/intake/publish jobs and all Linux jobs stay GitHub-hosted for every event.
  */
 const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/core-yaml-nightly.yml upgrade",
@@ -251,9 +273,11 @@ const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/conn-ios-checks.yml apple",
   ".github/workflows/apple-signing-inputs.yml build-station",
   ".github/workflows/apple-signing-inputs.yml build-commander",
+  ".github/workflows/conn-server-release.yml macos",
+  ".github/workflows/conn-server-release.yml verify-signed",
 ]);
 
-test("workflows: no self-hosted job outside the reviewed list; conn-server-release, attest/verify and Linux stay hosted", () => {
+test("workflows: no self-hosted job outside the reviewed list; attest/draft/intake/publish and Linux stay hosted", () => {
   const found = [];
   for (const file of workflowFiles()) {
     const text = NodeFS.readFileSync(file, "utf8");
@@ -264,16 +288,19 @@ test("workflows: no self-hosted job outside the reviewed list; conn-server-relea
     if (NodePath.basename(file) === "conn-ios-checks.yml") NodeAssert.deepEqual(selfHosted, ["apple"], path);
     if (NodePath.basename(file) === "macos-ipc.yml") NodeAssert.deepEqual(selfHosted, ["swift"], path);
     if (NodePath.basename(file) === "apple-signing-inputs.yml") NodeAssert.deepEqual(selfHosted, ["build-station", "build-commander"], path);
+    if (NodePath.basename(file) === "conn-server-release.yml") NodeAssert.deepEqual(selfHosted, ["macos", "verify-signed"], path);
     NodeAssert.ok(!/conn-mac-release/.test(text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), `${path} names the signing Mac's runner`);
   }
   for (const job of found) NodeAssert.ok(SELF_HOSTED_ALLOWED.has(job), `self-hosted job not in the reviewed list: ${job}`);
-  for (const reviewed of R.REVIEWED_PR_SELF_HOSTED_RUNS_ON) {
+  for (const reviewed of [...R.REVIEWED_PR_SELF_HOSTED_RUNS_ON, ...R.REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON]) {
     if (workflowFiles().some((f) => rel(f) === reviewed.workflow)) {
       NodeAssert.ok(
         found.includes(`${reviewed.workflow} ${reviewed.job}`),
         `${reviewed.workflow} ${reviewed.job} must remain classified as non-hosted`,
       );
       const wfText = NodeFS.readFileSync(NodePath.resolve(here, "../../../../..", reviewed.workflow), "utf8");
+      const parsed = new Map(R.workflowJobs(wfText).map((j) => [j.job, j]));
+      NodeAssert.equal(parsed.get(reviewed.job)?.runsOn, reviewed.runsOn, `${reviewed.workflow} ${reviewed.job} runs-on`);
       const jobMatch = new RegExp(`^ {2}${reviewed.job}:\\n([\\s\\S]*?)(?=^ {2}[A-Za-z0-9_-]+:|(?![\\s\\S]))`, "m").exec(wfText);
       NodeAssert.ok(jobMatch, `${reviewed.workflow} missing job block ${reviewed.job}`);
       const jobBlock = jobMatch[1];
@@ -296,7 +323,7 @@ test("workflows: the release workflow's job names, environments and write separa
   for (const [key, name] of Object.entries({ macos: R.JOBS.macos, attest: R.JOBS.attest, draft: R.JOBS.draft, "signed-intake": R.JOBS.intake })) {
     NodeAssert.equal(jobs.get(key)?.name, name, `job ${key}`);
   }
-  NodeAssert.deepEqual(R.selfHostedJobs(text), []);
+  NodeAssert.deepEqual(R.selfHostedJobs(text), ["macos", "verify-signed"]);
   // Each job's block: an environment only on the two approval jobs, and no job holds both
   // contents: write and an id-token.
   const blocks = text.split(/\n(?= {2}[a-z-]+:\n)/);
