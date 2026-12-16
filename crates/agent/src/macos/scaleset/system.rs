@@ -5,7 +5,7 @@
 //! live here. Offline tests inject a test [`Host`] that reuses these exact Unix primitives without
 //! requiring macOS hardware or root privileges.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
@@ -17,6 +17,8 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -293,6 +295,26 @@ impl Host for SystemHost {
         resolve_runner_account(username)
     }
 
+    fn verify_personal_home_isolation(
+        &self,
+        runner: &RunnerAccount,
+        primary_user: Option<&RunnerAccount>,
+    ) -> Result<(), String> {
+        if effective_uid() != 0 {
+            return Err(
+                "root controller required to verify personal home isolation under reduced ci-runner identity"
+                    .into(),
+            );
+        }
+        if runner.uid != RUNNER_UID {
+            return Err(format!(
+                "refusing personal home isolation probe for uid {} (expected {RUNNER_UID})",
+                runner.uid
+            ));
+        }
+        verify_local_personal_home_isolation(runner, primary_user, Path::new("/Users"), true)
+    }
+
     fn verify_runner_entrypoint(&self, path: &Path) -> Result<PathBuf, String> {
         if effective_uid() != 0 {
             return Err("root controller required to verify production runner entrypoint".into());
@@ -552,18 +574,510 @@ fn probe_runner_session(console: &SessionMode) -> RunnerSessionState {
             return RunnerSessionState::Unknown(format!("launchctl print {target} failed: {err}"));
         }
     };
-    if output.status.success() {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    classify_launchctl_gui_print(RUNNER_UID, output.status.code(), &stdout, &stderr)
+}
+
+/// Conservatively classifies the output of `/bin/launchctl print gui/<uid>`.
+///
+/// On macOS, a missing `gui/<uid>` domain exits with code `112` and stderr
+/// `Could not find domain for user gui: <uid>` (some older macOS versions use `113`).
+/// Only returns [`RunnerSessionState::Headless`] when:
+/// - the exit code is `112` or `113`, AND
+/// - `stdout` is empty, AND
+/// - `stderr` explicitly states `"could not find domain for"` naming the exact target UID/domain.
+///
+/// All other exit codes, empty stderr, mismatched UIDs, or non-empty stdout fail closed as
+/// [`RunnerSessionState::Unknown`].
+pub(crate) fn classify_launchctl_gui_print(
+    uid: u32,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> RunnerSessionState {
+    let target = format!("gui/{uid}");
+    if exit_code == Some(0) {
         return RunnerSessionState::GuiActive(format!("launchd domain {target} is active"));
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-    if output.status.code() == Some(113) || stderr.contains("could not find domain") {
+    let stderr_trimmed = stderr.trim();
+    let stderr_lower = stderr_trimmed.to_ascii_lowercase();
+    let user_gui_token = format!("user gui: {uid}");
+    let slash_gui_token = format!("gui/{uid}");
+    let is_missing_domain_code = matches!(exit_code, Some(112 | 113));
+    let matches_missing_domain_msg = stderr_lower.contains("could not find domain for")
+        && (contains_exact_token(&stderr_lower, &user_gui_token)
+            || contains_exact_token(&stderr_lower, &slash_gui_token));
+    if is_missing_domain_code && stdout.trim().is_empty() && matches_missing_domain_msg {
         return RunnerSessionState::Headless;
     }
     RunnerSessionState::Unknown(format!(
         "launchctl print {target} exited with {:?}: {}",
-        output.status.code(),
-        stderr.trim()
+        exit_code,
+        if stderr_trimmed.is_empty() {
+            "<empty stderr>"
+        } else {
+            stderr_trimmed
+        }
     ))
+}
+
+fn contains_exact_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0_usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs_start = start + pos;
+        let abs_end = abs_start + needle.len();
+        let before_ok = abs_start == 0 || !bytes[abs_start - 1].is_ascii_alphanumeric();
+        let after_ok = abs_end == bytes.len() || !bytes[abs_end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs_end;
+    }
+    false
+}
+
+/// Exit codes returned by the forked reduced-identity personal-home isolation probe child.
+const PROBE_EXIT_ISOLATED: libc::c_int = 0;
+const PROBE_EXIT_DROP_FAILED: libc::c_int = 20;
+const PROBE_EXIT_LIST_ALLOWED: libc::c_int = 21;
+const PROBE_EXIT_LIST_AMBIGUOUS: libc::c_int = 22;
+const PROBE_EXIT_TRAVERSE_ALLOWED: libc::c_int = 23;
+const PROBE_EXIT_TRAVERSE_AMBIGUOUS: libc::c_int = 24;
+const PROBE_EXIT_CHDIR_ALLOWED: libc::c_int = 25;
+const PROBE_EXIT_CHDIR_AMBIGUOUS: libc::c_int = 26;
+const PROBE_EXIT_ACCESS_READ_ALLOWED: libc::c_int = 27;
+const PROBE_EXIT_ACCESS_EXEC_ALLOWED: libc::c_int = 28;
+const PROBE_EXIT_ACCESS_WRITE_ALLOWED: libc::c_int = 29;
+const PROBE_EXIT_ACCESS_AMBIGUOUS: libc::c_int = 30;
+
+/// Maximum time waited for the short-lived forked isolation probe child to finish.
+const ISOLATION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Async-signal-safe raw `errno` reader for use inside a `fork()` child before `_exit()`.
+#[cfg(target_os = "macos")]
+unsafe fn raw_errno() -> libc::c_int {
+    // SAFETY: `__error()` returns a valid thread-local `errno` pointer on Darwin.
+    unsafe { *libc::__error() }
+}
+
+/// Async-signal-safe raw `errno` reader for use inside a `fork()` child before `_exit()`.
+#[cfg(target_os = "linux")]
+unsafe fn raw_errno() -> libc::c_int {
+    // SAFETY: `__errno_location()` returns a valid thread-local `errno` pointer on Linux.
+    unsafe { *libc::__errno_location() }
+}
+
+/// Async-signal-safe raw `errno` reader fallback for other Unix platforms.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+unsafe fn raw_errno() -> libc::c_int {
+    0
+}
+
+/// Walks every component of `path` from `/` with `O_NOFOLLOW | O_DIRECTORY`, returning `Ok(None)`
+/// only when a component does not exist. Refuses any symlink or non-directory component.
+fn open_non_symlink_dir_chain_opt(path: &Path) -> Result<Option<(OwnedFd, libc::stat)>, String> {
+    let segs = path_segments(path)?;
+    let mut cur = open_root_dir()?;
+    let mut built = PathBuf::from("/");
+    let mut last_st = fstat_fd(cur.as_raw_fd()).map_err(|err| format!("fstat /: {err}"))?;
+
+    for seg in &segs {
+        built.push(OsStr::from_bytes(seg.as_bytes()));
+        let next = match open_dir_at_nofollow(cur.as_raw_fd(), seg) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                return Err(format!(
+                    "refusing symlink or non-directory component {}",
+                    built.display()
+                ));
+            }
+            Err(err) => return Err(format!("open directory {}: {err}", built.display())),
+        };
+        let st = fstat_fd(next.as_raw_fd())
+            .map_err(|err| format!("fstat {}: {err}", built.display()))?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(format!("{} is not a directory", built.display()));
+        }
+        cur = next;
+        last_st = st;
+    }
+    Ok(Some((cur, last_st)))
+}
+
+/// Verifies that `dir` is an existing real non-symlink directory (with zero symlink ancestors)
+/// using `fstatat(AT_SYMLINK_NOFOLLOW)` on the leaf so the parent never needs read permission on
+/// `dir` itself (and never opens `dir` in the parent), and optionally verifies its owner UID.
+fn verify_non_symlink_dir_chain(dir: &Path, expected_uid: Option<u32>) -> Result<(), String> {
+    let segs = path_segments(dir)?;
+    let Some((leaf, ancestors)) = segs.split_last() else {
+        let root_fd = open_root_dir()?;
+        let st = fstat_fd(root_fd.as_raw_fd()).map_err(|err| format!("fstat /: {err}"))?;
+        if let Some(uid) = expected_uid
+            && st.st_uid != uid
+        {
+            return Err(format!(
+                "directory / is owned by uid {}, expected uid {uid}",
+                st.st_uid
+            ));
+        }
+        return Ok(());
+    };
+    let mut cur = open_root_dir()?;
+    let mut built = PathBuf::from("/");
+    for seg in ancestors {
+        built.push(OsStr::from_bytes(seg.as_bytes()));
+        let next = match open_dir_at_nofollow(cur.as_raw_fd(), seg) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(format!("directory {} does not exist", built.display()));
+            }
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                return Err(format!(
+                    "refusing symlink or non-directory component {}",
+                    built.display()
+                ));
+            }
+            Err(err) => return Err(format!("open directory {}: {err}", built.display())),
+        };
+        let st = fstat_fd(next.as_raw_fd())
+            .map_err(|err| format!("fstat {}: {err}", built.display()))?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(format!("{} is not a directory", built.display()));
+        }
+        cur = next;
+    }
+    let st = match fstatat_nofollow(cur.as_raw_fd(), leaf) {
+        Ok(st) => st,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(format!("directory {} does not exist", dir.display()));
+        }
+        Err(err) => return Err(format!("fstatat {}: {err}", dir.display())),
+    };
+    let ftype = st.st_mode & libc::S_IFMT;
+    if ftype == libc::S_IFLNK {
+        return Err(format!("refusing symlink component {}", dir.display()));
+    }
+    if ftype != libc::S_IFDIR {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    if let Some(uid) = expected_uid
+        && st.st_uid != uid
+    {
+        return Err(format!(
+            "directory {} is owned by uid {}, expected uid {uid}",
+            dir.display(),
+            st.st_uid
+        ));
+    }
+    Ok(())
+}
+
+/// Forks a short-lived child process, optionally drops privileges in the exact same
+/// `setgroups([gid]) -> setgid(gid) -> setuid(uid)` order as [`spawn_local_unix_runner`], and
+/// verifies via real kernel syscalls (`open(O_RDONLY|O_DIRECTORY|O_NOFOLLOW)`, `lstat` on a
+/// non-existent probe child to test traversal/search, `chdir`, and `access(R_OK|X_OK|W_OK)`) that
+/// `dir` cannot be listed, traversed, entered, or written without relying on POSIX mode bits alone
+/// and without modifying any file inside `dir`.
+///
+/// Fails closed on any allowed check, unexpected errno, symlink, privilege-drop error, or timeout.
+pub(crate) fn probe_dir_isolated_local(
+    dir: &Path,
+    drop_to: Option<(u32, u32)>,
+) -> Result<(), String> {
+    verify_non_symlink_dir_chain(dir, None)?;
+    let dir_cstr = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| format!("path {} contains NUL byte", dir.display()))?;
+    let probe_child = dir.join(".orbit-ci-isolation-probe-nonexistent");
+    let probe_child_cstr = CString::new(probe_child.as_os_str().as_bytes())
+        .map_err(|_| format!("probe path {} contains NUL byte", probe_child.display()))?;
+
+    // SAFETY: `fork()` creates a short-lived child that calls strictly async-signal-safe POSIX/BSD
+    // syscalls (`setgroups`, `setgid`, `setuid`, `getuid`, `geteuid`, `getgid`, `getegid`,
+    // `getgroups`, `open`, `close`, `lstat`, `chdir`, `access`, `_exit`) using pre-allocated
+    // `CString` buffers from before `fork()`, without allocating, locking, or unwinding.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(format!(
+            "fork personal home isolation probe for {}: {}",
+            dir.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    if pid == 0 {
+        // SAFETY: Child process runs only async-signal-safe syscalls and exits via `_exit`.
+        unsafe {
+            if let Some((uid, gid)) = drop_to {
+                if set_single_group(gid).is_err() {
+                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                }
+                if libc::setgid(gid as libc::gid_t) != 0 {
+                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                }
+                if libc::setuid(uid as libc::uid_t) != 0 {
+                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                }
+                if libc::geteuid() != uid as libc::uid_t
+                    || libc::getuid() != uid as libc::uid_t
+                    || libc::getegid() != gid as libc::gid_t
+                    || libc::getgid() != gid as libc::gid_t
+                {
+                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                }
+                let mut groups = [0 as libc::gid_t; 16];
+                let ngroups = libc::getgroups(16, groups.as_mut_ptr());
+                if !(0..=1).contains(&ngroups) || (ngroups == 1 && groups[0] != gid as libc::gid_t)
+                {
+                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                }
+            }
+
+            // 1. Directory listing (`list` / read).
+            let fd = libc::open(
+                dir_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                libc::close(fd);
+                libc::_exit(PROBE_EXIT_LIST_ALLOWED);
+            }
+            let open_err = raw_errno();
+            if open_err != libc::EACCES && open_err != libc::EPERM {
+                libc::_exit(PROBE_EXIT_LIST_AMBIGUOUS);
+            }
+
+            // 2. Directory traversal (`search`) without reading or mutating any private file:
+            //    if search is denied, the kernel returns EACCES before looking up the child name;
+            //    ENOENT or 0 proves traversal succeeded.
+            let mut child_st = MaybeUninit::<libc::stat>::uninit();
+            let lstat_rc = libc::lstat(probe_child_cstr.as_ptr(), child_st.as_mut_ptr());
+            if lstat_rc == 0 {
+                libc::_exit(PROBE_EXIT_TRAVERSE_ALLOWED);
+            }
+            let lstat_err = raw_errno();
+            if lstat_err == libc::ENOENT {
+                libc::_exit(PROBE_EXIT_TRAVERSE_ALLOWED);
+            }
+            if lstat_err != libc::EACCES && lstat_err != libc::EPERM {
+                libc::_exit(PROBE_EXIT_TRAVERSE_AMBIGUOUS);
+            }
+
+            // 3. Direct directory enter (`chdir` -> `search`).
+            if libc::chdir(dir_cstr.as_ptr()) == 0 {
+                libc::_exit(PROBE_EXIT_CHDIR_ALLOWED);
+            }
+            let chdir_err = raw_errno();
+            if chdir_err != libc::EACCES && chdir_err != libc::EPERM {
+                libc::_exit(PROBE_EXIT_CHDIR_AMBIGUOUS);
+            }
+
+            // 4. Effective `access(2)` checks for read, execute/search, and write.
+            for (amode, allowed_code) in [
+                (libc::R_OK, PROBE_EXIT_ACCESS_READ_ALLOWED),
+                (libc::X_OK, PROBE_EXIT_ACCESS_EXEC_ALLOWED),
+                (libc::W_OK, PROBE_EXIT_ACCESS_WRITE_ALLOWED),
+            ] {
+                if libc::access(dir_cstr.as_ptr(), amode) == 0 {
+                    libc::_exit(allowed_code);
+                }
+                let acc_err = raw_errno();
+                if acc_err != libc::EACCES && acc_err != libc::EPERM {
+                    libc::_exit(PROBE_EXIT_ACCESS_AMBIGUOUS);
+                }
+            }
+
+            libc::_exit(PROBE_EXIT_ISOLATED);
+        }
+    }
+
+    let deadline = Instant::now() + ISOLATION_PROBE_TIMEOUT;
+    let status = loop {
+        let mut raw_status: libc::c_int = 0;
+        // SAFETY: `pid` is our direct child and `raw_status` is writable.
+        let waited = unsafe { libc::waitpid(pid, &raw mut raw_status, libc::WNOHANG) };
+        if waited == pid {
+            break Ok(raw_status);
+        }
+        if waited < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break Err(format!(
+                "waitpid on personal home isolation probe failed: {err}"
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            // SAFETY: `pid` is our unreaped child; send SIGKILL and reap bounded.
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+                let _ = libc::waitpid(pid, &raw mut raw_status, 0);
+            }
+            break Err(format!(
+                "personal home isolation probe for {} timed out",
+                dir.display()
+            ));
+        }
+        let step = Duration::from_millis(5).min(deadline.saturating_duration_since(now));
+        if !step.is_zero() {
+            thread::sleep(step);
+        }
+    }?;
+
+    if !libc::WIFEXITED(status) {
+        return Err(format!(
+            "personal home isolation probe for {} terminated abnormally (raw status {status})",
+            dir.display()
+        ));
+    }
+    match libc::WEXITSTATUS(status) {
+        PROBE_EXIT_ISOLATED => Ok(()),
+        PROBE_EXIT_DROP_FAILED => Err(format!(
+            "failed to drop/verify reduced runner identity before probing {}",
+            dir.display()
+        )),
+        PROBE_EXIT_LIST_ALLOWED => Err(format!(
+            "reduced runner identity can list directory {} (open O_RDONLY|O_DIRECTORY succeeded)",
+            dir.display()
+        )),
+        PROBE_EXIT_LIST_AMBIGUOUS => Err(format!(
+            "ambiguous errno while probing directory listing of {}",
+            dir.display()
+        )),
+        PROBE_EXIT_TRAVERSE_ALLOWED => Err(format!(
+            "reduced runner identity can traverse directory {} (lstat lookup penetrated directory)",
+            dir.display()
+        )),
+        PROBE_EXIT_TRAVERSE_AMBIGUOUS => Err(format!(
+            "ambiguous errno while probing directory traversal of {}",
+            dir.display()
+        )),
+        PROBE_EXIT_CHDIR_ALLOWED => Err(format!(
+            "reduced runner identity can enter directory {} (chdir succeeded)",
+            dir.display()
+        )),
+        PROBE_EXIT_CHDIR_AMBIGUOUS => Err(format!(
+            "ambiguous errno while probing chdir into {}",
+            dir.display()
+        )),
+        PROBE_EXIT_ACCESS_READ_ALLOWED => Err(format!(
+            "reduced runner identity has effective read access to {} (access R_OK succeeded)",
+            dir.display()
+        )),
+        PROBE_EXIT_ACCESS_EXEC_ALLOWED => Err(format!(
+            "reduced runner identity has effective search/execute access to {} (access X_OK succeeded)",
+            dir.display()
+        )),
+        PROBE_EXIT_ACCESS_WRITE_ALLOWED => Err(format!(
+            "reduced runner identity has effective write access to {} (access W_OK succeeded)",
+            dir.display()
+        )),
+        PROBE_EXIT_ACCESS_AMBIGUOUS => Err(format!(
+            "ambiguous errno while probing access(2) on {}",
+            dir.display()
+        )),
+        code => Err(format!(
+            "personal home isolation probe for {} exited with unexpected code {code}",
+            dir.display()
+        )),
+    }
+}
+
+/// Collects and verifies effective isolation for all personal home directories (`primary_user.home`
+/// and any non-root, non-runner real directories under `users_root`) under `runner`'s reduced
+/// execution identity.
+pub(crate) fn verify_local_personal_home_isolation(
+    runner: &RunnerAccount,
+    primary_user: Option<&RunnerAccount>,
+    users_root: &Path,
+    drop_privileges: bool,
+) -> Result<(), String> {
+    let mut targets = BTreeSet::new();
+
+    if let Some(primary) = primary_user {
+        if primary.home == runner.home {
+            return Err(format!(
+                "primary_user '{}' home {} must not equal runner home {}",
+                primary.username,
+                primary.home.display(),
+                runner.home.display()
+            ));
+        }
+        verify_non_symlink_dir_chain(&primary.home, Some(primary.uid)).map_err(|err| {
+            format!(
+                "cannot verify primary_user '{}' home {}: {err}",
+                primary.username,
+                primary.home.display()
+            )
+        })?;
+        targets.insert(primary.home.clone());
+    }
+
+    match open_non_symlink_dir_chain_opt(users_root) {
+        Ok(Some((users_fd, _))) => {
+            let entries = read_dir_entry_names(users_fd.as_raw_fd()).map_err(|err| {
+                format!(
+                    "cannot enumerate personal homes under {}: {err}",
+                    users_root.display()
+                )
+            })?;
+            for name in entries {
+                let Some(name_str) = name.to_str().ok() else {
+                    continue;
+                };
+                let st = fstatat_nofollow(users_fd.as_raw_fd(), &name)
+                    .map_err(|err| format!("fstatat {}/{name_str}: {err}", users_root.display()))?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                    continue;
+                }
+                if st.st_uid == 0 || st.st_uid == runner.uid {
+                    continue;
+                }
+                let candidate = users_root.join(name_str);
+                if candidate == runner.home {
+                    continue;
+                }
+                targets.insert(candidate);
+            }
+        }
+        Ok(None) => {
+            if cfg!(target_os = "macos") && users_root == Path::new("/Users") {
+                return Err(
+                    "/Users directory does not exist; personal home isolation ambiguous".into(),
+                );
+            }
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot verify personal homes directory {}: {err}",
+                users_root.display()
+            ));
+        }
+    }
+
+    let drop_to = drop_privileges.then_some((runner.uid, runner.gid));
+    for home in targets {
+        if let Err(detail) = probe_dir_isolated_local(&home, drop_to) {
+            return Err(format!(
+                "personal home {} is not isolated from {} (uid {}, gid {}): {detail}; \
+                 least-disruptive reversible macOS operator remedy (preserves 0750 mode and existing deny-delete ACL): \
+                 sudo chmod +a# 0 \"user:{} deny list,search\" {} \
+                 (rollback: sudo chmod -a \"user:{} deny list,search\" {})",
+                home.display(),
+                runner.username,
+                runner.uid,
+                runner.gid,
+                runner.username,
+                home.display(),
+                runner.username,
+                home.display(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Returns a stable per-boot identifier for the local machine.
@@ -1787,6 +2301,13 @@ pub(crate) fn prepare_local_job_dirs(
 
         let work_fd = create_private_subdir_at(root_fd.as_raw_fd(), c"work", &root.join("work"))?;
         let home_fd = create_private_subdir_at(root_fd.as_raw_fd(), c"home", &root.join("home"))?;
+        let home_library_fd =
+            create_private_subdir_at(home_fd.as_raw_fd(), c"Library", &root.join("home/Library"))?;
+        let home_library_caches_fd = create_private_subdir_at(
+            home_library_fd.as_raw_fd(),
+            c"Caches",
+            &root.join("home/Library/Caches"),
+        )?;
         let tmp_fd = create_private_subdir_at(root_fd.as_raw_fd(), c"tmp", &root.join("tmp"))?;
         let cache_fd =
             create_private_subdir_at(root_fd.as_raw_fd(), c"cache", &root.join("cache"))?;
@@ -1818,6 +2339,8 @@ pub(crate) fn prepare_local_job_dirs(
         if let Some((uid, gid)) = chown_to {
             for (fd, label) in [
                 (&work_fd, "work"),
+                (&home_library_caches_fd, "home/Library/Caches"),
+                (&home_library_fd, "home/Library"),
                 (&home_fd, "home"),
                 (&tmp_fd, "tmp"),
                 (&cache_fd, "cache"),

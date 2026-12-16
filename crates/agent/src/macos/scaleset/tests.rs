@@ -35,13 +35,15 @@ use super::system::{
     LocalPidIdentity, MACOS_PROC_FLAG_INEXIT, MACOS_SZOMB, MacosBsdInfo, MacosBsdInfoLookup,
     MacosPidInfoError, MacosProcOps, PINNED_RUNNER_PLATFORM, PINNED_RUNNER_SHA256,
     PINNED_RUNNER_TARBALL, PINNED_RUNNER_TREE_SHA256, PINNED_RUNNER_VERSION, RUNNER_PATH,
-    RunnerInstallManifest, SystemHost, acquire_local_host_lock, compute_runner_tree_sha256,
-    effective_uid, inspect_local_pgid, inspect_local_pgid_live, inspect_local_pid_identity,
-    inspect_macos_pgid_owners_with, inspect_macos_runner_processes_with, local_path_exists,
-    local_process_start_time, local_slot_dir_is_empty, lookup_macos_bsdinfo, manifest_path_for,
-    prepare_local_job_dirs, remove_local_job_dir, restore_writable_tree_nofollow, sha256_hex,
+    RunnerInstallManifest, SystemHost, acquire_local_host_lock, classify_launchctl_gui_print,
+    compute_runner_tree_sha256, effective_uid, inspect_local_pgid, inspect_local_pgid_live,
+    inspect_local_pid_identity, inspect_macos_pgid_owners_with,
+    inspect_macos_runner_processes_with, local_path_exists, local_process_start_time,
+    local_slot_dir_is_empty, lookup_macos_bsdinfo, manifest_path_for, prepare_local_job_dirs,
+    probe_dir_isolated_local, remove_local_job_dir, restore_writable_tree_nofollow, sha256_hex,
     signal_local_pgid, spawn_local_unix_runner, verify_local_entrypoint, verify_local_jobs_root,
-    verify_local_production_bootstrap, verify_local_runner_source,
+    verify_local_personal_home_isolation, verify_local_production_bootstrap,
+    verify_local_runner_source,
 };
 use super::types::{
     CancelOrderReply, CleanupAttestation, CleanupDisposition, JobAssignment, JobDirs, JobTimeouts,
@@ -73,6 +75,7 @@ struct FakeHostState {
     force_inspect_state: Option<ProcessGroupState>,
     force_post_reap_inspect_state: Option<ProcessGroupState>,
     force_runner_processes_state: Option<RunnerProcessesState>,
+    force_personal_home_isolation: Result<(), String>,
     tracked_spawned_pgids: Vec<TrackedSpawnedPgid>,
     tracked_detached_helpers: Vec<Arc<DetachedHelperTracker>>,
     signaled_pgids: Vec<(i32, ProcessSignal)>,
@@ -124,6 +127,7 @@ impl OfflineUnixHost {
                 force_inspect_state: None,
                 force_post_reap_inspect_state: None,
                 force_runner_processes_state: None,
+                force_personal_home_isolation: Ok(()),
                 tracked_spawned_pgids: Vec::new(),
                 tracked_detached_helpers: Vec::new(),
                 signaled_pgids: Vec::new(),
@@ -206,6 +210,18 @@ impl Host for OfflineUnixHost {
             .primary_account
             .clone()
             .filter(|a| a.username == username))
+    }
+
+    fn verify_personal_home_isolation(
+        &self,
+        _runner: &RunnerAccount,
+        _primary_user: Option<&RunnerAccount>,
+    ) -> Result<(), String> {
+        self.inner
+            .lock()
+            .expect("fake host lock")
+            .force_personal_home_isolation
+            .clone()
     }
 
     fn verify_runner_entrypoint(&self, path: &Path) -> Result<PathBuf, String> {
@@ -1944,9 +1960,8 @@ exit 0
         ));
     } // drop old controller to release canonical host lock (simulating process exit)
 
-    // 2. Simulate daemon restart: new NativeRunner loads durable quarantine and startup recovery
-    //    keeps Slot0 quarantined.
-    host.mutate(|s| s.force_inspect_state = None);
+    // 2. Simulate daemon restart while PGID uncertainty still holds: new NativeRunner loads
+    //    durable quarantine and startup recovery keeps Slot0 quarantined fail-closed.
     let restarted = Arc::new(NativeRunner::with_host(
         &state_dir,
         test_config(&root, script.clone(), source.clone()),
@@ -1963,13 +1978,20 @@ exit 0
     assert_eq!(restarted.status().quarantined_count(), 1);
     assert_eq!(restarted.status().free_count(), 1);
 
-    // 3. Only 1 job (Slot1) can run while Slot0 is quarantined; a 2nd concurrent job waits upstream.
+    // 3. While Slot0 cannot yet prove absence (stray runner process still alive at pre-admission),
+    //    only Slot1 can run; once Slot1 is active, a 2nd concurrent job cannot clear Slot0 and
+    //    waits upstream with SlotsFull { active: 1, quarantined: 1 }.
+    host.mutate(|s| {
+        s.force_inspect_state = None;
+        s.force_runner_processes_state = Some(RunnerProcessesState::SomeAlive);
+    });
     let r_hold = Arc::clone(&restarted);
     let t_hold = thread::spawn(move || {
         let jit = ProtectedJitConfig::try_new("jit-hold").unwrap();
         r_hold.execute(sample_assignment("ord-hold-1", "run-hold-slot1", jit))
     });
     wait_for_file(&gate_dir.join("ready-slot1"), Duration::from_secs(5));
+    host.mutate(|s| s.force_runner_processes_state = None);
 
     let jit_blocked = ProtectedJitConfig::try_new("jit-blocked").unwrap();
     let blocked = restarted
@@ -2434,6 +2456,9 @@ fn starting_and_corrupt_quarantine_cannot_clear_on_same_boot_without_positive_ab
     fs::create_dir_all(&leftover_slot1).unwrap();
 
     let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    // While runner processes may still be alive on the same boot, startup recovery MUST preserve
+    // both `Starting` and `Corrupt` slots in durable quarantine.
+    host.mutate(|s| s.force_runner_processes_state = Some(RunnerProcessesState::SomeAlive));
     let runner =
         NativeRunner::with_host(&state_dir, test_config(&root, script, source), host.clone());
     let report = runner.recover_on_startup().unwrap();
@@ -2448,7 +2473,6 @@ fn starting_and_corrupt_quarantine_cannot_clear_on_same_boot_without_positive_ab
     assert_eq!(runner.status().quarantined_count(), 2);
 
     // Same-boot `Starting` quarantine MUST NOT clear while runner processes may be alive or uncertain.
-    host.mutate(|s| s.force_runner_processes_state = Some(RunnerProcessesState::SomeAlive));
     let err_alive = runner.try_clear_quarantine(SlotId::Slot0).unwrap_err();
     assert_eq!(err_alive.code(), "ci.runner_cleanup_unverified");
 
@@ -5708,16 +5732,19 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         );
         assert_eq!(runner.status().quarantined_count(), 2);
 
-        // Fresh assignment hits SlotsFull with quarantined slots -> ci.slots_exhausted, NO evidence.
+        // Fresh assignment when both slots remain quarantined -> distinct ci.scaleset_quarantined, NO evidence.
         let fresh = sample_macos_wire_assignment("mac-q-fresh", "runner-q-fresh", "jit-qf", 5, 5);
         let mut pf = serde_json::to_value(&fresh).unwrap();
         let res_full_q =
             runner.execute_order_action("ord.ev.q.fresh", uuid::Uuid::new_v4(), &mut pf);
         assert!(!res_full_q.ok);
-        assert_eq!(res_full_q.error_code.as_deref(), Some("ci.slots_exhausted"));
+        assert_eq!(
+            res_full_q.error_code.as_deref(),
+            Some("ci.scaleset_quarantined")
+        );
         assert!(
             res_full_q.output.is_null(),
-            "SlotsFull with quarantined slots must not attest NotCreated: {:?}",
+            "SlotsQuarantined must not attest NotCreated: {:?}",
             res_full_q.output
         );
     }
@@ -6955,4 +6982,510 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
             assert!(!content.contains(canary));
         }
     }
+}
+
+#[test]
+fn transient_detached_helper_within_cleanup_grace_finishes_cleanly_without_quarantine_or_signals() {
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let mut transient = host.create_detached_helper(&root, "transient-short-lived");
+    let exiting_marker = root.join("transient-job-exiting");
+
+    // Spawn a real detached `setsid` helper with closed pipes that stays alive briefly (~180ms)
+    // after the job leader exits, well inside the bounded read-only cleanup grace window.
+    let spawn_detached = transient.spawn_and_wait_ready_shell_cmd(true);
+    let script_body = format!(
+        r#"#!/bin/sh
+set -eu
+IFS= read -r _jit
+{spawn_detached}
+touch "{marker}"
+echo "transient-helper-job-done"
+exit 0
+"#,
+        marker = exiting_marker.display(),
+    );
+    let script = write_script(&root, "transient_grace.sh", &script_body);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let runner = Arc::new(NativeRunner::with_host(
+        &root.join("state-transient-grace"),
+        test_config(&root, script, source),
+        host.clone(),
+    ));
+
+    let r_exec = Arc::clone(&runner);
+    let exec_thread = thread::spawn(move || {
+        let jit = ProtectedJitConfig::try_new("jit-transient-grace").unwrap();
+        r_exec.execute(sample_assignment("ord-transient-1", "run-transient-1", jit))
+    });
+
+    wait_for_file(&exiting_marker, Duration::from_secs(5));
+    let helper_id = transient
+        .verify_identity()
+        .expect("transient helper must be alive when job exits");
+    thread::sleep(Duration::from_millis(180));
+    transient
+        .stop_and_wait(Duration::from_secs(2))
+        .expect("transient helper stops cleanly within grace");
+    assert_eq!(transient.fallback_signals_sent(), 0);
+
+    let outcome = exec_thread
+        .join()
+        .unwrap()
+        .expect("transient helper exiting within grace must not quarantine slot");
+    assert_eq!(outcome.exit_code, 0);
+    assert!(outcome.cleanup_verified);
+    assert!(outcome.output_tail.contains("transient-helper-job-done"));
+    assert_eq!(runner.status().free_count(), 2);
+    assert_eq!(runner.status().quarantined_count(), 0);
+    assert!(
+        host.signaled_pgids()
+            .iter()
+            .all(|&(pgid, _)| pgid != helper_id.pgid),
+        "must never signal unknown transient helper pgid {}",
+        helper_id.pgid
+    );
+}
+
+#[test]
+fn quarantined_slots_auto_recover_at_startup_and_before_later_admission_without_stranding_node() {
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let mut lingering = host.create_detached_helper(&root, "lingering-both-slots");
+
+    let spawn_detached = lingering.spawn_and_wait_ready_shell_cmd(true);
+    let marker = root.join("spawned-once");
+    let script_body = format!(
+        r#"#!/bin/sh
+set -eu
+IFS= read -r _jit
+if [ ! -f "{marker}" ]; then
+    touch "{marker}"
+    {spawn_detached}
+fi
+echo "ran-$ORBIT_CI_RUN_ID"
+exit 0
+"#,
+        marker = marker.display(),
+    );
+    let script = write_script(&root, "recover_both.sh", &script_body);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let state_dir = root.join("state-recover-both");
+    let runner = NativeRunner::with_host(
+        &state_dir,
+        test_config(&root, script.clone(), source.clone()),
+        host.clone(),
+    );
+
+    // 1. Two jobs finish while a lingering detached helper remains alive past cleanup grace:
+    //    both slots quarantine fail-closed without signalling the unknown helper.
+    for (oid, rid) in [("ord-str-1", "run-str-1"), ("ord-str-2", "run-str-2")] {
+        let jit = ProtectedJitConfig::try_new("jit-strand").unwrap();
+        let err = runner
+            .execute(JobAssignment {
+                order_id: oid,
+                run_id: rid,
+                runner_name: "runner-strand",
+                jit_config: jit,
+                timeouts: JobTimeouts {
+                    run: Duration::from_secs(5),
+                    cleanup: Duration::from_secs(1),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+        assert!(!err.cleanup_verified());
+    }
+    assert_eq!(runner.status().quarantined_count(), 2);
+    assert_eq!(runner.status().free_count(), 0);
+    let helper_id = lingering
+        .verify_identity()
+        .expect("lingering helper still alive");
+    assert!(
+        host.signaled_pgids()
+            .iter()
+            .all(|&(pgid, _)| pgid != helper_id.pgid),
+        "must never signal unknown detached helper pgid {}",
+        helper_id.pgid
+    );
+
+    // 2. While the helper is STILL alive, a third job fails closed with distinct
+    //    `ci.scaleset_quarantined` diagnostics, safe recovery guidance, and NO NotCreated evidence.
+    let stranded_wire =
+        sample_macos_wire_assignment("run-str-blocked", "runner-str-blocked", "jit-str-3", 5, 1);
+    let mut stranded_params = serde_json::to_value(&stranded_wire).unwrap();
+    let blocked = runner.execute_order_action(
+        "ord.str.blocked",
+        uuid::Uuid::new_v4(),
+        &mut stranded_params,
+    );
+    assert!(!blocked.ok);
+    assert_eq!(
+        blocked.error_code.as_deref(),
+        Some("ci.scaleset_quarantined")
+    );
+    let msg = blocked.error.as_deref().unwrap_or_default();
+    assert!(msg.contains("slot-0"), "missing slot-0 diagnostic: {msg}");
+    assert!(msg.contains("slot-1"), "missing slot-1 diagnostic: {msg}");
+    assert!(
+        msg.contains("safe recovery"),
+        "missing operator safe recovery guidance: {msg}"
+    );
+    assert!(blocked.output.is_null());
+    assert_eq!(runner.status().quarantined_count(), 2);
+
+    // 3. Once the lingering helper exits naturally, the VERY NEXT job admission automatically
+    //    clears both quarantined slots via positive absence verification + dir cleanup and runs!
+    lingering
+        .stop_and_wait(Duration::from_secs(2))
+        .expect("cooperatively stop lingering helper");
+    assert_eq!(lingering.fallback_signals_sent(), 0);
+
+    let jit_next = ProtectedJitConfig::try_new("jit-after-clear").unwrap();
+    let recovered = runner
+        .execute(sample_assignment("ord-str-4", "run-str-4", jit_next))
+        .expect("pre-admission quarantine clear must unblock node once helper exited");
+    assert_eq!(recovered.exit_code, 0);
+    assert!(recovered.cleanup_verified);
+    assert!(recovered.output_tail.contains("ran-run-str-4"));
+    assert_eq!(runner.status().free_count(), 2);
+    assert_eq!(runner.status().quarantined_count(), 0);
+    assert!(!root.join("jobs/slot-0/run-str-1").exists());
+    assert!(!root.join("jobs/slot-1/run-str-2").exists());
+
+    // 4. Startup recovery also clears pre-existing durable Quarantined + Starting slots once
+    //    positive absence and cleanup succeed, while preserving them across restarts while blocked.
+    drop(runner);
+    let startup_state = root.join("state-startup-autoclear");
+    let store = DurableStore::new(&startup_state);
+    let dir0 = root.join("jobs/slot-0/run-pre-q0");
+    let dir1 = root.join("jobs/slot-1/run-pre-s1");
+    fs::create_dir_all(&dir0).unwrap();
+    fs::create_dir_all(&dir1).unwrap();
+    store
+        .save_slot(
+            SlotId::Slot0,
+            &SlotRecord::Quarantined {
+                order_id: Some("ord-pre-q0".into()),
+                run_id: Some("run-pre-q0".into()),
+                runner_name: Some("runner-pre-q0".into()),
+                scope: super::state::QuarantineScope::UnknownProcessSameBoot {
+                    boot_id: "boot-test-1".into(),
+                },
+                job_dir: Some(dir0.clone()),
+                reason: "prior transient helper".into(),
+                quarantined_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    store
+        .save_slot(
+            SlotId::Slot1,
+            &SlotRecord::Starting {
+                order_id: "ord-pre-s1".into(),
+                run_id: "run-pre-s1".into(),
+                runner_name: "runner-pre-s1".into(),
+                boot_id: "boot-test-1".into(),
+                job_dir: dir1.clone(),
+                started_at: Utc::now(),
+            },
+        )
+        .unwrap();
+
+    // First restart while a runner process is still alive: BOTH remain durably quarantined!
+    host.clear_signaled_pgids();
+    host.mutate(|s| s.force_runner_processes_state = Some(RunnerProcessesState::SomeAlive));
+    {
+        let r_blocked = NativeRunner::with_host(
+            &startup_state,
+            test_config(&root, script.clone(), source.clone()),
+            host.clone(),
+        );
+        let rep = r_blocked.recover_on_startup().unwrap();
+        assert!(matches!(
+            rep.slots[0],
+            (
+                SlotId::Slot0,
+                SlotRecoveryOutcome::RemainedQuarantined { .. }
+            )
+        ));
+        assert!(matches!(
+            rep.slots[1],
+            (SlotId::Slot1, SlotRecoveryOutcome::Quarantined { .. })
+        ));
+        assert_eq!(r_blocked.status().quarantined_count(), 2);
+        assert!(host.signaled_pgids().is_empty());
+        // Durable quarantine records persisted across crash/restart.
+        assert!(matches!(
+            store.load_slot(SlotId::Slot0),
+            super::state::SlotLoad::Present(SlotRecord::Quarantined { .. })
+        ));
+        assert!(matches!(
+            store.load_slot(SlotId::Slot1),
+            super::state::SlotLoad::Present(SlotRecord::Quarantined { .. })
+        ));
+    }
+
+    // Second restart once zero ci-runner processes remain: BOTH clear to free cleanly!
+    host.mutate(|s| s.force_runner_processes_state = Some(RunnerProcessesState::None));
+    let r_clear = NativeRunner::with_host(
+        &startup_state,
+        test_config(&root, script, source),
+        host.clone(),
+    );
+    let rep_clear = r_clear.recover_on_startup().unwrap();
+    assert_eq!(
+        rep_clear.slots[0],
+        (
+            SlotId::Slot0,
+            SlotRecoveryOutcome::ClearedQuarantine {
+                run_id: Some("run-pre-q0".into()),
+            }
+        )
+    );
+    assert_eq!(
+        rep_clear.slots[1],
+        (
+            SlotId::Slot1,
+            SlotRecoveryOutcome::ClearedQuarantine {
+                run_id: Some("run-pre-s1".into()),
+            }
+        )
+    );
+    assert_eq!(r_clear.status().free_count(), 2);
+    assert!(!dir0.exists());
+    assert!(!dir1.exists());
+    assert!(host.signaled_pgids().is_empty());
+}
+
+#[test]
+fn personal_home_isolation_verifies_effective_access_and_traversal_under_reduced_identity() {
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+
+    // Direct real-FS verification of `probe_dir_isolated_local`.
+    // When tests run as non-root (normal dev/CI), `drop_to: None` tests kernel access evaluation
+    // against the current unprivileged UID; if run as root, drop to nobody (65534:65534).
+    let drop_to = (effective_uid() == 0).then_some((65534_u32, 65534_u32));
+
+    let dir_0750 = root.join("home-0750");
+    fs::create_dir(&dir_0750).unwrap();
+    fs::set_permissions(&dir_0750, fs::Permissions::from_mode(0o750)).unwrap();
+    let err_0750 = probe_dir_isolated_local(&dir_0750, drop_to).unwrap_err();
+    assert!(
+        err_0750.contains("list"),
+        "0750 home must be rejected as listable: {err_0750}"
+    );
+
+    // Search/execute-only (`0100`): open fails EACCES, but lstat traversal penetrates -> MUST fail!
+    let dir_0100 = root.join("home-0100");
+    fs::create_dir(&dir_0100).unwrap();
+    fs::set_permissions(&dir_0100, fs::Permissions::from_mode(0o100)).unwrap();
+    let err_0100 = probe_dir_isolated_local(&dir_0100, drop_to).unwrap_err();
+    assert!(
+        err_0100.contains("traverse"),
+        "0100 home must be rejected as traversable: {err_0100}"
+    );
+
+    // Read-only (`0400`): listable -> MUST fail!
+    let dir_0400 = root.join("home-0400");
+    fs::create_dir(&dir_0400).unwrap();
+    fs::set_permissions(&dir_0400, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(probe_dir_isolated_local(&dir_0400, drop_to).is_err());
+
+    // Write-only (`0200`): access W_OK succeeds -> MUST fail!
+    let dir_0200 = root.join("home-0200");
+    fs::create_dir(&dir_0200).unwrap();
+    fs::set_permissions(&dir_0200, fs::Permissions::from_mode(0o200)).unwrap();
+    let err_0200 = probe_dir_isolated_local(&dir_0200, drop_to).unwrap_err();
+    assert!(
+        err_0200.contains("write"),
+        "0200 home must be rejected as writable: {err_0200}"
+    );
+
+    // Fully isolated (`0000`): list, traverse, chdir, R_OK, X_OK, W_OK all EACCES -> PASSES!
+    let dir_0000 = root.join("home-0000");
+    fs::create_dir(&dir_0000).unwrap();
+    fs::set_permissions(&dir_0000, fs::Permissions::from_mode(0o000)).unwrap();
+    probe_dir_isolated_local(&dir_0000, drop_to)
+        .expect("0000 directory must pass effective isolation probe");
+
+    // Missing directory and symlink to 0000 directory fail closed.
+    assert!(probe_dir_isolated_local(&root.join("missing-home"), drop_to).is_err());
+    let symlink_home = root.join("symlink-home");
+    std::os::unix::fs::symlink(&dir_0000, &symlink_home).unwrap();
+    let err_sym = probe_dir_isolated_local(&symlink_home, drop_to).unwrap_err();
+    assert!(
+        err_sym.contains("symlink"),
+        "symlink home must fail closed: {err_sym}"
+    );
+
+    // Non-root privilege drop failure MUST fail closed (never silently pass).
+    if effective_uid() != 0 {
+        let err_drop = probe_dir_isolated_local(&dir_0000, Some((RUNNER_UID, 20))).unwrap_err();
+        assert!(
+            err_drop.contains("reduced runner identity"),
+            "failed privilege drop must fail closed: {err_drop}"
+        );
+    }
+
+    // `verify_local_personal_home_isolation` enumerates personal homes and includes reversible ACL remedy.
+    let fake_users = root.join("fake-users");
+    let nckrtl_home = fake_users.join("nckrtl");
+    let runner_home = fake_users.join("ci-runner");
+    fs::create_dir_all(&nckrtl_home).unwrap();
+    fs::create_dir_all(&runner_home).unwrap();
+    fs::set_permissions(&nckrtl_home, fs::Permissions::from_mode(0o750)).unwrap();
+    let current_uid = effective_uid();
+    let runner_acct = RunnerAccount {
+        username: RUNNER_USER.into(),
+        uid: RUNNER_UID,
+        gid: 20,
+        home: runner_home,
+        is_privileged_group_member: false,
+    };
+    let primary_acct = RunnerAccount {
+        username: "nckrtl".into(),
+        uid: current_uid,
+        gid: 20,
+        home: nckrtl_home.clone(),
+        is_privileged_group_member: true,
+    };
+    if current_uid != 0 {
+        let iso_err = verify_local_personal_home_isolation(
+            &runner_acct,
+            Some(&primary_acct),
+            &fake_users,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            iso_err.contains("user:ci-runner deny list,search"),
+            "failure must include reversible ACL remedy: {iso_err}"
+        );
+        assert!(
+            iso_err.contains("chmod -a"),
+            "failure must include rollback command: {iso_err}"
+        );
+
+        fs::set_permissions(&nckrtl_home, fs::Permissions::from_mode(0o000)).unwrap();
+        verify_local_personal_home_isolation(&runner_acct, Some(&primary_acct), &fake_users, false)
+            .expect("isolated personal home must pass");
+    }
+
+    // NativeRunner preflight refuses job with `ci.macos_personal_home_not_isolated` + `NotCreated`.
+    let script = write_script(&root, "bootstrap.sh", MACOS_BOOTSTRAP_CONTRACT);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    host.mutate(|s| {
+        s.force_personal_home_isolation =
+            Err("personal home /Users/nckrtl is listable by ci-runner".into());
+    });
+    let runner = NativeRunner::with_host(
+        &root.join("state-home-iso"),
+        test_config(&root, script, source),
+        host,
+    );
+    let wire = sample_macos_wire_assignment("run-iso-1", "runner-iso-1", "jit-iso-1", 5, 5);
+    let mut params = serde_json::to_value(&wire).unwrap();
+    let res = runner.execute_order_action("ord.iso.1", uuid::Uuid::new_v4(), &mut params);
+    assert!(!res.ok);
+    assert_eq!(
+        res.error_code.as_deref(),
+        Some("ci.macos_personal_home_not_isolated")
+    );
+    let att: CleanupAttestation = serde_json::from_value(res.output).unwrap();
+    assert_eq!(att.common().disposition, CleanupDisposition::NotCreated);
+    assert_eq!(runner.status().free_count(), 2);
+}
+
+#[test]
+fn launchctl_missing_gui_domain_exit_112_is_classified_conservatively() {
+    // Exact verified macOS output on `nick` for missing `gui/503` domain (exit 112).
+    assert_eq!(
+        classify_launchctl_gui_print(
+            RUNNER_UID,
+            Some(112),
+            "",
+            "Could not find domain for user gui: 503\n",
+        ),
+        RunnerSessionState::Headless
+    );
+    // Older macOS phrasing with exit 113 and exact domain token.
+    assert_eq!(
+        classify_launchctl_gui_print(
+            RUNNER_UID,
+            Some(113),
+            "",
+            "Could not find domain for \"gui/503\"\n",
+        ),
+        RunnerSessionState::Headless
+    );
+    // Active domain (exit 0) -> GuiActive.
+    assert!(matches!(
+        classify_launchctl_gui_print(RUNNER_UID, Some(0), "gui/503 = {\n}", ""),
+        RunnerSessionState::GuiActive(_)
+    ));
+    // Ambiguous / mismatched / unexpected outputs MUST fail closed as Unknown.
+    for (code, stdout, stderr) in [
+        (Some(112), "", ""),
+        (Some(113), "", "Could not find service \"gui/503\"\n"),
+        (Some(112), "", "Could not find domain for user gui: 501\n"),
+        (Some(112), "", "Could not find domain for user gui: 5030\n"),
+        (
+            Some(112),
+            "gui/503 = { ... }\n",
+            "Could not find domain for user gui: 503\n",
+        ),
+        (Some(1), "", "Could not find domain for user gui: 503\n"),
+        (None, "", "Could not find domain for user gui: 503\n"),
+    ] {
+        assert!(
+            matches!(
+                classify_launchctl_gui_print(RUNNER_UID, code, stdout, stderr),
+                RunnerSessionState::Unknown(_)
+            ),
+            "expected Unknown for code={code:?} stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn per_job_apple_cache_and_home_environment_is_scoped_inside_job_dirs() {
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let script = write_script(&root, "bootstrap.sh", MACOS_BOOTSTRAP_CONTRACT);
+    let source = create_pinned_runner_source(
+        &root,
+        r#"#!/bin/sh
+set -eu
+[ "$CFFIXED_USER_HOME" = "$HOME" ]
+[ -d "$HOME/Library/Caches" ]
+[ "$CLANG_MODULE_CACHE_PATH" = "$ORBIT_CI_CACHE_DIR/clang-module-cache" ]
+[ "$SWIFTPM_MODULECACHE_OVERRIDE" = "$ORBIT_CI_CACHE_DIR/swift-module-cache" ]
+[ "$HOMEBREW_CACHE" = "$ORBIT_CI_CACHE_DIR/homebrew" ]
+[ "$HOMEBREW_TEMP" = "$ORBIT_CI_TMP_DIR/homebrew" ]
+[ "$HOMEBREW_LOGS" = "$ORBIT_CI_TMP_DIR/homebrew-logs" ]
+[ "$DOTNET_CLI_HOME" = "$HOME" ]
+[ "$XDG_STATE_HOME" = "$HOME/.local/state" ]
+[ "$GIT_CONFIG_GLOBAL" = "$HOME/.gitconfig" ]
+[ "$NPM_CONFIG_CACHE" = "$ORBIT_CI_CACHE_DIR/npm" ]
+echo "apple-env-scoped-ok"
+"#,
+    );
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let runner = NativeRunner::with_host(
+        &root.join("state-apple-env"),
+        test_config(&root, script, source),
+        host,
+    );
+    let jit = ProtectedJitConfig::try_new("jit-apple-env").unwrap();
+    let outcome = runner
+        .execute(sample_assignment("ord-apple-env", "run-apple-env", jit))
+        .expect("Apple cache/home env variables must be scoped inside per-job dirs");
+    assert_eq!(outcome.exit_code, 0);
+    assert!(outcome.cleanup_verified);
+    assert!(outcome.output_tail.contains("apple-env-scoped-ok"));
 }

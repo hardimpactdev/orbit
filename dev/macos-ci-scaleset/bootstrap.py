@@ -15,6 +15,7 @@ Security boundaries:
 from __future__ import annotations
 
 import argparse
+import errno
 import grp
 import hashlib
 import json
@@ -22,14 +23,16 @@ import os
 import platform
 import pwd
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = 1
 ALLOWED_NODE = "nick"
@@ -37,6 +40,29 @@ RUNNER_USER = "ci-runner"
 RUNNER_UID = 503
 CONTROLLER_ROOT = "/opt/orbit-ci"
 DEFAULT_AGENT_CONFIG = "/Library/Application Support/Orbit/agent/config.json"
+DEFAULT_AGENT_STATE_DIR = "/Library/Application Support/Orbit/agent"
+HOME_ISOLATION_ACL_SPEC = f"user:{RUNNER_USER} deny list,search"
+ISOLATION_PROBE_CHILD = ".orbit-ci-isolation-probe-nonexistent"
+ISOLATION_PROBE_TIMEOUT_SECS = 5.0
+
+PROBE_EXIT_ISOLATED = 0
+PROBE_EXIT_DROP_FAILED = 20
+PROBE_EXIT_LIST_ALLOWED = 21
+PROBE_EXIT_LIST_AMBIGUOUS = 22
+PROBE_EXIT_TRAVERSE_ALLOWED = 23
+PROBE_EXIT_TRAVERSE_AMBIGUOUS = 24
+PROBE_EXIT_CHDIR_ALLOWED = 25
+PROBE_EXIT_CHDIR_AMBIGUOUS = 26
+PROBE_EXIT_ACCESS_READ_ALLOWED = 27
+PROBE_EXIT_ACCESS_EXEC_ALLOWED = 28
+PROBE_EXIT_ACCESS_WRITE_ALLOWED = 29
+
+OPERATOR_QUARANTINE_RECOVERY_HINT = (
+    "Safe recovery: inspect remaining ci-runner (uid 503) processes with `ps -u ci-runner`, "
+    "wait for or stop only verified stray ci-runner helpers (never signal unrelated processes), "
+    "remove leftover files under /opt/orbit-ci/jobs/<slot> only once zero ci-runner processes remain, "
+    "or reboot; orbit-agent automatically verifies absence and clears quarantine on restart or next job admission."
+)
 
 RUNNER_VERSION = "2.339.0"
 RUNNER_PLATFORM = "osx-arm64"
@@ -693,8 +719,485 @@ def check_agent_config(config_path: Path) -> Dict[str, object]:
     }
 
 
-def check_runner_account_and_session() -> Dict[str, object]:
-    """Read-only audit of `ci-runner` UID 503 account and headless state."""
+def _contains_exact_token(haystack: str, needle: str) -> bool:
+    start = 0
+    while True:
+        pos = haystack.find(needle, start)
+        if pos == -1:
+            return False
+        end = pos + len(needle)
+        before_ok = pos == 0 or not haystack[pos - 1].isalnum()
+        after_ok = end == len(haystack) or not haystack[end].isalnum()
+        if before_ok and after_ok:
+            return True
+        start = end
+
+
+def classify_launchctl_gui_print(
+    uid: int,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+) -> Tuple[str, str]:
+    """Conservatively classifies `/bin/launchctl print gui/<uid>`.
+
+    On macOS, a missing `gui/<uid>` domain exits 112 with stderr
+    `Could not find domain for user gui: <uid>` (some older macOS versions use 113).
+    Only returns `("headless", ...)` when returncode is 112 or 113, stdout is empty, and
+    stderr explicitly states `"could not find domain for"` naming the exact target UID/domain.
+    """
+    target = f"gui/{uid}"
+    if returncode == 0:
+        return ("gui_active", f"launchd domain {target} is active")
+    stderr_trimmed = (stderr or "").strip()
+    stderr_lower = stderr_trimmed.lower()
+    user_gui_token = f"user gui: {uid}"
+    slash_gui_token = f"gui/{uid}"
+    if (
+        returncode in (112, 113)
+        and not (stdout or "").strip()
+        and "could not find domain for" in stderr_lower
+        and (
+            _contains_exact_token(stderr_lower, user_gui_token)
+            or _contains_exact_token(stderr_lower, slash_gui_token)
+        )
+    ):
+        return ("headless", f"launchd domain {target} absent (rc={returncode})")
+    return (
+        "unknown",
+        f"unable to verify {target} absence (rc={returncode}): {stderr_trimmed or '<empty stderr>'}",
+    )
+
+
+def home_isolation_remedy(
+    home_dir: Path,
+    runner_user: str = RUNNER_USER,
+) -> Dict[str, object]:
+    """Returns the least-disruptive reversible macOS ACL remedy for isolating a personal home."""
+    acl_spec = f"user:{runner_user} deny list,search"
+    home_str = str(home_dir)
+    return {
+        "home": home_str,
+        "acl_spec": acl_spec,
+        "inspect_cmd": ["ls", "-led", home_str],
+        "apply_cmd": ["/bin/chmod", "+a#", "0", acl_spec, home_str],
+        "rollback_cmd": ["/bin/chmod", "-a", acl_spec, home_str],
+        "inspect_shell": f"ls -led {home_str}",
+        "apply_shell": f'sudo chmod +a# 0 "{acl_spec}" {home_str}',
+        "rollback_shell": f'sudo chmod -a "{acl_spec}" {home_str}',
+        "verify_shell": (
+            "sudo /usr/bin/python3 dev/macos-ci-scaleset/bootstrap.py verify "
+            f'--check-account --check-config "{DEFAULT_AGENT_CONFIG}"'
+        ),
+        "notes": (
+            "Adds a single non-recursive user-specific deny list+search ACL at index 0 on the "
+            "top-level personal home directory only; preserves 0750 mode bits, existing "
+            "`group:everyone deny delete` ACL, and makes zero changes to files inside the home."
+        ),
+    }
+
+
+def verify_non_symlink_dir(
+    path: Path,
+    expected_uid: Optional[int] = None,
+) -> os.stat_result:
+    """Walks every component of `path` from `/` via `lstat`, refusing symlinks and non-dirs."""
+    if not path.is_absolute():
+        raise BootstrapError(f"path {path} must be absolute")
+    if any(part in (".", "..") for part in path.parts):
+        raise BootstrapError(f"path {path} must be canonical without '.' or '..'")
+    cur = Path("/")
+    st = os.lstat(cur)
+    for part in path.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            raise BootstrapError(f"directory {cur} does not exist") from None
+        except OSError as err:
+            raise BootstrapError(f"lstat {cur} failed: {err}") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise BootstrapError(f"refusing symlink component {cur}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise BootstrapError(f"path {cur} is not a directory")
+    if expected_uid is not None and st.st_uid != expected_uid:
+        raise BootstrapError(
+            f"directory {path} is owned by uid {st.st_uid}, expected uid {expected_uid}"
+        )
+    return st
+
+
+def probe_dir_isolated(
+    home_dir: Path,
+    drop_to: Optional[Tuple[int, int]] = None,
+) -> None:
+    """Verifies under the actual reduced `(uid, gid)` identity (using the exact same
+    `setgroups([gid]) -> setgid(gid) -> setuid(uid)` drop as the native runtime) that `home_dir`
+    cannot be listed, traversed, entered, or written.
+
+    Does not rely on mode bits alone and never modifies any file inside `home_dir`.
+    Fails closed on any allowed check, unexpected errno, symlink, privilege drop error, or timeout.
+    """
+    verify_non_symlink_dir(home_dir)
+    home_str = str(home_dir)
+    probe_child = str(home_dir / ISOLATION_PROBE_CHILD)
+
+    pid = os.fork()
+    if pid == 0:
+        try:
+            if drop_to is not None:
+                uid, gid = drop_to
+                try:
+                    os.setgroups([gid])
+                    os.setgid(gid)
+                    os.setuid(uid)
+                    groups = os.getgroups()
+                    if (
+                        os.getuid() != uid
+                        or os.geteuid() != uid
+                        or os.getgid() != gid
+                        or os.getegid() != gid
+                        or len(groups) > 1
+                        or (len(groups) == 1 and groups[0] != gid)
+                    ):
+                        os._exit(PROBE_EXIT_DROP_FAILED)
+                except OSError:
+                    os._exit(PROBE_EXIT_DROP_FAILED)
+
+            # 1. Directory listing (`list` / read).
+            try:
+                fd = os.open(
+                    home_str,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                )
+            except OSError as err:
+                if err.errno not in (errno.EACCES, errno.EPERM):
+                    os._exit(PROBE_EXIT_LIST_AMBIGUOUS)
+            else:
+                os.close(fd)
+                os._exit(PROBE_EXIT_LIST_ALLOWED)
+
+            # 2. Directory traversal (`search`) without touching any private file:
+            #    ENOENT or success proves kernel traversed into `home_dir`.
+            try:
+                os.lstat(probe_child)
+            except OSError as err:
+                if err.errno == errno.ENOENT:
+                    os._exit(PROBE_EXIT_TRAVERSE_ALLOWED)
+                if err.errno not in (errno.EACCES, errno.EPERM):
+                    os._exit(PROBE_EXIT_TRAVERSE_AMBIGUOUS)
+            else:
+                os._exit(PROBE_EXIT_TRAVERSE_ALLOWED)
+
+            # 3. Direct directory enter (`chdir` -> `search`).
+            try:
+                os.chdir(home_str)
+            except OSError as err:
+                if err.errno not in (errno.EACCES, errno.EPERM):
+                    os._exit(PROBE_EXIT_CHDIR_AMBIGUOUS)
+            else:
+                os._exit(PROBE_EXIT_CHDIR_ALLOWED)
+
+            # 4. Effective access(2) checks (catches write-only or ACL discrepancies).
+            if os.access(home_str, os.R_OK):
+                os._exit(PROBE_EXIT_ACCESS_READ_ALLOWED)
+            if os.access(home_str, os.X_OK):
+                os._exit(PROBE_EXIT_ACCESS_EXEC_ALLOWED)
+            if os.access(home_str, os.W_OK):
+                os._exit(PROBE_EXIT_ACCESS_WRITE_ALLOWED)
+
+            os._exit(PROBE_EXIT_ISOLATED)
+        except BaseException:
+            os._exit(PROBE_EXIT_DROP_FAILED)
+
+    deadline = time.monotonic() + ISOLATION_PROBE_TIMEOUT_SECS
+    status = None
+    while True:
+        waited, raw_status = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            status = raw_status
+            break
+        if time.monotonic() >= deadline:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+            raise BootstrapError(f"personal home isolation probe for {home_dir} timed out")
+        time.sleep(0.005)
+
+    if not os.WIFEXITED(status):
+        raise BootstrapError(
+            f"personal home isolation probe for {home_dir} terminated abnormally (status={status})"
+        )
+    code = os.WEXITSTATUS(status)
+    if code == PROBE_EXIT_ISOLATED:
+        return
+    reasons = {
+        PROBE_EXIT_DROP_FAILED: "failed to drop/verify reduced runner identity",
+        PROBE_EXIT_LIST_ALLOWED: "reduced runner identity can list directory (open O_RDONLY|O_DIRECTORY succeeded)",
+        PROBE_EXIT_LIST_AMBIGUOUS: "ambiguous errno while probing directory listing",
+        PROBE_EXIT_TRAVERSE_ALLOWED: "reduced runner identity can traverse directory (lstat penetrated directory)",
+        PROBE_EXIT_TRAVERSE_AMBIGUOUS: "ambiguous errno while probing directory traversal",
+        PROBE_EXIT_CHDIR_ALLOWED: "reduced runner identity can enter directory (chdir succeeded)",
+        PROBE_EXIT_CHDIR_AMBIGUOUS: "ambiguous errno while probing chdir",
+        PROBE_EXIT_ACCESS_READ_ALLOWED: "reduced runner identity has effective read access (R_OK)",
+        PROBE_EXIT_ACCESS_EXEC_ALLOWED: "reduced runner identity has effective search/execute access (X_OK)",
+        PROBE_EXIT_ACCESS_WRITE_ALLOWED: "reduced runner identity has effective write access (W_OK)",
+    }
+    detail = reasons.get(code, f"unexpected probe exit code {code}")
+    remedy = home_isolation_remedy(home_dir)
+    raise BootstrapError(
+        f"personal home {home_dir} is not isolated from {RUNNER_USER}: {detail}; "
+        f"least-disruptive reversible remedy: {remedy['apply_shell']} "
+        f"(rollback: {remedy['rollback_shell']})"
+    )
+
+
+def collect_personal_homes(
+    runner_uid: int,
+    runner_home: Path,
+    primary_user_account: Optional[Tuple[str, int, Path]] = None,
+    users_root: Path = Path("/Users"),
+    require_users_root: bool = False,
+) -> List[Path]:
+    """Collects personal home directories (`primary_user` + non-root, non-runner dirs under `/Users`)."""
+    targets: set[Path] = set()
+    if primary_user_account is not None:
+        primary_name, primary_uid, primary_home = primary_user_account
+        if primary_name == RUNNER_USER or primary_uid == runner_uid:
+            raise BootstrapError(
+                f"primary_user {primary_name!r} (uid {primary_uid}) must be distinct from {RUNNER_USER} (uid {runner_uid})"
+            )
+        if primary_uid == 0:
+            raise BootstrapError("primary_user must not be root (uid 0)")
+        if primary_home == runner_home:
+            raise BootstrapError(
+                f"primary_user {primary_name!r} home {primary_home} must not equal {RUNNER_USER} home"
+            )
+        verify_non_symlink_dir(primary_home, expected_uid=primary_uid)
+        targets.add(primary_home)
+
+    if users_root.exists() or users_root.is_symlink():
+        verify_non_symlink_dir(users_root)
+        try:
+            names = sorted(os.listdir(users_root))
+        except OSError as err:
+            raise BootstrapError(f"cannot enumerate personal homes under {users_root}: {err}") from None
+        for name in names:
+            candidate = users_root / name
+            try:
+                st = os.lstat(candidate)
+            except OSError as err:
+                raise BootstrapError(f"lstat {candidate} failed: {err}") from None
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid == 0 or st.st_uid == runner_uid:
+                continue
+            if candidate == runner_home:
+                continue
+            targets.add(candidate)
+    elif require_users_root:
+        raise BootstrapError(f"{users_root} does not exist; personal home isolation ambiguous")
+
+    return sorted(targets)
+
+
+def _acl_output_has_deny_list_search(ls_led_output: str, runner_user: str = RUNNER_USER) -> bool:
+    """Checks `ls -led <dir>` output for an explicit `user:<runner_user> deny list,search` ACE."""
+    for line in (ls_led_output or "").splitlines():
+        normalized = " ".join(line.strip().lower().split())
+        if f"user:{runner_user.lower()} deny " in normalized:
+            perms_part = normalized.split(" deny ", 1)[1]
+            perms = {p.strip() for p in perms_part.replace(" ", ",").split(",") if p.strip()}
+            if "list" in perms and "search" in perms:
+                return True
+    return False
+
+
+def isolate_home_acl(
+    home_dir: Path,
+    mode: str = "plan",
+    runner_user: str = RUNNER_USER,
+    drop_to: Optional[Tuple[int, int]] = None,
+    run_cmd: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
+    probe_fn: Optional[Callable[[Path, Optional[Tuple[int, int]]], None]] = None,
+    allow_non_darwin: bool = False,
+) -> Dict[str, object]:
+    """Explicit least-disruptive reversible operator helper for isolating a personal home via
+    a single non-recursive macOS ACL (`user:ci-runner deny list,search`) with verification and
+    rollback. Never mutates files inside `home_dir` or broad POSIX mode bits.
+    """
+    if mode not in ("plan", "apply", "rollback"):
+        raise BootstrapError(f"unsupported isolate-home mode {mode!r}")
+    verify_non_symlink_dir(home_dir)
+    if home_dir in (Path("/"), Path("/Users"), Path("/Users/Shared"), Path(f"/Users/{runner_user}")):
+        raise BootstrapError(f"refusing to modify ACL on protected/runner directory {home_dir}")
+
+    remedy = home_isolation_remedy(home_dir, runner_user=runner_user)
+    if mode == "plan":
+        return {"mode": "plan", **remedy}
+
+    if not allow_non_darwin:
+        if platform.system() != "Darwin":
+            raise BootstrapError(
+                f"isolate-home {mode} requires macOS (found {platform.system()})"
+            )
+        if os.geteuid() != 0:
+            raise BootstrapError(f"isolate-home {mode} must run as root (euid 0)")
+
+    exec_cmd = run_cmd or (
+        lambda cmd: subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    )
+    verify_probe = probe_fn or probe_dir_isolated
+
+    before = exec_cmd(["/bin/ls", "-led", str(home_dir)])
+    if before.returncode != 0:
+        raise BootstrapError(
+            f"ls -led {home_dir} failed (rc={before.returncode}): {(before.stderr or '').strip()}"
+        )
+    already_present = _acl_output_has_deny_list_search(before.stdout, runner_user=runner_user)
+
+    if mode == "apply":
+        applied = False
+        if not already_present:
+            res = exec_cmd(remedy["apply_cmd"])
+            if res.returncode != 0:
+                raise BootstrapError(
+                    f"failed to apply ACL to {home_dir} (rc={res.returncode}): {(res.stderr or '').strip()}"
+                )
+            applied = True
+        after = exec_cmd(["/bin/ls", "-led", str(home_dir)])
+        if after.returncode != 0:
+            raise BootstrapError(
+                f"post-apply ls -led {home_dir} failed (rc={after.returncode}): {(after.stderr or '').strip()}"
+            )
+        if not _acl_output_has_deny_list_search(after.stdout, runner_user=runner_user):
+            raise BootstrapError(
+                f"post-apply ACL verification failed: expected '{remedy['acl_spec']}' on {home_dir}"
+            )
+        if drop_to is None and not allow_non_darwin:
+            try:
+                pw = pwd.getpwnam(runner_user)
+            except KeyError:
+                raise BootstrapError(
+                    f"dedicated runner account {runner_user!r} does not exist"
+                ) from None
+            drop_to = (pw.pw_uid, pw.pw_gid)
+        verify_probe(home_dir, drop_to)
+        return {
+            "mode": "apply",
+            "home": str(home_dir),
+            "acl_spec": remedy["acl_spec"],
+            "applied": applied,
+            "already_present": already_present,
+            "verified_isolated": True,
+            "rollback_shell": remedy["rollback_shell"],
+            "acl_after": after.stdout.strip(),
+        }
+
+    # mode == "rollback"
+    rolled_back = False
+    if already_present:
+        res = exec_cmd(remedy["rollback_cmd"])
+        if res.returncode != 0:
+            raise BootstrapError(
+                f"failed to roll back ACL on {home_dir} (rc={res.returncode}): {(res.stderr or '').strip()}"
+            )
+        rolled_back = True
+    after = exec_cmd(["/bin/ls", "-led", str(home_dir)])
+    if after.returncode != 0:
+        raise BootstrapError(
+            f"post-rollback ls -led {home_dir} failed (rc={after.returncode}): {(after.stderr or '').strip()}"
+        )
+    if _acl_output_has_deny_list_search(after.stdout, runner_user=runner_user):
+        raise BootstrapError(
+            f"post-rollback ACL verification failed: '{remedy['acl_spec']}' is still present on {home_dir}"
+        )
+    return {
+        "mode": "rollback",
+        "home": str(home_dir),
+        "acl_spec": remedy["acl_spec"],
+        "rolled_back": rolled_back,
+        "was_present": already_present,
+        "acl_after": after.stdout.strip(),
+    }
+
+
+def inspect_quarantine_state(
+    state_dir: Path,
+    controller_root: Path = Path(CONTROLLER_ROOT),
+) -> Dict[str, object]:
+    """Read-only inspection of durable native macOS CI slot records and leftover job dirs."""
+    slots_dir = state_dir / "scaleset" / "slots"
+    jobs_root = controller_root / "jobs"
+    slots_report: Dict[str, Dict[str, object]] = {}
+    quarantined_slots: List[str] = []
+
+    for label in ("slot-0", "slot-1"):
+        slot_file = slots_dir / f"{label}.json"
+        slot_jobs_dir = jobs_root / label
+        leftovers: List[str] = []
+        if slot_jobs_dir.is_dir() and not slot_jobs_dir.is_symlink():
+            try:
+                leftovers = sorted(os.listdir(slot_jobs_dir))
+            except OSError as err:
+                leftovers = [f"<unreadable: {err}>"]
+
+        if not slot_file.exists():
+            slots_report[label] = {
+                "state": "free",
+                "slot_file": str(slot_file),
+                "leftover_job_entries": leftovers,
+            }
+            continue
+
+        try:
+            raw = json.loads(slot_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as err:
+            quarantined_slots.append(label)
+            slots_report[label] = {
+                "state": "corrupt",
+                "slot_file": str(slot_file),
+                "reason": f"corrupt durable slot state: {err}",
+                "leftover_job_entries": leftovers,
+            }
+            continue
+
+        state_name = raw.get("state", "unknown") if isinstance(raw, dict) else "corrupt"
+        if state_name in ("quarantined", "starting", "corrupt"):
+            quarantined_slots.append(label)
+        slots_report[label] = {
+            "state": state_name,
+            "slot_file": str(slot_file),
+            "record": raw,
+            "leftover_job_entries": leftovers,
+        }
+
+    return {
+        "state_dir": str(state_dir),
+        "controller_root": str(controller_root),
+        "slots": slots_report,
+        "quarantined_slots": quarantined_slots,
+        "safe_recovery": OPERATOR_QUARANTINE_RECOVERY_HINT,
+    }
+
+
+def check_runner_account_and_session(
+    primary_user: Optional[str] = None,
+    require_root: bool = True,
+    users_root: Path = Path("/Users"),
+) -> Dict[str, object]:
+    """Read-only audit of `ci-runner` UID 503 account, headless state, and effective personal home
+    isolation under the actual reduced execution identity."""
     try:
         pw = pwd.getpwnam(RUNNER_USER)
     except KeyError:
@@ -726,6 +1229,16 @@ def check_runner_account_and_session() -> Dict[str, object]:
             f"{RUNNER_USER} must not belong to privileged groups (found gids {overlap})"
         )
 
+    primary_account: Optional[Tuple[str, int, Path]] = None
+    if primary_user is not None:
+        try:
+            primary_pw = pwd.getpwnam(primary_user)
+        except KeyError:
+            raise BootstrapError(
+                f"configured primary_user {primary_user!r} does not exist"
+            ) from None
+        primary_account = (primary_pw.pw_name, primary_pw.pw_uid, Path(primary_pw.pw_dir))
+
     session_info: Dict[str, object] = {"runner_headless": True}
     if platform.system() == "Darwin":
         console_uid = os.stat("/dev/console").st_uid
@@ -740,21 +1253,42 @@ def check_runner_account_and_session() -> Dict[str, object]:
             text=True,
             check=False,
         )
-        if proc.returncode == 0:
+        state_kind, detail = classify_launchctl_gui_print(
+            RUNNER_UID,
+            proc.returncode,
+            proc.stdout or "",
+            proc.stderr or "",
+        )
+        if state_kind == "gui_active":
             raise BootstrapError(
-                f"launchd domain gui/{RUNNER_UID} is active; runner account must remain headless"
+                f"{detail}; runner account must remain headless"
             )
-        stderr_lower = (proc.stderr or "").lower()
-        if proc.returncode != 113 and "could not find domain" not in stderr_lower:
-            raise BootstrapError(
-                f"unable to verify gui/{RUNNER_UID} absence (rc={proc.returncode}): {proc.stderr.strip()}"
-            )
+        if state_kind != "headless":
+            raise BootstrapError(detail)
+        session_info["launchctl_gui_detail"] = detail
+
+    if require_root and os.geteuid() != 0:
+        raise BootstrapError(
+            "root (euid 0) is required to verify effective personal home isolation under reduced ci-runner identity"
+        )
+
+    personal_homes = collect_personal_homes(
+        runner_uid=pw.pw_uid,
+        runner_home=Path(pw.pw_dir),
+        primary_user_account=primary_account,
+        users_root=users_root,
+        require_users_root=(platform.system() == "Darwin" and users_root == Path("/Users")),
+    )
+    drop_to = (pw.pw_uid, pw.pw_gid) if require_root else None
+    for home in personal_homes:
+        probe_dir_isolated(home, drop_to=drop_to)
 
     return {
         "username": pw.pw_name,
         "uid": pw.pw_uid,
         "gid": pw.pw_gid,
         "home": pw.pw_dir,
+        "personal_homes_isolated": [str(h) for h in personal_homes],
         **session_info,
     }
 
@@ -801,7 +1335,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_verify.add_argument(
         "--check-account",
         action="store_true",
-        help="Also verify dedicated ci-runner UID 503 account and headless state.",
+        help="Also verify dedicated ci-runner UID 503 account, headless state, and effective personal home isolation.",
+    )
+    p_verify.add_argument(
+        "--primary-user",
+        type=str,
+        default=None,
+        help="Optional personal primary_user name to verify home isolation against (defaults to primary_user from --check-config plus /Users scan).",
+    )
+    p_verify.add_argument(
+        "--check-state",
+        type=Path,
+        default=None,
+        help=f"Also inspect durable slot quarantine state under state_dir (e.g. {DEFAULT_AGENT_STATE_DIR}).",
     )
     p_verify.add_argument(
         "--no-root-check",
@@ -814,6 +1360,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Read-only audit of Orbit macOS agent config.json opt-in settings.",
     )
     p_cfg.add_argument("--config", type=Path, default=Path(DEFAULT_AGENT_CONFIG))
+
+    p_iso = sub.add_parser(
+        "isolate-home",
+        help="Show plan (default), apply, or roll back the least-disruptive reversible deny list+search ACL for ci-runner on a personal home directory.",
+    )
+    p_iso.add_argument(
+        "--home",
+        type=Path,
+        required=True,
+        help="Absolute path to the personal home directory (e.g. /Users/nckrtl).",
+    )
+    p_iso.add_argument(
+        "--mode",
+        choices=("plan", "apply", "rollback"),
+        default="plan",
+        help="Action mode: plan (read-only default), apply, or rollback.",
+    )
+
+    p_qstat = sub.add_parser(
+        "quarantine-status",
+        help="Read-only inspection of durable native macOS CI slot records and safe recovery steps.",
+    )
+    p_qstat.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path(DEFAULT_AGENT_STATE_DIR),
+    )
+    p_qstat.add_argument("--root", type=Path, default=Path(CONTROLLER_ROOT))
 
     args = parser.parse_args(argv)
     try:
@@ -839,15 +1413,41 @@ def main(argv: Optional[List[str]] = None) -> int:
                     require_root_owned=not args.no_root_check,
                 )
             }
+            cfg_primary_user: Optional[str] = None
             if args.check_config is not None:
-                out["config"] = check_agent_config(args.check_config)
+                cfg_report = check_agent_config(args.check_config)
+                out["config"] = cfg_report
+                raw_primary = cfg_report.get("primary_user")
+                if isinstance(raw_primary, str) and raw_primary:
+                    cfg_primary_user = raw_primary
             if args.check_account:
-                out["account"] = check_runner_account_and_session()
+                out["account"] = check_runner_account_and_session(
+                    primary_user=args.primary_user or cfg_primary_user,
+                    require_root=not args.no_root_check,
+                )
+            if args.check_state is not None:
+                out["quarantine_status"] = inspect_quarantine_state(
+                    state_dir=args.check_state,
+                    controller_root=args.root,
+                )
             print(json.dumps(out, indent=2, sort_keys=True))
             return 0
 
         if args.command == "check-config":
             out = check_agent_config(args.config)
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "isolate-home":
+            out = isolate_home_acl(home_dir=args.home, mode=args.mode)
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "quarantine-status":
+            out = inspect_quarantine_state(
+                state_dir=args.state_dir,
+                controller_root=args.root,
+            )
             print(json.dumps(out, indent=2, sort_keys=True))
             return 0
     except BootstrapError as err:

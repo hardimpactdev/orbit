@@ -398,10 +398,23 @@ async fn serve(
         let recover_runner = Arc::clone(&scaleset);
         match tokio::task::spawn_blocking(move || recover_runner.recover_on_startup()).await {
             Ok(Ok(report)) => {
-                tracing::info!(
-                    ?report,
-                    "completed native macOS CI Scale Set startup recovery"
-                );
+                let snapshot = scaleset.status();
+                let quarantined = snapshot.quarantine_diagnostics();
+                if quarantined.is_empty() {
+                    tracing::info!(
+                        ?report,
+                        free_slots = snapshot.free_count(),
+                        "completed native macOS CI Scale Set startup recovery"
+                    );
+                } else {
+                    tracing::warn!(
+                        ?report,
+                        free_slots = snapshot.free_count(),
+                        quarantined_slots = snapshot.quarantined_count(),
+                        diagnostics = ?quarantined,
+                        "native macOS CI Scale Set startup recovery left slot(s) quarantined; inspect remaining ci-runner processes or reboot and retry"
+                    );
+                }
             }
             Ok(Err(err)) => {
                 tracing::error!(

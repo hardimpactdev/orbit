@@ -278,6 +278,40 @@ impl HostSlotSnapshot {
     pub fn get(&self, slot: SlotId) -> &SlotStatus {
         &self.slots[slot.index()].1
     }
+
+    /// Returns distinct human-readable diagnostics for every currently quarantined slot.
+    #[must_use]
+    pub fn quarantine_diagnostics(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (slot, status) in &self.slots {
+            if let SlotStatus::Quarantined {
+                order_id,
+                run_id,
+                pgid,
+                job_dir,
+                reason,
+                quarantined_at,
+            } = status
+            {
+                let mut parts = vec![format!("{slot}: {reason}")];
+                if let Some(run_id) = run_id {
+                    parts.push(format!("run_id={run_id}"));
+                }
+                if let Some(order_id) = order_id {
+                    parts.push(format!("order_id={order_id}"));
+                }
+                if let Some(pgid) = pgid {
+                    parts.push(format!("pgid={pgid}"));
+                }
+                if let Some(job_dir) = job_dir {
+                    parts.push(format!("job_dir={}", job_dir.display()));
+                }
+                parts.push(format!("quarantined_at={}", quarantined_at.to_rfc3339()));
+                out.push(parts.join(", "));
+            }
+        }
+        out
+    }
 }
 
 /// Action taken for one slot during [`super::runtime::NativeRunner::recover_on_startup`].
@@ -285,11 +319,16 @@ impl HostSlotSnapshot {
 pub enum SlotRecoveryOutcome {
     /// Slot had no durable record and remains free.
     Clean,
-    /// Slot was already quarantined before restart and remains quarantined.
+    /// Slot was already quarantined before restart and remains quarantined because positive
+    /// absence or directory cleanup could not be verified.
     RemainedQuarantined { reason: String },
     /// Slot had an active record whose leftover process group and directory were safely verified
     /// absent and removed; slot is now free.
     RecoveredToFree { run_id: String },
+    /// Slot was previously quarantined (or had an interrupted `Starting`/corrupt record) and was
+    /// cleared to free after positively verifying process absence and removing/confirming empty
+    /// slot directories without signalling unrelated processes.
+    ClearedQuarantine { run_id: Option<String> },
     /// Slot had uncertain startup/process/cleanup/corrupt state and was durably quarantined.
     Quarantined { reason: String },
 }
@@ -342,10 +381,16 @@ pub enum ScalesetError {
     NotHeadless(String),
     /// Dedicated `ci-runner` UID 503 account or root controller check failed.
     InvalidRunnerAccount(String),
+    /// Personal home directory is accessible under `ci-runner`'s actual reduced execution identity
+    /// or effective isolation could not be verified safely.
+    PersonalHomeNotIsolated(String),
     /// Configured runner entrypoint, runner source bundle, or jobs path failed trust verification.
     UntrustedRunnerInstall(String),
-    /// Both host-wide slots are occupied (active or quarantined); third job waits upstream.
+    /// Both host-wide slots are occupied with at least one active job; next job waits upstream.
     SlotsFull { active: usize, quarantined: usize },
+    /// All host-wide slots remain durably quarantined even after pre-admission positive-absence
+    /// verification; carries distinct per-slot diagnostics and safe operator recovery guidance.
+    SlotsQuarantined { quarantined: usize, detail: String },
     /// The order or run ID is already active or was already started previously (at-most-once).
     ReplayRefused { code: &'static str, detail: String },
     /// Order was cancelled before or during execution.
@@ -401,8 +446,10 @@ impl ScalesetError {
             Self::UnsupportedArch(_) => "ci.macos_unsupported_arch",
             Self::NotHeadless(_) => "ci.macos_not_headless",
             Self::InvalidRunnerAccount(_) => "ci.macos_runner_account_invalid",
+            Self::PersonalHomeNotIsolated(_) => "ci.macos_personal_home_not_isolated",
             Self::UntrustedRunnerInstall(_) => "ci.macos_runner_install_untrusted",
             Self::SlotsFull { .. } => "ci.slots_exhausted",
+            Self::SlotsQuarantined { .. } => "ci.scaleset_quarantined",
             Self::ReplayRefused { code, .. } => code,
             Self::Cancelled {
                 quarantined_slot: None,
@@ -491,8 +538,10 @@ impl ScalesetError {
             | Self::UnsupportedArch(_)
             | Self::NotHeadless(_)
             | Self::InvalidRunnerAccount(_)
+            | Self::PersonalHomeNotIsolated(_)
             | Self::UntrustedRunnerInstall(_)
             | Self::SlotsFull { .. }
+            | Self::SlotsQuarantined { .. }
             | Self::ReplayRefused { .. }
             | Self::StateError(_)
             | Self::CleanupUnverified { .. }
@@ -606,6 +655,12 @@ impl fmt::Display for ScalesetError {
                     "native macOS CI runner requires root controller and dedicated {RUNNER_USER} UID {RUNNER_UID}: {detail}"
                 )
             }
+            Self::PersonalHomeNotIsolated(detail) => {
+                write!(
+                    f,
+                    "native macOS CI runner personal home isolation not enforced: {detail}"
+                )
+            }
             Self::UntrustedRunnerInstall(detail) => {
                 write!(f, "native macOS CI runner installation untrusted: {detail}")
             }
@@ -615,6 +670,13 @@ impl fmt::Display for ScalesetError {
             } => write!(
                 f,
                 "all {HOST_SLOT_COUNT} host-wide CI runner slots are unavailable (active={active}, quarantined={quarantined}); wait upstream"
+            ),
+            Self::SlotsQuarantined {
+                quarantined,
+                detail,
+            } => write!(
+                f,
+                "all {HOST_SLOT_COUNT} host-wide CI runner slots are quarantined (quarantined={quarantined}): {detail}"
             ),
             Self::ReplayRefused { detail, .. } => f.write_str(detail),
             Self::Cancelled {

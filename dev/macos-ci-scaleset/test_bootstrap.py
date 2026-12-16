@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -367,6 +368,230 @@ class BootstrapInstallerHermeticTests(unittest.TestCase):
                     expected_key_files=key_hashes,
                     require_root_owned=False,
                 )
+
+    def test_launchctl_missing_gui_domain_exit_112_classified_conservatively(self) -> None:
+        # Exact verified macOS output on `nick` for missing gui/503 domain (exit 112).
+        state, _ = bootstrap.classify_launchctl_gui_print(
+            503, 112, "", "Could not find domain for user gui: 503\n"
+        )
+        self.assertEqual(state, "headless")
+
+        # Older macOS phrasing with exit 113 and exact domain token.
+        state, _ = bootstrap.classify_launchctl_gui_print(
+            503, 113, "", 'Could not find domain for "gui/503"\n'
+        )
+        self.assertEqual(state, "headless")
+
+        # Active gui/503 domain.
+        state, _ = bootstrap.classify_launchctl_gui_print(
+            503, 0, "gui/503 = {\n}", ""
+        )
+        self.assertEqual(state, "gui_active")
+
+        # Ambiguous / mismatched / unexpected outputs fail closed as unknown.
+        for rc, out, err in [
+            (112, "", ""),
+            (113, "", 'Could not find service "gui/503"\n'),
+            (112, "", "Could not find domain for user gui: 501\n"),
+            (112, "", "Could not find domain for user gui: 5030\n"),
+            (112, "gui/503 = { ... }\n", "Could not find domain for user gui: 503\n"),
+            (1, "", "Could not find domain for user gui: 503\n"),
+        ]:
+            state, _ = bootstrap.classify_launchctl_gui_print(503, rc, out, err)
+            self.assertEqual(
+                state,
+                "unknown",
+                f"expected unknown for rc={rc} stdout={out!r} stderr={err!r}",
+            )
+
+    def test_personal_home_isolation_probe_and_collection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            drop_to = (65534, 65534) if os.geteuid() == 0 else None
+
+            def mk_dir(name: str, mode: int) -> Path:
+                p = root / name
+                p.mkdir()
+                os.chmod(p, mode)
+                return p
+
+            d0750 = mk_dir("h0750", 0o750)
+            d0100 = mk_dir("h0100", 0o100)
+            d0400 = mk_dir("h0400", 0o400)
+            d0200 = mk_dir("h0200", 0o200)
+            d0000 = mk_dir("h0000", 0o000)
+            sym = root / "hsym"
+            os.symlink(d0000, sym)
+
+            try:
+                with self.assertRaisesRegex(bootstrap.BootstrapError, "can list"):
+                    bootstrap.probe_dir_isolated(d0750, drop_to=drop_to)
+                with self.assertRaisesRegex(bootstrap.BootstrapError, "can traverse"):
+                    bootstrap.probe_dir_isolated(d0100, drop_to=drop_to)
+                with self.assertRaisesRegex(bootstrap.BootstrapError, "can list"):
+                    bootstrap.probe_dir_isolated(d0400, drop_to=drop_to)
+                with self.assertRaisesRegex(bootstrap.BootstrapError, "write access"):
+                    bootstrap.probe_dir_isolated(d0200, drop_to=drop_to)
+
+                # 0000 passes all effective list/traverse/chdir/access checks.
+                bootstrap.probe_dir_isolated(d0000, drop_to=drop_to)
+
+                # Missing path and symlink fail closed.
+                with self.assertRaisesRegex(bootstrap.BootstrapError, "does not exist"):
+                    bootstrap.probe_dir_isolated(root / "missing", drop_to=drop_to)
+                with self.assertRaisesRegex(bootstrap.BootstrapError, "symlink"):
+                    bootstrap.probe_dir_isolated(sym, drop_to=drop_to)
+
+                # Non-root drop failure fails closed.
+                if os.geteuid() != 0:
+                    with self.assertRaisesRegex(
+                        bootstrap.BootstrapError, "reduced runner identity"
+                    ):
+                        bootstrap.probe_dir_isolated(d0000, drop_to=(503, 20))
+
+                # collect_personal_homes discovers non-runner personal dirs and rejects aliasing.
+                fake_users = root / "Users"
+                nckrtl = fake_users / "nckrtl"
+                runner_home = fake_users / "ci-runner"
+                nckrtl.mkdir(parents=True)
+                runner_home.mkdir(parents=True)
+                cur_uid = os.geteuid()
+                if cur_uid != 0:
+                    homes = bootstrap.collect_personal_homes(
+                        runner_uid=503,
+                        runner_home=runner_home,
+                        primary_user_account=("nckrtl", cur_uid, nckrtl),
+                        users_root=fake_users,
+                    )
+                    self.assertEqual(homes, [nckrtl])
+                with self.assertRaisesRegex(bootstrap.BootstrapError, "must be distinct"):
+                    bootstrap.collect_personal_homes(
+                        runner_uid=503,
+                        runner_home=runner_home,
+                        primary_user_account=("ci-runner", 503, runner_home),
+                        users_root=fake_users,
+                    )
+            finally:
+                for p in (d0750, d0100, d0400, d0200, d0000):
+                    os.chmod(p, 0o700)
+
+    def test_isolate_home_acl_plan_apply_idempotent_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "nckrtl"
+            home.mkdir(mode=0o750)
+
+            # 1. Plan mode is strictly read-only and returns exact apply/verify/rollback commands.
+            plan = bootstrap.isolate_home_acl(home, mode="plan")
+            self.assertEqual(plan["mode"], "plan")
+            self.assertEqual(plan["acl_spec"], "user:ci-runner deny list,search")
+            self.assertIn('+a# 0 "user:ci-runner deny list,search"', str(plan["apply_shell"]))
+            self.assertIn('-a "user:ci-runner deny list,search"', str(plan["rollback_shell"]))
+
+            # 2. Simulate Nick host ACL state (`0750 staff` + `0: group:everyone deny delete`).
+            acl_lines = ["0: group:everyone deny delete"]
+            commands_seen: list[list[str]] = []
+            probed: list[Path] = []
+
+            def fake_run(cmd: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+                argv = list(cmd)
+                commands_seen.append(argv)
+                if argv[:2] == ["/bin/ls", "-led"]:
+                    header = f"drwxr-x---+ 20 nckrtl staff 640 Dec 16 00:00 {home}\n"
+                    body = "\n".join(f" {line}" for line in acl_lines)
+                    return subprocess.CompletedProcess(argv, 0, header + body + "\n", "")
+                if argv[:3] == ["/bin/chmod", "+a#", "0"]:
+                    acl_lines.insert(0, f"0: {argv[3]}")
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv[:2] == ["/bin/chmod", "-a"]:
+                    target = argv[2]
+                    acl_lines[:] = [l for l in acl_lines if target not in l]
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                raise AssertionError(f"unexpected command: {argv}")
+
+            def fake_probe(path: Path, _drop: tuple[int, int] | None) -> None:
+                probed.append(path)
+                if not any("user:ci-runner deny list,search" in l for l in acl_lines):
+                    raise bootstrap.BootstrapError("still listable")
+
+            # Apply adds only the user-specific deny ACL, preserves deny-delete, and probes isolation.
+            applied = bootstrap.isolate_home_acl(
+                home,
+                mode="apply",
+                run_cmd=fake_run,
+                probe_fn=fake_probe,
+                allow_non_darwin=True,
+            )
+            self.assertTrue(applied["applied"])
+            self.assertFalse(applied["already_present"])
+            self.assertTrue(applied["verified_isolated"])
+            self.assertEqual(probed, [home])
+            self.assertIn("group:everyone deny delete", str(applied["acl_after"]))
+            self.assertIn("user:ci-runner deny list,search", str(applied["acl_after"]))
+
+            # Second apply is idempotent (no duplicate chmod +a#).
+            chmod_before = sum(1 for c in commands_seen if c[0] == "/bin/chmod")
+            again = bootstrap.isolate_home_acl(
+                home,
+                mode="apply",
+                run_cmd=fake_run,
+                probe_fn=fake_probe,
+                allow_non_darwin=True,
+            )
+            self.assertFalse(again["applied"])
+            self.assertTrue(again["already_present"])
+            self.assertEqual(
+                sum(1 for c in commands_seen if c[0] == "/bin/chmod"), chmod_before
+            )
+
+            # Rollback removes only the ci-runner ACE and leaves deny-delete intact.
+            rolled = bootstrap.isolate_home_acl(
+                home,
+                mode="rollback",
+                run_cmd=fake_run,
+                probe_fn=fake_probe,
+                allow_non_darwin=True,
+            )
+            self.assertTrue(rolled["rolled_back"])
+            self.assertTrue(rolled["was_present"])
+            self.assertIn("group:everyone deny delete", str(rolled["acl_after"]))
+            self.assertNotIn("ci-runner", str(rolled["acl_after"]))
+
+            # Symlinks and protected runner home are refused.
+            sym_home = root / "sym-nckrtl"
+            os.symlink(home, sym_home)
+            with self.assertRaisesRegex(bootstrap.BootstrapError, "symlink"):
+                bootstrap.isolate_home_acl(sym_home, mode="plan")
+
+    def test_quarantine_status_reports_distinct_slot_diagnostics_and_recovery_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state_dir = root / "agent-state"
+            slots_dir = state_dir / "scaleset" / "slots"
+            slots_dir.mkdir(parents=True)
+            controller_root = root / "orbit-ci"
+            (controller_root / "jobs" / "slot-0" / "run-q0").mkdir(parents=True)
+            (controller_root / "jobs" / "slot-1").mkdir(parents=True)
+
+            (slots_dir / "slot-0.json").write_text(
+                json.dumps(
+                    {
+                        "state": "quarantined",
+                        "run_id": "run-q0",
+                        "reason": "detached helper survived grace",
+                        "scope": {"scope": "unknown_process_same_boot", "boot_id": "boot-1"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (slots_dir / "slot-1.json").write_text("{corrupt-json", encoding="utf-8")
+
+            report = bootstrap.inspect_quarantine_state(state_dir, controller_root)
+            self.assertEqual(report["quarantined_slots"], ["slot-0", "slot-1"])
+            self.assertEqual(report["slots"]["slot-0"]["state"], "quarantined")
+            self.assertEqual(report["slots"]["slot-0"]["leftover_job_entries"], ["run-q0"])
+            self.assertEqual(report["slots"]["slot-1"]["state"], "corrupt")
+            self.assertIn("ps -u ci-runner", str(report["safe_recovery"]))
 
 
 if __name__ == "__main__":

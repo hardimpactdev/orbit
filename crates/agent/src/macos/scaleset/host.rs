@@ -178,6 +178,17 @@ pub trait Host: Send + Sync + 'static {
     /// personal desktop console logins stay distinct from `ci-runner` (UID 503).
     fn probe_primary_user(&self, username: &str) -> Result<Option<RunnerAccount>, String>;
 
+    /// Verifies effective personal home directory isolation under `runner`'s actual reduced
+    /// execution identity (`setgroups([gid])`, `setgid(gid)`, `setuid(uid)`). Must fail closed
+    /// whenever `ci-runner` can list, traverse, enter, or write any personal home directory (such
+    /// as `primary_user.home` or other non-root/non-runner homes under `/Users`) or when
+    /// verification is ambiguous.
+    fn verify_personal_home_isolation(
+        &self,
+        runner: &RunnerAccount,
+        primary_user: Option<&RunnerAccount>,
+    ) -> Result<(), String>;
+
     /// Verifies via descriptor-relative `O_NOFOLLOW` traversal that `path` and all of its
     /// ancestors are trusted, non-symlink, non-group/world-writable, and executable.
     fn verify_runner_entrypoint(&self, path: &Path) -> Result<PathBuf, String>;
