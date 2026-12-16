@@ -5,32 +5,82 @@ openapi: "/openapi.json PATCH /api/v1/conn/profiles/{profile}/settings"
 description: "Update sections of a Conn profile's settings with per-section optimistic concurrency."
 ---
 
-Patch one or more sections of a Conn profile's settings document (including `panels`) in a single transaction, checking each section's expected version and publishing a post-commit profile-change live event.
+Patch one or more sections of a Conn profile's settings document (including `panels`) in a single transaction, checking each section's version and publishing a post-commit profile-change live event.
 
 ```bash
 curl -s -X PATCH "$GATEWAY/api/v1/conn/profiles/default/settings" \
   -H "Content-Type: application/json" \
   -d '{
     "sections": {
-      "panels": { "expected_version": 1, "value": [] }
+      "panels": {
+        "version": 1,
+        "value": {
+          "schema": 2,
+          "items": [
+            {
+              "id": "tasks",
+              "driver": "orbit",
+              "name": "Tasks",
+              "orbitProject": "tasks",
+              "url": "https://tasks.orbit.test/",
+              "dev": {
+                "node": "dev-1",
+                "path": "/srv/workspace",
+                "url": "https://tasks-status-icons.orbit.test/__orbit/vite/"
+              }
+            }
+          ]
+        }
+      }
     }
   }'
 ```
 
+## Request
+
+- **Body**: `{"sections": {"<section>": {"version": <read>, "value": <value or null>}}}`. `version` is the section version the client last read (`0` for a section never written). A `null` value removes the section.
+- **Sections**: `workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, or `devices.<type>`.
+
+### Panels
+
+The `panels` value is `{"schema": 2, "items": [...]}`, with at most 64 rows and 128 KiB in total. Each row has a unique `id` (1 to 64 lowercase letters, digits and hyphens) and a `driver`, `builtin` or `orbit`. Optional `name`, `icon`, `enabled`, `needsProject`, `order` and `settings` keep their types, and fields Conn adds beyond these round-trip as sent.
+
+A `builtin` row names one of Conn's own panels and carries no `url`, `previewUrl`, `orbitProject`, `environmentId`, `tools` or `dev`.
+
+A row with `driver: "orbit"` is a web panel registered with Orbit:
+
+| Field | Rule |
+| --- | --- |
+| `name` | Required. |
+| `orbitProject` | Required. The slug of an existing Project. |
+| `url`, `previewUrl` | Absolute HTTP or HTTPS addresses without credentials. At least one of `url`, `previewUrl` and `dev` is required. |
+| `environmentId` | Optional. A Conn environment the caller may see. |
+| `tools` | Optional. At most 32 tools, each with a unique `name`, an optional `description` up to 500 characters, and an optional `inputSchema`. |
+| `dev` | Optional. The panel's live-edit copy: `node` (an existing node), `path` (an absolute path) and `url` are all required when `dev` is present. |
+
+`dev.url` is either:
+
+- an HTTP loopback address, `localhost`, `127.0.0.1` or `[::1]`, with an explicit port from 1 to 65535, such as `http://127.0.0.1:5173/`; or
+- an HTTPS address with a valid host, an optional port from 1 to 65535 and no credentials, such as a development Instance's `https://<instance>.orbit.test/__orbit/vite/`.
+
+Any other `dev.url` is refused: plain HTTP to a host other than loopback, credentials in the address, a malformed host, or an invalid port. Conn Desktop gives a panel its bridge only at `url` and `dev.url`. The Gateway does not check that an HTTPS `dev.url` belongs to an Instance of `orbitProject`; Conn Desktop will (see [ADR 0280](/decisions/0280-allow-an-https-panel-dev-url)).
+
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)). A node that is not a Gateway admin may patch only the profile it is bound to.
 - **Extension switch**: Requires the `conn` extension to be enabled (`409 extension.disabled` when off).
-- **Per-section version check**: If any patched section's `expected_version` does not match the current stored version, the transaction aborts with HTTP `409` (`conn.settings_version_conflict`).
-- **Validation and redaction**: Attached threads are validated against `conn_environments`, and patch payloads are redacted in Activity records.
-- **Live event**: After the transaction commits, publishes a redacted profile-change event to the JetStream `EVENTS` stream for that profile.
+- **Per-section version check**: If any patched section's `version` does not match the current stored version, nothing is written and the request fails with HTTP `409` (`conn.settings_version_conflict`), naming the current versions.
+- **Validation**: Every section is validated before anything is written. Project, node and Conn environment references must exist, and new `attachedThreads` entries must be on Conn Servers the caller may see.
+- **Redaction**: Patch payloads are redacted in Activity records.
+- **Live event**: After the transaction commits, publishes a `conn.profile.updated` event with the profile ID and version, without settings, to the JetStream `EVENTS` stream for that profile.
+- **Answer**: `200 OK` with the caller's view of the settings, as [`conn:profile:settings:show`](/api/conn/profile-settings-show) returns it.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `conn-profile-settings-patch` when `conn` is enabled.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, missing Gateway access, or a profile the node is not bound to. |
 | `404` | `not_found` | Profile not found. |
 | `409` | `extension.disabled` or `conn.settings_version_conflict` | The `conn` extension switch is off, or a section version conflicted with a concurrent update. |
-| `422` | `validation.failed` | Invalid section name, payload, or unknown `conn_environments` reference. |
+| `422` | `validation.failed` | Invalid section name or payload, such as a panel row that breaks a rule above, or an unknown Project, node or Conn environment reference. |

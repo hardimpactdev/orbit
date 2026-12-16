@@ -45,6 +45,7 @@ These proposed architecture decisions are being built. Once built, each decision
 
 - [ADR 0278: Gate task delivery with review and delivery receipts](/decisions/0278-gate-task-delivery-with-review-and-delivery-receipts) — JSON delivery and review receipts inside `.git`, relayed by `orbit-agent` over NATS, gating checks, publication, and Orbit GitHub App task PR merges.
 - [ADR 0279: Drive tasks from Conn Server events](/decisions/0279-drive-tasks-from-conn-server-events) — `orbit-agent` relays Conn Server attention events over NATS, the Gateway decides each next step, agent turns stay Conn's own work rather than Operations, and `task:turn` is a plain request.
+- [ADR 0280: Allow an HTTPS panel dev.url](/decisions/0280-allow-an-https-panel-dev-url) — an `orbit` panel row in a Conn profile may name its live-edit copy at an HTTPS address without credentials; Conn Desktop, not the Gateway, will check that the address belongs to the row's Project.
 
 ## Tracking in-progress decisions
 
