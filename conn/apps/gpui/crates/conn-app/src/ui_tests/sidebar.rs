@@ -1553,7 +1553,7 @@ fn background_working_parent_with_known_child_and_own_run_precedence(cx: &mut Te
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 
     // Normal working parent with known native child (never focused).
-    let mut shell = minimal_native_sidebar_shell(true, true);
+    let shell = minimal_native_sidebar_shell(true, true);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.use_engine_for_test(&dir.path().join("threads.sqlite3"), cx);

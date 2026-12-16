@@ -937,16 +937,15 @@ async fn wait_for_depth(engine: &Engine, thread: &str, want: usize) -> db::Depth
         let depth = db::depth(&engine.pool, "env", thread, want)
             .await
             .unwrap_or_else(|e| panic!("depth for {thread}: {e}"));
-        if !active
-            && let Some(depth) = depth
-            && depth.turns >= want
-        {
-            return depth;
+        match depth {
+            Some(ready) if !active && ready.turns >= want => return ready,
+            other => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {thread} to reach {want} turns (active={active}, depth={other:?})"
+                );
+            }
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {thread} to reach {want} turns (active={active}, depth={depth:?})"
-        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
