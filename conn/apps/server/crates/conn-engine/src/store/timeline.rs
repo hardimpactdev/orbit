@@ -226,23 +226,7 @@ impl StoreRead<'_> {
         )?;
         let turn_items = history::window_turn_items(&control["thread"]["id"], &rows, dependencies);
         self.hydrate_control(thread_id, &mut control, &cohort, &turn_items)?;
-        let (message_ids, run_ids) = history::message_scope(&control, &turn_items);
-        let mut messages = self.query_json(
-            "SELECT body FROM entities WHERE thread_id=?1 AND kind='messages' AND id IN (
-                SELECT value FROM json_each(?2)
-                UNION ALL
-                SELECT id FROM history_rows INDEXED BY history_messages WHERE thread_id=?1 AND kind='messages'
-                  AND descriptor ->> '$.runId' IN (SELECT value FROM json_each(?3))
-                UNION ALL
-                SELECT id FROM history_rows INDEXED BY history_special_messages WHERE thread_id=?1 AND kind='messages'
-                  AND descriptor ->> '$.special'=1
-             ) ORDER BY first_seq",
-            params![
-                thread_id,
-                Value::from(message_ids).to_string(),
-                Value::from(run_ids).to_string()
-            ],
-        )?;
+        let mut messages = self.bounded_messages(thread_id, &timeline, &control, &turn_items)?;
         sort_messages_by_turn_items(&mut messages, &turn_items);
         let latest_local_turn_ordinal = self
             .conn
@@ -259,6 +243,115 @@ impl StoreRead<'_> {
             has_more_history: window.has_more_history,
             latest_local_turn_ordinal,
         }))
+    }
+
+    /// Select and hydrate canonical messages for a bounded snapshot using compact descriptors
+    /// first, trimming older finalized duplicates only when their visible turn item is
+    /// recoverable through `/history`.
+    fn bounded_messages(
+        &self,
+        thread_id: &str,
+        timeline: &Timeline,
+        control: &Value,
+        turn_items: &[Value],
+    ) -> StoreResult<Vec<Value>> {
+        let (message_ids, run_ids) = history::message_scope(control, turn_items);
+        let required: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
+        let queued_runs = history::queued_run_ids(control);
+
+        let run_messages: Vec<history::MessageDescriptor> = if run_ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, descriptor FROM history_rows INDEXED BY history_messages
+                     WHERE thread_id = ?1 AND kind = 'messages'
+                       AND descriptor ->> '$.runId' IN (SELECT value FROM json_each(?2))
+                     ORDER BY first_seq",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(
+                    params![thread_id, Value::from(run_ids).to_string()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, raw) = row.map_err(err)?;
+                let descriptor = parse(raw)?;
+                let streaming_val = descriptor.get("streaming");
+                out.push(history::MessageDescriptor {
+                    id,
+                    run_id: descriptor["runId"].as_str().map(str::to_owned),
+                    streaming: streaming_val.and_then(Value::as_i64) == Some(1)
+                        || streaming_val.and_then(Value::as_bool) == Some(true),
+                    known_finalized: streaming_val.is_some(),
+                    special: descriptor["special"].as_i64() == Some(1)
+                        || descriptor["special"].as_bool() == Some(true),
+                    bytes: descriptor["bytes"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(0),
+                });
+            }
+            out
+        };
+
+        let selected_run_ids = if history::run_messages_fit(&run_messages, &required, &queued_runs)
+        {
+            run_messages.into_iter().map(|m| m.id).collect()
+        } else {
+            let candidate_ids =
+                history::trimmable_candidate_ids(&run_messages, &required, &queued_runs);
+            let recoverable: HashSet<String> = if candidate_ids.is_empty() {
+                HashSet::new()
+            } else {
+                let local = timeline.0.last();
+                self.query_json(
+                    "SELECT descriptor FROM history_rows INDEXED BY history_turn_item_messages
+                     WHERE thread_id = ?1 AND kind = 'turnItems'
+                       AND descriptor ->> '$.type' IN ('user_message', 'assistant_message')
+                       AND descriptor ->> '$.messageId' IS NOT NULL
+                       AND descriptor ->> '$.messageId' IN (SELECT value FROM json_each(?2))",
+                    params![thread_id, json!(candidate_ids).to_string()],
+                )?
+                .into_iter()
+                .filter(|item| {
+                    !matches!(
+                        item["status"].as_str(),
+                        Some("pending" | "running" | "waiting")
+                    ) && local.is_some_and(|segment| segment.shows(item))
+                })
+                .filter_map(|item| item["messageId"].as_str().map(str::to_owned))
+                .collect()
+            };
+            history::select_bounded_run_messages(
+                &run_messages,
+                &required,
+                &queued_runs,
+                &recoverable,
+            )
+        };
+        drop(required);
+
+        let mut hydrate_ids = Vec::with_capacity(message_ids.len() + selected_run_ids.len());
+        let mut seen = HashSet::new();
+        for id in message_ids.into_iter().chain(selected_run_ids) {
+            if seen.insert(id.clone()) {
+                hydrate_ids.push(id);
+            }
+        }
+        self.query_json(
+            "SELECT body FROM entities WHERE thread_id=?1 AND kind='messages' AND id IN (
+                SELECT value FROM json_each(?2)
+                UNION ALL
+                SELECT id FROM history_rows INDEXED BY history_special_messages WHERE thread_id=?1 AND kind='messages'
+                  AND descriptor ->> '$.special'=1
+             ) ORDER BY first_seq",
+            params![thread_id, Value::from(hydrate_ids).to_string()],
+        )
     }
 
     /// Load the live records, the runs represented in this window and their dependencies.

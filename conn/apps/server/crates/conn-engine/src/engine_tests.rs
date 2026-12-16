@@ -13,6 +13,9 @@ use tokio::time::timeout;
 use crate::fake::FakeProvider;
 use crate::{Engine, EngineConfig, EngineError, ProjectConfig, SqliteEngine, Subscription};
 
+#[path = "engine_tests/bounded_snapshots.rs"]
+mod bounded_snapshots;
+
 #[path = "engine_tests/claude_control.rs"]
 mod claude_control;
 

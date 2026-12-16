@@ -612,6 +612,25 @@ pub(crate) fn cohort_runs(control: &Value, rows: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// Maximum latest/live-run messages retained in a bounded snapshot before trimming older
+/// finalized duplicates whose visible turn items are recoverable via `/history`.
+pub(crate) const MAX_RETAINED_RUN_MESSAGES: usize = PAGE_POLICY.max_items;
+/// Maximum encoded bytes of latest/live-run messages retained before trimming older finalized
+/// recoverable duplicates, leaving headroom inside `PAGE_POLICY.max_encoded_bytes`.
+pub(crate) const MAX_RETAINED_RUN_MESSAGE_BYTES: usize = PAGE_POLICY.max_encoded_bytes / 4;
+
+/// Compact message descriptor read from `history_rows` before hydrating message bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MessageDescriptor {
+    pub(crate) id: String,
+    pub(crate) run_id: Option<String>,
+    pub(crate) streaming: bool,
+    /// `false` when a descriptor predates the streaming-flag migration, so we retain it.
+    pub(crate) known_finalized: bool,
+    pub(crate) special: bool,
+    pub(crate) bytes: usize,
+}
+
 /// The message ids and run ids whose messages a bounded projection keeps
 /// (`messagesForBoundedProjection`), for the store to read.
 pub(crate) fn message_scope(control: &Value, turn_items: &[Value]) -> (Vec<String>, Vec<String>) {
@@ -640,6 +659,102 @@ pub(crate) fn message_scope(control: &Value, turn_items: &[Value]) -> (Vec<Strin
         }
     }
     (message_ids, run_ids)
+}
+
+/// Queued run ids from `control["runs"]`: their messages are always preserved in bounded snapshots.
+pub(crate) fn queued_run_ids(control: &Value) -> HashSet<String> {
+    array(&control["runs"])
+        .iter()
+        .filter(|run| run["status"] == "queued")
+        .filter_map(|run| run["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn is_required_run_message(
+    message: &MessageDescriptor,
+    required_ids: &HashSet<&str>,
+    queued_runs: &HashSet<String>,
+) -> bool {
+    required_ids.contains(message.id.as_str())
+        || message.special
+        || message.streaming
+        || !message.known_finalized
+        || message
+            .run_id
+            .as_deref()
+            .is_some_and(|run| queued_runs.contains(run))
+}
+
+/// Whether all latest/live-run messages fit without trimming older finalized duplicates.
+pub(crate) fn run_messages_fit(
+    run_messages: &[MessageDescriptor],
+    required_ids: &HashSet<&str>,
+    queued_runs: &HashSet<String>,
+) -> bool {
+    let has_candidate = run_messages
+        .iter()
+        .any(|message| !is_required_run_message(message, required_ids, queued_runs));
+    if !has_candidate {
+        return true;
+    }
+    let total_bytes = run_messages
+        .iter()
+        .fold(0_usize, |acc, message| acc.saturating_add(message.bytes));
+    run_messages.len() <= MAX_RETAINED_RUN_MESSAGES && total_bytes <= MAX_RETAINED_RUN_MESSAGE_BYTES
+}
+
+/// Candidate message ids that may be trimmed if they have a recoverable visible turn item.
+pub(crate) fn trimmable_candidate_ids<'a>(
+    run_messages: &'a [MessageDescriptor],
+    required_ids: &HashSet<&str>,
+    queued_runs: &HashSet<String>,
+) -> Vec<&'a str> {
+    run_messages
+        .iter()
+        .filter(|message| !is_required_run_message(message, required_ids, queued_runs))
+        .map(|message| message.id.as_str())
+        .collect()
+}
+
+/// Select the bounded set of latest/live-run message ids to hydrate: always keeps required
+/// window/dependency/user/queued/streaming/special/message-only ids, then keeps newest older
+/// finalized recoverable duplicates only while both count and byte budgets fit.
+pub(crate) fn select_bounded_run_messages(
+    run_messages: &[MessageDescriptor],
+    required_ids: &HashSet<&str>,
+    queued_runs: &HashSet<String>,
+    recoverable: &HashSet<String>,
+) -> Vec<String> {
+    let mut keep_ids: HashSet<&str> = HashSet::new();
+    let mut kept_count = 0_usize;
+    let mut kept_bytes = 0_usize;
+    for message in run_messages {
+        if (is_required_run_message(message, required_ids, queued_runs)
+            || !recoverable.contains(&message.id))
+            && keep_ids.insert(message.id.as_str())
+        {
+            kept_count += 1;
+            kept_bytes = kept_bytes.saturating_add(message.bytes);
+        }
+    }
+    for message in run_messages.iter().rev() {
+        if keep_ids.contains(message.id.as_str()) {
+            continue;
+        }
+        if kept_count >= MAX_RETAINED_RUN_MESSAGES
+            || kept_bytes.saturating_add(message.bytes) > MAX_RETAINED_RUN_MESSAGE_BYTES
+        {
+            break;
+        }
+        keep_ids.insert(message.id.as_str());
+        kept_count += 1;
+        kept_bytes = kept_bytes.saturating_add(message.bytes);
+    }
+    run_messages
+        .iter()
+        .filter(|message| keep_ids.contains(message.id.as_str()))
+        .map(|message| message.id.clone())
+        .collect()
 }
 
 /// The local turn items a window shows, then its dependencies outside the window, once each.
@@ -943,5 +1058,125 @@ mod tests {
         let (messages, runs) = message_scope(&control, &items);
         assert_eq!(messages, ["m15", "r15", "m15"]);
         assert_eq!(runs, ["run:t1:15"]);
+    }
+
+    fn finalized_desc(id: &str, run_id: &str, bytes: usize) -> MessageDescriptor {
+        MessageDescriptor {
+            id: id.to_owned(),
+            run_id: Some(run_id.to_owned()),
+            streaming: false,
+            known_finalized: true,
+            special: false,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn ordinary_run_messages_fit_without_trimming() {
+        let run_messages: Vec<MessageDescriptor> = (0..20)
+            .map(|n| finalized_desc(&format!("m{n}"), "r1", 500))
+            .collect();
+        let required: HashSet<&str> = ["m0", "m19"].into();
+        let queued: HashSet<String> = HashSet::new();
+        assert!(
+            run_messages_fit(&run_messages, &required, &queued),
+            "20 small messages fit inside the bounded retention budget"
+        );
+    }
+
+    #[test]
+    fn single_run_5k_messages_trims_only_older_finalized_recoverable_duplicates() {
+        let mut run_messages: Vec<MessageDescriptor> = (0..5_000)
+            .map(|n| finalized_desc(&format!("m{n:04}"), "r1", 645))
+            .collect();
+        // Add special, streaming, queued, unmigrated and message-only entries outside the window.
+        run_messages.push(MessageDescriptor {
+            streaming: true,
+            ..finalized_desc("m-stream", "r1", 645)
+        });
+        run_messages.push(MessageDescriptor {
+            special: true,
+            ..finalized_desc("m-special", "r1", 645)
+        });
+        run_messages.push(MessageDescriptor {
+            known_finalized: false,
+            ..finalized_desc("m-unmigrated", "r1", 645)
+        });
+        run_messages.push(finalized_desc("m-only", "r1", 645));
+        run_messages.push(finalized_desc("m-queued", "r-queued", 645));
+
+        let mut required_owned: Vec<String> = vec!["m0000".to_owned()];
+        required_owned.extend((4_925..5_000).map(|n| format!("m{n:04}")));
+        let required: HashSet<&str> = required_owned.iter().map(String::as_str).collect();
+        let queued: HashSet<String> = ["r-queued".to_owned()].into();
+        assert!(
+            !run_messages_fit(&run_messages, &required, &queued),
+            "5k single-run messages exceed retention budget"
+        );
+
+        // Mark all m0001..m4924 as recoverable; leave m-only unrecoverable (message-only state).
+        let recoverable: HashSet<String> = (1..4_925).map(|n| format!("m{n:04}")).collect();
+        let kept = select_bounded_run_messages(&run_messages, &required, &queued, &recoverable);
+        let kept_set: HashSet<&str> = kept.iter().map(String::as_str).collect();
+
+        assert!(kept_set.contains("m0000"), "latest/live userMessageId kept");
+        for n in 4_925..5_000 {
+            assert!(
+                kept_set.contains(format!("m{n:04}").as_str()),
+                "window canonical id m{n:04} kept"
+            );
+        }
+        for special_id in [
+            "m-stream",
+            "m-special",
+            "m-unmigrated",
+            "m-only",
+            "m-queued",
+        ] {
+            assert!(
+                kept_set.contains(special_id),
+                "preserved non-duplicate {special_id}"
+            );
+        }
+        for n in 1..4_925 {
+            assert!(
+                !kept_set.contains(format!("m{n:04}").as_str()),
+                "older finalized recoverable duplicate m{n:04} trimmed"
+            );
+        }
+        assert_eq!(kept.len(), 76 + 5);
+    }
+
+    #[test]
+    fn byte_budget_caps_older_finalized_duplicates_even_under_item_limit() {
+        let run_messages: Vec<MessageDescriptor> = (0..40)
+            .map(|n| finalized_desc(&format!("m{n:02}"), "r1", 20_000))
+            .collect();
+        let required: HashSet<&str> = ["m00", "m39"].into();
+        let queued: HashSet<String> = HashSet::new();
+        assert!(
+            !run_messages_fit(&run_messages, &required, &queued),
+            "40 x 20 KB exceeds MAX_RETAINED_RUN_MESSAGE_BYTES"
+        );
+        let recoverable: HashSet<String> = (1..39).map(|n| format!("m{n:02}")).collect();
+        let kept = select_bounded_run_messages(&run_messages, &required, &queued, &recoverable);
+        assert!(
+            kept.len() * 20_000 <= MAX_RETAINED_RUN_MESSAGE_BYTES,
+            "retained bytes stay within budget: {} messages",
+            kept.len()
+        );
+        assert!(kept.contains(&"m00".to_owned()), "user message kept");
+        assert!(
+            kept.contains(&"m39".to_owned()),
+            "newest window message kept"
+        );
+        assert!(
+            kept.contains(&"m38".to_owned()),
+            "newest older duplicates kept first"
+        );
+        assert!(
+            !kept.contains(&"m01".to_owned()),
+            "oldest duplicates trimmed first"
+        );
     }
 }
