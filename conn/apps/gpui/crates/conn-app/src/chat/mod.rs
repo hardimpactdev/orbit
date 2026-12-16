@@ -426,6 +426,17 @@ pub(crate) struct ChatView {
     /// Optimistic user bubbles for newly sent messages on an idle connected thread so Send feels
     /// instant before the server echoes `turn-item:{messageId}`.
     optimistic_sends: Vec<conn_state::TimelineEntry>,
+    /// Optimistic entry ids already scrolled into view for this thread so returning from older
+    /// history does not re-trigger `scroll_to_end()`.
+    seen_optimistic_ids: HashSet<String>,
+    /// True once the user explicitly scrolled up or jumped away from the live tail; prevents
+    /// `gpui-pre`'s `FollowMode::Tail` from auto-re-engaging on short tails or layout passes.
+    scroll_pinned_away: bool,
+    /// Direction of the most recent scroll wheel gesture (`true` = upward / toward older items).
+    last_scroll_up: bool,
+    /// Last `logical_scroll_top` observed before mouse interactions, to detect scrollbar track
+    /// clicks that bypass `ListState`'s wheel handler.
+    last_observed_scroll_top: gpui_kit::ListOffset,
     composer: Entity<Composer>,
     _input_sub: Subscription,
     /// Live connection for card actions (answers, secrets, omitted tool output).
@@ -597,6 +608,15 @@ impl ChatView {
             // GPUI holds the list borrow while dispatching scroll callbacks; notify after.
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |view, cx| {
+                    if view.last_scroll_up
+                        && view.has_thread
+                        && view.draft.is_none()
+                        && (view.has_more_history
+                            || view.list_state.is_scrolled_to_end() != Some(true))
+                    {
+                        view.scroll_pinned_away = true;
+                        view.list_state.set_follow_mode(FollowMode::Normal);
+                    }
                     view.timeline_scrolled(cx);
                     cx.notify();
                 });
@@ -766,6 +786,10 @@ impl ChatView {
             queue: queue_tray::QueueState::new(),
             pending_sends: Vec::new(),
             optimistic_sends: Vec::new(),
+            seen_optimistic_ids: HashSet::new(),
+            scroll_pinned_away: false,
+            last_scroll_up: false,
+            last_observed_scroll_top: gpui_kit::ListOffset::default(),
             composer,
             _input_sub: input_sub,
             connection,
@@ -1009,6 +1033,11 @@ impl ChatView {
         }
         self.composer
             .update(cx, |c, cx| c.set_draft_mode(is_draft, launching, cx));
+    }
+
+    /// True if `entry_id` is currently rendered as an optimistic send bubble.
+    pub(crate) fn has_optimistic_entry(&self, entry_id: &str) -> bool {
+        self.optimistic_sends.iter().any(|e| e.id() == entry_id)
     }
 
     /// Shows `rows` as the messages on their way to the server.
@@ -1284,6 +1313,19 @@ impl ChatView {
                         });
                     },
                 );
+                let wheels = view.clone();
+                window.on_mouse_event(move |event: &gpui_kit::ScrollEvent, phase, _, cx| {
+                    if phase != gpui_kit::DispatchPhase::Capture {
+                        return;
+                    }
+                    let dy = event.delta.pixel_delta(px(20.0)).y;
+                    if dy == px(0.0) {
+                        return;
+                    }
+                    let _ = wheels.update(cx, |view, _| {
+                        view.last_scroll_up = dy > px(0.0);
+                    });
+                });
                 let ups = view;
                 window.on_mouse_event(move |event: &gpui_kit::MouseUpEvent, phase, _, cx| {
                     if phase != gpui_kit::DispatchPhase::Capture
@@ -1292,10 +1334,24 @@ impl ChatView {
                         return;
                     }
                     let _ = ups.update(cx, |view, cx| {
-                        // Scrollbar changes bypass the wheel callback. Page once on release.
-                        if view.list_state.is_scrollbar_dragging() {
+                        // Scrollbar drags and track clicks bypass the wheel callback.
+                        let current_top = view.list_state.logical_scroll_top();
+                        let moved = current_top != view.last_observed_scroll_top;
+                        if view.list_state.is_scrollbar_dragging() || moved {
+                            if current_top.item_ix < view.last_observed_scroll_top.item_ix
+                                || (current_top.item_ix == view.last_observed_scroll_top.item_ix
+                                    && current_top.offset_in_item
+                                        < view.last_observed_scroll_top.offset_in_item)
+                            {
+                                view.last_scroll_up = true;
+                                view.scroll_pinned_away = true;
+                                view.list_state.set_follow_mode(FollowMode::Normal);
+                            } else if moved {
+                                view.last_scroll_up = false;
+                            }
                             view.timeline_scrolled(cx);
                         }
+                        view.last_observed_scroll_top = view.list_state.logical_scroll_top();
                         view.stop_selection_autoscroll();
                     });
                 });

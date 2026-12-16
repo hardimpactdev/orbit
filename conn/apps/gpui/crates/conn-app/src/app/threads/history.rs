@@ -187,7 +187,7 @@ impl ConnApp {
             if let Some(position) = position.as_ref()
                 && !self
                     .selected_timeline()
-                    .is_some_and(|t| t.entries.iter().any(|e| e.id() == position.item))
+                    .is_some_and(|t| self.entry_is_displayed(t, &position.item, cx))
             {
                 self.threads.history.destination = Some(Read::Return(position.clone()));
             } else {
@@ -196,8 +196,29 @@ impl ConnApp {
         }
     }
 
+    fn entry_is_displayed(
+        &self,
+        state: &conn_state::ThreadState,
+        item_id: &str,
+        cx: &gpui_kit::App,
+    ) -> bool {
+        state.entries.iter().any(|e| e.id() == item_id)
+            || state.live_preview(item_id).is_some()
+            || self.chat.read(cx).has_optimistic_entry(item_id)
+    }
+
     fn pin_history(&mut self, (env, id): &Key, position: Option<&ReadingPosition>) {
-        let item = position.map(|pos| pos.item.as_str());
+        // Ephemeral overlays (live previews / optimistic sends) are not in durable `entries`;
+        // pin the last durable entry instead so `bound_live` still respects the reader's anchor.
+        let durable_item: Option<String> = position.and_then(|pos| {
+            let state = self.thread(id)?;
+            if state.entries.iter().any(|e| e.id() == pos.item) {
+                Some(pos.item.clone())
+            } else {
+                state.entries.last().map(|e| e.id().to_owned())
+            }
+        });
+        let item = durable_item.as_deref();
         if let Some(slot) = self.threads.engines.get_mut(env) {
             slot.engine.set_history_anchor(id, item);
         } else if let Some(state) = self.threads.local.get_mut(id) {
@@ -312,7 +333,7 @@ impl ConnApp {
             return;
         }
         if let Some(item) = read.target()
-            && state.entries.iter().any(|e| e.id() == item)
+            && self.entry_is_displayed(state, item, cx)
         {
             self.chat.update(cx, |chat, cx| {
                 if let Read::Return(position) = &read {
@@ -406,12 +427,12 @@ impl ConnApp {
             // Invalid or deleted anchors resolve to a bounded tail. Never retry them in a loop.
             let present = read.target().is_some_and(|item| {
                 self.selected_timeline()
-                    .is_some_and(|t| t.entries.iter().any(|e| e.id() == item))
+                    .is_some_and(|t| self.entry_is_displayed(t, item, cx))
             });
             self.threads.history.destination = Some(if present { read } else { Read::Latest });
         } else if let Some(position) = self.chat.read(cx).reading_position()
             && state.is_some_and(|s| {
-                !s.has_newer_history && !s.entries.iter().any(|e| e.id() == position.item)
+                !s.has_newer_history && !self.entry_is_displayed(s, &position.item, cx)
             })
         {
             // An invalidated edge was replaced by the live page.
