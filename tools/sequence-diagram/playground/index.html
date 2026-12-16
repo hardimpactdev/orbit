@@ -443,6 +443,349 @@
       flex: 1;
       padding: 10px;
     }
+
+    /* Sequence vs Flowchart family comparison (1:1 scale) */
+    .family-compare-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    @media (max-width: 960px) {
+      .family-compare-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .diagram-stage.scale-1x {
+      overflow-x: auto;
+      padding: 16px;
+    }
+
+    .diagram-stage.scale-1x .flow {
+      max-width: none;
+      width: max-content;
+      margin: 0 auto;
+    }
+
+    .diagram-stage.scale-1x .flow svg {
+      width: var(--svg-w);
+      height: var(--svg-h);
+      max-width: none;
+      margin: 0;
+      display: block;
+    }
+
+    .subhead {
+      margin: 26px 0 10px;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .subhead h3 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .subhead p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    /* 2x element close-ups */
+    .closeup-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 14px;
+    }
+
+    @media (max-width: 520px) {
+      .closeup-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .closeup-card {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--surface);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .closeup-head {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .closeup-head h4 {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 700;
+    }
+
+    .closeup-head p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .closeup-pair {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      flex: 1;
+    }
+
+    @media (max-width: 640px) {
+      .closeup-pair {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .closeup-pane {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .closeup-pane + .closeup-pane {
+      border-left: 1px solid var(--line);
+    }
+
+    @media (max-width: 640px) {
+      .closeup-pane + .closeup-pane {
+        border-left: 0;
+        border-top: 1px solid var(--line);
+      }
+    }
+
+    .closeup-pane-label {
+      padding: 5px 10px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+    }
+
+    .closeup-stage {
+      flex: 1;
+      padding: 12px;
+      overflow-x: auto;
+      background: var(--bg-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+    }
+
+    .closeup-stage.transparent-demo {
+      background: var(--surface);
+    }
+
+    .closeup-stage .flow {
+      margin: 0 auto;
+    }
+
+    /* 8-tone swatches */
+    .swatch-grid {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    @media (max-width: 1120px) {
+      .swatch-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 560px) {
+      .swatch-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .swatch-card {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+
+    .swatch-bar {
+      height: 28px;
+    }
+
+    .swatch-meta {
+      padding: 8px 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .swatch-name {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .swatch-hexes {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--ink-muted);
+      line-height: 1.35;
+    }
+
+    .swatch-previews {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 2px;
+    }
+
+    .swatch-pill-seq,
+    .swatch-pill-fc {
+      display: inline-flex;
+      align-items: center;
+      height: 20px;
+      padding: 0 7px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1;
+    }
+
+    .swatch-pill-seq {
+      background: var(--canvas);
+    }
+
+    /* Match table */
+    .match-summary {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    .match-summary code {
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+
+    .match-table-wrap {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--surface);
+      overflow-x: auto;
+    }
+
+    .match-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+
+    .match-table th {
+      text-align: left;
+      padding: 9px 12px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+      background: var(--bg-subtle);
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+    }
+
+    .match-table td {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+
+    .match-table tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .match-group-row td {
+      padding: 6px 12px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-muted);
+      background: var(--bg-subtle);
+    }
+
+    .match-prop {
+      font-weight: 600;
+      white-space: nowrap;
+      color: var(--ink);
+    }
+
+    .match-val {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink);
+      word-break: break-word;
+    }
+
+    .match-note {
+      color: var(--ink-muted);
+      font-size: 12px;
+      min-width: 220px;
+    }
+
+    .match-dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      margin-right: 6px;
+      vertical-align: -1px;
+      border: 1px solid color-mix(in srgb, var(--ink) 20%, transparent);
+    }
+
+    .status-badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .status-badge.aligned {
+      background: color-mix(in srgb, var(--ok) 15%, transparent);
+      color: var(--ok);
+    }
+
+    .status-badge.differs {
+      background: color-mix(in srgb, #9a6700 16%, transparent);
+      color: #9a6700;
+    }
+
+    html.dark .status-badge.differs {
+      background: color-mix(in srgb, #d29922 18%, transparent);
+      color: #d29922;
+    }
   </style>
 </head>
 <body>
@@ -511,6 +854,52 @@
   </header>
 
   <main>
+    <section id="family-compare-section">
+      <div class="section-head">
+        <div>
+          <h2>Sequence diagram and flowchart side by side</h2>
+          <p>Both charts are drawn at 1:1 scale (1 SVG unit = 1 CSS pixel) so typography, stroke widths, radii, arrows, and tones compare directly. Scroll inside a column when a chart is wider.</p>
+        </div>
+      </div>
+
+      <div class="family-compare-grid">
+        <div class="compare-card">
+          <div class="card-header">
+            <div>
+              <h3>Sequence diagram (reference)</h3>
+              <p class="desc"><code>docs/flows/tool/install.mmd</code> rendered unmodified by <code>renderSequenceDiagramSvg</code> and <code>flow.css</code>.</p>
+            </div>
+            <span class="card-tag" id="seq-compare-meta">Loading…</span>
+          </div>
+          <div class="diagram-stage scale-1x" id="seq-compare-stage"></div>
+        </div>
+
+        <div class="compare-card">
+          <div class="card-header">
+            <div>
+              <h3>Flowchart (Nick’s chart)</h3>
+              <p class="desc">Rendered by <code>renderFlowchartSvg</code> with the active style switches above.</p>
+            </div>
+            <span class="card-tag" id="fc-compare-meta">Loading…</span>
+          </div>
+          <div class="diagram-stage scale-1x" id="fc-compare-stage"></div>
+        </div>
+      </div>
+
+      <div class="subhead">
+        <h3>Element close-ups (2× zoom)</h3>
+        <p>Matching primitives from both renderers enlarged 2×, plus the eight shared Orbit tones.</p>
+      </div>
+      <div class="closeup-grid" id="closeup-grid"></div>
+      <div id="swatch-strip"></div>
+
+      <div class="subhead">
+        <h3>Style match table</h3>
+        <p>Live computed values and SVG geometry comparing the sequence reference against the flowchart renderer.</p>
+      </div>
+      <div id="match-table-container"></div>
+    </section>
+
     <section id="compare-section">
       <div class="section-head">
         <div>

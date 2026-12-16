@@ -14,6 +14,7 @@ const BASE_PREFIX = '/__orbit/vite';
 
 const playgroundDir = fileURLToPath(new URL('./', import.meta.url));
 const srcDir = fileURLToPath(new URL('../src/', import.meta.url));
+const installFlowPath = fileURLToPath(new URL('../../../docs/flows/tool/install.mmd', import.meta.url));
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -23,6 +24,7 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.json': 'application/json; charset=utf-8',
+  '.mmd': 'text/plain; charset=utf-8',
 };
 
 const clients = new Set();
@@ -110,7 +112,9 @@ const server = createServer((req, res) => {
   }
 
   let filePath = null;
-  if (pathname.startsWith('/src/')) {
+  if (pathname === '/flows/tool/install.mmd') {
+    filePath = installFlowPath;
+  } else if (pathname.startsWith('/src/')) {
     filePath = safePath(srcDir, pathname.slice('/src/'.length));
   } else {
     filePath = safePath(playgroundDir, pathname.slice(1));

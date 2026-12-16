@@ -4,7 +4,16 @@ import { test } from 'node:test';
 import { parseFlowchart } from '../src/flowchart-parser.ts';
 import { layoutFlowchart } from '../src/flowchart-layout.ts';
 import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
+import { renderSequenceDiagramSvg } from '../src/index.ts';
 import { NICKS_CHART, SAMPLES } from '../playground/samples.js';
+import {
+  CLOSEUP_DEFINITIONS,
+  INSTALL_SEQUENCE_URL,
+  ORBIT_TONES,
+  SEQUENCE_CLOSEUP_SOURCE,
+  renderFamilyComparison,
+  renderFamilyComparisonPair,
+} from '../playground/comparison.js';
 
 const ALL_DIRECTIONS = ['TD', 'TB', 'BT', 'LR', 'RL'];
 
@@ -501,4 +510,90 @@ test('refuses unsupported or malformed syntax with line-numbered plain-English e
   assert.throws(() => renderFlowchartSvg('flowchart TD\n  A e1@--> B'), /Line 2:.*Named edge IDs/i);
   assert.throws(() => renderFlowchartSvg('flowchart TD\n  A B'), /Line 2:/i);
   assert.throws(() => renderFlowchartSvg('flowchart TD'), /no nodes or subgraphs/i);
+});
+
+test('playground comparison sequence side is unmodified renderSequenceDiagramSvg output for docs/flows/tool/install.mmd', () => {
+  const installMmd = readFileSync(new URL('../../../docs/flows/tool/install.mmd', import.meta.url), 'utf8');
+  const expected = renderSequenceDiagramSvg(installMmd);
+
+  const pair = renderFamilyComparisonPair(installMmd, NICKS_CHART, undefined, {
+    renderSequenceDiagramSvg,
+    renderFlowchartSvg,
+  });
+
+  assert.equal(pair.sequence.svg, expected.svg);
+  assert.equal(pair.sequence.width, expected.width);
+  assert.equal(pair.sequence.height, expected.height);
+  assert.deepEqual(pair.sequence.steps, expected.steps);
+  assert.deepEqual(pair.sequence.lanes, expected.lanes);
+  assert.ok(pair.flowchart.svg.startsWith('<svg '));
+  assert.equal(INSTALL_SEQUENCE_URL, './flows/tool/install.mmd');
+
+  // Verify DOM mounting inserts the sequence SVG string verbatim and sets 1:1 dimensions on the wrapper.
+  const makeEl = () => {
+    const props = new Map();
+    const el = {
+      className: '',
+      innerHTML: '',
+      textContent: '',
+      children: [],
+      style: {
+        setProperty(k, v) {
+          props.set(k, v);
+        },
+        getPropertyValue(k) {
+          return props.get(k) || '';
+        },
+      },
+      replaceChildren(...nodes) {
+        this.children = [...nodes];
+      },
+      append(...nodes) {
+        this.children.push(...nodes);
+      },
+    };
+    return el;
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: () => makeEl() };
+  try {
+    const seqStage = makeEl();
+    const fcStage = makeEl();
+    const seqMeta = makeEl();
+    const fcMeta = makeEl();
+    const { seqWrap, fcWrap } = renderFamilyComparison({
+      seqStage,
+      fcStage,
+      seqMeta,
+      fcMeta,
+      sequenceSource: installMmd,
+      flowchartSource: NICKS_CHART,
+      flowchartOptions: undefined,
+      renderSequenceDiagramSvg,
+      renderFlowchartSvg,
+    });
+    assert.equal(seqWrap.innerHTML, expected.svg);
+    assert.equal(seqWrap.style.getPropertyValue('--svg-w'), `${expected.width}px`);
+    assert.equal(seqWrap.style.getPropertyValue('--svg-h'), `${expected.height}px`);
+    assert.equal(fcWrap.style.getPropertyValue('--svg-w'), `${pair.flowchart.width}px`);
+    assert.equal(fcWrap.style.getPropertyValue('--svg-h'), `${pair.flowchart.height}px`);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+
+  // Verify app.js imports renderSequenceDiagramSvg from the unmodified sequence entry point.
+  const appJs = readFileSync(new URL('../playground/app.js', import.meta.url), 'utf8');
+  assert.match(appJs, /import\s*\{\s*renderSequenceDiagramSvg\s*\}\s*from\s*'\.\/src\/index\.ts'/);
+
+  // Verify all element close-ups and 8 Orbit tones render cleanly.
+  assert.deepEqual(ORBIT_TONES, ['gray', 'blue', 'green', 'amber', 'purple', 'indigo', 'teal', 'red']);
+  const seqCloseup = renderSequenceDiagramSvg(SEQUENCE_CLOSEUP_SOURCE);
+  for (const def of CLOSEUP_DEFINITIONS) {
+    const [sx, sy, sw, sh] = def.seqViewBox;
+    assert.ok(sx >= 0 && sy >= 0 && sx + sw <= seqCloseup.width && sy + sh <= seqCloseup.height, `seq crop ${def.id} out of bounds`);
+    const fcCloseup = renderFlowchartSvg(def.fcSource);
+    const [fx, fy, fw, fh] = def.fcViewBox;
+    assert.ok(fx >= 0 && fy >= 0 && fx + fw <= fcCloseup.width && fy + fh <= fcCloseup.height, `fc crop ${def.id} out of bounds`);
+  }
 });

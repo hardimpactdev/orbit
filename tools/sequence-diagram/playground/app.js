@@ -1,5 +1,12 @@
+import { renderSequenceDiagramSvg } from './src/index.ts';
 import { renderFlowchartSvg } from './src/flowchart-renderer.ts';
 import { NICKS_CHART, SAMPLES } from './samples.js';
+import {
+  INSTALL_SEQUENCE_URL,
+  renderElementCloseups,
+  renderFamilyComparison,
+  renderMatchTable,
+} from './comparison.js';
 
 const DEFAULTS = {
   theme: 'light',
@@ -36,7 +43,7 @@ const COMPARE_OPTIONS = {
   ],
   nodeStyle: [
     { value: 'elevated', title: 'Soft shadow (Proposed default)', tag: 'Card elevation' },
-    { value: 'flat', title: 'Flat 1.5px border', tag: 'Minimal print / chat' },
+    { value: 'flat', title: 'Flat 1.25px border', tag: 'Minimal print / chat' },
   ],
 };
 
@@ -58,6 +65,8 @@ function loadState() {
 
 const state = loadState();
 let lastRenderedSvg = '';
+let installSequenceSource = null;
+let installSequenceError = null;
 
 function saveState() {
   try {
@@ -254,8 +263,80 @@ function renderGallery() {
   }
 }
 
+function renderFamilySection() {
+  const seqStage = document.getElementById('seq-compare-stage');
+  const fcStage = document.getElementById('fc-compare-stage');
+  const seqMeta = document.getElementById('seq-compare-meta');
+  const fcMeta = document.getElementById('fc-compare-meta');
+  const closeupGrid = document.getElementById('closeup-grid');
+  const swatchStrip = document.getElementById('swatch-strip');
+  const matchContainer = document.getElementById('match-table-container');
+  const opts = renderOptions();
+
+  fcStage.classList.toggle('transparent-demo', opts.canvasMode === 'transparent');
+
+  let familyRefs = { seqWrap: null, fcWrap: null };
+  if (installSequenceSource !== null) {
+    familyRefs = renderFamilyComparison({
+      seqStage,
+      fcStage,
+      seqMeta,
+      fcMeta,
+      sequenceSource: installSequenceSource,
+      flowchartSource: NICKS_CHART,
+      flowchartOptions: opts,
+      renderSequenceDiagramSvg,
+      renderFlowchartSvg,
+    });
+  } else if (installSequenceError) {
+    seqStage.replaceChildren();
+    const box = document.createElement('div');
+    box.className = 'error-box';
+    box.textContent = `Could not load ${INSTALL_SEQUENCE_URL}: ${installSequenceError}`;
+    seqStage.append(box);
+    seqMeta.textContent = 'Load error';
+    const fcRes = renderInto(fcStage, NICKS_CHART, opts);
+    if (fcRes.ok) {
+      const wrap = fcStage.querySelector('.flow');
+      if (wrap) {
+        wrap.style.setProperty('--svg-w', `${fcRes.res.width}px`);
+        wrap.style.setProperty('--svg-h', `${fcRes.res.height}px`);
+      }
+      familyRefs.fcWrap = wrap;
+      fcMeta.textContent = `${fcRes.res.width}×${fcRes.res.height} px · 1:1 · ${fcRes.res.nodeCount} nodes · ${fcRes.res.edgeCount} edges`;
+    }
+  }
+
+  const closeupRefs = renderElementCloseups(closeupGrid, swatchStrip, opts, {
+    renderSequenceDiagramSvg,
+    renderFlowchartSvg,
+  });
+  if (familyRefs.seqWrap && familyRefs.fcWrap) {
+    renderMatchTable(matchContainer, {
+      seqWrap: familyRefs.seqWrap,
+      fcWrap: familyRefs.fcWrap,
+      closeupRefs,
+      flowchartOptions: opts,
+    });
+  }
+}
+
+async function loadInstallSequence() {
+  try {
+    const resp = await fetch(INSTALL_SEQUENCE_URL, { cache: 'no-store' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    installSequenceSource = await resp.text();
+    installSequenceError = null;
+  } catch (err) {
+    installSequenceSource = null;
+    installSequenceError = err instanceof Error ? err.message : String(err);
+  }
+  renderFamilySection();
+}
+
 function renderAll() {
   syncControls();
+  renderFamilySection();
   renderComparison();
   renderEditor();
   renderGallery();
@@ -343,4 +424,5 @@ function initLiveReload() {
 
 initControls();
 renderAll();
+loadInstallSequence();
 initLiveReload();
