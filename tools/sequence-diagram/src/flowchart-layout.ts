@@ -12,6 +12,8 @@ const DUMMY_GAP = 22;
 const NODE_LINE_H = 17.5;
 const LABEL_LINE_H = 14.5;
 const TITLE_LINE_H = 21;
+const MAX_LAYOUT_RANKS = 300;
+const MAX_LAYOUT_DUMMY_NODES = 8000;
 
 export function measureTextWidth(text: string, fontSize: number, bold = false): number {
   let units = 0;
@@ -35,94 +37,138 @@ export function measureTextWidth(text: string, fontSize: number, bold = false): 
 }
 
 export function parseMarkdownSpans(text: string, baseBold = false): TextSpan[] {
+  const len = text.length;
+  const hasStar = text.indexOf('*') !== -1;
+  const hasUnder = text.indexOf('_') !== -1;
+  if (!hasStar && !hasUnder) {
+    return [{ text, bold: baseBold, italic: false }];
+  }
+
+  const isWordCharAt = (idx: number): boolean => {
+    if (idx < 0 || idx >= len) return false;
+    const c = text.charCodeAt(idx);
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+  };
+
+  // Pre-index candidate closing markers once so unclosed delimiters stay O(n).
+  const star1: number[] = [];
+  const star2: number[] = [];
+  const star3: number[] = [];
+  if (hasStar) {
+    for (let k = 0; k < len; k++) {
+      if (text.charCodeAt(k) === 42) {
+        star1.push(k);
+        if (k + 1 < len && text.charCodeAt(k + 1) === 42) {
+          star2.push(k);
+          if (k + 2 < len && text.charCodeAt(k + 2) === 42) {
+            star3.push(k);
+          }
+        }
+      }
+    }
+  }
+
+  const under1Close: number[] = [];
+  const under2Close: number[] = [];
+  if (hasUnder) {
+    for (let k = 0; k < len; k++) {
+      if (text.charCodeAt(k) === 95) {
+        if (k > 0 && text.charCodeAt(k - 1) !== 32 && !isWordCharAt(k + 1)) {
+          under1Close.push(k);
+        }
+        if (k + 1 < len && text.charCodeAt(k + 1) === 95 && !isWordCharAt(k + 2)) {
+          under2Close.push(k);
+        }
+      }
+    }
+  }
+
   const spans: TextSpan[] = [];
   let i = 0;
-  let plain = '';
+  let plainStart = 0;
+  let star1Ptr = 0;
+  let star2Ptr = 0;
+  let star3Ptr = 0;
+  let under1Ptr = 0;
+  let under2Ptr = 0;
 
-  const flushPlain = (): void => {
-    if (plain) {
-      spans.push({ text: plain, bold: baseBold, italic: false });
-      plain = '';
+  const flushPlain = (endIdx: number): void => {
+    if (endIdx > plainStart) {
+      spans.push({ text: text.slice(plainStart, endIdx), bold: baseBold, italic: false });
     }
   };
 
-  const isWordChar = (ch: string | undefined): boolean => Boolean(ch && /[A-Za-z0-9]/.test(ch));
-
-  while (i < text.length) {
-    // ***bold italic***
-    if (text.startsWith('***', i)) {
-      const end = text.indexOf('***', i + 3);
-      if (end > i + 3) {
-        flushPlain();
-        spans.push({ text: text.slice(i + 3, end), bold: true, italic: true });
-        i = end + 3;
-        continue;
-      }
-    }
-    // **bold**
-    if (text.startsWith('**', i)) {
-      const end = text.indexOf('**', i + 2);
-      if (end > i + 2) {
-        flushPlain();
-        spans.push({ text: text.slice(i + 2, end), bold: true, italic: false });
-        i = end + 2;
-        continue;
-      }
-    }
-    // __bold__ (only on non-intraword boundaries)
-    if (text.startsWith('__', i) && !isWordChar(text[i - 1])) {
-      let search = i + 2;
-      let end = -1;
-      while (search < text.length) {
-        const idx = text.indexOf('__', search);
-        if (idx === -1) break;
-        if (idx > i + 2 && !isWordChar(text[idx + 2])) {
-          end = idx;
-          break;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 42) {
+      // ***bold italic***
+      if (i + 2 < len && text.charCodeAt(i + 1) === 42 && text.charCodeAt(i + 2) === 42) {
+        while (star3Ptr < star3.length && star3[star3Ptr]! < i + 3) star3Ptr++;
+        const end = star3Ptr < star3.length ? star3[star3Ptr]! : -1;
+        if (end > i + 3) {
+          flushPlain(i);
+          spans.push({ text: text.slice(i + 3, end), bold: true, italic: true });
+          i = end + 3;
+          plainStart = i;
+          continue;
         }
-        search = idx + 2;
       }
-      if (end > i + 2) {
-        flushPlain();
-        spans.push({ text: text.slice(i + 2, end), bold: true, italic: false });
-        i = end + 2;
-        continue;
-      }
-    }
-    // *italic*
-    if (text[i] === '*' && text[i + 1] !== '*' && text[i + 1] !== ' ') {
-      const end = text.indexOf('*', i + 1);
-      if (end > i + 1 && text[end - 1] !== ' ') {
-        flushPlain();
-        spans.push({ text: text.slice(i + 1, end), bold: baseBold, italic: true });
-        i = end + 1;
-        continue;
-      }
-    }
-    // _italic_ (only on non-intraword boundaries so snake_case stays intact)
-    if (text[i] === '_' && text[i + 1] !== '_' && text[i + 1] !== ' ' && !isWordChar(text[i - 1])) {
-      let search = i + 1;
-      let end = -1;
-      while (search < text.length) {
-        const idx = text.indexOf('_', search);
-        if (idx === -1) break;
-        if (idx > i + 1 && text[idx - 1] !== ' ' && !isWordChar(text[idx + 1])) {
-          end = idx;
-          break;
+      // **bold**
+      if (i + 1 < len && text.charCodeAt(i + 1) === 42) {
+        while (star2Ptr < star2.length && star2[star2Ptr]! < i + 2) star2Ptr++;
+        const end = star2Ptr < star2.length ? star2[star2Ptr]! : -1;
+        if (end > i + 2) {
+          flushPlain(i);
+          spans.push({ text: text.slice(i + 2, end), bold: true, italic: false });
+          i = end + 2;
+          plainStart = i;
+          continue;
         }
-        search = idx + 1;
       }
-      if (end > i + 1) {
-        flushPlain();
-        spans.push({ text: text.slice(i + 1, end), bold: baseBold, italic: true });
-        i = end + 1;
-        continue;
+      // *italic*
+      if (text.charCodeAt(i + 1) !== 42 && text.charCodeAt(i + 1) !== 32) {
+        while (star1Ptr < star1.length && star1[star1Ptr]! < i + 1) star1Ptr++;
+        const end = star1Ptr < star1.length ? star1[star1Ptr]! : -1;
+        if (end > i + 1 && text.charCodeAt(end - 1) !== 32) {
+          flushPlain(i);
+          spans.push({ text: text.slice(i + 1, end), bold: baseBold, italic: true });
+          i = end + 1;
+          plainStart = i;
+          continue;
+        }
+      }
+    } else if (ch === 95 && !isWordCharAt(i - 1)) {
+      // __bold__ (only on non-intraword boundaries)
+      if (i + 1 < len && text.charCodeAt(i + 1) === 95) {
+        // An immediate empty `____` steps forward by 2, matching the original indexOf scan.
+        const minEnd =
+          i + 3 < len && text.charCodeAt(i + 2) === 95 && text.charCodeAt(i + 3) === 95 ? i + 4 : i + 3;
+        while (under2Ptr < under2Close.length && under2Close[under2Ptr]! < minEnd) under2Ptr++;
+        const end = under2Ptr < under2Close.length ? under2Close[under2Ptr]! : -1;
+        if (end > i + 2) {
+          flushPlain(i);
+          spans.push({ text: text.slice(i + 2, end), bold: true, italic: false });
+          i = end + 2;
+          plainStart = i;
+          continue;
+        }
+      }
+      // _italic_ (only on non-intraword boundaries so snake_case stays intact)
+      if (text.charCodeAt(i + 1) !== 95 && text.charCodeAt(i + 1) !== 32) {
+        while (under1Ptr < under1Close.length && under1Close[under1Ptr]! < i + 2) under1Ptr++;
+        const end = under1Ptr < under1Close.length ? under1Close[under1Ptr]! : -1;
+        if (end > i + 1) {
+          flushPlain(i);
+          spans.push({ text: text.slice(i + 1, end), bold: baseBold, italic: true });
+          i = end + 1;
+          plainStart = i;
+          continue;
+        }
       }
     }
-    plain += text[i]!;
     i++;
   }
-  flushPlain();
+  flushPlain(len);
   return spans.length ? spans : [{ text: '', bold: baseBold, italic: false }];
 }
 
@@ -781,10 +827,19 @@ interface DagLayoutResult {
   height: number;
 }
 
+interface LayoutRankState {
+  readonly maxRanks: number;
+  readonly maxDummyNodes: number;
+  ranksUsed: number;
+  dummiesUsed: number;
+  remainingItems: number;
+}
+
 function layoutDag(
   items: DagItem[],
   edges: DagEdge[],
-  direction: FlowchartDirection
+  direction: FlowchartDirection,
+  rankState: LayoutRankState
 ): DagLayoutResult {
   const isHoriz = direction === 'LR' || direction === 'RL';
   const isRev = direction === 'BT' || direction === 'RL';
@@ -848,9 +903,6 @@ function layoutDag(
     (e) => e.from !== e.to && itemMap.has(e.from) && itemMap.has(e.to) && !backEdgeIds.has(e.id)
   );
 
-  const rank = new Map<string, number>();
-  for (const it of items) rank.set(it.id, 0);
-
   const dagOut = new Map<string, DagEdge[]>();
   const dagIn = new Map<string, DagEdge[]>();
   const indeg = new Map<string, number>();
@@ -874,42 +926,96 @@ function layoutDag(
   while (queue.length > 0) {
     const u = queue.shift()!;
     topo.push(u);
-    const ru = rank.get(u) ?? 0;
     for (const e of dagOut.get(u) ?? []) {
-      const nextR = ru + Math.max(1, e.minLen);
-      if (nextR > (rank.get(e.to) ?? 0)) {
-        rank.set(e.to, nextR);
-      }
       const d = (indeg.get(e.to) ?? 1) - 1;
       indeg.set(e.to, d);
       if (d === 0) queue.push(e.to);
     }
   }
 
-  for (let i = topo.length - 1; i >= 0; i--) {
-    const u = topo[i]!;
-    if ((dagIn.get(u)?.length ?? 0) === 0 && (dagOut.get(u)?.length ?? 0) > 0) {
-      let best = Infinity;
-      for (const e of dagOut.get(u)!) {
-        best = Math.min(best, (rank.get(e.to) ?? 0) - Math.max(1, e.minLen));
+  const computeRanks = (
+    edgeLen: (e: DagEdge) => number
+  ): { rank: Map<string, number>; maxR: number; dummyCount: number } => {
+    const rMap = new Map<string, number>();
+    for (const it of items) rMap.set(it.id, 0);
+    for (const u of topo) {
+      const ru = rMap.get(u) ?? 0;
+      for (const e of dagOut.get(u) ?? []) {
+        const nextR = ru + edgeLen(e);
+        if (nextR > (rMap.get(e.to) ?? 0)) {
+          rMap.set(e.to, nextR);
+        }
       }
-      if (Number.isFinite(best) && best > (rank.get(u) ?? 0)) {
-        rank.set(u, best);
+    }
+    for (let i = topo.length - 1; i >= 0; i--) {
+      const u = topo[i]!;
+      if ((dagIn.get(u)?.length ?? 0) === 0 && (dagOut.get(u)?.length ?? 0) > 0) {
+        let best = Infinity;
+        for (const e of dagOut.get(u)!) {
+          best = Math.min(best, (rMap.get(e.to) ?? 0) - edgeLen(e));
+        }
+        if (Number.isFinite(best) && best > (rMap.get(u) ?? 0)) {
+          rMap.set(u, best);
+        }
       }
+    }
+    let minR = Infinity;
+    let maxRVal = 0;
+    for (const r of rMap.values()) {
+      if (r < minR) minR = r;
+      if (r > maxRVal) maxRVal = r;
+    }
+    if (!Number.isFinite(minR)) minR = 0;
+    if (minR > 0) {
+      for (const [id, r] of rMap) rMap.set(id, r - minR);
+      maxRVal -= minR;
+    }
+    let dummyCount = 0;
+    for (const e of forwardEdges) {
+      const span = (rMap.get(e.to) ?? 0) - (rMap.get(e.from) ?? 0);
+      if (span > 1) dummyCount += span - 1;
+    }
+    return { rank: rMap, maxR: maxRVal, dummyCount };
+  };
+
+  const reservedForLater = Math.max(0, rankState.remainingItems - items.length);
+  rankState.remainingItems -= items.length;
+  const rankAvail = rankState.maxRanks - rankState.ranksUsed;
+  const dummyAvail = rankState.maxDummyNodes - rankState.dummiesUsed;
+  const fits = (cand: { maxR: number; dummyCount: number }): boolean =>
+    cand.maxR + 1 <= rankAvail && cand.dummyCount <= dummyAvail;
+
+  let chosen = computeRanks((e) => Math.max(1, e.minLen));
+  if (!fits(chosen) || (reservedForLater > 0 && chosen.maxR + 1 > rankAvail - reservedForLater && forwardEdges.some((e) => e.minLen > 1))) {
+    const hasExtra = forwardEdges.some((e) => e.minLen > 1);
+    const unit = hasExtra ? computeRanks(() => 1) : chosen;
+    if (unit.maxR + 1 > rankAvail) {
+      throw new Error(`This flowchart is too complex to draw (exceeds the ${rankState.maxRanks}-rank limit).`);
+    }
+    if (unit.dummyCount > dummyAvail) {
+      throw new Error(`This flowchart is too complex to draw (exceeds the ${rankState.maxDummyNodes}-dummy-node limit).`);
+    }
+    let extraBudget = Math.max(0, rankAvail - reservedForLater - (unit.maxR + 1));
+    if (hasExtra && extraBudget > 0) {
+      const effLen = new Map<number, number>();
+      for (const e of forwardEdges) {
+        const want = Math.max(1, e.minLen) - 1;
+        if (want > 0 && extraBudget > 0) {
+          const take = Math.min(want, extraBudget);
+          effLen.set(e.id, 1 + take);
+          extraBudget -= take;
+        }
+      }
+      const capped = computeRanks((e) => effLen.get(e.id) ?? 1);
+      chosen = fits(capped) ? capped : unit;
+    } else {
+      chosen = unit;
     }
   }
 
-  let minR = Infinity;
-  let maxR = 0;
-  for (const r of rank.values()) {
-    if (r < minR) minR = r;
-    if (r > maxR) maxR = r;
-  }
-  if (!Number.isFinite(minR)) minR = 0;
-  if (minR > 0) {
-    for (const [id, r] of rank) rank.set(id, r - minR);
-    maxR -= minR;
-  }
+  const { rank, maxR, dummyCount } = chosen;
+  rankState.ranksUsed += maxR + 1;
+  rankState.dummiesUsed += dummyCount;
 
   const allItems = new Map<string, DagItem>(itemMap);
   const segEdges: Array<{ from: string; to: string; origEdgeId: number }> = [];
@@ -1899,7 +2005,7 @@ export function layoutFlowchart(
       }
     }
 
-    const dag = layoutDag(dagItems, dagEdges, dir);
+    const dag = layoutDag(dagItems, dagEdges, dir, rankState);
 
     const nodePos = new Map<string, { x: number; y: number; rank: number }>();
     const sgRects = new Map<
@@ -1996,6 +2102,13 @@ export function layoutFlowchart(
     };
   }
 
+  const rankState: LayoutRankState = {
+    maxRanks: MAX_LAYOUT_RANKS,
+    maxDummyNodes: MAX_LAYOUT_DUMMY_NODES,
+    ranksUsed: 0,
+    dummiesUsed: 0,
+    remainingItems: visibleNodes.length + visibleSubgraphs.length,
+  };
   const rootLayout = layoutContainer(null, 0, parsed.direction);
 
   const layoutNodes: LayoutNode[] = visibleNodes.map((node) => {
