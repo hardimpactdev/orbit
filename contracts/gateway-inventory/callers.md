@@ -67,7 +67,7 @@ A gap (`retirement-candidate`, `deferred`, `repair` or `test-only`) needs an own
 
 ## State at this tree
 
-There are 101 rows. 74 of them give 78 call records, and 27 make no call.
+Of the 104 rows, 74 give 78 call records and 30 make no call. Ten of those 30 track the `api.send` capability in bridge code and panel manifests.
 
 - **Allowlist arms (18)** are permissions, not calls. Each one is a call that conn-orbit may send.
 - **Uses (60)** are the calls that code makes: 59 in shipped code, and 1 that only tests run (`GET /api/v1/conn/panels`, which the allowlist also refuses).

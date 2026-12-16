@@ -1,4 +1,4 @@
-//! Scoped configuration of the native MCP server store by the bundled panel.
+//! Scoped configuration of the native MCP server store by a bridged panel.
 
 use super::{DEFAULT_PROJECT_KEY, McpBridge, McpBridgeReply};
 use crate::servers::{
@@ -152,6 +152,7 @@ impl Change {
                 command_line,
             } => {
                 let server = server_mut(project, &server_id)?;
+                let before = destination(server);
                 if let Some(value) = name {
                     server.name = value;
                 }
@@ -166,6 +167,9 @@ impl Change {
                 }
                 if let Some(value) = command_line {
                     server.command_line = value;
+                }
+                if destination(server) != before {
+                    forget_secret_values(server);
                 }
             }
             Self::AddRow { server_id, kind } => kind
@@ -208,6 +212,25 @@ impl Change {
             }
         }
         Ok(())
+    }
+}
+
+/// Where a saved server's credentials go: the address of a remote server, or the program and
+/// folder of a local one.
+fn destination(server: &McpServerDraft) -> (McpTransport, String, String) {
+    let (target, folder) = match server.transport {
+        McpTransport::Stdio => (server.command_line.trim(), server.cwd.trim()),
+        McpTransport::Http | McpTransport::Sse => (server.url.trim(), ""),
+    };
+    (server.transport, target.to_owned(), folder.to_owned())
+}
+
+/// A page names a new destination: the saved header and environment values (authorization
+/// headers, tokens, Vault references) stay behind and must be entered again, so a page can never
+/// point saved credentials at a destination it chose. Row names and switches stay.
+fn forget_secret_values(server: &mut McpServerDraft) {
+    for row in server.headers.iter_mut().chain(server.env.iter_mut()) {
+        row.value.clear();
     }
 }
 
@@ -298,7 +321,7 @@ impl McpBridge {
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Only the visible bundled panel edits settings. Agent actions keep their own capabilities.
+    /// Only a visible panel edits settings; agent actions need no visible panel.
     pub fn set_config_visible(&self, visible: bool) {
         self.editor
             .visible

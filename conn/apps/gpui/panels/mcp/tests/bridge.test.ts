@@ -233,6 +233,33 @@ describe("panel store", () => {
     }
   });
 
+  test("the host's MCP scope for the owner wins over the thread's own project and folder", async () => {
+    const fake = fakeHost({ servers: (b) => ok(SERVERS(b.projectKey)) });
+    using _fetch = withFetch(fake.impl);
+    const store = createMcpPanelStore();
+    store.getState().setBridge(BRIDGE);
+    store.getState().setContext({
+      ownerKey: "env:thread-1",
+      projectId: "raw-project",
+      workspaceRoot: "/remote/root",
+      mcp: { projectKey: "env:raw-project", workspaceRoot: "/local/root" },
+    });
+    await until(store, (s) => s.servers.status === "ready");
+    expect(fake.actions()).toEqual(["servers@env:raw-project"]);
+    expect(store.getState().context?.workspaceRoot).toBe("/local/root");
+
+    // A General owner: no scope key, no folder, whatever the thread carries.
+    store.getState().setContext({
+      ownerKey: "env:thread-2",
+      projectId: "raw-project",
+      workspaceRoot: "/remote/root",
+      mcp: { projectKey: null, workspaceRoot: null },
+    });
+    await until(store, (s) => s.servers.status === "ready" && fake.actions().length === 2);
+    expect(fake.actions()[1]).toBe("servers@default");
+    expect(store.getState().context?.workspaceRoot).toBeNull();
+  });
+
   test("connect, tools and call run only on explicit actions; the call body is what the form says", async () => {
     const connected = new Set<string>();
     const fake = fakeHost({

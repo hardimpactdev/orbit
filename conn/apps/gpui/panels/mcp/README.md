@@ -9,30 +9,31 @@ saved servers.
 
 `POST {bridge}/mcp` with `Authorization: Bearer {token}` (from `window.__connPanel.setBridge`,
 as in `apps/gpui/panels/api`) and one JSON action. Types: `crates/conn-mcp-client/src/bridge.rs`.
-Only the panel the app bundle carries (`<App>.app/Contents/Resources/panels/<dir>` with id
-`mcp-addon`), served from its own files, holds `mcp.*` grants. The bundled MCP Client takes precedence over a user copy. Profile panels and pages served
-from loopback, dev or remote URLs cannot acquire its grants.
+Any panel whose registration enables the bridge (`"capabilities": ["api.send"]`, at an origin
+the registration names) may run every action; which panel that is, or where it is served from,
+never matters. The older `mcp.*` names are accepted in a registration and grant nothing.
 
-| `action`                          | Fields                                                                      | Capability                                |
-| --------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------- |
-| `servers`                         | `projectKey`                                                                | `mcp.servers`                             |
-| `connect`                         | `projectKey`, `serverId`, `workspaceRoot?`                                  | `mcp.connect`                             |
-| `tools`                           | `projectKey`, `serverId`                                                    | `mcp.connect`                             |
-| `disconnect`                      | `projectKey`, `serverId`                                                    | `mcp.connect`                             |
-| `call`                            | `projectKey`, `serverId`, `tool`, `arguments`                               | `mcp.call`                                |
-| `agentConnect`                    | `projectKey`, `serverId?`, `server?`, `workspaceRoot?`                      | `mcp.connect`                             |
-| `agentCall`                       | `projectKey`, `serverId?`, `server?`, `tool`, `arguments`, `workspaceRoot?` | `mcp.call` (and `mcp.connect` to connect) |
-| `resources`, `prompts`            | `ownerKey`, `projectKey`, `serverId`, `generation`                          | `mcp.connect`                             |
-| `protocolLog`, `clearProtocolLog` | `ownerKey`, `projectKey`, `serverId`, `generation`                          | `mcp.connect`                             |
-| `readResource`, `getPrompt`       | Same fields plus `id`, `arguments?: Record<string,string>`                  | `mcp.call`                                |
-| `serverConfig`                    | `ownerKey`, `projectKey`                                                    | `mcp.configure`                           |
-| `configureServer`                 | `ownerKey`, `projectKey`, `change`                                          | `mcp.configure`                           |
+| `action`                          | Fields                                                                      |
+| --------------------------------- | --------------------------------------------------------------------------- |
+| `servers`                         | `projectKey`                                                                |
+| `connect`                         | `projectKey`, `serverId`, `workspaceRoot?`                                  |
+| `tools`                           | `projectKey`, `serverId`                                                    |
+| `disconnect`                      | `projectKey`, `serverId`                                                    |
+| `call`                            | `projectKey`, `serverId`, `tool`, `arguments`                               |
+| `agentConnect`                    | `projectKey`, `serverId?`, `server?`, `workspaceRoot?`                      |
+| `agentCall`                       | `projectKey`, `serverId?`, `server?`, `tool`, `arguments`, `workspaceRoot?` |
+| `resources`, `prompts`            | `ownerKey`, `projectKey`, `serverId`, `generation`                          |
+| `protocolLog`, `clearProtocolLog` | `ownerKey`, `projectKey`, `serverId`, `generation`                          |
+| `readResource`, `getPrompt`       | Same fields plus `id`, `arguments?: Record<string,string>`                  |
+| `serverConfig`                    | `ownerKey`, `projectKey`                                                    |
+| `configureServer`                 | `ownerKey`, `projectKey`, `change`                                          |
 
 Every answer is HTTP 200 with `{ error, result, durationMs }`; `error` is a string when the
 action failed. HTTP 400 is a malformed action, 401 a bad token, and 403 a panel without the
-action's capability in the table. An `agentCall` that has to connect first and lacks
-`mcp.connect` is decided after the lookup, so it answers HTTP 200 with an `error` naming
-`mcp.connect`, and starts nothing.
+bridge. Edits need the owner and project the host bound the panel to and a visible panel.
+When an edit gives a saved server another destination (another address, transport, command or
+folder), its saved header and environment values are dropped and must be entered again, so a
+page can never point saved credentials at a destination it chose.
 
 - `servers` returns `{ servers: [{ id, label, transport, url?, command?, headerNames,
   envNames, selected, connected }] }`. Header and env values, URL user info, query and
@@ -90,11 +91,12 @@ action's capability in the table. An `agentCall` that has to connect first and l
   connected last, the native selection, or the first. After initialization, `agentConnect`
   returns the typed `connected` or `partial` result (with `toolsError` and `catalog` when a
   list fails, and always reporting `resourceCount` and `promptCount`). `agentCall` connects
-  first (in tools-only mode, skipping unrelated catalogs), with `mcp.connect`, when the server
+  first (in tools-only mode, skipping unrelated catalogs) when the server
   is not connected with its current settings, and lists the tools again when the tool is
   missing from a stale list.
 
-`projectKey` is the native panel's project key; a missing or blank one (a General thread, with
+`projectKey` is the owner's MCP scope, which the host sends in the context as
+`mcp.projectKey` (and `mcp.workspaceRoot` for a local project) to every bridged panel; a missing or blank one (a General thread, with
 no project) means the app-wide `default` servers the native panel uses there. Each scope keeps
 its own selection, sessions and generations, so a generation from one never runs in another.
 The saved servers are read fresh on every action. The native `mcp` tab and the host `mcp_connect`/`mcp_call` tools are unchanged.
@@ -147,7 +149,7 @@ workspace's `.mcp.json`. The native importer reads the Mac filesystem. Linked pr
 The visible bundled panel sends one native edit in `change`:
 
 | `op`                                      | Fields                                                                |
-| ----------------------------------------- | --------------------------------------------------------------------- |
+| --------------------------------- | --------------------------------------------------------------------------- |
 | `create`                                  | None                                                                  |
 | `select`, `duplicate`, `delete`, `import` | `serverId`                                                            |
 | `edit`                                    | `serverId`; optional `name`, `transport`, `url`, `commandLine`, `cwd` |

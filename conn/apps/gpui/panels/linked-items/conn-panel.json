@@ -5,11 +5,7 @@
   "needsProject": false,
   "entry": "dist/index.html",
   "webmcp": true,
-  "capabilities": [
-    "conn.rpc.linked_items",
-    "conn.events.linked_items",
-    "conn.host.actions"
-  ],
+  "capabilities": ["api.send"],
   "tools": [
     {
       "name": "list_linked_items",
