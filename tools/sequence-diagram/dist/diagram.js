@@ -1299,13 +1299,23 @@ function renderNodeShape(ln            )         {
 
 // flowchart-parser.ts
 const DEFAULT_FLOWCHART_LIMITS                            = Object.freeze({
-  maxBytes: 512 * 1024,
+  maxBytes: 128 * 1024,
   maxLines: 5000,
   maxNodes: 200,
   maxEdges: 500,
   maxSubgraphs: 64,
   maxSubgraphDepth: 16,
+  maxLabelLength: 2000,
+  maxRanks: 300,
+  maxDummyNodes: 8000,
+  maxLayoutWork: 45_000_000,
 });
+
+function checkLabelLength(value        , kind        , limit        , lineNo        )       {
+  if (value.length > limit) {
+    throw new Error(`Line ${lineNo}: ${kind} exceeds the ${limit}-character limit.`);
+  }
+}
 
 const MAX_EDGE_MIN_LEN = 10;
 
@@ -1936,7 +1946,8 @@ function splitStatements(line        )           {
 
 function parseYamlFrontMatter(
   rawLines          ,
-  config
+  config                 ,
+  maxLabelLength
 )                                             {
   let first = 0;
   while (first < rawLines.length && rawLines[first] .trim() === '') first++;
@@ -1984,6 +1995,7 @@ function parseYamlFrontMatter(
     const fullPath = pathStack.map((p) => p.key).join('.');
 
     if (fullPath === 'title' && val) {
+      checkLabelLength(val, 'Chart title', maxLabelLength, i + 1);
       title = val;
     } else if (fullPath === 'config.flowchart.curve' && val) {
       const mapped = mapMermaidCurve(val);
@@ -2278,6 +2290,136 @@ function parseMetadataEntries(inner        , lineNo        )                    
   }
 
   return entries;
+}
+
+
+
+
+
+
+
+
+
+function isWhitespaceAt(s        , idx        )          {
+  if (idx < 0 || idx >= s.length) return false;
+  const c = s.charCodeAt(idx);
+  if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || c === 0xa0) return true;
+  return c >= 0x1680 && /\s/.test(s[idx] );
+}
+
+// Linear-time matcher for inline-text edges (`-. text .->`, `== text ==>`, `-- text -->`).
+// Avoids the cubic backtracking of `/\s+(.+?)\s+-{2,}/` on long whitespace runs.
+function matchInlineTextEdge(rem        , kind                              )                         {
+  const len = rem.length;
+  let p = 0;
+  let startHead                    ;
+  if (p < len && (rem[p] === '<' || rem[p] === 'o' || rem[p] === 'x')) {
+    startHead = rem[p];
+    p++;
+  }
+  const openToken = kind === 'dotted' ? '-.' : kind === 'thick' ? '==' : '--';
+  if (!rem.startsWith(openToken, p)) return null;
+  p += 2;
+  const wsStart = p;
+  while (p < len && isWhitespaceAt(rem, p)) p++;
+  if (p === wsStart) return null;
+
+  const matchCloserAt = (c        )                                                                         => {
+    let runLen        ;
+    let after        ;
+    if (kind === 'dotted') {
+      if (!rem.startsWith('.-', c)) return null;
+      runLen = 1;
+      after = c + 2;
+    } else {
+      const code = kind === 'thick' ? 61 : 45;
+      let k = c;
+      while (k < len && rem.charCodeAt(k) === code) k++;
+      runLen = k - c;
+      if (runLen < 2) return null;
+      after = k;
+    }
+    let endHead                    ;
+    if (after < len && (rem[after] === '>' || rem[after] === 'o' || rem[after] === 'x')) {
+      endHead = rem[after];
+      after++;
+    }
+    if (after < len && !isWhitespaceAt(rem, after) && !isIdStart(rem[after] )) return null;
+    return { runLen, endHead, endPos: after };
+  };
+
+  const matchTrailingCloser = (afterLabel        )                                                                         => {
+    let c = afterLabel;
+    while (c < len && isWhitespaceAt(rem, c)) c++;
+    if (c === afterLabel) return null;
+    return matchCloserAt(c);
+  };
+
+  if (rem.startsWith('"`', p)) {
+    const close = rem.indexOf('`"', p + 2);
+    if (close !== -1) {
+      const cl = matchTrailingCloser(close + 2);
+      if (cl) return { startHead, rawLabel: rem.slice(p, close + 2), ...cl, consumed: cl.endPos };
+    }
+  }
+  if (rem.charCodeAt(p) === 34) {
+    let q = p + 1;
+    while (q < len) {
+      const c = rem.charCodeAt(q);
+      if (c === 92 && q + 1 < len) {
+        q += 2;
+        continue;
+      }
+      if (c === 34) {
+        const cl = matchTrailingCloser(q + 1);
+        if (cl) return { startHead, rawLabel: rem.slice(p, q + 1), ...cl, consumed: cl.endPos };
+        break;
+      }
+      q++;
+    }
+  }
+  if (p - wsStart >= 3) {
+    const cl = matchCloserAt(p);
+    if (cl) return { startHead, rawLabel: ' ', ...cl, consumed: cl.endPos };
+  }
+
+  let lineEnd = p;
+  while (lineEnd < len) {
+    const c = rem.charCodeAt(lineEnd);
+    if (c === 10 || c === 13 || (kind !== 'dotted' && (c === 0x2028 || c === 0x2029))) break;
+    lineEnd++;
+  }
+  const matchAfterLineEnd = ()                         => {
+    let afterNl = lineEnd;
+    while (afterNl < len && isWhitespaceAt(rem, afterNl)) afterNl++;
+    if (afterNl === lineEnd || afterNl === p) return null;
+    const cl = matchCloserAt(afterNl);
+    return cl ? { startHead, rawLabel: rem.slice(p, lineEnd), ...cl, consumed: cl.endPos } : null;
+  };
+  if (kind === 'dotted') {
+    const dot = rem.indexOf('.', p);
+    if (dot !== -1 && dot < lineEnd) {
+      if (dot <= p || !isWhitespaceAt(rem, dot - 1)) return null;
+      const cl = matchCloserAt(dot);
+      return cl ? { startHead, rawLabel: rem.slice(p, dot), ...cl, consumed: cl.endPos } : null;
+    }
+    return matchAfterLineEnd();
+  }
+  const needle = kind === 'thick' ? '==' : '--';
+  const code = kind === 'thick' ? 61 : 45;
+  let search = p + 2;
+  while (search < lineEnd) {
+    const c = rem.indexOf(needle, search);
+    if (c === -1 || c >= lineEnd) break;
+    if (isWhitespaceAt(rem, c - 1)) {
+      const cl = matchCloserAt(c);
+      if (cl) return { startHead, rawLabel: rem.slice(p, c), ...cl, consumed: cl.endPos };
+    }
+    let next = c + 2;
+    while (next < lineEnd && rem.charCodeAt(next) === code) next++;
+    search = next;
+  }
+  return matchAfterLineEnd();
 }
 
 function isIdStart(ch        )          {
@@ -2772,15 +2914,15 @@ class LineScanner {
     }
 
     // 2. Dotted inline text edge
-    m = rem.match(/^([<ox])?-\.\s+("`[\s\S]*?`"|"(?:\\.|[^"])*"|[^.\r\n]+?)\s+\.-([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
-    if (m) {
-      const norm = normalizeLabelInfo(m[2] .trim());
-      this.pos += m[0].length;
+    const dotInline = matchInlineTextEdge(rem, 'dotted');
+    if (dotInline) {
+      const norm = normalizeLabelInfo(dotInline.rawLabel.trim());
+      this.pos += dotInline.consumed;
       return {
         id: edgeId,
         lineStyle: 'dotted',
-        startHead: this.parseHeadChar(m[1]),
-        endHead: this.parseHeadChar(m[3]),
+        startHead: this.parseHeadChar(dotInline.startHead),
+        endHead: this.parseHeadChar(dotInline.endHead),
         label: norm.text,
         isMarkdown: norm.isMarkdown,
         minLen: 1,
@@ -2805,18 +2947,18 @@ class LineScanner {
     }
 
     // 4. Thick inline text edge
-    m = rem.match(/^([<ox])?==\s+("`[\s\S]*?`"|"(?:\\.|[^"])*"|.+?)\s+(={2,})([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
-    if (m && (m[4] || m[3] .length >= 3)) {
-      const norm = normalizeLabelInfo(m[2] .trim());
-      this.pos += m[0].length;
+    const thickInline = matchInlineTextEdge(rem, 'thick');
+    if (thickInline && (thickInline.endHead || thickInline.runLen >= 3)) {
+      const norm = normalizeLabelInfo(thickInline.rawLabel.trim());
+      this.pos += thickInline.consumed;
       return {
         id: edgeId,
         lineStyle: 'thick',
-        startHead: this.parseHeadChar(m[1]),
-        endHead: this.parseHeadChar(m[4]),
+        startHead: this.parseHeadChar(thickInline.startHead),
+        endHead: this.parseHeadChar(thickInline.endHead),
         label: norm.text,
         isMarkdown: norm.isMarkdown,
-        minLen: clampEdgeMinLen(m[3] .length - (m[4] ? 1 : 2)),
+        minLen: clampEdgeMinLen(thickInline.runLen - (thickInline.endHead ? 1 : 2)),
       };
     }
 
@@ -2837,18 +2979,18 @@ class LineScanner {
     }
 
     // 6. Solid inline text edge
-    m = rem.match(/^([<ox])?--\s+("`[\s\S]*?`"|"(?:\\.|[^"])*"|.+?)\s+(-{2,})([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
-    if (m && (m[4] || m[3] .length >= 3)) {
-      const norm = normalizeLabelInfo(m[2] .trim());
-      this.pos += m[0].length;
+    const solidInline = matchInlineTextEdge(rem, 'solid');
+    if (solidInline && (solidInline.endHead || solidInline.runLen >= 3)) {
+      const norm = normalizeLabelInfo(solidInline.rawLabel.trim());
+      this.pos += solidInline.consumed;
       return {
         id: edgeId,
         lineStyle: 'solid',
-        startHead: this.parseHeadChar(m[1]),
-        endHead: this.parseHeadChar(m[4]),
+        startHead: this.parseHeadChar(solidInline.startHead),
+        endHead: this.parseHeadChar(solidInline.endHead),
         label: norm.text,
         isMarkdown: norm.isMarkdown,
-        minLen: clampEdgeMinLen(m[3] .length - (m[4] ? 1 : 2)),
+        minLen: clampEdgeMinLen(solidInline.runLen - (solidInline.endHead ? 1 : 2)),
       };
     }
 
@@ -2903,6 +3045,7 @@ function parseFlowchart(src        , limits                           )         
   const maxEdges = limits?.maxEdges ?? DEFAULT_FLOWCHART_LIMITS.maxEdges;
   const maxSubgraphs = limits?.maxSubgraphs ?? DEFAULT_FLOWCHART_LIMITS.maxSubgraphs;
   const maxSubgraphDepth = limits?.maxSubgraphDepth ?? DEFAULT_FLOWCHART_LIMITS.maxSubgraphDepth;
+  const maxLabelLength = limits?.maxLabelLength ?? DEFAULT_FLOWCHART_LIMITS.maxLabelLength;
 
   if (src.length > maxBytes || utf8ByteLength(src) > maxBytes) {
     throw new Error(`Flowchart source exceeds the ${maxBytes}-byte limit.`);
@@ -2920,7 +3063,7 @@ function parseFlowchart(src        , limits                           )         
     markdownAutoWrap: true,
   };
 
-  const front = parseYamlFrontMatter(rawLines, config);
+  const front = parseYamlFrontMatter(rawLines, config, maxLabelLength);
   let title                = front.title;
   let accTitle                = null;
   let accDescr                = null;
@@ -2930,6 +3073,14 @@ function parseFlowchart(src        , limits                           )         
   let direction                     = 'TD';
 
   const nodeMap = new Map                  ();
+  const nodeClassSets = new Map                     ();
+  const edgeClassSets = new Map                       ();
+  const addUniqueClass = (classes          , set             , cls        )       => {
+    if (!set.has(cls)) {
+      set.add(cls);
+      classes.push(cls);
+    }
+  };
   const nodes             = [];
   const edges             = [];
   const edgeById = new Map                  ();
@@ -2942,13 +3093,18 @@ function parseFlowchart(src        , limits                           )         
   let autoSgSeq = 0;
 
   function ensureNode(expr                , lineNo        , activeSubgraph                     )           {
+    if (expr.label !== null) {
+      checkLabelLength(expr.label, 'Node label', maxLabelLength, lineNo);
+    }
     const existing = nodeMap.get(expr.id);
     if (existing) {
       if (expr.shape !== null && expr.label !== null) {
         const allowEmptyDefault =
           EMPTY_DEFAULT_LABEL_SHAPES.has(expr.shape) && !(expr.shape === 'icon' && !expr.media?.icon);
+        const nextLabel = expr.hasExplicitLabel || allowEmptyDefault ? expr.label : expr.label || expr.id;
+        checkLabelLength(nextLabel, 'Node label', maxLabelLength, lineNo);
         existing.shape = expr.shape;
-        existing.label = expr.hasExplicitLabel || allowEmptyDefault ? expr.label : expr.label || expr.id;
+        existing.label = nextLabel;
         existing.isMarkdown = expr.isMarkdown;
         existing.hasExplicitLabel = expr.hasExplicitLabel;
         existing.declared = true;
@@ -2967,8 +3123,9 @@ function parseFlowchart(src        , limits                           )         
       if (expr.inlineIcon) {
         existing.media = { ...existing.media, inlineIcon: expr.inlineIcon };
       }
+      const existingClasses = nodeClassSets.get(existing.id) ;
       for (const cls of expr.classes) {
-        if (!existing.classes.includes(cls)) existing.classes.push(cls);
+        addUniqueClass(existing.classes, existingClasses, cls);
       }
       if (existing.subgraphId === null && activeSubgraph) {
         existing.subgraphId = activeSubgraph.id;
@@ -2992,6 +3149,7 @@ function parseFlowchart(src        , limits                           )         
           ? expr.label
           : expr.label || expr.id
         : expr.id;
+    checkLabelLength(label, 'Node label', maxLabelLength, lineNo);
     const media                            =
       expr.media || expr.inlineIcon
         ? { ...expr.media, ...(expr.inlineIcon ? { inlineIcon: expr.inlineIcon } : {}) }
@@ -3010,6 +3168,7 @@ function parseFlowchart(src        , limits                           )         
       order: nodes.length,
     };
     nodeMap.set(node.id, node);
+    nodeClassSets.set(node.id, new Set(node.classes));
     nodes.push(node);
     if (activeSubgraph) {
       activeSubgraph.nodeIds.push(node.id);
@@ -3026,7 +3185,9 @@ function parseFlowchart(src        , limits                           )         
       if (keyword === null) {
         throw new Error(`Line ${lineNo}: Expected a "flowchart" or "graph" header first (for example "flowchart TD").`);
       }
-      accTitle = accTitleMatch[1] .trim() || null;
+      const nextAccTitle = accTitleMatch[1] .trim();
+      if (nextAccTitle) checkLabelLength(nextAccTitle, 'accTitle', maxLabelLength, lineNo);
+      accTitle = nextAccTitle || null;
       continue;
     }
 
@@ -3035,7 +3196,9 @@ function parseFlowchart(src        , limits                           )         
       if (keyword === null) {
         throw new Error(`Line ${lineNo}: Expected a "flowchart" or "graph" header first (for example "flowchart TD").`);
       }
-      accDescr = accDescrLineMatch[1] .trim() || null;
+      const nextAccDescr = accDescrLineMatch[1] .trim();
+      if (nextAccDescr) checkLabelLength(nextAccDescr, 'accDescr', maxLabelLength, lineNo);
+      accDescr = nextAccDescr || null;
       continue;
     }
 
@@ -3058,6 +3221,7 @@ function parseFlowchart(src        , limits                           )         
         .map((line) => line.trim())
         .join('\n')
         .trim();
+      if (body) checkLabelLength(body, 'accDescr', maxLabelLength, lineNo);
       accDescr = body || null;
       continue;
     }
@@ -3072,7 +3236,10 @@ function parseFlowchart(src        , limits                           )         
     while ((initMatch = initRe.exec(cleaned)) !== null) {
       hadInit = true;
       const initTitle = parseInitDirective(initMatch[1] .trim(), lineNo, config);
-      if (initTitle && !title) title = initTitle;
+      if (initTitle) {
+        checkLabelLength(initTitle, 'Chart title', maxLabelLength, lineNo);
+        if (!title) title = initTitle;
+      }
     }
     if (hadInit) {
       cleaned = cleaned.replace(initRe, '').trim();
@@ -3181,6 +3348,7 @@ function parseFlowchart(src        , limits                           )         
         if (subgraphMap.has(sgId)) {
           fail(`Duplicate subgraph id "${sgId}".`);
         }
+        checkLabelLength(sgTitle, 'Subgraph label', maxLabelLength, lineNo);
 
         const parent = subgraphStack.at(-1)?.sg ?? null;
         const sg               = {
@@ -3281,6 +3449,9 @@ function parseFlowchart(src        , limits                           )         
       const activeSubgraph = subgraphStack.at(-1)?.sg ?? null;
 
       let leftGroup = scanner.readNodeGroup();
+      for (const expr of leftGroup) {
+        if (expr.label !== null) checkLabelLength(expr.label, 'Node label', maxLabelLength, lineNo);
+      }
       let hasEdge = false;
 
       while (!scanner.eof()) {
@@ -3289,11 +3460,17 @@ function parseFlowchart(src        , limits                           )         
           const rest = scanner.rest().slice(0, 24);
           scanner.fail(`Unexpected syntax "${rest}" (missing or unsupported edge operator).`);
         }
+        if (op.label !== null) {
+          checkLabelLength(op.label, 'Edge label', maxLabelLength, lineNo);
+        }
         hasEdge = true;
         if (scanner.eof()) {
           scanner.fail('Expected a target node after edge operator.');
         }
         const rightGroup = scanner.readNodeGroup();
+        for (const expr of rightGroup) {
+          if (expr.label !== null) checkLabelLength(expr.label, 'Node label', maxLabelLength, lineNo);
+        }
 
         for (const left of leftGroup) {
           const leftIsSg = left.shape === null && subgraphMap.has(left.id) && !nodeMap.has(left.id);
@@ -3394,8 +3571,10 @@ function parseFlowchart(src        , limits                           )         
     if (sg) {
       if (entries['view']) {
         const viewVal = entries['view'].value.toLowerCase();
-        if (viewVal === 'collapsed') sg.collapsed = true;
-        else if (viewVal === 'expanded') sg.collapsed = false;
+        if (viewVal === 'collapsed') {
+          if (!sg.title) checkLabelLength(sg.id, 'Subgraph label', maxLabelLength, metaLine);
+          sg.collapsed = true;
+        } else if (viewVal === 'expanded') sg.collapsed = false;
         else {
           throw new Error(`Line ${metaLine}: Unsupported subgraph view "${entries['view'].value}" on "${item.id}". Use "collapsed" or "expanded".`);
         }
@@ -3446,12 +3625,17 @@ function parseFlowchart(src        , limits                           )         
   for (const item of pendingClasses) {
     for (const id of item.targetIds) {
       const node = finalNodeMap.get(id);
-      if (node && !node.classes.includes(item.className)) {
-        node.classes.push(item.className);
+      if (node) {
+        addUniqueClass(node.classes, nodeClassSets.get(node.id) , item.className);
       }
       const edge = edgeById.get(id);
-      if (edge && !edge.classes.includes(item.className)) {
-        edge.classes.push(item.className);
+      if (edge) {
+        let eSet = edgeClassSets.get(edge);
+        if (!eSet) {
+          eSet = new Set(edge.classes);
+          edgeClassSets.set(edge, eSet);
+        }
+        addUniqueClass(edge.classes, eSet, item.className);
       }
     }
   }
@@ -3487,10 +3671,26 @@ const DUMMY_GAP = 22;
 const NODE_LINE_H = 17.5;
 const LABEL_LINE_H = 14.5;
 const TITLE_LINE_H = 21;
-const MAX_LAYOUT_RANKS = 300;
-const MAX_LAYOUT_DUMMY_NODES = 8000;
 
-function measureTextWidth(text        , fontSize        , bold = false)         {
+
+
+
+
+
+function createLayoutBudget(limit        )               {
+  return { used: 0, limit };
+}
+
+function spend(budget                          , amount = 1)       {
+  if (!budget) return;
+  budget.used += amount;
+  if (budget.used > budget.limit) {
+    throw new Error(`This flowchart is too complex to draw (layout budget of ${budget.limit} exceeded).`);
+  }
+}
+
+function measureTextWidth(text        , fontSize        , bold = false, budget               )         {
+  spend(budget, text.length * 4);
   let units = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.codePointAt(i) ;
@@ -3511,8 +3711,9 @@ function measureTextWidth(text        , fontSize        , bold = false)         
   return units * fontSize * weightFactor * 1.05;
 }
 
-function parseMarkdownSpans(text        , baseBold = false)             {
+function parseMarkdownSpans(text        , baseBold = false, budget               )             {
   const len = text.length;
+  spend(budget, len * 2);
   const hasStar = text.indexOf('*') !== -1;
   const hasUnder = text.indexOf('_') !== -1;
   if (!hasStar && !hasUnder) {
@@ -3647,13 +3848,15 @@ function parseMarkdownSpans(text        , baseBold = false)             {
   return spans.length ? spans : [{ text: '', bold: baseBold, italic: false }];
 }
 
-function measureFormattedLineWidth(line               , fontSize        )         {
+function measureFormattedLineWidth(line               , fontSize        , budget               )         {
+  spend(budget, line.length);
   let w = 0;
-  for (const sp of line) w += measureTextWidth(sp.text, fontSize, sp.bold);
+  for (const sp of line) w += measureTextWidth(sp.text, fontSize, sp.bold, budget);
   return w;
 }
 
-function mergeAdjacentSpans(spans            )             {
+function mergeAdjacentSpans(spans            , budget               )             {
+  spend(budget, spans.length);
   const out             = [];
   for (const sp of spans) {
     if (!sp.text) continue;
@@ -3670,13 +3873,16 @@ function mergeAdjacentSpans(spans            )             {
 function wrapFormattedParagraph(
   spans            ,
   limit        ,
-  fontSize
+  fontSize        ,
+  budget
 )                  {
   // Tokenize into words keeping each token's bold/italic style.
+  spend(budget, spans.length);
   const tokens                                                                                = [];
   let pendingSpace = false;
   for (const sp of spans) {
     const parts = sp.text.split(/(\s+)/);
+    spend(budget, parts.length);
     for (const part of parts) {
       if (!part) continue;
       if (/^\s+$/.test(part)) {
@@ -3693,11 +3899,12 @@ function wrapFormattedParagraph(
   let cur             = [];
   let curW = 0;
 
+  spend(budget, tokens.length);
   for (const tok of tokens) {
-    const spaceW = tok.spaceBefore && cur.length > 0 ? measureTextWidth(' ', fontSize, tok.bold) : 0;
-    const tokW = measureTextWidth(tok.text, fontSize, tok.bold);
+    const spaceW = tok.spaceBefore && cur.length > 0 ? measureTextWidth(' ', fontSize, tok.bold, budget) : 0;
+    const tokW = measureTextWidth(tok.text, fontSize, tok.bold, budget);
     if (cur.length > 0 && curW + spaceW + tokW > limit) {
-      lines.push(mergeAdjacentSpans(cur));
+      lines.push(mergeAdjacentSpans(cur, budget));
       cur = [];
       curW = 0;
     }
@@ -3715,9 +3922,10 @@ function wrapFormattedParagraph(
       // Break an extra-long single token across lines so it never overflows.
       let chunk = '';
       for (const ch of tok.text) {
-        if (chunk && measureTextWidth(chunk + ch, fontSize, tok.bold) > limit) {
+        spend(budget, 1);
+        if (chunk && measureTextWidth(chunk + ch, fontSize, tok.bold, budget) > limit) {
           if (cur.length > 0) {
-            lines.push(mergeAdjacentSpans(cur));
+            lines.push(mergeAdjacentSpans(cur, budget));
             cur = [];
             curW = 0;
           }
@@ -3729,29 +3937,31 @@ function wrapFormattedParagraph(
       }
       if (chunk) {
         cur.push({ text: chunk, bold: tok.bold, italic: tok.italic });
-        curW = measureTextWidth(chunk, fontSize, tok.bold);
+        curW = measureTextWidth(chunk, fontSize, tok.bold, budget);
       }
     }
   }
-  if (cur.length > 0) lines.push(mergeAdjacentSpans(cur));
+  if (cur.length > 0) lines.push(mergeAdjacentSpans(cur, budget));
   return lines.length ? lines : [[{ text: '', bold: false, italic: false }]];
 }
 
-function greedyWrapParagraph(words          , limit        , fontSize        , bold         )           {
+function greedyWrapParagraph(words          , limit        , fontSize        , bold         , budget               )           {
+  spend(budget, words.length);
   const out           = [];
   let current = '';
   for (const word of words) {
     const candidate = current ? `${current} ${word}` : word;
-    if (measureTextWidth(candidate, fontSize, bold) <= limit) {
+    if (measureTextWidth(candidate, fontSize, bold, budget) <= limit) {
       current = candidate;
     } else {
       if (current) out.push(current);
-      if (measureTextWidth(word, fontSize, bold) <= limit) {
+      if (measureTextWidth(word, fontSize, bold, budget) <= limit) {
         current = word;
       } else {
         let chunk = '';
         for (const ch of word) {
-          if (chunk && measureTextWidth(chunk + ch, fontSize, bold) > limit) {
+          spend(budget, 1);
+          if (chunk && measureTextWidth(chunk + ch, fontSize, bold, budget) > limit) {
             out.push(chunk);
             chunk = ch;
           } else {
@@ -3766,8 +3976,9 @@ function greedyWrapParagraph(words          , limit        , fontSize        , b
   return out;
 }
 
-function wrapText(text        , maxWidth        , fontSize        , bold = false)           {
+function wrapText(text        , maxWidth        , fontSize        , bold = false, budget               )           {
   const paragraphs = text.split('\n');
+  spend(budget, paragraphs.length);
   const lines           = [];
 
   for (const para of paragraphs) {
@@ -3776,20 +3987,21 @@ function wrapText(text        , maxWidth        , fontSize        , bold = false
       lines.push('');
       continue;
     }
-    const totalW = measureTextWidth(trimmed, fontSize, bold);
+    const totalW = measureTextWidth(trimmed, fontSize, bold, budget);
     if (totalW <= maxWidth) {
       lines.push(trimmed);
       continue;
     }
     const words = trimmed.split(/\s+/);
-    let wrapped = greedyWrapParagraph(words, maxWidth, fontSize, bold);
+    let wrapped = greedyWrapParagraph(words, maxWidth, fontSize, bold, budget);
     if (wrapped.length >= 2) {
       const target = Math.min(maxWidth, Math.max(totalW / wrapped.length + 22, maxWidth * 0.62));
-      const balanced = greedyWrapParagraph(words, target, fontSize, bold);
+      const balanced = greedyWrapParagraph(words, target, fontSize, bold, budget);
       if (balanced.length === wrapped.length) {
         wrapped = balanced;
       }
     }
+    spend(budget, wrapped.length);
     lines.push(...wrapped);
   }
 
@@ -3802,19 +4014,22 @@ function wrapStyledText(
   maxWidth        ,
   fontSize        ,
   baseBold         ,
-  autoWrap
+  autoWrap         ,
+  budget
 )                                                                          {
   if (!text) {
     return { lines: [], formattedLines: [], textWidth: 0 };
   }
   if (!isMarkdown) {
-    const lines = wrapText(text, maxWidth, fontSize, baseBold);
+    const lines = wrapText(text, maxWidth, fontSize, baseBold, budget);
+    spend(budget, lines.length * 120);
     const formattedLines                  = lines.map((l) => [{ text: l, bold: baseBold, italic: false }]);
-    const textWidth = Math.max(...lines.map((l) => measureTextWidth(l, fontSize, baseBold)), 0);
+    const textWidth = Math.max(...lines.map((l) => measureTextWidth(l, fontSize, baseBold, budget)), 0);
     return { lines, formattedLines, textWidth };
   }
 
   const paragraphs = text.split('\n');
+  spend(budget, paragraphs.length);
   const formattedLines                  = [];
   for (const para of paragraphs) {
     const trimmed = para.trim();
@@ -3822,22 +4037,25 @@ function wrapStyledText(
       formattedLines.push([{ text: '', bold: baseBold, italic: false }]);
       continue;
     }
-    const spans = parseMarkdownSpans(trimmed, baseBold);
-    const totalW = measureFormattedLineWidth(spans, fontSize);
+    const spans = parseMarkdownSpans(trimmed, baseBold, budget);
+    spend(budget, spans.length * 40);
+    const totalW = measureFormattedLineWidth(spans, fontSize, budget);
     if (!autoWrap || totalW <= maxWidth) {
       formattedLines.push(spans);
     } else {
-      let wrapped = wrapFormattedParagraph(spans, maxWidth, fontSize);
+      let wrapped = wrapFormattedParagraph(spans, maxWidth, fontSize, budget);
       if (wrapped.length >= 2) {
         const target = Math.min(maxWidth, Math.max(totalW / wrapped.length + 22, maxWidth * 0.62));
-        const balanced = wrapFormattedParagraph(spans, target, fontSize);
+        const balanced = wrapFormattedParagraph(spans, target, fontSize, budget);
         if (balanced.length === wrapped.length) wrapped = balanced;
       }
+      spend(budget, wrapped.length);
       formattedLines.push(...wrapped);
     }
   }
+  spend(budget, formattedLines.length * 120);
   const lines = formattedLines.map((fl) => fl.map((s) => s.text).join(''));
-  const textWidth = Math.max(...formattedLines.map((fl) => measureFormattedLineWidth(fl, fontSize)), 0);
+  const textWidth = Math.max(...formattedLines.map((fl) => measureFormattedLineWidth(fl, fontSize, budget)), 0);
   return { lines, formattedLines, textWidth };
 }
 
@@ -3845,11 +4063,13 @@ function resolveNodeTone(
   node          ,
   parsed                 ,
   colorMode               ,
-  incomingFailEdges
+  incomingFailEdges             ,
+  budget
 )            {
   if (colorMode === 'neutral') return 'gray';
 
   if (colorMode === 'classDef') {
+    spend(budget, node.classes.length);
     for (const cls of node.classes) {
       const def = parsed.classDefs.get(cls);
       if (def?.tone) return def.tone;
@@ -3935,10 +4155,11 @@ function resolveNodeTone(
   return 'gray';
 }
 
-function resolveEdgeTone(edge          , parsed                 , colorMode               )                   {
+function resolveEdgeTone(edge          , parsed                 , colorMode               , budget              )                   {
   if (colorMode === 'neutral') return null;
 
   if (colorMode === 'classDef') {
+    spend(budget, edge.classes.length);
     for (const cls of edge.classes) {
       const def = parsed.classDefs.get(cls);
       if (def?.tone) return def.tone;
@@ -3976,7 +4197,8 @@ function makeCenteredTextRel(cx        , cy        , textW        , textH       
 function computeNodeGeometry(
   node          ,
   decisionStyle                   ,
-  autoWrap
+  autoWrap         ,
+  budget
 )               {
   const isDecision = node.shape === 'diamond';
   const decisionKind = isDecision ? decisionStyle : null;
@@ -3989,7 +4211,7 @@ function computeNodeGeometry(
   else if (isDecision && decisionStyle === 'card') maxTextW = 225;
   else if (node.shape === 'icon' || node.shape === 'img') maxTextW = 180;
 
-  const styled = wrapStyledText(node.label, node.isMarkdown, maxTextW, 13, baseBold, autoWrap);
+  const styled = wrapStyledText(node.label, node.isMarkdown, maxTextW, 13, baseBold, autoWrap, budget);
   const { lines, formattedLines } = styled;
   const inlineIcon = node.shape === 'icon' && node.media?.icon ? undefined : node.media?.inlineIcon;
   const inlineIconExtra = inlineIcon ? (lines.length > 0 ? 36 : 28) : 0;
@@ -4258,13 +4480,14 @@ function measureEdgeLabel(
   label               ,
   isMarkdown         ,
   step               ,
-  autoWrap
+  autoWrap         ,
+  budget
 )                                                                                                                  {
   if (!label && step === null) return null;
   if (!label && step !== null) {
     return { width: 22, height: 22, lines: [], formattedLines: [], step };
   }
-  const styled = wrapStyledText(label , isMarkdown, 172, 11, true, autoWrap);
+  const styled = wrapStyledText(label , isMarkdown, 172, 11, true, autoWrap, budget);
   const textW = Math.max(styled.textWidth, 16);
   const stepPad = step !== null ? 16 : 0;
   return {
@@ -4314,7 +4537,8 @@ function layoutDag(
   items           ,
   edges           ,
   direction                    ,
-  rankState
+  rankState                 ,
+  budget
 )                  {
   const isHoriz = direction === 'LR' || direction === 'RL';
   const isRev = direction === 'BT' || direction === 'RL';
@@ -4333,6 +4557,7 @@ function layoutDag(
   const primaryDim = (it         )         => (isHoriz ? it.width : it.height);
   const crossDim = (it         )         => (isHoriz ? it.height : it.width);
 
+  spend(budget, items.length + edges.length);
   const outAdj = new Map                   ();
   const inCount = new Map                ();
   for (const it of items) {
@@ -4358,9 +4583,12 @@ function layoutDag(
   });
 
   function dfs(u        )       {
+    spend(budget, 1);
     visited.add(u);
     onStack.add(u);
-    for (const e of outAdj.get(u) ?? []) {
+    const outs = outAdj.get(u) ?? [];
+    spend(budget, outs.length);
+    for (const e of outs) {
       if (onStack.has(e.to)) {
         backEdgeIds.add(e.id);
       } else if (!visited.has(e.to)) {
@@ -4398,7 +4626,9 @@ function layoutDag(
     .map((it) => it.id);
 
   const topo           = [];
+  spend(budget, items.length + forwardEdges.length);
   while (queue.length > 0) {
+    spend(budget, 1);
     const u = queue.shift() ;
     topo.push(u);
     for (const e of dagOut.get(u) ?? []) {
@@ -4411,6 +4641,7 @@ function layoutDag(
   const computeRanks = (
     edgeLen
   )                                                                  => {
+    spend(budget, items.length + forwardEdges.length);
     const rMap = new Map                ();
     for (const it of items) rMap.set(it.id, 0);
     for (const u of topo) {
@@ -4424,9 +4655,11 @@ function layoutDag(
     }
     for (let i = topo.length - 1; i >= 0; i--) {
       const u = topo[i] ;
-      if ((dagIn.get(u)?.length ?? 0) === 0 && (dagOut.get(u)?.length ?? 0) > 0) {
+      const outs = dagOut.get(u);
+      if ((dagIn.get(u)?.length ?? 0) === 0 && (outs?.length ?? 0) > 0) {
+        spend(budget, outs .length);
         let best = Infinity;
-        for (const e of dagOut.get(u) ) {
+        for (const e of outs ) {
           best = Math.min(best, (rMap.get(e.to) ?? 0) - edgeLen(e));
         }
         if (Number.isFinite(best) && best > (rMap.get(u) ?? 0)) {
@@ -4491,6 +4724,7 @@ function layoutDag(
   const { rank, maxR, dummyCount } = chosen;
   rankState.ranksUsed += maxR + 1;
   rankState.dummiesUsed += dummyCount;
+  spend(budget, forwardEdges.length + dummyCount * 8 + maxR + 1);
 
   const allItems = new Map                 (itemMap);
   const segEdges                                                          = [];
@@ -4561,6 +4795,7 @@ function layoutDag(
     itemIsDummy[idx] = it.isDummy ? 1 : 0;
   }
   const itemCount = idxToId.length;
+  spend(budget, itemCount + segEdges.length);
   const upperAdj             = Array.from({ length: itemCount }, () => []);
   const lowerAdj             = Array.from({ length: itemCount }, () => []);
   for (const [id, ns] of upperNeighbors) {
@@ -4580,6 +4815,7 @@ function layoutDag(
   const EMPTY_NUMS           = [];
 
   function syncLayerPos(layer          )       {
+    spend(budget, layer.length);
     for (let i = 0; i < layer.length; i++) nodePos[layer[i] ] = i;
   }
   for (const layer of idxLayers) syncLayerPos(layer);
@@ -4593,13 +4829,16 @@ function layoutDag(
   function countLayerCrossings(topLayer          , botLayer          )         {
     const m = botLayer.length;
     if (m <= 1 || topLayer.length <= 1) return 0;
+    spend(budget, m + topLayer.length);
     bit.fill(0, 0, m + 1);
     let inserted = 0;
     let crossings = 0;
+    const bitSteps = 32 - Math.clz32(m + 1);
     for (let i = 0; i < topLayer.length; i++) {
       const adj = lowerAdj[topLayer[i] ] ;
       const len = adj.length;
       if (len === 0) continue;
+      spend(budget, len * bitSteps * 2);
       for (let k = 0; k < len; k++) {
         let idx = nodePos[adj[k] ]  + 1;
         let le = 0;
@@ -4622,6 +4861,7 @@ function layoutDag(
   }
 
   function totalCrossings(ls            )         {
+    spend(budget, ls.length);
     let total = 0;
     for (let r = 0; r < ls.length - 1; r++) {
       total += countLayerCrossings(ls[r] , ls[r + 1] );
@@ -4630,6 +4870,7 @@ function layoutDag(
   }
 
   function fillSortedPositions(layer          , adjList            , singles            , multis            )       {
+    spend(budget, layer.length);
     for (let i = 0; i < layer.length; i++) {
       const adj = adjList[layer[i] ] ;
       const len = adj.length;
@@ -4640,10 +4881,12 @@ function layoutDag(
       } else {
         singles[i] = -2;
         if (len === 2) {
+          spend(budget, 2);
           const a = nodePos[adj[0] ] ;
           const b = nodePos[adj[1] ] ;
           multis[i] = a <= b ? [a, b] : [b, a];
         } else {
+          spend(budget, len * (32 - Math.clz32(len)));
           const out = new Array        (len);
           for (let k = 0; k < len; k++) out[k] = nodePos[adj[k] ] ;
           out.sort((a, b) => a - b);
@@ -4657,6 +4900,7 @@ function layoutDag(
     if (sa === -1 || sb === -1) return 0;
     if (sa >= 0 && sb >= 0) return sa > sb ? 1 : sa < sb ? -1 : 0;
     if (sa >= 0) {
+      spend(budget, b.length);
       let gt = 0;
       let lt = 0;
       for (let i = 0; i < b.length; i++) {
@@ -4667,6 +4911,7 @@ function layoutDag(
       return gt - lt;
     }
     if (sb >= 0) {
+      spend(budget, a.length);
       let gt = 0;
       let lt = 0;
       for (let i = 0; i < a.length; i++) {
@@ -4677,6 +4922,7 @@ function layoutDag(
       return gt - lt;
     }
     const lb = b.length;
+    spend(budget, a.length + lb);
     let gt = 0;
     let lt = 0;
     let j = 0;
@@ -4709,34 +4955,40 @@ function layoutDag(
   for (let iter = 0; iter < 12 && bestCross > 0; iter++) {
     for (let r = 1; r < idxLayers.length; r++) {
       const layer = idxLayers[r] ;
+      spend(budget, layer.length + 1);
       for (let idx = 0; idx < layer.length; idx++) {
         const id = layer[idx] ;
         const ns = upperAdj[id] ;
         if (ns.length === 0) {
           scores[id] = idx;
         } else {
+          spend(budget, ns.length);
           let sum = 0;
           for (let k = 0; k < ns.length; k++) sum += nodePos[ns[k] ] ;
           scores[id] = sum / ns.length;
         }
       }
+      if (layer.length > 1) spend(budget, layer.length * (32 - Math.clz32(layer.length)));
       layer.sort(compareByScore);
       syncLayerPos(layer);
     }
 
     for (let r = idxLayers.length - 2; r >= 0; r--) {
       const layer = idxLayers[r] ;
+      spend(budget, layer.length + 1);
       for (let idx = 0; idx < layer.length; idx++) {
         const id = layer[idx] ;
         const ns = lowerAdj[id] ;
         if (ns.length === 0) {
           scores[id] = idx;
         } else {
+          spend(budget, ns.length);
           let sum = 0;
           for (let k = 0; k < ns.length; k++) sum += nodePos[ns[k] ] ;
           scores[id] = sum / ns.length;
         }
       }
+      if (layer.length > 1) spend(budget, layer.length * (32 - Math.clz32(layer.length)));
       layer.sort(compareByScore);
       syncLayerPos(layer);
     }
@@ -4751,6 +5003,7 @@ function layoutDag(
         const hasDown = r < idxLayers.length - 1;
         if (hasUp) fillSortedPositions(layer, upperAdj, upSingles, upMultis);
         if (hasDown) fillSortedPositions(layer, lowerAdj, downSingles, downMultis);
+        spend(budget, layer.length);
         for (let i = 0; i < layer.length - 1; i++) {
           let delta = 0;
           if (hasUp) delta += pairCrossingDelta(upSingles[i] , upSingles[i + 1] , upMultis[i] , upMultis[i + 1] );
@@ -4804,6 +5057,7 @@ function layoutDag(
   });
 
   const layerGaps           = [];
+  spend(budget, finalLayers.length * forwardEdges.length + itemCount);
   for (let r = 0; r < finalLayers.length - 1; r++) {
     let gap = isHoriz ? LAYER_GAP_BASE_H : LAYER_GAP_BASE_V;
     for (const e of forwardEdges) {
@@ -4866,6 +5120,7 @@ function layoutDag(
 
   function packLayerTowardTargets(layer          , n        )       {
     if (n === 0) return;
+    spend(budget, n);
 
     let top = 0;
     for (let i = 0; i < n; i++) {
@@ -4900,6 +5155,7 @@ function layoutDag(
           blkOffsetSum[l] = blkOffsetSum[l]  + rightLen * shift + blkOffsetSum[r] ;
           blkLastOffset[l] = shift + blkLastOffset[r] ;
           top--;
+          spend(budget, 1);
         } else {
           break;
         }
@@ -4919,6 +5175,7 @@ function layoutDag(
   }
 
   for (let pass = 0; pass < 10; pass++) {
+    spend(budget, bestLayers.length);
     for (let r = 1; r < bestLayers.length; r++) {
       const layer = bestLayers[r] ;
       const n = layer.length;
@@ -4928,6 +5185,7 @@ function layoutDag(
         if (ups.length === 0) {
           packTargets[i] = crossCenter[id] ;
         } else {
+          spend(budget, ups.length);
           let sum = 0;
           for (let k = 0; k < ups.length; k++) sum += crossCenter[ups[k] ] ;
           packTargets[i] = sum / ups.length;
@@ -4944,6 +5202,7 @@ function layoutDag(
         if (downs.length === 0) {
           packTargets[i] = crossCenter[id] ;
         } else {
+          spend(budget, downs.length);
           let sum = 0;
           for (let k = 0; k < downs.length; k++) sum += crossCenter[downs[k] ] ;
           packTargets[i] = sum / downs.length;
@@ -4968,6 +5227,7 @@ function layoutDag(
 
   const positions = new Map                                                ();
   const allCoords = new Map               ();
+  spend(budget, itemCount);
 
   for (const [id, it] of allItems) {
     const r = rankMap.get(id) ?? 0;
@@ -5172,7 +5432,8 @@ function shapeBoundaryPoint(
   return { x: cx + dx * t, y: cy + dy * t };
 }
 
-function simplifyPolyline(pts         )          {
+function simplifyPolyline(pts         , budget               )          {
+  spend(budget, pts.length);
   const dedup          = [];
   for (const p of pts) {
     const last = dedup.at(-1);
@@ -5194,8 +5455,9 @@ function simplifyPolyline(pts         )          {
   return out;
 }
 
-function pointAtFraction(pts         , frac        )                                   {
+function pointAtFraction(pts         , frac        , budget               )                                   {
   if (pts.length < 2) return { point: pts[0] ?? { x: 0, y: 0 }, tangent: { x: 1, y: 0 } };
+  spend(budget, pts.length);
   let total = 0;
   const lens           = [];
   for (let i = 0; i < pts.length - 1; i++) {
@@ -5279,15 +5541,20 @@ function layoutFlowchart(
   const decisionStyle                    = options?.decisionStyle ?? 'card';
   const colorMode                = options?.colorMode ?? 'role';
   const autoWrap = parsed.config.markdownAutoWrap;
+  const maxRanks = options?.maxRanks ?? DEFAULT_FLOWCHART_LIMITS.maxRanks;
+  const maxDummyNodes = options?.maxDummyNodes ?? DEFAULT_FLOWCHART_LIMITS.maxDummyNodes;
+  const budget = createLayoutBudget(options?.maxLayoutWork ?? DEFAULT_FLOWCHART_LIMITS.maxLayoutWork);
 
   const subgraphMap = new Map                      (parsed.subgraphs.map((s) => [s.id, s]));
   const nodeMap = new Map                  (parsed.nodes.map((n) => [n.id, n]));
+  spend(budget, parsed.nodes.length + parsed.subgraphs.length + parsed.edges.length);
 
   // Resolve collapsed subgraphs: any node/subgraph inside a collapsed ancestor redirects to the outermost collapsed ancestor.
   function outermostCollapsedAncestor(id        , isSg         )                {
     let cur                = isSg ? id : (nodeMap.get(id)?.subgraphId ?? null);
     let outermost                = null;
     while (cur) {
+      spend(budget, 1);
       const sg = subgraphMap.get(cur);
       if (!sg) break;
       if (sg.collapsed) outermost = sg.id;
@@ -5347,15 +5614,17 @@ function layoutFlowchart(
 
   const nodeGeom = new Map                      ();
   const nodeTone = new Map                   ();
+  spend(budget, visibleNodes.length);
   for (const n of visibleNodes) {
-    nodeGeom.set(n.id, computeNodeGeometry(n, decisionStyle, autoWrap));
-    nodeTone.set(n.id, resolveNodeTone(n, parsed, colorMode, incomingFailEdges));
+    nodeGeom.set(n.id, computeNodeGeometry(n, decisionStyle, autoWrap, budget));
+    nodeTone.set(n.id, resolveNodeTone(n, parsed, colorMode, incomingFailEdges, budget));
   }
 
   function ownerChain(id        , isSg         )           {
     const chain           = [id];
     let cur                = isSg ? (subgraphMap.get(id)?.parentId ?? null) : (nodeMap.get(id)?.subgraphId ?? null);
     while (cur) {
+      spend(budget, 1);
       chain.push(cur);
       cur = subgraphMap.get(cur)?.parentId ?? null;
     }
@@ -5404,10 +5673,10 @@ function layoutFlowchart(
       const csg = subgraphMap.get(csgId) ;
       if (csg.collapsed) {
         const displayTitle = csg.title || csg.id;
-        const styled = wrapStyledText(displayTitle, csg.titleIsMarkdown, 210, 13, true, autoWrap);
+        const styled = wrapStyledText(displayTitle, csg.titleIsMarkdown, 210, 13, true, autoWrap, budget);
         const count = collapsedNodeCounts.get(csgId) ?? 0;
         const badgeText = count > 0 ? `+ ${count}` : '+';
-        const badgeW = measureTextWidth(badgeText, 10, true) + 18;
+        const badgeW = measureTextWidth(badgeText, 10, true, budget) + 18;
         const boxW = Math.max(136, Math.ceil(styled.textWidth + badgeW + 44));
         const boxH = Math.max(50, Math.ceil(Math.max(1, styled.lines.length) * NODE_LINE_H + 28));
         childSgLayouts.set(csgId, {
@@ -5427,7 +5696,7 @@ function layoutFlowchart(
       const subLayout = layoutContainer(csgId, depth + 1, dir);
       const maxTitleW = Math.max(160, subLayout.width + SG_PAD_X * 2 - 24);
       const styledTitle = csg.title
-        ? wrapStyledText(csg.title, csg.titleIsMarkdown, maxTitleW, 11, true, autoWrap)
+        ? wrapStyledText(csg.title, csg.titleIsMarkdown, maxTitleW, 11, true, autoWrap, budget)
         : { lines: [], formattedLines: [], textWidth: 0 };
       const titleW = styledTitle.lines.length ? styledTitle.textWidth + 28 : 0;
       const headerH = styledTitle.lines.length ? Math.max(SG_HEADER_H, styledTitle.lines.length * 15 + 16) : 16;
@@ -5461,12 +5730,13 @@ function layoutFlowchart(
 
     const dagEdges            = [];
     const directEdgeMap = new Set        ();
+    spend(budget, childNodeIds.length + childSgIds.length + activeEdges.length);
 
     for (const e of activeEdges) {
       const u = directChildFor(e.from, e.fromIsSubgraph);
       const v = directChildFor(e.to, e.toIsSubgraph);
       if (!u || !v || u === v) continue;
-      const lbl = measureEdgeLabel(e.label, e.isMarkdown, e.step, autoWrap);
+      const lbl = measureEdgeLabel(e.label, e.isMarkdown, e.step, autoWrap, budget);
       dagEdges.push({
         id: e.index,
         from: u,
@@ -5480,7 +5750,7 @@ function layoutFlowchart(
       }
     }
 
-    const dag = layoutDag(dagItems, dagEdges, dir, rankState);
+    const dag = layoutDag(dagItems, dagEdges, dir, rankState, budget);
 
     const nodePos = new Map                                                ();
     const sgRects = new Map
@@ -5548,6 +5818,7 @@ function layoutFlowchart(
       for (const [nid, np] of lay.nodePos) {
         nodePos.set(nid, { x: np.x + ox, y: np.y + oy, rank: np.rank });
       }
+      spend(budget, lay.nodePos.size * 2 + lay.sgRects.size * 2 + lay.waypoints.size + lay.backEdgeIds.size);
       for (const [subSgId, sr] of lay.sgRects) {
         sgRects.set(subSgId, {
           ...sr,
@@ -5556,6 +5827,7 @@ function layoutFlowchart(
         });
       }
       for (const [eid, pts] of lay.waypoints) {
+        spend(budget, pts.length);
         waypoints.set(
           eid,
           pts.map((pt) => ({ x: pt.x + ox, y: pt.y + oy }))
@@ -5578,8 +5850,8 @@ function layoutFlowchart(
   }
 
   const rankState                  = {
-    maxRanks: MAX_LAYOUT_RANKS,
-    maxDummyNodes: MAX_LAYOUT_DUMMY_NODES,
+    maxRanks,
+    maxDummyNodes,
     ranksUsed: 0,
     dummiesUsed: 0,
     remainingItems: visibleNodes.length + visibleSubgraphs.length,
@@ -5681,6 +5953,7 @@ function layoutFlowchart(
     let dir = parsed.direction;
     let sgId = ln.node.subgraphId;
     while (sgId) {
+      spend(budget, 1);
       const sg = subgraphMap.get(sgId);
       if (sg?.direction) {
         dir = sg.direction;
@@ -5706,6 +5979,7 @@ function layoutFlowchart(
       }
     }
     while (lca) {
+      spend(budget, 1);
       const sg = subgraphMap.get(lca);
       if (sg?.direction) return sg.direction;
       lca = sg?.parentId ?? null;
@@ -5726,6 +6000,7 @@ function layoutFlowchart(
 
   function portFraction(list                        , edge          , isOut         , isHoriz         )         {
     if (!list || list.length <= 1) return 0;
+    spend(budget, list.length * (32 - Math.clz32(list.length)) * 2 + list.length);
     const sorted = [...list].sort((a, b) => {
       const ea = getEndpoint(isOut ? a.to : a.from, isOut ? a.toIsSubgraph : a.fromIsSubgraph);
       const eb = getEndpoint(isOut ? b.to : b.from, isOut ? b.toIsSubgraph : b.fromIsSubgraph);
@@ -5760,6 +6035,7 @@ function layoutFlowchart(
   ];
 
   const routedEdges               = [];
+  spend(budget, activeEdges.length + allObstacleBoxes.length);
 
   for (const e of activeEdges) {
     const src = getEndpoint(e.from, e.fromIsSubgraph);
@@ -5769,13 +6045,14 @@ function layoutFlowchart(
     const dir = effectiveDir(e);
     const isHoriz = dir === 'LR' || dir === 'RL';
     const isRev = dir === 'BT' || dir === 'RL';
-    const edgeTone = resolveEdgeTone(e, parsed, colorMode);
+    const edgeTone = resolveEdgeTone(e, parsed, colorMode, budget);
     const isSelfLoop = e.from === e.to && e.fromIsSubgraph === e.toIsSubgraph;
     const isBack = !isSelfLoop && rootLayout.backEdgeIds.has(e.index);
     const pOff = parallelOffsetMap.get(e.index) ?? 0;
 
     let points          = [];
 
+    spend(budget, allObstacleBoxes.length);
     const obstacles = allObstacleBoxes.filter(
       (nb) => !(nb.id === e.from && nb.isSg === e.fromIsSubgraph) && !(nb.id === e.to && nb.isSg === e.toIsSubgraph)
     );
@@ -5793,9 +6070,11 @@ function layoutFlowchart(
             continue;
           }
           if (segmentIntersectsRect(a, b, box, 2)) {
+            spend(budget, j + 1);
             return true;
           }
         }
+        spend(budget, obstacles.length + 1);
       }
       return false;
     };
@@ -5873,6 +6152,7 @@ function layoutFlowchart(
         const spanMaxX = Math.max(sb.x + sb.width, db.x + db.width) + 10;
         let minY = Math.min(sb.y, db.y);
         let maxY = Math.max(sb.y + sb.height, db.y + db.height);
+        spend(budget, allObstacleBoxes.length);
         for (const nb of allObstacleBoxes) {
           if (nb.box.x + nb.box.width >= spanMinX && nb.box.x <= spanMaxX) {
             minY = Math.min(minY, nb.box.y);
@@ -5909,6 +6189,7 @@ function layoutFlowchart(
         const spanMaxY = Math.max(sb.y + sb.height, db.y + db.height) + 10;
         let minX = Math.min(sb.x, db.x);
         let maxX = Math.max(sb.x + sb.width, db.x + db.width);
+        spend(budget, allObstacleBoxes.length);
         for (const nb of allObstacleBoxes) {
           if (nb.box.y + nb.box.height >= spanMinY && nb.box.y <= spanMaxY) {
             minX = Math.min(minX, nb.box.x);
@@ -6030,6 +6311,7 @@ function layoutFlowchart(
 
       const pShift = pOff * 28;
       if (wps.length > 0) {
+        spend(budget, wps.length);
         const corridor          = [startPt];
         const firstWp = wps[0] ;
         if (!isHoriz) {
@@ -6062,7 +6344,7 @@ function layoutFlowchart(
           corridor.push({ x: endBendX, y: endPt.y });
         }
         corridor.push(endPt);
-        points = simplifyPolyline(corridor);
+        points = simplifyPolyline(corridor, budget);
       } else {
         if (!isHoriz) {
           const exitedSide = Math.abs(startPt.y - scy) < 1 && Math.abs(startPt.x - scx) > 4;
@@ -6124,6 +6406,7 @@ function layoutFlowchart(
           const maxY = Math.max(sPt.y, ePt.y);
           let minObsX = Infinity;
           let maxObsX = -Infinity;
+          spend(budget, obstacles.length);
           for (const obs of obstacles) {
             if (obs.box.y + obs.box.height >= minY && obs.box.y <= maxY) {
               minObsX = Math.min(minObsX, obs.box.x);
@@ -6144,6 +6427,7 @@ function layoutFlowchart(
           const maxX = Math.max(sPt.x, ePt.x);
           let minObsY = Infinity;
           let maxObsY = -Infinity;
+          spend(budget, obstacles.length);
           for (const obs of obstacles) {
             if (obs.box.x + obs.box.width >= minX && obs.box.x <= maxX) {
               minObsY = Math.min(minObsY, obs.box.y);
@@ -6184,14 +6468,26 @@ function layoutFlowchart(
     if (ls.collapsed) {
       occupied.push({ x: ls.x, y: ls.y, width: ls.width, height: ls.height });
     } else if (ls.titleLines.length > 0) {
-      const tw = Math.max(...ls.titleLines.map((l) => measureTextWidth(l, 11, true))) + 24;
+      const tw = Math.max(...ls.titleLines.map((l) => measureTextWidth(l, 11, true, budget))) + 24;
       occupied.push({ x: ls.x + 8, y: ls.y + 4, width: tw, height: ls.titleLines.length * 15 + 10 });
     }
   }
 
+  const overlapsOccupied = (rect         , pad        )          => {
+    for (let k = 0; k < occupied.length; k++) {
+      if (rectsOverlap(rect, occupied[k] , pad)) {
+        spend(budget, k + 1);
+        return true;
+      }
+    }
+    spend(budget, occupied.length + 1);
+    return false;
+  };
+
+  spend(budget, routedEdges.length);
   for (const re of routedEdges) {
     if (re.edge.lineStyle === 'invisible' || re.points.length < 2) continue;
-    const measured = measureEdgeLabel(re.edge.label, re.edge.isMarkdown, re.edge.step, autoWrap);
+    const measured = measureEdgeLabel(re.edge.label, re.edge.isMarkdown, re.edge.step, autoWrap, budget);
     if (!measured) continue;
     const { width: lw, height: lh, lines, formattedLines, step } = measured;
 
@@ -6216,9 +6512,9 @@ function layoutFlowchart(
     } else {
       const fracs = [0.5, 0.42, 0.58, 0.33, 0.67, 0.25, 0.75, 0.18, 0.82];
       for (const f of fracs) {
-        candidates.push(pointAtFraction(re.points, f).point);
+        candidates.push(pointAtFraction(re.points, f, budget).point);
       }
-      const mid = pointAtFraction(re.points, 0.5);
+      const mid = pointAtFraction(re.points, 0.5, budget);
       const nx = -mid.tangent.y;
       const ny = mid.tangent.x;
       for (const dist of [16, -16, 28, -28, 42, -42]) {
@@ -6231,7 +6527,7 @@ function layoutFlowchart(
 
     for (const c of candidates) {
       const rect          = { x: c.x - lw / 2, y: c.y - lh / 2, width: lw, height: lh };
-      if (!occupied.some((occ) => rectsOverlap(rect, occ, 6))) {
+      if (!overlapsOccupied(rect, 6)) {
         chosen = c;
         placed = true;
         break;
@@ -6253,7 +6549,7 @@ function layoutFlowchart(
         ];
         for (const [dx, dy] of offsets) {
           const rect          = { x: base.x + dx - lw / 2, y: base.y + dy - lh / 2, width: lw, height: lh };
-          if (!occupied.some((occ) => rectsOverlap(rect, occ, 5))) {
+          if (!overlapsOccupied(rect, 5)) {
             chosen = { x: base.x + dx, y: base.y + dy };
             break outer;
           }
@@ -6282,6 +6578,7 @@ function layoutFlowchart(
   for (const ls of layoutSubgraphs) expand(ls.x, ls.y, ls.x + ls.width, ls.y + ls.height);
   for (const re of routedEdges) {
     if (re.edge.lineStyle === 'invisible') continue;
+    spend(budget, re.points.length + 1);
     for (const pt of re.points) expand(pt.x - 10, pt.y - 10, pt.x + 10, pt.y + 10);
     if (re.label) {
       expand(
@@ -6301,8 +6598,8 @@ function layoutFlowchart(
   }
 
   const contentW = maxX - minX;
-  const titleLines = parsed.title ? wrapText(parsed.title, Math.max(320, contentW), 15, true) : [];
-  const titleW = titleLines.length ? Math.max(...titleLines.map((l) => measureTextWidth(l, 15, true))) : 0;
+  const titleLines = parsed.title ? wrapText(parsed.title, Math.max(320, contentW), 15, true, budget) : [];
+  const titleW = titleLines.length ? Math.max(...titleLines.map((l) => measureTextWidth(l, 15, true, budget))) : 0;
   const titleBlockH = titleLines.length ? titleLines.length * TITLE_LINE_H + 16 : 0;
 
   const finalInnerW = Math.max(contentW, titleW);
@@ -6323,6 +6620,7 @@ function layoutFlowchart(
     ls.y += shiftY;
   }
   for (const re of routedEdges) {
+    spend(budget, re.points.length + 1);
     for (const pt of re.points) {
       pt.x += shiftX;
       pt.y += shiftY;
@@ -6676,6 +6974,7 @@ function renderFlowchartSvg(
   if (options?.maxEdges !== undefined) limits.maxEdges = options.maxEdges;
   if (options?.maxSubgraphs !== undefined) limits.maxSubgraphs = options.maxSubgraphs;
   if (options?.maxSubgraphDepth !== undefined) limits.maxSubgraphDepth = options.maxSubgraphDepth;
+  if (options?.maxLabelLength !== undefined) limits.maxLabelLength = options.maxLabelLength;
 
   const parsed = parseFlowchart(source, limits);
   const laid = layoutFlowchart(parsed, options);

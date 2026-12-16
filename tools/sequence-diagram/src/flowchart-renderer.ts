@@ -329,6 +329,7 @@ export function renderFlowchartSvg(
   if (options?.maxEdges !== undefined) limits.maxEdges = options.maxEdges;
   if (options?.maxSubgraphs !== undefined) limits.maxSubgraphs = options.maxSubgraphs;
   if (options?.maxSubgraphDepth !== undefined) limits.maxSubgraphDepth = options.maxSubgraphDepth;
+  if (options?.maxLabelLength !== undefined) limits.maxLabelLength = options.maxLabelLength;
 
   const parsed = parseFlowchart(source, limits);
   const laid = layoutFlowchart(parsed, options);

@@ -2,13 +2,23 @@ import { utf8ByteLength } from './parser.ts';
 import type { ClassDefStyle, EdgeHead, EdgeLineStyle, EdgeRoutingStyle, FlowchartConfig, FlowchartDirection, FlowchartLimits, FlowEdge, FlowNode, FlowSubgraph, IconForm, MediaLabelPos, NodeMediaSpec, NodeShape, OrbitIconName, OrbitTone, ParsedFlowchart } from './flowchart-types.ts';
 
 export const DEFAULT_FLOWCHART_LIMITS: Readonly<FlowchartLimits> = Object.freeze({
-  maxBytes: 512 * 1024,
+  maxBytes: 128 * 1024,
   maxLines: 5000,
   maxNodes: 200,
   maxEdges: 500,
   maxSubgraphs: 64,
   maxSubgraphDepth: 16,
+  maxLabelLength: 2000,
+  maxRanks: 300,
+  maxDummyNodes: 8000,
+  maxLayoutWork: 45_000_000,
 });
+
+function checkLabelLength(value: string, kind: string, limit: number, lineNo: number): void {
+  if (value.length > limit) {
+    throw new Error(`Line ${lineNo}: ${kind} exceeds the ${limit}-character limit.`);
+  }
+}
 
 const MAX_EDGE_MIN_LEN = 10;
 
@@ -639,7 +649,8 @@ function splitStatements(line: string): string[] {
 
 function parseYamlFrontMatter(
   rawLines: string[],
-  config: FlowchartConfig
+  config: FlowchartConfig,
+  maxLabelLength: number
 ): { startIdx: number; title: string | null } {
   let first = 0;
   while (first < rawLines.length && rawLines[first]!.trim() === '') first++;
@@ -687,6 +698,7 @@ function parseYamlFrontMatter(
     const fullPath = pathStack.map((p) => p.key).join('.');
 
     if (fullPath === 'title' && val) {
+      checkLabelLength(val, 'Chart title', maxLabelLength, i + 1);
       title = val;
     } else if (fullPath === 'config.flowchart.curve' && val) {
       const mapped = mapMermaidCurve(val);
@@ -981,6 +993,136 @@ function parseMetadataEntries(inner: string, lineNo: number): Record<string, { v
   }
 
   return entries;
+}
+
+interface InlineEdgeMatch {
+  startHead: string | undefined;
+  rawLabel: string;
+  runLen: number;
+  endHead: string | undefined;
+  consumed: number;
+}
+
+function isWhitespaceAt(s: string, idx: number): boolean {
+  if (idx < 0 || idx >= s.length) return false;
+  const c = s.charCodeAt(idx);
+  if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || c === 0xa0) return true;
+  return c >= 0x1680 && /\s/.test(s[idx]!);
+}
+
+// Linear-time matcher for inline-text edges (`-. text .->`, `== text ==>`, `-- text -->`).
+// Avoids the cubic backtracking of `/\s+(.+?)\s+-{2,}/` on long whitespace runs.
+function matchInlineTextEdge(rem: string, kind: 'dotted' | 'thick' | 'solid'): InlineEdgeMatch | null {
+  const len = rem.length;
+  let p = 0;
+  let startHead: string | undefined;
+  if (p < len && (rem[p] === '<' || rem[p] === 'o' || rem[p] === 'x')) {
+    startHead = rem[p];
+    p++;
+  }
+  const openToken = kind === 'dotted' ? '-.' : kind === 'thick' ? '==' : '--';
+  if (!rem.startsWith(openToken, p)) return null;
+  p += 2;
+  const wsStart = p;
+  while (p < len && isWhitespaceAt(rem, p)) p++;
+  if (p === wsStart) return null;
+
+  const matchCloserAt = (c: number): { runLen: number; endHead: string | undefined; endPos: number } | null => {
+    let runLen: number;
+    let after: number;
+    if (kind === 'dotted') {
+      if (!rem.startsWith('.-', c)) return null;
+      runLen = 1;
+      after = c + 2;
+    } else {
+      const code = kind === 'thick' ? 61 : 45;
+      let k = c;
+      while (k < len && rem.charCodeAt(k) === code) k++;
+      runLen = k - c;
+      if (runLen < 2) return null;
+      after = k;
+    }
+    let endHead: string | undefined;
+    if (after < len && (rem[after] === '>' || rem[after] === 'o' || rem[after] === 'x')) {
+      endHead = rem[after];
+      after++;
+    }
+    if (after < len && !isWhitespaceAt(rem, after) && !isIdStart(rem[after]!)) return null;
+    return { runLen, endHead, endPos: after };
+  };
+
+  const matchTrailingCloser = (afterLabel: number): { runLen: number; endHead: string | undefined; endPos: number } | null => {
+    let c = afterLabel;
+    while (c < len && isWhitespaceAt(rem, c)) c++;
+    if (c === afterLabel) return null;
+    return matchCloserAt(c);
+  };
+
+  if (rem.startsWith('"`', p)) {
+    const close = rem.indexOf('`"', p + 2);
+    if (close !== -1) {
+      const cl = matchTrailingCloser(close + 2);
+      if (cl) return { startHead, rawLabel: rem.slice(p, close + 2), ...cl, consumed: cl.endPos };
+    }
+  }
+  if (rem.charCodeAt(p) === 34) {
+    let q = p + 1;
+    while (q < len) {
+      const c = rem.charCodeAt(q);
+      if (c === 92 && q + 1 < len) {
+        q += 2;
+        continue;
+      }
+      if (c === 34) {
+        const cl = matchTrailingCloser(q + 1);
+        if (cl) return { startHead, rawLabel: rem.slice(p, q + 1), ...cl, consumed: cl.endPos };
+        break;
+      }
+      q++;
+    }
+  }
+  if (p - wsStart >= 3) {
+    const cl = matchCloserAt(p);
+    if (cl) return { startHead, rawLabel: ' ', ...cl, consumed: cl.endPos };
+  }
+
+  let lineEnd = p;
+  while (lineEnd < len) {
+    const c = rem.charCodeAt(lineEnd);
+    if (c === 10 || c === 13 || (kind !== 'dotted' && (c === 0x2028 || c === 0x2029))) break;
+    lineEnd++;
+  }
+  const matchAfterLineEnd = (): InlineEdgeMatch | null => {
+    let afterNl = lineEnd;
+    while (afterNl < len && isWhitespaceAt(rem, afterNl)) afterNl++;
+    if (afterNl === lineEnd || afterNl === p) return null;
+    const cl = matchCloserAt(afterNl);
+    return cl ? { startHead, rawLabel: rem.slice(p, lineEnd), ...cl, consumed: cl.endPos } : null;
+  };
+  if (kind === 'dotted') {
+    const dot = rem.indexOf('.', p);
+    if (dot !== -1 && dot < lineEnd) {
+      if (dot <= p || !isWhitespaceAt(rem, dot - 1)) return null;
+      const cl = matchCloserAt(dot);
+      return cl ? { startHead, rawLabel: rem.slice(p, dot), ...cl, consumed: cl.endPos } : null;
+    }
+    return matchAfterLineEnd();
+  }
+  const needle = kind === 'thick' ? '==' : '--';
+  const code = kind === 'thick' ? 61 : 45;
+  let search = p + 2;
+  while (search < lineEnd) {
+    const c = rem.indexOf(needle, search);
+    if (c === -1 || c >= lineEnd) break;
+    if (isWhitespaceAt(rem, c - 1)) {
+      const cl = matchCloserAt(c);
+      if (cl) return { startHead, rawLabel: rem.slice(p, c), ...cl, consumed: cl.endPos };
+    }
+    let next = c + 2;
+    while (next < lineEnd && rem.charCodeAt(next) === code) next++;
+    search = next;
+  }
+  return matchAfterLineEnd();
 }
 
 function isIdStart(ch: string): boolean {
@@ -1475,15 +1617,15 @@ class LineScanner {
     }
 
     // 2. Dotted inline text edge
-    m = rem.match(/^([<ox])?-\.\s+("`[\s\S]*?`"|"(?:\\.|[^"])*"|[^.\r\n]+?)\s+\.-([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
-    if (m) {
-      const norm = normalizeLabelInfo(m[2]!.trim());
-      this.pos += m[0].length;
+    const dotInline = matchInlineTextEdge(rem, 'dotted');
+    if (dotInline) {
+      const norm = normalizeLabelInfo(dotInline.rawLabel.trim());
+      this.pos += dotInline.consumed;
       return {
         id: edgeId,
         lineStyle: 'dotted',
-        startHead: this.parseHeadChar(m[1]),
-        endHead: this.parseHeadChar(m[3]),
+        startHead: this.parseHeadChar(dotInline.startHead),
+        endHead: this.parseHeadChar(dotInline.endHead),
         label: norm.text,
         isMarkdown: norm.isMarkdown,
         minLen: 1,
@@ -1508,18 +1650,18 @@ class LineScanner {
     }
 
     // 4. Thick inline text edge
-    m = rem.match(/^([<ox])?==\s+("`[\s\S]*?`"|"(?:\\.|[^"])*"|.+?)\s+(={2,})([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
-    if (m && (m[4] || m[3]!.length >= 3)) {
-      const norm = normalizeLabelInfo(m[2]!.trim());
-      this.pos += m[0].length;
+    const thickInline = matchInlineTextEdge(rem, 'thick');
+    if (thickInline && (thickInline.endHead || thickInline.runLen >= 3)) {
+      const norm = normalizeLabelInfo(thickInline.rawLabel.trim());
+      this.pos += thickInline.consumed;
       return {
         id: edgeId,
         lineStyle: 'thick',
-        startHead: this.parseHeadChar(m[1]),
-        endHead: this.parseHeadChar(m[4]),
+        startHead: this.parseHeadChar(thickInline.startHead),
+        endHead: this.parseHeadChar(thickInline.endHead),
         label: norm.text,
         isMarkdown: norm.isMarkdown,
-        minLen: clampEdgeMinLen(m[3]!.length - (m[4] ? 1 : 2)),
+        minLen: clampEdgeMinLen(thickInline.runLen - (thickInline.endHead ? 1 : 2)),
       };
     }
 
@@ -1540,18 +1682,18 @@ class LineScanner {
     }
 
     // 6. Solid inline text edge
-    m = rem.match(/^([<ox])?--\s+("`[\s\S]*?`"|"(?:\\.|[^"])*"|.+?)\s+(-{2,})([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
-    if (m && (m[4] || m[3]!.length >= 3)) {
-      const norm = normalizeLabelInfo(m[2]!.trim());
-      this.pos += m[0].length;
+    const solidInline = matchInlineTextEdge(rem, 'solid');
+    if (solidInline && (solidInline.endHead || solidInline.runLen >= 3)) {
+      const norm = normalizeLabelInfo(solidInline.rawLabel.trim());
+      this.pos += solidInline.consumed;
       return {
         id: edgeId,
         lineStyle: 'solid',
-        startHead: this.parseHeadChar(m[1]),
-        endHead: this.parseHeadChar(m[4]),
+        startHead: this.parseHeadChar(solidInline.startHead),
+        endHead: this.parseHeadChar(solidInline.endHead),
         label: norm.text,
         isMarkdown: norm.isMarkdown,
-        minLen: clampEdgeMinLen(m[3]!.length - (m[4] ? 1 : 2)),
+        minLen: clampEdgeMinLen(solidInline.runLen - (solidInline.endHead ? 1 : 2)),
       };
     }
 
@@ -1606,6 +1748,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
   const maxEdges = limits?.maxEdges ?? DEFAULT_FLOWCHART_LIMITS.maxEdges;
   const maxSubgraphs = limits?.maxSubgraphs ?? DEFAULT_FLOWCHART_LIMITS.maxSubgraphs;
   const maxSubgraphDepth = limits?.maxSubgraphDepth ?? DEFAULT_FLOWCHART_LIMITS.maxSubgraphDepth;
+  const maxLabelLength = limits?.maxLabelLength ?? DEFAULT_FLOWCHART_LIMITS.maxLabelLength;
 
   if (src.length > maxBytes || utf8ByteLength(src) > maxBytes) {
     throw new Error(`Flowchart source exceeds the ${maxBytes}-byte limit.`);
@@ -1623,7 +1766,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     markdownAutoWrap: true,
   };
 
-  const front = parseYamlFrontMatter(rawLines, config);
+  const front = parseYamlFrontMatter(rawLines, config, maxLabelLength);
   let title: string | null = front.title;
   let accTitle: string | null = null;
   let accDescr: string | null = null;
@@ -1633,6 +1776,14 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
   let direction: FlowchartDirection = 'TD';
 
   const nodeMap = new Map<string, FlowNode>();
+  const nodeClassSets = new Map<string, Set<string>>();
+  const edgeClassSets = new Map<FlowEdge, Set<string>>();
+  const addUniqueClass = (classes: string[], set: Set<string>, cls: string): void => {
+    if (!set.has(cls)) {
+      set.add(cls);
+      classes.push(cls);
+    }
+  };
   const nodes: FlowNode[] = [];
   const edges: FlowEdge[] = [];
   const edgeById = new Map<string, FlowEdge>();
@@ -1645,13 +1796,18 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
   let autoSgSeq = 0;
 
   function ensureNode(expr: ParsedNodeExpr, lineNo: number, activeSubgraph: FlowSubgraph | null): FlowNode {
+    if (expr.label !== null) {
+      checkLabelLength(expr.label, 'Node label', maxLabelLength, lineNo);
+    }
     const existing = nodeMap.get(expr.id);
     if (existing) {
       if (expr.shape !== null && expr.label !== null) {
         const allowEmptyDefault =
           EMPTY_DEFAULT_LABEL_SHAPES.has(expr.shape) && !(expr.shape === 'icon' && !expr.media?.icon);
+        const nextLabel = expr.hasExplicitLabel || allowEmptyDefault ? expr.label : expr.label || expr.id;
+        checkLabelLength(nextLabel, 'Node label', maxLabelLength, lineNo);
         existing.shape = expr.shape;
-        existing.label = expr.hasExplicitLabel || allowEmptyDefault ? expr.label : expr.label || expr.id;
+        existing.label = nextLabel;
         existing.isMarkdown = expr.isMarkdown;
         existing.hasExplicitLabel = expr.hasExplicitLabel;
         existing.declared = true;
@@ -1670,8 +1826,9 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       if (expr.inlineIcon) {
         existing.media = { ...existing.media, inlineIcon: expr.inlineIcon };
       }
+      const existingClasses = nodeClassSets.get(existing.id)!;
       for (const cls of expr.classes) {
-        if (!existing.classes.includes(cls)) existing.classes.push(cls);
+        addUniqueClass(existing.classes, existingClasses, cls);
       }
       if (existing.subgraphId === null && activeSubgraph) {
         existing.subgraphId = activeSubgraph.id;
@@ -1695,6 +1852,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
           ? expr.label
           : expr.label || expr.id
         : expr.id;
+    checkLabelLength(label, 'Node label', maxLabelLength, lineNo);
     const media: NodeMediaSpec | undefined =
       expr.media || expr.inlineIcon
         ? { ...expr.media, ...(expr.inlineIcon ? { inlineIcon: expr.inlineIcon } : {}) }
@@ -1713,6 +1871,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       order: nodes.length,
     };
     nodeMap.set(node.id, node);
+    nodeClassSets.set(node.id, new Set(node.classes));
     nodes.push(node);
     if (activeSubgraph) {
       activeSubgraph.nodeIds.push(node.id);
@@ -1729,7 +1888,9 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       if (keyword === null) {
         throw new Error(`Line ${lineNo}: Expected a "flowchart" or "graph" header first (for example "flowchart TD").`);
       }
-      accTitle = accTitleMatch[1]!.trim() || null;
+      const nextAccTitle = accTitleMatch[1]!.trim();
+      if (nextAccTitle) checkLabelLength(nextAccTitle, 'accTitle', maxLabelLength, lineNo);
+      accTitle = nextAccTitle || null;
       continue;
     }
 
@@ -1738,7 +1899,9 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       if (keyword === null) {
         throw new Error(`Line ${lineNo}: Expected a "flowchart" or "graph" header first (for example "flowchart TD").`);
       }
-      accDescr = accDescrLineMatch[1]!.trim() || null;
+      const nextAccDescr = accDescrLineMatch[1]!.trim();
+      if (nextAccDescr) checkLabelLength(nextAccDescr, 'accDescr', maxLabelLength, lineNo);
+      accDescr = nextAccDescr || null;
       continue;
     }
 
@@ -1761,6 +1924,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
         .map((line) => line.trim())
         .join('\n')
         .trim();
+      if (body) checkLabelLength(body, 'accDescr', maxLabelLength, lineNo);
       accDescr = body || null;
       continue;
     }
@@ -1775,7 +1939,10 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     while ((initMatch = initRe.exec(cleaned)) !== null) {
       hadInit = true;
       const initTitle = parseInitDirective(initMatch[1]!.trim(), lineNo, config);
-      if (initTitle && !title) title = initTitle;
+      if (initTitle) {
+        checkLabelLength(initTitle, 'Chart title', maxLabelLength, lineNo);
+        if (!title) title = initTitle;
+      }
     }
     if (hadInit) {
       cleaned = cleaned.replace(initRe, '').trim();
@@ -1884,6 +2051,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
         if (subgraphMap.has(sgId)) {
           fail(`Duplicate subgraph id "${sgId}".`);
         }
+        checkLabelLength(sgTitle, 'Subgraph label', maxLabelLength, lineNo);
 
         const parent = subgraphStack.at(-1)?.sg ?? null;
         const sg: FlowSubgraph = {
@@ -1984,6 +2152,9 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       const activeSubgraph = subgraphStack.at(-1)?.sg ?? null;
 
       let leftGroup = scanner.readNodeGroup();
+      for (const expr of leftGroup) {
+        if (expr.label !== null) checkLabelLength(expr.label, 'Node label', maxLabelLength, lineNo);
+      }
       let hasEdge = false;
 
       while (!scanner.eof()) {
@@ -1992,11 +2163,17 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
           const rest = scanner.rest().slice(0, 24);
           scanner.fail(`Unexpected syntax "${rest}" (missing or unsupported edge operator).`);
         }
+        if (op.label !== null) {
+          checkLabelLength(op.label, 'Edge label', maxLabelLength, lineNo);
+        }
         hasEdge = true;
         if (scanner.eof()) {
           scanner.fail('Expected a target node after edge operator.');
         }
         const rightGroup = scanner.readNodeGroup();
+        for (const expr of rightGroup) {
+          if (expr.label !== null) checkLabelLength(expr.label, 'Node label', maxLabelLength, lineNo);
+        }
 
         for (const left of leftGroup) {
           const leftIsSg = left.shape === null && subgraphMap.has(left.id) && !nodeMap.has(left.id);
@@ -2097,8 +2274,10 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     if (sg) {
       if (entries['view']) {
         const viewVal = entries['view'].value.toLowerCase();
-        if (viewVal === 'collapsed') sg.collapsed = true;
-        else if (viewVal === 'expanded') sg.collapsed = false;
+        if (viewVal === 'collapsed') {
+          if (!sg.title) checkLabelLength(sg.id, 'Subgraph label', maxLabelLength, metaLine);
+          sg.collapsed = true;
+        } else if (viewVal === 'expanded') sg.collapsed = false;
         else {
           throw new Error(`Line ${metaLine}: Unsupported subgraph view "${entries['view'].value}" on "${item.id}". Use "collapsed" or "expanded".`);
         }
@@ -2149,12 +2328,17 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
   for (const item of pendingClasses) {
     for (const id of item.targetIds) {
       const node = finalNodeMap.get(id);
-      if (node && !node.classes.includes(item.className)) {
-        node.classes.push(item.className);
+      if (node) {
+        addUniqueClass(node.classes, nodeClassSets.get(node.id)!, item.className);
       }
       const edge = edgeById.get(id);
-      if (edge && !edge.classes.includes(item.className)) {
-        edge.classes.push(item.className);
+      if (edge) {
+        let eSet = edgeClassSets.get(edge);
+        if (!eSet) {
+          eSet = new Set(edge.classes);
+          edgeClassSets.set(edge, eSet);
+        }
+        addUniqueClass(edge.classes, eSet, item.className);
       }
     }
   }
