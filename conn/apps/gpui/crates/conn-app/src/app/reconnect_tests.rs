@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::ConnApp;
 use crate::live::RT;
-use crate::ui_tests::mount_app_with_server;
+use crate::ui_tests::{labelled, mount_app_with_server, render_twice, sidebar_rows};
 
 pub(super) const OPEN: &str = "thread-open";
 const WATCHED: [&str; 3] = [OPEN, "thread-a", "thread-b"];
@@ -136,14 +136,25 @@ fn reply(request: &Request, session: u8) -> Option<FromServer> {
 }
 
 fn spawn_fake_server() -> FakeServer {
+    spawn_fake_server_with(reply)
+}
+
+fn spawn_fake_server_with(
+    responder: impl Fn(&Request, u8) -> Option<FromServer> + Send + Sync + 'static,
+) -> FakeServer {
+    let responder = Arc::new(responder);
     let (seen_tx, seen) = std::sync::mpsc::channel();
     let down = Arc::new(AtomicBool::new(false));
     let (restart, restarts) = tokio::sync::watch::channel(0_u64);
     let sessions = Arc::new(AtomicU8::new(0));
     let accept_down = Arc::clone(&down);
     let addr = RT.block_on(async move {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("address");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("address: {e}"));
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 if accept_down.load(Ordering::Acquire) {
@@ -151,6 +162,7 @@ fn spawn_fake_server() -> FakeServer {
                     continue;
                 }
                 let seen_tx = seen_tx.clone();
+                let responder = Arc::clone(&responder);
                 let mut restarts = restarts.clone();
                 restarts.mark_unchanged();
                 let session = sessions.fetch_add(1, Ordering::AcqRel) + 1;
@@ -176,7 +188,7 @@ fn spawn_fake_server() -> FakeServer {
                                         tag: request.tag.clone(),
                                         payload: request.payload.clone(),
                                     });
-                                    reply(&request, session)
+                                    responder(&request, session)
                                 }
                                 _ => None,
                             };
@@ -196,7 +208,8 @@ fn spawn_fake_server() -> FakeServer {
         addr
     });
     FakeServer {
-        url: url::Url::parse(&format!("http://{addr}")).expect("server URL"),
+        url: url::Url::parse(&format!("http://{addr}"))
+            .unwrap_or_else(|e| panic!("server URL: {e}")),
         seen,
         down,
         restart,
@@ -358,4 +371,243 @@ fn the_app_recovers_after_the_primary_server_restarts(cx: &mut TestAppContext) {
             resubscribes[0]
         );
     }
+}
+
+#[gpui_kit::test]
+fn background_cold_parent_subagents_render_in_visible_sidebar_and_recover_across_reconnect(
+    cx: &mut TestAppContext,
+) {
+    const COLD_PARENT: &str = "parent-cold";
+    const COLD_CHILD: &str = "child-cold";
+
+    let subagent_event = |seq: i64, status: &str| {
+        json!({
+            "kind": "event",
+            "sequence": seq,
+            "event": {
+                "type": "subagent.updated",
+                "id": format!("ev-subagent-{seq}"),
+                "threadId": COLD_PARENT,
+                "occurredAt": "2026-12-16T12:00:00Z",
+                "payload": {
+                    "id": "task-child-cold",
+                    "threadId": COLD_PARENT,
+                    "runId": "run-parent",
+                    "parentNodeId": "node-1",
+                    "origin": "provider_native",
+                    "createdBy": "agent",
+                    "driver": "codex",
+                    "providerInstanceId": "codex",
+                    "childThreadId": COLD_CHILD,
+                    "prompt": "work",
+                    "status": status,
+                    "updatedAt": "2026-12-16T12:00:00Z"
+                }
+            }
+        })
+    };
+
+    let bg_shell = || {
+        let mut open = thread_json(OPEN);
+        open["updatedAt"] = json!("2026-11-26T23:00:00.000Z");
+        open["latestUserMessageAt"] = json!("2026-11-26T23:00:00.000Z");
+        open["lastVisitedAt"] = json!("2026-11-26T23:00:00.000Z");
+
+        let mut parent = thread_json(COLD_PARENT);
+        parent["title"] = json!("Cold parent");
+        parent["status"] = json!("completed");
+        parent["activeRunId"] = Value::Null;
+        parent["subagentCount"] = json!(0);
+
+        let mut child = thread_json(COLD_CHILD);
+        child["title"] = json!("Native Codex child");
+        child["providerInstanceId"] = json!("codex");
+        child["status"] = json!("idle");
+        child["activeRunId"] = Value::Null;
+        child["latestRunId"] = Value::Null;
+        child["lineage"] = json!({
+            "parentThreadId": COLD_PARENT,
+            "rootThreadId": COLD_PARENT,
+            "relationshipToParent": "subagent"
+        });
+
+        json!({
+            "kind": "snapshot",
+            "snapshot": {
+                "schemaVersion": 1,
+                "snapshotSequence": 10,
+                "projects": [{
+                    "id": "proj-restart", "title": "restart", "workspaceRoot": "/tmp/restart",
+                    "defaultModelSelection": null, "scripts": [],
+                    "createdAt": "2026-11-20T09:00:00.000Z", "updatedAt": "2026-11-26T23:00:00.000Z"
+                }],
+                "threads": [open, parent, child],
+                "archivedThreads": []
+            }
+        })
+    };
+
+    cx.executor().allow_parking();
+    let server = spawn_fake_server_with(move |request, session| {
+        let chunk = |values: Vec<Value>| FromServer::Chunk {
+            request_id: request.id.clone(),
+            values,
+        };
+        match request.tag.as_str() {
+            "orchestration.subscribeShell" => {
+                Some(chunk(vec![bg_shell(), json!({ "kind": "synchronized" })]))
+            }
+            "orchestration.subscribeThread" => {
+                let id = request.payload["threadId"].as_str().unwrap_or_default();
+                if id == COLD_PARENT && session == 1 {
+                    return Some(chunk(vec![
+                        thread_snapshot(COLD_PARENT, 20, 1),
+                        subagent_event(21, "running"),
+                        json!({ "kind": "synchronized" }),
+                    ]));
+                }
+                if id == COLD_PARENT && session > 1 {
+                    return Some(chunk(vec![
+                        subagent_event(22, "completed"),
+                        json!({ "kind": "synchronized" }),
+                    ]));
+                }
+                Some(chunk(vec![
+                    thread_snapshot(id, 20 + i64::from(session), 1),
+                    json!({ "kind": "synchronized" }),
+                ]))
+            }
+            _ => None,
+        }
+    });
+
+    let (window, app) = mount_app_with_server(
+        cx,
+        Some(crate::live::StartupServer {
+            config: ServerConfig {
+                http_base_url: server.url.clone(),
+                credential: Credential::Bearer("test-token".to_owned()),
+            },
+            label: None,
+            orbit_server_id: None,
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("database folder: {e}"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("threads.sqlite3"), cx);
+        });
+    });
+
+    let mut seen = Vec::new();
+    pump_until(
+        cx,
+        &app,
+        "the shell lists the open thread, cold parent, and native child",
+        |app, _| {
+            app.shell.find_thread(OPEN).is_some()
+                && app.shell.find_thread(COLD_PARENT).is_some()
+                && app.shell.find_thread(COLD_CHILD).is_some()
+        },
+        &mut seen,
+        &server,
+    );
+    // Keep an unrelated thread selected for the entire test; never focus COLD_PARENT.
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread(OPEN, cx)));
+    pump_until(
+        cx,
+        &app,
+        "cold parent receives its background running subagent without being focused",
+        |app, seen| {
+            !subscribes(seen, 1, COLD_PARENT).is_empty()
+                && app.thread_subagents(COLD_PARENT).iter().any(|r| r.live())
+        },
+        &mut seen,
+        &server,
+    );
+    render_twice(cx, window);
+
+    assert_eq!(
+        cx.read(|cx| app.read(cx).layout.selected_thread_id.clone()),
+        Some(OPEN.to_owned()),
+        "unrelated thread must stay selected"
+    );
+    assert!(
+        cx.read(|cx| app.read(cx).thread(COLD_PARENT).is_none()),
+        "background cold parent must not hold its full transcript in memory"
+    );
+    assert!(
+        labelled(cx, window, "Working: Native Codex child"),
+        "visible sidebar must show the native child as Working without selecting its parent"
+    );
+    assert!(
+        labelled(cx, window, "Waiting: Cold parent"),
+        "visible sidebar must show the idle cold parent as Waiting"
+    );
+    assert!(
+        sidebar_rows(cx, &app).iter().any(|id| id == COLD_CHILD),
+        "visible sidebar rows must include the active native child"
+    );
+
+    // Flush SQLite so the parent's persisted cursor commits before the server restarts.
+    cx.read(|cx| app.read(cx).flush_primary_engine_for_test());
+
+    // Restart the server: the app reconnects, resumes COLD_PARENT from its cursor, and replays terminal cleanup.
+    server.down.store(true, Ordering::Release);
+    server.restart.send_modify(|generation| *generation += 1);
+    pump_until(
+        cx,
+        &app,
+        "the app notices the server restart",
+        |app, _| matches!(app.status, Some(ConnectionStatus::Reconnecting { .. })),
+        &mut seen,
+        &server,
+    );
+    server.down.store(false, Ordering::Release);
+
+    pump_until(
+        cx,
+        &app,
+        "reconnect replays terminal subagent update on the background parent",
+        |app, seen| {
+            let max_session = seen.iter().map(|s| s.session).max().unwrap_or(0);
+            matches!(app.status, Some(ConnectionStatus::Connected))
+                && max_session > 1
+                && !subscribes(seen, max_session, COLD_PARENT).is_empty()
+                && app.thread_subagents(COLD_PARENT).is_empty()
+        },
+        &mut seen,
+        &server,
+    );
+    render_twice(cx, window);
+
+    let session = seen.iter().map(|s| s.session).max().unwrap_or(0);
+    let resubscribes = subscribes(&seen, session, COLD_PARENT);
+    assert!(
+        resubscribes
+            .iter()
+            .any(|req| req.payload.get("changesAfterSequence").is_some()),
+        "background cold parent must resume from its persisted cursor after reconnect: {resubscribes:#?}"
+    );
+    assert_eq!(
+        cx.read(|cx| app.read(cx).layout.selected_thread_id.clone()),
+        Some(OPEN.to_owned()),
+        "unrelated thread remains selected across reconnect"
+    );
+    assert!(
+        cx.read(|cx| app.read(cx).thread(COLD_PARENT).is_none()),
+        "background cold parent still does not retain its full transcript after reconnect"
+    );
+    assert!(
+        !labelled(cx, window, "Working: Native Codex child"),
+        "replayed terminal subagent must clear the visible child Working badge"
+    );
+    assert!(
+        !labelled(cx, window, "Waiting: Cold parent"),
+        "replayed terminal subagent must clear the visible parent Waiting badge"
+    );
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == COLD_CHILD),
+        "replayed terminal subagent must remove the child row from the visible sidebar"
+    );
 }

@@ -293,13 +293,26 @@ impl ThreadAgentState {
     /// Native agents may have no run of their own. Their status lives on the parent's task.
     #[must_use]
     pub fn for_child(child: &ThreadShell, parent: Option<&ThreadState>) -> Self {
+        let Some(parent) = parent else {
+            return Self::from_shell(child.status);
+        };
+        Self::for_child_records(child, parent.current_subagents())
+    }
+
+    /// Resolves a native child against any slice or iterator of the parent's current subagent
+    /// records (either a held [`ThreadState`] or a lightweight background subagent index).
+    /// A child with its own run always keeps its shell status.
+    #[must_use]
+    pub fn for_child_records<'a>(
+        child: &ThreadShell,
+        records: impl IntoIterator<Item = &'a crate::SubagentRecord>,
+    ) -> Self {
         let shell = Self::from_shell(child.status);
         if !Self::needs_parent_record(child) {
             return shell;
         }
-        let Some(parent) = parent else { return shell };
-        let record = parent
-            .current_subagents()
+        let record = records
+            .into_iter()
             .filter(|record| {
                 record.remote_child.is_none()
                     && record.child_thread_id.as_deref() == Some(child.id.as_str())
