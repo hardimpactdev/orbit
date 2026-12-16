@@ -630,7 +630,8 @@ pub(crate) mod fake {
             environment: &str,
             tokens: &[&str],
         ) -> Self {
-            let listener = TcpListener::bind((addr, port)).expect("bind the fake guest");
+            let listener =
+                bind_released(SocketAddrV4::new(addr, port)).expect("bind the fake guest");
             let std::net::SocketAddr::V4(forward) = listener.local_addr().expect("address") else {
                 unreachable!()
             };
@@ -826,18 +827,53 @@ pub(crate) mod fake {
         }
     }
 
+    /// Bounded wait for a just-closed socket's address to become free again when a concurrent
+    /// `fork()` child in another test thread (such as `scaleset` `pre_exec` or isolation probes)
+    /// transiently duplicates the descriptor before calling `execve()` or `_exit()`.
+    const SOCKET_RELEASE_WAIT: Duration = Duration::from_secs(2);
+    const SOCKET_RELEASE_POLL: Duration = Duration::from_millis(10);
+
+    /// Binds `at` after the route or fake guest that held it has been closed, polling briefly on
+    /// `AddrInUse` while any concurrent `fork()` child finishes `execve()` or `_exit()`.
+    pub(crate) fn bind_released(at: SocketAddrV4) -> std::io::Result<TcpListener> {
+        let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
+        loop {
+            match TcpListener::bind(at) {
+                Ok(listener) => return Ok(listener),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(SOCKET_RELEASE_POLL);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     /// Whether no connection to `at` is established: refused, or, as macOS does for a bound socket that does not listen,
     /// dropped until the timeout.
     pub(crate) fn unreachable(at: SocketAddrV4) -> bool {
         TcpStream::connect_timeout(&at.into(), Duration::from_secs(1)).is_err()
     }
 
-    /// Whether nothing listens on `at`.
+    /// Whether nothing listens on `at`, polling briefly while any concurrent `fork()` child in
+    /// another test thread releases a transiently duplicated descriptor after close.
     pub(crate) fn refused(at: SocketAddrV4) -> bool {
-        matches!(
-            TcpStream::connect_timeout(&at.into(), Duration::from_secs(2)),
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused
-        )
+        let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
+        loop {
+            let now = std::time::Instant::now();
+            let timeout = deadline
+                .saturating_duration_since(now)
+                .clamp(Duration::from_millis(1), Duration::from_millis(200));
+            match TcpStream::connect_timeout(&at.into(), timeout) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
+                _ if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(SOCKET_RELEASE_POLL);
+                }
+                _ => return false,
+            }
+        }
     }
 }
 
@@ -903,7 +939,7 @@ mod tests {
         // Releasing a held endpoint frees it too.
         routes.hold(7, at).unwrap();
         routes.close(7);
-        drop(StdListener::bind(at).expect("the endpoint is free"));
+        drop(bind_released(at).expect("the endpoint is free"));
         assert!(routes.activate(7).is_err(), "nothing is held any more");
     }
 
@@ -1148,7 +1184,7 @@ mod tests {
         assert!(err.starts_with("conn.listen_unavailable"), "{err}");
         assert_eq!(routes.at(7), None);
         assert!(!routes.active(7));
-        drop(StdListener::bind(at).expect("held socket released on failed recheck"));
+        drop(bind_released(at).expect("held socket released on failed recheck"));
     }
 
     #[test]
