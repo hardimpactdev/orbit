@@ -273,6 +273,17 @@ test("workflows: no self-hosted job outside the reviewed list; conn-server-relea
         found.includes(`${reviewed.workflow} ${reviewed.job}`),
         `${reviewed.workflow} ${reviewed.job} must remain classified as non-hosted`,
       );
+      const wfText = NodeFS.readFileSync(NodePath.resolve(here, "../../../../..", reviewed.workflow), "utf8");
+      const jobMatch = new RegExp(`^ {2}${reviewed.job}:\\n([\\s\\S]*?)(?=^ {2}[A-Za-z0-9_-]+:|(?![\\s\\S]))`, "m").exec(wfText);
+      NodeAssert.ok(jobMatch, `${reviewed.workflow} missing job block ${reviewed.job}`);
+      const jobBlock = jobMatch[1];
+      const resetIdx = jobBlock.indexOf("- name: Reset self-hosted workspace");
+      const checkoutIdx = jobBlock.indexOf("uses: actions/checkout@");
+      NodeAssert.ok(resetIdx !== -1, `${reviewed.workflow} ${reviewed.job} must reset self-hosted workspace before checkout`);
+      NodeAssert.ok(checkoutIdx !== -1 && resetIdx < checkoutIdx, `${reviewed.workflow} ${reviewed.job} reset must precede actions/checkout`);
+      const resetSlice = jobBlock.slice(resetIdx, checkoutIdx);
+      NodeAssert.match(resetSlice, /if:\s*runner\.environment != 'github-hosted'/);
+      NodeAssert.match(resetSlice, /working-directory:\s*\$\{\{\s*runner\.temp\s*\}\}/);
     }
   }
 });

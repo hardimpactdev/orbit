@@ -77,7 +77,10 @@ write access. Only the signing Mac needs the Developer ID identity.
   falls back to GitHub-hosted `xcode-27` for forks, untrusted users, all other bots (including
   Dependabot), mismatched triggers, other automated pushes (including pushes by
   `orbit-nckrtl[bot]`), `merge_group`, `workflow_dispatch`, other events, alternate repositories,
-  missing metadata or the required flag off/unset. No workflow names the signing Mac's runner
+  missing metadata or the required flag off/unset. Each of the seven jobs also resets its
+  self-hosted workspace (including `.git`, guarded to `$RUNNER_WORKSPACE` / `*/_work/*/*`) from
+  `runner.temp` before `actions/checkout` so persistent runners never leak sparse-checkout state
+  across jobs. No workflow names the signing Mac's runner
   (`conn-mac-release`), and the only jobs on the reviewed non-hosted list are Orbit's nightly Core
   YAML job and those seven macOS CI/build opt-ins (none runs on the signing Mac account or touches
   signing prerequisites; prerequisite 1 still forbids any runner on the signing user, root or an
