@@ -357,18 +357,21 @@ pub(super) async fn settle(fleet: &State) -> Result<Option<Work>> {
 }
 
 /// Records a failed fleet converge: a busy replica transfer with retries left defers the target
-/// until the next retry; any other failure, or a busy swap with no retry left, pauses.
+/// until the next retry; any other failure, or a busy swap with no retry left, pauses. A pause for
+/// another failure carries that failure's code, never the code of a busy node beside it.
 fn settle_failure(rollout: &mut Rollout, operation: &Operation) {
     let finished = operation.finished_at.unwrap_or_else(Utc::now);
     let message = operation
         .error
         .as_deref()
         .unwrap_or("Fleet convergence failed.");
-    let code = operation
-        .error_code
-        .as_deref()
-        .unwrap_or("gateway.fleet_rollout_failed");
     let outcome = classify(operation);
+    // The Operation's own code is its first failed node's, which may be a busy canary.
+    let code = outcome
+        .failure
+        .as_deref()
+        .or(operation.error_code.as_deref())
+        .unwrap_or("gateway.fleet_rollout_failed");
     let busy = match &outcome.verdict {
         Verdict::Retry { busy } => Some(busy),
         Verdict::Fail => None,
@@ -410,15 +413,18 @@ enum Verdict {
 struct Classified {
     verdict: Verdict,
     nodes: BTreeMap<String, AttemptNode>,
+    /// The code of the first node, in target order, that failed neither busy nor held.
+    failure: Option<String>,
 }
 
 /// Reads only the structured per-node outcomes in the Operation's `result.nodes`: never its text,
 /// its top-level code or a timestamp. A missing or unknown outcome fails.
 fn classify(operation: &Operation) -> Classified {
     let mut nodes = BTreeMap::new();
-    let fail = |nodes| Classified {
+    let fail = |nodes, failure| Classified {
         verdict: Verdict::Fail,
         nodes,
+        failure,
     };
     let targets = operation.input["nodes"].as_array();
     let outcomes = operation
@@ -427,14 +433,15 @@ fn classify(operation: &Operation) -> Classified {
         .and_then(|result| result["nodes"].as_object());
     let (Some(targets), Some(outcomes), db::Status::Failed) = (targets, outcomes, operation.status)
     else {
-        return fail(nodes);
+        return fail(nodes, None);
     };
     let mut known = true;
+    let mut failure = None;
     let mut busy = Vec::new();
     let mut held = Vec::new();
     for target in targets {
         let Some(name) = target.as_str() else {
-            return fail(nodes);
+            return fail(nodes, failure);
         };
         let Some(outcome) = outcomes.get(name) else {
             known = false;
@@ -455,7 +462,12 @@ fn classify(operation: &Operation) -> Classified {
                 busy.push(name.to_owned());
             }
             Some("held") if error_code == CONVERGE_HELD => held.push((name, &outcome["held_by"])),
-            _ => known = false,
+            _ => {
+                known = false;
+                if failure.is_none() && !error_code.is_empty() {
+                    failure = Some(error_code.clone());
+                }
+            }
         }
         nodes.insert(
             name.to_owned(),
@@ -475,11 +487,12 @@ fn classify(operation: &Operation) -> Classified {
             && held_by["busy_reason"] == REPLICA_TRANSFER
     };
     if !known || busy.is_empty() || !held.iter().all(|(_, by)| caused_by_busy(by)) {
-        return fail(nodes);
+        return fail(nodes, failure);
     }
     Classified {
         verdict: Verdict::Retry { busy },
         nodes,
+        failure: None,
     }
 }
 

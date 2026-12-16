@@ -2183,10 +2183,29 @@ async fn a_concurrent_hard_failure_pauses(app: Application) {
     let nodes = &failed.result.as_ref().unwrap()["nodes"];
     assert_eq!(nodes["prod1"]["busy_reason"], REPLICA_TRANSFER);
     assert_eq!(nodes["web"]["error_code"], "tool.converge_failed");
-    assert!(paused().await);
+    // The busy canary comes first in node order, so the Operation's own code is the busy one.
+    assert_eq!(failed.error_code.as_deref(), Some(BUSY_SWAP));
+    // The pause carries the genuine failure's code, never the busy canary's.
+    let pause = super::super::state().await.unwrap().pause.unwrap();
+    assert_eq!(pause.reason, super::super::PauseReason::FleetRolloutFailed);
+    assert_eq!(pause.error_code.as_deref(), Some("tool.converge_failed"));
     let failed_rollout = latest().await;
     assert_eq!(failed_rollout.status, Status::Failed);
+    assert_eq!(
+        failed_rollout.error_code.as_deref(),
+        Some("tool.converge_failed")
+    );
+    assert!(
+        failed_rollout
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("web: ")),
+        "the pause names the failed node: {:?}",
+        failed_rollout.message
+    );
     assert!(failed_rollout.retries.is_empty());
+    assert!(failed_rollout.attempts.is_empty());
+    assert!(failed_rollout.next_retry_at.is_none());
 }
 
 /// A refusal without the replica cause, or any other swap failure, still pauses.

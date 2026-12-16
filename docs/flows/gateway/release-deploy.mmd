@@ -53,8 +53,9 @@ sequenceDiagram
       alt A target Node is held by another Operation
         Note over G,D: Admission deferral · status busy · no Operation, no attempt used
         %%> Requirements:
-        %%> - `operation.target_busy` or `node.busy` at admission records `fleet.latest.status` `busy`, leaves pins and watermarks unchanged and waits for the lock to clear
+        %%> - `operation.target_busy` at admission records `fleet.latest.status` `busy`, leaves pins and watermarks unchanged and waits for the lock to clear
         %%> - it never pauses and never consumes a busy-swap retry
+        %%> - any other admission refusal, `node.busy` included, fails the rollout and pauses
       else Fleet converge admitted
         G->>D: Settle the node.converge Operation when it ends
         alt Succeeded
@@ -72,6 +73,9 @@ sequenceDiagram
           %%> - pins, watermarks and the pause stay unchanged; the failed Operation keeps its error in history
         else Busy swap with no retry left, or any other failure
           G->>D: Fail and pause · fleet_rollout_failed with the original error code and attempt history
+          %%> Requirements:
+          %%> - another failure pauses with that failure's `error_code`: the first Node in target order that is neither busy nor held, even when a busy Node comes first; the Operation's own code only when no Node outcome names one
+          %%> - `tool.agent_update_busy` in a pause means the busy retries ran out
           Note over G,D: A failed Linux converge pauses automation
         end
       end
