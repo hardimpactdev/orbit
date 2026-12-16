@@ -1,0 +1,100 @@
+sequenceDiagram
+  %% kind: ci.actions_observe
+  %% internal: `ci.actions_observe` names how the Hub observes GitHub Actions jobs; it is not a public API command, HTTP endpoint or MCP tool, and it adds no GitHub App permission, webhook subscription or Orbit API operation. `workflow_job` and `workflow_run` stay unsubscribed
+  %% internal: observation only. Nothing here claims capacity, starts or stops a runner, changes a task's status or placement, or feeds a merge, deploy or release decision; those keep their own reads (see `github/webhook` and `task/publish-and-merge`)
+  %% not built yet: the whole chart. Follow-on steps build it: 1.2 the REST reads, 1.2b a preflight against the real installation, 1.3 the observation records, 1.4 startup and scheduled reconciliation with an observation summary in `github:app:show`, 1.5 webhook hints, 1.6 publication hints, 1.7 the Swamp proof
+  %% not built yet: the observation summary in `github:app:show` (step 1.4): per source its state (`current`, `rate_limited` or `unknown`), the last complete reconciliation, the count of active attempts and the last refusal code
+  autonumber
+  %% lane T icon=workflow pill=triggers tone=gray
+  %% lane G icon=gateway pill=observes tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane GH icon=cloud pill=external tone=green
+  participant T as Hints and timers<br/>publication · webhooks · startup · tick
+  participant G as Hub<br/>orbit-gateway
+  participant D as Database<br/>Actions observations
+  participant GH as GitHub<br/>Actions REST API
+  Note over G,D: One source per repository<br/>installation ID · repository ID
+  %%> Sources:
+  %%> - a source is one repository the Hub observes through its GitHub App installation, keyed by installation ID and repository ID, never by name, so a rename changes nothing
+  %%> - the first and only source is `hardimpactdev/orbit` (repository `1486801149`, installation `164772419`); the keys already allow more repositories
+  %%> Identity of one job attempt:
+  %%> - repository ID, run ID, run attempt and GitHub job ID; a run ID spans its retries, and each attempt has its own job IDs
+  %%> Facts kept per job attempt:
+  %%> - workflow, head SHA, event, pull request number when known, runner labels, status, created, started and completed times, assigned runner ID and name, conclusion, and when the Hub read them
+  %%> - never logs, step output, tokens or raw payloads
+  alt task pull request published
+    T-)G: Publication hint<br/>source · published head SHA
+    %%> What it does:
+    %%> - sent after the publication commits (`tasks.pr_ready` recorded), for a task published by automatic scheduling and by `task:complete` alike (see `task/publish-and-merge`)
+    %%> - carries the pull request number, which the Hub keeps for runs GitHub lists without one
+    %%> - a repository that is not a source is ignored; the hint never delays or fails the publication
+  else signed check or push webhook
+    T-)G: Webhook hint<br/>check_run · check_suite · push · source · head SHA
+    %%> What it does:
+    %%> - only after the receiver verified the signature and held the delivery (see `github/webhook`); `check_run` and `check_suite` give their head SHA, `push` its new head
+    %%> - a hint is never a fact: it only asks for a REST read, and it never changes the webhook's reply or the delivery record
+    %%> - a webhook GitHub never sent cannot be caught up; reconciliation covers it
+  else Hub startup
+    T-)G: Startup reconciliation<br/>reconcile_runtime
+    %%> What it does:
+    %%> - re-reads every stored active attempt, then runs recent discovery, so jobs that started or finished while the Hub was down are seen
+  else periodic tick
+    T-)G: Periodic reconciliation<br/>ScheduledWork · every 2 minutes
+    %%> What it does:
+    %%> - re-reads the stored active attempts of each source, runs recent discovery, then removes expired records
+  end
+  Note over G: Coalesce per source and head<br/>one pending refresh · short settle
+  %%> What it does:
+  %%> - a burst of hints for one source and head SHA becomes one refresh; a hint that arrives while that refresh runs queues exactly one more
+  %%> - pending hints live in memory: a restart drops them, and startup reconciliation and recent discovery cover what they asked for
+  G->>GH: Mint or reuse a repository-scoped installation token<br/>actions read · metadata read
+  %%> What it does:
+  %%> - uses the Gateway's in-memory installation-token cache, narrowed to the source's repository ID; the token is never stored or logged
+  alt authorization lost
+    %% path: unknown
+    GH--xG: 401 · 403 · 404 without rate-limit headers<br/>App gone · installation removed or suspended · repository not granted
+    G->>D: Mark the source unknown<br/>reason · since · facts kept as last read
+    %%> What it does:
+    %%> - the source's records stay as last read and count as stale: no job is taken to be queued, running, finished or gone
+    %%> - every tick tries again; when authorization returns, the next tick reconciles the source in full and marks it `current`
+  else rate limited
+    %% path: rate_limited
+    GH--xG: 403 · 429<br/>rate limit · secondary limit · retry-after
+    G->>D: Mark the source rate_limited<br/>until reset or retry-after
+    %%> What it does:
+    %%> - no fact changes; pending refreshes stay coalesced and run after the reset
+  else authorized
+    G->>GH: List runs<br/>by head SHA · recent discovery · one active run
+    %%> Reads (by repository ID, `per_page=100`):
+    %%> - a hint: `GET /repositories/{id}/actions/runs?head_sha={sha}`
+    %%> - recent discovery: `GET /repositories/{id}/actions/runs?created=>={since}` for runs created in the last 24 hours, at most 10 pages
+    %%> - an active attempt: `GET /repositories/{id}/actions/runs/{run_id}`, which also shows a newer attempt of the run
+    G->>GH: List the jobs of each unfinished attempt<br/>runs/{run_id}/attempts/{attempt}/jobs
+    %%> Checks:
+    %%> - every page is read until GitHub's `total_count` is reached, as for required checks; a count that changes between pages, a page over the size, or pages that run out early fail the read
+    %%> - each run and job must name the source's repository ID
+    %%> - an attempt already stored as finished is not read again
+    alt incomplete or failed answer
+      %% path: incomplete
+      GH--xG: Short page · changed count · 5xx · timeout
+      Note over G: Store nothing from that read<br/>earlier facts stay · retried next tick
+      %%> What it does:
+      %%> - an incomplete listing never implies completion: a job missing from it is not taken as finished or gone
+      %%> - recent discovery that reaches its page limit before `total_count` is incomplete in the same way, and the summary says so
+    else complete answer
+      GH-->>G: Runs · attempts · jobs<br/>status · runner · conclusion
+      G->>D: Upsert job attempts<br/>one transaction per attempt · source current
+      %%> What it does:
+      %%> - a job stored as `completed` stays completed with its conclusion and times: a later read that shows it unfinished is an out-of-order answer and is ignored, and a rerun is a new attempt with new job IDs, so a finished attempt never reopens
+      %%> - an unfinished job takes the newest status, runner ID and name, and times
+      %%> - a run GitHub answers `404` for while the source is readable was deleted: its attempts are removed
+    end
+  end
+  opt periodic tick
+    G->>D: Remove expired records<br/>finished attempts after 30 days
+    %%> What it does:
+    %%> - an attempt whose jobs all finished is removed 30 days after its last job completed; an active attempt is always kept, also while its source is `unknown`
+  end
+  Note over T,GH: Known gap · rerun of an old run<br/>started and finished between two scans
+  %%> What it does:
+  %%> - a rerun keeps its run's creation time, so recent discovery does not list a rerun of a run older than 24 hours; when no hint names its head and it starts and finishes between two ticks, the Hub never sees that attempt
