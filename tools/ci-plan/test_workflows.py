@@ -2177,6 +2177,72 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual((build_step.get("env") or {}).get("CONN_WEB_OFFICIAL_RELEASE"), "1")
 
+    def test_commander_eligible_pinned_vs_unpinned_bootstrap_admission_contract(self):
+        """verify-commander unambiguously distinguishes eligible pinned Commander builds from
+        unpinned-bootstrap builds at Hub admission without changing job names or artifact format:
+        only cef_pin_status == 'pinned' runs Authorize/Upload/Confirm, while unpinned-bootstrap
+        skips upload/authorization and runs Record unpinned Commander bootstrap readiness."""
+        import apple_signing_plan as asp
+
+        wf = load("apple-signing-inputs.yml")
+        verify_steps = wf["jobs"]["verify-commander"]["steps"]
+        by_name = {s.get("name"): s for s in verify_steps}
+        names = [s.get("name") for s in verify_steps]
+
+        verify_idx = names.index("Verify Commander provenance and bundle")
+        auth_idx = names.index(asp.COMMANDER_AUTHORIZE_STEP_NAME)
+        upload_idx = names.index("Upload verified Commander signing input")
+        confirm_idx = names.index("Confirm verified Commander artifact record")
+        unpinned_idx = names.index(asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME)
+        self.assertLess(verify_idx, auth_idx)
+        self.assertLess(auth_idx, upload_idx)
+        self.assertLess(upload_idx, confirm_idx)
+        self.assertLess(confirm_idx, unpinned_idx)
+
+        auth_step = by_name[asp.COMMANDER_AUTHORIZE_STEP_NAME]
+        upload_step = by_name["Upload verified Commander signing input"]
+        confirm_step = by_name["Confirm verified Commander artifact record"]
+        unpinned_step = by_name[asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME]
+
+        # Positive authorization step does no signing, upload, or network I/O.
+        self.assertNotIn("uses", auth_step)
+        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl"):
+            self.assertNotIn(forbidden, auth_step["run"])
+
+        # Truthful messaging: verified eligible pinned input with eligible-only Hub automatic signing enabled.
+        self.assertNotIn("Signing Disabled / Gated on Chromium", confirm_step["run"])
+        self.assertNotIn("Hub signing activation remains gated", confirm_step["run"])
+        self.assertIn("verified eligible pinned signing input", confirm_step["run"])
+        self.assertIn("eligible for Hub automatic signing", confirm_step["run"])
+        self.assertIn("never eligible for Hub signing", unpinned_step["run"])
+        workflow_text = (ROOT / ".github/workflows/apple-signing-inputs.yml").read_text(encoding="utf-8")
+        self.assertNotIn("apple-signing-activation", workflow_text)
+        self.assertNotIn("Hub admission prepared", workflow_text)
+        status_text = (ROOT / "conn/apps/gpui/docs/status.md").read_text(encoding="utf-8")
+        self.assertNotIn("apple-signing-activation", status_text)
+        self.assertNotIn("Hub admission prepared", status_text)
+
+        # Evaluate exact step `if:` conditions across pinned, unpinned-bootstrap, empty, and bogus states.
+        for status, expect_pinned, expect_unpinned in (
+            ("pinned", True, False),
+            ("unpinned-bootstrap", False, True),
+            ("", False, False),
+            ("bogus", False, False),
+        ):
+            ctx = {"steps.verify.outputs.cef_pin_status": status}
+            with self.subTest(cef_pin_status=status):
+                for step in (auth_step, upload_step, confirm_step):
+                    self.assertEqual(
+                        bool(eval_github_expression(step["if"], ctx)),
+                        expect_pinned,
+                        (step["name"], status),
+                    )
+                self.assertEqual(
+                    bool(eval_github_expression(unpinned_step["if"], ctx)),
+                    expect_unpinned,
+                    (unpinned_step["name"], status),
+                )
+
     def test_rerun_same_attempt_guards_and_full_rerun_artifact_immutability(self):
         """Partial reruns fail closed with explicit actionable output ('Re-run all jobs') across
         publish, attest-*, and verify-*, while full reruns succeed cleanly using immutable
@@ -2606,8 +2672,10 @@ class WorkflowTests(unittest.TestCase):
         )
 
         sample_cef_version = "156.0.26+g8ea0c73+chromium-156.0.8078.88"
+        sample_cef_tag = "cef-156.0.26-g8ea0c73"
         sample_cef_sha = "f" * 64
         sample_cef_bytes = 142345678
+        sample_cef_url = f"https://github.com/hardimpactdev/orbit/releases/download/{sample_cef_tag}/conn-cef-macos-arm64.zip"
 
         def run_commander(mutate=None, *, pin_status="pinned"):
             with tempfile.TemporaryDirectory() as tmp:
@@ -2639,8 +2707,12 @@ class WorkflowTests(unittest.TestCase):
                         plist_obj["OrbitCefArchiveBytes"] = 139_999_999
                     else:
                         plist_obj["OrbitCefArchiveBytes"] = sample_cef_bytes
+                    if mutate == "pinned_extra_cef_key":
+                        plist_obj["OrbitCefExtra"] = "unexpected"
                 elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_stray_cef_key":
                     plist_obj["OrbitCefVersion"] = sample_cef_version
+                elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_extra_cef_key":
+                    plist_obj["OrbitCefExtra"] = "unexpected"
                 plist_bytes = plistlib.dumps(plist_obj)
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w") as zf:
@@ -2675,6 +2747,10 @@ class WorkflowTests(unittest.TestCase):
                     "RUNNER_TEMP": str(runner_temp),
                     "VERSION": version,
                     "CEF_PIN_STATUS": "bogus" if mutate == "unknown_pin_status" else pin_status,
+                    "CEF_RELEASE_TAG": (
+                        "cef-999.0.0-gdeadbee" if mutate == "pinned_wrong_release_tag"
+                        else ("" if mutate == "unpinned_empty_release_tag" else sample_cef_tag)
+                    ),
                     "CEF_VERSION": sample_cef_version if pin_status == "pinned" else "",
                     "CEF_ARCHIVE_SHA256": sample_cef_sha if pin_status == "pinned" else "",
                     "CEF_ARCHIVE_BYTES": (
@@ -2703,7 +2779,11 @@ class WorkflowTests(unittest.TestCase):
             ("pinned_wrong_cef_sha", "pinned"),
             ("pinned_bytes_as_string", "pinned"),
             ("pinned_bytes_below_min", "pinned"),
+            ("pinned_extra_cef_key", "pinned"),
+            ("pinned_wrong_release_tag", "pinned"),
             ("unpinned_stray_cef_key", "unpinned-bootstrap"),
+            ("unpinned_extra_cef_key", "unpinned-bootstrap"),
+            ("unpinned_empty_release_tag", "unpinned-bootstrap"),
             ("unknown_pin_status", "pinned"),
         ):
             with self.subTest(commander_negative=bad):
@@ -2747,12 +2827,13 @@ class WorkflowTests(unittest.TestCase):
                 return proc, parsed
 
         good_release = {
-            "tag_name": "cef-156.0.26-g8ea0c73",
+            "tag_name": sample_cef_tag,
             "draft": False,
             "prerelease": True,
             "assets": [{
                 "name": "conn-cef-macos-arm64.zip",
                 "state": "uploaded",
+                "browser_download_url": sample_cef_url,
                 "digest": f"sha256:{sample_cef_sha}",
                 "size": sample_cef_bytes,
             }],
@@ -2788,6 +2869,10 @@ class WorkflowTests(unittest.TestCase):
             ("non-prerelease", 200, good_release | {"prerelease": False}, 0),
             ("wrong tag", 200, good_release | {"tag_name": "cef-other"}, 0),
             ("missing asset", 200, good_release | {"assets": []}, 0),
+            ("extra release asset", 200, good_release | {"assets": [good_release["assets"][0], {"name": "extra.txt", "state": "uploaded"}]}, 0),
+            ("wrong asset name", 200, good_release | {"assets": [good_release["assets"][0] | {"name": "other.zip"}]}, 0),
+            ("wrong browser_download_url", 200, good_release | {"assets": [good_release["assets"][0] | {"browser_download_url": "https://evil.example/conn-cef-macos-arm64.zip"}]}, 0),
+            ("missing browser_download_url", 200, good_release | {"assets": [{k: v for k, v in good_release["assets"][0].items() if k != "browser_download_url"}]}, 0),
             ("un-uploaded asset", 200, good_release | {"assets": [good_release["assets"][0] | {"state": "starter"}]}, 0),
             ("missing digest", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": None}]}, 0),
             ("bad digest prefix", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": sample_cef_sha}]}, 0),
@@ -2800,8 +2885,93 @@ class WorkflowTests(unittest.TestCase):
                 proc, _ = run_cef_lookup(status, body, exit_code=rc)
                 self.assertNotEqual(proc.returncode, 0, label)
 
-        # ---- 4. Artifact confirmation step (normalizes bare hex vs sha256: prefix, rejects mismatch/duplicates) ----
-        def run_confirm(upload_digest, *, duplicate=False, expired=False, wrong_branch=False):
+        # ---- 4. Artifact confirmation step (Station, Technician, Commander):
+        #      normalizes bare hex vs sha256: prefix, retries ONLY transient read-after-upload
+        #      metadata 404 / list-visibility lag with short bounded backoff, never re-uploads,
+        #      never retries auth/5xx/malformed/mismatched responses, and isolates attempt 2
+        #      from orphaned attempt 1 artifacts ----
+        tech_confirm = next(
+            s["run"] for s in wf["jobs"]["verify-technician"]["steps"]
+            if s.get("name") == "Confirm verified Darwin Technician artifact record"
+        )
+        cmd_confirm = next(
+            s["run"] for s in wf["jobs"]["verify-commander"]["steps"]
+            if s.get("name") == "Confirm verified Commander artifact record"
+        )
+
+        # Confirm uses a single YAML scalar run anchor (&confirm_verified_artifact) on Station
+        # aliased by Technician and Commander (never << merge keys), keeping all 3 step runs identical.
+        raw_wf = (WORKFLOWS / "apple-signing-inputs.yml").read_text(encoding="utf-8")
+        self.assertEqual(raw_wf.count("run: &confirm_verified_artifact |"), 1)
+        self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 2)
+        self.assertNotRegex(raw_wf, r"(?m)^\s*<<\s*:")
+        self.assertEqual(station_confirm, tech_confirm)
+        self.assertEqual(station_confirm, cmd_confirm)
+
+        confirm_targets = {
+            "station": (
+                station_confirm,
+                "station-darwin-arm64",
+                "### Verified Station Signing Input",
+                {
+                    "ZIP_NAME": "conn-server-0.7.7-macos-arm64-unsigned.zip",
+                    "ZIP_SHA256": "c" * 64,
+                    "ZIP_BYTES": "1234",
+                    "MANIFEST_NAME": "conn-server-0.7.7-macos-arm64-unsigned.json",
+                    "MANIFEST_SHA256": "d" * 64,
+                    "MANIFEST_BYTES": "567",
+                },
+            ),
+            "technician": (
+                tech_confirm,
+                "technician-darwin-arm64",
+                "### Verified Darwin Technician Signing Input",
+                {
+                    "ARCHIVE_NAME": f"orbit-agent-{sha}-darwin-arm64.tar.gz",
+                    "ARCHIVE_SHA256": "c" * 64,
+                    "ARCHIVE_BYTES": "1234",
+                },
+            ),
+            "commander": (
+                cmd_confirm,
+                "commander-darwin-arm64",
+                "### Verified Commander Signing Input (Pinned CEF Release)",
+                {
+                    "ZIP_NAME": "conn-gpui-0.1.0-macos-arm64-unsigned.zip",
+                    "ZIP_SHA256": "c" * 64,
+                    "ZIP_BYTES": "1234",
+                    "CEF_PIN_STATUS": "pinned",
+                    "CEF_RELEASE_TAG": sample_cef_tag,
+                },
+            ),
+        }
+
+        def http_resp(status: int, body: str, *, reason: str = "Status", rc: int | None = None, stderr: str = ""):
+            if rc is None:
+                rc = 0 if status == 200 else 1
+            if not stderr and rc != 0:
+                stderr = f"gh: {reason} (HTTP {status})\n"
+            return {
+                "stdout": f"HTTP/2.0 {status} {reason}\r\nContent-Type: application/json\r\n\r\n{body}",
+                "stderr": stderr,
+                "rc": rc,
+            }
+
+        def run_confirm(
+            upload_digest,
+            *,
+            target="station",
+            duplicate=False,
+            expired=False,
+            wrong_branch=False,
+            wrong_sha=False,
+            artifact_responses=None,
+            run_artifacts_responses=None,
+            prior_attempt_artifact=False,
+            artifact_name_override=None,
+            token="ghs_test_secret_token_never_echo",
+        ):
+            script, target_slug, summary_heading, extra_env = confirm_targets[target]
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 runner_temp = tmp_path / "temp"
@@ -2810,9 +2980,8 @@ class WorkflowTests(unittest.TestCase):
                 fixtures.mkdir()
                 bin_dir = tmp_path / "bin"
                 bin_dir.mkdir()
-                write_gh_stub(bin_dir, fixtures)
 
-                art_name = f"apple-signing-verified-station-darwin-arm64-{run_id}-{run_attempt}"
+                art_name = artifact_name_override or f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
                 art_id = 424242
                 canonical_digest = "sha256:" + "b" * 64
                 record = {
@@ -2822,13 +2991,61 @@ class WorkflowTests(unittest.TestCase):
                     "digest": canonical_digest,
                     "workflow_run": {
                         "id": int(run_id),
-                        "head_sha": sha,
+                        "head_sha": ("0" * 40) if wrong_sha else sha,
                         "head_branch": "feature" if wrong_branch else "main",
                     },
                 }
-                (fixtures / "artifact.json").write_text(json.dumps(record))
-                artifacts_list = [record, record] if duplicate else [record]
-                (fixtures / "run-artifacts.json").write_text(json.dumps([{"artifacts": artifacts_list}]))
+                if artifact_responses is None:
+                    artifact_responses = [http_resp(200, json.dumps(record), reason="OK")]
+                if run_artifacts_responses is None:
+                    artifacts_list = [record, record] if duplicate else [record]
+                    if prior_attempt_artifact:
+                        prior = dict(
+                            record,
+                            id=art_id - 1,
+                            name=f"apple-signing-verified-{target_slug}-{run_id}-1",
+                            digest="sha256:" + "9" * 64,
+                        )
+                        artifacts_list = [prior, *artifacts_list]
+                    run_artifacts_responses = [
+                        {"stdout": json.dumps([{"artifacts": artifacts_list}]), "stderr": "", "rc": 0}
+                    ]
+
+                (fixtures / "artifact-responses.json").write_text(json.dumps(artifact_responses))
+                (fixtures / "run-artifacts-responses.json").write_text(json.dumps(run_artifacts_responses))
+                (fixtures / "calls.log").write_text("")
+                (fixtures / "sleeps.log").write_text("")
+
+                gh_stub = bin_dir / "gh"
+                gh_stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "from pathlib import Path\n"
+                    f"fixtures = Path({str(fixtures)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "if not args or args[0] != 'api':\n"
+                    "    sys.stderr.write(f'unexpected gh invocation: {args}\\n')\n"
+                    "    sys.exit(99)\n"
+                    "is_run_list = any('/actions/runs/' in a and '/artifacts' in a for a in args)\n"
+                    "key = 'run-artifacts' if is_run_list else 'artifact'\n"
+                    "with (fixtures / 'calls.log').open('a') as fh:\n"
+                    "    fh.write(f'{key}\\n')\n"
+                    "queue_path = fixtures / f'{key}-responses.json'\n"
+                    "queue = json.loads(queue_path.read_text())\n"
+                    "resp = queue.pop(0) if len(queue) > 1 else queue[0]\n"
+                    "queue_path.write_text(json.dumps(queue))\n"
+                    "sys.stdout.write(resp.get('stdout', ''))\n"
+                    "sys.stderr.write(resp.get('stderr', ''))\n"
+                    "sys.exit(int(resp.get('rc', 0)))\n"
+                )
+                gh_stub.chmod(0o755)
+
+                sleep_stub = bin_dir / "sleep"
+                sleep_stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'printf "%s\\n" "$1" >> "{fixtures}/sleeps.log"\n'
+                )
+                sleep_stub.chmod(0o755)
 
                 gh_out = tmp_path / "github_output"
                 gh_out.write_text("")
@@ -2842,26 +3059,197 @@ class WorkflowTests(unittest.TestCase):
                     "GITHUB_OUTPUT": str(gh_out),
                     "GITHUB_STEP_SUMMARY": str(gh_sum),
                     "RUNNER_TEMP": str(runner_temp),
-                    "GH_TOKEN": "stub",
+                    "GH_TOKEN": token,
                     "ARTIFACT_NAME": art_name,
                     "ARTIFACT_ID": str(art_id),
                     "ARTIFACT_DIGEST": upload_digest,
-                    "ZIP_NAME": "conn-server-0.7.7-macos-arm64-unsigned.zip",
-                    "ZIP_SHA256": "c" * 64,
-                    "ZIP_BYTES": "1234",
-                    "MANIFEST_NAME": "conn-server-0.7.7-macos-arm64-unsigned.json",
-                    "MANIFEST_SHA256": "d" * 64,
-                    "MANIFEST_BYTES": "567",
+                    **extra_env,
                 }
-                return subprocess.run(["bash", "-c", station_confirm], cwd=tmp_path, env=env, capture_output=True, text=True)
+                proc = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+                calls = [line for line in (fixtures / "calls.log").read_text().splitlines() if line]
+                sleeps = [line for line in (fixtures / "sleeps.log").read_text().splitlines() if line]
+                summary = gh_sum.read_text()
+                self.assertNotIn(token, proc.stdout)
+                self.assertNotIn(token, proc.stderr)
+                self.assertNotIn(token, summary)
+                if proc.returncode == 0:
+                    self.assertIn(summary_heading, summary)
+                else:
+                    # Never write a verified summary after a failed confirm.
+                    self.assertEqual(summary, "")
+                return proc, gh_out.read_text(), calls, sleeps
 
-        # Accepts both bare 64-hex (actions/upload-artifact output) and sha256:-prefixed digest.
-        self.assertEqual(run_confirm("b" * 64).returncode, 0)
-        self.assertEqual(run_confirm("sha256:" + "b" * 64).returncode, 0)
-        self.assertNotEqual(run_confirm("e" * 64).returncode, 0)
-        self.assertNotEqual(run_confirm("b" * 64, duplicate=True).returncode, 0)
-        self.assertNotEqual(run_confirm("b" * 64, expired=True).returncode, 0)
-        self.assertNotEqual(run_confirm("b" * 64, wrong_branch=True).returncode, 0)
+        # Accepts both bare 64-hex (actions/upload-artifact output) and sha256:-prefixed digest with 0 sleeps.
+        for digest_in in ("b" * 64, "sha256:" + "b" * 64):
+            proc, out, calls, sleeps = run_confirm(digest_in)
+            self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+            self.assertEqual(calls, ["artifact", "run-artifacts"])
+            self.assertEqual(sleeps, [])
+            self.assertIn("artifact_id=424242\n", out)
+            self.assertIn("artifact_digest=sha256:" + "b" * 64 + "\n", out)
+
+        # Transient read-after-upload 404 -> valid succeeds with short bounded backoff across all 3 targets.
+        for target_key in ("station", "technician", "commander"):
+            target_slug = confirm_targets[target_key][1]
+            art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
+            valid_record = {
+                "id": 424242,
+                "name": art_name,
+                "expired": False,
+                "digest": "sha256:" + "b" * 64,
+                "workflow_run": {"id": int(run_id), "head_sha": sha, "head_branch": "main"},
+            }
+            with self.subTest(transient_404_target=target_key):
+                proc, out, calls, sleeps = run_confirm(
+                    "b" * 64,
+                    target=target_key,
+                    artifact_responses=[
+                        http_resp(404, '{"message":"Not Found"}', reason="Not Found"),
+                        http_resp(404, '{"message":"Not Found"}', reason="Not Found"),
+                        http_resp(200, json.dumps(valid_record), reason="OK"),
+                    ],
+                    run_artifacts_responses=[
+                        {"stdout": json.dumps([{"artifacts": []}]), "stderr": "", "rc": 0},
+                        {"stdout": json.dumps([{"artifacts": [valid_record]}]), "stderr": "", "rc": 0},
+                    ],
+                )
+                self.assertEqual(proc.returncode, 0, (target_key, proc.stdout, proc.stderr))
+                self.assertEqual(calls, ["artifact", "artifact", "artifact", "run-artifacts", "run-artifacts"])
+                self.assertEqual(sleeps, ["0.5", "1", "2"])
+                self.assertIn(f"artifact_name={art_name}\n", out)
+
+        # List-only transient HTTP 404 -> valid retries ONLY the run-artifacts endpoint (never re-fetches artifact by ID).
+        for target_key in ("station", "technician", "commander"):
+            target_slug = confirm_targets[target_key][1]
+            art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
+            valid_record = {
+                "id": 424242,
+                "name": art_name,
+                "expired": False,
+                "digest": "sha256:" + "b" * 64,
+                "workflow_run": {"id": int(run_id), "head_sha": sha, "head_branch": "main"},
+            }
+            with self.subTest(list_only_404_target=target_key):
+                proc, out, calls, sleeps = run_confirm(
+                    "b" * 64,
+                    target=target_key,
+                    run_artifacts_responses=[
+                        {"stdout": "", "stderr": "gh: Not Found (HTTP 404)\n", "rc": 1},
+                        {"stdout": json.dumps([{"artifacts": [valid_record]}]), "stderr": "", "rc": 0},
+                    ],
+                )
+                self.assertEqual(proc.returncode, 0, (target_key, proc.stdout, proc.stderr))
+                self.assertEqual(calls, ["artifact", "run-artifacts", "run-artifacts"])
+                self.assertEqual(sleeps, ["0.5"])
+                self.assertIn(f"artifact_name={art_name}\n", out)
+
+        # Unexpected artifact name prefix fails closed before writing any summary.
+        proc, _, calls, sleeps = run_confirm(
+            "b" * 64,
+            target="station",
+            artifact_name_override=f"apple-signing-verified-unknown-darwin-arm64-{run_id}-{run_attempt}",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(sleeps, [])
+
+        # Full rerun (attempt 2): coexisting orphaned attempt-1 artifact in run-artifacts does not confuse attempt 2.
+        proc, _, calls, sleeps = run_confirm("b" * 64, target="technician", prior_attempt_artifact=True)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual(calls, ["artifact", "run-artifacts"])
+        self.assertEqual(sleeps, [])
+
+        # Persistent 404 exhausts the bounded retry schedule and fails closed.
+        proc, _, calls, sleeps = run_confirm(
+            "b" * 64,
+            target="technician",
+            artifact_responses=[http_resp(404, '{"message":"Not Found"}', reason="Not Found")],
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(calls, ["artifact"] * 6)
+        self.assertEqual(sleeps, ["0.5", "1", "2", "4", "8"])
+
+        # Persistent absence in run-artifacts exhausts the bounded retry schedule without re-fetching artifact by ID.
+        proc, _, calls, sleeps = run_confirm(
+            "b" * 64,
+            target="technician",
+            run_artifacts_responses=[{"stdout": json.dumps([{"artifacts": []}]), "stderr": "", "rc": 0}],
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(calls, ["artifact", *(["run-artifacts"] * 6)])
+        self.assertEqual(sleeps, ["0.5", "1", "2", "4", "8"])
+
+        # Mismatches and duplicates fail immediately with ZERO retries / ZERO sleeps.
+        for label, kwargs in (
+            ("digest mismatch", {"upload_digest": "e" * 64}),
+            ("duplicate artifact in run list", {"upload_digest": "b" * 64, "duplicate": True}),
+            ("expired artifact", {"upload_digest": "b" * 64, "expired": True}),
+            ("wrong branch", {"upload_digest": "b" * 64, "wrong_branch": True}),
+            ("wrong head_sha", {"upload_digest": "b" * 64, "wrong_sha": True}),
+            (
+                "mismatched id in run list",
+                {
+                    "upload_digest": "b" * 64,
+                    "run_artifacts_responses": [{
+                        "stdout": json.dumps([{
+                            "artifacts": [{
+                                "id": 999999,
+                                "name": f"apple-signing-verified-station-darwin-arm64-{run_id}-{run_attempt}",
+                                "expired": False,
+                                "digest": "sha256:" + "b" * 64,
+                            }]
+                        }]),
+                        "stderr": "",
+                        "rc": 0,
+                    }],
+                },
+            ),
+            (
+                "expired entry in run list",
+                {
+                    "upload_digest": "b" * 64,
+                    "run_artifacts_responses": [{
+                        "stdout": json.dumps([{
+                            "artifacts": [{
+                                "id": 424242,
+                                "name": f"apple-signing-verified-station-darwin-arm64-{run_id}-{run_attempt}",
+                                "expired": True,
+                                "digest": "sha256:" + "b" * 64,
+                            }]
+                        }]),
+                        "stderr": "",
+                        "rc": 0,
+                    }],
+                },
+            ),
+        ):
+            with self.subTest(confirm_mismatch=label):
+                proc, _, _, sleeps = run_confirm(**kwargs)
+                self.assertNotEqual(proc.returncode, 0, label)
+                self.assertEqual(sleeps, [], label)
+
+        # Non-retryable errors (auth 401/403, 500, network, malformed headers/JSON) fail immediately with 0 sleeps.
+        for label, kwargs in (
+            ("http 401 unauthorized", {"artifact_responses": [http_resp(401, '{"message":"Bad credentials"}', reason="Unauthorized")]}),
+            ("http 403 forbidden", {"artifact_responses": [http_resp(403, '{"message":"Forbidden"}', reason="Forbidden")]}),
+            ("http 500 server error", {"artifact_responses": [http_resp(500, '{"message":"Internal Server Error"}', reason="Internal Server Error")]}),
+            ("http 404 with zero exit code (bogus)", {"artifact_responses": [http_resp(404, '{"message":"Not Found"}', reason="Not Found", rc=0)]}),
+            ("network error without http status", {"artifact_responses": [{"stdout": "", "stderr": "error connecting to api.github.com\n", "rc": 1}]}),
+            ("missing header/body separator", {"artifact_responses": [{"stdout": "HTTP/2.0 200 OK\r\nno-blank-line", "stderr": "", "rc": 0}]}),
+            ("malformed artifact json", {"artifact_responses": [http_resp(200, "{not-json", reason="OK")]}),
+            ("non-object artifact json", {"artifact_responses": [http_resp(200, "[]", reason="OK")]}),
+            ("run-artifacts http 403", {"run_artifacts_responses": [{"stdout": "", "stderr": "gh: Forbidden (HTTP 403)\n", "rc": 1}]}),
+            ("run-artifacts http 500", {"run_artifacts_responses": [{"stdout": "", "stderr": "gh: Internal Server Error (HTTP 500)\n", "rc": 1}]}),
+            ("run-artifacts malformed json", {"run_artifacts_responses": [{"stdout": "{bad", "stderr": "", "rc": 0}]}),
+            ("run-artifacts wrong schema", {"run_artifacts_responses": [{"stdout": "[123]", "stderr": "", "rc": 0}]}),
+        ):
+            with self.subTest(confirm_nonretryable=label):
+                proc, _, calls, sleeps = run_confirm("b" * 64, **kwargs)
+                self.assertNotEqual(proc.returncode, 0, label)
+                self.assertEqual(sleeps, [], label)
+                if "artifact_responses" in kwargs:
+                    self.assertEqual(calls, ["artifact"], label)
+                else:
+                    self.assertEqual(calls, ["artifact", "run-artifacts"], label)
 
 
 if __name__ == "__main__":

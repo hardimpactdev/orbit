@@ -21229,6 +21229,106 @@
         }
       }
     },
+    "/api/v1/tasks/{task}/request-changes": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-request-changes",
+        "summary": "Request changes on a held, approved task",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Sends an approved automated task that is held for review before publication (`waiting_for_review` under `review_before_pr`, no pull request, no release started) back for one correction round on its own copy and branch. Bind the request to the approval `task:show` names in `hub.review_approval_id`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, the Project check requires a changed commit, and a fresh independent reviewer reviews the whole combined candidate. The new approval is held again, even if the Project switched to `pr_when_done`, with a new `review_approval_id`. Nothing is pushed, published, merged or removed. Repeat a `request_id` with the same `feedback` and `review_approval_id` to get the original Operation back after a lost response, a restart or later rounds.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "review_approval_id",
+                  "feedback",
+                  "request_id"
+                ],
+                "properties": {
+                  "review_approval_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "The approval to correct, as `hub.review_approval_id` on `task:show` names it. Only the current approval is accepted."
+                  },
+                  "feedback": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16000,
+                    "description": "The correction to make. The implementer and the reviewer receive it exactly as sent."
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "The caller's non-nil UUID for this request. Repeat it to retry safely."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `tasks.request_changes` Operation. Its result names `task_id`, `request_id`, `round`, the revoked `review_approval_id`, `prior_candidate_commit`, `feedback_sha256` and `replayed`, never a receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is interactive or not waiting for review with an approved candidate (`tasks.not_correctable`), publication started or may have started (`tasks.publication_started`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), `review_approval_id` is not the current approval (`tasks.approval_stale`), or `request_id` was used with a different `feedback` or `review_approval_id` (`tasks.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID, `review_approval_id`, `feedback` or `request_id` (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}": {
       "parameters": [
         {
@@ -29911,13 +30011,21 @@
             ],
             "description": "Durable interactive state for interactive tasks; null for automated tasks."
           },
+          "corrections": {
+            "type": "array",
+            "description": "Each `task:request-changes` round, oldest first: its request, the approval it revoked, the exact feedback, the prior and new candidate and its outcome. Empty when the task has none.",
+            "items": {
+              "$ref": "#/components/schemas/TaskCorrection"
+            }
+          },
           "hub": {
             "type": "object",
             "required": [
               "power",
               "setup",
               "station",
-              "available_actions"
+              "available_actions",
+              "review_approval_id"
             ],
             "properties": {
               "power": {
@@ -29956,14 +30064,100 @@
                     "move_to_todo",
                     "start",
                     "complete",
-                    "cancel"
+                    "cancel",
+                    "request_changes"
                   ],
                   "description": "Transitions offered by the task read."
                 }
+              },
+              "review_approval_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The current verified approval while `request_changes` is offered, otherwise null. Opaque and unique to each approval, never derived from its commit: a new approval of the same commit has a new identifier."
               }
             },
             "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
             "title": "HubTaskState"
+          }
+        }
+      },
+      "TaskCorrection": {
+        "type": "object",
+        "required": [
+          "round",
+          "request_id",
+          "review_approval_id",
+          "feedback",
+          "feedback_sha256",
+          "prior_candidate_commit",
+          "candidate_commit",
+          "prior_reviewer",
+          "outcome",
+          "created_at",
+          "approved_at"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The correction round, from 1."
+          },
+          "request_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The caller's request identity."
+          },
+          "review_approval_id": {
+            "type": "string",
+            "description": "The approval this request revoked."
+          },
+          "feedback": {
+            "type": "string",
+            "description": "The feedback exactly as requested."
+          },
+          "feedback_sha256": {
+            "type": "string",
+            "description": "The SHA-256 of `feedback`, as hex."
+          },
+          "prior_candidate_commit": {
+            "type": "string",
+            "description": "The approved candidate the round corrects."
+          },
+          "candidate_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The round's new approved candidate, once approved."
+          },
+          "prior_reviewer": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The reviewer agent that approved the prior candidate, as `task:agent:list` showed it before the round's fresh reviewer replaced its conversation."
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "in_progress",
+              "approved",
+              "ended"
+            ],
+            "description": "`in_progress` while the round runs, `approved` once its new candidate is held, `ended` when the task ended first."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "When the request was admitted."
+          },
+          "approved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the round's new candidate was approved."
           }
         }
       },

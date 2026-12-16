@@ -18,7 +18,7 @@ use super::polar as polar_auto;
 use super::records::{self, Admission, Record, Trigger};
 use super::{Outcome, agent_assets, release_id};
 use crate::db::{self, Operation, Result, activities::NewActivity};
-use crate::github::release::{BRANCH, BUILDS_TAG, CHECK_TIMEOUT, Inspection};
+use crate::github::release::{BRANCH, BUILDS_TAG, CHECK_TIMEOUT, Inspection, SigningProduct};
 use crate::{
     AppState, access,
     api::{ApiResult, converge},
@@ -552,7 +552,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 let watermarks = macos_auto::settled_watermarks(&gateway)
                     .await
                     .unwrap_or_default();
-                let station_tech_outcome = match github::retry_webhook_read(
+                let signing_inspection = match github::retry_webhook_read(
                     || async {
                         time::timeout(
                             CHECK_TIMEOUT,
@@ -567,11 +567,23 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 )
                 .await
                 {
-                    Ok(inspection) => match macos_auto::reconcile(
+                    Ok(inspection) => Some(inspection),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not check CI signing inputs on main");
+                        None
+                    }
+                };
+
+                let station_tech_outcome = if let Some(inspection) = signing_inspection.as_ref() {
+                    match macos_auto::reconcile_products(
                         &gateway,
                         release.settings.database_path(),
                         target_agent_sha.as_deref(),
-                        &inspection,
+                        inspection,
+                        &[
+                            SigningProduct::AgentStation,
+                            SigningProduct::DarwinTechnician,
+                        ],
                         SigningTimeouts::default(),
                         || async {
                             let current = release
@@ -600,11 +612,9 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                             tracing::error!(%err, "automatic Station/Technician signing reconcile failed");
                             macos_auto::ReconcileOutcome::Idle
                         }
-                    },
-                    Err(error) => {
-                        tracing::warn!(%error, "could not check CI signing inputs on main");
-                        macos_auto::ReconcileOutcome::Idle
                     }
+                } else {
+                    macos_auto::ReconcileOutcome::Idle
                 };
 
                 // Reconcile pinned Chromium (CEF) runtime strictly after Station and Darwin
@@ -698,9 +708,52 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     }
                 };
 
+                // Reconcile Commander Desktop strictly after Chromium in its own error-isolated
+                // boundary reusing the single `signing_inspection` above (zero extra GitHub API
+                // calls and zero fresh CEF network calls).
+                let commander_outcome = if let Some(inspection) = signing_inspection.as_ref() {
+                    match macos_auto::reconcile_products(
+                        &gateway,
+                        release.settings.database_path(),
+                        target_agent_sha.as_deref(),
+                        inspection,
+                        &[SigningProduct::Commander],
+                        SigningTimeouts::default(),
+                        || async {
+                            let current = release
+                                .settings
+                                .current()
+                                .ok()
+                                .map(|version| version.commit);
+                            gate.open(current.as_deref()).await
+                        },
+                        |candidate, staging_dir| {
+                            let source = release.source.clone();
+                            let api = gateway.github_api.clone();
+                            let candidate = candidate.clone();
+                            let staging_dir = staging_dir.to_path_buf();
+                            async move {
+                                source
+                                    .download_signing_artifact_zip(&api, &candidate, &staging_dir)
+                                    .await
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            tracing::error!(%err, "automatic Commander signing reconcile failed");
+                            macos_auto::ReconcileOutcome::Idle
+                        }
+                    }
+                } else {
+                    macos_auto::ReconcileOutcome::Idle
+                };
+
                 Ok(merge_reconcile_outcomes(
-                    station_tech_outcome,
-                    chromium_outcome,
+                    merge_reconcile_outcomes(station_tech_outcome, chromium_outcome),
+                    commander_outcome,
                 ))
             },
             async |target_agent_sha, gate| {

@@ -91,36 +91,44 @@ pub(crate) fn start(
             commit,
             merge_round,
             feedback_base,
+            correction_base,
             ..
         } = pending;
         let unchanged = if let Some(base) = feedback_base {
-            commit == base
+            (commit == base
                 || publish::pull_request(task)
                     .await?
-                    .is_some_and(|pr| pr.commit == commit)
+                    .is_some_and(|pr| pr.commit == commit))
+            .then_some("The fix-up must deliver a new commit. The submitted commit was already reviewed or published.")
+        } else if correction_base.as_ref() == Some(&commit) {
+            Some(
+                "The correction must deliver a new commit. The submitted commit is the prior approved candidate.",
+            )
         } else {
-            false
+            None
         };
         let op = host
-        .start_internal_operation(
-            "tasks.check",
-            lock,
-            Box::pin(async move {
-                let result = if unchanged {
-                    Ok(Checked {
-                        exit_code: 1,
-                        output: "The fix-up must deliver a new commit. The submitted commit was already reviewed or published.".into(),
-                    })
-                } else {
-                    worker.instance_check(instance, commit.clone(), command, merge_round).await
-                };
-                if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
-                    return result.map(|_| ());
-                }
-                workflow::check_finished(&worker, task, handoff_id, commit, result).await
-            }),
-        )
-        .await?;
+            .start_internal_operation(
+                "tasks.check",
+                lock,
+                Box::pin(async move {
+                    let result = if let Some(output) = unchanged {
+                        Ok(Checked {
+                            exit_code: 1,
+                            output: output.into(),
+                        })
+                    } else {
+                        worker
+                            .instance_check(instance, commit.clone(), command, merge_round)
+                            .await
+                    };
+                    if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
+                        return result.map(|_| ());
+                    }
+                    workflow::check_finished(&worker, task, handoff_id, commit, result).await
+                }),
+            )
+            .await?;
         workflow::record_check(task, op.id).await
     })
 }

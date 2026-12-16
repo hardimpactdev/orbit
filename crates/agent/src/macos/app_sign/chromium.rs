@@ -1,7 +1,7 @@
 //! Standalone Chromium (CEF) runtime signing execution on physical `mini`.
 //!
 //! Invokes the embedded trusted `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` staged
-//! root-owned immutable (`0440 root:gid`) under `/Library/Developer/CommandLineTools/usr/bin/python3 -I`
+//! root-owned immutable (`0400 root:wheel` + signing-user-only Darwin ACL) under `/Library/Developer/CommandLineTools/usr/bin/python3 -I`
 //! as the unprivileged active console `primary_user`, then independently inspects the sealed signed
 //! ZIP, verifies the script receipt against the sealed ZIP bytes, freshly re-extracts and runs
 //! `codesign` verification (team `9SVJ4SYB9B`, hardened runtime, secure timestamp, strict
@@ -186,8 +186,8 @@ fn is_arm64_macho_dylib(bytes: &[u8]) -> bool {
 }
 
 /// Proves execution runs on physical `mini` (never a VM, never another hostname) before touching
-/// the upstream archive or embedded signing script.
-fn verify_physical_mini(tools: ToolContext<'_>) -> Result<(), ActionError> {
+/// archives or signing tools.
+pub(super) fn verify_physical_mini(tools: ToolContext<'_>) -> Result<(), ActionError> {
     let hv = tools.run(
         SYSCTL_PATH,
         &["-n", "kern.hv_vmm_present"],
@@ -198,7 +198,7 @@ fn verify_physical_mini(tools: ToolContext<'_>) -> Result<(), ActionError> {
     if hv.stdout.trim() != "0" {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
-            "macos.app_sign refuses to execute Chromium signing inside a virtual machine",
+            "macos.app_sign refuses to execute inside a virtual machine",
         ));
     }
 

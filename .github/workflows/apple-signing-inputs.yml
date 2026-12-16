@@ -10,9 +10,14 @@ name: Apple signing inputs
 # - Darwin Technician (`technician-darwin-arm64`, automatic signing enabled): reuses the exact
 #   `orbit-agent-<sha>-darwin-arm64.tar.gz` bytes already built by `ci.yml`'s
 #   `release-agent-darwin` job (no duplicate build, no `.sha256` inside the verified artifact).
-# - Commander Desktop (`commander-darwin-arm64`, signing-readiness packaging only; automatic
-#   signing gated on Chromium/CEF): packages unsigned `Conn GPUI.app` via
-#   `conn/apps/gpui/scripts/bundle-app.sh --unsigned-release`.
+# - Commander Desktop (`commander-darwin-arm64`, verified eligible pinned input; Hub signing
+#   activation remains gated pending real same-team Mac end-to-end guest proof): packages
+#   official unsigned `Conn GPUI.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) via
+#   `conn/apps/gpui/scripts/bundle-app.sh --unsigned-release`. ONLY verified builds carrying the
+#   approved matching signed Chromium (CEF) release tuple (`cef_pin_status=pinned`) authorize and
+#   upload `apple-signing-verified-commander-darwin-arm64-<run_id>-<run_attempt>`;
+#   `unpinned-bootstrap` builds (when the fixed `cef-<ver>-g<rev>` prerelease does not yet exist)
+#   never authorize signing and never upload a verified signing artifact.
 #
 # Trust and isolation boundaries:
 # - `workflow_call` only (no `push`, `pull_request`, `workflow_dispatch`, `schedule`, or tags).
@@ -39,7 +44,7 @@ on:
         type: boolean
         default: false
       commander:
-        description: Build, attest, and verify unsigned Commander Desktop (Conn GPUI.app) readiness input
+        description: Build, attest, and verify unsigned Commander Desktop (Conn GPUI.app) signing input (eligible only when pinned CEF release matches)
         type: boolean
         default: false
       technician_build_attempt:
@@ -451,16 +456,13 @@ jobs:
           MANIFEST_NAME: ${{ steps.verify.outputs.manifest_name }}
           MANIFEST_SHA256: ${{ steps.verify.outputs.manifest_sha256 }}
           MANIFEST_BYTES: ${{ steps.verify.outputs.manifest_bytes }}
-        run: |
+        run: &confirm_verified_artifact |
           set -euo pipefail
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
           [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
           ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
-          gh api "repos/hardimpactdev/orbit/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
-          gh api --paginate "repos/hardimpactdev/orbit/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --slurp > "$RUNNER_TEMP/run-artifacts.json"
           python3 -I - <<'PY'
-          import json, os
-          from pathlib import Path
+          import json, os, re, subprocess
 
           artifact_id = int(os.environ["ARTIFACT_ID"])
           artifact_name = os.environ["ARTIFACT_NAME"]
@@ -468,40 +470,154 @@ jobs:
           run_id = int(os.environ["GITHUB_RUN_ID"])
           sha = os.environ["GITHUB_SHA"]
 
-          item = json.loads((Path(os.environ["RUNNER_TEMP"]) / "artifact.json").read_text())
-          wr = item.get("workflow_run") or {}
-          if (
-              item.get("id") != artifact_id
-              or item.get("name") != artifact_name
-              or item.get("expired") is not False
-              or item.get("digest") != artifact_digest
-              or wr.get("id") != run_id
-              or wr.get("head_sha") != sha
-              or wr.get("head_branch") != "main"
-          ):
-              raise SystemExit(f"Verified artifact record mismatch: {item}")
+          backoff_seconds = ("0.5", "1", "2", "4", "8")
+          max_attempts = len(backoff_seconds) + 1
+          retry_idx = 0
 
-          pages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "run-artifacts.json").read_text())
-          matches = [
-              a for page in pages for a in (page.get("artifacts") or [])
-              if a.get("name") == artifact_name and a.get("expired") is False
-          ]
-          if len(matches) != 1 or matches[0].get("id") != artifact_id or matches[0].get("digest") != artifact_digest:
-              raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+          def pause_for_visibility(reason: str) -> None:
+              global retry_idx
+              if retry_idx >= len(backoff_seconds):
+                  raise SystemExit(f"{reason} after {max_attempts} attempts")
+              delay = backoff_seconds[retry_idx]
+              retry_idx += 1
+              print(f"::notice::{reason} (attempt {retry_idx}/{max_attempts}); retrying in {delay}s")
+              subprocess.run(["sleep", delay], check=True)
+
+          # Confirm artifact metadata by ID; retry ONLY transient read-after-upload HTTP 404.
+          while True:
+              proc = subprocess.run(
+                  ["gh", "api", "-i", f"repos/hardimpactdev/orbit/actions/artifacts/{artifact_id}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              first_line = (proc.stdout.splitlines() or [""])[0]
+              status_match = re.match(r"^HTTP/[0-9.]+ ([0-9]{3})\b", first_line)
+              status = int(status_match.group(1)) if status_match else None
+              if proc.returncode != 0 and status == 404:
+                  pause_for_visibility(
+                      f"Artifact {artifact_id} ({artifact_name}) metadata transiently returned HTTP 404"
+                  )
+                  continue
+              if proc.returncode != 0 or status != 200:
+                  raise SystemExit(
+                      f"Failed to read artifact {artifact_id} metadata (exit={proc.returncode}, http={status}): "
+                      f"{proc.stderr.strip() or first_line}"
+                  )
+              sep = "\r\n\r\n" if "\r\n\r\n" in proc.stdout else "\n\n"
+              if sep not in proc.stdout:
+                  raise SystemExit(f"Malformed gh api response for artifact {artifact_id}: missing header/body separator")
+              body = proc.stdout.split(sep, 1)[1]
+              try:
+                  item = json.loads(body)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: {err}") from err
+              if not isinstance(item, dict):
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: expected object")
+              wr = item.get("workflow_run")
+              if (
+                  not isinstance(wr, dict)
+                  or item.get("id") != artifact_id
+                  or item.get("name") != artifact_name
+                  or item.get("expired") is not False
+                  or item.get("digest") != artifact_digest
+                  or wr.get("id") != run_id
+                  or wr.get("head_sha") != sha
+                  or wr.get("head_branch") != "main"
+              ):
+                  raise SystemExit(f"Verified artifact record mismatch: {item}")
+              break
+
+          # Confirm unique artifact visibility in the run's artifact list; retry ONLY transient
+          # read-after-upload absence or HTTP 404 (mismatches/duplicates fail immediately).
+          while True:
+              proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      "--paginate",
+                      f"repos/hardimpactdev/orbit/actions/runs/{run_id}/artifacts?per_page=100",
+                      "--slurp",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  if "(HTTP 404)" in proc.stderr:
+                      pause_for_visibility(
+                          f"Run {run_id} artifacts list transiently returned HTTP 404 for {artifact_name}"
+                      )
+                      continue
+                  raise SystemExit(
+                      f"Failed to list run {run_id} artifacts (exit={proc.returncode}): {proc.stderr.strip()}"
+                  )
+              try:
+                  pages = json.loads(proc.stdout)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: {err}") from err
+              if not isinstance(pages, list) or not all(
+                  isinstance(page, dict) and isinstance(page.get("artifacts"), list) for page in pages
+              ):
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: expected list of artifact pages")
+              matches = [
+                  a for page in pages for a in page["artifacts"]
+                  if isinstance(a, dict) and a.get("name") == artifact_name
+              ]
+              if not matches:
+                  pause_for_visibility(
+                      f"Verified artifact {artifact_name} (id={artifact_id}) not yet visible in run {run_id} artifacts list"
+                  )
+                  continue
+              if (
+                  len(matches) != 1
+                  or matches[0].get("expired") is not False
+                  or matches[0].get("id") != artifact_id
+                  or matches[0].get("digest") != artifact_digest
+              ):
+                  raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+              break
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"artifact_name={artifact_name}\n")
               out.write(f"artifact_id={artifact_id}\n")
               out.write(f"artifact_digest={artifact_digest}\n")
           PY
-          {
-            echo "### Verified Station Signing Input"
-            echo "- Target: \`station-darwin-arm64\`"
-            echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
-            echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
-            echo "- Manifest: \`$MANIFEST_NAME\` ($MANIFEST_BYTES bytes, sha256 \`$MANIFEST_SHA256\`)"
-            echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          case "$ARTIFACT_NAME" in
+            apple-signing-verified-station-darwin-arm64-*)
+              {
+                echo "### Verified Station Signing Input"
+                echo "- Target: \`station-darwin-arm64\`"
+                echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
+                echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
+                echo "- Manifest: \`$MANIFEST_NAME\` ($MANIFEST_BYTES bytes, sha256 \`$MANIFEST_SHA256\`)"
+                echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            apple-signing-verified-technician-darwin-arm64-*)
+              {
+                echo "### Verified Darwin Technician Signing Input"
+                echo "- Target: \`technician-darwin-arm64\`"
+                echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
+                echo "- Archive: \`$ARCHIVE_NAME\` ($ARCHIVE_BYTES bytes, sha256 \`$ARCHIVE_SHA256\`)"
+                echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            apple-signing-verified-commander-darwin-arm64-*)
+              {
+                echo "### Verified Commander Signing Input (Pinned CEF Release)"
+                echo "- Target: \`commander-darwin-arm64\` (verified eligible pinned signing input; eligible for Hub automatic signing)"
+                echo "- Chromium pin: \`$CEF_PIN_STATUS\` (fixed release tag \`$CEF_RELEASE_TAG\`)"
+                echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
+                echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
+                echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "::error::unexpected verified artifact name: $ARTIFACT_NAME"
+              exit 1
+              ;;
+          esac
 
   # ----------------------------------------------------------------------------
   # Darwin Technician (technician-darwin-arm64) — production signing enabled
@@ -738,61 +854,15 @@ jobs:
           ARCHIVE_NAME: ${{ steps.verify.outputs.archive_name }}
           ARCHIVE_SHA256: ${{ steps.verify.outputs.archive_sha256 }}
           ARCHIVE_BYTES: ${{ steps.verify.outputs.archive_bytes }}
-        run: |
-          set -euo pipefail
-          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
-          [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
-          ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
-          gh api "repos/hardimpactdev/orbit/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
-          gh api --paginate "repos/hardimpactdev/orbit/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --slurp > "$RUNNER_TEMP/run-artifacts.json"
-          python3 -I - <<'PY'
-          import json, os
-          from pathlib import Path
-
-          artifact_id = int(os.environ["ARTIFACT_ID"])
-          artifact_name = os.environ["ARTIFACT_NAME"]
-          artifact_digest = os.environ["ARTIFACT_DIGEST"]
-          run_id = int(os.environ["GITHUB_RUN_ID"])
-          sha = os.environ["GITHUB_SHA"]
-
-          item = json.loads((Path(os.environ["RUNNER_TEMP"]) / "artifact.json").read_text())
-          wr = item.get("workflow_run") or {}
-          if (
-              item.get("id") != artifact_id
-              or item.get("name") != artifact_name
-              or item.get("expired") is not False
-              or item.get("digest") != artifact_digest
-              or wr.get("id") != run_id
-              or wr.get("head_sha") != sha
-              or wr.get("head_branch") != "main"
-          ):
-              raise SystemExit(f"Verified artifact record mismatch: {item}")
-
-          pages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "run-artifacts.json").read_text())
-          matches = [
-              a for page in pages for a in (page.get("artifacts") or [])
-              if a.get("name") == artifact_name and a.get("expired") is False
-          ]
-          if len(matches) != 1 or matches[0].get("id") != artifact_id or matches[0].get("digest") != artifact_digest:
-              raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"artifact_name={artifact_name}\n")
-              out.write(f"artifact_id={artifact_id}\n")
-              out.write(f"artifact_digest={artifact_digest}\n")
-          PY
-          {
-            echo "### Verified Darwin Technician Signing Input"
-            echo "- Target: \`technician-darwin-arm64\`"
-            echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
-            echo "- Archive: \`$ARCHIVE_NAME\` ($ARCHIVE_BYTES bytes, sha256 \`$ARCHIVE_SHA256\`)"
-            echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: *confirm_verified_artifact
 
   # ----------------------------------------------------------------------------
-  # Commander Desktop (commander-darwin-arm64) — signing-readiness packaging ONLY
-  # Automatic signing remains disabled/refused pending Chromium (CEF) hardened
-  # runtime resolution (`ApprovedBundle::ConnGpui.is_release_signing_enabled() == false`).
+  # Commander Desktop (commander-darwin-arm64) — eligible-only automatic signing
+  # Official unsigned `Conn GPUI.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
+  # the verified matching signed CEF release tuple (`cef_pin_status=pinned`)
+  # authorizes and uploads `apple-signing-verified-commander-darwin-arm64-*`.
+  # `unpinned-bootstrap` builds (HTTP 404 before a fixed CEF prerelease exists)
+  # omit `OrbitCef*`, skip upload/authorization, and are never eligible.
   # ----------------------------------------------------------------------------
   build-commander:
     name: Build Commander unsigned (macos-arm64)
@@ -934,13 +1004,23 @@ jobs:
           ):
               raise SystemExit(f"Fixed Chromium release {tag} failed release metadata invariants")
 
-          assets = [
-              a for a in (release.get("assets") or [])
-              if isinstance(a, dict) and a.get("name") == asset_name
-          ]
-          if len(assets) != 1:
-              raise SystemExit(f"Fixed Chromium release {tag}: expected unique asset {asset_name}, found {len(assets)}")
-          asset = assets[0]
+          all_assets = release.get("assets")
+          if not isinstance(all_assets, list) or len(all_assets) != 1 or not isinstance(all_assets[0], dict):
+              raise SystemExit(
+                  f"Fixed Chromium release {tag}: expected exactly 1 asset ({asset_name}), "
+                  f"found {len(all_assets) if isinstance(all_assets, list) else type(all_assets).__name__}"
+              )
+          asset = all_assets[0]
+          if asset.get("name") != asset_name:
+              raise SystemExit(
+                  f"Fixed Chromium release {tag}: expected fixed asset {asset_name!r}, found {asset.get('name')!r}"
+              )
+          expected_url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
+          if asset.get("browser_download_url") != expected_url:
+              raise SystemExit(
+                  f"Fixed Chromium release {tag}: asset {asset_name} browser_download_url mismatch "
+                  f"({asset.get('browser_download_url')!r} != {expected_url!r})"
+              )
           if asset.get("state") != "uploaded":
               raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} state is {asset.get('state')!r}")
           digest = asset.get("digest")
@@ -1105,6 +1185,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build-commander.outputs.version }}
           CEF_PIN_STATUS: ${{ needs.build-commander.outputs.cef_pin_status }}
+          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
           CEF_VERSION: ${{ needs.build-commander.outputs.cef_version }}
           CEF_ARCHIVE_SHA256: ${{ needs.build-commander.outputs.cef_archive_sha256 }}
           CEF_ARCHIVE_BYTES: ${{ needs.build-commander.outputs.cef_archive_bytes }}
@@ -1139,6 +1220,7 @@ jobs:
           run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
           version = os.environ["VERSION"]
           cef_pin_status = os.environ.get("CEF_PIN_STATUS", "")
+          cef_release_tag = os.environ.get("CEF_RELEASE_TAG", "")
           cef_version = os.environ.get("CEF_VERSION", "")
           cef_archive_sha256 = os.environ.get("CEF_ARCHIVE_SHA256", "")
           cef_archive_bytes = os.environ.get("CEF_ARCHIVE_BYTES", "")
@@ -1236,11 +1318,24 @@ jobs:
                   raise SystemExit(f"{zip_name}: Info.plist metadata mismatch")
               cef_keys = ("OrbitCefVersion", "OrbitCefArchiveSha256", "OrbitCefArchiveBytes")
               if cef_pin_status == "pinned":
-                  if not re.fullmatch(
-                      r"[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]{7,}\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+",
+                  ver_match = re.fullmatch(
+                      r"([0-9]+\.[0-9]+\.[0-9]+)\+(g[0-9a-f]{7,})\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+",
                       cef_version,
-                  ) or not re.fullmatch(r"[0-9a-f]{64}", cef_archive_sha256) or not re.fullmatch(r"[1-9][0-9]*", cef_archive_bytes):
+                  )
+                  if (
+                      not ver_match
+                      or not re.fullmatch(r"[0-9a-f]{64}", cef_archive_sha256)
+                      or not re.fullmatch(r"[1-9][0-9]*", cef_archive_bytes)
+                  ):
                       raise SystemExit(f"{zip_name}: invalid pinned CEF metadata inputs")
+                  expected_tag = f"cef-{ver_match.group(1)}-{ver_match.group(2)}"
+                  if cef_release_tag != expected_tag:
+                      raise SystemExit(
+                          f"{zip_name}: inconsistent CEF_RELEASE_TAG ({cef_release_tag!r} != {expected_tag!r})"
+                      )
+                  extra_cef = sorted(k for k in info if isinstance(k, str) and k.startswith("OrbitCef") and k not in cef_keys)
+                  if extra_cef:
+                      raise SystemExit(f"{zip_name}: Info.plist contains unexpected extra OrbitCef* keys: {extra_cef}")
                   val_bytes = info.get("OrbitCefArchiveBytes")
                   if (
                       not isinstance(info.get("OrbitCefVersion"), str)
@@ -1255,7 +1350,9 @@ jobs:
                   ):
                       raise SystemExit(f"{zip_name}: Info.plist OrbitCef* metadata mismatch")
               elif cef_pin_status == "unpinned-bootstrap":
-                  present = [k for k in cef_keys if k in info]
+                  if not re.fullmatch(r"cef-[0-9]+\.[0-9]+\.[0-9]+-g[0-9a-f]{7,}", cef_release_tag):
+                      raise SystemExit(f"{zip_name}: invalid unpinned CEF_RELEASE_TAG {cef_release_tag!r}")
+                  present = sorted(k for k in info if isinstance(k, str) and k.startswith("OrbitCef"))
                   if present:
                       raise SystemExit(f"{zip_name}: unpinned bootstrap bundle unexpectedly contains {present}")
               else:
@@ -1268,8 +1365,20 @@ jobs:
               out.write(f"cef_pin_status={cef_pin_status}\n")
           PY
 
+      - name: Authorize pinned Commander signing input
+        if: steps.verify.outputs.cef_pin_status == 'pinned'
+        env:
+          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
+          CEF_VERSION: ${{ needs.build-commander.outputs.cef_version }}
+          CEF_ARCHIVE_SHA256: ${{ needs.build-commander.outputs.cef_archive_sha256 }}
+          CEF_ARCHIVE_BYTES: ${{ needs.build-commander.outputs.cef_archive_bytes }}
+        run: |
+          set -euo pipefail
+          echo "Authorized pinned Commander signing input for commit $GITHUB_SHA (run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT, CEF release $CEF_RELEASE_TAG, version $CEF_VERSION, sha256 $CEF_ARCHIVE_SHA256, bytes $CEF_ARCHIVE_BYTES)"
+
       - name: Upload verified Commander signing input
         id: upload_verified
+        if: steps.verify.outputs.cef_pin_status == 'pinned'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: apple-signing-verified-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1279,6 +1388,7 @@ jobs:
 
       - name: Confirm verified Commander artifact record
         id: confirm_artifact
+        if: steps.verify.outputs.cef_pin_status == 'pinned'
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: apple-signing-verified-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1289,54 +1399,22 @@ jobs:
           ZIP_BYTES: ${{ steps.verify.outputs.zip_bytes }}
           CEF_PIN_STATUS: ${{ steps.verify.outputs.cef_pin_status }}
           CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
+        run: *confirm_verified_artifact
+
+      - name: Record unpinned Commander bootstrap readiness
+        if: steps.verify.outputs.cef_pin_status == 'unpinned-bootstrap'
+        env:
+          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
+          ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
+          ZIP_SHA256: ${{ steps.verify.outputs.zip_sha256 }}
+          ZIP_BYTES: ${{ steps.verify.outputs.zip_bytes }}
         run: |
           set -euo pipefail
-          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
-          [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
-          ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
-          gh api "repos/hardimpactdev/orbit/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
-          gh api --paginate "repos/hardimpactdev/orbit/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --slurp > "$RUNNER_TEMP/run-artifacts.json"
-          python3 -I - <<'PY'
-          import json, os
-          from pathlib import Path
-
-          artifact_id = int(os.environ["ARTIFACT_ID"])
-          artifact_name = os.environ["ARTIFACT_NAME"]
-          artifact_digest = os.environ["ARTIFACT_DIGEST"]
-          run_id = int(os.environ["GITHUB_RUN_ID"])
-          sha = os.environ["GITHUB_SHA"]
-
-          item = json.loads((Path(os.environ["RUNNER_TEMP"]) / "artifact.json").read_text())
-          wr = item.get("workflow_run") or {}
-          if (
-              item.get("id") != artifact_id
-              or item.get("name") != artifact_name
-              or item.get("expired") is not False
-              or item.get("digest") != artifact_digest
-              or wr.get("id") != run_id
-              or wr.get("head_sha") != sha
-              or wr.get("head_branch") != "main"
-          ):
-              raise SystemExit(f"Verified artifact record mismatch: {item}")
-
-          pages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "run-artifacts.json").read_text())
-          matches = [
-              a for page in pages for a in (page.get("artifacts") or [])
-              if a.get("name") == artifact_name and a.get("expired") is False
-          ]
-          if len(matches) != 1 or matches[0].get("id") != artifact_id or matches[0].get("digest") != artifact_digest:
-              raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"artifact_name={artifact_name}\n")
-              out.write(f"artifact_id={artifact_id}\n")
-              out.write(f"artifact_digest={artifact_digest}\n")
-          PY
           {
-            echo "### Verified Commander Signing-Readiness Input (Signing Disabled / Gated on Chromium)"
-            echo "- Target: \`commander-darwin-arm64\` (packaging readiness only; automatic signing refused pending CEF)"
-            echo "- Chromium pin: \`$CEF_PIN_STATUS\` (fixed release tag \`$CEF_RELEASE_TAG\`; unpinned-bootstrap artifacts are never signable)"
-            echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
-            echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
+            echo "### Unpinned Commander Bootstrap Readiness (Not Eligible for Signing)"
+            echo "- Target: \`commander-darwin-arm64\` (\`cef_pin_status=unpinned-bootstrap\`)"
+            echo "- Fixed Chromium release \`$CEF_RELEASE_TAG\` was not published yet when this build ran."
+            echo "- No verified signing artifact (\`apple-signing-verified-commander-darwin-arm64-*\`) was uploaded; this build is never eligible for Hub signing."
+            echo "- Staged ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
             echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
           } >> "$GITHUB_STEP_SUMMARY"

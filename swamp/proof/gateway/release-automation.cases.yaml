@@ -54,3 +54,12 @@ cases:
             request: none
             json:
               - {path: data, len: 0}
+      - api:
+          method: GET
+          path: operations
+          query: {kind: macos.app_sign}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 0}

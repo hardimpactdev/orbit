@@ -123,6 +123,7 @@ fn happy_mini_handler(
             bundle_id: order.expected_bundle_id.clone(),
             team_id: TRUSTED_TEAM_ID.into(),
             signed_helpers: order.helpers.clone(),
+            signed_cef_runtime: order.signed_cef_runtime.clone(),
             sha256: sha256_hex(signed_bytes),
             bytes: signed_bytes.len() as u64,
             output: OutputObjectRef {
@@ -177,6 +178,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(station.source_commit_plist_key(), "ConnServerCommit");
     assert!(station.helpers.is_empty());
     assert!(station.is_release_signing_enabled());
+    assert!(!station.requires_signed_cef_runtime());
     assert!(ReleaseTarget::AgentStation.is_release_signing_enabled());
     station.verify_requirements().expect("station policy valid");
     assert_eq!(
@@ -184,8 +186,8 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
     );
 
-    // Commander schema and packaging inventory are retained for unsigned preparation, but release
-    // signing execution stays explicitly refused until real-Mac CEF proof passes.
+    // Commander is operable only via ApprovedRelease::new_commander with a verified
+    // SignedCefRuntimeBinding; bare ApprovedRelease::new(ReleaseTarget::Commander, ...) fails closed.
     let commander = ReleaseTarget::Commander.policy();
     assert_eq!(commander.id, "commander");
     assert_eq!(commander.repository, "hardimpactdev/orbit");
@@ -198,8 +200,9 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(commander.executable_name(), "conn-app");
     assert_eq!(commander.source_commit_plist_key(), "OrbitSourceCommit");
     assert!(commander.allowed_entitlements().is_empty());
-    assert!(!commander.is_release_signing_enabled());
-    assert!(!ReleaseTarget::Commander.is_release_signing_enabled());
+    assert!(commander.is_release_signing_enabled());
+    assert!(commander.requires_signed_cef_runtime());
+    assert!(ReleaseTarget::Commander.is_release_signing_enabled());
     assert_eq!(
         commander.helpers,
         &[
@@ -907,6 +910,7 @@ async fn output_digest_mismatch_and_agent_failure_clean_up_and_repeat_original_e
                     bundle_id: order.expected_bundle_id.clone(),
                     team_id: TRUSTED_TEAM_ID.into(),
                     signed_helpers: order.helpers.clone(),
+                    signed_cef_runtime: order.signed_cef_runtime.clone(),
                     sha256: sha256_hex(SIGNED_ZIP),
                     bytes: SIGNED_ZIP.len() as u64,
                     output: OutputObjectRef {
@@ -922,6 +926,7 @@ async fn output_digest_mismatch_and_agent_failure_clean_up_and_repeat_original_e
                     bundle_id: order.expected_bundle_id.clone(),
                     team_id: TRUSTED_TEAM_ID.into(),
                     signed_helpers: order.helpers.clone(),
+                    signed_cef_runtime: order.signed_cef_runtime.clone(),
                     sha256: sha256_hex(SIGNED_ZIP),
                     bytes: SIGNED_ZIP.len() as u64,
                     output: OutputObjectRef {
@@ -1449,6 +1454,7 @@ fn happy_unified_mini_handler(
                     bundle_id: app.expected_bundle_id.clone(),
                     team_id: TRUSTED_TEAM_ID.into(),
                     signed_helpers: app.helpers.clone(),
+                    signed_cef_runtime: app.signed_cef_runtime.clone(),
                     sha256: sha256_hex(signed_zip),
                     bytes: signed_zip.len() as u64,
                     output: OutputObjectRef {
@@ -2358,6 +2364,7 @@ fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_e
             release_version: None,
             cef_version: None,
             platform: None,
+            signed_cef_runtime: None,
             source_commit: SAMPLE_COMMIT.into(),
             input_sha256: sha256_hex(UNSIGNED_TAR_GZ),
             input_bytes: UNSIGNED_TAR_GZ.len() as u64,
@@ -2683,6 +2690,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
         release_version: None,
         cef_version: None,
         platform: None,
+        signed_cef_runtime: None,
         source_commit: SAMPLE_COMMIT.into(),
         input_sha256: sha256_hex(UNSIGNED_TAR_GZ),
         input_bytes: UNSIGNED_TAR_GZ.len() as u64,
@@ -2858,8 +2866,9 @@ fn chromium_static_policy_and_binding_validation_stay_closed_and_independent_of_
         .verify_requirements()
         .expect("static Chromium CEF policy invariants hold");
 
-    // Commander release signing remains disabled independently of standalone Chromium activation.
-    assert!(!ReleaseTarget::Commander.is_release_signing_enabled());
+    // Commander requires a Hub-verified SignedCefRuntimeBinding via new_commander; bare
+    // ApprovedRelease::new(ReleaseTarget::Commander, ...) stays refused fail-closed.
+    assert!(ReleaseTarget::Commander.is_release_signing_enabled());
     let commander_err = ApprovedRelease::new(
         ReleaseTarget::Commander,
         APPROVED_REPOSITORY,
@@ -3280,4 +3289,422 @@ async fn chromium_interrupted_retained_crash_recovery_reconciles_across_commits_
         "reconciled Operation preserves the original stored audit source_commit"
     );
     assert_eq!(agent.runs().len(), 1, "recovery must not re-sign on mini");
+}
+
+fn sample_signed_cef_binding() -> SignedCefRuntimeBinding {
+    SignedCefRuntimeBinding::for_pinned(sha256_hex(b"verified-signed-cef-zip-a"), 148_000_000)
+        .expect("valid signed CEF binding")
+}
+
+fn other_signed_cef_binding() -> SignedCefRuntimeBinding {
+    SignedCefRuntimeBinding::for_pinned(sha256_hex(b"verified-signed-cef-zip-b"), 148_123_456)
+        .expect("valid alternate signed CEF binding")
+}
+
+fn approved_commander(bytes: &[u8], cef: SignedCefRuntimeBinding) -> ApprovedRelease {
+    ApprovedRelease::new_commander(
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        sha256_hex(bytes),
+        cef,
+    )
+    .expect("valid approved Commander release")
+}
+
+fn sample_commander_request(key: &str, cef: SignedCefRuntimeBinding) -> SignArtifactRequest {
+    SignArtifactRequest::new(approved_commander(UNSIGNED_ZIP, cef), key)
+        .expect("valid Commander request")
+}
+
+#[test]
+fn commander_approval_requires_valid_signed_cef_binding_and_preserves_existing_fingerprints() {
+    let cef = sample_signed_cef_binding();
+    let commander = approved_commander(UNSIGNED_ZIP, cef.clone());
+    assert_eq!(commander.target(), ReleaseTarget::Commander);
+    assert_eq!(commander.signed_cef_runtime(), Some(&cef));
+
+    // Bare ApprovedRelease::new refuses Commander fail-closed without a signed CEF binding.
+    let err = ApprovedRelease::new(
+        ReleaseTarget::Commander,
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+    // Invalid signed CEF bindings (upstream digest, placeholder, out-of-bounds size, wrong
+    // version/platform) fail closed on new_commander.
+    for bad in [
+        SignedCefRuntimeBinding {
+            cef_version: "156.0.99".into(),
+            ..cef.clone()
+        },
+        SignedCefRuntimeBinding {
+            platform: "macosx64".into(),
+            ..cef.clone()
+        },
+        SignedCefRuntimeBinding {
+            archive_sha256: Sha256Hex::parse(CEF_UPSTREAM_SHA256).expect("sha"),
+            ..cef.clone()
+        },
+        SignedCefRuntimeBinding {
+            archive_sha256: Sha256Hex::parse(&"0".repeat(64)).expect("sha"),
+            ..cef.clone()
+        },
+        SignedCefRuntimeBinding {
+            archive_bytes: MIN_CEF_SIGNED_ZIP_BYTES - 1,
+            ..cef.clone()
+        },
+        SignedCefRuntimeBinding {
+            archive_bytes: MAX_CEF_SIGNED_ZIP_BYTES + 1,
+            ..cef.clone()
+        },
+    ] {
+        let err = ApprovedRelease::new_commander(
+            APPROVED_REPOSITORY,
+            "0.7.8",
+            SAMPLE_COMMIT,
+            sha256_hex(UNSIGNED_ZIP),
+            bad,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // Commander fingerprint commits to signed_cef_runtime.
+    let fp_a = artifact_fingerprint(
+        &ApprovedArtifact::App(approved_commander(UNSIGNED_ZIP, cef)),
+        sha256_hex(UNSIGNED_ZIP).as_str(),
+        UNSIGNED_ZIP.len() as u64,
+    );
+    let fp_b = artifact_fingerprint(
+        &ApprovedArtifact::App(approved_commander(UNSIGNED_ZIP, other_signed_cef_binding())),
+        sha256_hex(UNSIGNED_ZIP).as_str(),
+        UNSIGNED_ZIP.len() as u64,
+    );
+    assert_ne!(fp_a, fp_b);
+
+    // Station fingerprint MUST stay bit-for-bit identical to the legacy pre-Commander schema
+    // (no signed_cef_runtime key serialized).
+    let station = approved_station(UNSIGNED_ZIP);
+    assert!(station.signed_cef_runtime().is_none());
+    let station_sha = sha256_hex(UNSIGNED_ZIP);
+    let station_fp = artifact_fingerprint(
+        &ApprovedArtifact::App(station),
+        station_sha.as_str(),
+        UNSIGNED_ZIP.len() as u64,
+    );
+    let legacy_station_payload = serde_json::to_vec(&json!({
+        "scope": action::MACOS_APP_SIGN,
+        "policy": "agent-station",
+        "bundle": ApprovedBundle::Station,
+        "repository": APPROVED_REPOSITORY,
+        "release_version": "0.7.8",
+        "source_commit": SAMPLE_COMMIT,
+        "input_sha256": station_sha.as_str(),
+        "input_bytes": UNSIGNED_ZIP.len() as u64,
+    }))
+    .expect("legacy payload");
+    let expected_legacy_fp = HEXLOWER.encode(&Sha256::digest(&legacy_station_payload));
+    assert_eq!(
+        station_fp, expected_legacy_fp,
+        "Station fingerprint must remain bit-for-bit compatible with prior operations"
+    );
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_conflicts_on_cef_change(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("commander-retained-store");
+
+    let cef = sample_signed_cef_binding();
+    let key = "commander-retained-1";
+    let first = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_commander_request(key, cef.clone()),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .expect("Commander retained signing succeeds with verified signed CEF binding");
+
+    assert_eq!(first.outcome, RetainedOutcome::Signed);
+    assert_eq!(first.signed.archive, SIGNED_ZIP);
+    assert_eq!(first.signed.identifier(), "com.nckrtl.conn");
+    let receipt = first.signed.app_receipt().expect("AppSignReceipt");
+    assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
+    assert_eq!(
+        receipt.signed_helpers,
+        vec![
+            ApprovedHelper::ConnBrowserPanel,
+            ApprovedHelper::ConnDatabaseHelper,
+            ApprovedHelper::ConnCefHelper,
+            ApprovedHelper::ConnCefRenderer,
+        ]
+    );
+    assert_eq!(receipt.signed_cef_runtime.as_ref(), Some(&cef));
+    assert_eq!(
+        first.signed.operation.input["signed_cef_runtime"],
+        serde_json::to_value(&cef).expect("cef json")
+    );
+    assert_eq!(
+        first.signed.operation.result.as_ref().expect("result")["signed_cef_runtime"],
+        serde_json::to_value(&cef).expect("cef json")
+    );
+    let binding_json: Value =
+        serde_json::from_slice(&std::fs::read(&first.retained.binding).expect("read binding.json"))
+            .expect("parse binding.json");
+    assert_eq!(binding_json["policy"], json!("commander"));
+    assert_eq!(binding_json["target"], json!("commander"));
+    assert_eq!(
+        binding_json["signed_cef_runtime"],
+        serde_json::to_value(&cef).expect("cef json")
+    );
+    assert_eq!(agent.runs().len(), 1);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // Same-key replay with identical signed_cef_runtime returns verified retained ZIP without
+    // re-dispatching to mini.
+    let replayed = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_commander_request(key, cef.clone()),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .expect("identical Commander replay succeeds");
+    assert_eq!(replayed.outcome, RetainedOutcome::Replayed);
+    assert_eq!(replayed.signed.operation.id, first.signed.operation.id);
+    assert_eq!(replayed.signed.archive, SIGNED_ZIP);
+    assert_eq!(agent.runs().len(), 1);
+
+    // Same-key replay with a DIFFERENT signed_cef_runtime conflicts (409).
+    let conflict = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_commander_request(key, other_signed_cef_binding()),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.code(), "operation.idempotency_conflict");
+    assert_eq!(conflict.http_status(), StatusCode::CONFLICT);
+    assert_eq!(agent.runs().len(), 1);
+
+    // Tampering signed_cef_runtime in binding.json fails closed on replay.
+    let mut tampered = binding_json.clone();
+    tampered["signed_cef_runtime"] =
+        serde_json::to_value(other_signed_cef_binding()).expect("other cef");
+    std::fs::write(
+        &first.retained.binding,
+        serde_json::to_vec_pretty(&tampered).expect("encode"),
+    )
+    .expect("overwrite binding.json");
+    set_mode(&first.retained.binding, 0o600);
+    let tampered_err = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_commander_request(key, cef.clone()),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(tampered_err.code(), error_code::OUTPUT_MISMATCH);
+    assert_eq!(agent.runs().len(), 1);
+
+    // Restore authentic binding.json and verify interrupted Commander retained signing reconciles
+    // cleanly without re-dispatching to mini.
+    std::fs::write(
+        &first.retained.binding,
+        serde_json::to_vec_pretty(&binding_json).expect("encode"),
+    )
+    .expect("restore binding.json");
+    set_mode(&first.retained.binding, 0o600);
+    let mut pending_result = first
+        .signed
+        .operation
+        .result
+        .clone()
+        .expect("settled result");
+    if let Some(obj) = pending_result.as_object_mut() {
+        obj.remove("retained");
+        obj.insert("retained_pending".into(), Value::Bool(true));
+    }
+    db::sql(
+        "UPDATE operations
+         SET status = 'failed', result = ?1, error_code = ?2, error = ?3
+         WHERE id = ?4",
+    )
+    .expect("prepare interrupted update")
+    .bind(pending_result.to_string())
+    .bind(operations::interrupt::CODE)
+    .bind(operations::interrupt::ERROR)
+    .bind(first.signed.operation.id.to_string())
+    .update()
+    .await
+    .expect("apply interrupted");
+
+    let recovered = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_commander_request(key, cef),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .expect("interrupted Commander retained signing reconciles cleanly");
+    assert_eq!(recovered.outcome, RetainedOutcome::Replayed);
+    assert_eq!(recovered.signed.operation.status, Status::Succeeded);
+    assert_eq!(recovered.signed.archive, SIGNED_ZIP);
+    assert_eq!(agent.runs().len(), 1);
+
+    // Station retained signing keeps signed_cef_runtime absent from Operation input/result and
+    // binding.json (backwards compatible with prior Station operations).
+    let station_res = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_station_artifact_request("station-no-cef-field-1"),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .expect("Station retained signing succeeds");
+    assert!(
+        station_res
+            .signed
+            .operation
+            .input
+            .get("signed_cef_runtime")
+            .is_none()
+    );
+    assert!(
+        station_res
+            .signed
+            .operation
+            .result
+            .as_ref()
+            .and_then(|v| v.get("signed_cef_runtime"))
+            .is_none()
+    );
+    let station_binding: Value = serde_json::from_slice(
+        &std::fs::read(&station_res.retained.binding).expect("read station binding"),
+    )
+    .expect("parse station binding");
+    assert!(station_binding.get("signed_cef_runtime").is_none());
+    assert!(
+        station_binding["receipt"]
+            .get("signed_cef_runtime")
+            .is_none()
+    );
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn commander_and_station_receipt_validation_enforce_exact_signed_cef_presence_and_match(
+    app: Application,
+) {
+    #[derive(Clone, Copy)]
+    enum CefReceiptFault {
+        MissingForCommander,
+        MismatchedForCommander,
+        InjectedForStation,
+    }
+    let fault = Arc::new(Mutex::new(CefReceiptFault::MissingForCommander));
+    let fault_for_cb = Arc::clone(&fault);
+    let agent = make_unified_agent(move |agent, node, order| {
+        let SignOrder::App(app_order) = order else {
+            panic!("expected AppSignOrder");
+        };
+        let out_bucket = object::out_bucket("orbit", node);
+        agent.put_object(
+            &out_bucket,
+            app_order.output_object.as_str(),
+            SIGNED_ZIP.to_vec(),
+        );
+        let signed_cef_runtime = match *fault_for_cb.lock().expect("fault lock") {
+            CefReceiptFault::MissingForCommander => None,
+            CefReceiptFault::MismatchedForCommander => Some(other_signed_cef_binding()),
+            CefReceiptFault::InjectedForStation => Some(sample_signed_cef_binding()),
+        };
+        let receipt = AppSignReceipt {
+            bundle: app_order.bundle,
+            bundle_id: app_order.expected_bundle_id.clone(),
+            team_id: TRUSTED_TEAM_ID.into(),
+            signed_helpers: app_order.helpers.clone(),
+            signed_cef_runtime,
+            sha256: sha256_hex(SIGNED_ZIP),
+            bytes: SIGNED_ZIP.len() as u64,
+            output: OutputObjectRef {
+                bucket: out_bucket,
+                object: app_order.output_object.clone(),
+            },
+        };
+        Ok(serde_json::to_value(receipt).expect("serialize receipt"))
+    });
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("commander-receipt-fault-store");
+
+    let cef = sample_signed_cef_binding();
+
+    // 1. Commander receipt omitting signed_cef_runtime -> BAD_RECEIPT.
+    *fault.lock().expect("fault lock") = CefReceiptFault::MissingForCommander;
+    let err = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_commander_request("cmd-bad-receipt-missing-cef", cef.clone()),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::BAD_RECEIPT);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // 2. Commander receipt with mismatched signed_cef_runtime -> BAD_RECEIPT.
+    *fault.lock().expect("fault lock") = CefReceiptFault::MismatchedForCommander;
+    let err = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_commander_request("cmd-bad-receipt-wrong-cef", cef),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::BAD_RECEIPT);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // 3. Station receipt injecting signed_cef_runtime -> BAD_RECEIPT.
+    *fault.lock().expect("fault lock") = CefReceiptFault::InjectedForStation;
+    let err = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_station_artifact_request("station-bad-receipt-injected-cef"),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::BAD_RECEIPT);
+    assert_eq!(agent.stored_object_count(), 0);
 }
