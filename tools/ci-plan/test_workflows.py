@@ -1,10 +1,9 @@
 """The workflows agree with the planner and the gate: every check job reads `selected`, Required
 checks needs every job, the Conn workflows are callable with the inputs ci.yml passes, nothing
 reads a secret or runs on a self-hosted runner except the reviewed macOS CI opt-ins
-(ci.yml macos-agent on orbit-mini-vm; ci.yml release-agent-darwin, macos-ipc.yml swift,
-conn-gpui-checks.yml macos, conn-ios-checks.yml apple, and apple-signing-inputs.yml
-build-station/build-commander on orbit-nick), and the moved Conn workflows read their files from
-conn/."""
+(ci.yml macos-agent and release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos,
+conn-ios-checks.yml apple, and apple-signing-inputs.yml build-station/build-commander on
+orbit-nick), and the moved Conn workflows read their files from conn/."""
 
 from pathlib import Path
 import math
@@ -75,10 +74,9 @@ def _self_hosted_mac_runs_on(flag_var, runner_label):
     return f"${{{{ vars.{flag_var} == 'true' && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'xcode-27' }}}}"
 
 
-MACOS_AGENT_MINI_VM_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm")
 ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 REVIEWED_SELF_HOSTED_RUNS_ON = {
-    ("ci.yml", "macos-agent"): MACOS_AGENT_MINI_VM_RUNS_ON,
+    ("ci.yml", "macos-agent"): ORBIT_NICK_RUNS_ON,
     ("ci.yml", "release-agent-darwin"): ORBIT_NICK_RUNS_ON,
     ("macos-ipc.yml", "swift"): ORBIT_NICK_RUNS_ON,
     ("conn-gpui-checks.yml", "macos"): ORBIT_NICK_RUNS_ON,
@@ -405,8 +403,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_hosted_runners_only_and_no_secrets(self):
         # Every checked workflow stays secret-free and GitHub-hosted, except the seven reviewed
-        # macOS self-hosted opt-ins (orbit-mini-vm for macos-agent, orbit-nick for the six other
-        # macOS CI/build jobs).
+        # macOS self-hosted opt-ins on orbit-nick behind ORBIT_NICK_CI_ENABLED.
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-nick"))
         for path in WORKFLOWS.glob("*.yml"):
@@ -460,11 +457,10 @@ class WorkflowTests(unittest.TestCase):
             ("conn-checks.yml", "api"),
         )
         for (wf_name, job_name), expected_expr in REVIEWED_SELF_HOSTED_RUNS_ON.items():
-            is_mini_vm = "'orbit-mini-vm'" in expected_expr
-            flag_var = "ORBIT_MINI_VM_ENABLED" if is_mini_vm else "ORBIT_NICK_CI_ENABLED"
-            other_flag_var = "ORBIT_NICK_CI_ENABLED" if is_mini_vm else "ORBIT_MINI_VM_ENABLED"
-            runner_label = "orbit-mini-vm" if is_mini_vm else "orbit-nick"
-            other_runner_label = "orbit-nick" if is_mini_vm else "orbit-mini-vm"
+            flag_var = "ORBIT_NICK_CI_ENABLED"
+            other_flag_var = "ORBIT_MINI_VM_ENABLED"
+            runner_label = "orbit-nick"
+            other_runner_label = "orbit-mini-vm"
             self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
             # Never derive runner labels from caller inputs or upstream job outputs.
             self.assertNotIn("inputs.", expected_expr)
@@ -584,7 +580,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(js_reviewed, REVIEWED_SELF_HOSTED_RUNS_ON)
 
         job_specs = (
-            ("ci.yml", "macos-agent", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", True),
+            ("ci.yml", "macos-agent", "ORBIT_NICK_CI_ENABLED", "orbit-nick", True),
             ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
             ("macos-ipc.yml", "swift", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
             ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", True),
@@ -1133,28 +1129,29 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", env_step["run"]], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, expect_rc, (label, proc.stdout, proc.stderr))
 
-        # VM isolation limits Cargo parallelism to 2, isolates target/tmp under /tmp, and cleans up.
-        iso = by_name["Isolate Mini VM work and temp directories"]
+        # Self-hosted isolation caps Cargo parallelism via ORBIT_CI_BUILD_JOBS:-3, isolates target/tmp under /tmp, and cleans up.
+        iso = by_name["Isolate self-hosted work and temp directories"]
         self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
-        self.assertIn("CARGO_BUILD_JOBS=2", iso["run"])
+        self.assertIn('build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"', iso["run"])
+        self.assertIn('CARGO_BUILD_JOBS=$build_jobs', iso["run"])
         self.assertIn("CARGO_TARGET_DIR=", iso["run"])
         self.assertIn("TMPDIR=", iso["run"])
-        self.assertIn("ORBIT_MINI_VM_WORK_DIR=", iso["run"])
-        cleanup = by_name["Clean up Mini VM work and temp directories"]
-        self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_MINI_VM_WORK_DIR != ''")
+        self.assertIn("ORBIT_RUNNER_WORK_DIR=", iso["run"])
+        cleanup = by_name["Clean up self-hosted work and temp directories"]
+        self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''")
         self.assertIn('rm -rf -- "$work_root"', cleanup["run"])
         for runner_env, expect_iso in (("self-hosted", True), ("github-hosted", False), ("", True)):
             self.assertEqual(bool(eval_github_expression(iso["if"], {"runner.environment": runner_env})), expect_iso)
             self.assertEqual(
                 bool(eval_github_expression(cleanup["if"], {
                     "runner.environment": runner_env,
-                    "env.ORBIT_MINI_VM_WORK_DIR": "/tmp/om.12345678",
+                    "env.ORBIT_RUNNER_WORK_DIR": "/tmp/on.12345678",
                 })),
                 expect_iso,
             )
             self.assertFalse(bool(eval_github_expression(cleanup["if"], {
                 "runner.environment": runner_env,
-                "env.ORBIT_MINI_VM_WORK_DIR": "",
+                "env.ORBIT_RUNNER_WORK_DIR": "",
             })))
 
         # Repo-pinned Rust 1.100.1 verified against rust-toolchain.toml.
@@ -1184,9 +1181,9 @@ class WorkflowTests(unittest.TestCase):
                                       capture_output=True, text=True, check=True)
                 self.assertEqual(proc.stdout.strip(), expected_count)
 
-    def test_macos_agent_mini_vm_short_private_work_root(self):
+    def test_macos_agent_self_hosted_short_private_work_root(self):
         steps = {s.get("name"): s for s in self.jobs["macos-agent"]["steps"] if s.get("name")}
-        iso, cleanup = steps["Isolate Mini VM work and temp directories"], steps["Clean up Mini VM work and temp directories"]
+        iso, cleanup = steps["Isolate self-hosted work and temp directories"], steps["Clean up self-hosted work and temp directories"]
         self.assertTrue(cleanup["if"].startswith("always() && "))
         fixtures = []
         try:
@@ -1195,20 +1192,20 @@ class WorkflowTests(unittest.TestCase):
                 long_runner_temp.mkdir(parents=True)
                 gh_env = Path(sandbox) / "github_env"
                 gh_env.write_text("")
-                sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/om.XXXXXXXX"], text=True).strip())
+                sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/on.XXXXXXXX"], text=True).strip())
                 fixtures.append(sibling)
 
                 setup = subprocess.run(["bash", "-c", iso["run"]], capture_output=True, text=True,
                                        env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(long_runner_temp), "GITHUB_ENV": str(gh_env)})
                 self.assertEqual(setup.returncode, 0, (setup.stdout, setup.stderr))
                 exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
-                work_dir = Path(exported["ORBIT_MINI_VM_WORK_DIR"])
+                work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
                 fixtures.append(work_dir)
 
-                self.assertEqual(exported["CARGO_BUILD_JOBS"], "2")
+                self.assertEqual(exported["CARGO_BUILD_JOBS"], "3")
                 self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
                 self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
-                self.assertRegex(str(work_dir), r"^/tmp/om\.[A-Za-z0-9]{8}$")
+                self.assertRegex(str(work_dir), r"^/tmp/on\.[A-Za-z0-9]{8}$")
                 self.assertFalse(work_dir.is_symlink())
                 for d in (work_dir, work_dir / "target", work_dir / "tmp"):
                     self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
@@ -1219,18 +1216,18 @@ class WorkflowTests(unittest.TestCase):
                 (work_dir / "tmp/artifact").write_text("x")
                 for val in (str(work_dir), str(work_dir), ""):
                     res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
-                                         env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": val})
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": val})
                     self.assertEqual(res.returncode, 0, (val, res.stdout, res.stderr))
                 self.assertFalse(work_dir.exists())
                 self.assertTrue(sibling.is_dir())
 
-                symlink = Path(subprocess.check_output(["mktemp", "-d", "/tmp/om.XXXXXXXX"], text=True).strip())
+                symlink = Path(subprocess.check_output(["mktemp", "-d", "/tmp/on.XXXXXXXX"], text=True).strip())
                 symlink.rmdir()
                 symlink.symlink_to(sibling)
                 fixtures.append(symlink)
-                for bad in ("/tmp", "/tmp/om.1234567", f"/tmp/om.12345678/../{sibling.name}", str(symlink)):
+                for bad in ("/tmp", "/tmp/on.1234567", f"/tmp/on.12345678/../{sibling.name}", str(symlink)):
                     res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
-                                         env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": bad})
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": bad})
                     self.assertNotEqual(res.returncode, 0, (bad, res.stdout, res.stderr))
                     self.assertTrue(sibling.is_dir(), bad)
         finally:
@@ -1523,7 +1520,7 @@ class WorkflowTests(unittest.TestCase):
                 exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
                 work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
                 fixtures.append(work_dir)
-                self.assertEqual(exported["CARGO_BUILD_JOBS"], "4")
+                self.assertEqual(exported["CARGO_BUILD_JOBS"], "3")
                 self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
                 self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
                 self.assertEqual(exported["CONN_GPUI_CEF_DIR"], str(work_dir / "cef"))
@@ -1575,7 +1572,7 @@ class WorkflowTests(unittest.TestCase):
                 exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
                 work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
                 fixtures.append(work_dir)
-                self.assertEqual(exported["CARGO_BUILD_JOBS"], "4")
+                self.assertEqual(exported["CARGO_BUILD_JOBS"], "3")
                 self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
                 self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
                 self.assertRegex(str(work_dir), r"^/tmp/on\.[A-Za-z0-9]{8}$")
@@ -1728,10 +1725,176 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue((other_ws / "keep.txt").is_file())
             self.assertTrue((temp_sub / "keep.txt").is_file())
 
+    def test_self_hosted_build_jobs_cap_and_per_home_rustup_lock(self):
+        """Self-hosted macOS jobs cap parallelism to ORBIT_CI_BUILD_JOBS:-3 (validated 1..32),
+        cap SwiftPM via ORBIT_SWIFT_BUILD_JOBS in test-ipc.sh on self-hosted runs only, and use a
+        per-$HOME rustup lock with stale-lock recovery."""
+        cargo_jobs = (
+            ("ci.yml", "macos-agent"),
+            ("ci.yml", "release-agent-darwin"),
+            ("conn-gpui-checks.yml", "macos"),
+            ("conn-ios-checks.yml", "apple"),
+            ("apple-signing-inputs.yml", "build-station"),
+            ("apple-signing-inputs.yml", "build-commander"),
+        )
+        fixtures = []
+        try:
+            for wf_name, job_name in cargo_jobs:
+                steps = {s.get("name"): s for s in load(wf_name)["jobs"][job_name]["steps"] if s.get("name")}
+                iso = steps["Isolate self-hosted work and temp directories"]
+                rust = steps["Verify pinned Rust toolchain"]
+                with self.subTest(cargo_job=(wf_name, job_name)):
+                    self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+                    self.assertIn('build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"', iso["run"])
+                    self.assertIn('echo "CARGO_BUILD_JOBS=$build_jobs"', iso["run"])
+                    self.assertNotIn("/tmp/orbit-nick-rustup.lock", rust["run"])
+                    self.assertIn('lock_dir="${HOME:?}/.orbit-ci-rustup.lock"', rust["run"])
+                    self.assertIn("kill -0", rust["run"])
+                    self.assertIn("-mmin +15", rust["run"])
+
+            # Run macos-agent isolation with default, valid override, and invalid values.
+            iso_run = {s.get("name"): s for s in load("ci.yml")["jobs"]["macos-agent"]["steps"] if s.get("name")}[
+                "Isolate self-hosted work and temp directories"
+            ]["run"]
+            with tempfile.TemporaryDirectory() as sandbox:
+                for override, expect in ((None, "3"), ("", "3"), ("1", "1"), ("2", "2"), ("6", "6"), ("32", "32")):
+                    gh_env = Path(sandbox) / f"env-{override}"
+                    gh_env.write_text("")
+                    env = {"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)}
+                    if override is not None:
+                        env["ORBIT_CI_BUILD_JOBS"] = override
+                    proc = subprocess.run(["bash", "-c", iso_run], env=env, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, (override, proc.stdout, proc.stderr))
+                    exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+                    fixtures.append(Path(exported["ORBIT_RUNNER_WORK_DIR"]))
+                    self.assertEqual(exported["CARGO_BUILD_JOBS"], expect, override)
+                for bad in ("0", "03", "-1", "33", "999", "abc", "3;id", " 3"):
+                    gh_env = Path(sandbox) / "env-bad"
+                    gh_env.write_text("")
+                    proc = subprocess.run(
+                        ["bash", "-c", iso_run],
+                        env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env), "ORBIT_CI_BUILD_JOBS": bad},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, (bad, proc.stdout, proc.stderr))
+
+            # macos-ipc.yml caps SwiftPM on self-hosted runs and test-ipc.sh forwards --jobs only when set.
+            ipc_steps = {s.get("name"): s for s in load("macos-ipc.yml")["jobs"]["swift"]["steps"] if s.get("name")}
+            cap_step = ipc_steps["Cap self-hosted build parallelism"]
+            self.assertEqual(cap_step["if"], "runner.environment != 'github-hosted'")
+            for runner_env, expect in (("self-hosted", True), ("", True), ("github-hosted", False)):
+                self.assertEqual(bool(eval_github_expression(cap_step["if"], {"runner.environment": runner_env})), expect)
+            with tempfile.TemporaryDirectory() as sandbox:
+                for override, expect in ((None, "3"), ("2", "2"), ("16", "16")):
+                    gh_env = Path(sandbox) / f"ipc-{override}"
+                    gh_env.write_text("")
+                    env = {"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)}
+                    if override is not None:
+                        env["ORBIT_CI_BUILD_JOBS"] = override
+                    proc = subprocess.run(["bash", "-c", cap_step["run"]], env=env, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, (override, proc.stdout, proc.stderr))
+                    self.assertEqual(gh_env.read_text().strip(), f"ORBIT_SWIFT_BUILD_JOBS={expect}")
+                for bad in ("0", "03", "-2", "33", "abc", "2;id"):
+                    gh_env = Path(sandbox) / "ipc-bad"
+                    gh_env.write_text("")
+                    proc = subprocess.run(
+                        ["bash", "-c", cap_step["run"]],
+                        env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env), "ORBIT_CI_BUILD_JOBS": bad},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, (bad, proc.stdout, proc.stderr))
+
+                # Exercise apps/macos/scripts/test-ipc.sh with a stub `swift`.
+                stub_bin = Path(sandbox) / "bin"
+                stub_bin.mkdir()
+                swift_log = Path(sandbox) / "swift.args"
+                swift_stub = stub_bin / "swift"
+                swift_stub.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "{swift_log}"\n')
+                swift_stub.chmod(0o755)
+                base_env = {"PATH": f"{stub_bin}:/usr/bin:/bin", "RUNNER_TEMP": sandbox}
+                # Unset (hosted/local): no --jobs flag.
+                proc = subprocess.run(["bash", str(ROOT / "apps/macos/scripts/test-ipc.sh")], env=base_env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                self.assertNotIn("--jobs", swift_log.read_text())
+                # Valid self-hosted cap: passes --jobs <N>.
+                proc = subprocess.run(
+                    ["bash", str(ROOT / "apps/macos/scripts/test-ipc.sh")],
+                    env=base_env | {"ORBIT_SWIFT_BUILD_JOBS": "3"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                self.assertRegex(swift_log.read_text().strip(), r"^test --package-path \S+ --jobs 3$")
+                # Invalid cap refused before invoking swift.
+                for bad in ("0", "03", "33", "3;id"):
+                    proc = subprocess.run(
+                        ["bash", str(ROOT / "apps/macos/scripts/test-ipc.sh")],
+                        env=base_env | {"ORBIT_SWIFT_BUILD_JOBS": bad},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, (bad, proc.stdout, proc.stderr))
+
+            # Stale-lock recovery for per-$HOME rustup lock in ci.yml macos-agent.
+            rust_step = {s.get("name"): s for s in load("ci.yml")["jobs"]["macos-agent"]["steps"] if s.get("name")}[
+                "Verify pinned Rust toolchain"
+            ]
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_home = Path(tmp) / "home"
+                cargo_bin = fake_home / ".cargo/bin"
+                cargo_bin.mkdir(parents=True)
+                state_dir = Path(tmp) / "state"
+                state_dir.mkdir()
+                gh_path = Path(tmp) / "github_path"
+                gh_path.write_text("")
+                # Spawn a short-lived process and wait for it to exit so we get a guaranteed dead PID.
+                dead = subprocess.Popen(["/bin/true"])
+                dead.wait()
+                stale_lock = fake_home / ".orbit-ci-rustup.lock"
+                stale_lock.mkdir()
+                (stale_lock / "pid").write_text(f"{dead.pid}\n")
+
+                rustup_stub = cargo_bin / "rustup"
+                rustup_stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f'STATE="{state_dir}"\n'
+                    'case "$1" in\n'
+                    '  toolchain) printf "rustc-aarch64-apple-darwin\\n" > "$STATE/components" ;;\n'
+                    '  component) [[ -f "$STATE/components" ]] && cat "$STATE/components" || exit 1 ;;\n'
+                    '  show) echo "1.100.1-aarch64-apple-darwin" ;;\n'
+                    'esac\n'
+                )
+                rustup_stub.chmod(0o755)
+                rustc_stub = cargo_bin / "rustc"
+                rustc_stub.write_text("#!/usr/bin/env bash\necho 'rustc 1.100.1 (stub)'\n")
+                rustc_stub.chmod(0o755)
+
+                proc = subprocess.run(
+                    ["bash", "-c", rust_step["run"]],
+                    cwd=ROOT,
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "HOME": str(fake_home),
+                        "GITHUB_PATH": str(gh_path),
+                        "RUNNER_ENV": "self-hosted",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                self.assertFalse(stale_lock.exists(), "stale lock should be recovered and cleaned up")
+                self.assertTrue((state_dir / "components").is_file(), "toolchain install should have run")
+        finally:
+            for p in fixtures:
+                shutil.rmtree(p, ignore_errors=True)
+
     def test_apple_jobs_run_on_macos_27_and_target_27(self):
         """Only the latest Apple releases: every GitHub-hosted Apple job runs on xcode-27 (GitHub's GA
         macOS 27 arm64 image) — with the seven reviewed self-hosted macOS CI jobs opting into
-        orbit-mini-vm or orbit-nick only under their reviewed expressions — checks that it got macOS 27
+        orbit-nick only under their reviewed expressions — checks that it got macOS 27
         with the macOS 27 SDK, and keeps compiled caches to 27. The apps' minimums are 27.0."""
         for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 ", "orbit-mini-vm", "orbit-nick"):
             self.assertIsNone(HOSTED_RUNNER_RE.fullmatch(label), label)
@@ -1765,7 +1928,7 @@ class WorkflowTests(unittest.TestCase):
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
                                  "conn-server-release.yml verify-signed", "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
-                         ["ubuntu-26.04", "xcode-27", "orbit-mini-vm", "orbit-nick"])
+                         ["ubuntu-26.04", "xcode-27", "orbit-nick"])
         ios = ROOT / "conn/apps/ios"
         self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
         self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),

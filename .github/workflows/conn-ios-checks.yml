@@ -258,6 +258,9 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           umask 077
+          build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"
+          [[ "$build_jobs" =~ ^[1-9][0-9]?$ && "$build_jobs" -ge 1 && "$build_jobs" -le 32 ]] \
+            || { echo "::error::Invalid ORBIT_CI_BUILD_JOBS: $build_jobs (expected integer 1..32)" >&2; exit 1; }
           work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
           work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
           trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
@@ -265,7 +268,7 @@ jobs:
           chmod 700 "$work_root"
           mkdir -m 700 "$work_root/target" "$work_root/tmp"
           {
-            echo "CARGO_BUILD_JOBS=4"
+            echo "CARGO_BUILD_JOBS=$build_jobs"
             echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"
@@ -313,13 +316,23 @@ jobs:
               done
             fi
             if [[ "$need_install" == "1" ]]; then
-              lock_dir="/tmp/orbit-nick-rustup.lock"
+              lock_dir="${HOME:?}/.orbit-ci-rustup.lock"
               acquired_lock=0
-              trap 'if [[ "$acquired_lock" == "1" ]]; then rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
+              trap 'if [[ "$acquired_lock" == "1" ]]; then rm -f "$lock_dir/pid" 2>/dev/null || true; rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
               for _ in $(seq 1 180); do
                 if mkdir "$lock_dir" 2>/dev/null; then
                   acquired_lock=1
+                  printf '%s\n' "$$" > "$lock_dir/pid"
                   break
+                fi
+                if [[ -d "$lock_dir" && ! -L "$lock_dir" && -O "$lock_dir" ]]; then
+                  lock_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+                  if { [[ "$lock_pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_pid" 2>/dev/null; } \
+                    || [[ -n "$(find "$lock_dir" -maxdepth 0 -mmin +15 2>/dev/null)" ]]; then
+                    rm -f "$lock_dir/pid" 2>/dev/null || true
+                    rmdir "$lock_dir" 2>/dev/null || true
+                    continue
+                  fi
                 fi
                 sleep 1
               done
@@ -340,6 +353,7 @@ jobs:
                   fi
                 done
               fi
+              rm -f "$lock_dir/pid" 2>/dev/null || true
               rmdir "$lock_dir" 2>/dev/null || true
               acquired_lock=0
             fi

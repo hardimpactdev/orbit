@@ -101,6 +101,15 @@ jobs:
         with:
           clean: true
           persist-credentials: false
+      - name: Cap self-hosted build parallelism
+        if: runner.environment != 'github-hosted'
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"
+          [[ "$build_jobs" =~ ^[1-9][0-9]?$ && "$build_jobs" -ge 1 && "$build_jobs" -le 32 ]] \
+            || { echo "::error::Invalid ORBIT_CI_BUILD_JOBS: $build_jobs (expected integer 1..32)" >&2; exit 1; }
+          echo "ORBIT_SWIFT_BUILD_JOBS=$build_jobs" >> "$GITHUB_ENV"
       - name: Test OrbitCore and compile the onboarding state
         env:
           TMPDIR: ${{ runner.temp }}
