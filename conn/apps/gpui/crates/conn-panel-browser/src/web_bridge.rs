@@ -444,6 +444,31 @@ fn targets_orbit_gateway_host(raw: &str) -> bool {
     })
 }
 
+/// Redirect policy for a relayed `POST /api/send` request.
+#[cfg(feature = "panel-api")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApiSendRedirectPolicy {
+    Follow,
+    NoFollow,
+}
+
+/// Prepares a relayed `POST /api/send` request for execution and selects its redirect policy.
+///
+/// Requests targeting `gateway.orbit` strip caller routing headers and never follow redirects so
+/// callers (such as Tasks) observe Gateway `3xx` responses directly. All other targets keep
+/// following redirects.
+#[cfg(feature = "panel-api")]
+fn prepare_api_send_request(
+    api_request: &mut conn_api_client::ApiRequest,
+) -> ApiSendRedirectPolicy {
+    if targets_orbit_gateway_host(&api_request.url) {
+        strip_orbit_gateway_routing_headers(&mut api_request.headers);
+        ApiSendRedirectPolicy::NoFollow
+    } else {
+        ApiSendRedirectPolicy::Follow
+    }
+}
+
 /// Drops caller headers that could change where a relayed `gateway.orbit` request is routed or
 /// what it claims to come from, so `Host` always comes from the request URL.
 #[cfg(feature = "panel-api")]
@@ -1158,12 +1183,18 @@ async fn handle_connection(
                                     &json_error_body(&format!("Invalid request payload: {err}")),
                                 ),
                                 Ok(mut api_request) => {
-                                    if targets_orbit_gateway_host(&api_request.url) {
-                                        strip_orbit_gateway_routing_headers(
-                                            &mut api_request.headers,
-                                        );
-                                    }
-                                    let api_response = conn_api_client::send(&api_request).await;
+                                    let api_response =
+                                        match prepare_api_send_request(&mut api_request) {
+                                            ApiSendRedirectPolicy::NoFollow => {
+                                                conn_api_client::send_without_redirects(
+                                                    &api_request,
+                                                )
+                                                .await
+                                            }
+                                            ApiSendRedirectPolicy::Follow => {
+                                                conn_api_client::send(&api_request).await
+                                            }
+                                        };
                                     if let Some(access) = &state.requests
                                         && origin_ref.is_none_or(|o| o == access.origin)
                                         && let Some(tx) = &state.api_response_tx
@@ -1642,6 +1673,71 @@ mod tests {
             !targets_orbit_gateway_host("https://example.com/api/v1/nodes"),
             "external hosts do not match"
         );
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn prepare_api_send_request_disables_redirects_and_strips_headers_only_for_gateway() {
+        use conn_api_client::{ApiHeader, ApiRequest};
+
+        let sample_headers = || {
+            vec![
+                ApiHeader::new("Accept", "application/json"),
+                ApiHeader::new("Host", "evil.example"),
+                ApiHeader::new("Origin", "https://orbit-panel.test"),
+                ApiHeader::new("X-Forwarded-For", "10.0.0.1"),
+            ]
+        };
+
+        for url in [
+            "https://gateway.orbit/api/v1/tasks",
+            "https://GATEWAY.ORBIT/api/v1/nodes",
+            "https://gateway.orbit./api/v1/nodes",
+        ] {
+            let mut req = ApiRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: sample_headers(),
+                body: None,
+                timeout_ms: None,
+            };
+            assert_eq!(
+                prepare_api_send_request(&mut req),
+                ApiSendRedirectPolicy::NoFollow,
+                "{url}: gateway.orbit requests must not follow redirects"
+            );
+            let names: Vec<&str> = req.headers.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["Accept"],
+                "{url}: gateway.orbit requests must strip routing headers"
+            );
+        }
+
+        for url in [
+            "https://metrics.orbit/api/datasources",
+            "https://example.com/redirect",
+            "http://127.0.0.1:5181/ping",
+        ] {
+            let mut req = ApiRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: sample_headers(),
+                body: None,
+                timeout_ms: None,
+            };
+            assert_eq!(
+                prepare_api_send_request(&mut req),
+                ApiSendRedirectPolicy::Follow,
+                "{url}: non-gateway targets keep following redirects"
+            );
+            let names: Vec<&str> = req.headers.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["Accept", "Host", "Origin", "X-Forwarded-For"],
+                "{url}: non-gateway targets keep caller headers untouched"
+            );
+        }
     }
 
     #[test]

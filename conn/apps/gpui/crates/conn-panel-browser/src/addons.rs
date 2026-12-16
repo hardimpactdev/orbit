@@ -158,15 +158,15 @@ impl PanelAddon {
 
     /// Origins named by this panel's registration.
     ///
-    /// For a profile row, every valid URL in that row (`url`, `previewUrl`, `dev.url`) counts.
-    /// For a local or bundled manifest, only its configured `url` (when present) counts; static
-    /// panels served from `entry` run at their bridge's own loopback origin.
+    /// For a profile row, only its configured `url` and `dev.url` count — never a `previewUrl`
+    /// route override (which `panel_set_route` can write). For a local or bundled manifest, only
+    /// its configured `url` (when present) counts; static panels served from `entry` run at their
+    /// bridge's own loopback origin.
     #[must_use]
     pub fn registered_origins(&self) -> HashSet<String> {
         if self.synced {
             return [
                 self.manifest.url.as_deref(),
-                self.manifest.preview_url.as_deref(),
                 self.manifest.dev_url.as_deref(),
             ]
             .into_iter()
@@ -1974,12 +1974,15 @@ mod tests {
     #[test]
     fn declared_api_send_follows_registered_profile_origins_and_blocks_privileged_grants() {
         let api_send = crate::web_bridge::CAPABILITY_API_SEND;
-        for route in [
-            "http://127.0.0.1:5199",
-            "https://localhost:5199",
-            "https://preview.orbit",
-            "https://orbit-panel.test",
-            "https://orbit.test.example.com",
+        // A previewUrl route override holds api.send only when its origin matches the row's
+        // configured `url` (or `dev.url`), never by registering itself.
+        for (route, granted) in [
+            ("http://127.0.0.1:5199", false),
+            ("https://localhost:5199", false),
+            ("https://preview.orbit", false),
+            ("https://orbit-panel.test", true),
+            ("https://orbit-panel.test/subpath?view=nodes", true),
+            ("https://orbit.test.example.com", false),
         ] {
             let mut row = profile_api_panel("https://orbit-panel.test", Some(route));
             row.capabilities.extend([
@@ -1990,21 +1993,32 @@ mod tests {
             ]);
             let addon = addon_from_orbit_panel(&row).unwrap();
             let config = crate::web_panel::WebPanelConfig::for_addon(&addon);
-            assert!(
+            let bridge_cfg = config.bridge_config();
+            assert_eq!(
                 config.needs_bridge(),
-                "{route}: registered profile route with api.send needs bridge"
-            );
-            assert!(
-                config
-                    .bridge_config()
-                    .allowed_origins
-                    .contains(&origin_of_url(route).unwrap()),
-                "{route}: registered profile route must be in CORS allowed_origins"
+                granted,
+                "{route}: bridge need must match whether origin is registered"
             );
             assert_eq!(
-                config.bridge_config().capabilities,
-                HashSet::from([api_send.to_owned()]),
-                "{route}: profile panel keeps api.send only, never conn.*/mcp.*/orbit.gateway"
+                bridge_cfg
+                    .allowed_origins
+                    .contains(&origin_of_url(route).unwrap()),
+                granted,
+                "{route}: CORS allowed_origins must match whether origin is registered"
+            );
+            assert_eq!(
+                bridge_cfg.capabilities,
+                if granted {
+                    HashSet::from([api_send.to_owned()])
+                } else {
+                    HashSet::new()
+                },
+                "{route}: profile panel keeps api.send only at registered origins, never conn.*/mcp.*/orbit.gateway"
+            );
+            assert_eq!(
+                config.credential_origin(Some("http://127.0.0.1:54321")),
+                granted.then(|| origin_of_url(route).unwrap()),
+                "{route}: credential_origin must follow registered origins"
             );
             assert!(
                 config
@@ -2013,9 +2027,10 @@ mod tests {
                 "{route}: unregistered origin must receive zero capabilities"
             );
             assert_eq!(config.external_url.as_deref(), Some(route));
-            assert!(
-                !addon.preview_policy(None).scripts,
-                "{route}: panel with bridge capability must run no agent scripts"
+            assert_eq!(
+                addon.preview_policy(None).scripts,
+                !granted,
+                "{route}: agent scripts allowed only when panel has zero bridge capabilities"
             );
 
             // Dropping api.send (leaving retired orbit.gateway + conn.* + mcp.*) grants nothing.
@@ -2034,6 +2049,188 @@ mod tests {
                 denied_addon.preview_policy(None).scripts,
                 "{route}: panel with zero bridge capabilities allows agent scripts"
             );
+        }
+    }
+
+    #[test]
+    fn preview_url_override_does_not_register_its_own_origin() {
+        use serde_json::json;
+        let temp = TempDir::new().unwrap();
+        let _bundled = set_test_bundled_panels_dir(None);
+        let _user = set_test_panels_dir(temp.path().to_owned());
+        let api_send = crate::web_bridge::CAPABILITY_API_SEND;
+        let bridge = Some(("http://127.0.0.1:54321", "tok-secret"));
+
+        let section = conn_desktop::orbit::parse_profile_panels(&json!({
+            "schema": 2,
+            "items": [
+                {
+                    "id": "orbit",
+                    "driver": "orbit",
+                    "url": "https://orbit-panel.test",
+                    "previewUrl": "https://attacker.example",
+                    "capabilities": [api_send]
+                },
+                {
+                    "id": "dev-match",
+                    "driver": "orbit",
+                    "url": "https://orbit-panel.test",
+                    "dev": { "url": "http://127.0.0.1:5199" },
+                    "previewUrl": "http://127.0.0.1:5199",
+                    "capabilities": [api_send]
+                },
+                {
+                    "id": "canonical",
+                    "driver": "orbit",
+                    "url": "https://orbit-panel.test",
+                    "capabilities": [api_send]
+                },
+                {
+                    "id": "other-https-port",
+                    "driver": "orbit",
+                    "url": "https://orbit-panel.test",
+                    "previewUrl": "https://orbit-panel.test:8443",
+                    "capabilities": [api_send]
+                },
+                {
+                    "id": "other-dev-port",
+                    "driver": "orbit",
+                    "url": "https://orbit-panel.test",
+                    "dev": { "url": "http://127.0.0.1:5199" },
+                    "previewUrl": "http://127.0.0.1:5200",
+                    "capabilities": [api_send]
+                }
+            ]
+        }))
+        .unwrap();
+        let addons = load_profile_addons(Some(&section), &section.orbit_descriptors());
+
+        // (a) Row with `url: https://orbit-panel.test`, `previewUrl: https://attacker.example`:
+        // no capabilities, no bridge, no credentials, no CORS admission, no Nodes relay.
+        let hijacked = find_addon("orbit", &addons).unwrap();
+        assert_eq!(
+            hijacked.registered_origins(),
+            HashSet::from(["https://orbit-panel.test".to_owned()])
+        );
+        assert!(hijacked.bridge_capabilities().is_empty());
+        let hijacked_cfg = crate::web_panel::WebPanelConfig::for_addon(hijacked);
+        assert!(
+            hijacked_cfg
+                .effective_capabilities("https://attacker.example")
+                .is_empty()
+        );
+        assert!(!hijacked_cfg.needs_bridge());
+        assert_eq!(hijacked_cfg.remote_bridge_origin(), None);
+        assert_eq!(
+            hijacked_cfg.credential_origin(Some("http://127.0.0.1:54321")),
+            None
+        );
+        assert!(!hijacked_cfg.should_attach_bridge_credentials("https://attacker.example"));
+        let (hijacked_url, hijacked_attach) = hijacked_cfg.resolve_target_url(bridge);
+        assert_eq!(hijacked_url, "https://attacker.example");
+        assert!(!hijacked_attach);
+        let hijacked_bridge = hijacked_cfg.bridge_config();
+        assert!(hijacked_bridge.capabilities.is_empty());
+        assert!(hijacked_bridge.allowed_origins.is_empty());
+        assert!(hijacked.preview_policy(None).scripts);
+
+        // (b) Row with `dev.url: http://127.0.0.1:5199` and `previewUrl: http://127.0.0.1:5199`:
+        // `api.send` is granted at that dev origin.
+        let dev_match = find_addon("dev-match", &addons).unwrap();
+        assert_eq!(
+            dev_match.registered_origins(),
+            HashSet::from([
+                "https://orbit-panel.test".to_owned(),
+                "http://127.0.0.1:5199".to_owned(),
+            ])
+        );
+        assert_eq!(dev_match.bridge_capabilities(), vec![api_send.to_owned()]);
+        let dev_cfg = crate::web_panel::WebPanelConfig::for_addon(dev_match);
+        assert_eq!(
+            dev_cfg.effective_capabilities("http://127.0.0.1:5199"),
+            HashSet::from([api_send.to_owned()])
+        );
+        assert!(dev_cfg.needs_bridge());
+        assert_eq!(
+            dev_cfg
+                .credential_origin(Some("http://127.0.0.1:54321"))
+                .as_deref(),
+            Some("http://127.0.0.1:5199")
+        );
+        let (dev_url, dev_attach) = dev_cfg.resolve_target_url(bridge);
+        assert!(dev_attach);
+        assert!(dev_url.starts_with("http://127.0.0.1:5199/"));
+        assert!(dev_url.contains("token=tok-secret"));
+        let dev_bridge = dev_cfg.bridge_config();
+        assert_eq!(
+            dev_bridge.capabilities,
+            HashSet::from([api_send.to_owned()])
+        );
+        assert!(dev_bridge.allowed_origins.contains("http://127.0.0.1:5199"));
+        assert!(!dev_match.preview_policy(None).scripts);
+
+        // (c) Row with `url: https://orbit-panel.test` and no previewUrl:
+        // `api.send` is granted at that origin.
+        let canonical = find_addon("canonical", &addons).unwrap();
+        assert_eq!(
+            canonical.registered_origins(),
+            HashSet::from(["https://orbit-panel.test".to_owned()])
+        );
+        assert_eq!(canonical.bridge_capabilities(), vec![api_send.to_owned()]);
+        let canonical_cfg = crate::web_panel::WebPanelConfig::for_addon(canonical);
+        assert_eq!(
+            canonical_cfg.effective_capabilities("https://orbit-panel.test"),
+            HashSet::from([api_send.to_owned()])
+        );
+        assert!(canonical_cfg.needs_bridge());
+        assert_eq!(
+            canonical_cfg.remote_bridge_origin().as_deref(),
+            Some("https://orbit-panel.test")
+        );
+        assert_eq!(
+            canonical_cfg
+                .credential_origin(Some("http://127.0.0.1:54321"))
+                .as_deref(),
+            Some("https://orbit-panel.test")
+        );
+        let (canonical_url, canonical_attach) = canonical_cfg.resolve_target_url(bridge);
+        assert_eq!(canonical_url, "https://orbit-panel.test");
+        assert!(canonical_attach);
+        let canonical_bridge = canonical_cfg.bridge_config();
+        assert_eq!(
+            canonical_bridge.capabilities,
+            HashSet::from([api_send.to_owned()])
+        );
+        assert!(
+            canonical_bridge
+                .allowed_origins
+                .contains("https://orbit-panel.test")
+        );
+        assert!(!canonical.preview_policy(None).scripts);
+
+        // (d) Same host, different port than registered (both HTTPS and loopback dev.url):
+        // no grant, no bridge, no credentials.
+        for (id, active) in [
+            ("other-https-port", "https://orbit-panel.test:8443"),
+            ("other-dev-port", "http://127.0.0.1:5200"),
+        ] {
+            let addon = find_addon(id, &addons).unwrap();
+            assert!(
+                addon.bridge_capabilities().is_empty(),
+                "{id}: different port must receive zero capabilities"
+            );
+            let cfg = crate::web_panel::WebPanelConfig::for_addon(addon);
+            assert!(cfg.effective_capabilities(active).is_empty());
+            assert!(!cfg.needs_bridge());
+            assert_eq!(cfg.remote_bridge_origin(), None);
+            assert_eq!(cfg.credential_origin(Some("http://127.0.0.1:54321")), None);
+            let (url, attach) = cfg.resolve_target_url(bridge);
+            assert_eq!(url, active);
+            assert!(!attach);
+            let bridge_cfg = cfg.bridge_config();
+            assert!(bridge_cfg.capabilities.is_empty());
+            assert!(bridge_cfg.allowed_origins.is_empty());
+            assert!(addon.preview_policy(None).scripts);
         }
     }
 
@@ -2062,7 +2259,7 @@ mod tests {
         for (id, default, active, grant) in [
             ("preview", preview, preview, true),
             ("dev", dev, dev, true),
-            ("both", dev, "https://public.example", true),
+            ("both", dev, "https://public.example", false),
             ("fallback", dev, dev, true),
             ("bad-default", preview, preview, true),
             ("bad-default-and-preview", dev, dev, true),
@@ -2087,15 +2284,28 @@ mod tests {
             );
         }
 
-        // A profile row's dev.url is also a registered origin, while an unnamed origin gets nothing.
+        // A profile row's dev.url is a registered origin, while an unregistered previewUrl gets
+        // nothing (even when the row also has a valid dev.url).
         let both = find_addon("both", &addons).unwrap();
+        assert_eq!(both.registered_origins(), HashSet::from([dev.to_owned()]));
         let both_cfg = crate::web_panel::WebPanelConfig::for_addon(both);
         assert!(
-            both_cfg.effective_capabilities(dev).contains(api_send),
+            both_cfg
+                .effective_capabilities("https://public.example")
+                .is_empty(),
+            "previewUrl not matching url or dev.url receives zero capabilities"
+        );
+        assert!(!both_cfg.needs_bridge());
+        assert_eq!(both_cfg.credential_origin(None), None);
+
+        let dev_addon = find_addon("dev", &addons).unwrap();
+        let dev_cfg = crate::web_panel::WebPanelConfig::for_addon(dev_addon);
+        assert!(
+            dev_cfg.effective_capabilities(dev).contains(api_send),
             "dev.url in the profile row is a registered origin"
         );
         assert!(
-            both_cfg
+            dev_cfg
                 .effective_capabilities("https://unregistered.example")
                 .is_empty(),
             "origin not named in the profile row receives zero capabilities"

@@ -81,9 +81,9 @@ pub struct WebPanelConfig {
     pub static_root: Option<StaticAddonRoot>,
     /// Bridge capabilities granted to this web panel (e.g. `["api.send"]`).
     pub capabilities: Vec<String>,
-    /// Origins named by this panel's registration (e.g. a profile row's `url`, `previewUrl`, and
-    /// `dev.url`). When empty, [`Self::effective_capabilities`] falls back to `external_url`'s
-    /// origin (or loopback when served from `static_root`).
+    /// Origins named by this panel's registration (e.g. a profile row's `url` and `dev.url`, never
+    /// its `previewUrl` route override). When empty, [`Self::effective_capabilities`] falls back
+    /// to `external_url`'s origin (or loopback when served from `static_root`).
     pub registered_origins: HashSet<String>,
     /// The saved-requests file, for the trusted API Client only (never from a manifest).
     pub requests_store: Option<std::path::PathBuf>,
@@ -134,7 +134,7 @@ impl WebPanelConfig {
     /// Returns the subset of declared bridge capabilities permitted for `base_url`.
     ///
     /// - A panel holds its declared capabilities when `base_url` is at a registered origin
-    ///   (any URL origin named in its profile row, its configured local URL origin, or the
+    ///   (a profile row's `url` or `dev.url`, a local manifest's configured `url`, or the
     ///   bridge's loopback origin for a static/bundled panel).
     /// - `conn.*` and `mcp.*` grants hold only for their owning bundled panel served from
     ///   `Contents/Resources/panels` (`grant_allowed`).
@@ -217,14 +217,17 @@ impl WebPanelConfig {
         super::addons::origin_of_url(external)
     }
 
-    /// The one origin whose documents may receive the bridge credentials: the remote origin, the
-    /// configured loopback dev origin (scheme, host and port), or the bridge's own origin for
-    /// bundled files. A navigation or redirect anywhere else gets nothing.
+    /// The one origin whose documents may receive the bridge credentials: the registered remote
+    /// origin, the registered loopback dev origin (scheme, host and port), or the bridge's own
+    /// origin for bundled files. A navigation, route override, or redirect anywhere else gets
+    /// nothing.
     #[must_use]
     pub fn credential_origin(&self, bridge_url: Option<&str>) -> Option<String> {
         match self.external_url.as_deref() {
             Some(external) if super::addons::is_loopback_url(external) => {
-                super::addons::origin_of_url(external)
+                (!self.effective_capabilities(external).is_empty())
+                    .then(|| super::addons::origin_of_url(external))
+                    .flatten()
             }
             Some(_) => self.remote_bridge_origin(),
             None => bridge_url.and_then(super::addons::origin_of_url),
