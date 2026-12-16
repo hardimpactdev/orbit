@@ -51,6 +51,12 @@ final class CoreStore {
         linkTitles[threadId]
     }
 
+    private func setShell(_ snapshot: FfiShellSnapshot?) {
+        guard shell != snapshot else { return }
+        shell = snapshot
+        updateLinkDirectory(from: snapshot)
+    }
+
     private func updateLinkDirectory(from snapshot: FfiShellSnapshot?) {
         guard let snapshot else {
             if !linkTitles.isEmpty {
@@ -395,7 +401,7 @@ final class CoreStore {
                 let view = await session.launchView(identity: identity, threadId: threadId)
                 guard owner.coldLaunchSession != nil, owner.environmentId == identity || saved.orbitServerId == identity
                 else { return }
-                if owner.shell == nil, let shell = view.shell { owner.shell = shell }
+                if owner.shell == nil, let shell = view.shell { owner.setShell(shell) }
                 if let thread = view.thread, owner.openThreadId == thread.threadId, owner.openThread == nil {
                     owner.openThread = thread
                 }
@@ -1278,7 +1284,7 @@ final class CoreStore {
             imageThumbnails.clear()
             discardComposerDrafts()
             coldLaunchSession = nil
-            shell = nil
+            setShell(nil)
             offlineReader = nil
             discoveredPrimary = nil
             hasPrimaryInventory = false
@@ -1295,7 +1301,7 @@ final class CoreStore {
         case let .idle(message):
             if let message { lastError = message }
             else {
-                shell = nil
+                setShell(nil)
                 offlineReader = nil
                 hasPrimaryInventory = false
                 discoveredPrimary = nil
@@ -1328,10 +1334,7 @@ final class CoreStore {
         guard session?.state().connectionId == connectionId else { return }
         publications.submit(scope: scope) { [weak self] in
             guard let self, let snapshot = session?.publishedShell(connectionId: connectionId) else { return }
-            if shell != snapshot {
-                shell = snapshot
-                updateLinkDirectory(from: snapshot)
-            }
+            setShell(snapshot)
             updateWorkspaceVisibility()
         }
     }

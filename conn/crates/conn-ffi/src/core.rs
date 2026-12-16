@@ -240,7 +240,7 @@ pub struct ConnCore {
     limits: watch::Receiver<FfiComposerLimits>,
     pub(crate) uploads: conn_client::uploads::Uploads,
     image_reader: RwLock<std::sync::Weak<crate::OfflineReader>>,
-    disconnected: AtomicBool,
+    disconnected: Arc<AtomicBool>,
     started_with_bearer: bool,
     /// The pairing's device outbox, once [`Self::prepare_offline`] opened its database.
     durable: RwLock<Option<crate::outbox::Durable>>,
@@ -296,11 +296,24 @@ impl ConnCore {
         // Held from before its folder exists until its row is saved or the folder removed, so
         // the delivery task's sweep cannot delete the copies in between.
         let _saving = durable.saving.hold(&message_id);
-        // Reuse already-completed eager uploads so Send does not copy and re-upload images from
-        // scratch; copy only still-pending files into the outbox's private folder.
-        let kept =
-            crate::outbox::keep_files(&durable.files_dir, &message_id, files, Some(&self.uploads))
-                .map_err(|err| saved(err.to_string()))?;
+        // Always keep private local copies before acknowledging the reply so disconnects after
+        // enqueue, restarts, and 24-hour pending-upload expiry can always re-upload from disk.
+        let kept = crate::outbox::keep_files(&durable.files_dir, &message_id, files)
+            .map_err(|err| saved(err.to_string()))?;
+        // Associate any finished, non-stale eager uploads transiently by durable local file path
+        // before committing so the delivery task can reuse them without re-uploading, while
+        // leaving `self.uploads` intact if saving the row fails.
+        let mut bound_paths = Vec::new();
+        for (picked, kept_file) in files.iter().zip(&kept) {
+            if let conn_cache::OutboxFile::Local { path, .. } = kept_file
+                && let Some((attachment, uploaded_at)) = self.uploads.ready_attachment(&picked.id)
+            {
+                durable
+                    .ready_uploads
+                    .bind(path.clone(), attachment, uploaded_at);
+                bound_paths.push(path.clone());
+            }
+        }
         let message = conn_cache::NewMessage {
             thread_id: thread_id.to_owned(),
             text: text.to_owned(),
@@ -329,11 +342,12 @@ impl ConnCore {
             .await
             .map_err(|_| FfiError::Closed)?;
         if let Err(err) = result {
+            durable.ready_uploads.remove_many(&bound_paths);
             let _ = std::fs::remove_dir_all(durable.files_dir.join(&message_id));
             return Err(saved(err));
         }
-        // Forget any still-in-flight picker uploads that were copied locally for outbox delivery;
-        // finished uploads were already claimed by `keep_files` above.
+        // Forget picker uploads without deleting pending server copies; eligible finished ones
+        // were bound transiently above for reuse on actual delivery while still fresh.
         let ids: Vec<String> = files.iter().map(|file| file.id.clone()).collect();
         self.uploads.forget(&ids);
         durable.nudge.notify_one();
@@ -359,6 +373,7 @@ impl ConnCore {
             files_dir: directory.join("outbox-files"),
             nudge: Arc::new(tokio::sync::Notify::new()),
             saving: crate::outbox::Saving::default(),
+            ready_uploads: crate::outbox::ReadyUploads::default(),
         };
         let (rows_tx, mut rows_rx) = mpsc::unbounded_channel();
         let (echoed_tx, echoed_rx) = mpsc::unbounded_channel();
@@ -367,6 +382,7 @@ impl ConnCore {
             connection: self.connection.clone(),
             uploads: self.uploads.clone(),
             status: self.status_watch.clone(),
+            disconnected: Arc::clone(&self.disconnected),
             turn: Arc::new(move |thread: &str| {
                 let meta = runs
                     .read()
@@ -625,7 +641,7 @@ impl ConnCore {
             status_watch,
             limits,
             image_reader: Default::default(),
-            disconnected: AtomicBool::new(false),
+            disconnected: Arc::new(AtomicBool::new(false)),
             started_with_bearer,
             durable: RwLock::new(None),
         }))
@@ -1770,6 +1786,9 @@ impl ConnCore {
             return;
         }
         let _ = self.ctrl_tx.send(PumpControl::Shutdown);
+        if let Some(durable) = self.durable() {
+            durable.nudge.notify_one();
+        }
         self.connection.close();
     }
 }
@@ -4353,5 +4372,160 @@ mod tests {
         let _ = stop_tx.send(());
         let _ = server_thread.join();
         Ok(())
+    }
+
+    #[test]
+    fn enqueue_reply_keeps_local_file_and_reuses_ready_upload_online_and_offline() {
+        let server_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../conn-state/tests/fixtures/server-config-snapshot.json"
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (url, ledger, accept_task) = server_rt.block_on(
+            crate::outbox::tests::fake::spawn_with(Some(config), Some(stop_rx)),
+        );
+        let mut wait_stop = stop_tx.subscribe();
+        let server_thread = std::thread::spawn(move || {
+            server_rt.block_on(async move {
+                let _ = wait_stop.wait_for(|&stopped| stopped).await;
+                let _ = accept_task.await;
+            });
+        });
+
+        let listener = Arc::new(RecordingListener::default());
+        let core = ConnCore::connect(
+            url.to_string(),
+            FfiCredential::Bearer {
+                token: "test-bearer".to_owned(),
+            },
+            listener.clone(),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let cache = enable_engine(&core).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            listener.wait_for(Duration::from_secs(5), |s| {
+                s.providers_changed >= 1
+                    && matches!(s.statuses.last(), Some(FfiConnectionStatus::Connected))
+            }),
+            "core must connect and load upload capabilities"
+        );
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let stage = |id: &str, name: &str, bytes: &[u8]| {
+            let picked = dir.path().join(name);
+            std::fs::write(&picked, bytes).unwrap_or_else(|e| panic!("{e}"));
+            let file = FfiComposerFile {
+                id: id.to_owned(),
+                path: picked.display().to_string(),
+                name: name.to_owned(),
+                mime_type: "image/png".to_owned(),
+            };
+            let _ = core
+                .runtime_handle
+                .block_on(core.ready_uploads(std::slice::from_ref(&file)))
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            (picked, file)
+        };
+        let (online_picked, online_file) = stage("f-online", "online.png", b"online-png");
+        let (offline_picked, offline_file) = stage("f-offline", "offline.png", b"offline-png");
+        assert_eq!(ledger.lock().unwrap_or_else(|e| e.into_inner()).uploads, 2);
+
+        // Online: keeps a durable local copy before returning AND reuses the ready upload.
+        let _ = futures::executor::block_on(core.submit_composer(
+            FfiComposerTarget::Reply {
+                thread_id: "thread-1".to_owned(),
+                mode: FfiSendMode::Auto,
+            },
+            "online-key".to_owned(),
+            "hello".to_owned(),
+            vec![online_file],
+        ))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        std::fs::remove_file(&online_picked).unwrap_or_else(|e| panic!("{e}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .posted
+                .is_empty()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(l.dispatches[0].0, "online-key");
+            assert_eq!(l.posted, ["hello"]);
+            assert_eq!(l.sent_attachments, vec![vec!["att-ready-1"]]);
+            assert_eq!(
+                l.uploads, 2,
+                "online send must reuse the eager upload without re-uploading"
+            );
+        }
+        assert_eq!(
+            std::fs::read(
+                cache
+                    .path()
+                    .join("outbox-files")
+                    .join("message-online-key")
+                    .join("0")
+            )
+            .unwrap_or_default(),
+            b"online-png"
+        );
+
+        // Offline: even with a ready upload, persists `OutboxFile::Local` surviving picker delete.
+        let _ = stop_tx.send(true);
+        let _ = server_thread.join();
+        assert!(
+            listener.wait_for(Duration::from_secs(5), |s| {
+                matches!(
+                    s.statuses.last(),
+                    Some(FfiConnectionStatus::Reconnecting { .. })
+                )
+            }),
+            "core must transition to Reconnecting once the server drops"
+        );
+        let _ = futures::executor::block_on(core.submit_composer(
+            FfiComposerTarget::Reply {
+                thread_id: "thread-1".to_owned(),
+                mode: FfiSendMode::Auto,
+            },
+            "offline-key".to_owned(),
+            "offline".to_owned(),
+            vec![offline_file],
+        ))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        std::fs::remove_file(&offline_picked).unwrap_or_else(|e| panic!("{e}"));
+        let durable = core
+            .durable()
+            .unwrap_or_else(|| panic!("durable outbox must be open"));
+        let entries = core
+            .runtime_handle
+            .block_on(durable.outbox.list())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let saved = entries
+            .iter()
+            .find(|entry| entry.message_id == "message-offline-key")
+            .unwrap_or_else(|| panic!("offline reply must be saved in outbox"));
+        assert_eq!(saved.state, conn_cache::OutboxState::Pending);
+        let conn_cache::OutboxFile::Local { path, .. } = &saved.files[0] else {
+            panic!("offline reply must persist OutboxFile::Local");
+        };
+        assert_eq!(std::fs::read(path).unwrap_or_default(), b"offline-png");
+        assert!(
+            core.upload_status("f-offline".to_owned()).is_none(),
+            "picker upload entry should be forgotten after enqueue"
+        );
+        assert_eq!(
+            ledger.lock().unwrap_or_else(|e| e.into_inner()).posted,
+            ["hello"],
+            "nothing should dispatch while offline"
+        );
+        core.disconnect();
     }
 }
