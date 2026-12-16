@@ -148,6 +148,7 @@ pub fn run(plan: &Plan, host: &mut impl Host) -> InstallRecord {
         outcome,
         error_code: error.as_ref().map(|error| error.code().into()),
         error: error.map(|error| error.to_string()),
+        busy_reason: None,
         at: Utc::now(),
     };
     store(plan, &record(InstallOutcome::Swapping, None));

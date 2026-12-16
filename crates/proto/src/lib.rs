@@ -1179,7 +1179,31 @@ pub struct InstallRecord {
     /// Machine-readable code when the swap fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    /// With `tool.agent_update_busy`: what kept the swap from starting. The running agent stayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_reason: Option<BusyReason>,
     pub at: DateTime<Utc>,
+}
+
+/// Why an agent swap did not start (`tool.agent_update_busy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusyReason {
+    /// A development replica transfer still streamed from this node.
+    ReplicaTransfer,
+    /// Another agent swap was already pending.
+    SwapPending,
+}
+
+impl BusyReason {
+    /// The name the API reports.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReplicaTransfer => "replica_transfer",
+            Self::SwapPending => "swap_pending",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1548,6 +1572,7 @@ mod tests {
                 outcome: InstallOutcome::RolledBack,
                 error: Some("tool.agent_health_check_failed: no heartbeat".into()),
                 error_code: Some("tool.agent_health_check_failed".into()),
+                busy_reason: None,
                 at: Utc::now(),
             }),
             seal_key: seal::SealKey::generate().public(),

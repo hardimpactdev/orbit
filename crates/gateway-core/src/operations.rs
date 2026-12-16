@@ -762,14 +762,15 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
     } else {
         outcome
     };
+    let kind = if op.kind == kind::ACTION {
+        op.input["kind"].as_str().unwrap_or(&op.kind)
+    } else {
+        &op.kind
+    }
+    .to_owned();
     match outcome {
         Ok(mut result) => {
-            let kind = if op.kind == kind::ACTION {
-                op.input["kind"].as_str().unwrap_or(&op.kind)
-            } else {
-                &op.kind
-            };
-            orbit_redact::redact_command_output(kind, &mut result);
+            orbit_redact::redact_command_output(&kind, &mut result);
             op.status = Status::Succeeded;
             op.result = (!result.is_null()).then_some(result);
             op.error = None;
@@ -781,7 +782,11 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
             } else {
                 Status::Failed
             };
-            op.result = None;
+            // A failure that names a structured outcome (such as each node's converge) keeps it.
+            op.result = error.details().cloned().map(|mut details| {
+                orbit_redact::redact_command_output(&kind, &mut details);
+                details
+            });
             op.error = Some(orbit_redact::redact_credentials(error.message()));
             op.error_code = Some(error.code().into());
         }

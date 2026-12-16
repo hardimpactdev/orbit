@@ -1,0 +1,77 @@
+# A busy agent swap in a fleet converge (docs/flows/node/converge.mmd, "agent swap refused while busy"). This case
+# lives outside converge.cases.yaml because Slice 5 runs every case of its suites and refuses pending ones.
+command: node:converge:busy-swap
+chart: node/converge
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: busy-swap-keeps-the-agent-and-names-the-transfer
+    batch: core-canary
+    pending: >-
+      Missing fixtures: replica_relay_hold and replica_relay_finish need a second same-Cluster app-dev node
+      (app-dev-2) with a direct LAN path, and agent_candidate_pins needs a healthy candidate agent build served
+      on the clone. The fan-out clone has neither.
+    exclusive: true
+    timeout: 900
+    covers: [core-agent, busy-swap, hold-peer, no-forced-restart, transfer-intact]
+    summary: >-
+      While a replica relay streams from the canary, its agent swap is refused with tool.agent_update_busy and
+      busy_reason replica_transfer. The agent keeps running with no restart, the peer is held by that busy node,
+      the transfer completes intact and a converge after it swaps both agents.
+    setup:
+      - node_sh: {on: app-dev, cmd: readlink /opt/orbit-agent/current, save_stdout: canary_previous}
+      - node_sh: {on: app-dev, cmd: systemctl show --property=InvocationID --value orbit-agent, save_stdout: canary_run}
+      - node_sh: {on: app-prod, cmd: readlink /opt/orbit-agent/current, save_stdout: peer_previous}
+      - agent_candidate_pins: {}
+      - replica_relay_hold: {as: relay, on: app-dev, destination: app-dev-2}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: nodes/converge
+              body: {nodes: [app-dev, app-prod]}
+              save: {data.id: busy_op}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: tool.agent_update_busy}
+                  - {path: result.nodes.app-dev.status, equals: failed}
+                  - {path: result.nodes.app-dev.error_code, equals: tool.agent_update_busy}
+                  - {path: result.nodes.app-dev.busy_reason, equals: replica_transfer}
+                  - {path: result.nodes.app-prod.status, equals: held}
+                  - {path: result.nodes.app-prod.held_by.node, equals: app-dev}
+                  - {path: result.nodes.app-prod.held_by.error_code, equals: tool.agent_update_busy}
+                  - {path: result.nodes.app-prod.held_by.busy_reason, equals: replica_transfer}
+        expect:
+          - node_sh:
+              on: app-dev
+              cmd: >-
+                test "$(readlink /opt/orbit-agent/current)" = "${canary_previous}" &&
+                test "$(systemctl show --property=InvocationID --value orbit-agent)" = "${canary_run}"
+          - node_sh:
+              on: app-prod
+              cmd: test "$(readlink /opt/orbit-agent/current)" = "${peer_previous}"
+      - act:
+          - replica_relay_finish: {relay: relay}
+          - api:
+              method: POST
+              path: nodes/converge
+              body: {nodes: [app-dev, app-prod]}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.nodes.app-dev.status, equals: converged}
+                  - {path: result.nodes.app-prod.status, equals: converged}
+        expect:
+          - api:
+              method: GET
+              path: 'operations/${busy_op}'
+              expect: {status: 200, request: none, json: [{path: data.error_code, equals: tool.agent_update_busy}]}
+          - node_sh:
+              on: app-dev
+              cmd: test "$(readlink /opt/orbit-agent/current)" != "${canary_previous}" && systemctl is-active --quiet orbit-agent

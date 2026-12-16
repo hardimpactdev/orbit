@@ -334,6 +334,16 @@ cases:
               - {path: status, equals: failed}
               - {path: error_code, equals: tool.agent_health_check_failed}
               - {path: error, contains: 'app-prod: not converged: the agent change failed on node app-dev first'}
+              # Structured outcomes release automation reads: a genuine failure carries no busy_reason, and the
+              # hold names that failure as its only cause, so automation pauses instead of retrying.
+              - {path: result.nodes.app-dev.status, equals: failed}
+              - {path: result.nodes.app-dev.error_code, equals: tool.agent_health_check_failed}
+              - {path: result.nodes.app-dev.busy_reason, absent: true}
+              - {path: result.nodes.app-prod.status, equals: held}
+              - {path: result.nodes.app-prod.error_code, equals: node.converge_held}
+              - {path: result.nodes.app-prod.held_by.node, equals: app-dev}
+              - {path: result.nodes.app-prod.held_by.error_code, equals: tool.agent_health_check_failed}
+              - {path: result.nodes.app-prod.held_by.busy_reason, is_null: true}
     expect:
       - node_sh:
           on: app-dev
