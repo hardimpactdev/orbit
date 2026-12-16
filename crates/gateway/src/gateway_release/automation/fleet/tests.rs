@@ -8,11 +8,16 @@ use laravel::Application;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
-use super::super::{Change, change, records, tick};
+use super::super::{Change, change, macos_auto, polar_auto, records, tick, tick_with_signing};
 use super::*;
 use crate::{
     api::tests::{TestState, call, record_serving, state as gateway_state},
-    gateway_release::{self, ResultRecord},
+    gateway_release::{
+        self, ResultRecord,
+        macos_signing::auto::{
+            TRUSTED_BASELINE_SIGNER_BINARY_SHA256, TRUSTED_BASELINE_SIGNER_TARBALL_SHA256,
+        },
+    },
     github::release::Inspection,
     operations,
 };
@@ -23,6 +28,88 @@ const AGENT: &str = "3333333333333333333333333333333333333333";
 const NEXT: &str = "4444444444444444444444444444444444444444";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BAD_DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const DARWIN_BINARY_DIGEST: &str =
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const DARWIN_NEXT_TARBALL_DIGEST: &str =
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const DARWIN_NEXT_BINARY_DIGEST: &str =
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const TEST_ASSET_ORIGIN: &str = "https://gateway.orbit";
+
+fn test_origin() -> orbit_gateway_core::release_assets::AssetOrigin {
+    orbit_gateway_core::release_assets::AssetOrigin::parse(TEST_ASSET_ORIGIN)
+        .expect("valid test asset origin")
+}
+
+fn testing_with_darwin_origin() -> Application {
+    use orbit_gateway_core::release_assets::VerifiedDarwinPin;
+
+    crate::app::testing_builder(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            if kind == action::TOOL_CONVERGE {
+                let tool = &params["tools"][0];
+                let digest = &tool["release"]["sha256"];
+                if digest == BAD_DIGEST {
+                    return Ok(json!({"tools": [{
+                        "id": tool["id"], "status": "failed",
+                        "error_code": "tool.agent_health_check_failed", "error": "failed health check"
+                    }]}));
+                }
+                return Ok(json!({"tools": [{
+                    "id": tool["id"], "status": "installed", "outcome": "unchanged",
+                    "installed_version": tool["desired_version"],
+                    "source_sha256": digest, "binary_sha256": DIGEST,
+                }]}));
+            }
+            Ok(json!({"roles": {}}))
+        });
+        state.bus = Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+        state.hooks.verify_darwin_agent_pin = Some(|_, version, release| {
+            let version = version.to_owned();
+            let release = release.clone();
+            Box::pin(async move {
+                let origin = orbit_gateway_core::release_assets::AssetOrigin::configured()
+                    .expect("configured test origin");
+                let (tarball, binary) = if version == AGENT {
+                    (DIGEST, DARWIN_BINARY_DIGEST)
+                } else if version == NEXT {
+                    (DARWIN_NEXT_TARBALL_DIGEST, DARWIN_NEXT_BINARY_DIGEST)
+                } else {
+                    return Err(crate::api::ApiError::conflict(
+                        DARWIN_ASSET_NOT_READY,
+                        "No verified retained signed macOS agent build is ready for this commit.",
+                    )
+                    .with_details(json!({
+                        "platform": Platform::DarwinArm64.as_str(),
+                        "reason": "missing",
+                        "retryable": true,
+                    })));
+                };
+                let expected = origin.pin(&version, Platform::DarwinArm64, tarball.into());
+                if release != expected {
+                    return Err(crate::api::ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "tool.release_invalid",
+                        "macOS agent pin does not match verified retained signed archive",
+                    ));
+                }
+                Ok(VerifiedDarwinPin {
+                    commit: version,
+                    release: expected,
+                    archive_bytes: 256,
+                    binary_sha256: binary.into(),
+                    binary_bytes: 128,
+                })
+            })
+        });
+    })
+    .with_config(|config, _| {
+        config.set(test_origin());
+    })
+    .create()
+}
 
 fn testing() -> Application {
     crate::app::testing_with(|state| {
@@ -59,7 +146,7 @@ fn pin(sha: &str, digest: &str) -> Release {
     }
 }
 
-async fn node(gateway: &TestState, name: &str, roles: &[&str], online: bool) {
+async fn node(gateway: &AppState, name: &str, roles: &[&str], online: bool) {
     let now = Utc::now();
     db::insert_node(name, "host", &[], now).await.unwrap();
     for role in roles {
@@ -101,7 +188,14 @@ async fn check(
             })
         },
         async |_| Ok(agent_candidate.map(str::to_owned)),
-        async |sha, _| Ok(pin(&sha, DIGEST)),
+        async |sha, platform| {
+            Ok(match platform {
+                Platform::LinuxX86_64 => ResolvedPin::linux(pin(&sha, DIGEST)),
+                Platform::DarwinArm64 => {
+                    ResolvedPin::darwin(pin(&sha, DIGEST), DARWIN_BINARY_DIGEST.into())
+                }
+            })
+        },
     )
     .await
     .unwrap()
@@ -317,7 +411,7 @@ async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume
             })
         },
         async |_| Ok(Some(AGENT.into())),
-        async |sha, _| Ok(pin(&sha, BAD_DIGEST)),
+        async |sha, _| Ok(ResolvedPin::linux(pin(&sha, BAD_DIGEST))),
     )
     .await
     .unwrap() else {
@@ -385,6 +479,7 @@ async fn missing_asset_origin_fails_without_admitting_a_converge_or_changing_pin
                 platform,
             )
             .await
+            .map(ResolvedPin::linux)
         },
     )
     .await
@@ -402,13 +497,18 @@ async fn missing_asset_origin_fails_without_admitting_a_converge_or_changing_pin
 }
 
 fn platform_pin(sha: &str, platform: Platform) -> Release {
-    Release {
-        url: format!("https://assets.example/{sha}-{}.tar.gz", platform.as_str()),
-        ..pin(sha, DIGEST)
+    test_origin().pin(sha, platform, DIGEST.into())
+}
+
+fn platform_resolved_pin(sha: &str, platform: Platform) -> ResolvedPin {
+    let release = platform_pin(sha, platform);
+    match platform {
+        Platform::LinuxX86_64 => ResolvedPin::linux(release),
+        Platform::DarwinArm64 => ResolvedPin::darwin(release, DARWIN_BINARY_DIGEST.into()),
     }
 }
 
-async fn mac(gateway: &TestState, name: &str, online: bool) {
+async fn mac(gateway: &AppState, name: &str, online: bool) {
     node(gateway, name, &[], online).await;
     db::node_settings::set_platform(name, "macos")
         .await
@@ -440,7 +540,7 @@ async fn agent_pass(
                     "No agent build exists for this commit.",
                 ));
             }
-            Ok(platform_pin(&sha, platform))
+            Ok(platform_resolved_pin(&sha, platform))
         },
     )
     .await
@@ -476,7 +576,7 @@ async fn online_macos_agents_update_outside_the_linux_converge(app: Application)
     assert_eq!(names(&batch.macos), ["mac1"]);
 }
 
-#[laravel::test(app = testing)]
+#[laravel::test(app = testing_with_darwin_origin)]
 async fn rollout_resolves_each_platform_once_and_pins_its_nodes(app: Application) {
     record_serving().await;
     let gateway = gateway_state(&app).await;
@@ -570,4 +670,898 @@ async fn a_macos_only_fleet_does_not_hold_a_gateway_handover(app: Application) {
         check(&gateway, GATEWAY, Some(NEXT), None).await,
         Work::Gateway(_)
     ));
+}
+
+async fn register_baseline_mac(gateway: &AppState, name: &str) {
+    mac(gateway, name, true).await;
+    let now = Utc::now();
+    let t = tool(name).await;
+    let release = test_origin().pin(
+        TRUSTED_BASELINE_SIGNER_COMMIT,
+        Platform::DarwinArm64,
+        TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
+    );
+    tools::set_intent(
+        t.id,
+        Some(TRUSTED_BASELINE_SIGNER_COMMIT),
+        None,
+        Some(&release),
+        "installed",
+        now,
+    )
+    .await
+    .unwrap();
+    tools::set_installed(
+        t.id,
+        Some(TRUSTED_BASELINE_SIGNER_COMMIT),
+        Some(TRUSTED_BASELINE_SIGNER_BINARY_SHA256),
+        now,
+    )
+    .await
+    .unwrap();
+    let mut hb = gateway.presence.online_heartbeat(name).unwrap();
+    hb.runtime_version = Some(TRUSTED_BASELINE_SIGNER_COMMIT.into());
+    hb.sha256 = Some(TRUSTED_BASELINE_SIGNER_BINARY_SHA256.into());
+    gateway.presence.test_put(hb, now);
+}
+
+fn darwin_not_ready_err(reason: &'static str, retryable: bool) -> crate::api::ApiError {
+    crate::api::ApiError::conflict(
+        DARWIN_ASSET_NOT_READY,
+        "No verified retained signed macOS agent build is ready for this commit.",
+    )
+    .with_details(json!({
+        "platform": Platform::DarwinArm64.as_str(),
+        "reason": reason,
+        "retryable": retryable,
+    }))
+}
+
+async fn count_tool_updates(node_name: &str, sha: &str) -> usize {
+    db::sql(
+        "SELECT count(*)
+         FROM operations
+         WHERE node = ?1
+           AND kind = ?2
+           AND json_extract(params, '$.desired_version') = ?3",
+    )
+    .unwrap()
+    .bind(node_name)
+    .bind(operations::tools::UPDATE)
+    .bind(sha)
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap_or(0) as usize
+}
+
+async fn latest_tool_update(node_name: &str, sha: &str) -> Operation {
+    let id: String = db::sql(
+        "SELECT id
+         FROM operations
+         WHERE node = ?1
+           AND kind = ?2
+           AND json_extract(params, '$.desired_version') = ?3
+         ORDER BY rowid DESC
+         LIMIT 1",
+    )
+    .unwrap()
+    .bind(node_name)
+    .bind(operations::tools::UPDATE)
+    .bind(sha)
+    .scalar()
+    .await
+    .unwrap()
+    .expect("expected tool.update operation");
+    db::get_operation(Uuid::parse_str(&id).unwrap())
+        .await
+        .unwrap()
+        .expect("operation row")
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_after_signing(
+    app: Application,
+) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    node(&gateway, "prod1", &[], true).await;
+    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+    register_baseline_mac(&gateway, SIGNING_HOST).await;
+
+    // 1. DARWIN_ASSET_NOT_READY (retryable=true): Darwin deferred only; Linux rolls out normally!
+    let work = tick_with_signing(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |sha, platform| match platform {
+            Platform::DarwinArm64 => Err(darwin_not_ready_err("missing", true)),
+            Platform::LinuxX86_64 => Ok(platform_resolved_pin(&sha, platform)),
+        },
+        async |_| Ok(true),
+        async |_, _| panic!("Linux fleet rollout runs before signing on this tick"),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    let Work::Fleet(rollout) = work else {
+        panic!("Linux must roll out even when Darwin signed archive is not ready");
+    };
+    assert!(!super::super::is_paused().await.unwrap());
+    assert_eq!(
+        tool(CANARY_MAC_HOST).await.desired_version.as_deref(),
+        Some(TRUSTED_BASELINE_SIGNER_COMMIT)
+    );
+    assert_eq!(
+        tool(SIGNING_HOST).await.desired_version.as_deref(),
+        Some(TRUSTED_BASELINE_SIGNER_COMMIT)
+    );
+    let id = rollout.operation.id;
+    rollout.start(&gateway);
+    finish(&gateway, id, db::Status::Succeeded).await;
+    let mut prod_hb = gateway.presence.online_heartbeat("prod1").unwrap();
+    prod_hb.runtime_version = Some(AGENT.into());
+    gateway.presence.test_put(prod_hb, Utc::now());
+
+    // 2. Linux is now current; Darwin still not ready -> signing runs and returns RecheckFleet
+    //    -> automation explicitly returns Work::Recheck so Darwin immediately rolls out!
+    let signing_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signing_ran_cb = Arc::clone(&signing_ran);
+    let work = tick_with_signing(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(None),
+        async |_, platform| {
+            assert_eq!(platform, Platform::DarwinArm64);
+            Err(darwin_not_ready_err("missing", true))
+        },
+        async |_| Ok(true),
+        async move |_, _| {
+            signing_ran_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(macos_auto::ReconcileOutcome::RecheckFleet)
+        },
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    assert!(signing_ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        matches!(work, Work::Recheck),
+        "expected Work::Recheck after Darwin Technician signing, got {work:?}"
+    );
+    assert!(!super::super::is_paused().await.unwrap());
+
+    // 3. Non-retryable DARWIN_ASSET_NOT_READY (corrupt, retryable=false) defers cleanly with Idle.
+    let work = tick_with_signing(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(None),
+        async |_, _| Err(darwin_not_ready_err("corrupt", false)),
+        async |_| Ok(true),
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(work, Work::Idle));
+    assert!(!super::super::is_paused().await.unwrap());
+
+    // 4. Pre-migration commit (migration_allowed = false) MUST NOT install onto unmigrated Macs.
+    let work = tick_with_signing(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(None),
+        async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
+        async |_| Ok(false),
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    assert!(matches!(
+        work,
+        Work::WaitForMacosRollout { .. } | Work::Idle
+    ));
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_upgrades_direct(
+    app: Application,
+) {
+    use std::collections::HashMap;
+
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+
+    // Scripted fake macOS agent tracking per-node layout (versioned vs fixed live path).
+    #[derive(Default)]
+    struct MacSim {
+        version: String,
+        fixed_live: bool,
+    }
+    let sims: Arc<Mutex<HashMap<String, MacSim>>> = Arc::new(Mutex::new(HashMap::from([
+        (
+            CANARY_MAC_HOST.into(),
+            MacSim {
+                version: TRUSTED_BASELINE_SIGNER_COMMIT.into(),
+                fixed_live: false,
+            },
+        ),
+        (
+            SIGNING_HOST.into(),
+            MacSim {
+                version: TRUSTED_BASELINE_SIGNER_COMMIT.into(),
+                fixed_live: false,
+            },
+        ),
+    ])));
+    let presence_for_agent = gateway.presence.clone();
+    let sims_cb = Arc::clone(&sims);
+    let agent = crate::bus::fake::Agent::new_with_node(move |node_name, kind, params| {
+        if kind != action::TOOL_UPDATE {
+            return Ok(json!({"roles": {}}));
+        }
+        let target_version = params["desired_version"].as_str().unwrap().to_owned();
+        let source_sha256 = params["release"]["sha256"].as_str().unwrap().to_owned();
+        let binary_sha256 = if target_version == AGENT {
+            DARWIN_BINARY_DIGEST
+        } else {
+            DARWIN_NEXT_BINARY_DIGEST
+        };
+        let mut map = sims_cb.lock().unwrap();
+        let sim = map.get_mut(node_name).expect("registered simulated mac");
+
+        if sim.version == target_version && sim.fixed_live {
+            return Ok(json!({
+                "package": tools::AGENT_PACKAGE,
+                "manager": tools::AGENT_MANAGER,
+                "status": "installed",
+                "outcome": "unchanged",
+                "installed_version": target_version,
+                "desired_version": target_version,
+                "source_sha256": source_sha256,
+                "binary_sha256": binary_sha256,
+            }));
+        }
+
+        let install_id = Uuid::new_v4();
+        let previous = sim.version.clone();
+        if sim.version == TRUSTED_BASELINE_SIGNER_COMMIT {
+            // Pass 1 (old 112da45a helper): lands on versioned path!
+            sim.version = target_version.clone();
+            sim.fixed_live = false;
+        } else {
+            // Pass 2 (migration-capable binary) or subsequent direct upgrade: lands on fixed live path!
+            sim.version = target_version.clone();
+            sim.fixed_live = true;
+        }
+        let mut hb = presence_for_agent
+            .online_heartbeat(node_name)
+            .expect("mac online");
+        hb.runtime_version = Some(target_version.clone());
+        hb.sha256 = Some(binary_sha256.into());
+        hb.install = Some(orbit_proto::InstallRecord {
+            id: install_id,
+            version: target_version.clone(),
+            previous,
+            outcome: InstallOutcome::Installed,
+            error: None,
+            error_code: None,
+            at: Utc::now(),
+        });
+        presence_for_agent.test_put(hb, Utc::now());
+
+        Ok(json!({
+            "package": tools::AGENT_PACKAGE,
+            "manager": tools::AGENT_MANAGER,
+            "status": "swapping",
+            "outcome": "applied",
+            "install_id": install_id,
+            "installed_version": target_version,
+            "desired_version": target_version,
+            "source_sha256": source_sha256,
+        }))
+    });
+    let mut gateway = (*gateway).clone();
+    gateway.bus = Arc::new(
+        crate::bus::Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(agent),
+    );
+
+    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+    register_baseline_mac(&gateway, SIGNING_HOST).await;
+
+    let run_tick = |target_sha: &'static str| {
+        let gw = gateway.clone();
+        async move {
+            tick_with_signing(
+                &gw,
+                || Some(GATEWAY.to_owned()),
+                async |_, _| {
+                    Ok(Inspection {
+                        head: target_sha.into(),
+                        green: None,
+                    })
+                },
+                async |_| Ok(Some(target_sha.into())),
+                async |sha, platform| {
+                    let (tarball, binary) = if sha == AGENT {
+                        (DIGEST, DARWIN_BINARY_DIGEST)
+                    } else {
+                        (DARWIN_NEXT_TARBALL_DIGEST, DARWIN_NEXT_BINARY_DIGEST)
+                    };
+                    let release = test_origin().pin(&sha, platform, tarball.into());
+                    Ok(match platform {
+                        Platform::LinuxX86_64 => ResolvedPin::linux(release),
+                        Platform::DarwinArm64 => ResolvedPin::darwin(release, binary.into()),
+                    })
+                },
+                async |_| Ok(true),
+                async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+                async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // Tick 1: nick runs Pass 1 (112da45a -> versioned AGENT); mini is NOT touched!
+    let w = run_tick(AGENT).await;
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    let nick_p1 = latest_tool_update(CANARY_MAC_HOST, AGENT).await;
+    let nick_p1 = operations::wait_settled(&gateway, nick_p1.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(nick_p1.status, db::Status::Succeeded);
+    assert!(
+        !has_completed_fixed_path_migration(CANARY_MAC_HOST)
+            .await
+            .unwrap()
+    );
+
+    // Tick 2: nick runs Pass 2 (second idempotent same signed SHA+pin -> fixed live path); mini STILL not touched!
+    let w = run_tick(AGENT).await;
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 2);
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    let nick_p2 = latest_tool_update(CANARY_MAC_HOST, AGENT).await;
+    let nick_p2 = operations::wait_settled(&gateway, nick_p2.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(nick_p2.status, db::Status::Succeeded);
+
+    // Tick 3: nick migration settles durably -> NOW mini starts Pass 1!
+    let w = run_tick(AGENT).await;
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert!(
+        has_completed_fixed_path_migration(CANARY_MAC_HOST)
+            .await
+            .unwrap()
+    );
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 2);
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 1);
+    let mini_p1 = latest_tool_update(SIGNING_HOST, AGENT).await;
+    let mini_p1 = operations::wait_settled(&gateway, mini_p1.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(mini_p1.status, db::Status::Succeeded);
+    assert!(
+        !has_completed_fixed_path_migration(SIGNING_HOST)
+            .await
+            .unwrap()
+    );
+
+    // Tick 4: mini runs Pass 2!
+    let w = run_tick(AGENT).await;
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 2);
+    let mini_p2 = latest_tool_update(SIGNING_HOST, AGENT).await;
+    let mini_p2 = operations::wait_settled(&gateway, mini_p2.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(mini_p2.status, db::Status::Succeeded);
+
+    // Tick 5 & Tick 6: mini migration settles durably -> Idle, ZERO loops!
+    assert!(matches!(run_tick(AGENT).await, Work::Idle));
+    assert!(
+        has_completed_fixed_path_migration(SIGNING_HOST)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(run_tick(AGENT).await, Work::Idle));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 2);
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 2);
+
+    // Subsequent upgrade NEXT: nick upgrades DIRECTLY in 1 pass, then mini upgrades DIRECTLY in 1 pass!
+    let w = run_tick(NEXT).await;
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, NEXT).await, 1);
+    assert_eq!(count_tool_updates(SIGNING_HOST, NEXT).await, 0);
+    let nick_next = latest_tool_update(CANARY_MAC_HOST, NEXT).await;
+    assert_eq!(
+        operations::wait_settled(&gateway, nick_next.id, Duration::from_secs(10))
+            .await
+            .unwrap()
+            .status,
+        db::Status::Succeeded
+    );
+
+    let w = run_tick(NEXT).await;
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, NEXT).await, 1);
+    assert_eq!(count_tool_updates(SIGNING_HOST, NEXT).await, 1);
+    let mini_next = latest_tool_update(SIGNING_HOST, NEXT).await;
+    assert_eq!(
+        operations::wait_settled(&gateway, mini_next.id, Duration::from_secs(10))
+            .await
+            .unwrap()
+            .status,
+        db::Status::Succeeded
+    );
+
+    // Both upgraded directly in 1 pass each -> Idle with zero extra updates!
+    assert!(matches!(run_tick(NEXT).await, Work::Idle));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, NEXT).await, 1);
+    assert_eq!(count_tool_updates(SIGNING_HOST, NEXT).await, 1);
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+    register_baseline_mac(&gateway, SIGNING_HOST).await;
+
+    let run_tick = || {
+        tick_with_signing(
+            &gateway,
+            || Some(GATEWAY.to_owned()),
+            async |_, _| {
+                Ok(Inspection {
+                    head: AGENT.into(),
+                    green: None,
+                })
+            },
+            async |_| Ok(Some(AGENT.into())),
+            async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
+            async |_| Ok(true),
+            async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        )
+    };
+
+    // 1. Active CI Scale Set lock on nick -> defers both nick and mini cleanly.
+    let ci_claim = gateway
+        .locks
+        .try_claim([Key::new(
+            ResourceKind::CiScaleSet,
+            format!("node:{CANARY_MAC_HOST}"),
+        )])
+        .unwrap();
+    let w = run_tick().await.unwrap();
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    drop(ci_claim);
+
+    // 2. Active Polar release lock on nick -> defers both nick and mini cleanly.
+    let polar_claim = gateway.locks.try_claim([polar_lock_key()]).unwrap();
+    let w = run_tick().await.unwrap();
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    drop(polar_claim);
+
+    // 3. Mark nick healthy, confirmed, and migrated on AGENT; hold MacosSigning lock on mini
+    //    -> mini MUST NOT swap during active signing!
+    let now = Utc::now();
+    let nick_tool = tool(CANARY_MAC_HOST).await;
+    let signed_pin = platform_pin(AGENT, Platform::DarwinArm64);
+    tools::set_intent(
+        nick_tool.id,
+        Some(AGENT),
+        None,
+        Some(&signed_pin),
+        "installed",
+        now,
+    )
+    .await
+    .unwrap();
+    tools::set_installed(nick_tool.id, Some(AGENT), Some(DARWIN_BINARY_DIGEST), now)
+        .await
+        .unwrap();
+    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    nick_hb.runtime_version = Some(AGENT.into());
+    nick_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
+    gateway.presence.test_put(nick_hb, now);
+    let mut nick_mig_op = operations::record(
+        CANARY_MAC_HOST,
+        operations::tools::UPDATE,
+        json!({"manager": tools::AGENT_MANAGER, "package": tools::AGENT_PACKAGE, "desired_version": AGENT}),
+    )
+    .await
+    .unwrap();
+    nick_mig_op.status = db::Status::Succeeded;
+    nick_mig_op.finished_at = Some(now);
+    db::finish_operation(&nick_mig_op).await.unwrap();
+    record_migration_audit_if_new(MigrationAudit {
+        node: CANARY_MAC_HOST,
+        sha: AGENT,
+        outcome: "migrated",
+        status: "succeeded",
+        error_code: None,
+        message: Some("migrated"),
+        operation_id: nick_mig_op.id,
+        properties: json!({"outcome": "migrated", "node": CANARY_MAC_HOST, "source_commit": AGENT}),
+    })
+    .await
+    .unwrap();
+
+    let signing_claim = gateway
+        .locks
+        .try_claim([Key::new(ResourceKind::MacosSigning, SIGNING_HOST)])
+        .unwrap();
+    let w = run_tick().await.unwrap();
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    drop(signing_claim);
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap_without_loops(
+    app: Application,
+) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+    register_baseline_mac(&gateway, SIGNING_HOST).await;
+
+    let now = Utc::now();
+    let nick_tool = tool(CANARY_MAC_HOST).await;
+    let signed_pin = platform_pin(AGENT, Platform::DarwinArm64);
+    let pass1_install_id = Uuid::new_v4();
+
+    // Seed completed Pass 1 on nick (upgraded from 112da45a baseline).
+    let mut p1 = operations::record(
+        CANARY_MAC_HOST,
+        operations::tools::UPDATE,
+        json!({
+            "tool_id": nick_tool.id,
+            "manager": tools::AGENT_MANAGER,
+            "package": tools::AGENT_PACKAGE,
+            "desired_version": AGENT,
+            "previous": {
+                "desired_version": TRUSTED_BASELINE_SIGNER_COMMIT,
+                "release": {
+                    "url": test_origin().pin(TRUSTED_BASELINE_SIGNER_COMMIT, Platform::DarwinArm64, TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into()).url,
+                    "sha256": TRUSTED_BASELINE_SIGNER_TARBALL_SHA256,
+                    "source": "orbit-agent",
+                },
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    p1.status = db::Status::Succeeded;
+    p1.finished_at = Some(now);
+    p1.result = Some(json!({
+        "status": "installed",
+        "outcome": "applied",
+        "install_id": pass1_install_id,
+        "installed_version": AGENT,
+        "source_sha256": DIGEST,
+        "binary_sha256": DARWIN_BINARY_DIGEST,
+    }));
+    db::finish_operation(&p1).await.unwrap();
+    tools::set_intent(
+        nick_tool.id,
+        Some(AGENT),
+        None,
+        Some(&signed_pin),
+        "installed",
+        now,
+    )
+    .await
+    .unwrap();
+    tools::set_installed(nick_tool.id, Some(AGENT), Some(DARWIN_BINARY_DIGEST), now)
+        .await
+        .unwrap();
+    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    nick_hb.runtime_version = Some(AGENT.into());
+    nick_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
+    nick_hb.install = Some(orbit_proto::InstallRecord {
+        id: pass1_install_id,
+        version: AGENT.into(),
+        previous: TRUSTED_BASELINE_SIGNER_COMMIT.into(),
+        outcome: InstallOutcome::Installed,
+        error: None,
+        error_code: None,
+        at: now,
+    });
+    gateway.presence.test_put(nick_hb.clone(), now);
+
+    // 1. Pass 2 fails with tool.agent_update_busy (lingering 112da45a helper) -> bounded cooldown!
+    let mut busy_p2 = operations::record(
+        CANARY_MAC_HOST,
+        operations::tools::UPDATE,
+        json!({
+            "tool_id": nick_tool.id,
+            "manager": tools::AGENT_MANAGER,
+            "package": tools::AGENT_PACKAGE,
+            "desired_version": AGENT,
+            "previous": {
+                "desired_version": AGENT,
+                "release": signed_pin,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    busy_p2.status = db::Status::Failed;
+    busy_p2.error_code = Some("tool.agent_update_busy".into());
+    busy_p2.finished_at = Some(Utc::now());
+    db::finish_operation(&busy_p2).await.unwrap();
+    tools::set_failed(nick_tool.id, "update", "tool.agent_update_busy", Utc::now())
+        .await
+        .unwrap();
+
+    let action = plan_macos_node_action(
+        &gateway,
+        &tool(CANARY_MAC_HOST).await,
+        AGENT,
+        DIGEST,
+        DARWIN_BINARY_DIGEST,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(action, MacosNodeAction::RetryAfter(_)),
+        "expected bounded cooldown after tool.agent_update_busy, got {action:?}"
+    );
+
+    // After cooldown elapses, Pass 2 is allowed to retry!
+    let past = (Utc::now() - TimeDelta::seconds(10)).to_rfc3339();
+    db::sql("UPDATE operations SET finished_at = ?1 WHERE id = ?2")
+        .unwrap()
+        .bind(&past)
+        .bind(busy_p2.id.to_string())
+        .update()
+        .await
+        .unwrap();
+    let action = plan_macos_node_action(
+        &gateway,
+        &tool(CANARY_MAC_HOST).await,
+        AGENT,
+        DIGEST,
+        DARWIN_BINARY_DIGEST,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(action, MacosNodeAction::DispatchUpdate { pass2: true });
+
+    // 2. Simulate Gateway restart interrupting a Pass 2 retry, followed by a retry that lands on
+    //    `outcome: "unchanged"` (agent already moved to fixed live path during downtime) ->
+    //    completes migration durably without looping!
+    let mut retry_ok = operations::record(
+        CANARY_MAC_HOST,
+        operations::tools::UPDATE,
+        json!({
+            "tool_id": nick_tool.id,
+            "manager": tools::AGENT_MANAGER,
+            "package": tools::AGENT_PACKAGE,
+            "desired_version": AGENT,
+            "previous": {
+                "desired_version": AGENT,
+                "release": signed_pin,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    retry_ok.status = db::Status::Succeeded;
+    retry_ok.finished_at = Some(Utc::now());
+    retry_ok.result = Some(json!({
+        "status": "installed",
+        "outcome": "unchanged",
+        "installed_version": AGENT,
+        "source_sha256": DIGEST,
+        "binary_sha256": DARWIN_BINARY_DIGEST,
+    }));
+    db::finish_operation(&retry_ok).await.unwrap();
+    tools::set_installed(
+        nick_tool.id,
+        Some(AGENT),
+        Some(DARWIN_BINARY_DIGEST),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let action = plan_macos_node_action(
+        &gateway,
+        &tool(CANARY_MAC_HOST).await,
+        AGENT,
+        DIGEST,
+        DARWIN_BINARY_DIGEST,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(action, MacosNodeAction::UpToDate);
+    assert!(
+        has_completed_fixed_path_migration(CANARY_MAC_HOST)
+            .await
+            .unwrap()
+    );
+
+    // 3. On mini: if the VERY FIRST Pass 2 after legacy 112da45a install returns `unchanged`
+    //    with zero swap (hb.install.id == pass1_install_id), halt durably without looping!
+    let mini_tool = tool(SIGNING_HOST).await;
+    let mini_p1_install = Uuid::new_v4();
+    let mut mp1 = operations::record(
+        SIGNING_HOST,
+        operations::tools::UPDATE,
+        json!({
+            "tool_id": mini_tool.id,
+            "manager": tools::AGENT_MANAGER,
+            "package": tools::AGENT_PACKAGE,
+            "desired_version": AGENT,
+            "previous": {
+                "desired_version": TRUSTED_BASELINE_SIGNER_COMMIT,
+                "release": {
+                    "url": test_origin().pin(TRUSTED_BASELINE_SIGNER_COMMIT, Platform::DarwinArm64, TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into()).url,
+                    "sha256": TRUSTED_BASELINE_SIGNER_TARBALL_SHA256,
+                    "source": "orbit-agent",
+                },
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    mp1.status = db::Status::Succeeded;
+    mp1.finished_at = Some(now);
+    mp1.result = Some(json!({
+        "status": "installed",
+        "outcome": "applied",
+        "install_id": mini_p1_install,
+        "installed_version": AGENT,
+        "source_sha256": DIGEST,
+        "binary_sha256": DARWIN_BINARY_DIGEST,
+    }));
+    db::finish_operation(&mp1).await.unwrap();
+    let mut mp2_noswap = operations::record(
+        SIGNING_HOST,
+        operations::tools::UPDATE,
+        json!({
+            "tool_id": mini_tool.id,
+            "manager": tools::AGENT_MANAGER,
+            "package": tools::AGENT_PACKAGE,
+            "desired_version": AGENT,
+            "previous": {
+                "desired_version": AGENT,
+                "release": signed_pin,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    mp2_noswap.status = db::Status::Succeeded;
+    mp2_noswap.finished_at = Some(now);
+    mp2_noswap.result = Some(json!({
+        "status": "installed",
+        "outcome": "unchanged",
+        "installed_version": AGENT,
+        "source_sha256": DIGEST,
+        "binary_sha256": DARWIN_BINARY_DIGEST,
+    }));
+    db::finish_operation(&mp2_noswap).await.unwrap();
+    tools::set_intent(
+        mini_tool.id,
+        Some(AGENT),
+        None,
+        Some(&signed_pin),
+        "installed",
+        now,
+    )
+    .await
+    .unwrap();
+    tools::set_installed(mini_tool.id, Some(AGENT), Some(DARWIN_BINARY_DIGEST), now)
+        .await
+        .unwrap();
+    let mut mini_hb = gateway.presence.online_heartbeat(SIGNING_HOST).unwrap();
+    mini_hb.runtime_version = Some(AGENT.into());
+    mini_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
+    mini_hb.install = Some(orbit_proto::InstallRecord {
+        id: mini_p1_install,
+        version: AGENT.into(),
+        previous: TRUSTED_BASELINE_SIGNER_COMMIT.into(),
+        outcome: InstallOutcome::Installed,
+        error: None,
+        error_code: None,
+        at: now,
+    });
+    gateway.presence.test_put(mini_hb, now);
+
+    let action = plan_macos_node_action(
+        &gateway,
+        &tool(SIGNING_HOST).await,
+        AGENT,
+        DIGEST,
+        DARWIN_BINARY_DIGEST,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(action, MacosNodeAction::Halted);
+    assert!(
+        !has_completed_fixed_path_migration(SIGNING_HOST)
+            .await
+            .unwrap()
+    );
+
+    // 4. Terminal failure (`tool.agent_health_check_failed`) on next commit halts without loops.
+    let mut failed_next = operations::record(
+        CANARY_MAC_HOST,
+        operations::tools::UPDATE,
+        json!({
+            "tool_id": nick_tool.id,
+            "manager": tools::AGENT_MANAGER,
+            "package": tools::AGENT_PACKAGE,
+            "desired_version": NEXT,
+            "previous": {
+                "desired_version": AGENT,
+                "release": signed_pin,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    failed_next.status = db::Status::Failed;
+    failed_next.error_code = Some("tool.agent_health_check_failed".into());
+    failed_next.finished_at = Some(Utc::now());
+    db::finish_operation(&failed_next).await.unwrap();
+    let action = plan_macos_node_action(
+        &gateway,
+        &tool(CANARY_MAC_HOST).await,
+        NEXT,
+        DARWIN_NEXT_TARBALL_DIGEST,
+        DARWIN_NEXT_BINARY_DIGEST,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(action, MacosNodeAction::Halted);
 }
