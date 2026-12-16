@@ -210,6 +210,8 @@ pub trait Resources: Send + Sync + 'static {
 
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
+    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
+
     fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
     fn docker_process_control(
@@ -762,6 +764,10 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
         self.resources.instance_destroy(id)
+    }
+
+    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>> {
+        self.resources.instance_wake(id)
     }
 
     fn process<'a>(

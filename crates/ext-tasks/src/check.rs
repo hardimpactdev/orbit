@@ -7,7 +7,7 @@ use orbit_proto::{instance_check::Checked, rpc};
 use serde_json::Value;
 
 use crate::{
-    SLUG, publish, store, tasks,
+    SLUG, publish, store, tasks, wake,
     workflow::{self, PendingCheck},
 };
 
@@ -84,6 +84,8 @@ pub(crate) fn start(
                     "The task has no active Instance.",
                 )
             })?;
+        // The pending check stays recorded while its task instance cannot be woken; `task:start` starts it.
+        wake::ensure_instance(&**host, task, instance).await??;
         let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
         let worker = Arc::clone(host);
         let PendingCheck {

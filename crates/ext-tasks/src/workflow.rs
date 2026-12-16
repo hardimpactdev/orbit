@@ -30,7 +30,7 @@ use crate::{
     receipt::{self, Delivery, Finding, Review, Verdict},
     relay,
     store::{self as tasks_store, Row},
-    tasks,
+    tasks, wake,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -852,8 +852,13 @@ pub(crate) async fn start(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
         Ok(())
     })
     .await?;
+    // Recovery wakes a sleeping task instance first, also when no step is left: that clears `wake_failed`.
+    wake::ensure(&**host, task).await??;
     if let Some(pending) = pending_check(task).await? {
         check::start(host, task, pending).await
+    } else if should_publish(task).await? {
+        // A publication whose wake failed before it started.
+        publish::release(host, task).await
     } else {
         dispatch_with_host(host, task).await
     }
@@ -888,6 +893,8 @@ pub(crate) async fn start_merge_round(
         .await?
         .and_then(|binding| binding.instance_id)
         .ok_or_else(unavailable)?;
+    // A wake that fails records no round, so the base is not marked tried and the next trigger starts it again.
+    wake::ensure_instance(host, task, instance).await??;
     host.prepare_task_merge(instance, round.clone()).await?;
     let instruction = format!(
         concat!(
@@ -1049,6 +1056,14 @@ fn dispatch_inner<'a>(
                     ),
                 )));
             };
+            // The turn stays pending while its task instance cannot be woken; `task:start` sends it once it is.
+            if let Err(error) = wake::ensure(host, task).await? {
+                return Ok(if first_accepted.is_some() {
+                    Ok(first_accepted)
+                } else {
+                    Err(error)
+                });
+            }
             let agent = store::agent(agent_id).await?;
             let work = tasks::find(workflow.work).await?;
             let accepted =
@@ -1503,6 +1518,9 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
         AttentionReason::CheckFailed => (AgentState::Failed, "The Project check failed."),
         AttentionReason::PublishFailed => (AgentState::Failed, "The task publication failed."),
         AttentionReason::StartFailed => (AgentState::Failed, "The task start failed."),
+        AttentionReason::WakeFailed => {
+            (AgentState::Failed, "The task instance could not be woken.")
+        }
     };
     store::state(agent, state).await?;
     tasks_store::flag(task, reason, Some(message), Utc::now()).await?;
@@ -1780,6 +1798,10 @@ enum Recovery {
 
 async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Recovery> {
     let attention = group.attention.as_ref().map(|attention| attention.reason);
+    // A step whose task instance could not be woken waits for `task:start`, which wakes it again.
+    if attention == Some(AttentionReason::WakeFailed) {
+        return Ok(Recovery::None);
+    }
     let (operation, reason, message) = match &workflow.step {
         // A crash between the saved prompt and the Conn request leaves the turn pending forever.
         // A failed request already flags `TurnFailed` and waits for `task:start` (or `task:turn` replay).
@@ -2750,3 +2772,6 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wake_tests;

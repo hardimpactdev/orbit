@@ -1,0 +1,980 @@
+//! Every step that needs the task instance wakes it first (`task/park-and-wake`): the steps run against a fake Host
+//! whose task instance refuses each step while it sleeps, as the Gateway's do.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use futures::future::BoxFuture;
+use laravel::Application;
+use laravel::db::Connection;
+use orbit_extension::{
+    AcceptedTaskTurn, AdmitOperation, CaddyMetricsListener, CaddyMetricsTargets,
+    ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialTarget,
+    DockerProcess, ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess,
+    GitHubRunner, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
+    RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, Secret, StartProcess,
+    TaskPullRequest, Transactions,
+    live::PendingEvent,
+    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback},
+    testing::TestTransactions,
+};
+use orbit_proto::instance_check::{Checked, Commit, MergeRound};
+use uuid::Uuid;
+
+use super::*;
+use crate::{lifecycle, model::SubtaskStatus};
+
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
+const NAME: &str = "task-1-copy";
+const INSTANCE: i64 = 41;
+
+/// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
+#[derive(Default)]
+struct Fake {
+    power: Mutex<&'static str>,
+    /// The error the next wake fails with; `None` wakes the task instance.
+    wake_error: Mutex<Option<String>>,
+    calls: Mutex<Vec<&'static str>>,
+    operations: Mutex<Vec<Run>>,
+}
+
+/// An internal Operation and its job, which runs on its own as the Gateway's do.
+struct Run {
+    facts: OperationFacts,
+    job: Option<tokio::task::JoinHandle<HostResult<()>>>,
+}
+
+impl Fake {
+    fn power(&self) -> String {
+        (*self.power.lock().unwrap()).to_owned()
+    }
+
+    fn awake(&self, code: &'static str) -> HostResult<()> {
+        if *self.power.lock().unwrap() == "awake" {
+            Ok(())
+        } else {
+            Err(Refusal::conflict(code, "The task instance sleeps."))
+        }
+    }
+
+    /// Records a call; answers how often it was made.
+    fn called(&self, step: &'static str) -> usize {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(step);
+        calls.iter().filter(|call| **call == step).count()
+    }
+
+    /// The steps in the order they were called.
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn find(&self, id: Uuid) -> Option<OperationFacts> {
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|run| run.facts.id == id)
+            .map(|run| run.facts.clone())
+    }
+
+    /// Waits for Operation `id`'s job to end and records its outcome.
+    async fn settle(&self, id: Uuid) -> Option<OperationFacts> {
+        let job = self
+            .operations
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|run| run.facts.id == id)?
+            .job
+            .take();
+        if let Some(job) = job {
+            let result = job.await.unwrap();
+            let mut runs = self.operations.lock().unwrap();
+            let run = runs.iter_mut().find(|run| run.facts.id == id)?;
+            run.facts.status = if result.is_ok() {
+                OperationStatus::Succeeded
+            } else {
+                OperationStatus::Failed
+            };
+            run.facts.error = result.err().map(|error| error.message);
+        }
+        self.find(id)
+    }
+
+    fn host(self: &Arc<Self>) -> Arc<dyn Host> {
+        let fake: Arc<Self> = Arc::clone(self);
+        fake
+    }
+}
+
+impl Transactions for Fake {
+    fn transaction<'a>(
+        &'a self,
+        work: BoxFuture<'a, laravel::Result<()>>,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        TestTransactions.transaction(work)
+    }
+}
+
+#[expect(
+    unused_variables,
+    reason = "the steps a task does not take keep the trait's parameter names"
+)]
+impl Host for Fake {
+    fn database(&self) -> HostResult<Connection> {
+        unreachable!("database")
+    }
+
+    fn nats(&self) -> HostResult<async_nats::Client> {
+        unreachable!("nats")
+    }
+
+    fn node_http_address(&self) -> Option<std::net::SocketAddr> {
+        unreachable!("node_http_address")
+    }
+
+    fn wireguard_caller(
+        &self,
+        address: std::net::IpAddr,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::Caller>>> {
+        unreachable!("wireguard_caller")
+    }
+
+    fn gateway_access<'a>(
+        &'a self,
+        caller: &'a orbit_extension::Caller,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        unreachable!("gateway_access")
+    }
+
+    fn private_route_tls<'a>(
+        &'a self,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<PrivateRouteTls>> {
+        unreachable!("private_route_tls")
+    }
+
+    fn refresh_routes<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("refresh_routes")
+    }
+
+    fn subject_prefix(&self) -> &str {
+        unreachable!("subject_prefix")
+    }
+
+    fn name_prefix(&self) -> &str {
+        unreachable!("name_prefix")
+    }
+
+    fn domain_suffix(&self) -> &str {
+        unreachable!("domain_suffix")
+    }
+
+    fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
+        unreachable!("node")
+    }
+
+    fn conn_environment_access<'a>(
+        &'a self,
+        environment: &'a str,
+        consumer: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<ConnEnvironmentAccess>> {
+        unreachable!("conn_environment_access")
+    }
+
+    fn database_connection<'a>(
+        &'a self,
+        slug: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<DatabaseConnection>>> {
+        unreachable!("database_connection")
+    }
+
+    fn database_credentials(&self) -> BoxFuture<'_, HostResult<Vec<DatabaseCredential>>> {
+        unreachable!("database_credentials")
+    }
+
+    fn database_credential<'a>(
+        &'a self,
+        target: &'a DatabaseCredentialTarget,
+    ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>> {
+        unreachable!("database_credential")
+    }
+
+    fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>> {
+        unreachable!("project")
+    }
+
+    fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
+        unreachable!("project_by_id")
+    }
+
+    fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
+        unreachable!("github_queue_access")
+    }
+
+    fn github_contents_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>> {
+        unreachable!("github_contents_access")
+    }
+
+    fn github_runner_registration<'a>(
+        &'a self,
+        repository: &'a str,
+    ) -> BoxFuture<'a, HostResult<Secret>> {
+        unreachable!("github_runner_registration")
+    }
+
+    fn github_runner<'a>(
+        &'a self,
+        repository: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<GitHubRunner>>> {
+        unreachable!("github_runner")
+    }
+
+    fn github_runner_remove<'a>(
+        &'a self,
+        repository: &'a str,
+        id: i64,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("github_runner_remove")
+    }
+
+    fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+        let power = self.power();
+        Box::pin(async move {
+            Ok(Some(InstanceFacts {
+                id,
+                project_id: 1,
+                node: "dev".into(),
+                name: NAME.into(),
+                branch: Some(NAME.into()),
+                domain: None,
+                production: false,
+                restricted: true,
+                status: "active".into(),
+                power,
+            }))
+        })
+    }
+
+    fn instance_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
+        unreachable!("instance_dependencies")
+    }
+
+    fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
+        unreachable!("task_environment")
+    }
+
+    fn task_turn(
+        &self,
+        call: orbit_proto::rpc::TaskTurn,
+    ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>> {
+        Box::pin(async move {
+            self.awake("conn.instance_unavailable")?;
+            let turn = self.called("task_turn");
+            Ok(AcceptedTaskTurn {
+                environment_id: "env".into(),
+                thread_id: format!("thread-{}", call.request_id),
+                run_id: format!("run-{turn}"),
+            })
+        })
+    }
+
+    fn instance_check(
+        &self,
+        _instance: i64,
+        _candidate: Commit,
+        _command: Option<String>,
+        _merge_round: Option<MergeRound>,
+    ) -> BoxFuture<'_, HostResult<Checked>> {
+        Box::pin(async move {
+            self.awake("instance.check_unavailable")?;
+            self.called("instance_check");
+            Ok(Checked {
+                exit_code: 0,
+                output: String::new(),
+            })
+        })
+    }
+
+    fn prepare_task_merge(
+        &self,
+        _instance: i64,
+        _round: MergeRound,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.awake("tasks.instance_unavailable")?;
+            self.called("prepare_task_merge");
+            Ok(())
+        })
+    }
+
+    fn task_metrics<'a>(
+        &'a self,
+        _environment_id: &'a str,
+        _call: orbit_proto::rpc::TaskMetrics,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>> {
+        Box::pin(async move {
+            Err(Refusal::conflict(
+                "conn.instance_unavailable",
+                "No metrics.",
+            ))
+        })
+    }
+
+    fn export_task_branch(
+        &self,
+        _instance: i64,
+        _commit: Commit,
+    ) -> BoxFuture<'_, HostResult<Vec<u8>>> {
+        Box::pin(async move {
+            self.awake("tasks.instance_unavailable")?;
+            self.called("export_task_branch");
+            Ok(Vec::new())
+        })
+    }
+
+    fn push_task_branch(
+        &self,
+        _instance: i64,
+        _commit: Commit,
+        _bundle: Vec<u8>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.called("push_task_branch");
+            Ok(())
+        })
+    }
+
+    fn ready_task_pull_request(
+        &self,
+        _instance: i64,
+        review: ReviewedPullRequest,
+    ) -> BoxFuture<'_, HostResult<TaskPullRequest>> {
+        Box::pin(async move {
+            self.called("ready_task_pull_request");
+            Ok(TaskPullRequest {
+                number: 7,
+                url: "https://github.com/acme/shop/pull/7".into(),
+                commit: review.commit,
+            })
+        })
+    }
+
+    fn restricted_instance<'a>(
+        &'a self,
+        project: i64,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<i64>>> {
+        unreachable!("restricted_instance")
+    }
+
+    fn instance_clone(
+        &self,
+        clone: RestrictedClone,
+    ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
+        unreachable!("instance_clone")
+    }
+
+    fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        unreachable!("instance_destroy")
+    }
+
+    fn instance_wake(&self, _id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.called("instance_wake");
+            if let Some(error) = self.wake_error.lock().unwrap().clone() {
+                return Err(Refusal::new(503, "instance.wake_failed", error));
+            }
+            *self.power.lock().unwrap() = "awake";
+            Ok(())
+        })
+    }
+
+    fn process<'a>(
+        &'a self,
+        node: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<ProcessFacts>>> {
+        unreachable!("process")
+    }
+
+    fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("process_create")
+    }
+
+    fn docker_process_control(
+        &self,
+        id: i64,
+        target: StartProcess,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("docker_process_control")
+    }
+
+    fn process_update_image(
+        &self,
+        id: i64,
+        image: String,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("process_update_image")
+    }
+
+    fn process_reconcile_docker(
+        &self,
+        id: i64,
+        process: DockerProcess,
+    ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        unreachable!("process_reconcile_docker")
+    }
+
+    fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("process_destroy")
+    }
+
+    fn docker_process_state<'a>(
+        &'a self,
+        process: &'a ProcessFacts,
+    ) -> BoxFuture<'a, HostResult<Option<String>>> {
+        unreachable!("docker_process_state")
+    }
+
+    fn metrics_exporter_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: ExporterConverge,
+    ) -> BoxFuture<'a, HostResult<ExporterConverged>> {
+        unreachable!("metrics_exporter_converge")
+    }
+
+    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("metrics_exporter_remove")
+    }
+
+    fn metrics_caddy_configure<'a>(
+        &'a self,
+        node: &'a str,
+        listener: Option<CaddyMetricsListener>,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        unreachable!("metrics_caddy_configure")
+    }
+
+    fn metrics_caddy_targets<'a>(
+        &'a self,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>> {
+        unreachable!("metrics_caddy_targets")
+    }
+
+    fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
+        unreachable!("web_instances")
+    }
+
+    fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>> {
+        unreachable!("route")
+    }
+
+    fn instance_public_proxies(&self, instance: i64) -> BoxFuture<'_, HostResult<Vec<RouteFacts>>> {
+        unreachable!("instance_public_proxies")
+    }
+
+    fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
+        unreachable!("route_create")
+    }
+
+    fn route_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("route_destroy")
+    }
+
+    fn operation(&self, id: Uuid) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        Box::pin(async move { Ok(self.find(id)) })
+    }
+
+    fn start_operation_with_output(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        unreachable!("start_operation_with_output")
+    }
+
+    fn start_admitted_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        admit: AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        unreachable!("start_admitted_operation")
+    }
+
+    fn accepted_operation(
+        &self,
+        id: Uuid,
+    ) -> BoxFuture<'_, HostResult<Option<axum::response::Response>>> {
+        unreachable!("accepted_operation")
+    }
+
+    fn start_internal_operation(
+        &self,
+        kind: &'static str,
+        _lock: HostLock,
+        job: BoxFuture<'static, HostResult<()>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            let facts = OperationFacts {
+                id: Uuid::new_v4(),
+                kind: kind.into(),
+                node: "dev".into(),
+                status: OperationStatus::Running,
+                error: None,
+                error_code: None,
+            };
+            self.operations.lock().unwrap().push(Run {
+                facts: facts.clone(),
+                job: Some(laravel::task::spawn(job)),
+            });
+            Ok(facts)
+        })
+    }
+
+    fn commit_project_operation<'a>(
+        &'a self,
+        kind: &'static str,
+        project: i64,
+        commit: BoxFuture<'a, HostResult<bool>>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("commit_project_operation")
+    }
+
+    fn cancel_operation(&self, id: Uuid) {
+        unreachable!("cancel_operation")
+    }
+
+    fn wait_operation(
+        &self,
+        id: Uuid,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            self.settle(id)
+                .await
+                .ok_or_else(|| Refusal::new(404, "not_found", "No such Operation."))
+        })
+    }
+
+    fn try_lock(&self, _extension: &'static str, _key: &str) -> HostResult<HostLock> {
+        Ok(HostLock::new(()))
+    }
+
+    fn lock<'a>(
+        &'a self,
+        _extension: &'static str,
+        _key: &str,
+    ) -> BoxFuture<'a, HostResult<HostLock>> {
+        Box::pin(async { Ok(HostLock::new(())) })
+    }
+
+    fn extension_enabled<'a>(&'a self, _slug: &'a str) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn enabled_dependents<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>> {
+        unreachable!("enabled_dependents")
+    }
+
+    fn publish_live(&self, _event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it.
+fn app() -> Application {
+    crate::tests::app_with(|services| {
+        services.singleton(|_| async { Ok(Fake::default()) });
+        services.singleton_as(|app| async move {
+            let fake: Arc<Fake> = app.resolve::<Fake>().await?;
+            let host: Arc<dyn Host> = fake;
+            Ok(host)
+        });
+    })
+}
+
+/// The test's Fake, its task instance `power`.
+async fn fake(power: &'static str) -> Arc<Fake> {
+    let fake = laravel::container::resolve::<Fake>().await.unwrap();
+    *fake.power.lock().unwrap() = power;
+    fake.into()
+}
+
+fn commit(text: &str) -> Commit {
+    Commit::parse(text).unwrap()
+}
+
+/// A top-level task with its task instance and a Project in `pr_when_done` mode.
+async fn task_with_instance() -> Row {
+    tasks_store::sql(
+        "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent: None,
+            title: "Work",
+            brief: "Fix checkout",
+            status: "running",
+            deliverables: None,
+            issue: None,
+            pr_mode: Some(publish::Mode::PrWhenDone),
+            runner: None,
+            mode: None,
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tasks_store::reserve_instance(id, NAME).await.unwrap();
+    tasks_store::provisioned(id, INSTANCE, Utc::now())
+        .await
+        .unwrap();
+    tasks::find(id).await.unwrap()
+}
+
+/// `group` approved `HEAD` and published it: it waits for review on its open pull request.
+async fn published(group: &Row) {
+    let mut workflow = queue(
+        group,
+        group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    workflow.step = Step::Approved(commit(HEAD));
+    store::save(group.id, &workflow).await.unwrap();
+    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(
+        json!({"number": 7, "url": "https://github.com/acme/shop/pull/7", "commit": HEAD})
+            .to_string(),
+    )
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+fn feedback() -> GitHubFeedback {
+    GitHubFeedback {
+        repository: "acme/shop".into(),
+        source: FeedbackSource::Review(5),
+        reviewer: 9,
+        url: "https://github.com/acme/shop/pull/7#review-5".into(),
+        body: "Handle an empty cart.".into(),
+        location: None,
+        commit: Some(commit(HEAD)),
+    }
+}
+
+/// Records trusted feedback on `group`'s pull request and dispatches its fix-up round, as Factory does.
+async fn feedback_round(host: &Arc<dyn Host>, group: &Row) {
+    assert_eq!(
+        record_feedback(group.id, feedback()).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    dispatch_feedback(&**host, group.id).await.unwrap();
+}
+
+fn attention(task: &Row) -> Option<AttentionReason> {
+    task.attention.as_ref().map(|attention| attention.reason)
+}
+
+async fn fixup_status(task: i64) -> String {
+    tasks_store::subtasks(task)
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .status
+        .clone()
+}
+
+fn turn_accepted(workflow: &Workflow) -> bool {
+    matches!(
+        &workflow.step,
+        Step::Agent(ActiveAgent {
+            turn: Turn::Accepted { .. },
+            ..
+        })
+    )
+}
+
+fn turn_pending(workflow: &Workflow) -> bool {
+    matches!(
+        &workflow.step,
+        Step::Agent(ActiveAgent {
+            turn: Turn::Pending { .. },
+            ..
+        })
+    )
+}
+
+#[laravel::test(app = app)]
+async fn github_feedback_wakes_the_sleeping_task_instance_then_sends_the_round(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    feedback_round(&fake.host(), &group).await;
+
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), None);
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn an_awake_task_instance_gets_no_wake(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    feedback_round(&fake.host(), &group).await;
+
+    assert_eq!(fake.calls(), ["task_turn"]);
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_it(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    *fake.wake_error.lock().unwrap() = Some("instance.container_start_failed".into());
+    let host = fake.host();
+    feedback_round(&host, &group).await;
+
+    // No turn reached the sleeping task instance, and the task says why.
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::WakeFailed));
+    let message = task.attention.unwrap().message.unwrap();
+    assert!(
+        message.contains("instance.container_start_failed"),
+        "{message}"
+    );
+    assert!(message.contains("task:start"), "{message}");
+    // The round is kept for the retry: its fix-up subtask stays open and its turn is still to be sent.
+    assert_eq!(
+        fixup_status(group.id).await,
+        SubtaskStatus::Running.as_str()
+    );
+    assert!(feedback::pending(group.id).await.unwrap());
+    assert!(turn_pending(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    let task = tasks::find(group.id).await.unwrap();
+    lifecycle::check_start(&task, Some(INSTANCE)).unwrap();
+    // A Gateway restart leaves the round to task:start instead of waking on its own.
+    assert_eq!(
+        recovery(
+            group.id,
+            &store::workflow(group.id).await.unwrap().unwrap(),
+            &task
+        )
+        .await
+        .unwrap(),
+        Recovery::None
+    );
+
+    // task:start wakes the task instance and sends the kept round.
+    *fake.wake_error.lock().unwrap() = None;
+    start(&host, group.id).await.unwrap();
+    assert_eq!(
+        fake.calls(),
+        ["instance_wake", "instance_wake", "task_turn"]
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn task_start_recovery_wakes_before_it_resends_the_turn(_app: Application) {
+    let group = task_with_instance().await;
+    let workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("asleep").await;
+    start(&fake.host(), group.id).await.unwrap();
+
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn the_project_check_wakes_first(_app: Application) {
+    let group = task_with_instance().await;
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    workflow.step = Step::Checking {
+        handoff: 1,
+        commit: commit(HEAD),
+        operation: None,
+    };
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    check::start(
+        &host,
+        group.id,
+        pending_check(group.id).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
+    let check = pending_check(group.id).await.unwrap().unwrap();
+    fake.settle(check.operation.unwrap()).await.unwrap();
+
+    assert_eq!(fake.calls(), ["instance_wake", "instance_check"]);
+}
+
+#[laravel::test(app = app)]
+async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    start_merge_round(
+        &*fake.host(),
+        group.id,
+        MergeRound {
+            head: commit(HEAD),
+            base: commit(BASE),
+            base_branch: "main".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        fake.calls(),
+        ["instance_wake", "prepare_task_merge", "task_turn"]
+    );
+}
+
+#[laravel::test(app = app)]
+async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Application) {
+    let group = task_with_instance().await;
+    // A fix-up round's new commit was approved; its publication's wake failed before the release started.
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the reviewer")
+    };
+    let review: Review = serde_json::from_value(json!({
+        "verdict": "approved",
+        "commit": HEAD,
+        "blocking_findings": [],
+        "title": "Fix checkout",
+        "body": "Describe what changed.",
+    }))
+    .unwrap();
+    store::handoff(
+        group.id,
+        group.id,
+        active.id,
+        "run-1",
+        Receipt::Review(&review),
+    )
+    .await
+    .unwrap();
+    workflow.feedback_base = Some(commit(BASE));
+    workflow.step = Step::Approved(commit(HEAD));
+    store::save(group.id, &workflow).await.unwrap();
+    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::WakeFailed,
+        Some("The wake failed."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(
+        tasks::status_of(&task).unwrap(),
+        TaskStatus::WaitingForReview
+    );
+    lifecycle::check_start(&task, Some(INSTANCE)).unwrap();
+
+    let fake = fake("asleep").await;
+    start(&fake.host(), group.id).await.unwrap();
+
+    assert_eq!(
+        fake.calls(),
+        [
+            "instance_wake",
+            "export_task_branch",
+            "push_task_branch",
+            "ready_task_pull_request"
+        ]
+    );
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}

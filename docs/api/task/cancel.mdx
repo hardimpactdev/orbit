@@ -20,7 +20,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/cancel"
 - **Pull request**: Before it tears anything down, the Operation withdraws the task's open pull request from GitHub's merge queue and closes it through the Gateway's GitHub App, so no pull request outlives its task. When GitHub refuses or cannot be reached, the Operation fails with `github.unavailable` and nothing is torn down.
 - **Teardown**: The Operation cancels a running Project check, destroys the task's Instance (core's destroy removes the task's model guard with it, and the agents stop with the Instance), then in one step marks the task `cancelled`, cancels every subtask that has not ended, and removes the reservation, any `start_waiting`, the macOS queue entry and the VM slot. A waiting or queued start never resumes. A freed slot wakes the host's queue (see [`task:start`](/api/task/start)).
 - **Retry**: When the Instance cannot be destroyed, the Operation fails and the task keeps its status and its slot. Repeat `task:cancel` to retry. On a cancelled task it finds nothing left and succeeds.
-- **Closed pull request**: A pull request that closes without merging cancels its task the same way (see [task lifecycle](/concepts/tasks#the-instance-lives-until-the-pull-request-merges)).
+- **Closed pull request**: A pull request that closes without merging cancels its task the same way (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)).
 - **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-cancel` when `tasks` is enabled.
 

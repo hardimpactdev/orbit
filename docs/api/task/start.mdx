@@ -15,7 +15,8 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
-- **Startable tasks**: A top-level task that is `todo`, `running` or `reviewing` with its Instance, or `waiting_for_review` and flagged `needs_attention` with reason `publish_failed`. Any other task is refused with `409 tasks.not_ready`.
+- **Startable tasks**: A top-level task that is `todo`, `running` or `reviewing` with its Instance, or `waiting_for_review` and flagged `needs_attention` with reason `publish_failed` or `wake_failed`. Any other task is refused with `409 tasks.not_ready`.
+- **Waking a sleeping task instance**: A start that resumes work on a task instance that sleeps wakes it first and waits until the wake succeeded and its Conn Server answers, also when another Operation holds the task instance. It then resumes the step that waited: a pending Project check, a publication that has not started, or a queued agent turn. A wake that fails keeps the task flagged `wake_failed` with the wake's error, sends nothing to the task instance, and fails the Operation with `tasks.instance_wake_failed`. See [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges).
 - **Asynchronous**: Returns `202 Accepted` with a running `tasks.provision` Operation. On success its result names `task_id` and `instance_id`.
 - **Retrying a publication**: On a `waiting_for_review` task flagged `publish_failed`, `task:start` publishes the approved commit again instead of starting the task: it exports the commit from the task's Instance, pushes it through the Gateway's GitHub App, and opens or updates the pull request (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`). Success records the pull request and clears the flag. A publication that fails again keeps the flag, and the Operation fails with `tasks.publish_failed`. See [task lifecycle](/concepts/tasks#while-the-pull-request-is-open).
 - **One copy per task**: The first start reserves the task's Instance name. Every later start, automatic resume and retry reuses it, so a task and all its subtasks share one copy of the Project's default.
@@ -38,5 +39,5 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |
-| `409` | `tasks.not_ready` | The task is not startable, and is not a `waiting_for_review` task flagged `publish_failed`. |
+| `409` | `tasks.not_ready` | The task is not startable, and is not a `waiting_for_review` task flagged `publish_failed` or `wake_failed`. |
 | `422` | `validation.failed` | Invalid request. |

@@ -1990,3 +1990,67 @@ async fn mixed_version_old_agent_without_automatic_sleep_indicator_never_receive
         "older agent must never receive automatic INSTANCE_SLEEP"
     );
 }
+
+#[laravel::test(app = sleeping_lifecycle_app)]
+async fn a_task_wake_waits_for_the_operation_that_holds_the_instance_and_for_conn(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
+    let wakes = || {
+        agent
+            .runs()
+            .into_iter()
+            .filter(|run| run.kind == action::INSTANCE_WAKE)
+            .collect::<Vec<_>>()
+    };
+
+    // An awake Instance needs no wake.
+    super::wake_for_task(&s, id).await.unwrap();
+    assert!(wakes().is_empty());
+
+    // A deploy holds the sleeping Instance: the task step's wake waits for it instead of refusing.
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let deploy = uuid::Uuid::new_v4();
+    s.locks.hold(
+        deploy,
+        operations::instances::DEPLOY,
+        &[operations::instances::instance_key(id)],
+    );
+    let waiting = {
+        let s = s.clone();
+        laravel::task::spawn(async move { super::wake_for_task(&s, id).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished());
+    assert!(wakes().is_empty());
+
+    // Once the deploy ends, the wake runs and also waits for the Conn Server.
+    s.locks.release(deploy);
+    waiting.await.unwrap().unwrap();
+    let sent = wakes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].params["conn"], true);
+    assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_task_wake_that_fails_answers_the_wakes_error(app: Application) {
+    let s = state(&app).await;
+    // The node is offline, so the wake fails.
+    dev_node("dev", "10.9.0.5", false).await;
+    let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let error = super::wake_for_task(&s, id).await.unwrap_err();
+    assert_eq!(error.code, "instance.wake_failed");
+    assert_eq!(idb::get(id).await.unwrap().unwrap().power, "asleep");
+}

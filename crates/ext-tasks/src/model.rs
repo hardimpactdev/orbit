@@ -106,6 +106,7 @@ words!(pub AttentionReason {
     CheckFailed = "check_failed",
     PublishFailed = "publish_failed",
     StartFailed = "start_failed",
+    WakeFailed = "wake_failed",
 });
 
 words!(pub AgentScope {
@@ -164,6 +165,8 @@ pub enum AttentionReason {
     PublishFailed,
     /// A start that waited for the Project's default failed for another reason when it resumed.
     StartFailed,
+    /// The task instance slept and could not be woken for the step that needed it; the step waits for `task:start`.
+    WakeFailed,
 }
 
 /// How a task executes: automated check/review/publish, or interactive user-directed edits with explicit finish.
