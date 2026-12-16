@@ -256,8 +256,41 @@ struct Workflow {
     /// stays after the round's approval until the task ends or another round replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     correction: Option<CorrectionRound>,
+    /// The review round guard of the current piece of work.
+    #[serde(default, skip_serializing_if = "ReviewRounds::is_unset")]
+    review: ReviewRounds,
     step: Step,
 }
+
+/// The review rounds of one piece of work: the current subtask, or the task itself when it has none. A new piece of
+/// work starts from the default, and an approval resets it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReviewRounds {
+    /// The `changes_requested` verdicts applied to this piece of work, at most [`REVIEW_LIMIT`].
+    #[serde(default)]
+    count: u8,
+    /// The commit the reviewer last requested changes on. A delivery that names it again is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected: Option<Commit>,
+    /// The implementer turn queued after the limit waits for `task:start`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
+}
+
+impl ReviewRounds {
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The `changes_requested` verdict on one piece of work that stops the task instead of queuing the implementer.
+const REVIEW_LIMIT: u8 = 3;
+
+/// The refusal of a delivery that names the commit the reviewer last requested changes on.
+pub(crate) const NOTHING_CHANGED: &str =
+    "Nothing changed since the review. Deliver a new commit that addresses the findings.";
+
+const REVIEW_LIMIT_MESSAGE: &str = "The reviewer requested changes three times on this work.";
 
 /// The correction round a workflow runs, as recorded at admission. The feedback stays in `task_corrections`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -712,6 +745,7 @@ async fn queue(
         interactive: None,
         review_approval_id: None,
         correction: None,
+        review: ReviewRounds::default(),
         step,
     })
 }
@@ -767,6 +801,10 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                     "tasks.dispatch_unacknowledged",
                     "The previous interactive follow-up turn was not acknowledged by Conn. Replay task:turn with its request_id and prompt to reconcile it.",
                 ));
+            }
+            if resume_review_guard(task, &group, &mut workflow).await? {
+                store::save(task, &workflow).await?;
+                return Ok(true);
             }
             // A terminal turn ended in Conn: it failed, or it ended twice without a receipt.
             let retry = group
@@ -841,6 +879,75 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
             Ok(false)
         }
     }
+}
+
+/// What `task:start` does on a task the review round guard stopped. After `review_limit` it releases the held
+/// implementer turn for one more round, the count kept at the limit. After a `check_failed` that ended on the
+/// unchanged candidate refusal it queues one new implementer turn with the refusal and the last findings, instead of
+/// checking the same commit again. Returns whether it changed the workflow.
+async fn resume_review_guard(task: i64, group: &Row, workflow: &mut Workflow) -> HostResult<bool> {
+    if workflow.review.held {
+        workflow.review.held = false;
+        if let Step::Agent(active) = &mut workflow.step {
+            // A correction round's held turn also carries the correction's feedback.
+            if let Some(round) = &workflow.correction
+                && let Turn::Pending {
+                    prompt: Some(prompt),
+                    ..
+                } = &mut active.turn
+            {
+                let _ = write!(
+                    prompt,
+                    "\n\n{}",
+                    crate::correction::context(task, round).await?
+                );
+            }
+            store::state(active.id, AgentState::Working).await?;
+        }
+        return Ok(true);
+    }
+    let check_failed = group
+        .attention
+        .as_ref()
+        .is_some_and(|attention| attention.reason == AttentionReason::CheckFailed);
+    let Step::Checking { commit, .. } = &workflow.step else {
+        return Ok(false);
+    };
+    if !check_failed || workflow.review.rejected.as_ref() != Some(commit) {
+        return Ok(false);
+    }
+    let work = tasks::find(workflow.work).await?;
+    let prompt = refusal_prompt(task, workflow.work, commit).await?;
+    let mut next = queue(
+        group,
+        &work,
+        workflow.orchestration,
+        Role::Implementer,
+        None,
+        &prompt,
+    )
+    .await?;
+    next.merge_round = workflow.merge_round.take();
+    next.feedback_base = workflow.feedback_base.take();
+    next.interactive = workflow.interactive.take();
+    next.correction = workflow.correction.take();
+    next.review = std::mem::take(&mut workflow.review);
+    *workflow = next;
+    Ok(true)
+}
+
+/// The implementer prompt after the unchanged candidate refusal: the refusal and the reviewer's last findings.
+async fn refusal_prompt(task: i64, work: i64, rejected: &Commit) -> HostResult<String> {
+    let review = store::review(task, work, rejected).await?;
+    let findings = match &review.verdict {
+        Verdict::ChangesRequested { blocking_findings } => blocking_findings.as_slice(),
+        Verdict::Approved { .. } => &[],
+    };
+    Ok(format!(
+        "{NOTHING_CHANGED} The reviewer requested changes on {}.\n\n{}",
+        rejected.as_str(),
+        findings_prompt(rejected, findings)
+    ))
 }
 
 pub(crate) async fn start(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
@@ -1032,6 +1139,10 @@ fn dispatch_inner<'a>(
             let Step::Agent(active) = &workflow.step else {
                 return Ok(Ok(first_accepted));
             };
+            // A turn the review round limit holds waits for `task:start`.
+            if workflow.review.held {
+                return Ok(Ok(first_accepted));
+            }
             let Turn::Pending {
                 request_id, prompt, ..
             } = &active.turn
@@ -1472,7 +1583,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             )
             .await?;
             finish_turn(task, active.id).await?;
-            apply_review(task, &mut workflow, receipt).await?;
+            Box::pin(apply_review(task, &mut workflow, receipt)).await?;
         }
     }
     if let Step::Agent(ActiveAgent {
@@ -1503,6 +1614,7 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
         AttentionReason::CheckFailed => (AgentState::Failed, "The Project check failed."),
         AttentionReason::PublishFailed => (AgentState::Failed, "The task publication failed."),
         AttentionReason::StartFailed => (AgentState::Failed, "The task start failed."),
+        AttentionReason::ReviewLimit => (AgentState::Idle, REVIEW_LIMIT_MESSAGE),
     };
     store::state(agent, state).await?;
     tasks_store::flag(task, reason, Some(message), Utc::now()).await?;
@@ -1515,22 +1627,28 @@ async fn finish_turn(task: i64, agent: i64) -> HostResult<()> {
     Ok(())
 }
 
-fn findings_prompt(commit: &Commit, findings: &[Finding]) -> String {
-    let mut prompt = format!(
-        "Address the reviewer agent's blocking findings for {}:\n",
-        commit.as_str()
-    );
+fn findings_list(findings: &[Finding]) -> String {
+    let mut list = String::new();
     for finding in findings {
         let _ = writeln!(
-            prompt,
+            list,
             "- [{}] {}",
             finding.category.as_str(),
             finding.description
         );
     }
-    prompt
+    list
 }
 
+fn findings_prompt(commit: &Commit, findings: &[Finding]) -> String {
+    format!(
+        "Address the reviewer agent's blocking findings for {}:\n{}",
+        commit.as_str(),
+        findings_list(findings)
+    )
+}
+
+/// Applies a verdict Tasks accepted: once per review receipt, as the reviewer's step ends.
 async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> HostResult<()> {
     let group = tasks::find(task).await?;
     match receipt.verdict {
@@ -1550,9 +1668,30 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             next.feedback_base = workflow.feedback_base.take();
             next.interactive = workflow.interactive.take();
             next.correction = workflow.correction.take();
+            // The same piece of work: count the round, and hold the next turn at the limit.
+            let mut review = std::mem::take(&mut workflow.review);
+            review.count = review.count.saturating_add(1).min(REVIEW_LIMIT);
+            review.rejected = Some(receipt.commit.clone());
+            review.held = review.count >= REVIEW_LIMIT;
+            if review.held {
+                let message = format!(
+                    "{REVIEW_LIMIT_MESSAGE} Last findings on {}:\n{}Use task:start to send them to the implementer for one more round.",
+                    receipt.commit.as_str(),
+                    findings_list(&blocking_findings),
+                );
+                tasks_store::flag(
+                    task,
+                    AttentionReason::ReviewLimit,
+                    Some(&message),
+                    Utc::now(),
+                )
+                .await?;
+            }
+            next.review = review;
             *workflow = next;
         }
         Verdict::Approved { .. } => {
+            workflow.review = ReviewRounds::default();
             if workflow.work != group.id {
                 store::progress(workflow.work, workflow.work, TaskStatus::Completed).await?;
             }
@@ -1717,6 +1856,8 @@ pub(crate) struct PendingCheck {
     pub feedback_base: Option<Commit>,
     /// The prior approved candidate a correction round must change.
     pub correction_base: Option<Commit>,
+    /// The commit the reviewer last requested changes on in this piece of work.
+    pub rejected: Option<Commit>,
 }
 
 pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>> {
@@ -1731,6 +1872,7 @@ pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>>
             merge_round,
             feedback_base,
             correction,
+            review,
             ..
         }) => Some(PendingCheck {
             handoff_id: handoff,
@@ -1739,6 +1881,7 @@ pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>>
             merge_round,
             feedback_base,
             correction_base: correction.map(|round| round.prior_candidate),
+            rejected: review.rejected,
         }),
         _ => None,
     })
@@ -1781,6 +1924,18 @@ enum Recovery {
 async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Recovery> {
     let attention = group.attention.as_ref().map(|attention| attention.reason);
     let (operation, reason, message) = match &workflow.step {
+        // A turn the review round limit holds waits for `task:start`, also after a restart.
+        Step::Agent(_) if workflow.review.held => {
+            return Ok(if attention == Some(AttentionReason::ReviewLimit) {
+                Recovery::None
+            } else {
+                Recovery::Flag {
+                    operation: None,
+                    reason: AttentionReason::ReviewLimit,
+                    message: REVIEW_LIMIT_MESSAGE,
+                }
+            });
+        }
         // A crash between the saved prompt and the Conn request leaves the turn pending forever.
         // A failed request already flags `TurnFailed` and waits for `task:start` (or `task:turn` replay).
         Step::Agent(ActiveAgent {
@@ -1900,41 +2055,82 @@ pub(crate) async fn check_finished(
         ));
     }
     let failure = tasks::transaction(async {
-        let workflow = checking(task, handoff, &commit).await?;
-        let failure = match result {
-            Ok(Checked { exit_code: 0, .. }) => {
-                checked_delivery(task, workflow, commit).await?;
-                None
-            }
-            Ok(checked) => {
-                let message = format!("The Project check on {} exited with code {}.", commit.as_str(), checked.exit_code);
-                // ADR 0223 gives the implementer three consecutive repair attempts per subtask.
-                if workflow.check_failures < 3 {
-                    let group = tasks::find(task).await?;
-                    let work = tasks::find(workflow.work).await?;
-                    let prompt = format!("{message}\n\nCheck output (tail):\n{}\n\nFix the failure and send a new delivery receipt.", checked.output);
-                    let mut next = queue(&group, &work, workflow.orchestration, Role::Implementer, None, &prompt).await?;
-                    next.check_failures = workflow.check_failures + 1;
-                    next.merge_round = workflow.merge_round;
-                    next.feedback_base = workflow.feedback_base;
-                    next.interactive = workflow.interactive;
-                    next.correction = workflow.correction;
-                    store::save(task, &next).await?;
-                } else {
-                    check_attention(task, &message).await?;
-                }
-                Some(Refusal::conflict("tasks.check_failed", message))
-            }
-            Err(error) => {
-                check_attention(task, &error.message).await?;
-                Some(error)
-            }
-        };
-        changed(task).await
-            .map(|()| failure)
-    }).await?;
+        let failure = Box::pin(settle_check(task, handoff, commit, result)).await?;
+        changed(task).await.map(|()| failure)
+    })
+    .await?;
     dispatch_with_host(host, task).await?;
     failure.map_or(Ok(()), Err)
+}
+
+/// Records the check's result on the task, with the task lock and inside the caller's transaction: the reviewer's
+/// turn, a repair turn, or `check_failed`. Returns the check's failure.
+async fn settle_check(
+    task: i64,
+    handoff: i64,
+    commit: Commit,
+    result: HostResult<Checked>,
+) -> HostResult<Option<Refusal>> {
+    let workflow = checking(task, handoff, &commit).await?;
+    let failure = match result {
+        Ok(Checked { exit_code: 0, .. }) => {
+            checked_delivery(task, workflow, commit).await?;
+            None
+        }
+        Ok(checked) => {
+            // The delivery named the commit the reviewer last rejected: the check was refused, not run.
+            let unchanged = workflow.review.rejected.as_ref() == Some(&commit);
+            let message = if unchanged {
+                format!(
+                    "{NOTHING_CHANGED} The delivery named {} again.",
+                    commit.as_str()
+                )
+            } else {
+                format!(
+                    "The Project check on {} exited with code {}.",
+                    commit.as_str(),
+                    checked.exit_code
+                )
+            };
+            // ADR 0223 gives the implementer three consecutive repair attempts per subtask.
+            if workflow.check_failures < 3 {
+                let group = tasks::find(task).await?;
+                let work = tasks::find(workflow.work).await?;
+                let prompt = if unchanged {
+                    refusal_prompt(task, workflow.work, &commit).await?
+                } else {
+                    format!(
+                        "{message}\n\nCheck output (tail):\n{}\n\nFix the failure and send a new delivery receipt.",
+                        checked.output
+                    )
+                };
+                let mut next = queue(
+                    &group,
+                    &work,
+                    workflow.orchestration,
+                    Role::Implementer,
+                    None,
+                    &prompt,
+                )
+                .await?;
+                next.check_failures = workflow.check_failures + 1;
+                next.merge_round = workflow.merge_round;
+                next.feedback_base = workflow.feedback_base;
+                next.interactive = workflow.interactive;
+                next.correction = workflow.correction;
+                next.review = workflow.review;
+                store::save(task, &next).await?;
+            } else {
+                check_attention(task, &message).await?;
+            }
+            Some(Refusal::conflict("tasks.check_failed", message))
+        }
+        Err(error) => {
+            check_attention(task, &error.message).await?;
+            Some(error)
+        }
+    };
+    Ok(failure)
 }
 
 async fn check_attention(task: i64, message: &str) -> HostResult<()> {
@@ -2011,6 +2207,7 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
     next.feedback_base = workflow.feedback_base;
     next.interactive = workflow.interactive;
     next.correction = correction;
+    next.review = workflow.review;
     store::save(task, &next).await
 }
 
@@ -2750,3 +2947,6 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod review_guard_tests;

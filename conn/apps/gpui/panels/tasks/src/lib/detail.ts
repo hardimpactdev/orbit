@@ -1,40 +1,12 @@
-// Task detail: status text and tones, the subtask lead, the Agents tab and usage text.
+// Task detail: status text, the subtask lead, the Agents tab and usage text.
 // Port of the native `conn-orbit/src/detail.rs`.
 
-import type { Subtask, TaskAgent, TaskDetail, TaskMetrics, TaskStatus } from "@/types";
+import type { Subtask, TaskAgent, TaskDetail, TaskMetrics } from "@/types";
 import { DASH, formatDuration, formatTokens, localeNumber } from "./format";
 import { decodeTaskDetail } from "./omega";
+import { type DisplayStatus, pullRequestDisplayStatus, subtaskDisplayStatus } from "./status";
 
-export type StatusTone = "success" | "info" | "warning" | "destructive" | "muted";
 export type ImplementerMode = "per_subtask" | "shared" | "task";
-
-/** The task status as the detail header names it. */
-export function taskStatusText(status: TaskStatus): string {
-  switch (status) {
-    case "backlog":
-      return "Backlog";
-    case "todo":
-      return "To do";
-    case "reserved":
-      return "Starting";
-    case "running":
-      return "In progress";
-    case "reviewing":
-      return "In review";
-    case "settling":
-      return "Settling";
-    case "waiting_for_review":
-      return "Waiting for review";
-    case "completed":
-      return "Done";
-    case "failed":
-      return "Failed";
-    case "cancelled":
-      return "Cancelled";
-    default:
-      return "Unknown state";
-  }
-}
 
 /** A missing, null or unknown mode reads as `task`: one agent for the whole task. */
 export function implementerMode(task: TaskDetail): ImplementerMode {
@@ -87,7 +59,9 @@ export function subtaskStatusText(subtask: Subtask, task: TaskDetail): string {
   const implementer =
     implementerMode(task) === "shared" ? sharedImplementer(task) : currentImplementer(task, subtask);
   if (waitsForInput(subtask, implementer)) return "Needs input";
-  if (task.status === "waiting_for_review" && subtask.status === "reviewing") return "Waiting for review";
+  if (task.status === "waiting_for_review" && subtask.status === "reviewing") {
+    return pullRequestDisplayStatus(task.pull_request)?.label ?? "Waiting for review";
+  }
   switch (subtask.status) {
     case "todo":
       return "Not started";
@@ -112,47 +86,31 @@ function started(subtask: Subtask): boolean {
   return subtask.status !== "todo" && subtask.status !== "reserved";
 }
 
-/** Green done, blue in progress, amber waiting on a person, red failure. */
-function subtaskTone(task: TaskDetail, subtask: Subtask, implementer: TaskAgent | null): StatusTone {
-  if (task.status === "waiting_for_review" && subtask.status === "reviewing") return "warning";
-  if (waitsForInput(subtask, implementer)) return "warning";
-  switch (subtask.status) {
-    case "completed":
-      return "success";
-    case "running":
-    case "reviewing":
-      return "info";
-    case "failed":
-      return "destructive";
-    default:
-      return "muted";
-  }
+function subtaskStatus(task: TaskDetail, subtask: Subtask, implementer: TaskAgent | null): DisplayStatus {
+  return subtaskDisplayStatus(task, subtask, implementer !== null && asksForInput(implementer));
 }
 
 /**
  * What leads a subtask row. Per subtask, a started subtask shows its implementer with the
- * subtask's state as the dot. Shared, only the subtask the agent is on shows it. Unstarted keeps
- * a ring.
+ * subtask's state as its badge. Shared, only the subtask the agent is on shows it. Otherwise the
+ * state's indicator leads; an unstarted subtask keeps a faint ring.
  */
 export type SubtaskLead =
-  | { kind: "agent"; agent: TaskAgent; tone: StatusTone }
-  | { kind: "state"; tone: StatusTone }
-  | { kind: "done" }
-  | { kind: "not_started" };
+  | { kind: "agent"; agent: TaskAgent; status: DisplayStatus }
+  | { kind: "state"; status: DisplayStatus };
 
 export function subtaskLead(task: TaskDetail, subtask: Subtask): SubtaskLead {
-  if (!started(subtask)) return { kind: "not_started" };
+  if (!started(subtask)) return { kind: "state", status: subtaskStatus(task, subtask, null) };
   if (implementerMode(task) === "shared") {
-    if (subtask.status === "completed") return { kind: "done" };
-    const active = subtask.status === "running" || subtask.status === "reviewing";
     const shared = sharedImplementer(task);
+    const active = subtask.status === "running" || subtask.status === "reviewing";
     return shared && active
-      ? { kind: "agent", agent: shared, tone: subtaskTone(task, subtask, shared) }
-      : { kind: "state", tone: subtaskTone(task, subtask, null) };
+      ? { kind: "agent", agent: shared, status: subtaskStatus(task, subtask, shared) }
+      : { kind: "state", status: subtaskStatus(task, subtask, null) };
   }
   const implementer = currentImplementer(task, subtask);
-  const tone = subtaskTone(task, subtask, implementer);
-  return implementer ? { kind: "agent", agent: implementer, tone } : { kind: "state", tone };
+  const status = subtaskStatus(task, subtask, implementer);
+  return implementer ? { kind: "agent", agent: implementer, status } : { kind: "state", status };
 }
 
 export interface AgentRow {
@@ -249,20 +207,6 @@ export function agentStateText(agent: TaskAgent): string {
       return "Not observed yet";
     default:
       return "Unknown state";
-  }
-}
-
-export function agentStateTone(agent: TaskAgent): StatusTone {
-  if (asksForInput(agent)) return "warning";
-  switch (agent.state) {
-    case "working":
-      return "info";
-    case "done":
-      return "success";
-    case "failed":
-      return "destructive";
-    default:
-      return "muted";
   }
 }
 

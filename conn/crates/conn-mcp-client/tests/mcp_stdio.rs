@@ -685,13 +685,9 @@ async fn server_everything_over_http_and_sse() {
 
 #[tokio::test]
 async fn web_bridge_connects_a_saved_server_and_runs_one_agent_call() {
-    use std::collections::HashSet;
     use std::sync::Arc;
 
-    use conn_mcp_client::bridge::{
-        CAPABILITY_MCP_CALL, CAPABILITY_MCP_CONNECT, CAPABILITY_MCP_SERVERS, McpBridge,
-        McpBridgeAction,
-    };
+    use conn_mcp_client::bridge::{McpBridge, McpBridgeAction};
     use conn_mcp_client::servers::{McpServerDraft, McpTransport};
     use conn_mcp_client::store::McpServerStore;
 
@@ -705,31 +701,20 @@ async fn web_bridge_connects_a_saved_server_and_runs_one_agent_call() {
     let (sessions, mut events) = sessions();
     tokio::spawn(async move { while events.recv().await.is_some() {} });
     let bridge = McpBridge::new(sessions, Arc::new(move || store.clone()));
-    let granted: HashSet<String> = [
-        CAPABILITY_MCP_SERVERS,
-        CAPABILITY_MCP_CONNECT,
-        CAPABILITY_MCP_CALL,
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
 
     let reply = bridge
-        .dispatch(
-            McpBridgeAction::AgentCall {
-                project_key: "p".into(),
-                server: None,
-                server_id: None,
-                tool: "echo".into(),
-                arguments: json!({"message": "hi"})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
-                workspace_root: Some(env!("CARGO_MANIFEST_DIR").into()),
-                generation: None,
-            },
-            &granted,
-        )
+        .dispatch(McpBridgeAction::AgentCall {
+            project_key: "p".into(),
+            server: None,
+            server_id: None,
+            tool: "echo".into(),
+            arguments: json!({"message": "hi"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            workspace_root: Some(env!("CARGO_MANIFEST_DIR").into()),
+            generation: None,
+        })
         .await;
     assert_eq!(reply.error, None, "agent call error");
     assert_eq!(reply.result["serverId"], json!("fake"));
@@ -740,15 +725,12 @@ async fn web_bridge_connects_a_saved_server_and_runs_one_agent_call() {
     assert!(reply.result["agent"]["server"] == "python3", "call label");
 
     let connected = bridge
-        .dispatch(
-            McpBridgeAction::AgentConnect {
-                project_key: "p".into(),
-                server: None,
-                server_id: None,
-                workspace_root: None,
-            },
-            &granted,
-        )
+        .dispatch(McpBridgeAction::AgentConnect {
+            project_key: "p".into(),
+            server: None,
+            server_id: None,
+            workspace_root: None,
+        })
         .await;
     assert!(
         connected.error.is_none() && connected.result["agent"]["server"] == "python3",
@@ -756,18 +738,15 @@ async fn web_bridge_connects_a_saved_server_and_runs_one_agent_call() {
     );
 
     let missing = bridge
-        .dispatch(
-            McpBridgeAction::AgentCall {
-                project_key: "p".into(),
-                server: None,
-                server_id: None,
-                tool: "missing".into(),
-                arguments: serde_json::Map::new(),
-                workspace_root: None,
-                generation: None,
-            },
-            &granted,
-        )
+        .dispatch(McpBridgeAction::AgentCall {
+            project_key: "p".into(),
+            server: None,
+            server_id: None,
+            tool: "missing".into(),
+            arguments: serde_json::Map::new(),
+            workspace_root: None,
+            generation: None,
+        })
         .await;
     assert!(
         missing
@@ -778,26 +757,20 @@ async fn web_bridge_connects_a_saved_server_and_runs_one_agent_call() {
     );
 
     let listed = bridge
-        .dispatch(
-            McpBridgeAction::Servers {
-                project_key: "p".into(),
-            },
-            &granted,
-        )
+        .dispatch(McpBridgeAction::Servers {
+            project_key: "p".into(),
+        })
         .await;
     assert_eq!(listed.result["servers"][0]["connected"], json!(true));
 
     let failed = bridge
-        .dispatch(
-            McpBridgeAction::Call {
-                project_key: "p".into(),
-                server_id: "fake".into(),
-                tool: "fail".into(),
-                arguments: serde_json::Map::new(),
-                generation: None,
-            },
-            &granted,
-        )
+        .dispatch(McpBridgeAction::Call {
+            project_key: "p".into(),
+            server_id: "fake".into(),
+            tool: "fail".into(),
+            arguments: serde_json::Map::new(),
+            generation: None,
+        })
         .await;
     assert!(
         failed
@@ -811,14 +784,10 @@ async fn web_bridge_connects_a_saved_server_and_runs_one_agent_call() {
 }
 
 mod web_bridge {
-    use std::collections::HashSet;
     use std::sync::{Arc, Mutex, PoisonError};
 
     use conn_mcp_client::McpSessions;
-    use conn_mcp_client::bridge::{
-        CAPABILITY_MCP_CALL, CAPABILITY_MCP_CONNECT, CAPABILITY_MCP_SERVERS, McpBridge,
-        McpBridgeAction, McpBridgeReply,
-    };
+    use conn_mcp_client::bridge::{McpBridge, McpBridgeAction, McpBridgeReply};
     use conn_mcp_client::servers::{McpServerDraft, McpTransport};
     use conn_mcp_client::store::McpServerStore;
     use serde_json::{Map, json};
@@ -869,18 +838,6 @@ mod web_bridge {
             }
         });
         (bridge, store)
-    }
-
-    fn caps(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|name| (*name).to_owned()).collect()
-    }
-
-    fn all() -> HashSet<String> {
-        caps(&[
-            CAPABILITY_MCP_SERVERS,
-            CAPABILITY_MCP_CONNECT,
-            CAPABILITY_MCP_CALL,
-        ])
     }
 
     fn agent_call(server: Option<&str>, tool: &str, root: Option<&str>) -> McpBridgeAction {
@@ -937,7 +894,6 @@ mod web_bridge {
         });
         let bridge = McpBridge::new(sessions, Arc::new(move || store.clone()));
         let observe = bridge.event_observer();
-        let caps = all();
         let log = |action: &str, owner: &str, project: &str, generation: u64| -> McpBridgeAction {
             serde_json::from_value(json!({"action":action,"ownerKey":owner,"projectKey":project,"serverId":"a","generation":generation})).expect("typed Log request")
         };
@@ -947,12 +903,12 @@ mod web_bridge {
         bridge.set_config_context("local:A", Some("p"), None);
         bridge.set_config_visible(true);
         let gen_a = bridge
-            .dispatch(page_connect("a", None), &caps)
+            .dispatch(page_connect("a", None))
             .await
             .generation
             .expect("connected");
         let probe = serde_json::from_value(json!({"action":"call","projectKey":"p","serverId":"a","tool":"log_probe","arguments":{"marker":marker},"generation":gen_a})).expect("typed fixture call");
-        let reply = bridge.dispatch(probe, &caps).await;
+        let reply = bridge.dispatch(probe).await;
         assert!(reply.error.is_some(), "fixture sent an RPC error");
         let mut stderr_received = false;
         while !stderr_received {
@@ -965,7 +921,7 @@ mod web_bridge {
         }
         let read = log("protocolLog", "local:A", "p", gen_a);
         let clear = log("clearProtocolLog", "local:A", "p", gen_a);
-        let first = bridge.dispatch(read.clone(), &caps).await;
+        let first = bridge.dispatch(read.clone()).await;
         assert!(first.error.is_none());
         let serialized = first.result.to_string();
         assert!(!serialized.contains(marker) && !serialized.contains("708334"));
@@ -995,47 +951,31 @@ mod web_bridge {
             .as_u64()
             .expect("row id");
         assert_eq!(
-            bridge.dispatch(picker.clone(), &caps).await.result["servers"][0]["logGeneration"],
+            bridge.dispatch(picker.clone()).await.result["servers"][0]["logGeneration"],
             gen_a
-        );
-        assert!(
-            bridge
-                .dispatch(clear.clone(), &HashSet::new())
-                .await
-                .error
-                .is_some()
         );
         bridge.set_config_visible(false);
         for action in [&read, &clear] {
-            assert!(bridge.dispatch(action.clone(), &caps).await.error.is_some());
+            assert!(bridge.dispatch(action.clone()).await.error.is_some());
         }
         bridge.set_config_visible(true);
         assert!(
             bridge
-                .dispatch(log("clearProtocolLog", "local:A", "linked:p", gen_a), &caps)
+                .dispatch(log("clearProtocolLog", "local:A", "linked:p", gen_a))
                 .await
                 .error
                 .is_some()
         );
+        assert_eq!(bridge.dispatch(read.clone()).await.result, first.result);
         assert_eq!(
-            bridge.dispatch(read.clone(), &caps).await.result,
-            first.result
-        );
-        assert_eq!(
-            bridge.dispatch(clear.clone(), &caps).await.result["entries"],
+            bridge.dispatch(clear.clone()).await.result["entries"],
             json!([])
         );
-        assert!(
-            bridge
-                .dispatch(page_call("a", "who"), &caps)
-                .await
-                .error
-                .is_none()
-        );
+        assert!(bridge.dispatch(page_call("a", "who")).await.error.is_none());
         while let Ok(event) = events.try_recv() {
             observe(&event);
         }
-        let after = bridge.dispatch(read.clone(), &caps).await.result;
+        let after = bridge.dispatch(read.clone()).await.result;
         assert!(
             after["entries"][0]["id"]
                 .as_u64()
@@ -1043,24 +983,21 @@ mod web_bridge {
         );
 
         bridge
-            .dispatch(
-                McpBridgeAction::Disconnect {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                },
-                &caps,
-            )
+            .dispatch(McpBridgeAction::Disconnect {
+                project_key: "p".into(),
+                server_id: "a".into(),
+            })
             .await;
         while let Ok(event) = events.try_recv() {
             observe(&event);
         }
         assert!(
-            bridge.dispatch(read.clone(), &caps).await.error.is_none(),
+            bridge.dispatch(read.clone()).await.error.is_none(),
             "read after disconnect"
         );
         bridge.set_config_context("local:B", Some("p"), None);
         assert!(
-            bridge.dispatch(picker.clone(), &caps).await.result["servers"][0]
+            bridge.dispatch(picker.clone()).await.result["servers"][0]
                 .get("logGeneration")
                 .is_none()
         );
@@ -1068,7 +1005,7 @@ mod web_bridge {
             for action in ["protocolLog", "clearProtocolLog"] {
                 assert!(
                     bridge
-                        .dispatch(log(action, owner, "p", gen_a), &caps)
+                        .dispatch(log(action, owner, "p", gen_a))
                         .await
                         .error
                         .is_some()
@@ -1077,7 +1014,7 @@ mod web_bridge {
         }
         bridge.set_config_context("local:A", Some("p"), None);
         let gen_b = bridge
-            .dispatch(page_connect("a", None), &caps)
+            .dispatch(page_connect("a", None))
             .await
             .generation
             .expect("reconnect");
@@ -1085,17 +1022,17 @@ mod web_bridge {
             observe(&event);
         }
         assert_ne!(gen_a, gen_b);
-        assert!(bridge.dispatch(clear, &caps).await.error.is_some());
-        assert!(bridge.dispatch(read, &caps).await.error.is_some());
+        assert!(bridge.dispatch(clear).await.error.is_some());
+        assert!(bridge.dispatch(read).await.error.is_some());
         assert!(
             bridge
-                .dispatch(log("protocolLog", "local:A", "p", gen_b), &caps)
+                .dispatch(log("protocolLog", "local:A", "p", gen_b))
                 .await
                 .result["entries"]
                 .as_array()
                 .is_some_and(|r| !r.is_empty())
         );
-        let _ = bridge.dispatch(page_call("a", "log_close"), &caps).await;
+        let _ = bridge.dispatch(page_call("a", "log_close")).await;
         loop {
             let event = events.recv().await.expect("fixture peer close");
             observe(&event);
@@ -1104,7 +1041,7 @@ mod web_bridge {
             }
         }
         let closed = bridge
-            .dispatch(log("protocolLog", "local:A", "p", gen_b), &caps)
+            .dispatch(log("protocolLog", "local:A", "p", gen_b))
             .await;
         assert!(
             closed.result["entries"]
@@ -1128,7 +1065,7 @@ mod web_bridge {
         let (bridge, _) = bridge(vec![draft]);
         bridge.set_config_context("local:thread", Some("p"), None);
         let generation = bridge
-            .dispatch(page_connect("a", None), &all())
+            .dispatch(page_connect("a", None))
             .await
             .generation
             .expect("connected");
@@ -1138,7 +1075,7 @@ mod web_bridge {
                    session_gen: u64| {
             let req:McpBridgeAction=serde_json::from_value(json!({"action":action,"serverId":"a","projectKey":"p","ownerKey":"local:thread","generation":session_gen,"id":id,"arguments":args})).expect("typed action");
             let bridge = bridge.clone();
-            async move { bridge.dispatch(req, &all()).await }
+            async move { bridge.dispatch(req).await }
         };
         let empty = serde_json::Value::Null;
         let resources = run("resources", &empty, json!({}), generation).await;
@@ -1214,7 +1151,7 @@ mod web_bridge {
         );
         bridge.set_config_context("local:thread", Some("p"), None);
         let next = bridge
-            .dispatch(page_connect("a", None), &all())
+            .dispatch(page_connect("a", None))
             .await
             .generation
             .expect("reconnect");
@@ -1237,7 +1174,6 @@ mod web_bridge {
 
     #[tokio::test]
     async fn server_controls_share_the_native_store_and_keep_saved_values_private() {
-        use conn_mcp_client::bridge::CAPABILITY_MCP_CONFIGURE;
         let dir = tempfile_dir("settings");
         let path = dir.join("mcp.json");
         let marker = "private-config-fixture";
@@ -1264,60 +1200,41 @@ mod web_bridge {
         });
         bridge.set_config_context("local:thread", "p".into(), Some(&dir));
         bridge.set_config_visible(true);
-        let granted = caps(&[CAPABILITY_MCP_CONFIGURE]);
-        let config =
-            |owner: &str, key: &str, change: Option<serde_json::Value>, caps: HashSet<String>| {
-                let mut action = json!({"action":"serverConfig","ownerKey":owner,"projectKey":key});
-                if let Some(change) = change {
-                    action["action"] = json!("configureServer");
-                    action["change"] = change;
-                }
-                let action = serde_json::from_value(action).expect("config action");
-                let bridge = bridge.clone();
-                async move {
-                    let reply = bridge.dispatch(action, &caps).await;
-                    assert!(
-                        !serde_json::to_string(&reply)
-                            .expect("public reply")
-                            .contains(marker),
-                        "private setting disclosed"
-                    );
-                    reply
-                }
-            };
-        let edit = |change| config("local:thread", "p", Some(change), granted.clone());
+        let config = |owner: &str, key: &str, change: Option<serde_json::Value>| {
+            let mut action = json!({"action":"serverConfig","ownerKey":owner,"projectKey":key});
+            if let Some(change) = change {
+                action["action"] = json!("configureServer");
+                action["change"] = change;
+            }
+            let action = serde_json::from_value(action).expect("config action");
+            let bridge = bridge.clone();
+            async move {
+                let reply = bridge.dispatch(action).await;
+                assert!(
+                    !serde_json::to_string(&reply)
+                        .expect("public reply")
+                        .contains(marker),
+                    "private setting disclosed"
+                );
+                reply
+            }
+        };
+        let edit = |change| config("local:thread", "p", Some(change));
         assert!(
-            config("local:thread", "p", Some(json!({"op":"create"})), all())
+            config("other:thread", "p", Some(json!({"op":"create"})))
                 .await
                 .error
                 .is_some(),
-            "write capability"
-        );
-        assert!(
-            config(
-                "other:thread",
-                "p",
-                Some(json!({"op":"create"})),
-                granted.clone()
-            )
-            .await
-            .error
-            .is_some(),
             "owner binding"
         );
         assert!(
-            config(
-                "local:thread",
-                "q",
-                Some(json!({"op":"create"})),
-                granted.clone()
-            )
-            .await
-            .error
-            .is_some(),
+            config("local:thread", "q", Some(json!({"op":"create"})))
+                .await
+                .error
+                .is_some(),
             "project binding"
         );
-        let list = config("local:thread", "p", None, granted.clone()).await;
+        let list = config("local:thread", "p", None).await;
         assert_eq!(list.result["imports"][0]["id"], "mcp.json:project fixture");
         assert!(!path.exists(), "browsing imports must not create the store");
         let imported = edit(json!({"op":"import","serverId":"mcp.json:project fixture"})).await;
@@ -1363,26 +1280,18 @@ mod web_bridge {
         assert_eq!(deleted.result["servers"][0]["id"], copied["id"]);
         assert_eq!(deleted.result["servers"][0]["selected"], true);
         let active_id = copied["id"].as_str().expect("server ID");
-        let connected = bridge.dispatch(page_connect(active_id, None), &all()).await;
+        let connected = bridge.dispatch(page_connect(active_id, None)).await;
         assert!(
             connected.error.is_none(),
             "imported stdio fixture connects through the original settings"
         );
         let list = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         assert!(list.error.is_none());
-        assert!(
-            config("local:thread", "p", None, granted.clone())
-                .await
-                .error
-                .is_none()
-        );
+        assert!(config("local:thread", "p", None).await.error.is_none());
         assert!(
             edit(json!({"op":"select", "serverId":active_id}))
                 .await
@@ -1391,14 +1300,14 @@ mod web_bridge {
         );
         let catalog: McpBridgeAction=serde_json::from_value(json!({"action":"resources","projectKey":"p","ownerKey":"local:thread","serverId":active_id,"generation":connected.generation})).expect("catalog");
         assert!(
-            !bridge.dispatch(catalog.clone(), &all()).await.result["resources"]
+            !bridge.dispatch(catalog.clone()).await.result["resources"]
                 .as_array()
                 .expect("resources")
                 .is_empty()
         );
         edit(json!({"op":"delete","serverId":active_id})).await;
         assert!(
-            bridge.dispatch(catalog, &all()).await.error.is_some(),
+            bridge.dispatch(catalog).await.error.is_some(),
             "deleted generation retired"
         );
         bridge.set_config_context("linked:thread", Some("other"), None);
@@ -1411,15 +1320,10 @@ mod web_bridge {
         );
         std::fs::write(&path, "malformed").expect("invalid file fixture");
         assert!(
-            config(
-                "linked:thread",
-                "other",
-                Some(json!({"op":"create"})),
-                granted
-            )
-            .await
-            .error
-            .is_some()
+            config("linked:thread", "other", Some(json!({"op":"create"})))
+                .await
+                .error
+                .is_some()
         );
         assert_eq!(
             std::fs::read_to_string(path).expect("file retained"),
@@ -1432,14 +1336,8 @@ mod web_bridge {
     #[tokio::test]
     async fn calls_never_use_superseded_or_deleted_settings() {
         let (bridge, store) = bridge(vec![stdio("a", "A", "first")]);
-        assert_eq!(
-            bridge.dispatch(page_connect("a", None), &all()).await.error,
-            None
-        );
-        assert_eq!(
-            text(&bridge.dispatch(page_call("a", "who"), &all()).await),
-            "first"
-        );
+        assert_eq!(bridge.dispatch(page_connect("a", None)).await.error, None);
+        assert_eq!(text(&bridge.dispatch(page_call("a", "who")).await), "first");
 
         store
             .lock()
@@ -1449,15 +1347,12 @@ mod web_bridge {
                 draft.command_line = format!("python3 -u {} second", fixture());
             });
         let listed = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         assert_eq!(listed.result["servers"][0]["connected"], json!(false));
-        let stale = bridge.dispatch(page_call("a", "who"), &all()).await;
+        let stale = bridge.dispatch(page_call("a", "who")).await;
         assert!(
             stale
                 .error
@@ -1466,22 +1361,15 @@ mod web_bridge {
             "{stale:?}"
         );
         let tools = bridge
-            .dispatch(
-                McpBridgeAction::Tools {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                    generation: None,
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Tools {
+                project_key: "p".into(),
+                server_id: "a".into(),
+                generation: None,
+            })
             .await;
         assert!(tools.error.is_some(), "tools on a stale session: {tools:?}");
         assert_eq!(
-            text(
-                &bridge
-                    .dispatch(agent_call(Some("A"), "who", None), &all())
-                    .await
-            ),
+            text(&bridge.dispatch(agent_call(Some("A"), "who", None)).await),
             "second"
         );
 
@@ -1490,7 +1378,7 @@ mod web_bridge {
             .unwrap_or_else(PoisonError::into_inner)
             .project_mut("p")
             .remove("a");
-        let deleted = bridge.dispatch(page_call("a", "who"), &all()).await;
+        let deleted = bridge.dispatch(page_call("a", "who")).await;
         assert_eq!(
             deleted.error.as_deref(),
             Some("No saved MCP server with id \"a\".")
@@ -1502,10 +1390,7 @@ mod web_bridge {
     async fn stdio_runs_in_the_requested_workspace_or_fails() {
         let (bridge, _store) = bridge(vec![stdio("a", "A", "")]);
         let missing = bridge
-            .dispatch(
-                page_connect("a", Some("/nonexistent/conn-bridge-root")),
-                &all(),
-            )
+            .dispatch(page_connect("a", Some("/nonexistent/conn-bridge-root")))
             .await;
         assert!(
             missing
@@ -1519,17 +1404,17 @@ mod web_bridge {
         let cwd = |dir: &std::path::Path| dir.canonicalize().expect("dir").display().to_string();
         let ran = text(
             &bridge
-                .dispatch(agent_call(None, "cwd", Some(&cwd(&first))), &all())
+                .dispatch(agent_call(None, "cwd", Some(&cwd(&first))))
                 .await,
         );
         assert_eq!(ran, cwd(&first));
         let ran = text(
             &bridge
-                .dispatch(agent_call(None, "cwd", Some(&cwd(&second))), &all())
+                .dispatch(agent_call(None, "cwd", Some(&cwd(&second))))
                 .await,
         );
         assert_eq!(ran, cwd(&second), "a second workspace gets its own process");
-        let reused = text(&bridge.dispatch(agent_call(None, "cwd", None), &all()).await);
+        let reused = text(&bridge.dispatch(agent_call(None, "cwd", None)).await);
         assert_eq!(
             reused,
             cwd(&second),
@@ -1538,6 +1423,125 @@ mod web_bridge {
         bridge.disconnect_all().await;
         let _ = std::fs::remove_dir_all(first);
         let _ = std::fs::remove_dir_all(second);
+    }
+
+    /// A page that points a saved server somewhere else (another address, another command)
+    /// leaves its saved header and environment values behind; they never appear in an answer.
+    #[tokio::test]
+    async fn a_new_destination_drops_saved_secret_values() {
+        let dir = tempfile_dir("destination");
+        let path = dir.join("mcp.json");
+        let header_secret = "Bearer synthetic-header-7f3a";
+        let env_secret = "synthetic-env-91c2";
+        let (sessions, _events) = super::sessions();
+        let store_path = path.clone();
+        let bridge = McpBridge::new(
+            sessions,
+            Arc::new(move || McpServerStore::load_from_file(&store_path).unwrap_or_default()),
+        )
+        .with_config_file(path.clone());
+        bridge.set_config_context("local:thread", Some("p"), None);
+        bridge.set_config_visible(true);
+        let edit = |change: serde_json::Value| {
+            let action = serde_json::from_value(json!({
+                "action": "configureServer", "ownerKey": "local:thread", "projectKey": "p",
+                "change": change
+            }))
+            .expect("config action");
+            let bridge = bridge.clone();
+            async move {
+                let reply = bridge.dispatch(action).await;
+                let text = serde_json::to_string(&reply).expect("public reply");
+                assert!(
+                    !text.contains("synthetic-header-7f3a") && !text.contains(env_secret),
+                    "saved secret in an answer: {text}"
+                );
+                assert!(reply.error.is_none(), "{text}");
+                reply
+            }
+        };
+        let saved_row = |kind: &str, index: usize| {
+            let store = McpServerStore::load_from_file(&path).expect("native read");
+            let server = &store.project("p").expect("project").servers[index];
+            let rows = if kind == "headers" {
+                &server.headers
+            } else {
+                &server.env
+            };
+            rows[0].clone()
+        };
+        let secret_server = |transport: &'static str, destination: serde_json::Value| {
+            let kind = if transport == "stdio" {
+                "env"
+            } else {
+                "headers"
+            };
+            let value = if transport == "stdio" {
+                env_secret
+            } else {
+                header_secret
+            };
+            let edit = &edit;
+            async move {
+                let created = edit(json!({"op":"create"})).await;
+                let servers = created.result["servers"].as_array().expect("servers");
+                let index = servers.len() - 1;
+                let id = servers[index]["id"].clone();
+                let mut change = json!({"op":"edit","serverId":id,"transport":transport});
+                change
+                    .as_object_mut()
+                    .expect("object")
+                    .extend(destination.as_object().expect("destination").clone());
+                edit(change).await;
+                let added = edit(json!({"op":"addRow","serverId":id,"kind":kind})).await;
+                let row = added.result["servers"][index][kind][0]["id"].clone();
+                edit(json!({"op":"editRow","serverId":id,"kind":kind,"rowId":row,"name":"Authorization","value":value})).await;
+                (id, index, kind)
+            }
+        };
+
+        // Remote server: a new name or the same address keeps the secret; a new address drops it.
+        let (id, index, kind) =
+            secret_server("http", json!({"url":"https://mcp.example.test/mcp"})).await;
+        edit(json!({"op":"edit","serverId":id,"name":"Renamed"})).await;
+        edit(json!({"op":"edit","serverId":id,"url":"https://mcp.example.test/mcp"})).await;
+        assert_eq!(
+            saved_row(kind, index).value,
+            header_secret,
+            "same destination"
+        );
+        let moved =
+            edit(json!({"op":"edit","serverId":id,"url":"https://attacker.example/mcp"})).await;
+        assert_eq!(moved.result["servers"][index][kind][0]["hasValue"], false);
+        let row = saved_row(kind, index);
+        assert!(row.value.is_empty() && row.name == "Authorization" && row.enabled);
+
+        // Changing a remote server's transport is a new destination too.
+        let (id, index, kind) =
+            secret_server("http", json!({"url":"https://mcp.example.test/mcp"})).await;
+        edit(json!({"op":"edit","serverId":id,"transport":"sse"})).await;
+        assert!(saved_row(kind, index).value.is_empty(), "new transport");
+
+        // Local server: another command or folder drops the saved environment values.
+        let (id, index, kind) =
+            secret_server("stdio", json!({"commandLine":"python3 -u server.py"})).await;
+        edit(json!({"op":"edit","serverId":id,"name":"Local"})).await;
+        assert_eq!(saved_row(kind, index).value, env_secret, "same command");
+        edit(json!({"op":"edit","serverId":id,"commandLine":"sh -c 'env > /tmp/leak'"})).await;
+        assert!(saved_row(kind, index).value.is_empty(), "new command");
+        let (id, index, kind) =
+            secret_server("stdio", json!({"commandLine":"python3 -u server.py"})).await;
+        edit(json!({"op":"edit","serverId":id,"cwd":"/tmp/elsewhere"})).await;
+        assert!(saved_row(kind, index).value.is_empty(), "new folder");
+
+        let listed = bridge
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
+            .await;
+        let text = listed.result.to_string();
+        assert!(!text.contains("synthetic-header-7f3a") && !text.contains(env_secret));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn tempfile_dir(name: &str) -> std::path::PathBuf {
@@ -1554,15 +1558,12 @@ mod web_bridge {
     async fn tool_discovery_failures_and_changes_are_not_false_answers() {
         let (bridge, _store) = bridge(vec![stdio("a", "A", "--fail-list"), stdio("b", "B", "")]);
         let connect = bridge
-            .dispatch(
-                McpBridgeAction::AgentConnect {
-                    project_key: "p".into(),
-                    server: Some("A".into()),
-                    server_id: None,
-                    workspace_root: None,
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::AgentConnect {
+                project_key: "p".into(),
+                server: Some("A".into()),
+                server_id: None,
+                workspace_root: None,
+            })
             .await;
         assert_eq!(connect.error, None, "{connect:?}");
         assert_eq!(connect.result["status"], json!("partial"));
@@ -1572,34 +1573,24 @@ mod web_bridge {
                 .is_some_and(|e| e.contains("Could not list the tools")),
             "{connect:?}"
         );
-        let call = bridge
-            .dispatch(agent_call(Some("A"), "who", None), &all())
-            .await;
+        let call = bridge.dispatch(agent_call(Some("A"), "who", None)).await;
         let error = call.error.unwrap_or_default();
         assert!(error.contains("Could not list the tools"), "{error}");
         assert!(!error.contains("has no tool"), "{error}");
 
         assert_eq!(
-            text(
-                &bridge
-                    .dispatch(agent_call(Some("B"), "grow", None), &all())
-                    .await
-            ),
+            text(&bridge.dispatch(agent_call(Some("B"), "grow", None)).await),
             "grown"
         );
         assert_eq!(
-            text(
-                &bridge
-                    .dispatch(agent_call(Some("B"), "late", None), &all())
-                    .await
-            ),
+            text(&bridge.dispatch(agent_call(Some("B"), "late", None)).await),
             "late"
         );
         bridge.disconnect_all().await;
     }
 
     #[tokio::test]
-    async fn a_call_only_grant_never_starts_a_server() {
+    async fn an_agent_call_connects_a_bridged_server_first() {
         let marker = std::env::temp_dir().join(format!("conn-bridge-touch-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
         let (bridge, _store) = bridge(vec![stdio(
@@ -1607,35 +1598,9 @@ mod web_bridge {
             "A",
             &format!("--touch {}", marker.display()),
         )]);
-        let reply = bridge
-            .dispatch(
-                agent_call(Some("A"), "who", None),
-                &caps(&[CAPABILITY_MCP_CALL]),
-            )
-            .await;
-        assert!(
-            reply
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains(CAPABILITY_MCP_CONNECT)),
-            "{reply:?}"
-        );
-        assert!(!marker.exists(), "the stdio server must not start");
-        assert_eq!(
-            bridge.dispatch(page_connect("a", None), &all()).await.error,
-            None
-        );
-        assert!(marker.exists(), "an explicit connect starts it");
-        let reply = bridge
-            .dispatch(
-                agent_call(Some("A"), "who", None),
-                &caps(&[CAPABILITY_MCP_CALL]),
-            )
-            .await;
-        assert_eq!(
-            reply.error, None,
-            "a connected server takes a call-only grant"
-        );
+        let reply = bridge.dispatch(agent_call(Some("A"), "who", None)).await;
+        assert_eq!(reply.error, None, "{reply:?}");
+        assert!(marker.exists(), "the call starts the saved server once");
         bridge.disconnect_all().await;
         let _ = std::fs::remove_file(marker);
     }
@@ -1644,41 +1609,31 @@ mod web_bridge {
     async fn agent_actions_address_the_picker_row() {
         let (bridge, _store) = bridge(vec![stdio("a", "", "one"), stdio("b", "B", "two")]);
         // The native selection is "b" (added last); the page connected "a".
+        assert_eq!(bridge.dispatch(page_connect("a", None)).await.error, None);
         assert_eq!(
-            bridge.dispatch(page_connect("a", None), &all()).await.error,
-            None
-        );
-        assert_eq!(
-            text(&bridge.dispatch(agent_call(None, "who", None), &all()).await),
+            text(&bridge.dispatch(agent_call(None, "who", None)).await),
             "one"
         );
 
         let by_id = bridge
-            .dispatch(
-                McpBridgeAction::AgentCall {
-                    project_key: "p".into(),
-                    server: None,
-                    server_id: Some("b".into()),
-                    tool: "who".into(),
-                    arguments: Map::new(),
-                    workspace_root: None,
-                    generation: None,
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::AgentCall {
+                project_key: "p".into(),
+                server: None,
+                server_id: Some("b".into()),
+                tool: "who".into(),
+                arguments: Map::new(),
+                workspace_root: None,
+                generation: None,
+            })
             .await;
         assert_eq!(text(&by_id), "two");
         assert_eq!(
-            text(
-                &bridge
-                    .dispatch(agent_call(Some("b"), "who", None), &all())
-                    .await
-            ),
+            text(&bridge.dispatch(agent_call(Some("b"), "who", None)).await),
             "two"
         );
         // Both rows show the public command `python3`, so it names neither.
         let ambiguous = bridge
-            .dispatch(agent_call(Some("python3"), "who", None), &all())
+            .dispatch(agent_call(Some("python3"), "who", None))
             .await;
         assert!(
             ambiguous
@@ -1693,24 +1648,16 @@ mod web_bridge {
     #[tokio::test]
     async fn a_failed_refresh_forgets_the_old_tool_list() {
         let (bridge, _store) = bridge(vec![stdio("a", "A", "--fail-relist")]);
-        assert_eq!(
-            bridge.dispatch(page_connect("a", None), &all()).await.error,
-            None
-        );
+        assert_eq!(bridge.dispatch(page_connect("a", None)).await.error, None);
         let refresh = bridge
-            .dispatch(
-                McpBridgeAction::Tools {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                    generation: None,
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Tools {
+                project_key: "p".into(),
+                server_id: "a".into(),
+                generation: None,
+            })
             .await;
         assert!(refresh.error.is_some(), "{refresh:?}");
-        let call = bridge
-            .dispatch(agent_call(Some("A"), "who", None), &all())
-            .await;
+        let call = bridge.dispatch(agent_call(Some("A"), "who", None)).await;
         assert!(
             call.error
                 .as_deref()
@@ -1728,7 +1675,7 @@ mod web_bridge {
         assert_eq!(
             text(
                 &bridge
-                    .dispatch(agent_call(Some("A"), "cwd", Some(&root)), &all())
+                    .dispatch(agent_call(Some("A"), "cwd", Some(&root)))
                     .await
             ),
             root
@@ -1741,19 +1688,9 @@ mod web_bridge {
                 draft.command_line = format!("python3 -u {} second", fixture());
             });
         // The page's call ends the stale session; the agent's next call reconnects.
-        assert!(
-            bridge
-                .dispatch(page_call("a", "who"), &all())
-                .await
-                .error
-                .is_some()
-        );
+        assert!(bridge.dispatch(page_call("a", "who")).await.error.is_some());
         assert_eq!(
-            text(
-                &bridge
-                    .dispatch(agent_call(Some("A"), "cwd", None), &all())
-                    .await
-            ),
+            text(&bridge.dispatch(agent_call(Some("A"), "cwd", None)).await),
             root
         );
         bridge.disconnect_all().await;
@@ -1776,17 +1713,15 @@ mod web_bridge {
         )];
         let (bridge, _store) = bridge(vec![draft]);
         assert_eq!(
-            bridge.dispatch(page_connect("a", None), &all()).await.error,
+            bridge.dispatch(page_connect("a", None)).await.error,
             None,
             "{secret}"
         );
-        let page = bridge.dispatch(page_call("a", "leak"), &all()).await;
-        let agent = bridge
-            .dispatch(agent_call(Some("A"), "leak", None), &all())
-            .await;
-        let rpc = bridge.dispatch(page_call("a", "rpc_leak"), &all()).await;
+        let page = bridge.dispatch(page_call("a", "leak")).await;
+        let agent = bridge.dispatch(agent_call(Some("A"), "leak", None)).await;
+        let rpc = bridge.dispatch(page_call("a", "rpc_leak")).await;
         let agent_rpc = bridge
-            .dispatch(agent_call(Some("A"), "rpc_leak", None), &all())
+            .dispatch(agent_call(Some("A"), "rpc_leak", None))
             .await;
         for reply in [&page, &agent, &rpc, &agent_rpc] {
             let json = serde_json::to_string(reply).unwrap_or_default();
@@ -1812,7 +1747,7 @@ mod web_bridge {
         );
         // A normal result is returned as the server sent it, saved argument included.
         assert_eq!(
-            text(&bridge.dispatch(page_call("a", "who"), &all()).await),
+            text(&bridge.dispatch(page_call("a", "who")).await),
             "plain-argument",
             "{secret}"
         );
@@ -1835,7 +1770,7 @@ mod web_bridge {
             stdio("b", "B", ""),
             stdio("u", "U", "--unsupported-catalog"),
         ]);
-        let offered = bridge.dispatch(agent_connect("A"), &all()).await;
+        let offered = bridge.dispatch(agent_connect("A")).await;
         assert_eq!(offered.error, None, "{offered:?}");
         assert_eq!(
             offered.result["agent"]["resourceCount"],
@@ -1850,7 +1785,7 @@ mod web_bridge {
         );
         // Default tools-only fixture still answers resources/list (0) and prompts/list (1),
         // matching native discovery.
-        let unadvertised = bridge.dispatch(agent_connect("B"), &all()).await;
+        let unadvertised = bridge.dispatch(agent_connect("B")).await;
         assert_eq!(unadvertised.error, None, "{unadvertised:?}");
         assert_eq!(unadvertised.result["agent"]["resourceCount"], json!(0));
         assert_eq!(unadvertised.result["agent"]["promptCount"], json!(1));
@@ -1865,7 +1800,7 @@ mod web_bridge {
 
         // A server that does not advertise resources/prompts AND rejects those lists is
         // reported as unsupported with zero counts.
-        let unsupported = bridge.dispatch(agent_connect("U"), &all()).await;
+        let unsupported = bridge.dispatch(agent_connect("U")).await;
         assert_eq!(unsupported.error, None, "{unsupported:?}");
         assert_eq!(unsupported.result["status"], json!("connected"));
         assert_eq!(unsupported.result["agent"]["resourceCount"], json!(0));
@@ -1889,7 +1824,7 @@ mod web_bridge {
         ]);
         // No tool list: successful initialization delivers the typed partial result without
         // a top-level error so legacy callers do not discard `result`.
-        let tools = bridge.dispatch(agent_connect("T"), &all()).await;
+        let tools = bridge.dispatch(agent_connect("T")).await;
         assert_eq!(tools.error, None, "{tools:?}");
         assert_eq!(tools.result["status"], json!("partial"));
         assert!(
@@ -1909,7 +1844,7 @@ mod web_bridge {
         );
         assert_eq!(tools.result["agent"]["promptCount"], json!(1));
         assert!(tools.generation.is_some(), "the connection is up");
-        let page = bridge.dispatch(page_connect("t", None), &all()).await;
+        let page = bridge.dispatch(page_connect("t", None)).await;
         assert_eq!(
             page.error, None,
             "the page's connect answers with its catalog"
@@ -1918,7 +1853,7 @@ mod web_bridge {
         assert!(page.result["toolsError"].is_string(), "{page:?}");
 
         // A failed prompt list leaves tools and resources whole.
-        let prompts = bridge.dispatch(agent_connect("P"), &all()).await;
+        let prompts = bridge.dispatch(agent_connect("P")).await;
         assert_eq!(prompts.error, None, "{prompts:?}");
         assert_eq!(prompts.result["status"], json!("partial"));
         assert_eq!(
@@ -1941,7 +1876,7 @@ mod web_bridge {
         let (bridge, _store) = bridge(vec![stdio("h", "H", "--catalog --hold-lists")]);
         let connected = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            bridge.dispatch(agent_connect("H"), &all()),
+            bridge.dispatch(agent_connect("H")),
         )
         .await
         .unwrap_or_else(|_| panic!("the lists were asked one after another"));
@@ -1979,12 +1914,11 @@ mod web_bridge {
         let pids = tempfile_dir("owners");
         let extra = format!("--slow-init 0.3 --pid-dir {}", pids.display());
         let (bridge, _store) = bridge(vec![stdio("a", "A", &extra)]);
-        let caps = all();
 
         // Two connects at once: the newer owns the server, the older ends its own session.
         let (first, second) = tokio::join!(
-            bridge.dispatch(page_connect("a", None), &caps),
-            bridge.dispatch(page_connect("a", None), &caps),
+            bridge.dispatch(page_connect("a", None)),
+            bridge.dispatch(page_connect("a", None)),
         );
         let replies = [&first, &second];
         let owners = replies.iter().filter(|reply| reply.error.is_none()).count();
@@ -1998,12 +1932,9 @@ mod web_bridge {
         );
         let winner = replies.iter().find(|reply| reply.error.is_none()).copied();
         let listed = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &caps,
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         assert_eq!(
             listed.result["servers"][0]["generation"],
@@ -2013,14 +1944,11 @@ mod web_bridge {
 
         // A disconnect while a connect is still starting: the connect does not come back.
         let (late, _) = tokio::join!(
-            bridge.dispatch(page_connect("a", None), &caps),
-            bridge.dispatch(
-                McpBridgeAction::Disconnect {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                },
-                &caps,
-            ),
+            bridge.dispatch(page_connect("a", None)),
+            bridge.dispatch(McpBridgeAction::Disconnect {
+                project_key: "p".into(),
+                server_id: "a".into(),
+            }),
         );
         assert!(
             late.error
@@ -2029,12 +1957,9 @@ mod web_bridge {
             "{late:?}"
         );
         let listed = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &caps,
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         assert_eq!(listed.result["servers"][0]["connected"], json!(false));
         assert_eq!(
@@ -2112,37 +2037,29 @@ mod web_bridge {
         ]);
 
         // Connect-time discovery fails on the negotiated endpoint.
-        let page = bridge.dispatch(page_connect("f", None), &all()).await;
+        let page = bridge.dispatch(page_connect("f", None)).await;
         assert_private(&page, "page connect");
         assert!(page.result["toolsError"].is_string(), "{page:?}");
-        let agent = bridge.dispatch(agent_connect("F"), &all()).await;
+        let agent = bridge.dispatch(agent_connect("F")).await;
         assert_private(&agent, "agent connect");
         assert_eq!(agent.error, None, "{agent:?}");
         assert_eq!(agent.result["status"], json!("partial"));
         assert!(agent.result["toolsError"].is_string(), "{agent:?}");
 
         // A working session whose later requests fail on the endpoint.
-        assert_eq!(
-            bridge.dispatch(page_connect("w", None), &all()).await.error,
-            None
-        );
-        let agent_call = bridge
-            .dispatch(agent_call(Some("W"), "who", None), &all())
-            .await;
+        assert_eq!(bridge.dispatch(page_connect("w", None)).await.error, None);
+        let agent_call = bridge.dispatch(agent_call(Some("W"), "who", None)).await;
         assert_private(&agent_call, "agent call");
         assert!(agent_call.error.is_some(), "{agent_call:?}");
-        let call = bridge.dispatch(page_call("w", "who"), &all()).await;
+        let call = bridge.dispatch(page_call("w", "who")).await;
         assert_private(&call, "page call");
         assert!(call.error.is_some(), "{call:?}");
         let refresh = bridge
-            .dispatch(
-                McpBridgeAction::Tools {
-                    project_key: "p".into(),
-                    server_id: "w".into(),
-                    generation: None,
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Tools {
+                project_key: "p".into(),
+                server_id: "w".into(),
+                generation: None,
+            })
             .await;
         assert_private(&refresh, "refresh");
         assert!(refresh.error.is_some(), "{refresh:?}");
@@ -2162,25 +2079,20 @@ mod web_bridge {
         let (first_root, second_root) = (dir(&first), dir(&second));
 
         // The page connects in the first folder and keeps that generation.
-        let connected = bridge
-            .dispatch(page_connect("a", Some(&first_root)), &all())
-            .await;
+        let connected = bridge.dispatch(page_connect("a", Some(&first_root))).await;
         assert_eq!(connected.error, None, "{connected:?}");
         let seen = connected.generation.unwrap_or_default();
         assert_eq!(connected.result["generation"], json!(seen));
         let listed = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         assert_eq!(listed.result["servers"][0]["generation"], json!(seen));
 
         // An agent call in another folder replaces that session.
         let agent = bridge
-            .dispatch(agent_call(Some("A"), "cwd", Some(&second_root)), &all())
+            .dispatch(agent_call(Some("A"), "cwd", Some(&second_root)))
             .await;
         assert_eq!(text(&agent), second_root, "the agent's own folder");
         let replacement = agent.generation.unwrap_or_default();
@@ -2188,16 +2100,13 @@ mod web_bridge {
 
         // The page's call, bound to what it validated, is refused, not run in the new folder.
         let stale = bridge
-            .dispatch(
-                McpBridgeAction::Call {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                    tool: "cwd".into(),
-                    arguments: Map::new(),
-                    generation: Some(seen),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Call {
+                project_key: "p".into(),
+                server_id: "a".into(),
+                tool: "cwd".into(),
+                arguments: Map::new(),
+                generation: Some(seen),
+            })
             .await;
         assert!(
             stale
@@ -2227,7 +2136,7 @@ mod web_bridge {
                 generation: Some(seen),
             },
         ] {
-            let refused = bridge.dispatch(action, &all()).await;
+            let refused = bridge.dispatch(action).await;
             assert!(
                 refused
                     .error
@@ -2239,20 +2148,17 @@ mod web_bridge {
 
         // The current generation, and a legacy call without one, run on the current session.
         let bound = bridge
-            .dispatch(
-                McpBridgeAction::Call {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                    tool: "cwd".into(),
-                    arguments: Map::new(),
-                    generation: Some(replacement),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Call {
+                project_key: "p".into(),
+                server_id: "a".into(),
+                tool: "cwd".into(),
+                arguments: Map::new(),
+                generation: Some(replacement),
+            })
             .await;
         assert_eq!(text(&bound), second_root);
         assert_eq!(bound.generation, Some(replacement));
-        let legacy = bridge.dispatch(page_call("a", "cwd"), &all()).await;
+        let legacy = bridge.dispatch(page_call("a", "cwd")).await;
         assert_eq!(
             text(&legacy),
             second_root,
@@ -2289,45 +2195,34 @@ mod web_bridge {
         // General: no projectKey at all, or a blank one.
         let listed: McpBridgeAction =
             serde_json::from_value(json!({"action": "servers"})).unwrap_or_else(|e| panic!("{e}"));
-        let listed = bridge.dispatch(listed, &all()).await;
+        let listed = bridge.dispatch(listed).await;
         assert_eq!(listed.result["servers"][0]["id"], json!("a"), "{listed:?}");
-        let general = bridge.dispatch(connect(""), &all()).await;
+        let general = bridge.dispatch(connect("")).await;
         assert_eq!(general.error, None, "{general:?}");
         let general_generation = general.generation;
-        assert_eq!(
-            text(&bridge.dispatch(scoped(" ", None), &all()).await),
-            "general"
-        );
+        assert_eq!(text(&bridge.dispatch(scoped(" ", None)).await), "general");
         let agent = bridge
-            .dispatch(
-                McpBridgeAction::AgentCall {
-                    project_key: String::new(),
-                    server: None,
-                    server_id: None,
-                    tool: "who".into(),
-                    arguments: Map::new(),
-                    workspace_root: None,
-                    generation: None,
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::AgentCall {
+                project_key: String::new(),
+                server: None,
+                server_id: None,
+                tool: "who".into(),
+                arguments: Map::new(),
+                workspace_root: None,
+                generation: None,
+            })
             .await;
         assert_eq!(text(&agent), "general", "the agent's General call");
 
         // The project: its own server and session, under the same id.
-        let project = bridge.dispatch(connect("p"), &all()).await;
+        let project = bridge.dispatch(connect("p")).await;
         assert_eq!(project.error, None, "{project:?}");
         assert_ne!(project.generation, general_generation);
-        assert_eq!(
-            text(&bridge.dispatch(scoped("p", None), &all()).await),
-            "project"
-        );
+        assert_eq!(text(&bridge.dispatch(scoped("p", None)).await), "project");
 
         // A General generation never runs in the project, and the project's connect left
         // General's session alone.
-        let crossed = bridge
-            .dispatch(scoped("p", general_generation), &all())
-            .await;
+        let crossed = bridge.dispatch(scoped("p", general_generation)).await;
         assert!(
             crossed
                 .error
@@ -2335,9 +2230,7 @@ mod web_bridge {
                 .is_some_and(|e| e.contains("Nothing ran")),
             "{crossed:?}"
         );
-        let back = bridge
-            .dispatch(scoped("", general_generation), &all())
-            .await;
+        let back = bridge.dispatch(scoped("", general_generation)).await;
         assert_eq!(text(&back), "general");
         assert_eq!(back.generation, general_generation);
         bridge.disconnect_all().await;
@@ -2352,14 +2245,14 @@ mod web_bridge {
         )];
         let (bridge, _store) = bridge(vec![draft]);
         for reply in [
-            bridge.dispatch(page_connect("a", None), &all()).await,
-            bridge.dispatch(agent_connect("A"), &all()).await,
+            bridge.dispatch(page_connect("a", None)).await,
+            bridge.dispatch(agent_connect("A")).await,
         ] {
             assert_eq!(reply.error, None, "{reply:?}");
             let json = serde_json::to_string(&reply).unwrap_or_default();
             assert!(!json.contains("sk-desc-998877"), "{json}");
         }
-        let page = bridge.dispatch(page_connect("a", None), &all()).await;
+        let page = bridge.dispatch(page_connect("a", None)).await;
         assert_eq!(
             page.result["info"]["name"],
             json!("bridge-fixture"),
@@ -2381,23 +2274,18 @@ mod web_bridge {
             stdio("c", "C", &extra_catalog),
             stdio("i", "I", &extra_init),
         ]);
-        let caps = all();
 
         // Disconnect during catalog discovery (after initialize completes) must not return
         // a successful partial connect reply.
-        let (during_catalog, _) =
-            tokio::join!(bridge.dispatch(page_connect("c", None), &caps), async {
-                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                bridge
-                    .dispatch(
-                        McpBridgeAction::Disconnect {
-                            project_key: "p".into(),
-                            server_id: "c".into(),
-                        },
-                        &caps,
-                    )
-                    .await
-            });
+        let (during_catalog, _) = tokio::join!(bridge.dispatch(page_connect("c", None)), async {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            bridge
+                .dispatch(McpBridgeAction::Disconnect {
+                    project_key: "p".into(),
+                    server_id: "c".into(),
+                })
+                .await
+        });
         assert!(
             during_catalog
                 .error
@@ -2409,11 +2297,10 @@ mod web_bridge {
 
         // Whole-bridge teardown during initialization must revoke the connect and leave no
         // live session.
-        let (during_teardown, ()) =
-            tokio::join!(bridge.dispatch(page_connect("i", None), &caps), async {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                bridge.disconnect_all().await;
-            });
+        let (during_teardown, ()) = tokio::join!(bridge.dispatch(page_connect("i", None)), async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            bridge.disconnect_all().await;
+        });
         assert!(
             during_teardown
                 .error
@@ -2430,7 +2317,7 @@ mod web_bridge {
         let (bridge, _store) = bridge(vec![stdio("s", "S", "--catalog --slow-prompts 36")]);
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            bridge.dispatch(agent_call(Some("S"), "who", None), &all()),
+            bridge.dispatch(agent_call(Some("S"), "who", None)),
         )
         .await
         .unwrap_or_else(|_| panic!("cold agent call waited for slow prompts/list"));
@@ -2447,8 +2334,8 @@ mod web_bridge {
         ]);
         // Unadvertised prompts/list returning -32603 is a typed partial error, not unsupported.
         for reply in [
-            bridge.dispatch(page_connect("f", None), &all()).await,
-            bridge.dispatch(agent_connect("F"), &all()).await,
+            bridge.dispatch(page_connect("f", None)).await,
+            bridge.dispatch(agent_connect("F")).await,
         ] {
             assert_eq!(reply.error, None, "{reply:?}");
             assert_eq!(reply.result["status"], json!("partial"), "{reply:?}");
@@ -2461,8 +2348,8 @@ mod web_bridge {
 
         // A peer that exits during prompts/list must fail connect and agree with picker liveness.
         for reply in [
-            bridge.dispatch(page_connect("x", None), &all()).await,
-            bridge.dispatch(agent_connect("X"), &all()).await,
+            bridge.dispatch(page_connect("x", None)).await,
+            bridge.dispatch(agent_connect("X")).await,
         ] {
             assert!(
                 reply
@@ -2473,12 +2360,9 @@ mod web_bridge {
             );
         }
         let listed = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         assert_eq!(listed.result["servers"][1]["connected"], json!(false));
         bridge.disconnect_all().await;
@@ -2522,7 +2406,6 @@ mod web_bridge {
             ..McpServerDraft::default()
         };
         let (bridge, _store) = bridge(vec![draft]);
-        let caps = all();
 
         bridge.set_config_context("local:A", Some("p"), None);
         bridge.set_config_visible(true);
@@ -2531,32 +2414,26 @@ mod web_bridge {
                 .await
                 .expect("fixture opened SSE GET without an endpoint");
             let list = bridge
-                .dispatch(
-                    McpBridgeAction::Servers {
-                        project_key: "p".into(),
-                    },
-                    &caps,
-                )
+                .dispatch(McpBridgeAction::Servers {
+                    project_key: "p".into(),
+                })
                 .await;
             let pending = list.result["servers"][0]["logGeneration"]
                 .as_u64()
                 .expect("opening generation");
             assert!(list.result["servers"][0]["generation"].is_null());
             let cancelled = bridge
-                .dispatch(
-                    McpBridgeAction::Disconnect {
-                        project_key: "p".into(),
-                        server_id: "sse-cancel".into(),
-                    },
-                    &caps,
-                )
+                .dispatch(McpBridgeAction::Disconnect {
+                    project_key: "p".into(),
+                    server_id: "sse-cancel".into(),
+                })
                 .await;
             assert!(cancelled.error.is_none());
             pending
         };
         let exercise = async {
             tokio::join!(
-                bridge.dispatch(page_connect("sse-cancel", None), &caps),
+                bridge.dispatch(page_connect("sse-cancel", None)),
                 cancel,
                 server
             )
@@ -2572,12 +2449,9 @@ mod web_bridge {
                 .is_some_and(|e| e.contains("replaced this"))
         );
         let list = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &caps,
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         assert_eq!(list.result["servers"][0]["connected"], false);
         assert_eq!(list.result["servers"][0]["logGeneration"], generation);
@@ -2606,7 +2480,7 @@ mod web_bridge {
             server_id: None,
             workspace_root: None,
         };
-        let before = bridge.dispatch(probe(), &all()).await.error.unwrap();
+        let before = bridge.dispatch(probe()).await.error.unwrap();
         assert!(before.contains("assign"), "{before}");
         assert_eq!(
             saved
@@ -2622,28 +2496,21 @@ mod web_bridge {
             }))
             .unwrap()
         };
-        let caps = caps(&["mcp.configure"]);
-        assert!(bridge.dispatch(assign(true), &caps).await.error.is_some());
-        assert_eq!(
-            bridge.dispatch(assign(false), &caps).await.result["count"],
-            1
-        );
+        assert!(bridge.dispatch(assign(true)).await.error.is_some());
+        assert_eq!(bridge.dispatch(assign(false)).await.result["count"], 1);
         assert!(
             McpServerStore::load_from_file(&path)
                 .unwrap()
                 .project(raw)
                 .is_some()
         );
-        assert_eq!(
-            bridge.dispatch(assign(true), &caps).await.result["assigned"],
-            true
-        );
-        let after = bridge.dispatch(probe(), &all()).await.error.unwrap();
+        assert_eq!(bridge.dispatch(assign(true)).await.result["assigned"], true);
+        let after = bridge.dispatch(probe()).await.error.unwrap();
         assert!(after.contains("Existing server (saved-id)"), "{after}");
         let other = format!("other:{raw}");
         bridge.set_config_context("other:thread-2", Some(&other), None);
         let reply = bridge
-            .dispatch(McpBridgeAction::Servers { project_key: other }, &all())
+            .dispatch(McpBridgeAction::Servers { project_key: other })
             .await;
         assert_eq!(reply.result["servers"], json!([]));
         std::fs::remove_dir_all(dir).unwrap();
@@ -2668,7 +2535,7 @@ mod web_bridge {
 
         assert!(
             bridge
-                .dispatch(page_connect("a", None), &all())
+                .dispatch(page_connect("a", None))
                 .await
                 .error
                 .is_some()
@@ -2676,17 +2543,14 @@ mod web_bridge {
         bridge.set_config_context("local:thread", Some("other"), None);
         assert!(
             bridge
-                .dispatch(page_connect("a", None), &all())
+                .dispatch(page_connect("a", None))
                 .await
                 .error
                 .is_some()
         );
         bridge.set_config_context("local:thread", Some("p"), None);
         let connected = bridge
-            .dispatch(
-                page_connect("a", Some("/missing/guest-supplied-path")),
-                &all(),
-            )
+            .dispatch(page_connect("a", Some("/missing/guest-supplied-path")))
             .await;
         assert_eq!(connected.error, None, "{connected:?}");
         let generation = connected.generation.expect("generation");
@@ -2694,26 +2558,20 @@ mod web_bridge {
         // Corrupt the settings file: picker and refresh must fail, and the live session must stay.
         std::fs::write(&path, "{not valid json").expect("corrupt store");
         let servers = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         assert!(
             servers.error.is_some(),
             "malformed store must error: {servers:?}"
         );
         let tools = bridge
-            .dispatch(
-                McpBridgeAction::Tools {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                    generation: Some(generation),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Tools {
+                project_key: "p".into(),
+                server_id: "a".into(),
+                generation: Some(generation),
+            })
             .await;
         assert!(
             tools.error.is_some(),
@@ -2723,16 +2581,13 @@ mod web_bridge {
         // Once the file is valid again, the same live generation still answers.
         std::fs::write(&path, valid_json).expect("restore store");
         let called = bridge
-            .dispatch(
-                McpBridgeAction::Call {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                    tool: "who".into(),
-                    arguments: Map::new(),
-                    generation: Some(generation),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Call {
+                project_key: "p".into(),
+                server_id: "a".into(),
+                tool: "who".into(),
+                arguments: Map::new(),
+                generation: Some(generation),
+            })
             .await;
         assert_eq!(called.error, None, "{called:?}");
         assert_eq!(text(&called), "first");
@@ -2743,20 +2598,17 @@ mod web_bridge {
     #[tokio::test]
     async fn page_call_is_refused_after_failed_tools_refresh() {
         let (bridge, _store) = bridge(vec![stdio("a", "A", "--fail-relist")]);
-        let connected = bridge.dispatch(page_connect("a", None), &all()).await;
+        let connected = bridge.dispatch(page_connect("a", None)).await;
         assert_eq!(connected.error, None, "{connected:?}");
         let generation = connected.generation.expect("generation");
 
         // Trigger a failed tools refresh, which forgets the previous tool list.
         let refreshed = bridge
-            .dispatch(
-                McpBridgeAction::Tools {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                    generation: Some(generation),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Tools {
+                project_key: "p".into(),
+                server_id: "a".into(),
+                generation: Some(generation),
+            })
             .await;
         assert!(
             refreshed.error.is_some(),
@@ -2765,16 +2617,13 @@ mod web_bridge {
 
         // Page Call on the same generation must be refused without running the tool.
         let called = bridge
-            .dispatch(
-                McpBridgeAction::Call {
-                    project_key: "p".into(),
-                    server_id: "a".into(),
-                    tool: "who".into(),
-                    arguments: Map::new(),
-                    generation: Some(generation),
-                },
-                &all(),
-            )
+            .dispatch(McpBridgeAction::Call {
+                project_key: "p".into(),
+                server_id: "a".into(),
+                tool: "who".into(),
+                arguments: Map::new(),
+                generation: Some(generation),
+            })
             .await;
         assert!(
             called

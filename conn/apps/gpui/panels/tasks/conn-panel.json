@@ -5,11 +5,7 @@
   "needsProject": false,
   "entry": "dist/index.html",
   "webmcp": true,
-  "capabilities": [
-    "api.send",
-    "conn.events.orbit_tasks",
-    "conn.host.actions"
-  ],
+  "capabilities": ["api.send"],
   "tools": [
     {
       "name": "list_tasks",

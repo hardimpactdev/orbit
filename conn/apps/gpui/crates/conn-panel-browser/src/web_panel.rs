@@ -131,64 +131,28 @@ impl WebPanelConfig {
         }
     }
 
-    /// Returns the subset of declared bridge capabilities permitted for `base_url`.
+    /// The bridge switch (`{"api.send"}`) when `base_url` is at a registered origin (a profile
+    /// row's `url` or `dev.url`, a local manifest's configured `url`, or the bridge's loopback
+    /// origin for a static panel) and the registration enables it; empty otherwise.
     ///
-    /// - A panel holds its declared capabilities when `base_url` is at a registered origin
-    ///   (a profile row's `url` or `dev.url`, a local manifest's configured `url`, or the
-    ///   bridge's loopback origin for a static/bundled panel).
-    /// - `conn.*` and `mcp.*` grants hold only for their owning bundled panel served from
-    ///   `Contents/Resources/panels` (`grant_allowed`).
-    /// - Unknown capability strings (such as the retired `orbit.gateway`) are ignored.
+    /// One switch grants the whole bridge: requests from the Mac, the allowed Conn calls, the
+    /// events streams, host actions and MCP. No panel id and no install location takes part.
+    /// Other capability strings, including the older `conn.*` and `mcp.*` names, grant nothing.
     #[must_use]
     pub fn effective_capabilities(&self, base_url: &str) -> HashSet<String> {
         if !self.origin_is_registered(base_url) {
             return HashSet::new();
         }
-        self.capabilities
-            .iter()
-            .filter(|cap| self.grant_allowed(cap))
-            .cloned()
-            .collect()
+        self.switch()
     }
 
-    /// A declared capability this panel may hold. `mcp.*` and `conn.*` grants reach local MCP
-    /// servers, host RPCs, or desktop shell actions, so only the owning bundled panel served from
-    /// its own files inside `Contents/Resources/panels` keeps them; a user or profile copy with
-    /// the same id, another add-on, or a panel at a loopback, dev, or remote URL does not.
-    fn grant_allowed(&self, capability: &str) -> bool {
-        if capability.starts_with("conn.") {
-            let served_root = self
-                .static_root
-                .as_ref()
-                .filter(|_| self.external_url.is_none())
-                .map(|root| root.root_dir.as_path());
-            return super::web_host_bridge::bundled_host_capability_eligible(
-                &self.id,
-                capability,
-                served_root,
-                super::addons::bundled_panels_dir().as_deref(),
-            );
-        }
-        if capability.starts_with("mcp.") {
-            #[cfg(feature = "panel-mcp")]
-            {
-                let served_root = self
-                    .static_root
-                    .as_ref()
-                    .filter(|_| self.external_url.is_none())
-                    .map(|root| root.root_dir.as_path());
-                return conn_mcp_client::bridge::mcp_capability_eligible(
-                    &self.id,
-                    served_root,
-                    super::addons::bundled_panels_dir().as_deref(),
-                );
-            }
-            #[cfg(not(feature = "panel-mcp"))]
-            {
-                return false;
-            }
-        }
-        capability == CAPABILITY_API_SEND
+    /// `{"api.send"}` when the registration declares it, wherever the panel is mounted.
+    fn switch(&self) -> HashSet<String> {
+        self.capabilities
+            .iter()
+            .filter(|cap| *cap == CAPABILITY_API_SEND)
+            .cloned()
+            .collect()
     }
 
     /// True when this panel needs a local loopback [`WebBridge`] started (either to serve local
@@ -196,10 +160,7 @@ impl WebPanelConfig {
     #[must_use]
     pub fn needs_bridge(&self) -> bool {
         match &self.external_url {
-            None => {
-                self.static_root.is_some()
-                    || self.capabilities.iter().any(|cap| self.grant_allowed(cap))
-            }
+            None => self.static_root.is_some() || !self.switch().is_empty(),
             Some(external) => !self.effective_capabilities(external).is_empty(),
         }
     }
@@ -247,12 +208,7 @@ impl WebPanelConfig {
             static_roots.insert(self.id.clone(), root);
         }
         let capabilities = match &self.external_url {
-            None => self
-                .capabilities
-                .iter()
-                .filter(|cap| self.grant_allowed(cap))
-                .cloned()
-                .collect(),
+            None => self.switch(),
             Some(external) => self.effective_capabilities(external),
         };
         // Saved requests never reach a remote origin.
@@ -351,6 +307,21 @@ pub struct WebPanelContext {
     pub owner_key: String,
     pub thread_id: Option<String>,
     pub project_id: Option<String>,
+    pub workspace_root: Option<String>,
+    /// The owner's MCP scope. Every bridged host takes it from its owner, whatever its panel id.
+    pub mcp: WebPanelMcpScope,
+}
+
+/// The MCP scope of a panel's owner (environment, thread, project), the same for every panel
+/// the owner shows. A bridged host binds its MCP editor and sessions to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPanelMcpScope {
+    /// The environment-qualified project key (`environment:project`), or `None` for a thread
+    /// without a project (General).
+    pub project_key: Option<String>,
+    /// The local project folder MCP programs may start in: only for a project thread in the
+    /// primary environment, never for General, a scratch project or a linked environment.
     pub workspace_root: Option<String>,
 }
 
@@ -1009,7 +980,7 @@ pub enum WebPanelEvent {
         url: String,
         background: bool,
     },
-    /// A trusted bundled web panel dispatched an allowlisted host shell intent (`POST /conn/host-action`).
+    /// A bridged web panel dispatched a validated host shell intent (`POST /conn/host-action`).
     HostAction(super::web_host_bridge::HostPanelAction),
 }
 
@@ -1069,6 +1040,8 @@ pub struct WebPanelHost {
     test_page: Option<Arc<dyn Cdp>>,
     #[cfg(any(test, feature = "test-support"))]
     invoked_tools_for_test: Vec<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    reloads_for_test: usize,
     _surface_sub: Subscription,
     bridge: Option<WebBridge>,
     attach_bridge_credentials: bool,
@@ -1210,38 +1183,16 @@ impl WebPanelHost {
                 bridge_config.api_response_tx = Some(tx);
                 api_response_rx = Some(rx);
             }
-            if bridge_config
-                .capabilities
-                .iter()
-                .any(|cap| cap.starts_with("conn."))
-            {
-                let needs_connection = bridge_config.capabilities.iter().any(|cap| {
-                    matches!(
-                        cap.as_str(),
-                        super::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS
-                            | super::web_host_bridge::CAPABILITY_CONN_RPC_PULL_REQUESTS
-                            | super::web_host_bridge::CAPABILITY_CONN_EVENTS_LINKED_ITEMS
-                            | super::web_host_bridge::CAPABILITY_CONN_EVENTS_PULL_REQUESTS
-                    )
-                });
-                let needs_orbit_tasks = bridge_config
-                    .capabilities
-                    .contains(super::web_host_bridge::CAPABILITY_CONN_EVENTS_ORBIT_TASKS);
-                let needs_host_actions = bridge_config
-                    .capabilities
-                    .contains(super::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS);
-                let bridge_action_tx = if needs_host_actions {
-                    let (action_tx, action_rx) = tokio::sync::mpsc::channel(32);
-                    host_action_tx = Some(action_tx.clone());
-                    host_action_rx = Some(action_rx);
-                    Some(action_tx)
-                } else {
-                    None
-                };
+            // The bridge switch wires the whole host side: the owner's connection for Conn calls
+            // and streams, the Orbit Tasks feed, and the host action channel.
+            if super::web_host_bridge::bridge_enabled(&bridge_config.capabilities) {
+                let (action_tx, action_rx) = tokio::sync::mpsc::channel(32);
+                host_action_tx = Some(action_tx.clone());
+                host_action_rx = Some(action_rx);
                 bridge_config.host_runtime = Some(super::web_host_bridge::HostBridgeRuntime {
-                    connection: needs_connection.then_some(connection_rx),
-                    orbit_tasks: if needs_orbit_tasks { orbit_tasks } else { None },
-                    host_action_tx: bridge_action_tx,
+                    connection: Some(connection_rx),
+                    orbit_tasks,
+                    host_action_tx: Some(action_tx),
                 });
             }
             match WebBridge::start_with_config(bridge_config) {
@@ -1446,6 +1397,8 @@ impl WebPanelHost {
             test_page,
             #[cfg(any(test, feature = "test-support"))]
             invoked_tools_for_test: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            reloads_for_test: 0,
             surface,
             _surface_sub: surface_sub,
             bridge,
@@ -1776,6 +1729,18 @@ impl WebPanelHost {
         &self.invoked_tools_for_test
     }
 
+    /// Stands in for the page posting a WebMCP message (`webmcp:tools_changed`, `webmcp:reset`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn webmcp_message_for_test(&mut self, value: &Value, cx: &mut Context<'_, Self>) {
+        self.handle_surface_message(value, cx);
+    }
+
+    /// How often [`Self::reload`] reloaded the page.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reloads_for_test(&self) -> usize {
+        self.reloads_for_test
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn page_loaded_for_test(&self, cx: &mut Context<'_, Self>) {
         let url = self.target_url.clone();
@@ -1860,6 +1825,14 @@ impl WebPanelHost {
         }
     }
 
+    /// The bridge address and token, as the page receives them in `setBridge`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bridge_for_test(&self) -> Option<(String, String)> {
+        self.bridge
+            .as_ref()
+            .map(|bridge| (bridge.url(), bridge.token().to_owned()))
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_page(&mut self, page: Arc<dyn Cdp>) {
         self.test_page = Some(page);
@@ -1930,6 +1903,12 @@ impl WebPanelHost {
         }
     }
 
+    /// Whether the panel's page is shown.
+    #[must_use]
+    pub fn is_visible(&self, cx: &gpui_kit::App) -> bool {
+        self.surface.read(cx).is_visible()
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         #[cfg(feature = "panel-mcp")]
         if let Some(bridge) = &self.bridge {
@@ -1944,6 +1923,10 @@ impl WebPanelHost {
 
     /// Reloads the web panel's current page and re-pushes theme/context once it finishes loading.
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.reloads_for_test += 1;
+        }
         self.page_loaded = false;
         self.live_tools = None;
         self.surface.read(cx).reload_page();
@@ -2321,6 +2304,7 @@ mod tests {
             #[cfg(feature = "panel-api")]
             requests_scope: None,
             settings: None,
+            mcp: Default::default(),
         };
         let original = context("t1", "p1");
         assert!(queued_call_context_holds(None, &context("t2", "p2")).is_ok());
@@ -2728,6 +2712,7 @@ mc.registerTool({{
             entry_rel_path: None,
             synced: false,
             bundled: false,
+            placeholder: None,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -2745,7 +2730,7 @@ mc.registerTool({{
         assert!(!target_url.contains("token="));
         assert!(!target_url.contains("bridge="));
 
-        // Retired or bundled-only capabilities never grant bridge credentials to a remote panel.
+        // Retired and older capability names never grant bridge credentials to a remote panel.
         let mut remote_with_retired_caps = config;
         remote_with_retired_caps.capabilities = vec![
             "orbit.gateway".to_owned(),
@@ -2754,14 +2739,14 @@ mc.registerTool({{
         ];
         assert!(
             !remote_with_retired_caps.needs_bridge(),
-            "remote panel declaring only retired or bundled capabilities must not start a bridge"
+            "remote panel declaring only retired or older capability names must not start a bridge"
         );
         let (remote_url, remote_attach) = remote_with_retired_caps
             .resolve_target_url(Some(("http://127.0.0.1:54321", "super-secret-token")));
         assert_eq!(remote_url, "https://orbit.test");
         assert!(
             !remote_attach,
-            "retired or bundled capabilities must never attach bridge credentials"
+            "retired or older capability names must never attach bridge credentials"
         );
     }
 
@@ -2794,6 +2779,7 @@ mc.registerTool({{
             entry_rel_path: None,
             synced: true,
             bundled: false,
+            placeholder: None,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -2804,7 +2790,7 @@ mc.registerTool({{
         assert_eq!(
             caps,
             HashSet::from([CAPABILITY_API_SEND.to_owned()]),
-            "registered HTTPS panel keeps only api.send and drops retired/bundled capabilities"
+            "registered HTTPS panel holds the switch; retired and older names add nothing"
         );
         assert!(
             config
@@ -2892,9 +2878,11 @@ mc.registerTool({{
         assert!(bundled.allowed_origins.is_empty());
     }
 
-    #[cfg(feature = "panel-mcp")]
+    /// The switch, not the panel id or where its files are, decides the grant: the packaged MCP
+    /// panel, a user copy with its id, another panel, and a registered loopback page all get the
+    /// same bridge from `api.send`, and nothing from the older names alone.
     #[test]
-    fn only_the_bundled_mcp_entry_keeps_mcp_grants() {
+    fn the_switch_grants_the_same_bridge_wherever_the_panel_is_served() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let bundled_dir = temp.path().join("Conn.app/Contents/Resources/panels");
         let official = bundled_dir.join("mcp-addon");
@@ -2903,7 +2891,10 @@ mc.registerTool({{
             std::fs::create_dir_all(dir).expect("panel dir");
         }
         let _bundled = super::super::addons::set_test_bundled_panels_dir(Some(bundled_dir));
-        let config = |id: &str, root: &std::path::Path, external: Option<&str>| WebPanelConfig {
+        let config = |id: &str,
+                      root: &std::path::Path,
+                      external: Option<&str>,
+                      capabilities: &[&str]| WebPanelConfig {
             id: id.to_owned(),
             label: "MCP Client".to_owned(),
             external_url: external.map(str::to_owned),
@@ -2912,35 +2903,48 @@ mc.registerTool({{
                 root_dir: root.to_path_buf(),
                 entry_rel_path: "dist/index.html".to_owned(),
             }),
-            capabilities: vec!["mcp.call".to_owned(), "api.send".to_owned()],
+            capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
             registered_origins: HashSet::new(),
             requests_store: None,
         };
-        let bundled = config("mcp-addon", &official, None);
-        assert!(bundled.bridge_config().capabilities.contains("mcp.call"));
-        assert!(
-            bundled
-                .effective_capabilities("http://127.0.0.1:1/panels/mcp-addon/dist/index.html")
-                .contains("mcp.call")
-        );
-        for (why, denied) in [
+        let older = [
+            "mcp.call",
+            "mcp.configure",
+            "conn.host.actions",
+            "conn.rpc.linked_items",
+        ];
+        let mut with_switch = older.to_vec();
+        with_switch.push(CAPABILITY_API_SEND);
+        let switch = HashSet::from([CAPABILITY_API_SEND.to_owned()]);
+        for (why, id, root, external) in [
+            ("the packaged MCP panel", "mcp-addon", &official, None),
+            ("a user copy with its id", "mcp-addon", &user_copy, None),
             (
-                "a user copy with the official id",
-                config("mcp-addon", &user_copy, None),
+                "a registered loopback page",
+                "mcp-addon",
+                &official,
+                Some("http://127.0.0.1:5173"),
             ),
+            ("another panel", "other-addon", &user_copy, None),
             (
-                "the bundled copy at a loopback dev URL",
-                config("mcp-addon", &official, Some("http://127.0.0.1:5173")),
-            ),
-            ("another add-on", config("other-addon", &user_copy, None)),
-            (
-                "another add-on at a loopback",
-                config("other-addon", &user_copy, Some("http://localhost:5173")),
+                "another panel at a loopback",
+                "other-addon",
+                &user_copy,
+                Some("http://localhost:5173"),
             ),
         ] {
-            let caps = denied.bridge_config().capabilities;
-            assert!(!caps.contains("mcp.call"), "{why}: {caps:?}");
-            assert!(caps.contains("api.send"), "{why}: other grants stay");
+            let granted = config(id, root, external, &with_switch);
+            assert_eq!(granted.bridge_config().capabilities, switch, "{why}");
+            let (_, attach) = granted.resolve_target_url(Some(("http://127.0.0.1:1", "tok")));
+            assert!(attach, "{why}: credentials reach the registered page");
+
+            let denied = config(id, root, external, &older);
+            assert!(
+                denied.bridge_config().capabilities.is_empty(),
+                "{why}: older names alone grant nothing"
+            );
+            let (url, attach) = denied.resolve_target_url(Some(("http://127.0.0.1:1", "tok")));
+            assert!(!attach && !url.contains("tok"), "{why}: no token");
         }
     }
 
@@ -3071,6 +3075,7 @@ mc.registerTool({{
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
             bundled: false,
+            placeholder: None,
         };
         let static_cfg = WebPanelConfig::for_addon(&local_static);
         assert!(!static_cfg.is_preview_route);
@@ -3217,6 +3222,7 @@ mc.registerTool({{
                         project_id: None,
                         workspace_root: None,
                         settings: None,
+                        mcp: Default::default(),
                     };
                     cx.new(|cx| {
                         WebPanelHost::new(
@@ -3281,7 +3287,7 @@ mc.registerTool({{
         assert!(waiting(cx), "the toolbar task still waits");
     }
 
-    /// Hosted run 49216376346: a bundled panel's bridge shuts down on its runtime thread
+    /// Hosted run 49216376346: a bridged panel's bridge shuts down on its runtime thread
     /// (`conn-client`), and the last host action sender dropped there woke the waiting host action
     /// task, which GPUI's test scheduler reports as nondeterminism. Here the host action task is
     /// parked in `recv` first and still dispatches, then the bridge goes while the host stays, and
@@ -3291,9 +3297,7 @@ mc.registerTool({{
     fn a_host_action_bridge_shutting_down_never_wakes_the_host_from_its_runtime(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use super::super::web_host_bridge::{
-            CAPABILITY_CONN_HOST_ACTIONS, HostPanelAction, PULL_REQUEST_ADDON_ID,
-        };
+        use super::super::web_host_bridge::HostPanelAction;
         use gpui_kit::{AppContext as _, WindowOptions};
 
         struct DummyCdp;
@@ -3310,29 +3314,24 @@ mc.registerTool({{
         }
 
         let temp = tempfile::TempDir::new().expect("temp dir");
-        let bundled = temp.path().join("bundled");
-        let panel_dir = bundled.join(PULL_REQUEST_ADDON_ID);
+        let panel_dir = temp.path().join("registered-panel");
         std::fs::create_dir_all(panel_dir.join("dist")).expect("panel dir");
-        let _bundled = super::super::addons::set_test_bundled_panels_dir(Some(bundled));
         let config = WebPanelConfig {
-            id: PULL_REQUEST_ADDON_ID.to_owned(),
-            label: "Pull request".to_owned(),
+            id: "registered-panel".to_owned(),
+            label: "Registered panel".to_owned(),
             external_url: None,
             is_preview_route: false,
             static_root: Some(StaticAddonRoot {
                 root_dir: panel_dir,
                 entry_rel_path: "dist/index.html".to_owned(),
             }),
-            capabilities: vec![CAPABILITY_CONN_HOST_ACTIONS.to_owned()],
+            capabilities: vec![CAPABILITY_API_SEND.to_owned()],
             registered_origins: HashSet::new(),
             requests_store: None,
         };
         assert!(
-            config
-                .bridge_config()
-                .capabilities
-                .contains(CAPABILITY_CONN_HOST_ACTIONS),
-            "the bundled panel holds host actions"
+            super::super::web_host_bridge::bridge_enabled(&config.bridge_config().capabilities),
+            "the panel holds the bridge, host actions included"
         );
 
         let actions = std::rc::Rc::new(std::cell::Cell::new(0_usize));
@@ -3355,6 +3354,7 @@ mc.registerTool({{
                         project_id: None,
                         workspace_root: None,
                         settings: None,
+                        mcp: Default::default(),
                     };
                     cx.new(|cx| {
                         WebPanelHost::new(
@@ -3499,6 +3499,7 @@ mc.registerTool({{
                         project_id: None,
                         workspace_root: None,
                         settings: None,
+                        mcp: Default::default(),
                     };
                     let host = cx.new(|cx| {
                         WebPanelHost::new(
@@ -3573,81 +3574,71 @@ mc.registerTool({{
         );
     }
 
+    /// Agent scripts stay disabled for every panel that holds the bridge, packaged or not; a
+    /// panel carrying only the older names holds nothing and keeps scripts.
     #[test]
-    fn bundled_conn_capabilities_require_bundle_dir_and_disable_preview_scripts() {
+    fn every_bridged_panel_disables_agent_scripts() {
         let temp = tempfile::TempDir::new().expect("tempdir");
-        let bundled_dir = temp.path().join("bundled");
-        let panel_dir = bundled_dir.join(crate::web_host_bridge::LINKED_ITEMS_ADDON_ID);
-        std::fs::create_dir_all(panel_dir.join("dist")).expect("mkdir");
-        std::fs::write(panel_dir.join("dist/index.html"), "<!doctype html>").expect("write");
-
-        let _guard = super::super::addons::set_test_bundled_panels_dir(Some(bundled_dir));
-        let make_addon =
-            |bundled: bool, root: Option<std::path::PathBuf>, url: Option<String>| PanelAddon {
+        let make_addon = |dir: &str, bundled: bool, capabilities: &[&str]| {
+            let root = temp.path().join(dir);
+            std::fs::create_dir_all(root.join("dist")).expect("mkdir");
+            std::fs::write(root.join("dist/index.html"), "<!doctype html>").expect("write");
+            PanelAddon {
                 manifest: super::super::addons::PanelAddonManifest {
-                    id: crate::web_host_bridge::LINKED_ITEMS_ADDON_ID.to_owned(),
+                    id: "linked-items-addon".to_owned(),
                     name: "Linked items".to_owned(),
                     icon: None,
                     needs_project: false,
                     entry: Some("dist/index.html".to_owned()),
-                    url,
+                    url: None,
                     preview_url: None,
                     orbit_project: None,
                     dev_url: None,
                     profile_origins: None,
                     settings: None,
                     order: None,
-                    capabilities: vec![
-                        crate::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS.to_owned(),
-                        crate::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS.to_owned(),
-                    ],
+                    capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
                     webmcp: false,
                     tools: Vec::new(),
                 },
-                root_dir: root,
+                root_dir: Some(root),
                 entry_rel_path: Some("dist/index.html".to_owned()),
                 synced: false,
                 bundled,
-            };
-
-        // Genuine bundled panel keeps its declared conn.* capabilities in bridge_config and
-        // disables scripts in preview_policy.
-        let bundled_addon = make_addon(true, Some(panel_dir.clone()), None);
-        let bridge_cfg = WebPanelConfig::for_addon(&bundled_addon).bridge_config();
-        assert!(
-            bridge_cfg
-                .capabilities
-                .contains(crate::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS)
-        );
-        assert!(
-            bridge_cfg
-                .capabilities
-                .contains(crate::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS)
-        );
-        let policy = bundled_addon.preview_policy(None);
-        assert!(!policy.scripts, "conn.* panels must disable agent scripts");
-        assert_eq!(policy.private_params, ["bridge", "token"]);
-
-        // User-installed copy outside bundled dir is stripped of all conn.* capabilities.
-        let user_dir = temp.path().join("user").join("linked-items-addon");
-        std::fs::create_dir_all(user_dir.join("dist")).expect("mkdir");
-        let user_addon = make_addon(false, Some(user_dir), None);
-        let user_bridge = WebPanelConfig::for_addon(&user_addon).bridge_config();
-        assert!(
-            user_bridge.capabilities.is_empty(),
-            "non-bundled copy must receive zero conn.* capabilities"
-        );
-
-        // Even a bundled manifest routed to an external loopback URL gets zero conn.* capabilities.
-        let external_addon = make_addon(
+                placeholder: None,
+            }
+        };
+        for (why, addon) in [
+            (
+                "packaged",
+                make_addon("bundled", true, &[CAPABILITY_API_SEND]),
+            ),
+            (
+                "user copy",
+                make_addon("user", false, &[CAPABILITY_API_SEND]),
+            ),
+        ] {
+            let policy = addon.preview_policy(None);
+            assert!(
+                !policy.scripts,
+                "{why}: a bridged panel runs no agent scripts"
+            );
+            assert_eq!(policy.private_params, ["bridge", "token"]);
+        }
+        let older = make_addon(
+            "older",
             true,
-            Some(panel_dir),
-            Some("http://127.0.0.1:5173".to_owned()),
+            &["conn.rpc.linked_items", "conn.host.actions", "mcp.call"],
         );
-        let external_bridge = WebPanelConfig::for_addon(&external_addon).bridge_config();
         assert!(
-            external_bridge.capabilities.is_empty(),
-            "external_url route must not receive bundled conn.* capabilities"
+            WebPanelConfig::for_addon(&older)
+                .bridge_config()
+                .capabilities
+                .is_empty()
+        );
+        assert!(
+            older.preview_policy(None).scripts,
+            "no bridge, scripts stay"
         );
     }
 }

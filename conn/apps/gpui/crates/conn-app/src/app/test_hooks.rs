@@ -37,6 +37,39 @@ impl ConnApp {
         cx.notify();
     }
 
+    /// The route controls the header shows: panel id, active address, default address and
+    /// whether a preview route is active.
+    pub(crate) fn route_switcher_for_test(
+        &self,
+        cx: &App,
+    ) -> Option<(String, String, Option<String>, bool)> {
+        let open_tabs = self.visible_right_panel_tabs();
+        let surface =
+            self.right_panel
+                .read(cx)
+                .displayed_surface(self.right_panel_surface(), &open_tabs, cx);
+        self.route_addon_for_surface(&surface)
+            .map(|(addon, active)| {
+                (
+                    addon.manifest.id.clone(),
+                    active,
+                    addon.default_url(),
+                    addon.preview_url().is_some(),
+                )
+            })
+    }
+
+    /// Starts as a Mac with Orbit sync on that has neither read nor cached a profile.
+    pub(crate) fn await_orbit_profile_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.orbit.awaits_profile = true;
+        self.reload_panel_addons(cx);
+    }
+
+    /// The tab a launcher letter opens.
+    pub(crate) fn menu_shortcut_tab_for_test(&self, key: &str) -> Option<RightPanelTab> {
+        super::right_panel::resolve_menu_shortcut_tab(key, &self.panel_addons)
+    }
+
     pub(crate) fn apply_orbit_profile_fetch_for_test(
         &mut self,
         result: crate::orbit_sync::OrbitFetchResult,

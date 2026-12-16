@@ -304,3 +304,15 @@ body,
 .tasks-spin {
   animation: tasks-spin 0.9s linear infinite;
 }
+
+/* A working status glyph turns once every 8s, linear (`TURN_SECONDS`, conn-app `turning/mod.rs`;
+   `working-turn 8s linear infinite` in the lab). Native holds the turn when the system asks for
+   reduced motion, so does the panel. */
+.tasks-turn {
+  animation: tasks-spin 8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tasks-turn {
+    animation: none;
+  }
+}
