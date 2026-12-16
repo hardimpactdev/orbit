@@ -26,7 +26,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | Reason | Meaning and next step |
 | --- | --- |
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
-| `missing_receipt`, `turn_failed` | An agent turn failed, or ended twice without a valid receipt. Retry with `task:start`. |
+| `missing_receipt`, `turn_failed` | An agent turn failed, its work settled twice (once after a nudge) without a valid receipt, or the Conn Server refused to report when the work settles (the message has Conn's text). Retry with `task:start`. |
 | `check_failed` | The Project check failed after three repairs in a row. |
 | `start_failed` | An automatic resume of a waiting start failed. Start the task again with `task:start`. |
 | `publish_failed` | The approved commit could not be published. Retry with `task:start`. |
@@ -88,7 +88,7 @@ A task container holds **zero Gateway credentials**:
 The Gateway orchestrates each active task through `task_orchestration`, reacting to Conn Server events and verifying structured receipts at each gate:
 
 1. **`tasks.provision`:** Creates or prepares the task's development Instance, applies the task model guard (`ai-router:task-guard`), and starts the delivery agent thread.
-2. **Delivery receipt gate:** When the delivery agent finishes, the Gateway verifies its delivery receipt before advancing.
+2. **Delivery receipt gate:** When the delivery agent's work settles, the Gateway verifies its delivery receipt before advancing. A run can end while the agent's background build or subagent still works, so `orbit-agent` asks the task instance's Conn Server to report when the work is settled and only then reads the receipt.
 3. **`tasks.check`:** Runs automated checks and starts the review gate.
 4. **Review receipt gate:** Verifies the review receipt before publishing.
 5. **`tasks.sync`, `tasks.publish`, and `tasks.pr_ready`:** Syncs the branch, publishes commits through the Gateway's GitHub App, and marks the pull request ready for review. The Instance stays alive for fixup rounds until the pull request merges or closes.

@@ -516,6 +516,33 @@ enum RequestState {
     Settled,
 }
 
+/// An authoritative terminal outcome reported by the server for a runtime request.
+/// Never inferred from a run ending alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalRequestOutcome {
+    Resolved,
+    Cancelled,
+    Expired,
+}
+
+impl TerminalRequestOutcome {
+    fn from_runtime_status(status: RuntimeRequestStatus) -> Option<Self> {
+        match status {
+            RuntimeRequestStatus::Pending => None,
+            RuntimeRequestStatus::Resolved => Some(Self::Resolved),
+            RuntimeRequestStatus::Cancelled => Some(Self::Cancelled),
+            RuntimeRequestStatus::Expired => Some(Self::Expired),
+        }
+    }
+
+    fn turn_item_status(self) -> TurnItemStatus {
+        match self {
+            Self::Resolved => TurnItemStatus::Completed,
+            Self::Cancelled | Self::Expired => TurnItemStatus::Cancelled,
+        }
+    }
+}
+
 /// One runtime request's bookkeeping, keyed by its server request id.
 #[derive(Clone, Debug, Default)]
 struct RequestRecord {
@@ -529,6 +556,9 @@ struct RequestRecord {
     run_id: Option<String>,
     /// The stream sequence of the last update applied to this request.
     sequence: Option<i64>,
+    /// Authoritative terminal outcome reported by `runtime-request.updated` or an authoritative
+    /// snapshot (never set from a run ending alone).
+    terminal_outcome: Option<TerminalRequestOutcome>,
 }
 
 /// Private, bounded bookkeeping behind [`ThreadState::pending_requests`]: it keeps replayed,
@@ -1553,6 +1583,7 @@ impl ThreadState {
             self.task_links.observe_entry(entry);
         }
         self.restore_requests(&runtime_requests, request_items, sequence, authoritative);
+        self.reconcile_user_input_entries(&mut entries, authoritative);
         self.entries = entries;
         self.history_cursor = cursor;
         self.history = History::default();
@@ -1637,11 +1668,12 @@ impl ThreadState {
                 .then(|| projection_item_ordinal(&item))
                 .flatten();
 
-            let Some(entry) =
+            let Some(mut entry) =
                 map_projection_turn_item(item, Some((row.source_thread_id, row.source_item_id)))
             else {
                 continue;
             };
+            self.reconcile_user_input_entry(&mut entry, self.requests.floor.is_some());
             if let Some(ordinal) = ordinal {
                 self.ordinals
                     .entry(entry.id().to_owned())
@@ -2162,7 +2194,8 @@ impl ThreadState {
                     self.places.insert(id, place);
                 }
                 let ordinal = turn_item_ordinal(&ev.payload);
-                if let Some(entry) = map_turn_item(ev.payload) {
+                if let Some(mut entry) = map_turn_item(ev.payload) {
+                    self.reconcile_user_input_entry(&mut entry, false);
                     self.ordinals.insert(entry.id().to_owned(), ordinal);
                     self.task_links.observe_entry(&entry);
                     let mut changed = compaction_changed || detail_changed || request_changed;
@@ -2288,6 +2321,12 @@ impl ThreadState {
             record.sequence = sequence;
         }
         let settled = record.state == RequestState::Settled;
+        let terminal_outcome = TerminalRequestOutcome::from_runtime_status(request.status);
+        if let Some(outcome) = terminal_outcome {
+            record.terminal_outcome = Some(outcome);
+        } else if !settled {
+            record.terminal_outcome = None;
+        }
         let state = match PendingRequest::from_runtime_request(request) {
             Some(_) if settled || self.request_outlived_its_run(&request.id) => {
                 RequestState::Settled
@@ -2296,7 +2335,103 @@ impl ThreadState {
             None => RequestState::Settled,
         };
         self.requests.set_state(&request.id, state);
-        self.sync_pending_request(&request.id)
+        let mut changed = self.sync_pending_request(&request.id);
+        if let Some(outcome) = terminal_outcome {
+            changed |= self.settle_user_input_entries(&request.id, outcome);
+        }
+        changed
+    }
+
+    /// Reconciles one `TimelineEntry::UserInputRequest` against an authoritative terminal
+    /// runtime-request outcome. Never clears from run-end alone.
+    fn settle_user_input_entry(
+        entry: &mut TimelineEntry,
+        request_id: &str,
+        outcome: TerminalRequestOutcome,
+    ) -> bool {
+        let TimelineEntry::UserInputRequest {
+            request_id: entry_request_id,
+            status,
+            pending,
+            ..
+        } = entry
+        else {
+            return false;
+        };
+        if entry_request_id != request_id || !*pending {
+            return false;
+        }
+        *pending = false;
+        if is_pending_item_status(*status) {
+            *status = outcome.turn_item_status();
+        }
+        true
+    }
+
+    /// Reconciles all matching pending question timeline rows when their runtime request reaches
+    /// an authoritative terminal outcome without a matching `turn-item.updated` completion.
+    fn settle_user_input_entries(
+        &mut self,
+        request_id: &str,
+        outcome: TerminalRequestOutcome,
+    ) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            changed |= Self::settle_user_input_entry(entry, request_id, outcome);
+        }
+        changed
+    }
+
+    /// Reconciles one incoming `TimelineEntry::UserInputRequest` against authoritative request
+    /// status already known to [`Self::requests`]. When `authoritative_pending_set` is true, an
+    /// entry absent from [`Self::pending_requests`] is settled as cancelled.
+    fn reconcile_user_input_entry(
+        &self,
+        entry: &mut TimelineEntry,
+        authoritative_pending_set: bool,
+    ) -> Option<(String, TerminalRequestOutcome)> {
+        let TimelineEntry::UserInputRequest {
+            request_id,
+            pending: true,
+            ..
+        } = entry
+        else {
+            return None;
+        };
+        if request_id.is_empty() {
+            return None;
+        }
+        let outcome = self
+            .requests
+            .records
+            .get(request_id)
+            .and_then(|record| record.terminal_outcome)
+            .or_else(|| {
+                (authoritative_pending_set && !self.pending_requests.contains_key(request_id))
+                    .then_some(TerminalRequestOutcome::Cancelled)
+            })?;
+        let id = request_id.clone();
+        Self::settle_user_input_entry(entry, &id, outcome).then_some((id, outcome))
+    }
+
+    /// Reconciles all snapshot `UserInputRequest` entries against the restored runtime requests,
+    /// recording any absent pending question in [`Self::requests`] so late item replays cannot
+    /// reopen it.
+    fn reconcile_user_input_entries(&mut self, entries: &mut [TimelineEntry], authoritative: bool) {
+        let mut settled_from_snapshot = Vec::new();
+        for entry in entries.iter_mut() {
+            if let Some(settled) = self.reconcile_user_input_entry(entry, authoritative) {
+                settled_from_snapshot.push(settled);
+            }
+        }
+        if authoritative {
+            for (request_id, outcome) in settled_from_snapshot {
+                let record = self.requests.record(&request_id);
+                record.kind = Some(RuntimeRequestKind::UserInput);
+                record.terminal_outcome = Some(outcome);
+                self.requests.set_state(&request_id, RequestState::Settled);
+            }
+        }
     }
 
     /// Binds a request's item to it. An answered item settles its request, and so does an item
@@ -2341,6 +2476,7 @@ impl ThreadState {
             .filter(|(_, record)| {
                 matches!(record.state, RequestState::Pending(_))
                     && record.message_mode == Some(false)
+                    && record.kind != Some(RuntimeRequestKind::UserInput)
                     && record.run_id.as_deref() == Some(run.id.as_str())
             })
             .map(|(id, _)| id.clone())
@@ -2361,6 +2497,7 @@ impl ThreadState {
     fn request_outlived_its_run(&self, id: &str) -> bool {
         self.requests.records.get(id).is_some_and(|record| {
             record.message_mode == Some(false)
+                && record.kind != Some(RuntimeRequestKind::UserInput)
                 && record
                     .run_id
                     .as_deref()
@@ -2412,6 +2549,7 @@ impl ThreadState {
             };
         }
         for request in requests {
+            let terminal_outcome = TerminalRequestOutcome::from_runtime_status(request.status);
             let state = match PendingRequest::from_runtime_request(request) {
                 Some(pending) => RequestState::Pending(pending),
                 None => RequestState::Settled,
@@ -2429,6 +2567,7 @@ impl ThreadState {
                 ResponseCapability::Message(_)
             ));
             record.sequence = sequence.or(record.sequence);
+            record.terminal_outcome = terminal_outcome;
             self.requests.set_state(&request.id, state);
         }
         if !authoritative {
@@ -2447,6 +2586,10 @@ impl ThreadState {
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in gone {
+                let record = self.requests.record(&id);
+                if record.terminal_outcome.is_none() {
+                    record.terminal_outcome = Some(TerminalRequestOutcome::Cancelled);
+                }
                 self.requests.set_state(&id, RequestState::Settled);
             }
         }

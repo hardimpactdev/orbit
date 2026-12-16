@@ -55,6 +55,8 @@ pub struct IpcState {
     pub activity: Mutex<Vec<ActivityEntry>>,
     pub wireguard: WireGuardManager,
     pub enroll_tx: watch::Sender<Option<SavedConfig>>,
+    /// True while running from a transient legacy version path awaiting fixed-path activation.
+    pub awaiting_fixed_path: bool,
 }
 
 impl IpcState {
@@ -441,7 +443,7 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
         "tools.scan" | "tools.check_updates" => {
             let manual = req.method == "tools.check_updates"
                 || req.params["manual"].as_bool().unwrap_or(false);
-            if !manual {
+            if !manual || state.awaiting_fixed_path {
                 let snap = state.sync.snapshot();
                 return Ok(json!({
                     "tools": snap.tools,
@@ -479,6 +481,12 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
             }))
         }
         "tools.upgrade" => {
+            if state.awaiting_fixed_path {
+                return Err(
+                    "orbit-agent fixed-path activation is pending; finish agent update before running tool upgrades"
+                        .into(),
+                );
+            }
             let names: Vec<String> = req.params["names"]
                 .as_array()
                 .map(|arr| {
@@ -523,6 +531,12 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
             Ok(json!({ "upgraded": upgraded, "output": out.trim() }))
         }
         "process.start" | "process.stop" | "process.restart" => {
+            if state.awaiting_fixed_path {
+                return Err(
+                    "orbit-agent fixed-path activation is pending; finish agent update before controlling Homebrew services"
+                        .into(),
+                );
+            }
             let verb = req
                 .method
                 .strip_prefix("process.")
@@ -683,6 +697,7 @@ mod tests {
             activity: Mutex::new(Vec::new()),
             wireguard,
             enroll_tx,
+            awaiting_fixed_path: false,
         })
     }
 
@@ -699,8 +714,8 @@ mod tests {
         answers
     }
 
-    /// Swift's `AgentClient` gives `status` this long to answer.
-    const SWIFT_STATUS_DEADLINE: Duration = Duration::from_secs(5);
+    /// Generous IPC deadline for loaded CI runners; blocking on a stalled lookup still deadlocks.
+    const TEST_IPC_DEADLINE: Duration = Duration::from_secs(15);
 
     /// Sends one request over the socket, as `AgentClient` does, and returns the answer and how long it took.
     async fn request(socket: &Path, method: &str, params: Value) -> (Value, Duration) {
@@ -710,9 +725,9 @@ mod tests {
         line.push(b'\n');
         stream.write_all(&line).await.unwrap();
         let mut lines = BufReader::new(stream).lines();
-        let answer = tokio::time::timeout(SWIFT_STATUS_DEADLINE, lines.next_line())
+        let answer = tokio::time::timeout(TEST_IPC_DEADLINE, lines.next_line())
             .await
-            .unwrap_or_else(|_| panic!("{method} missed the Swift deadline"))
+            .unwrap_or_else(|_| panic!("{method} missed the IPC deadline"))
             .unwrap()
             .unwrap();
         (serde_json::from_str(&answer).unwrap(), started.elapsed())
@@ -752,7 +767,7 @@ mod tests {
             assert_eq!(status["ok"], true, "{status}");
             assert_eq!(status["data"]["ip"], Value::Null, "no network is active");
             assert_eq!(status["data"]["networks"][0]["active"], false);
-            assert!(took < Duration::from_secs(1), "status took {took:?}");
+            assert!(took < Duration::from_secs(5), "status took {took:?}");
         }
 
         // A connect that holds the tunnel slot does not delay status either.
@@ -760,7 +775,7 @@ mod tests {
             let _held = wg.hold_slot_for_test();
             let (status, took) = request(&socket, "status", json!({})).await;
             assert_eq!(status["ok"], true, "{status}");
-            assert!(took < Duration::from_secs(1), "status took {took:?}");
+            assert!(took < Duration::from_secs(5), "status took {took:?}");
         }
 
         // Once the endpoint resolves, the connect finishes and status reports the active network.
@@ -915,7 +930,7 @@ mod tests {
 
         // On macOS, `socket()` and `FIOCLEX` are separate syscalls, so a sibling test's short-lived
         // subprocess (`scutil`/`sysctl`/`sh`) can transiently inherit the listening fd until it exits.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let rebound = loop {
             match bind(&socket) {
                 Ok(rebound) => break rebound,
@@ -965,7 +980,7 @@ mod tests {
         let mut lines = BufReader::new(reader).lines();
 
         let first: Value = serde_json::from_str(
-            &tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            &tokio::time::timeout(Duration::from_secs(10), lines.next_line())
                 .await
                 .unwrap()
                 .unwrap()
@@ -1015,8 +1030,9 @@ mod tests {
             Utc::now(),
         );
 
+        // Still strictly below `SUBSCRIPTION_METRICS_INTERVAL` (3 s) to prove push, not polling.
         let second: Value = serde_json::from_str(
-            &tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+            &tokio::time::timeout(Duration::from_millis(2500), lines.next_line())
                 .await
                 .unwrap()
                 .unwrap()

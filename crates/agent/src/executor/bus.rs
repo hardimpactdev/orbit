@@ -1388,6 +1388,11 @@ mod tests {
             previous: "v1".into(),
             unit: node.unit.clone(),
             state: node.state.clone(),
+            target_mode: agent_install::runtime::ActivationMode::Versioned,
+            previous_mode: agent_install::runtime::ActivationMode::Versioned,
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
         };
         let plan_file = agent_install::plan_path(&node.state, plan.id);
         agent_install::write_json(&plan_file, &plan).unwrap();
@@ -1582,6 +1587,11 @@ mod tests {
             previous: "v1".into(),
             unit: node.unit.clone(),
             state: node.state.clone(),
+            target_mode: agent_install::runtime::ActivationMode::Versioned,
+            previous_mode: agent_install::runtime::ActivationMode::Versioned,
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
         };
         refuse_busy(&running, newer.wrapping_sub(1), node, plan).await;
         assert!(matches!(

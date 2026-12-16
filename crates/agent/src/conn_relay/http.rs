@@ -16,7 +16,15 @@ const MAX_LINE: usize = 32 * 1024;
 const MAX_MCP_REPLY: usize = 512 * 1024;
 const MAX_METRIC_BYTES: usize = 256 * 1024;
 const MCP_VERSION: &str = "2025-06-18";
+/// The longest `conn_thread_wait` Conn Server holds open (`MAX_WAIT_MS`, one hour). A wait that
+/// reaches it answers `timedOut` and is asked again.
+const WAIT_MS: u64 = 60 * 60 * 1000;
+/// The HTTP limit of one wait: Conn's own limit, and room for its answer.
+const WAIT_REQUEST: Duration = Duration::from_millis(WAIT_MS + 60_000);
+/// The longest refusal text passed on to the task.
+const MAX_REFUSAL: usize = 500;
 
+#[derive(Clone)]
 pub struct Session {
     origin: String,
     token: Zeroizing<String>,
@@ -103,6 +111,39 @@ impl Session {
         result
     }
 
+    /// Opens an MCP session for [`Self::wait_settled`]. `Err` is how the call ended.
+    pub(super) async fn wait_session(&self, http: &Client) -> Result<WaitMcp, WaitEnd> {
+        let response = wait_send(self.mcp(http).json(&json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "orbit-agent", "version": env!("CARGO_PKG_VERSION")}
+            }
+        })))
+        .await
+        .map_err(|end| match end {
+            WaitEnd::Evicted => WaitEnd::Refused(refusal("its MCP endpoint answered HTTP 404.")),
+            end => end,
+        })?;
+        let id = response
+            .headers()
+            .get("mcp-session-id")
+            .cloned()
+            .ok_or_else(|| WaitEnd::Refused("Conn Server opened no MCP session.".into()))?;
+        let mcp = WaitMcp {
+            http: http.clone(),
+            origin: self.origin.clone(),
+            token: self.token.clone(),
+            id,
+        };
+        wait_send(mcp.request(http).json(&json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        })))
+        .await?;
+        Ok(mcp)
+    }
+
     pub(super) async fn metrics(
         &self,
         http: &Client,
@@ -142,6 +183,147 @@ impl Session {
         orbit_http::read_bounded_json(response, MAX_METRIC_BYTES)
             .await
             .map_err(|_| invalid.into())
+    }
+}
+
+/// An MCP session that asks Conn Server whether a thread's work is settled. Dropping it ends
+/// the session in Conn, also when its wait is abandoned with the stream.
+pub(super) struct WaitMcp {
+    http: Client,
+    origin: String,
+    token: Zeroizing<String>,
+    id: reqwest::header::HeaderValue,
+}
+
+/// How a wait ended, other than with a settled result run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WaitEnd {
+    /// Conn refused the call for good: the tool, its arguments or the thread. Conn's text.
+    Refused(String),
+    /// Conn refused the session (HTTP 401 or 403); a new session may be accepted.
+    Auth,
+    /// Conn no longer knows the MCP session (HTTP 404): it evicts old ones. Open a new one.
+    Evicted,
+    /// The connection dropped or Conn answered with a server error: ask again with the stream.
+    Dropped,
+}
+
+impl WaitMcp {
+    fn request(&self, http: &Client) -> RequestBuilder {
+        http.post(format!("{}/mcp", self.origin))
+            .bearer_auth(self.token.as_str())
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", MCP_VERSION)
+            .header("mcp-session-id", self.id.clone())
+    }
+
+    /// One `conn_thread_wait` with `untilDelegatedWorkSettled`, held up to Conn's limit:
+    /// `Ok(Some(run))` with the result run once the work is settled, `Ok(None)` when the wait
+    /// reached the limit. Unknown answer fields are ignored.
+    pub(super) async fn wait_settled(
+        &self,
+        http: &Client,
+        thread: &str,
+    ) -> Result<Option<String>, WaitEnd> {
+        let response = wait_send(self.request(http).timeout(WAIT_REQUEST).json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "conn_thread_wait", "arguments": {
+                "threadId": thread, "untilDelegatedWorkSettled": true, "timeoutMs": WAIT_MS
+            }}
+        })))
+        .await?;
+        let sse = response
+            .headers()
+            .get("content-type")
+            .is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"));
+        let body = orbit_http::read_bounded_bytes(response, MAX_MCP_REPLY)
+            .await
+            .map_err(|_| WaitEnd::Dropped)?;
+        let unreadable =
+            || WaitEnd::Refused("Conn Server sent an unreadable conn_thread_wait answer.".into());
+        let reply: serde_json::Value = if sse {
+            std::str::from_utf8(&body)
+                .map_err(|_| unreadable())?
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+                .find(|reply| reply.get("result").is_some() || reply.get("error").is_some())
+                .ok_or_else(unreadable)?
+        } else {
+            serde_json::from_slice(&body).map_err(|_| unreadable())?
+        };
+        settled(&reply).ok_or_else(unreadable)?
+    }
+}
+
+impl Drop for WaitMcp {
+    /// Ends the MCP session; Conn keeps transport sessions in memory.
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let close = self
+            .http
+            .delete(format!("{}/mcp", self.origin))
+            .bearer_auth(self.token.as_str())
+            .header("mcp-session-id", self.id.clone())
+            .timeout(Duration::from_secs(2));
+        runtime.spawn(async move {
+            let _ = close.send().await;
+        });
+    }
+}
+
+/// A `conn_thread_wait` reply: `Some(Ok(Some(run)))` settled, `Some(Ok(None))` timed out,
+/// `Some(Err(Refused))` refused by Conn, `None` unreadable.
+fn settled(reply: &serde_json::Value) -> Option<Result<Option<String>, WaitEnd>> {
+    if let Some(error) = reply.get("error") {
+        let text = error["message"]
+            .as_str()
+            .unwrap_or("Conn Server refused conn_thread_wait.");
+        return Some(Err(WaitEnd::Refused(refusal(text))));
+    }
+    let result = reply.get("result")?;
+    if result["isError"] == true {
+        let text = result["content"][0]["text"]
+            .as_str()
+            .or_else(|| result["structuredContent"]["error"]["message"].as_str())
+            .unwrap_or("Conn Server refused conn_thread_wait.");
+        return Some(Err(WaitEnd::Refused(refusal(text))));
+    }
+    let answer = &result["structuredContent"];
+    match answer["timedOut"].as_bool()? {
+        true => Some(Ok(None)),
+        false => {
+            let run = answer["resultRun"]["runId"].as_str()?;
+            super::file_id(run).then(|| Ok(Some(run.to_owned())))
+        }
+    }
+}
+
+/// Conn's refusal text, one line and bounded.
+fn refusal(text: &str) -> String {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_REFUSAL)
+        .collect();
+    format!(
+        "Conn Server refused to report when the agent's work settles: {}",
+        line.trim()
+    )
+}
+
+async fn wait_send(request: RequestBuilder) -> Result<Response, WaitEnd> {
+    let response = request.send().await.map_err(|_| WaitEnd::Dropped)?;
+    match response.status() {
+        status if status.is_success() => Ok(response),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(WaitEnd::Auth),
+        StatusCode::NOT_FOUND => Err(WaitEnd::Evicted),
+        StatusCode::METHOD_NOT_ALLOWED => Err(WaitEnd::Refused(refusal(
+            "its MCP endpoint answered HTTP 405.",
+        ))),
+        _ => Err(WaitEnd::Dropped),
     }
 }
 

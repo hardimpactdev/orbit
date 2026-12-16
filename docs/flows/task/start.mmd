@@ -125,7 +125,12 @@ sequenceDiagram
           end
         end
       else Linux runner (default)
-        G->>I: Clone the Project's default<br/>restricted copy · reserved name
+        G->>I: Clone the Project's default<br/>restricted copy · dynamic Linux placement · reserved name
+        %%> What it does:
+        %%> - a start first requested with no Instance under its reserved name runs atomic dynamic Linux placement inside core's write transaction across `{ default.node } U { enabled same-cluster replicas }`, counting all awake `creating`, `active`, and `destroying` non-default, non-staged-default, non-previous-default development copies against each opted-in node's `task_slots` and picking the lowest-utilization ready node (see `instance/create`); when other Linux task starts are already waiting in the FIFO queue, a fresh requested start enqueues behind them and wakes the drain worker immediately so it never jumps ahead of older waiters while still admitting without cross-project head-of-line blocking
+        %%> - a start that a restart interrupted after core created the copy (on the default node or a replica node) but before the task recorded `instance_id` sends the same request again; core finds the restricted copy under the reserved name and places it from its record, never moving it across nodes even after `instance:promote`, settings changes, or filled slots (a `failed` pinned copy still enforces its pinned node's readiness and `task_slots` ceiling, waiting `429 instance.task_capacity_reached` while keeping its pin; see `instance/create`)
+        %%> - that retry keeps the copy's Instance ID, Project, branch, source, node, `root`, `agent_home_files` and succeeded `instance.create`: core replays that Operation, sends no second create order, and the task binds it once and starts one implementer
+        %%> - a waiting start with no created copy resumes as before, and a task already bound to its Instance keeps it; the Tasks Start request is unchanged
         alt default is refreshing, failed or catching up
           I--xG: 409 instance.default_seed_in_flight
           G->>D: Record the wait<br/>waiting code · message · since · start policy
@@ -148,9 +153,25 @@ sequenceDiagram
             %%> - a task cancelled meanwhile has no reservation any more, and a start that went through or failed for good has no request; both are skipped
             G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
             %%> What it does:
-            %%> - a refusal of `instance.default_seed_in_flight` records the wait again; any other refusal or failure clears the request, flags `needs_attention` with reason `start_failed` and is not retried
+            %%> - a refusal of `instance.default_seed_in_flight` or `instance.task_capacity_reached` records the wait again; any other refusal or failure clears the request, flags `needs_attention` with reason `start_failed` and is not retried
             %%> - the resumed `tasks.provision` records the same result as a requested start: `waiting` when it parks again, `task_id` and `instance_id` once the copy is ready
             %%> - when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`, not `start_failed`
+          end
+        else every opted-in Linux node is full, offline or waiting on a ready replica
+          I--xG: 429 instance.task_capacity_reached
+          G->>D: Queue the start in Linux FIFO order<br/>waiting code · message · since · start policy · queued_at
+          %%> What it does:
+          %%> - stores `waiting_code: instance.task_capacity_reached` with `host = NULL` and preserves the original `queued_at` (`COALESCE(queued_at, now)`) across requeues, retries and restarts; `task:show` and `task:list` expose `start_waiting` with 1-based FIFO `position`, and a `task.updated` live event goes out
+          %%> - the task stays `todo`; `task:cancel` removes the waiting entry cleanly
+          G-->>C: Operation succeeded<br/>result.waiting · instance.task_capacity_reached
+          opt Linux task capacity or readiness changed
+            I-)G: Linux task capacity changed<br/>post-commit · event-driven Notify · zero timers
+            %%> What it does:
+            %%> - fired strictly post-commit when an Instance is destroyed (`idb::delete`), sleeps (`awake` to `asleep` via explicit, auto, or agent-reported sleep), transitions from a counted state (`creating`, `active`, or `destroying`) to an uncounted state such as `failed` (failed or interrupted create or destroy), or transfers to another node (`instance:transfer`); when a replica verification publishes; when a Linux `app-dev` node comes online; when `task_instances` or `task_slots` changes; when default admission reopens; or on Gateway startup (`reconcile_runtime`)
+            G->>D: Drain waiting Linux starts in FIFO order<br/>queued_at ASC · task_id ASC · no head-of-line blocking
+            %%> What it does:
+            %%> - one `tokio::sync::Notify` worker drains queued Linux starts sequentially across admission so FIFO order holds without waiting on container builds; a task whose Project still hits `instance.task_capacity_reached` or `instance.default_seed_in_flight` keeps its `queued_at` and lets later tasks for other Projects admit in the same pass
+            G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
           end
         else clone admitted
           I-->>G: Instance ID · instance.create Operation
@@ -169,7 +190,8 @@ sequenceDiagram
           G->>D: Clear the request and any wait
           G--xC: Operation failed<br/>refusal code and message
           %%> Errors:
-          %%> - core clone refusals such as `instance.default_missing`, `instance.default_elsewhere` or `instance.host_unavailable` fail `tasks.provision` and are not retried
+          %%> - core clone refusals such as `instance.no_eligible_task_node` (zero opted-in Linux candidate nodes), `instance.default_missing`, `instance.default_elsewhere` or `instance.host_unavailable` fail `tasks.provision` at once and are not queued or retried
+          %%> - an Instance under the reserved name that is not this task's restricted copy, or whose recorded placement differs, is refused `409 instance.placement_conflict` (`instance.removal_conflict` while it is destroyed); the start never falls back to the new default
         end
       end
     end

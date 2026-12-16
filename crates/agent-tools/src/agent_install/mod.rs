@@ -25,6 +25,8 @@
 
 #[cfg(target_os = "macos")]
 pub mod launchd;
+#[cfg(any(target_os = "macos", test))]
+mod macos_signature;
 pub mod runtime;
 pub mod swap;
 #[cfg(target_os = "linux")]
@@ -72,6 +74,12 @@ pub struct Health {
     pub pid: u32,
     pub runtime_version: Option<String>,
     pub sent_at: DateTime<Utc>,
+    /// SHA-256 of the running agent binary, as lowercase hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Canonicalized executable path of the running agent process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<PathBuf>,
 }
 
 /// The observer's health file in the agent's state folder.
@@ -239,15 +247,23 @@ fn pin(input: &ToolInput) -> Result<Pin<'_>, ToolError> {
 /// What [`prepare`] found.
 #[derive(Debug, PartialEq)]
 enum Staged {
-    /// The pinned version already runs.
+    /// The pinned version already runs in the target layout.
     Unchanged { version: String },
-    /// `<runtime>/<version>` is built; `previous` runs now.
-    Ready { previous: String },
+    /// `<runtime>/<version>` is built and verified; `previous` runs now.
+    Ready {
+        previous: String,
+        previous_mode: runtime::ActivationMode,
+        target_mode: runtime::ActivationMode,
+        target_binary_sha256: String,
+        previous_binary_sha256: Option<String>,
+        recovery_version: Option<String>,
+    },
 }
 
 /// Checks the running version, downloads and checks the pin, and builds its version folder. It
-/// changes nothing that runs: only the swap flips `current`. `verify` checks the unpacked binary of a new version
-/// before it is built in (its code signature on macOS).
+/// changes nothing that runs: only the swap flips `current` or activates `live`. `verify` checks
+/// the unpacked binary of a new version (or a migrating same-version binary) before activation.
+#[cfg(test)]
 fn prepare<S: System>(
     system: &S,
     node: &Node,
@@ -255,18 +271,38 @@ fn prepare<S: System>(
     input: &ToolInput,
     verify: impl Fn(&Path) -> Result<(), ToolError>,
 ) -> Result<Staged, ToolError> {
+    prepare_with_mode(
+        system,
+        node,
+        exe,
+        input,
+        runtime::ActivationMode::Versioned,
+        verify,
+    )
+}
+
+fn prepare_with_mode<S: System>(
+    system: &S,
+    node: &Node,
+    exe: &Path,
+    input: &ToolInput,
+    target_mode: runtime::ActivationMode,
+    verify: impl Fn(&Path) -> Result<(), ToolError>,
+) -> Result<Staged, ToolError> {
     let Pin { version, release } = pin(input)?;
     let root = &node.runtime;
-    let running = runtime::version_of(root, exe).ok_or_else(|| {
-        ToolError::new(
-            "tool.agent_not_in_runtime",
-            format!(
-                "the agent does not run from {}/<version>/{}",
-                root.display(),
-                runtime::AGENT
-            ),
-        )
-    })?;
+    let running = runtime::inspect_running(root, exe)
+        .filter(|r| target_mode == runtime::ActivationMode::FixedLive || !r.is_live())
+        .ok_or_else(|| {
+            ToolError::new(
+                "tool.agent_not_in_runtime",
+                format!(
+                    "the agent does not run from {}/<version>/{}",
+                    root.display(),
+                    runtime::AGENT
+                ),
+            )
+        })?;
     if read_only(root) {
         return Err(ToolError::new(
             "tool.agent_runtime_read_only",
@@ -279,15 +315,118 @@ fn prepare<S: System>(
     let failed = |what: &str, e: io::Error| {
         ToolError::new("tool.agent_replace_failed", format!("{what}: {e}"))
     };
-    if running == version {
-        return match runtime::marker(root, version, SHA256_MARKER) {
-            Some(sha) if sha == release.sha256 => Ok(Staged::Unchanged { version: running }),
-            Some(_) => Err(conflict(version)),
-            // A version laid down by node bootstrap or app-dev has no marker yet: the pin is that
-            // version only when its binary is the running binary.
-            None => {
+    let running_version = running.version().to_owned();
+    let previous_mode = running.mode();
+    let previous_binary_sha256 = runtime::sha256_file(&runtime::agent(root, &running_version))
+        .ok()
+        .or_else(|| runtime::sha256_file(exe).ok());
+
+    if running_version == version {
+        return match (target_mode, running.is_live()) {
+            // Migration Step 2 on macOS: the first signed migration-capable build landed in
+            // `<root>/<version>` via the old 112da45a helper. A second same-SHA same-signed-pin
+            // `tool.update` verifies the tarball, signature, and on-disk immutable binary digest,
+            // then schedules an atomic fixed-path swap into `<root>/live/bin/orbit-agent`.
+            (runtime::ActivationMode::FixedLive, false) => {
+                let current = runtime::current(root).map_err(|e| failed("current", e))?;
+                if current.as_deref() == Some(runtime::LIVE) {
+                    return Err(ToolError::new(
+                        "tool.agent_runtime_drift",
+                        format!(
+                            "current points at {} but the agent runs {running_version} from a version folder; restart the agent",
+                            runtime::LIVE
+                        ),
+                    ));
+                }
+                if runtime::same_folder(root, version, runtime::LIVE) {
+                    return Err(ToolError::new(
+                        "tool.agent_version_conflict",
+                        format!(
+                            "version {version} names the {} folder; pin a version with its own folder",
+                            runtime::LIVE
+                        ),
+                    ));
+                }
+                let existing_marker = runtime::marker(root, version, SHA256_MARKER);
+                if let Some(sha) = existing_marker.as_deref()
+                    && sha != release.sha256
+                {
+                    return Err(conflict(version));
+                }
+                let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
+                let staged_binary = stage.fetch(system, release)?;
+                verify(&staged_binary)?;
+                let staged_sha =
+                    runtime::sha256_file(&staged_binary).map_err(|e| failed("digest", e))?;
+                let version_binary = runtime::agent(root, version);
+                let meta = fs::symlink_metadata(&version_binary)
+                    .map_err(|e| failed("installed binary", e))?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ToolError::new(
+                        "tool.agent_replace_failed",
+                        format!(
+                            "installed binary {} must be a regular file, not a symlink",
+                            version_binary.display()
+                        ),
+                    ));
+                }
+                let installed_sha = runtime::sha256_file(&version_binary)
+                    .map_err(|e| failed("installed digest", e))?;
+                if installed_sha != staged_sha {
+                    return Err(conflict(version));
+                }
+                verify(&version_binary)?;
+                if existing_marker.is_none() {
+                    for (name, value) in
+                        [(VERSION_MARKER, version), (SHA256_MARKER, &release.sha256)]
+                    {
+                        write_file(
+                            &root.join(version).join(name),
+                            format!("{value}\n").as_bytes(),
+                            0o644,
+                        )
+                        .map_err(|e| failed("marker", e))?;
+                    }
+                }
+                let recovery_version = read_recovery_version(&node.state, root, version);
+                Ok(Staged::Ready {
+                    previous: running_version,
+                    previous_mode: runtime::ActivationMode::Versioned,
+                    target_mode: runtime::ActivationMode::FixedLive,
+                    target_binary_sha256: staged_sha,
+                    previous_binary_sha256: Some(installed_sha),
+                    recovery_version,
+                })
+            }
+            // Already running the pinned version on the verified fixed path: idempotent check.
+            (runtime::ActivationMode::FixedLive, true) => {
+                let current = runtime::current(root).map_err(|e| failed("current", e))?;
+                if current.as_deref() != Some(runtime::LIVE) {
+                    return Err(ToolError::new(
+                        "tool.agent_runtime_drift",
+                        format!(
+                            "current points at {current:?} instead of {} while running {running_version}; restart the agent",
+                            runtime::LIVE
+                        ),
+                    ));
+                }
+                let live_sha = runtime::live_marker(root, SHA256_MARKER);
+                let ver_sha = runtime::marker(root, version, SHA256_MARKER);
+                if live_sha.as_deref() == Some(release.sha256.as_str())
+                    && ver_sha.as_deref() == Some(release.sha256.as_str())
+                {
+                    return Ok(Staged::Unchanged {
+                        version: running_version,
+                    });
+                }
+                if live_sha.as_deref().is_some_and(|sha| sha != release.sha256)
+                    || ver_sha.as_deref().is_some_and(|sha| sha != release.sha256)
+                {
+                    return Err(conflict(version));
+                }
                 let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
                 let binary = stage.fetch(system, release)?;
+                verify(&binary)?;
                 if runtime::sha256_file(&binary).ok() != runtime::sha256_file(exe).ok() {
                     return Err(conflict(version));
                 }
@@ -299,22 +438,82 @@ fn prepare<S: System>(
                     )
                     .map_err(|e| failed("marker", e))?;
                 }
-                Ok(Staged::Unchanged { version: running })
+                runtime::sync_live_markers(root, version).map_err(|e| failed("live markers", e))?;
+                Ok(Staged::Unchanged {
+                    version: running_version,
+                })
+            }
+            // Linux (and generic Versioned layout): unchanged when pin matches running version.
+            (runtime::ActivationMode::Versioned, _) => {
+                match runtime::marker(root, version, SHA256_MARKER) {
+                    Some(sha) if sha == release.sha256 => Ok(Staged::Unchanged {
+                        version: running_version,
+                    }),
+                    Some(_) => Err(conflict(version)),
+                    // A version laid down by node bootstrap or app-dev has no marker yet: the pin
+                    // is that version only when its binary is the running binary.
+                    None => {
+                        let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
+                        let binary = stage.fetch(system, release)?;
+                        if runtime::sha256_file(&binary).ok() != runtime::sha256_file(exe).ok() {
+                            return Err(conflict(version));
+                        }
+                        for (name, value) in
+                            [(VERSION_MARKER, version), (SHA256_MARKER, &release.sha256)]
+                        {
+                            write_file(
+                                &root.join(version).join(name),
+                                format!("{value}\n").as_bytes(),
+                                0o644,
+                            )
+                            .map_err(|e| failed("marker", e))?;
+                        }
+                        Ok(Staged::Unchanged {
+                            version: running_version,
+                        })
+                    }
+                }
             }
         };
     }
+
     let current = runtime::current(root).map_err(|e| failed("current", e))?;
     if current.as_deref() == Some(version) {
         return Err(ToolError::new(
             "tool.agent_runtime_drift",
-            format!("current points at {version} but the agent runs {running}; restart the agent"),
+            format!(
+                "current points at {version} but the agent runs {running_version}; restart the agent"
+            ),
         ));
     }
-    // `runtime::build` replaces `<root>/<version>`: it must never be the running or the current folder under another
-    // name (`V1` for `v1` on case-insensitive APFS, or a link), or the build would delete the way back.
+    if current.as_deref() == Some(runtime::LIVE) {
+        if !running.is_live() {
+            return Err(ToolError::new(
+                "tool.agent_runtime_drift",
+                format!(
+                    "current points at {} but the agent runs {running_version} from a version folder; restart the agent",
+                    runtime::LIVE
+                ),
+            ));
+        }
+        if runtime::live_version(root).as_deref() == Some(version) {
+            return Err(ToolError::new(
+                "tool.agent_runtime_drift",
+                format!(
+                    "{} already holds {version} but the agent runs {running_version}; restart the agent",
+                    runtime::LIVE
+                ),
+            ));
+        }
+    }
+    // `runtime::build` replaces `<root>/<version>`: it must never be the running, current, or
+    // reserved `live`/`current` folder under another name (`V1` for `v1` on case-insensitive APFS,
+    // or a link), or the build would delete the way back or corrupt `live`.
     for (what, protected) in [
-        ("runs", Some(running.as_str())),
+        ("runs", Some(running_version.as_str())),
         ("is current", current.as_deref()),
+        ("is reserved live", Some(runtime::LIVE)),
+        ("is reserved current", Some(runtime::CURRENT)),
     ] {
         if let Some(protected) = protected
             && runtime::same_folder(root, version, protected)
@@ -330,6 +529,7 @@ fn prepare<S: System>(
     let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
     let binary = stage.fetch(system, release)?;
     verify(&binary)?;
+    let target_binary_sha256 = runtime::sha256_file(&binary).map_err(|e| failed("digest", e))?;
     runtime::build(
         root,
         version,
@@ -337,7 +537,24 @@ fn prepare<S: System>(
         &[(VERSION_MARKER, version), (SHA256_MARKER, &release.sha256)],
     )
     .map_err(|e| failed("build", e))?;
-    Ok(Staged::Ready { previous: running })
+    Ok(Staged::Ready {
+        previous: running_version,
+        previous_mode,
+        target_mode,
+        target_binary_sha256,
+        previous_binary_sha256,
+        recovery_version: None,
+    })
+}
+
+/// Reads the prior `previous` version from `agent-install.json` when it still exists on disk and
+/// differs from `version`, so same-version migration preserves the original pre-migration recovery
+/// folder.
+fn read_recovery_version(state: &Path, root: &Path, version: &str) -> Option<String> {
+    let record: InstallRecord = serde_json::from_slice(&fs::read(record_path(state)).ok()?).ok()?;
+    let prev = record.previous;
+    (runtime::valid_version(&prev) && prev != version && runtime::agent(root, &prev).is_file())
+        .then_some(prev)
 }
 
 fn conflict(version: &str) -> ToolError {
@@ -436,13 +653,27 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
         })
     };
     let system = orbit_host::NodeSystem::new();
-    match prepare(&system, node, &exe, input, platform::verify_binary)? {
+    match prepare_with_mode(
+        &system,
+        node,
+        &exe,
+        input,
+        platform::ACTIVATION_MODE,
+        platform::verify_binary,
+    )? {
         Staged::Unchanged { version } => {
             let mut out = answer("installed", "unchanged", &version);
             out["binary_sha256"] = json!(runtime::sha256_file(&exe).ok());
             Ok(out)
         }
-        Staged::Ready { previous } => {
+        Staged::Ready {
+            previous,
+            previous_mode,
+            target_mode,
+            target_binary_sha256,
+            previous_binary_sha256,
+            recovery_version,
+        } => {
             let plan = swap::Plan {
                 id: Uuid::new_v4(),
                 root: node.runtime.clone(),
@@ -450,6 +681,11 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
                 previous: previous.clone(),
                 unit: node.unit.clone(),
                 state: node.state.clone(),
+                target_mode,
+                previous_mode,
+                target_binary_sha256: Some(target_binary_sha256),
+                previous_binary_sha256,
+                recovery_version,
             };
             for old in sweep_plans(&node.state) {
                 tracing::info!(path = %old.display(), "removed an orphaned agent install plan");
@@ -522,18 +758,40 @@ const INTERRUPTED: &str = "tool.agent_swap_interrupted";
 /// failed, would otherwise leave it there and the Gateway would ignore it. Call once at agent start, before the first
 /// heartbeat. A swap job that still runs owns the record, so it is left alone. Returns the record written.
 pub fn recover_interrupted(node: &Node) -> Option<InstallRecord> {
-    let running = platform::own_exe()
-        .ok()
-        .and_then(|exe| runtime::version_for_root(&node.runtime, &exe));
-    let record = recover_with(node, running.as_deref(), || platform::swap_running(node))?;
+    let exe = platform::own_exe().ok();
+    let record = recover_with_mode(
+        node,
+        exe.as_deref(),
+        platform::ACTIVATION_MODE,
+        platform::verify_binary,
+        || platform::swap_running(node),
+    )?;
     platform::swap_recovered(node);
     tracing::warn!(id = %record.id, outcome = ?record.outcome, "settled an interrupted agent install");
     Some(record)
 }
 
+#[cfg(test)]
 fn recover_with(
     node: &Node,
     running: Option<&str>,
+    swap_active: impl FnOnce() -> bool,
+) -> Option<InstallRecord> {
+    let exe = running.map(|ver| runtime::agent(&node.runtime, ver));
+    recover_with_mode(
+        node,
+        exe.as_deref(),
+        runtime::ActivationMode::Versioned,
+        |_| Ok(()),
+        swap_active,
+    )
+}
+
+fn recover_with_mode(
+    node: &Node,
+    exe: Option<&Path>,
+    target_mode: runtime::ActivationMode,
+    verify_live: impl Fn(&Path) -> Result<(), ToolError>,
     swap_active: impl FnOnce() -> bool,
 ) -> Option<InstallRecord> {
     let path = record_path(&node.state);
@@ -541,26 +799,101 @@ fn recover_with(
     if record.outcome != InstallOutcome::Swapping || swap_active() {
         return None;
     }
-    let settled = if running == Some(record.version.as_str()) {
+    runtime::sweep_live_stages(&node.runtime);
+
+    // If a crash occurred on macOS right after renaming `<root>/live/bin/orbit-agent` and before
+    // updating `live/.orbit-version`, reconcile the markers from the verified matching immutable
+    // version copy before inspecting `running`.
+    if target_mode == runtime::ActivationMode::FixedLive
+        && let Some(exe) = exe
+        && runtime::is_live_exe_path(&node.runtime, exe)
+        && runtime::live_version(&node.runtime).is_none()
+        && let Ok(exe_sha) = runtime::sha256_file(exe)
+        && verify_live(exe).is_ok()
+    {
+        for candidate in [record.version.as_str(), record.previous.as_str()] {
+            if runtime::valid_version(candidate)
+                && runtime::sha256_file(&runtime::agent(&node.runtime, candidate))
+                    .ok()
+                    .as_deref()
+                    == Some(exe_sha.as_str())
+                && runtime::sync_live_markers(&node.runtime, candidate).is_ok()
+            {
+                break;
+            }
+        }
+    }
+
+    let running = exe.and_then(|exe| runtime::inspect_running(&node.runtime, exe));
+    let landed_on_target = match (&running, target_mode) {
+        (Some(runtime::RunningBinary::Live { version }), runtime::ActivationMode::FixedLive) => {
+            version == &record.version
+        }
+        (
+            Some(runtime::RunningBinary::Versioned { version }),
+            runtime::ActivationMode::Versioned,
+        ) => version == &record.version,
+        _ => false,
+    };
+
+    let settled = if landed_on_target {
+        let mut outcome = InstallOutcome::Installed;
+        let mut error = None;
+        let mut error_code = None;
+        if target_mode == runtime::ActivationMode::FixedLive
+            && runtime::current(&node.runtime).ok().flatten().as_deref() != Some(runtime::LIVE)
+            && let Err(err) = runtime::flip_live(&node.runtime)
+        {
+            outcome = InstallOutcome::RollbackFailed;
+            error_code = Some("tool.agent_rollback_failed".into());
+            error = Some(format!(
+                "tool.agent_rollback_failed: live runs {} but current is not {}: {err}",
+                record.version,
+                runtime::LIVE
+            ));
+        }
         InstallRecord {
-            outcome: InstallOutcome::Installed,
-            error: None,
-            error_code: None,
+            outcome,
+            error,
+            error_code,
             at: Utc::now(),
             ..record
         }
     } else {
-        let runs = running.unwrap_or("an agent outside the agent folder");
+        let runs = match &running {
+            Some(runtime::RunningBinary::Live { version }) => format!("{version} (live)"),
+            Some(runtime::RunningBinary::Versioned { version }) => version.clone(),
+            None => "an agent outside the agent folder".into(),
+        };
         let mut outcome = InstallOutcome::RolledBack;
         let mut error =
             format!("{INTERRUPTED}: interrupted swap recovered on startup; the agent runs {runs}");
-        // The next restart must start the version that runs now, not the unverified one.
-        if let Some(running) = running
-            && runtime::current(&node.runtime).ok().flatten().as_deref() != Some(running)
-            && let Err(err) = runtime::flip(&node.runtime, running)
-        {
-            outcome = InstallOutcome::RollbackFailed;
-            error = format!("{error}; tool.agent_rollback_failed: current is not {running}: {err}");
+        // The next restart must start the version and layout that run now, not the unverified one.
+        match &running {
+            Some(runtime::RunningBinary::Versioned { version })
+                if runtime::current(&node.runtime).ok().flatten().as_deref()
+                    != Some(version.as_str()) =>
+            {
+                if let Err(err) = runtime::flip(&node.runtime, version) {
+                    outcome = InstallOutcome::RollbackFailed;
+                    error = format!(
+                        "{error}; tool.agent_rollback_failed: current is not {version}: {err}"
+                    );
+                }
+            }
+            Some(runtime::RunningBinary::Live { .. })
+                if runtime::current(&node.runtime).ok().flatten().as_deref()
+                    != Some(runtime::LIVE) =>
+            {
+                if let Err(err) = runtime::flip_live(&node.runtime) {
+                    outcome = InstallOutcome::RollbackFailed;
+                    error = format!(
+                        "{error}; tool.agent_rollback_failed: current is not {}: {err}",
+                        runtime::LIVE
+                    );
+                }
+            }
+            _ => {}
         }
         InstallRecord {
             outcome,

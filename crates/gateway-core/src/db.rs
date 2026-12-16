@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::realtime::{self, Record};
 
 pub mod access;
+pub mod actions;
 pub mod activities;
 pub mod capacity;
 pub mod clusters;

@@ -112,7 +112,8 @@
             "group": "Decisions",
             "pages": [
               "decisions/0278-gate-task-delivery-with-review-and-delivery-receipts",
-              "decisions/0279-drive-tasks-from-conn-server-events"
+              "decisions/0279-drive-tasks-from-conn-server-events",
+              "decisions/0280-allow-an-https-panel-dev-url"
             ]
           }
         ]

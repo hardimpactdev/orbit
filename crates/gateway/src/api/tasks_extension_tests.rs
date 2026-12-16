@@ -830,19 +830,20 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
             initial: false,
             event: Event::TurnFinished {
                 run_id: initial.params["request_id"].as_str().unwrap().into(),
-                receipt: ReceiptFile::Present(
-                    json!({
-                        "candidate_commit": CANDIDATE,
-                        "check_results": [{"command": "echo self-report", "status": "passed"}],
-                        "verification_summary": "The implementer reports success.",
-                    })
-                    .to_string(),
-                ),
             },
         };
+        let receipt = ReceiptFile::Present(
+            json!({
+                "candidate_commit": CANDIDATE,
+                "check_results": [{"command": "echo self-report", "status": "passed"}],
+                "verification_summary": "The implementer reports success.",
+            })
+            .to_string(),
+        );
         agent.hold_kind(action::INSTANCE_CHECK);
+        let run = initial.params["request_id"].as_str().unwrap();
         for _ in 0..2 {
-            crate::conn_relay::observed(node, &delivery).await.unwrap();
+            crate::api::tests::finish_run(node, &delivery, run, receipt.clone()).await;
         }
         agent.wait_for_held_receipt().await;
         let check_id = last_check().await;
@@ -1953,7 +1954,11 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 initial: false,
                 event,
             };
-            let finished = |run_id: String, receipt| Event::TurnFinished { run_id, receipt };
+            // The run ends, then the agent's work settles with the run's receipt file.
+            let finish = async |id: &str, run: &str, receipt: ReceiptFile| {
+                let envelope = observation(id, Event::TurnFinished { run_id: run.into() });
+                crate::api::tests::finish_run(NODE, &envelope, run, receipt).await;
+            };
 
             let mut receipt_run = run.clone();
             if ending == "cancel" {
@@ -2036,9 +2041,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     );
                 }
 
-                let missing = observation("missing", finished(run.clone(), ReceiptFile::Missing));
                 for _ in 0..2 {
-                    crate::conn_relay::observed(NODE, &missing).await.unwrap();
+                    finish("missing", &run, ReceiptFile::Missing).await;
                 }
                 let prompts: Vec<_> = agent
                     .runs()
@@ -2060,11 +2064,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                         .contains("without a valid delivery receipt")
                 );
                 receipt_run = nudge["request_id"].as_str().unwrap().to_owned();
-                let invalid = observation(
-                    "invalid",
-                    finished(receipt_run.clone(), ReceiptFile::Present("{}".into())),
-                );
-                crate::conn_relay::observed(NODE, &invalid).await.unwrap();
+                finish("invalid", &receipt_run, ReceiptFile::Present("{}".into())).await;
                 assert_eq!(
                     show(&s, task).await["attention"]["reason"],
                     "missing_receipt"
@@ -2086,24 +2086,30 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 crate::conn_relay::observed(NODE, &failed).await.unwrap();
                 assert_eq!(show(&s, task).await["attention"]["reason"], "turn_failed");
             }
-            let valid = observation(
-                "valid",
-                finished(
-                    receipt_run,
-                    ReceiptFile::Present(
-                        json!({
-                            "candidate_commit": COMMIT,
-                            "check_results": [{"command": "cargo test", "status": "passed"}],
-                            "verification_summary": "Checkout passed.",
-                        })
-                        .to_string(),
-                    ),
-                ),
+            let valid = ReceiptFile::Present(
+                json!({
+                    "candidate_commit": COMMIT,
+                    "check_results": [{"command": "cargo test", "status": "passed"}],
+                    "verification_summary": "Checkout passed.",
+                })
+                .to_string(),
             );
             let before_finish = PULLS.load(Ordering::SeqCst);
-            crate::conn_relay::observed(NODE, &valid).await.unwrap();
+            if ending == "cancel" {
+                // After `missing_receipt` the agent writes the receipt in a later run of the
+                // turn; that work's settle names the later run as Conn's result.
+                let envelope = observation("valid", Event::TurnFinished { run_id: receipt_run.clone() });
+                crate::api::tests::settle_run(NODE, &envelope, &receipt_run, &format!("{receipt_run}:wake"), valid).await;
+            } else {
+                finish("valid", &receipt_run, valid).await;
+            }
             let finished_at = PULLS.load(Ordering::SeqCst);
-            assert_eq!(finished_at, before_finish + 1, "turn_finished bypasses the freshness window");
+            // The handoff at the settle pulls once; a `turn_finished` of the accepted run once more.
+            assert_eq!(
+                finished_at,
+                before_finish + if ending == "cancel" { 1 } else { 2 },
+                "turn_finished and the handoff at the settle bypass the freshness window"
+            );
             assert_eq!(settle_check(&app, last_check().await).await.status, db::Status::Succeeded);
             let (status, listed) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
             assert_eq!(status, StatusCode::OK, "{listed}");
@@ -2116,18 +2122,17 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     && r.params["instance_id"] == instance
                     && r.params["target"]["title"].as_str().is_some_and(|title| title.starts_with("Reviewer agent"))
             }).unwrap();
-            let mut approval = observation("review", finished(
-                review.params["request_id"].as_str().unwrap().into(),
-                ReceiptFile::Present(json!({
-                    "commit": COMMIT, "verdict": "approved", "blocking_findings": [],
-                    "title": "Fix checkout", "body": "The check passed."
-                }).to_string()),
-            ));
+            let review_run = review.params["request_id"].as_str().unwrap();
+            let mut approval = observation("review", Event::TurnFinished { run_id: review_run.into() });
             approval.thread_id = format!("reviewer-{instance}");
             let before_review = PULLS.load(Ordering::SeqCst);
-            crate::conn_relay::observed(NODE, &approval).await.unwrap();
+            crate::api::tests::finish_run(NODE, &approval, review_run, ReceiptFile::Present(json!({
+                "commit": COMMIT, "verdict": "approved", "blocking_findings": [],
+                "title": "Fix checkout", "body": "The check passed."
+            }).to_string())).await;
             if ending == "complete" {
-                assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 1);
+                // The reviewer's run ended, then its handoff at work_settled: one pull each.
+                assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 2);
                 assert_eq!(show(&s, task).await["status"], "waiting_for_review");
                 // Start teardown with an already-published review so this fixture only needs Conn and the node.
                 db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)")
@@ -2138,7 +2143,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     .await
                     .unwrap();
             } else {
-                assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 2);
+                // The reviewer's run ended (one pull), then the approval refreshed both agents.
+                assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 3);
                 let work_id = record["subtask_id"].as_i64().unwrap();
                 let (_, completed_agents) = call(&s, Method::GET, &format!("{T}/{work_id}/agents"), None).await;
                 assert_eq!(show(&s, &json!(work_id)).await["status"], "completed");
@@ -2274,6 +2280,9 @@ mod project_conversion;
 #[path = "tasks_vm_queue_tests.rs"]
 mod vm_queue;
 
+#[path = "tasks_linux_placement_tests.rs"]
+mod linux_placement;
+
 #[path = "tasks_interactive_tests.rs"]
 mod interactive;
 
@@ -2390,6 +2399,233 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
     let untouched = show(&s, &untouched).await;
     assert_eq!(untouched["start_waiting"], Value::Null);
     assert_eq!(reserved(&untouched["id"]).await, None);
+}
+
+/// A Linux start whose copy core created before a restart cut it off, while a promotion meanwhile made a default with
+/// another `root` the Project's default, on live NATS: after the restart the resumed start finds its restricted copy
+/// under the reserved name, binds it once from its recorded placement and succeeded create, and starts one implementer
+/// without a second create order or `start_failed`.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn interrupted_start_replays_after_default_promotion() {
+    use orbit_extension::{OperationStatus, RestrictedClone};
+    use orbit_proto::{action, instance::AgentHomeFile, rpc};
+    use std::sync::Arc;
+
+    let live = crate::nats_auth::tests::Live::start(&[]).await;
+    const NODE: &str = "tasks-promoted";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    let nats = live.gateway.clone();
+    let app = crate::app::testing_mcp_with(move |state| {
+        state.nats = nats.clone();
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            let id = params["instance_id"].as_i64().unwrap_or_default();
+            Ok(match kind {
+                rpc::kind::TASK_TURN => {
+                    json!({"thread_id": format!("agent-{id}"), "run_id": params["request_id"]})
+                }
+                rpc::kind::TASK_METRICS => json!({}),
+                action::INSTANCE_CREATE => json!({
+                    "container": format!("instance-{id}"),
+                    "address": "10.253.0.22",
+                    "branch": params["branch"],
+                    "commit": COMMIT,
+                    "conn": {"environment_id": format!("env-{id}")},
+                    "started": [],
+                    "phases": {},
+                }),
+                action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => json!({}),
+                _ => panic!("unexpected task order {kind}"),
+            })
+        });
+        state.bus =
+            Arc::new(crate::bus::Bus::new(nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        s.bus.setup().await.unwrap();
+        let now = chrono::Utc::now();
+        db::insert_node(NODE, "10.44.0.43", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::access::set_address(NODE, Some("10.44.0.43"))
+            .await
+            .unwrap();
+        db::set_role(NODE, "app-dev", "active", now).await.unwrap();
+        crate::presence::test_seen(NODE, "0.1.0", now)
+            .await
+            .unwrap();
+        let agent = s.bus.agent().unwrap();
+        db::record_seal_key(NODE, &agent.seal_key(NODE))
+            .await
+            .unwrap();
+        let branch = db::projects::get_project_by_id(project)
+            .await
+            .unwrap()
+            .unwrap()
+            .default_branch;
+        // The default every copy so far came from records no root; the staged default has `root: "public"`.
+        let mut defaults = Vec::new();
+        for (name, root, commit) in [("default", None, COMMIT), ("shop-base", Some("public"), C2)] {
+            let i = db::instances::insert(
+                &db::instances::NewInstance {
+                    project_id: project,
+                    node: NODE.into(),
+                    worker_node: None,
+                    name: name.into(),
+                    branch: branch.clone(),
+                    root: root.map(str::to_owned),
+                    domain: None,
+                    source_instance_id: None,
+                    environment: serde_json::Map::new(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            db::instances::set_seed(i.id, &format!("seed-{commit}"), commit, now)
+                .await
+                .unwrap();
+            db::instances::set_status(i.id, "active", now)
+                .await
+                .unwrap();
+            defaults.push(i.id);
+        }
+        let [old, staged] = defaults[..] else {
+            unreachable!()
+        };
+        db::nested_fleets::mark(staged, true).await.unwrap();
+
+        let task = todo_task(&s, project).await;
+        let task_id = task.as_i64().unwrap();
+        let name = format!("task-{task_id}-0123456789abcdef0123456789abcdef");
+        // Core creates the start's copy as provisioning sends it, with the receipt bootstrap; the restart comes before
+        // the task records it.
+        let files: Vec<AgentHomeFile> = [
+            (".orbit/receipt/SKILL.md", "receipt", false),
+            (".orbit/orbit-receipt", "#!/bin/sh\n", true),
+        ]
+        .into_iter()
+        .map(|(path, content, executable)| AgentHomeFile {
+            path: path.into(),
+            content: content.into(),
+            executable,
+        })
+        .collect();
+        let host = app.resolve::<dyn orbit_extension::Host>().await;
+        let (copy, created) = host
+            .instance_clone(RestrictedClone {
+                project,
+                name: name.clone(),
+                files: files.clone(),
+                runner: None,
+            })
+            .await
+            .unwrap();
+        let created = host
+            .wait_operation(created.id, std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(created.status, OperationStatus::Succeeded, "{created:?}");
+        let made = db::instances::get(copy).await.unwrap().unwrap();
+        assert_eq!(made.status, "active");
+        assert_eq!(made.root, None);
+        assert_eq!(made.source_instance_id, Some(old));
+        assert_eq!(made.branch.as_deref(), Some(name.as_str()));
+        let creates = |id: i64| {
+            agent
+                .runs()
+                .iter()
+                .filter(|r| r.kind == action::INSTANCE_CREATE && r.params["instance_id"] == id)
+                .count()
+        };
+        assert_eq!(creates(copy), 1);
+
+        let (status, body) = promote_instance(&s, staged).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        orbit_gateway_core::extensions::copy_admission_signals_settled().await;
+        let promoted = db::instances::by_name(project, "default")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted.id, staged);
+        assert_eq!(promoted.node, made.node);
+        assert_eq!(promoted.root.as_deref(), Some("public"));
+        assert_ne!(
+            promoted.root, made.root,
+            "the promotion changed the default's root"
+        );
+
+        // What provisioning persisted before the restart: the reserved name and the requested start, no Instance.
+        db::sql(
+            "INSERT INTO task_instances (task_id, name, start_requested_at) VALUES (?1, ?2, ?3)",
+        )
+        .unwrap()
+        .bind(task_id)
+        .bind(&name)
+        .bind(now.to_rfc3339())
+        .statement()
+        .await
+        .unwrap();
+        assert_eq!(reserved(&task).await.as_deref(), Some(name.as_str()));
+        let before = provisions().await;
+
+        let state = app.resolve::<crate::AppState>().await;
+        crate::operations::resume(&state).await.unwrap();
+        crate::extensions::reconcile_runtime("tasks").await;
+        task_settled(&app, &task).await;
+
+        assert_eq!(
+            provisions().await,
+            before + 1,
+            "the interrupted start resumed once"
+        );
+        let provision = last_provision().await;
+        assert_eq!(provision.status, db::Status::Succeeded, "{provision:?}");
+        let record = show(&s, &task).await;
+        assert_eq!(record["status"], "running", "{record}");
+        assert_eq!(record["instance_id"], copy, "{record}");
+        assert_eq!(record["needs_attention"], false, "{record}");
+        assert_eq!(record["start_waiting"], Value::Null, "{record}");
+        let bound = db::sql("SELECT COUNT(*) FROM task_instances WHERE instance_id = ?1")
+            .unwrap()
+            .bind(copy)
+            .scalar::<i64>()
+            .await
+            .unwrap();
+        assert_eq!(bound, Some(1), "bound once");
+        assert_eq!(creates(copy), 1, "no second create order");
+        let turns = agent
+            .runs()
+            .iter()
+            .filter(|r| r.kind == rpc::kind::TASK_TURN && r.params["instance_id"] == copy)
+            .count();
+        assert_eq!(turns, 1, "one implementer");
+        let kept = db::instances::get(copy).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                kept.node.as_str(),
+                kept.root.as_deref(),
+                kept.source_instance_id
+            ),
+            (NODE, None, Some(old))
+        );
+        assert_eq!(kept.branch, made.branch);
+        let latest = db::latest_instance_operation(copy, "instance.create")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            latest.id, created.id,
+            "the succeeded create stays the copy's"
+        );
+        assert_eq!(
+            serde_json::from_value::<Vec<AgentHomeFile>>(latest.input["agent_home_files"].clone())
+                .unwrap(),
+            files
+        );
+    })
+    .await;
 }
 
 async fn promote_instance(s: &TestState, id: i64) -> (StatusCode, Value) {

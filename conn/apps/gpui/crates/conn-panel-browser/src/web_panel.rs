@@ -276,6 +276,8 @@ impl WebPanelConfig {
             #[cfg(feature = "panel-api")]
             api_response_tx: None,
             host_runtime: None,
+            #[cfg(feature = "panel-api")]
+            hub: std::sync::Arc::default(),
         }
     }
 
@@ -2715,6 +2717,7 @@ mc.registerTool({{
                 preview_url: None,
                 orbit_project: None,
                 dev_url: None,
+                profile_origins: None,
                 settings: None,
                 order: None,
                 capabilities: Vec::new(),
@@ -2775,6 +2778,7 @@ mc.registerTool({{
                 preview_url: None,
                 orbit_project: Some("orbit-panel".to_owned()),
                 dev_url: None,
+                profile_origins: None,
                 settings: None,
                 order: None,
                 capabilities: vec![
@@ -3056,6 +3060,7 @@ mc.registerTool({{
                 preview_url: None,
                 orbit_project: None,
                 dev_url: None,
+                profile_origins: None,
                 settings: None,
                 order: None,
                 capabilities: vec!["api.send".to_owned()],
@@ -3589,6 +3594,7 @@ mc.registerTool({{
                     preview_url: None,
                     orbit_project: None,
                     dev_url: None,
+                    profile_origins: None,
                     settings: None,
                     order: None,
                     capabilities: vec![

@@ -609,24 +609,23 @@ async fn observe(s: &TestState, instance: i64, thread: &str, receipt: Value) {
         .rfind(|run| run.kind == rpc::kind::TASK_TURN)
         .unwrap();
     let run = turn.params["request_id"].as_str().unwrap();
-    crate::conn_relay::observed(
+    let envelope = Observation {
+        instance_id: u64::try_from(instance).unwrap(),
+        thread_id: thread.into(),
+        event_id: format!("finished-{run}"),
+        project_id: "fixture".into(),
+        delegated: false,
+        initial: false,
+        occurred_at: Utc::now(),
+        event: Event::TurnFinished { run_id: run.into() },
+    };
+    crate::api::tests::finish_run(
         BUILD_NODE,
-        &Observation {
-            instance_id: u64::try_from(instance).unwrap(),
-            thread_id: thread.into(),
-            event_id: format!("finished-{run}"),
-            project_id: "fixture".into(),
-            delegated: false,
-            initial: false,
-            occurred_at: Utc::now(),
-            event: Event::TurnFinished {
-                run_id: run.into(),
-                receipt: ReceiptFile::Present(receipt.to_string()),
-            },
-        },
+        &envelope,
+        run,
+        ReceiptFile::Present(receipt.to_string()),
     )
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]

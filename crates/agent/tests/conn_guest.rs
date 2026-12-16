@@ -42,6 +42,10 @@ impl Guest for FakeGuest {
     fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
         ReceiptFile::Missing
     }
+
+    fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
 }
 
 async fn mcp(headers: HeaderMap, Json(request): Json<Value>) -> Response {

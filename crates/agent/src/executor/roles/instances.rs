@@ -2773,7 +2773,8 @@ fn container_instance(name: &str) -> Option<u64> {
 }
 
 /// Applies one converge step to each existing container of `project`. Each step holds its Instance's lock
-/// ([`super::super::instance_lock`]), as every order that changes the Instance does: a step never touches a container
+/// ([`super::super::instance_lock`]) without advancing idle activity, so node convergence serializes with orders
+/// (`instance.destroy`, deploy, sleep) without resetting idle timers: a step never touches a container
 /// that an `instance.destroy`, deploy or sleep is changing at that moment (an exec or file call Incus admits while
 /// the container still runs can write into its rootfs mount point after the destroy's stop unmounted it).
 ///
@@ -2838,7 +2839,8 @@ fn converge_existing_containers_with(
         {
             continue;
         }
-        let _instance = container_instance(name).map(super::super::instance_lock::hold);
+        let _instance =
+            container_instance(name).map(super::super::instance_lock::hold_preserving_activity);
         let running = match status(name) {
             Ok(None) => continue,
             Ok(Some(status)) if status == "Frozen" => continue,
@@ -4615,6 +4617,122 @@ mod tests {
             |_, _| panic!("no step without a status"),
         );
         assert!(failed.unwrap_err().contains("incus unreachable"));
+    }
+
+    #[test]
+    fn converge_existing_containers_preserves_idle_activity_and_blocks_in_flight_sleep() {
+        use std::time::Instant;
+
+        use crate::executor::instance_lock;
+
+        let idle = Duration::from_secs(3600);
+        let idle_id = 901_401;
+        let active_id = 901_402;
+        let expired_id = 901_403;
+        let busy_id = 901_404;
+
+        drop(instance_lock::hold(active_id));
+        let active_at = instance_lock::finished_at(active_id).expect("real activity recorded");
+
+        let expired_at = Instant::now().checked_sub(idle + Duration::from_secs(1));
+        if let Some(at) = expired_at {
+            instance_lock::set_finished_at_for_test(expired_id, at);
+        }
+
+        let items = vec![
+            json!({"name": format!("instance-{idle_id}"), "type": "container", "status": "Running"}),
+            json!({"name": format!("instance-{active_id}"), "type": "container", "status": "Running"}),
+            json!({"name": format!("instance-{expired_id}"), "type": "container", "status": "Running"}),
+        ];
+
+        // Unchanged pass.
+        assert_eq!(
+            converge_existing_containers_with(
+                &items,
+                "orbit-instances",
+                "unchanged",
+                |_| Ok(Some("Running".to_owned())),
+                |_, _| Ok(false),
+            ),
+            Ok(false)
+        );
+        // Frozen skip pass.
+        assert_eq!(
+            converge_existing_containers_with(
+                &items,
+                "orbit-instances",
+                "frozen",
+                |_| Ok(Some("Frozen".to_owned())),
+                |_, _| panic!("frozen container must be skipped"),
+            ),
+            Ok(false)
+        );
+        // Apply error pass.
+        assert!(
+            converge_existing_containers_with(
+                &items,
+                "orbit-instances",
+                "apply-err",
+                |_| Ok(Some("Running".to_owned())),
+                |_, _| Err("transient apply error".into()),
+            )
+            .is_err()
+        );
+        // Status error pass.
+        assert!(
+            converge_existing_containers_with(
+                &items,
+                "orbit-instances",
+                "status-err",
+                |_| Err("incus unavailable".into()),
+                |_, _| panic!("no apply without status"),
+            )
+            .is_err()
+        );
+
+        assert_eq!(instance_lock::finished_at(idle_id), None);
+        assert!(
+            instance_lock::try_hold_idle(idle_id, idle).is_some(),
+            "idle default must remain sleep-eligible after recurring app-dev converge"
+        );
+        assert_eq!(
+            instance_lock::finished_at(active_id),
+            Some(active_at),
+            "prior real activity timestamp must survive app-dev converge"
+        );
+        assert!(
+            instance_lock::try_hold_idle(active_id, idle).is_none(),
+            "recent real activity must continue delaying idle sleep"
+        );
+        if expired_at.is_some() {
+            assert!(
+                instance_lock::try_hold_idle(expired_id, idle).is_some(),
+                "expired prior activity must allow sleep at cutoff despite converge"
+            );
+        }
+
+        // While converge apply runs, idle sleep is blocked by the held lock; once done, sleep succeeds.
+        let busy_items = vec![
+            json!({"name": format!("instance-{busy_id}"), "type": "container", "status": "Running"}),
+        ];
+        assert_eq!(
+            converge_existing_containers_with(
+                &busy_items,
+                "orbit-instances",
+                "in-flight",
+                |_| Ok(Some("Running".to_owned())),
+                |_, _| {
+                    assert!(
+                        instance_lock::try_hold_idle(busy_id, idle).is_none(),
+                        "in-flight converge step must block idle sleep"
+                    );
+                    Ok(true)
+                },
+            ),
+            Ok(true)
+        );
+        assert_eq!(instance_lock::finished_at(busy_id), None);
+        assert!(instance_lock::try_hold_idle(busy_id, idle).is_some());
     }
 
     fn nested_host(dir: &std::path::Path) -> Host {

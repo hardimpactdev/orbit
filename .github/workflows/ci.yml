@@ -12,7 +12,7 @@ name: CI
 # `build-commander`, gated on `ORBIT_NICK_CI_ENABLED`), enabled only on hardimpactdev/orbit for
 # trusted human same-repo PRs, same-repo PRs authored and triggered by the official
 # `orbit-nckrtl[bot]` GitHub App user ID 331678173, human pushes to main, or verified
-# `github-merge-queue[bot]` (user ID 118344674) pushes to main; hosted `xcode-27` otherwise. Only a
+# `github-merge-queue[bot]` (user ID 118344674) pushes to main (including reruns by owner `nckrtl`); hosted `xcode-27` otherwise. Only a
 # main push that changed an Orbit binary publishes, and only Orbit binaries, and only while the
 # reviewed switch tools/ci-plan/publishing.json turns `builds-main` on (on: Orbit's existing main
 # builds).
@@ -253,7 +253,8 @@ jobs:
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when enabled on
     # hardimpactdev/orbit for trusted human same-repo PRs, same-repo PRs authored and triggered
     # by the official `orbit-nckrtl[bot]` GitHub App (user ID 331678173, type Bot), human pushes
-    # to main, or verified `github-merge-queue[bot]` (user ID 118344674, type Bot) pushes to main;
+    # to main, or verified `github-merge-queue[bot]` (user ID 118344674, type Bot) pushes to main
+    # (including reruns triggered by owner `nckrtl`);
     # hosted xcode-27 for forks, untrusted users, all other bots, mismatched triggers, other
     # automated pushes, merge_group, dispatch, other events, missing metadata, or flag off.
     runs-on: >-
@@ -292,7 +293,8 @@ jobs:
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
-      && github.triggering_actor == 'github-merge-queue[bot]'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
@@ -318,7 +320,8 @@ jobs:
             && github.ref == 'refs/heads/main'
             && github.actor == 'github-merge-queue[bot]'
             && github.actor_id == '118344674'
-            && github.triggering_actor == 'github-merge-queue[bot]'
+            && (github.triggering_actor == 'github-merge-queue[bot]'
+            || github.triggering_actor == 'nckrtl')
             && github.event.sender.type == 'Bot'
             && github.event.sender.login == 'github-merge-queue[bot]'
             && github.event.sender.id == 118344674
@@ -404,9 +407,6 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           umask 077
-          build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"
-          [[ "$build_jobs" =~ ^[1-9][0-9]?$ && "$build_jobs" -ge 1 && "$build_jobs" -le 32 ]] \
-            || { echo "::error::Invalid ORBIT_CI_BUILD_JOBS: $build_jobs (expected integer 1..32)" >&2; exit 1; }
           work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
           work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
           trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
@@ -414,7 +414,6 @@ jobs:
           chmod 700 "$work_root"
           mkdir -m 700 "$work_root/target" "$work_root/tmp"
           {
-            echo "CARGO_BUILD_JOBS=$build_jobs"
             echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"
@@ -475,6 +474,17 @@ jobs:
           prefix-key: v0-rust-macos27
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked --package orbit-agent
+      # Exercises macOS Developer ID signature verification, two-pass fixed-path migration, and rollback tests natively.
+      - name: macOS agent installer unit tests
+        run: |
+          set -euo pipefail
+          tmp_root="${TMPDIR:-${RUNNER_TEMP:?}}"
+          log="$(mktemp "${tmp_root%/}/macos-agent-install-tests.XXXXXX")"
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked --package orbit-agent-tools agent_install:: | tee "$log"
+          passed="$(awk '{ gsub(/\033\[[0-9;]*m/, ""); if ($1 == "test" && $2 == "result:" && $3 == "ok.") sum += $4 } END { print sum + 0 }' "$log")"
+          echo "Passed agent_install:: tests: $passed"
+          (( passed > 0 )) || { echo "::error::Expected at least one passing agent_install:: unit test, got $passed"; exit 1; }
       # The macOS daemon lives in the binary, not the library, so `--lib` would filter every test out.
       - name: macOS security unit tests
         run: |
@@ -815,7 +825,8 @@ jobs:
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
-      && github.triggering_actor == 'github-merge-queue[bot]'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
@@ -877,9 +888,6 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           umask 077
-          build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"
-          [[ "$build_jobs" =~ ^[1-9][0-9]?$ && "$build_jobs" -ge 1 && "$build_jobs" -le 32 ]] \
-            || { echo "::error::Invalid ORBIT_CI_BUILD_JOBS: $build_jobs (expected integer 1..32)" >&2; exit 1; }
           work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
           work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
           trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
@@ -887,7 +895,6 @@ jobs:
           chmod 700 "$work_root"
           mkdir -m 700 "$work_root/target" "$work_root/tmp"
           {
-            echo "CARGO_BUILD_JOBS=$build_jobs"
             echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"

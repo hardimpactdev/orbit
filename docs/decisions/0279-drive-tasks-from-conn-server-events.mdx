@@ -1,10 +1,10 @@
 ---
 title: "ADR 0279: Drive tasks from Conn Server events"
 sidebarTitle: "0279 Conn Server task events"
-description: "Proposed (being built). orbit-agent relays Conn Server attention events and turn-end receipts over NATS, the Gateway decides every next step, agent turns stay Conn's own work rather than Operations, and task:turn is a plain request that returns the thread ID."
+description: "Proposed (being built). orbit-agent relays Conn Server attention events over NATS, asks Conn Server when an agent's work is settled and relays the receipts then, the Gateway decides every next step, agent turns stay Conn's own work rather than Operations, and task:turn is a plain request that returns the thread ID."
 ---
 
-The Gateway drives every task from the Conn Server's own events inside each task instance. `orbit-agent` on the host node subscribes to each task instance's Conn Server events (`turn_finished`, `turn_failed`, `input`, `approval`, and `cleared`), reads any receipt left in `.git/orbit/receipts/` when a turn finishes, and relays them over NATS as observations. The Gateway consumes those observations and deterministically decides each next step: run the Project check, start a reviewer turn, publish a pull request, nudge once on a missing receipt, or flag the operator with `needs_attention`. An agent turn is Conn's own work, not a Gateway Operation; `task:turn` is a plain request that sends a prompt and returns the thread ID at once, and agent-sent handoffs are removed.
+The Gateway drives every task from the Conn Server's own events inside each task instance. `orbit-agent` on the host node subscribes to each task instance's Conn Server events (`turn_finished`, `turn_failed`, `input`, `approval`, and `cleared`), asks the Conn Server to report when the agent's work is settled after a run ended, reads any receipt left in `.git/orbit/receipts/` then, and relays them over NATS as observations. The Gateway consumes those observations and deterministically decides each next step: run the Project check, start a reviewer turn, publish a pull request, nudge once on a missing receipt, or flag the operator with `needs_attention`. An agent turn is Conn's own work, not a Gateway Operation; `task:turn` is a plain request that sends a prompt and returns the thread ID at once, and agent-sent handoffs are removed.
 
 ## Status
 
@@ -51,9 +51,10 @@ The Gateway drives task progression directly from Conn Server events relayed by 
   - `approval` (an approval request)
   - `cleared` (a pending question or approval resolved)
 - `orbit-agent` publishes each event to the Gateway over NATS as a typed observation. The Conn extension reuses this same NATS stream.
-- On `turn_finished`, `orbit-agent` reads the role's JSON receipt from the task instance's `.git/orbit/receipts/` directory and attaches it to the observation (see [ADR 0278](/decisions/0278-gate-task-delivery-with-review-and-delivery-receipts)).
+- A run can end while the agent still works: a background build it waits on, a subagent, or a question. The run's `turn_finished` comes anyway, and an agent often writes its receipt in a later run that the finished work starts. So after a thread's run ends (`turn_finished` or `turn_failed`), `orbit-agent` asks that task instance's Conn Server to answer once the thread's work is settled: it holds one MCP call `conn_thread_wait` with `untilDelegatedWorkSettled: true` open per thread, on its read-only session. Settled means no run is active or queued, no question or approval is pending, no subagent works or owes its result, and no background command or monitor the agent waits on still runs; Conn Server already decides it for every caller of that wait. A wait that reaches Conn's one-hour limit is asked again, and the waits end with the event stream and are opened again when it reconnects. Threads that another thread delegated get no wait.
+- When Conn answers, `orbit-agent` reads the receipt files in the task instance's `.git/orbit/receipts/` directory as they are then, keeping no memory of its own (this thread's newest runs first, at most 16 files and 768 KiB, each file under the usual size limit), and relays a settled observation that names Conn's result run and carries them (see [ADR 0278](/decisions/0278-gate-task-delivery-with-review-and-delivery-receipts)). It reads no receipt on `turn_finished`, and a restart of `orbit-agent` loses no receipt. An expired session is renewed whenever it expires, and the refused wait is asked again at once on the new session; only a refusal on that freshly issued session, a refused tool or a missing thread is a refusal for good. Then `orbit-agent` relays the refusal for that turn end and the Gateway flags the task (`turn_failed`, with Conn's text), so the task never waits silently. A dropped connection, or an MCP session Conn evicted, is no refusal: the wait is asked again. A turn end past the 64 open waits of a stream waits for a free one. A settle Conn answers before `orbit-agent` has read its result run's end from the stream is held until that end is relayed, so the Gateway always sees the turn end first. If the receipts folder cannot be listed twice in a row, the task shows that failure with its error, as a refusal.
 - The task instance container and its Conn Server never call the Gateway and hold no Gateway credentials.
-- No agent-sent handoff exists: `task-instance:handoff` is dropped. An implementer or reviewer is done when its turn finishes.
+- No agent-sent handoff exists: `task-instance:handoff` is dropped. An implementer or reviewer is done when Conn reports its work settled after its turn's run ended.
 
 ### The Gateway decides every next step
 
@@ -61,14 +62,18 @@ The Gateway consumes the NATS observations and drives the task through determini
 
 | Relayed event | Gateway action |
 | --- | --- |
-| `turn_finished` + valid delivery receipt | Store receipt in `task_handoffs`, run `tasks.check`, and on pass start the reviewer agent. |
-| `turn_finished` + valid `changes_requested` review receipt | Store receipt in `task_handoffs` and send the blocking findings to the implementer agent for the next round. |
-| `turn_finished` + valid `approved` review receipt | Store receipt in `task_handoffs` and run `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` by publish mode. |
-| `turn_finished` without a valid receipt | Send one nudge in the same thread; if still missing or invalid, mark `needs_attention` to flag the operator. |
+| `turn_finished` for the turn's run | Record that the run ended and pull usage. No receipt decision: the agent may still be at work. |
+| Work settled + valid delivery receipt | Store receipt in `task_handoffs`, run `tasks.check`, and on pass start the reviewer agent. |
+| Work settled + valid `changes_requested` review receipt | Store receipt in `task_handoffs` and send the blocking findings to the implementer agent for the next round. |
+| Work settled + valid `approved` review receipt | Store receipt in `task_handoffs` and run `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` by publish mode. |
+| Work settled without a valid receipt | Send one nudge in the same thread; if the nudge's work settles still without a valid receipt, mark `needs_attention` to flag the operator. |
+| Conn refused the settle wait | Mark `needs_attention` (reason: turn failed, with Conn's refusal text) to flag the operator. |
 | `turn_failed` | Mark `needs_attention` (reason: turn failed) to flag the operator. |
 | `input` | Mark `needs_attention` (reason: agent question) to flag the operator. |
 | `approval` | Mark `needs_attention` (reason: approval) to flag the operator. |
 | `cleared` | Clear `needs_attention` and continue driving. |
+
+A settle counts only on the agent's own thread, only after the Gateway saw `turn_finished` for the turn's run, and once per Conn result run: a replay, a reconnect, a relay restart or a re-asked wait decides nothing again. An earlier settle changes nothing. The receipt it uses is a valid one named after a run Orbit itself dispatched to this agent since its latest work prompt (the role prompt, a retry or recovery start, a correction), or after a nudge that followed it, the current turn's run first; a receipt of a run dispatched before that work prompt, of another agent or of a run Orbit did not dispatch is refused. A refusal applies only to the turn end it was relayed for. Orbit sets no time limit on settling.
 
 ### Flagging the operator with `needs_attention`
 
@@ -108,7 +113,7 @@ Each Project configures how implementer and reviewer agents start and stop throu
 
 <Accordion title="Changes from Orbit">
 - Adapted from Orbit's `docs/cli/task/copy-turn.mmd`, removing the CLI lane, Swamp `operation-task-copy-turn` workflow, `tasks.copy_turn` Operation, turn locks, settling loop, `copy_turn_unended` holds, and transcript archive steps.
-- Replaced blocking turn execution and RPC question interception with a plain `task:turn` request returning the thread ID immediately, `orbit-agent` subscribing to Conn Server attention events (`turn_finished`, `turn_failed`, `input`, `approval`, `cleared`) and relaying them with turn-end receipts over NATS, and the Gateway driving checks, reviews, publication, nudges, and `needs_attention` directly.
+- Replaced blocking turn execution and RPC question interception with a plain `task:turn` request returning the thread ID immediately, `orbit-agent` subscribing to Conn Server attention events (`turn_finished`, `turn_failed`, `input`, `approval`, `cleared`) and relaying them over NATS, asking Conn Server when the agent's work settles and relaying the receipts then, and the Gateway driving checks, reviews, publication, nudges, and `needs_attention` directly.
 </Accordion>
 
 ## Rejected alternatives

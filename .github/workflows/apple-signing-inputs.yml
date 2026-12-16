@@ -124,7 +124,8 @@ jobs:
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
-      && github.triggering_actor == 'github-merge-queue[bot]'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
@@ -198,9 +199,6 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           umask 077
-          build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"
-          [[ "$build_jobs" =~ ^[1-9][0-9]?$ && "$build_jobs" -ge 1 && "$build_jobs" -le 32 ]] \
-            || { echo "::error::Invalid ORBIT_CI_BUILD_JOBS: $build_jobs (expected integer 1..32)" >&2; exit 1; }
           work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
           work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
           trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
@@ -213,7 +211,6 @@ jobs:
             fi
           done
           {
-            echo "CARGO_BUILD_JOBS=$build_jobs"
             echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"
@@ -1094,7 +1091,8 @@ jobs:
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
-      && github.triggering_actor == 'github-merge-queue[bot]'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
@@ -1167,9 +1165,6 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           umask 077
-          build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"
-          [[ "$build_jobs" =~ ^[1-9][0-9]?$ && "$build_jobs" -ge 1 && "$build_jobs" -le 32 ]] \
-            || { echo "::error::Invalid ORBIT_CI_BUILD_JOBS: $build_jobs (expected integer 1..32)" >&2; exit 1; }
           work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
           work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
           trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
@@ -1182,7 +1177,6 @@ jobs:
             fi
           done
           {
-            echo "CARGO_BUILD_JOBS=$build_jobs"
             echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "BUN_INSTALL=$work_root/bun"

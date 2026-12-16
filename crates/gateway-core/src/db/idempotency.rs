@@ -136,6 +136,22 @@ pub async fn find(caller: &str, scope: &str, key: &str) -> Result<Option<Record>
     .transpose()
 }
 
+/// Looks up all stored receipts referencing `operation_id`.
+pub async fn find_by_operation(operation_id: Uuid) -> Result<Vec<Record>> {
+    sql(
+        "SELECT caller, scope, key, fingerprint, secret_verifier, operation_id, created_at
+         FROM operation_idempotency_keys
+         WHERE operation_id = ?1
+         ORDER BY rowid ASC",
+    )?
+    .bind(operation_id.to_string())
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
+}
+
 /// Whether `caller` already used `key` for another WebSocket registry operation (`websocket.*`).
 pub async fn has_other_websocket_key(
     caller: &str,

@@ -5,7 +5,7 @@ use conn_contract::ThreadOutlineMarker;
 use serde_json::Value;
 use std::collections::HashSet;
 
-const ROWS: &str = "SELECT descriptor FROM history_rows INDEXED BY history_outline_rows
+pub(crate) const ROWS: &str = "SELECT descriptor FROM history_rows INDEXED BY history_outline_rows
     WHERE thread_id=?1 AND kind='turnItems' ORDER BY ordinal,id";
 
 pub(crate) struct Markers {

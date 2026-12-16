@@ -919,6 +919,16 @@ pub trait Engine: Send + Sync {
         unsupported("the thread window")
     }
 
+    /// Bounded page and thread summary for `conn_thread_read`: scans compact descriptors
+    /// to paginate visible rows and materializes only the selected items and metadata.
+    fn thread_read(
+        &self,
+        _thread_id: ThreadId,
+        _query: ThreadReadQuery,
+    ) -> BoxFuture<'_, Result<Option<ThreadReadPage>, EngineError<GetThreadProjectionError>>> {
+        unsupported("bounded thread reads")
+    }
+
     /// `ThreadManagementService.awaitBackgroundTasks`: the live session of the thread's
     /// active provider thread marks (`awaited`) or clears these background task ids. Answers
     /// the matched and unmatched ids; see [`BackgroundWaitError`] for the refusals.
@@ -970,6 +980,61 @@ pub enum ThreadHistory {
     NotFound,
     /// The cursor does not decode or the anchor is no longer visible (`invalid_history_cursor`).
     InvalidCursor,
+}
+
+/// Which visible turn items [`Engine::thread_read`] includes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadReadView {
+    /// User messages, assistant messages and proposed plans.
+    Messages,
+    /// Every visible turn item in timeline order.
+    Activity,
+}
+
+/// How [`Engine::thread_read`] selects a page from a thread's visible rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadReadSelection {
+    /// Bypass view, bounds and limit, returning every visible row whose `sourceItemId` matches.
+    ItemId(String),
+    /// Up to `limit` matching rows from the newest end, with exclusive `after` and `before` bounds.
+    NewestFirst {
+        after: Option<i64>,
+        before: Option<u64>,
+        limit: usize,
+    },
+    /// Up to `limit` matching rows strictly after `after`.
+    OldestFirst { after: i64, limit: usize },
+}
+
+/// Parameters for a bounded [`Engine::thread_read`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadReadQuery {
+    pub view: ThreadReadView,
+    pub selection: ThreadReadSelection,
+    pub run_limit: usize,
+}
+
+/// One bounded page and thread summary returned by [`Engine::thread_read`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadReadPage {
+    pub thread: Value,
+    pub updated_at: String,
+    pub item_count: usize,
+    pub run_count: usize,
+    pub latest_run: Option<Value>,
+    pub active_run: Option<Value>,
+    pub recent_runs: Vec<Value>,
+    /// Compact `{runAttemptId, ordinal, model}` rows for `recent_runs`' active attempts.
+    pub provider_turns: Vec<Value>,
+    pub pending_request_count: usize,
+    /// Pending runtime requests ready to report (`user_input` only when its request item exists).
+    pub pending_requests: Vec<Value>,
+    /// Materialized visible rows in chronological order (`{position, visibility, sourceThreadId, sourceItemId, item}`).
+    pub rows: Vec<Value>,
+    /// Compact message provenance (`id`, `createdBy`, `creationSource`, optional `senderThreadId`).
+    pub messages: Vec<Value>,
+    pub has_more: bool,
+    pub has_earlier: bool,
 }
 
 fn unsupported<T: Send + 'static, E: Send + 'static>(

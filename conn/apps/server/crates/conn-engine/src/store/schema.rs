@@ -132,11 +132,17 @@ WHERE command_type IN ('thread.stop', 'thread.settle', 'thread.auto-settle');
 /// selects only the expression. Keep the compact descriptors in their own B-tree.
 /// Triggers cover imports, replacements and deletes in the same writer transaction.
 pub(super) fn history_index(conn: &Connection) -> StoreResult<()> {
+    const MESSAGE_META_KEY: &str = "history_message_descriptors_v1";
     let tx = conn.unchecked_transaction().map_err(err)?;
-    if tx
+    let has_table = tx
         .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_rows'")
         .and_then(|mut stmt| stmt.exists([]))
-        .map_err(err)?
+        .map_err(err)?;
+    if has_table
+        && tx
+            .prepare("SELECT 1 FROM meta WHERE key = ?1")
+            .and_then(|mut stmt| stmt.exists([MESSAGE_META_KEY]))
+            .map_err(err)?
     {
         return Ok(());
     }
@@ -147,8 +153,11 @@ pub(super) fn history_index(conn: &Connection) -> StoreResult<()> {
         CASE
           WHEN kind='turnItems' THEN {item}
           WHEN NOT json_valid(body) THEN json_object('id',id,'invalid',1)
-          WHEN kind='messages' THEN json_object('runId',body ->> '$.runId','special',
-            body ->> '$.delegatedCompletion' IS NOT NULL OR body ->> '$.workflowScript'=1)
+          WHEN kind='messages' THEN json_object(
+            'runId',body ->> '$.runId',
+            'special',body ->> '$.delegatedCompletion' IS NOT NULL OR body ->> '$.workflowScript'=1,
+            'streaming',coalesce(body ->> '$.streaming'=1,0),
+            'bytes',length(CAST(body AS BLOB)))
           ELSE {control}
         END"
     );
@@ -162,6 +171,26 @@ pub(super) fn history_index(conn: &Connection) -> StoreResult<()> {
     );
     let delete =
         "DELETE FROM history_rows WHERE thread_id=OLD.thread_id AND kind=OLD.kind AND id=OLD.id;";
+    let turn_item_messages_index = "CREATE INDEX IF NOT EXISTS history_turn_item_messages
+        ON history_rows(thread_id,descriptor ->> '$.messageId')
+        WHERE kind='turnItems'
+          AND descriptor ->> '$.type' IN ('user_message','assistant_message')
+          AND descriptor ->> '$.messageId' IS NOT NULL;";
+    if has_table {
+        tx.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS history_insert;
+             DROP TRIGGER IF EXISTS history_update;
+             DROP TRIGGER IF EXISTS history_delete;
+             CREATE TRIGGER history_insert AFTER INSERT ON entities BEGIN {insert} END;
+             CREATE TRIGGER history_update AFTER UPDATE ON entities BEGIN {delete} {insert} END;
+             CREATE TRIGGER history_delete AFTER DELETE ON entities BEGIN {delete} END;
+             INSERT OR REPLACE INTO history_rows {select} FROM entities WHERE kind='messages';
+             {turn_item_messages_index}
+             INSERT OR REPLACE INTO meta (key, value) VALUES ('{MESSAGE_META_KEY}', 1);"
+        ))
+        .map_err(err)?;
+        return tx.commit().map_err(err);
+    }
     tx.execute_batch(&format!("
         CREATE TABLE history_rows (
             thread_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
@@ -176,6 +205,7 @@ pub(super) fn history_index(conn: &Connection) -> StoreResult<()> {
         CREATE INDEX history_outline_rows ON history_rows(thread_id,ordinal,id) WHERE kind='turnItems';
         CREATE INDEX thread_message_rows ON history_rows(thread_id,ordinal,id)
             WHERE kind='turnItems' AND descriptor ->> '$.type' IN ('user_message','assistant_message');
+        {turn_item_messages_index}
         CREATE INDEX history_questions ON history_rows(thread_id,descriptor ->> '$.requestId')
             WHERE kind='turnItems' AND descriptor ->> '$.type' IN ('user_input_request','approval_request');
         CREATE INDEX history_stops ON history_rows(thread_id,descriptor ->> '$.runId')
@@ -192,6 +222,7 @@ pub(super) fn history_index(conn: &Connection) -> StoreResult<()> {
         CREATE INDEX history_latest_run ON history_rows(thread_id,ordinal,first_seq) WHERE kind='runs';
         CREATE INDEX history_hidden ON history_rows(thread_id,kind)
             WHERE descriptor ->> '$.status' IN ('queued','cancelled','rolled_back','superseded');
+        INSERT OR REPLACE INTO meta (key, value) VALUES ('{MESSAGE_META_KEY}', 1);
     ")).map_err(err)?;
     tx.commit().map_err(err)
 }

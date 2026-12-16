@@ -130,6 +130,38 @@ impl ChatView {
     pub(crate) fn subagent_driver_for_test(&self, id: &str) -> Option<String> {
         self.subagent_children.get(id)?.driver.clone()
     }
+
+    /// Whether pending question card `entry_id` is currently locked awaiting confirmation.
+    pub(crate) fn user_input_responding_for_test(&self, entry_id: &str) -> Option<bool> {
+        self.user_input_cards
+            .get(entry_id)
+            .map(|state| state.responding)
+    }
+
+    /// The error shown on pending question card `entry_id`, if any.
+    pub(crate) fn user_input_error_for_test(&self, entry_id: &str) -> Option<String> {
+        self.user_input_cards
+            .get(entry_id)
+            .and_then(|state| state.error.clone())
+    }
+
+    /// Triggers Skip (`thread.user-input.dismiss`) on pending question card `entry_id`.
+    pub(crate) fn dismiss_user_input_for_test(
+        &mut self,
+        entry_id: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.dismiss_user_input(entry_id, cx);
+    }
+
+    /// Submits a synthetic text answer to the active pending question card.
+    pub(crate) fn answer_pending_question_for_test(
+        &mut self,
+        text: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.answer_pending_question(text, cx);
+    }
 }
 
 mod code_copy_tests {

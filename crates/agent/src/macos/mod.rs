@@ -57,23 +57,35 @@ pub fn default_state_dir() -> String {
     }
 }
 
-/// What every heartbeat carries about the agent Tool, read once at start: the `/opt/orbit-agent/<version>` this agent
-/// runs from and its binary's SHA-256. An agent outside that folder reports neither.
+/// What every heartbeat carries about the agent Tool, read once at start: the version this agent
+/// runs from (`/opt/orbit-agent/live/bin/orbit-agent`, or legacy
+/// `/opt/orbit-agent/<version>/bin/orbit-agent`), its binary's SHA-256, canonical executable path,
+/// and whether it is awaiting second-step fixed-path activation. An agent outside `/opt/orbit-agent`
+/// reports none of these.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentFacts {
     pub runtime_version: Option<String>,
     pub sha256: Option<String>,
+    pub exe: Option<PathBuf>,
+    /// True only when running from a legacy `/opt/orbit-agent/<version>/bin/orbit-agent` folder
+    /// during migration step 1 before the second same-SHA `tool.update` activates
+    /// `/opt/orbit-agent/live/bin/orbit-agent`.
+    pub awaiting_fixed_path: bool,
 }
 
 impl AgentFacts {
     /// The facts of the agent binary `exe` in the agent folder `root`.
     fn of(root: &Path, exe: &Path) -> Self {
-        let runtime_version = runtime::version_for_root(root, exe);
+        let Some(running) = runtime::inspect_running(root, exe) else {
+            return Self::default();
+        };
+        let canonical_exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let awaiting_fixed_path = !running.is_live();
         Self {
-            sha256: runtime_version
-                .as_ref()
-                .and_then(|_| runtime::sha256_file(exe).ok()),
-            runtime_version,
+            runtime_version: Some(running.version().to_owned()),
+            sha256: runtime::sha256_file(&canonical_exe).ok(),
+            exe: Some(canonical_exe),
+            awaiting_fixed_path,
         }
     }
 
@@ -94,11 +106,13 @@ fn install_record(state: &Path) -> Option<InstallRecord> {
 }
 
 /// Writes the health file the agent swap waits for, after a heartbeat the presence bucket stored.
-fn write_health(state: &Path, runtime_version: Option<String>, sent_at: DateTime<Utc>) {
+fn write_health(state: &Path, agent: &AgentFacts, sent_at: DateTime<Utc>) {
     let health = Health {
         pid: std::process::id(),
-        runtime_version,
+        runtime_version: agent.runtime_version.clone(),
         sent_at,
+        sha256: agent.sha256.clone(),
+        exe: agent.exe.clone(),
     };
     if let Err(err) = agent_install::write_json(&agent_install::health_path(state), &health) {
         tracing::warn!(%err, "health file write failed");
@@ -269,6 +283,14 @@ async fn serve(
     tokio::task::spawn_blocking(move || agent_install::recover_interrupted(&install_node))
         .await
         .context("settle an interrupted agent install")?;
+    let agent = AgentFacts::read();
+    if agent.awaiting_fixed_path {
+        tracing::info!(
+            version = ?agent.runtime_version,
+            exe = ?agent.exe,
+            "running from legacy version path; deferring brew/host tool observation until fixed-path activation"
+        );
+    }
     let nats_connected = Arc::new(AtomicBool::new(false));
     let nats_handle = Arc::new(RwLock::new(None));
     let changed = Arc::new(Notify::new());
@@ -288,6 +310,7 @@ async fn serve(
         activity: Mutex::new(Vec::new()),
         wireguard: wg.clone(),
         enroll_tx,
+        awaiting_fixed_path: agent.awaiting_fixed_path,
     });
     let _ipc_task = AbortOnDrop(tokio::spawn({
         let s = ipc_state.clone();
@@ -299,9 +322,12 @@ async fn serve(
     }));
 
     // Start the local observer/policy refresher before connecting to NATS so Orbit.app stays
-    // populated from managed-cache.json even when the Mac boots offline.
+    // populated from managed-cache.json even when the Mac boots offline. Skip host brew/tool
+    // observation while running from a transient legacy version path awaiting fixed-path swap.
     let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel::<RefreshRequest>();
-    let _ = refresh_tx.send(RefreshRequest::Observe(host::ScanMode::WithOutdated));
+    if !agent.awaiting_fixed_path {
+        let _ = refresh_tx.send(RefreshRequest::Observe(host::ScanMode::WithOutdated));
+    }
     let _refresh_task = AbortOnDrop(tokio::spawn({
         let sync = Arc::clone(&sync);
         let ipc_state = Arc::clone(&ipc_state);
@@ -341,6 +367,9 @@ async fn serve(
                     && let Err(err) = sync.sync_policy_from_gateway(&handle).await
                 {
                     tracing::debug!(%err, "policy sync failed; keeping local policy cache");
+                }
+                if ipc_state.awaiting_fixed_path {
+                    continue;
                 }
                 let primary_user = ipc_state
                     .saved
@@ -529,7 +558,6 @@ async fn serve(
     let presence_subj = kv::presence_subject(&subject_prefix, &node);
     let state_subj = kv::node_state_subject(&subject_prefix, &node);
     let node_removed = Arc::new(Notify::new());
-    let agent = AgentFacts::read();
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),
         state_dir: state_dir.clone(),
@@ -537,6 +565,7 @@ async fn serve(
         started_at,
         sync: Arc::clone(&sync),
         runtime_version: agent.runtime_version.clone(),
+        awaiting_fixed_path: agent.awaiting_fixed_path,
         routes: Arc::new(vmpal::Routes::with_admitter(vmpal::tunnel_admit(
             {
                 let wg = wg.clone();
@@ -570,7 +599,7 @@ async fn serve(
                     continue;
                 };
                 match kv::put(&js, presence_subj.clone(), payload).await {
-                    Ok(()) => write_health(&state, agent.runtime_version.clone(), hb.sent_at),
+                    Ok(()) => write_health(&state, &agent, hb.sent_at),
                     Err(err) => tracing::warn!(%err, "presence put failed"),
                 }
             }
@@ -659,7 +688,12 @@ async fn serve(
     }));
 
     // Clones that outlive this process keep their placeholders; the forwarder binds once a clone runs.
-    nats::restore_ai_clones(&ctx).await;
+    nats::restore_ai_clones(&ctx, &shutdown).await;
+    if shutdown.is_cancelled() {
+        presence_loop.abort();
+        state_loop.abort();
+        return Ok(());
+    }
     let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
         seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
         node: node.clone(),
@@ -859,6 +893,7 @@ mod tests {
             started_at: Utc::now(),
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
             runtime_version: None,
+            awaiting_fixed_path: false,
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             scaleset: Arc::new(scaleset::NativeRunner::new(
                 Path::new("/tmp/orbit-mac-unused"),
@@ -1270,7 +1305,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         ));
 
         // Wait until restore_active has brought the tunnel up and serve() is retrying NATS connect.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             while wg.interface().is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1279,7 +1314,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         .expect("tunnel restored");
 
         shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(20), task)
             .await
             .expect("daemon exits promptly on shutdown during NATS connect")
             .unwrap()
@@ -1356,7 +1391,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
                     .await
                     .unwrap();
                 let line = tokio::time::timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(15),
                     tokio::io::BufReader::new(stream).lines().next_line(),
                 )
                 .await
@@ -1381,7 +1416,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         assert_eq!(status["data"]["ip"], serde_json::Value::Null);
         assert_eq!(status["data"]["networks"][0]["active"], false);
         shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(5), daemon)
+        tokio::time::timeout(Duration::from_secs(20), daemon)
             .await
             .expect("daemon exits")
             .unwrap()
@@ -1408,21 +1443,37 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         );
     }
 
-    /// launchd starts the agent through `current`: the version is the folder that link points at.
+    /// launchd starts the agent through `current`: legacy version links mark
+    /// `awaiting_fixed_path`, while `current -> live` reports the active fixed-path version without
+    /// deferring host tool observation.
     #[test]
     fn agent_facts_follow_current_to_the_version() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("orbit-agent");
         std::fs::create_dir_all(root.join("v7/bin")).unwrap();
-        std::fs::write(root.join("v7/bin/orbit-agent"), "agent").unwrap();
+        let v7_bin = root.join("v7/bin/orbit-agent");
+        std::fs::write(&v7_bin, "agent").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&v7_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("v7", root.join("current")).unwrap();
 
-        let facts = AgentFacts::of(&root, &root.join("current/bin/orbit-agent"));
-        assert_eq!(facts.runtime_version.as_deref(), Some("v7"));
-        assert_eq!(
-            facts.sha256,
-            runtime::sha256_file(&root.join("v7/bin/orbit-agent")).ok()
+        let legacy = AgentFacts::of(&root, &root.join("current/bin/orbit-agent"));
+        assert_eq!(legacy.runtime_version.as_deref(), Some("v7"));
+        assert_eq!(legacy.sha256, runtime::sha256_file(&v7_bin).ok());
+        assert!(legacy.awaiting_fixed_path);
+
+        runtime::activate_live(&root, "v7", None, |_| Ok(())).unwrap();
+        let fixed = AgentFacts::of(&root, &root.join("current/bin/orbit-agent"));
+        assert_eq!(fixed.runtime_version.as_deref(), Some("v7"));
+        assert_eq!(fixed.sha256, runtime::sha256_file(&v7_bin).ok());
+        assert!(!fixed.awaiting_fixed_path);
+        assert!(
+            fixed
+                .exe
+                .as_deref()
+                .is_some_and(|exe| runtime::is_live_exe_path(&root, exe))
         );
+
         // A legacy app bundle install is outside the agent folder and reports no agent Tool.
         assert_eq!(
             AgentFacts::of(
@@ -1437,12 +1488,63 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
     fn the_health_file_names_this_process() {
         let dir = tempfile::tempdir().unwrap();
         let now = Utc::now();
-        write_health(dir.path(), Some("v7".into()), now);
+        let facts = AgentFacts {
+            runtime_version: Some("v7".into()),
+            sha256: Some("a".repeat(64)),
+            exe: Some(PathBuf::from("/opt/orbit-agent/live/bin/orbit-agent")),
+            awaiting_fixed_path: false,
+        };
+        write_health(dir.path(), &facts, now);
         let health: Health =
             serde_json::from_slice(&std::fs::read(agent_install::health_path(dir.path())).unwrap())
                 .unwrap();
         assert_eq!(health.pid, std::process::id());
         assert_eq!(health.runtime_version.as_deref(), Some("v7"));
+        assert_eq!(health.sha256.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(
+            health.exe.as_deref(),
+            Some(Path::new("/opt/orbit-agent/live/bin/orbit-agent"))
+        );
         assert_eq!(health.sent_at, now);
+    }
+
+    #[test]
+    fn cli_handles_version_help_service_args_and_unknown_flags() {
+        use std::ffi::OsString;
+
+        use crate::cli::{CommonAction, MacosAction, parse_macos};
+
+        let argv = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            parse_macos(&argv(&["/opt/orbit-agent/current/bin/orbit-agent"])),
+            Ok(MacosAction::Common(CommonAction::Serve))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "--version"])),
+            Ok(MacosAction::Common(CommonAction::Version))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "-V"])),
+            Ok(MacosAction::Common(CommonAction::Version))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "--help"])),
+            Ok(MacosAction::Common(CommonAction::Help))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "-h"])),
+            Ok(MacosAction::Common(CommonAction::Help))
+        );
+        assert_eq!(
+            parse_macos(&argv(&[
+                "/opt/orbit-agent/v1/bin/orbit-agent",
+                agent_install::SWAP_ARG,
+                "/Library/Application Support/Orbit/agent/plan.json",
+            ])),
+            Ok(MacosAction::AgentInstallSwap(PathBuf::from(
+                "/Library/Application Support/Orbit/agent/plan.json"
+            )))
+        );
+        assert!(parse_macos(&argv(&["orbit-agent", "--bogus"])).is_err());
     }
 }

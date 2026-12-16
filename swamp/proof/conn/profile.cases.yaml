@@ -133,3 +133,155 @@ cases:
             code: validation.failed
             request: none
     expect: []
+
+  - id: profile-panel-https-dev-url-accepted
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "PATCH /api/v1/conn/profiles/{profile}/settings accepts a driver orbit panel row whose dev.url is an HTTPS URL without credentials"
+      - "GET /api/v1/conn/profiles/{profile}/settings reads the panels value back unchanged"
+    summary: A panels patch with an Orbit panel row whose dev.url is an HTTPS Orbit address succeeds and reads back unchanged.
+    setup:
+      - api: {method: POST, path: extensions/conn/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: generic}
+      - api:
+          method: POST
+          path: conn/profiles
+          body: {name: proof-conn-panel-https}
+          save:
+            data.id: profile_id
+          expect: {status: 201}
+    act:
+      - api:
+          method: PATCH
+          path: "conn/profiles/${profile_id}/settings"
+          body:
+            sections:
+              panels:
+                version: 0
+                value:
+                  schema: 2
+                  items:
+                    - id: tasks
+                      driver: orbit
+                      name: Tasks
+                      orbitProject: "${proj.slug}"
+                      url: "https://tasks.example.com/"
+                      dev:
+                        node: gateway
+                        path: /srv/workspace/tasks
+                        url: "https://tasks-status-icons.orbit.test/__orbit/vite/"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.sections.panels.version, equals: 1}
+    expect:
+      - api:
+          method: GET
+          path: "conn/profiles/${profile_id}/settings"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.sections.panels.version, equals: 1}
+              - path: data.settings.panels
+                equals:
+                  schema: 2
+                  items:
+                    - id: tasks
+                      driver: orbit
+                      name: Tasks
+                      orbitProject: "${proj.slug}"
+                      url: "https://tasks.example.com/"
+                      dev:
+                        node: gateway
+                        path: /srv/workspace/tasks
+                        url: "https://tasks-status-icons.orbit.test/__orbit/vite/"
+
+  - id: profile-panel-non-loopback-http-dev-url-refused
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "PATCH /api/v1/conn/profiles/{profile}/settings refuses a driver orbit panel row whose dev.url is non-loopback HTTP with 422 validation.failed on dev.url, even at the current section version"
+      - "A refused panels patch leaves the stored panels value and its version unchanged"
+    summary: At the current panels version, a row whose dev.url is non-loopback HTTP is refused on dev.url and the stored panels value and version stay as they were.
+    setup:
+      - api: {method: POST, path: extensions/conn/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: generic}
+      - api:
+          method: POST
+          path: conn/profiles
+          body: {name: proof-conn-panel-http}
+          save:
+            data.id: profile_id
+          expect: {status: 201}
+      - api:
+          method: PATCH
+          path: "conn/profiles/${profile_id}/settings"
+          body:
+            sections:
+              panels:
+                version: 0
+                value:
+                  schema: 2
+                  items:
+                    - id: tasks
+                      driver: orbit
+                      name: Tasks
+                      orbitProject: "${proj.slug}"
+                      dev:
+                        node: gateway
+                        path: /srv/workspace/tasks
+                        url: "http://localhost:5173/"
+          expect:
+            status: 200
+            json:
+              - {path: data.sections.panels.version, equals: 1}
+    act:
+      - api:
+          method: PATCH
+          path: "conn/profiles/${profile_id}/settings"
+          body:
+            sections:
+              panels:
+                version: 1
+                value:
+                  schema: 2
+                  items:
+                    - id: tasks
+                      driver: orbit
+                      name: Tasks
+                      orbitProject: "${proj.slug}"
+                      dev:
+                        node: gateway
+                        path: /srv/workspace/tasks
+                        url: "http://tasks-status-icons.orbit.test:5173/"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: error.details, len: 1}
+              - {path: error.details, has_keys: ["sections.panels.value.items.0.dev.url"]}
+    expect:
+      - api:
+          method: GET
+          path: "conn/profiles/${profile_id}/settings"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.sections.panels.version, equals: 1}
+              - path: data.settings.panels
+                equals:
+                  schema: 2
+                  items:
+                    - id: tasks
+                      driver: orbit
+                      name: Tasks
+                      orbitProject: "${proj.slug}"
+                      dev:
+                        node: gateway
+                        path: /srv/workspace/tasks
+                        url: "http://localhost:5173/"

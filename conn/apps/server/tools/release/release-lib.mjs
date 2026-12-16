@@ -682,7 +682,7 @@ const ADMIN_ROLE_ID = 5;
 const creationBypassAllowed = (a) => (a?.actor_type === "RepositoryRole" && a?.actor_id === ADMIN_ROLE_ID) || a?.actor_type === "Team" || a?.actor_type === "User";
 /** The workflow's job names (`name:`), held equal to the workflow by workflows.test.mjs. */
 export const JOBS = Object.freeze({
-  macos: "Unsigned app (macos-arm64, GitHub-hosted)",
+  macos: "Unsigned app (macos-arm64)",
   attest: "Attest the unsigned app",
   draft: "Draft release (approval)",
   intake: "Signed app intake (approval)",
@@ -934,7 +934,27 @@ export function signerControlsProblems({ record, live, tokenSha256, tokenExpirat
 
 // ---- the run the signer signs for -----------------------------------------------------------
 
-const HOSTED_JOB = (job) => Array.isArray(job?.labels) && job.labels.length === 1 && HOSTED_LABEL.test(job.labels[0]);
+const HOSTED_JOB = (job) =>
+  Array.isArray(job?.labels) &&
+  job.labels.length === 1 &&
+  HOSTED_LABEL.test(job.labels[0]) &&
+  (job.runner_group_name === undefined ||
+    job.runner_group_name === null ||
+    job.runner_group_name.toLowerCase() === "github actions");
+
+// Narrow build-job policy for conn-server-release.yml's unsigned macOS build job only:
+// GitHub-hosted xcode-27 (GitHub Actions group) or repo-level orbit-nick in runner group Default.
+const MACOS_BUILD_JOB = (job) =>
+  (Array.isArray(job?.labels) &&
+    job.labels.length === 1 &&
+    job.labels[0] === "xcode-27" &&
+    (job.runner_group_name === undefined ||
+      job.runner_group_name === null ||
+      job.runner_group_name.toLowerCase() === "github actions")) ||
+  (Array.isArray(job?.labels) &&
+    job.labels.length === 1 &&
+    job.labels[0] === "orbit-nick" &&
+    job.runner_group_name === "Default");
 
 /**
  * Problems of the release run, read with Actions read only (runs/{id}, runs/{id}/jobs?filter=all,
@@ -944,8 +964,9 @@ const HOSTED_JOB = (job) => Array.isArray(job?.labels) && job.labels.length === 
  * per the preflight); signed intake has not started; an approved review of the environment by a
  * preflight approver (in two-person mode by someone other than the run's actor). With `manifest`
  * and `attestations` it also binds the artifact: the manifest names this run and the attempt of a
- * successful hosted build, and an attestation of each file comes from this run, in the attempt of
- * a successful attest job, at or after that build. Returns `{ problems, attempt }`.
+ * successful macOS build (`xcode-27` or repo-level `orbit-nick` in `Default`), and an attestation
+ * of each file comes from this run, in the attempt of a successful hosted attest job, at or after
+ * that build. Returns `{ problems, attempt }`.
  */
 export function runProblems({ run, jobs, approvals, record, runId, tag, commit, manifest, attestations }) {
   const problems = [];
@@ -959,8 +980,9 @@ export function runProblems({ run, jobs, approvals, record, runId, tag, commit, 
   if (started === null) return { problems: [...problems, `run ${runId} has no run_started_at`] };
 
   const named = (name) => (jobs ?? []).filter((j) => j?.name === name && j?.run_id === Number(runId));
-  const ok = (j) => j.status === "completed" && j.conclusion === "success" && HOSTED_JOB(j);
-  const draft = named(JOBS.draft).filter((j) => j.run_attempt === attempt && ok(j) && (iso(j.started_at) ?? 0) >= started);
+  const okHosted = (j) => j.status === "completed" && j.conclusion === "success" && HOSTED_JOB(j);
+  const okMacosBuild = (j) => j.status === "completed" && j.conclusion === "success" && MACOS_BUILD_JOB(j);
+  const draft = named(JOBS.draft).filter((j) => j.run_attempt === attempt && okHosted(j) && (iso(j.started_at) ?? 0) >= started);
   if (draft.length !== 1) problems.push(`the draft job did not succeed after approval in attempt ${attempt} of run ${runId} (a rerun needs a new approval of the draft job)`);
   const intake = named(JOBS.intake).filter((j) => j.run_attempt === attempt);
   if (intake.length !== 1) problems.push(`signed intake of attempt ${attempt} is not waiting`);
@@ -976,11 +998,11 @@ export function runProblems({ run, jobs, approvals, record, runId, tag, commit, 
   }
 
   if (manifest !== undefined) {
-    const builds = named(JOBS.macos).filter(ok).map((j) => j.run_attempt);
-    const attests = named(JOBS.attest).filter(ok).map((j) => j.run_attempt);
+    const builds = named(JOBS.macos).filter(okMacosBuild).map((j) => j.run_attempt);
+    const attests = named(JOBS.attest).filter(okHosted).map((j) => j.run_attempt);
     const built = Number(manifest?.run?.attempt);
     if (manifest?.run?.id !== String(runId)) problems.push(`the manifest is from run ${manifest?.run?.id}, not ${runId}`);
-    if (!builds.includes(built)) problems.push(`the manifest's attempt ${manifest?.run?.attempt} has no successful hosted build job`);
+    if (!builds.includes(built)) problems.push(`the manifest's attempt ${manifest?.run?.attempt} has no successful macOS build job (xcode-27 or orbit-nick in Default)`);
     for (const { file, results } of attestations ?? []) {
       const uris = (Array.isArray(results) ? results : []).map((r) => r?.verificationResult?.signature?.certificate?.runInvocationURI);
       const match = uris.some((uri) => {
@@ -1074,10 +1096,23 @@ const SELF_HOSTED_TRUST_CONDITION =
   "github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || " +
   "(github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor))))) || " +
   "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173 && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173) || " +
-  "(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && github.triggering_actor == 'github-merge-queue[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && github.event.sender.id == 118344674))";
+  "(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && github.event.sender.id == 118344674))";
+
+const RELEASE_SELF_HOSTED_TRUST_CONDITION =
+  "github.repository == 'hardimpactdev/orbit' && " +
+  "(github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/conn-server-v'))) && " +
+  "((github.actor != '' && !endsWith(github.actor, '[bot]') && github.actor_id == '18613261' && " +
+  "github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.triggering_actor == github.actor && " +
+  "github.event.sender.type == 'User' && github.event.sender.id == 18613261) || " +
+  "(github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && " +
+  "github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173))";
 
 function selfHostedMacRunsOn(flagVar, runnerLabel) {
   return `\${{ vars.${flagVar} == 'true' && ${SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'xcode-27' }}`;
+}
+
+function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
+  return `\${{ vars.${flagVar} == 'true' && ${RELEASE_SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'xcode-27' }}`;
 }
 
 /**
@@ -1093,7 +1128,8 @@ function selfHostedMacRunsOn(flagVar, runnerLabel) {
  * Each routes to its fixed self-hosted runner label only under its exact expression on
  * `hardimpactdev/orbit` for trusted human same-repo PRs, same-repo PRs authored and triggered by
  * the official `orbit-nckrtl[bot]` GitHub App user ID 331678173, human pushes to `main`, or
- * verified `github-merge-queue[bot]` (user ID 118344674) pushes to `main`, falling back to
+ * verified `github-merge-queue[bot]` (user ID 118344674) pushes to `main` (including reruns
+ * triggered by owner `nckrtl`), falling back to
  * `xcode-27` otherwise. Never treated as GitHub-hosted: `hostedRunsOn` stays false and
  * `selfHostedJobs` still reports them. Each job also runs a guarded `Reset self-hosted workspace`
  * step from `runner.temp` before `actions/checkout` when `runner.environment != 'github-hosted'`
@@ -1141,6 +1177,29 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     job: "build-commander",
     allowWorkflowCall: true,
     runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+  }),
+]);
+
+/**
+ * The two reviewed non-hosted `runs-on` exceptions for `conn-server-release.yml` macOS jobs
+ * (`macos` unsigned build and `verify-signed` verification, gated on `ORBIT_NICK_CI_ENABLED` ->
+ * `orbit-nick`): routed only on canonical `hardimpactdev/orbit` for direct triggers by the owner
+ * (`nckrtl`, immutable actor/sender ID `18613261`, `User`, non-bot, `triggering_actor == actor`)
+ * or the owner's official `orbit-nckrtl[bot]` GitHub App (immutable bot user ID `331678173`,
+ * `type: Bot`, matching `actor`, `actor_id`, `triggering_actor`, `sender.login` and `sender.id`)
+ * via `workflow_dispatch` or a `conn-server-v*` tag push; falling back to GitHub-hosted `xcode-27`
+ * otherwise. Never allowed on `pull_request`, `pull_request_target`, or `workflow_call` workflows.
+ */
+export const REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON = Object.freeze([
+  Object.freeze({
+    workflow: ".github/workflows/conn-server-release.yml",
+    job: "macos",
+    runsOn: selfHostedReleaseMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-server-release.yml",
+    job: "verify-signed",
+    runsOn: selfHostedReleaseMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
   }),
 ]);
 

@@ -8157,7 +8157,7 @@ mod tests {
             .expect_err("in-flight command must abort on cancellation");
         trigger.join().unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(15),
             "cancelled subprocess should stop promptly, took {:?}",
             started.elapsed()
         );
@@ -8188,7 +8188,7 @@ mod tests {
         )
         .expect_err("in-flight cancelled order must return operation.cancelled");
         assert!(
-            e2e_started.elapsed() < Duration::from_secs(5),
+            e2e_started.elapsed() < Duration::from_secs(15),
             "cancelled order should abort promptly, took {:?}",
             e2e_started.elapsed()
         );

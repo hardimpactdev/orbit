@@ -27,18 +27,19 @@ on `hardimpactdev/orbit` only. The rolling `builds-main` release of `ci.yml` is 
 | --- | --- | --- |
 | Gate | GitHub-hosted ubuntu | read-only token |
 | Linux build | GitHub-hosted ubuntu | read-only token |
-| Unsigned app build | GitHub-hosted `xcode-27` (macOS 27, arm64) | read-only token, no identity |
+| Unsigned app build | GitHub-hosted `xcode-27` or repo-level `orbit-nick` (macOS 27, arm64; owner + `orbit-nckrtl[bot]` opt-in behind `ORBIT_NICK_CI_ENABLED`) | read-only token, no identity |
 | Attest the unsigned zip and manifest | GitHub-hosted ubuntu, tag run before draft approval | `id-token`, `attestations: write`; no checkout |
 | Draft, signed intake | GitHub-hosted ubuntu, environment `conn-server-release` (a person approves each job) | `contents: write`; intake: a sparse checkout of the release tools, no credentials persisted |
 | Preflight | a repository admin's own machine, `preflight.sh`, never the signing account | the admin's own `gh` login, GET requests only; the admin's SSH key signs the record |
 | Signing | the signing Mac, by hand, `sign-macos.sh` from a root-owned install, only once "Signing prerequisites" hold | the Developer ID identity in the keychain; a short-lived fine-grained **read-only** `GH_TOKEN` for that run; no stored `gh` login; GET requests only |
 | Upload of the signed zip to the draft | the release maintainer's own machine, not the signing Mac | their own `gh` login |
-| Verify signed app | GitHub-hosted `xcode-27` (macOS 27) | read-only token |
+| Verify signed app | GitHub-hosted `xcode-27` or repo-level `orbit-nick` (macOS 27; owner + `orbit-nckrtl[bot]` opt-in behind `ORBIT_NICK_CI_ENABLED`) | read-only token |
 | Attest the four files | GitHub-hosted ubuntu | `id-token`, `attestations: write`; no checkout |
 | Publish and check | GitHub-hosted ubuntu | `contents: write`, `attestations: read`; a sparse checkout of the release tools, no credentials persisted |
 
-The release uses GitHub-hosted runners. The signing account on `mini` must have no GitHub
-write access. Only the signing Mac needs the Developer ID identity.
+The Linux jobs (gate, Linux build, attestations, draft, intake, publish) stay on GitHub-hosted
+runners. The signing account on `mini` must have no GitHub write access. Only the signing Mac
+needs the Developer ID identity.
 
 - **Only a reviewed tag publishes, and only once publishing is approved.** The tag must be
   `conn-server-v<version>`, its version must equal the crate's, its commit must be on `main`, and
@@ -54,9 +55,9 @@ write access. Only the signing Mac needs the Developer ID identity.
   including the legacy `nckrtl/conn` ones (`conn-server-v0.7.5` is the newest there). Never reuse an
   old tag or version. Orbit's Core YAML pin stays at `conn-server-v0.7.3` until a reviewed change
   moves it to such a release.
-- **No self-hosted runner.** The release workflow never names `conn-mac-release`.
+- **No signing runner in CI.** The release workflow never names `conn-mac-release`.
   The signing identity never reaches a workflow job.
-- **No pull request job on a self-hosted runner (except the seven reviewed macOS CI/build opt-ins), and no `conn-server-release.yml`, attest/verify, or Linux job on one for any event.**
+- **No pull request job on a self-hosted runner (except the seven reviewed macOS CI/build opt-ins), and no attest/draft/intake/publish or Linux job on one for any event.**
   `workflows.test.mjs` holds these rules over every workflow above this folder: every job a
   `pull_request` event or a reusable-workflow call can start runs on a GitHub-hosted runner (a
   call to this repository's own reusable workflow is checked through that file), with **seven**
@@ -64,29 +65,36 @@ write access. Only the signing Mac needs the Developer ID identity.
   treated as GitHub-hosted): `.github/workflows/ci.yml` `macos-agent` and `release-agent-darwin`,
   `.github/workflows/macos-ipc.yml` `swift`, `.github/workflows/conn-gpui-checks.yml` `macos`,
   `.github/workflows/conn-ios-checks.yml` `apple`, and `.github/workflows/apple-signing-inputs.yml`
-  `build-station` and `build-commander` (all gated by `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`). Each read-only,
-  unsigned job routes to its fixed repo-level self-hosted label only under its exact reviewed
+  `build-station` and `build-commander` (all gated by `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
+  plus **two** release macOS jobs under `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON`
+  (`.github/workflows/conn-server-release.yml` `macos` and `verify-signed`, gated by
+  `ORBIT_NICK_CI_ENABLED` -> `orbit-nick` only for `workflow_dispatch` or `conn-server-v*` tag
+  pushes triggered directly by the repository owner `nckrtl` (immutable actor/sender ID `18613261`)
+  or the owner's official `orbit-nckrtl[bot]` GitHub App (immutable bot user ID `331678173`,
+  matching `actor`, `actor_id`, `triggering_actor`, `sender.login` and `sender.id`) on
+  `hardimpactdev/orbit`, with forks and every other actor falling back to `xcode-27`). Each read-only,
+  unsigned CI/build job routes to its fixed repo-level self-hosted label only under its exact reviewed
   routing expression on `hardimpactdev/orbit` for trusted human same-repo pull requests (`OWNER`,
   `MEMBER`, `COLLABORATOR`, or the verified human account ID `18613261` matching PR author, actor
   and triggering actor), same-repo pull requests authored and triggered by the official
   `orbit-nckrtl[bot]` GitHub App (immutable bot user ID `331678173`, `type: Bot`, matching PR
   author, actor, `actor_id`, `triggering_actor` and `sender`), human pushes to `refs/heads/main`,
   or verified `github-merge-queue[bot]` pushes to `refs/heads/main` (immutable bot user ID
-  `118344674`, `type: Bot`, matching `actor`, `actor_id`, `triggering_actor` and `sender`), and
+  `118344674`, `type: Bot`, matching `actor`, `actor_id` and `sender`, with `triggering_actor`
+  matching `github-merge-queue[bot]` or owner `nckrtl` on reruns), and
   falls back to GitHub-hosted `xcode-27` for forks, untrusted users, all other bots (including
   Dependabot), mismatched triggers, other automated pushes (including pushes by
   `orbit-nckrtl[bot]`), `merge_group`, `workflow_dispatch`, other events, alternate repositories,
-  missing metadata or the required flag off/unset. Each of the seven jobs also resets its
+  missing metadata or the required flag off/unset. Each of the nine jobs also resets its
   self-hosted workspace (including `.git`, guarded to `$RUNNER_WORKSPACE` / `*/_work/*/*`) from
   `runner.temp` before `actions/checkout` so persistent runners never leak sparse-checkout state
   across jobs. No workflow names the signing Mac's runner
   (`conn-mac-release`), and the only jobs on the reviewed non-hosted list are Orbit's nightly Core
-  YAML job and those seven macOS CI/build opt-ins (none runs on the signing Mac account or touches
-  signing prerequisites; prerequisite 1 still forbids any runner on the signing user, root or an
-  admin). For manual hosted fallback on new runs (set `ORBIT_NICK_CI_ENABLED` off/unset, or
-  trigger `workflow_dispatch`), repo-only registration and fork
-  approval caveats, see `monorepo/README.md#ci`. `tools/check.sh --group rust` runs these tests in
-  CI.
+  YAML job and those nine macOS CI/build/release opt-ins (none runs on the signing Mac account or
+  touches signing prerequisites; prerequisite 1 still forbids any runner on the signing user, root
+  or an admin). For manual hosted fallback on new runs (set `ORBIT_NICK_CI_ENABLED` off/unset),
+  repo-only registration and fork approval caveats, see `monorepo/README.md#ci`.
+  `tools/check.sh --group rust` runs these tests in CI.
 - **The signer runs nothing from the artifact.** `sign-macos.sh` runs from its own install. It
   checks, with GET requests only:
   - that the tag points at the given commit, and that the commit is on `main`;

@@ -33,11 +33,46 @@ fn changes_requested() -> Value {
     })
 }
 
-fn finished(run: &str, file: ReceiptFile) -> Event {
-    Event::TurnFinished {
-        run_id: run.into(),
-        receipt: file,
+fn finished(run: &str) -> Event {
+    Event::TurnFinished { run_id: run.into() }
+}
+
+/// The node's settle for Conn's result run `latest`, with the receipt files it read.
+fn settled(latest: &str, receipts: &[(&str, ReceiptFile)]) -> Event {
+    Event::WorkSettled {
+        run_id: latest.into(),
+        receipts: receipts
+            .iter()
+            .map(|(run, receipt)| orbit_proto::conn::RunReceipt {
+                run_id: (*run).into(),
+                receipt: receipt.clone(),
+            })
+            .collect(),
     }
+}
+
+/// `run` ends and the thread's work settles right after, with `file` as `run`'s receipt: the
+/// transition the settle causes. Each call is a new settle, with its own result run.
+fn end(agent: &mut ActiveAgent, run: &str, file: ReceiptFile) -> Transition {
+    static SETTLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let result = format!(
+        "{run}:wake-{}",
+        SETTLES.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    agent.observe(&finished(run), ObserveMode::Automated);
+    agent.observe(&settled(&result, &[(run, file)]), ObserveMode::Automated)
+}
+
+/// Orbit's next prompt to `agent` (a nudge or a retry) was accepted as `run`.
+fn dispatch(agent: &mut ActiveAgent, run: &str) {
+    agent.turn = Turn::Accepted {
+        run_id: run.into(),
+        requests: Vec::new(),
+        terminal: false,
+        ended: false,
+        later: Vec::new(),
+    };
+    remember(&mut agent.runs, run);
 }
 
 fn present(value: &Value) -> ReceiptFile {
@@ -49,10 +84,14 @@ fn active(candidate: Option<Commit>) -> ActiveAgent {
         id: 1,
         candidate,
         nudged: false,
+        settled: Vec::new(),
+        runs: vec!["run-1".into()],
         turn: Turn::Accepted {
             run_id: "run-1".into(),
             requests: Vec::new(),
             terminal: false,
+            ended: false,
+            later: Vec::new(),
         },
     }
 }
@@ -60,11 +99,8 @@ fn active(candidate: Option<Commit>) -> ActiveAgent {
 #[test]
 fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
     assert!(matches!(
-        active(None).observe(
-            &finished("run-1", present(&delivery())),
-            ObserveMode::Automated
-        ),
-        Transition::Deliver(_)
+        end(&mut active(None), "run-1", present(&delivery())),
+        Transition::Deliver(..)
     ));
     for field in ["candidate_commit", "check_results", "verification_summary"] {
         let mut incomplete = delivery();
@@ -83,18 +119,12 @@ fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
 
     let mut reviewer = active(Commit::parse(HEAD));
     assert!(matches!(
-        reviewer.observe(
-            &finished("run-1", present(&approved(OTHER))),
-            ObserveMode::Automated
-        ),
+        end(&mut reviewer, "run-1", present(&approved(OTHER))),
         Transition::Nudge
     ));
     assert!(matches!(
-        reviewer.observe(
-            &finished("run-1", present(&approved(HEAD))),
-            ObserveMode::Automated
-        ),
-        Transition::Review(_)
+        end(&mut reviewer, "run-1", present(&approved(HEAD))),
+        Transition::Review(..)
     ));
     for field in ["title", "body", "blocking_findings"] {
         let mut incomplete = approved(HEAD);
@@ -162,52 +192,34 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
     ));
 
     assert!(matches!(
-        implementer.observe(
-            &finished("run-1", ReceiptFile::Missing),
-            ObserveMode::Automated
-        ),
+        end(&mut implementer, "run-1", ReceiptFile::Missing),
         Transition::Nudge
     ));
     implementer.nudge("write the receipt".into());
     assert!(matches!(
-        implementer.observe(
-            &finished("run-1", ReceiptFile::Missing),
-            ObserveMode::Automated
-        ),
+        end(&mut implementer, "run-1", ReceiptFile::Missing),
         Transition::Ignore
     ));
-    implementer.turn = Turn::Accepted {
-        run_id: "run-2".into(),
-        requests: Vec::new(),
-        terminal: false,
-    };
+    dispatch(&mut implementer, "run-2");
     assert!(matches!(
-        implementer.observe(
-            &finished("run-1", ReceiptFile::Missing),
-            ObserveMode::Automated
-        ),
+        end(&mut implementer, "run-1", ReceiptFile::Missing),
         Transition::Ignore
     ));
     assert!(matches!(
-        implementer.observe(
-            &finished("run-2", ReceiptFile::Present("{broken".into())),
-            ObserveMode::Automated
+        end(
+            &mut implementer,
+            "run-2",
+            ReceiptFile::Present("{broken".into())
         ),
         Transition::Attention(AttentionReason::MissingReceipt)
     ));
     assert!(matches!(
-        implementer.observe(
-            &finished("run-2", ReceiptFile::Missing),
-            ObserveMode::Automated
-        ),
+        end(&mut implementer, "run-2", ReceiptFile::Missing),
         Transition::Ignore
     ));
     assert!(matches!(
-        implementer.observe(
-            &finished("run-2", present(&delivery())),
-            ObserveMode::Automated
-        ),
-        Transition::Deliver(_)
+        end(&mut implementer, "run-2", present(&delivery())),
+        Transition::Deliver(..)
     ));
 
     let mut failed = active(None);
@@ -223,6 +235,248 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
     assert!(matches!(
         failed.observe(&failure, ObserveMode::Automated),
         Transition::Ignore
+    ));
+}
+
+/// A run ends while the agent's background command or subagent still works; the agent writes
+/// the receipt in a later run. Nothing happens at the accepted run's end; the settle after it
+/// hands off once, from the accepted run's receipt.
+#[test]
+fn a_receipt_written_after_the_run_ended_waits_for_work_settled() {
+    let mut implementer = active(None);
+    assert!(matches!(
+        implementer.observe(&finished("run-1"), ObserveMode::Automated),
+        Transition::Ended
+    ));
+    assert!(matches!(
+        implementer.observe(&finished("run-1"), ObserveMode::Automated),
+        Transition::Ignore
+    ));
+    // The wake's run ends (recorded as part of this turn); the receipt is in place now.
+    assert!(matches!(
+        implementer.observe(&finished("wake-1"), ObserveMode::Automated),
+        Transition::Ended
+    ));
+    assert!(!implementer.nudged);
+    let done = settled(
+        "wake-1",
+        &[
+            ("run-1", present(&delivery())),
+            ("wake-1", ReceiptFile::Missing),
+        ],
+    );
+    assert!(matches!(
+        implementer.observe(&done, ObserveMode::Automated),
+        Transition::Deliver(..)
+    ));
+    assert!(!implementer.nudged);
+
+    // The same holds for an interactive turn: it ends when the work settles.
+    let mut interactive = active(None);
+    assert!(matches!(
+        interactive.observe(&finished("run-1"), ObserveMode::InteractiveEditing),
+        Transition::Ended
+    ));
+    assert!(matches!(
+        interactive.observe(&done, ObserveMode::InteractiveEditing),
+        Transition::InteractiveEnded(Some(_))
+    ));
+}
+
+/// A settle Orbit sees before the accepted run's `turn_finished` (the previous turn's, or one
+/// replayed out of order) changes nothing.
+#[test]
+fn work_settled_before_the_accepted_run_ended_changes_nothing() {
+    let mut implementer = active(None);
+    for early in [
+        settled("run-0", &[("run-0", ReceiptFile::Missing)]),
+        settled("run-1", &[("run-1", present(&delivery()))]),
+    ] {
+        assert!(matches!(
+            implementer.observe(&early, ObserveMode::Automated),
+            Transition::Ignore
+        ));
+    }
+    assert!(matches!(
+        implementer.turn,
+        Turn::Accepted {
+            terminal: false,
+            ended: false,
+            ..
+        }
+    ));
+    assert!(!implementer.nudged);
+    assert!(matches!(
+        end(&mut implementer, "run-1", present(&delivery())),
+        Transition::Deliver(..)
+    ));
+}
+
+/// Settled without a valid receipt: one nudge. The nudge's run settles without one too:
+/// `MissingReceipt`. A receipt the node could not use (oversized, or a run ID that is not a
+/// file name) counts as none, and so does a receipt for another run.
+#[test]
+fn settled_without_a_receipt_nudges_once_then_flags_missing_receipt() {
+    let mut implementer = active(None);
+    implementer.observe(&finished("run-1"), ObserveMode::Automated);
+    let others = settled("run-1", &[("wake-1", present(&delivery()))]);
+    assert!(matches!(
+        implementer.observe(&others, ObserveMode::Automated),
+        Transition::Nudge
+    ));
+    implementer.nudge("write the receipt".into());
+    dispatch(&mut implementer, "run-2");
+    assert!(matches!(
+        end(&mut implementer, "run-2", ReceiptFile::Invalid),
+        Transition::Attention(AttentionReason::MissingReceipt)
+    ));
+    let mut unreadable = active(None);
+    assert!(matches!(
+        end(&mut unreadable, "run-1", ReceiptFile::Unreadable),
+        Transition::Nudge
+    ));
+}
+
+/// A settle repeated for a result run already decided on (a replay, a reconnect, a relay
+/// restart) decides nothing, even after the nudge's run ended: one missed receipt is one
+/// nudge, never a nudge and `MissingReceipt`.
+#[test]
+fn a_repeated_settle_for_the_same_result_run_decides_once() {
+    let mut implementer = active(None);
+    let first = settled("wake-1", &[("run-1", ReceiptFile::Missing)]);
+    implementer.observe(&finished("run-1"), ObserveMode::Automated);
+    assert!(matches!(
+        implementer.observe(&first, ObserveMode::Automated),
+        Transition::Nudge
+    ));
+    implementer.nudge("write the receipt".into());
+    assert!(matches!(
+        implementer.observe(&first, ObserveMode::Automated),
+        Transition::Ignore
+    ));
+    dispatch(&mut implementer, "run-2");
+    implementer.observe(&finished("run-2"), ObserveMode::Automated);
+    assert!(matches!(
+        implementer.observe(&first, ObserveMode::Automated),
+        Transition::Ignore
+    ));
+    assert!(matches!(
+        implementer.observe(
+            &settled("run-2", &[("run-2", present(&delivery()))]),
+            ObserveMode::Automated
+        ),
+        Transition::Deliver(..)
+    ));
+}
+
+/// Conn refused to report when the work settles: the turn end it belongs to shows it, once.
+/// A refusal left over from an earlier end changes nothing on a later turn, also while that
+/// turn still runs; one after a wake of the accepted run counts.
+#[test]
+fn a_refused_wait_applies_only_to_its_own_turn_end() {
+    let refusal = |run: &str| Event::WaitRefused {
+        run_id: run.into(),
+        message: "Conn Server refused to report when the agent's work settles: unknown tool".into(),
+    };
+    let mut implementer = active(None);
+    assert!(matches!(
+        implementer.observe(&refusal("run-1"), ObserveMode::Automated),
+        Transition::Ignore
+    ));
+    implementer.observe(&finished("run-1"), ObserveMode::Automated);
+    assert!(matches!(
+        implementer.observe(&refusal("run-1"), ObserveMode::Automated),
+        Transition::Refused(message) if message.ends_with("unknown tool")
+    ));
+    assert!(matches!(
+        implementer.observe(&refusal("run-1"), ObserveMode::Automated),
+        Transition::Ignore
+    ));
+
+    // The nudge's turn: run-1's leftover refusal arrives while run-2 runs, and after it ended.
+    let mut nudged = active(None);
+    nudged.observe(&finished("run-1"), ObserveMode::Automated);
+    nudged.nudge("write the receipt".into());
+    dispatch(&mut nudged, "run-2");
+    assert!(matches!(
+        nudged.observe(&refusal("run-1"), ObserveMode::Automated),
+        Transition::Ignore
+    ));
+    nudged.observe(&finished("run-2"), ObserveMode::Automated);
+    assert!(matches!(
+        nudged.observe(&refusal("run-1"), ObserveMode::Automated),
+        Transition::Ignore
+    ));
+    // A wake of run-2 ends; the wait after it is refused: that is this turn's.
+    assert!(matches!(
+        nudged.observe(&finished("wake-2"), ObserveMode::Automated),
+        Transition::Ended
+    ));
+    assert!(matches!(
+        nudged.observe(&refusal("wake-2"), ObserveMode::Automated),
+        Transition::Refused(_)
+    ));
+}
+
+/// After a nudge, a valid receipt named after any run Orbit dispatched to the agent in this
+/// step hands off, the role prompt's or the nudge's, and the handoff names that run. One
+/// named after an earlier step's run or a run Orbit did not dispatch is refused.
+#[test]
+fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
+    let nudged = || {
+        let mut agent = active(None);
+        assert!(matches!(
+            end(&mut agent, "run-1", ReceiptFile::Missing),
+            Transition::Nudge
+        ));
+        agent.nudge("write the receipt".into());
+        dispatch(&mut agent, "run-2");
+        agent.observe(&finished("run-2"), ObserveMode::Automated);
+        agent
+    };
+    for named in ["run-1", "run-2"] {
+        let mut agent = nudged();
+        let done = settled("wake-9", &[(named, present(&delivery()))]);
+        assert!(
+            matches!(
+                agent.observe(&done, ObserveMode::Automated),
+                Transition::Deliver(run, _) if run == named
+            ),
+            "{named}"
+        );
+    }
+    // The accepted run's receipt wins over an older one.
+    let mut agent = nudged();
+    let both = settled(
+        "wake-9",
+        &[
+            ("run-1", present(&delivery())),
+            ("run-2", present(&delivery())),
+        ],
+    );
+    assert!(matches!(
+        agent.observe(&both, ObserveMode::Automated),
+        Transition::Deliver(run, _) if run == "run-2"
+    ));
+    // An earlier step's run (another ActiveAgent's) and an undispatched run: refused.
+    for foreign in ["run-0-previous-step", "run:thread:7"] {
+        let mut agent = nudged();
+        let done = settled("wake-9", &[(foreign, present(&delivery()))]);
+        assert!(
+            matches!(
+                agent.observe(&done, ObserveMode::Automated),
+                Transition::Attention(AttentionReason::MissingReceipt)
+            ),
+            "{foreign}"
+        );
+    }
+    // A review still has to name the candidate, whichever dispatched run it is named after.
+    let mut reviewer = active(Commit::parse(HEAD));
+    reviewer.observe(&finished("run-1"), ObserveMode::Automated);
+    let wrong = settled("wake-1", &[("run-1", present(&approved(OTHER)))]);
+    assert!(matches!(
+        reviewer.observe(&wrong, ObserveMode::Automated),
+        Transition::Nudge
     ));
 }
 
@@ -283,27 +537,51 @@ async fn accept(task: i64, run: &str, role: Role, expected_prompt: &str) -> (i64
         run_id: run.into(),
         requests: Vec::new(),
         terminal: false,
+        ended: false,
+        later: Vec::new(),
     };
+    remember(&mut active.runs, run);
     store::save(task, &workflow).await.unwrap();
     (id, conversation)
 }
 
-async fn observe_receipt(task: i64, turn: &(i64, String), run: &str, receipt: &Value) {
-    let observation = Observation {
+/// An observation of `event` on `thread`.
+fn observation(thread: &str, event_id: &str, event: Event) -> Observation {
+    Observation {
         instance_id: 1,
-        event_id: format!("finished-{run}"),
-        thread_id: turn.1.clone(),
+        event_id: event_id.into(),
+        thread_id: thread.into(),
         project_id: "project".into(),
         delegated: false,
         occurred_at: Utc::now(),
         initial: false,
-        event: finished(run, present(receipt)),
+        event,
+    }
+}
+
+/// Applies `observation` as `observe` does: false when it changes nothing.
+async fn apply(task: i64, observation: &Observation) -> bool {
+    let Some(turn) = prepare(task, observation).await.unwrap() else {
+        return false;
     };
-    let turn = prepare(task, &observation).await.unwrap().unwrap();
-    tasks::transaction(async { advance(task, &observation, turn).await })
-        .await
-        .unwrap();
-    assert!(prepare(task, &observation).await.unwrap().is_none());
+    Box::pin(tasks::transaction(async {
+        advance(task, observation, turn).await
+    }))
+    .await
+    .unwrap();
+    true
+}
+
+async fn observe_receipt(task: i64, turn: &(i64, String), run: &str, receipt: &Value) {
+    let ended = observation(&turn.1, &format!("finished-{run}"), finished(run));
+    assert!(apply(task, &ended).await);
+    let done = observation(
+        &turn.1,
+        &format!("settled-{run}"),
+        settled(run, &[(run, present(receipt))]),
+    );
+    assert!(apply(task, &done).await);
+    assert!(prepare(task, &done).await.unwrap().is_none());
 }
 
 async fn check(task: i64) {
@@ -545,20 +823,14 @@ async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Appli
     active.nudged = true;
     store::save(group.id, &workflow).await.unwrap();
 
-    let ended = Observation {
-        instance_id: 1,
-        event_id: "finished-delivery-1".into(),
-        thread_id: thread,
-        project_id: "project".into(),
-        delegated: false,
-        occurred_at: Utc::now(),
-        initial: false,
-        event: finished("delivery-1", ReceiptFile::Missing),
-    };
-    let turn = prepare(group.id, &ended).await.unwrap().unwrap();
-    tasks::transaction(async { advance(group.id, &ended, turn).await })
-        .await
-        .unwrap();
+    let ended = observation(&thread, "finished-delivery-1", finished("delivery-1"));
+    assert!(apply(group.id, &ended).await);
+    let done = observation(
+        &thread,
+        "settled-delivery-1",
+        settled("delivery-1", &[("delivery-1", ReceiptFile::Missing)]),
+    );
+    assert!(apply(group.id, &done).await);
     assert_eq!(
         tasks::find(group.id)
             .await
@@ -590,6 +862,228 @@ async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Appli
     };
     assert!(prompt.contains("without a valid receipt"), "{prompt}");
     assert_eq!(store::agent(active.id).await.unwrap().state, "working");
+}
+
+/// Through `prepare` and `advance`: the accepted run ends with no receipt while its work goes
+/// on, the receipt comes in a later run, and the thread settles. No nudge, and one handoff of
+/// the accepted run's receipt. A settle on another agent's thread is refused, and a repeated
+/// settle hands off nothing more.
+#[laravel::test(app = app)]
+async fn a_receipt_from_a_later_run_hands_off_once_when_the_work_settles(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    let initial = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Implement first.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    let (agent, thread) = accept(
+        group.id,
+        "delivery-1",
+        Role::Implementer,
+        "Implement first.",
+    )
+    .await;
+
+    let ended = observation(&thread, "finished-delivery-1", finished("delivery-1"));
+    assert!(apply(group.id, &ended).await);
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(matches!(
+        &workflow.step,
+        Step::Agent(ActiveAgent {
+            nudged: false,
+            turn: Turn::Accepted {
+                ended: true,
+                terminal: false,
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
+    assert_eq!(store::agent(agent).await.unwrap().state, "working");
+
+    let receipts = [
+        ("delivery-1", present(&delivery())),
+        ("wake-1", ReceiptFile::Missing),
+    ];
+    let foreign = observation("agent-other", "settled-other", settled("wake-1", &receipts));
+    assert!(!apply(group.id, &foreign).await);
+    // The wake's end is recorded for the turn, and decides nothing.
+    let wake = observation(&thread, "finished-wake-1", finished("wake-1"));
+    assert!(apply(group.id, &wake).await);
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
+
+    let done = observation(&thread, "settled-wake-1", settled("wake-1", &receipts));
+    assert!(apply(group.id, &done).await);
+    assert!(!apply(group.id, &done).await);
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(
+        matches!(workflow.step, Step::Checking { .. }),
+        "{:?}",
+        workflow.step
+    );
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
+    let handoffs = tasks_store::sql("SELECT run_id FROM task_handoffs WHERE task_id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .select()
+        .await
+        .unwrap();
+    assert_eq!(handoffs.len(), 1);
+    assert_eq!(handoffs[0].try_get::<String>(0).unwrap(), "delivery-1");
+}
+
+/// A permanent refusal of the settle wait flags the task with Conn's text, so it never waits
+/// silently; `task:start` retries the turn as after a failed one.
+#[laravel::test(app = app)]
+async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    let initial = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Implement first.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    let (agent, thread) = accept(
+        group.id,
+        "delivery-1",
+        Role::Implementer,
+        "Implement first.",
+    )
+    .await;
+    assert!(
+        apply(
+            group.id,
+            &observation(&thread, "finished-delivery-1", finished("delivery-1"))
+        )
+        .await
+    );
+    let text = "Conn Server refused to report when the agent's work settles: This tool needs the orchestration:read permission.";
+    let refused = observation(
+        &thread,
+        "refused-delivery-1",
+        Event::WaitRefused {
+            run_id: "delivery-1".into(),
+            message: text.into(),
+        },
+    );
+    assert!(
+        !apply(
+            group.id,
+            &observation(
+                "agent-other",
+                "refused-other",
+                Event::WaitRefused {
+                    run_id: "delivery-1".into(),
+                    message: text.into()
+                }
+            )
+        )
+        .await
+    );
+    assert!(apply(group.id, &refused).await);
+    let attention = tasks::find(group.id).await.unwrap().attention.unwrap();
+    assert_eq!(attention.reason, AttentionReason::TurnFailed);
+    assert_eq!(attention.message.as_deref(), Some(text));
+    assert_eq!(store::agent(agent).await.unwrap().state, "failed");
+    assert!(
+        tasks::transaction(async { prepare_start(group.id).await })
+            .await
+            .unwrap()
+    );
+}
+
+/// A failed run wrote a receipt; `task:start` retries the turn and the retry writes none. In
+/// the relay's order (the retry's end, then its settle) the settle decides: the one nudge,
+/// not a handoff of the failed run's receipt, which an earlier work prompt dispatched.
+#[laravel::test(app = app)]
+async fn after_a_retry_an_earlier_runs_receipt_does_not_hand_off(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    let initial = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Implement first.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    let (_, thread) = accept(
+        group.id,
+        "delivery-1",
+        Role::Implementer,
+        "Implement first.",
+    )
+    .await;
+    let failed = Event::TurnFailed {
+        run_id: "delivery-1".into(),
+        error_class: Some("provider_error".into()),
+        error_code: None,
+    };
+    assert!(apply(group.id, &observation(&thread, "failed-delivery-1", failed)).await);
+    assert!(
+        tasks::transaction(async { prepare_start(group.id).await })
+            .await
+            .unwrap()
+    );
+    accept(
+        group.id,
+        "delivery-2",
+        Role::Implementer,
+        "Retry the previous failed turn",
+    )
+    .await;
+    assert!(
+        apply(
+            group.id,
+            &observation(&thread, "finished-delivery-2", finished("delivery-2"))
+        )
+        .await
+    );
+    let done = observation(
+        &thread,
+        "settled-delivery-2",
+        settled(
+            "delivery-2",
+            &[
+                ("delivery-1", present(&delivery())),
+                ("delivery-2", ReceiptFile::Missing),
+            ],
+        ),
+    );
+    assert!(apply(group.id, &done).await);
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the implementer, got {:?}", workflow.step);
+    };
+    assert!(active.nudged);
+    assert!(matches!(
+        &active.turn,
+        Turn::Pending { prompt: Some(prompt), .. } if prompt.contains("without a valid delivery receipt")
+    ));
+    let handoffs = tasks_store::sql("SELECT run_id FROM task_handoffs WHERE task_id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .select()
+        .await
+        .unwrap();
+    assert!(handoffs.is_empty());
 }
 
 #[laravel::test(app = app)]
@@ -964,6 +1458,8 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
             id: agent_id,
             candidate: None,
             nudged: false,
+            settled: Vec::new(),
+            runs: Vec::new(),
             turn: Turn::Pending {
                 request_id: req_id,
                 prompt: None,
@@ -995,7 +1491,6 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         initial: false,
         event: Event::TurnFinished {
             run_id: "run-1".into(),
-            receipt: ReceiptFile::Missing,
         },
     };
     assert!(!buffer_pending_observation(id, &stale).await.unwrap());
@@ -1005,7 +1500,6 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         thread_id: "thread-other".into(),
         event: Event::TurnFinished {
             run_id: "run-2".into(),
-            receipt: ReceiptFile::Missing,
         },
         ..stale.clone()
     };
@@ -1016,7 +1510,6 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         thread_id: "thread-1".into(),
         event: Event::TurnFinished {
             run_id: "run-2".into(),
-            receipt: ReceiptFile::Present(delivery().to_string()),
         },
         ..stale
     };

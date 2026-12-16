@@ -22,8 +22,14 @@ use uuid::Uuid;
 use super::{JobResult, db_err, send_action, send_order, step_order_id};
 use crate::{
     AppState,
-    db::tools::{self as tdb, Intent, Tool},
+    db::{
+        self,
+        tools::{self as tdb, Intent, Tool},
+    },
     locks::Key,
+};
+use orbit_gateway_core::release_assets::{
+    AssetOrigin, DARWIN_ASSET_NOT_READY, Platform, VerifiedDarwinPin,
 };
 
 pub use orbit_gateway_core::operations::kinds::tools::APT_REPOSITORY_ADD;
@@ -99,7 +105,7 @@ pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
     });
     if let Some(release) = &tool.release {
         let release = if tool.is_core() && !removing {
-            orbit_gateway_core::release_assets::for_order(release)
+            orbit_gateway_core::release_assets::for_order(release, &tool.node)
                 .map_err(|error| error.to_string())?
         } else {
             release.clone()
@@ -166,6 +172,110 @@ pub async fn write(state: AppState, id: i64, verb: &'static str, held: Vec<Key>)
     write_held(&state, &tool, verb, &held).await
 }
 
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validates a macOS `agent` (`orbit-agent`) Tool pin: requires a 40-char commit SHA,
+/// `source = "orbit-agent"`, no `unit`, configured Gateway `AssetOrigin` with the exact
+/// `darwin-arm64` download URL for that commit, and a confirmed retained signed Darwin Technician
+/// match via `Hooks::verify_darwin_agent_pin`.
+pub(crate) async fn verify_darwin_pin(
+    state: &AppState,
+    desired_version: Option<&str>,
+    release: Option<&tdb::Release>,
+) -> crate::api::ApiResult<VerifiedDarwinPin> {
+    let invalid = |message: &'static str| {
+        crate::api::ApiError::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "tool.release_invalid",
+            message,
+        )
+    };
+    let (Some(version), Some(release)) = (desired_version, release) else {
+        return Err(invalid(
+            "the macOS agent Tool needs a 40-character desired_version and a signed Gateway release pin",
+        ));
+    };
+    if !is_lower_hex(version, 40) {
+        return Err(invalid(
+            "macOS agent desired_version must be a 40-character lowercase Git commit SHA",
+        ));
+    }
+    if release.source != tdb::AGENT_PACKAGE {
+        return Err(invalid("macOS agent release.source must be orbit-agent"));
+    }
+    if release.unit.is_some() {
+        return Err(invalid("macOS agent release.unit must be omitted"));
+    }
+    if !is_lower_hex(&release.sha256, 64) {
+        return Err(invalid(
+            "macOS agent release.sha256 must be 64 lowercase hex characters",
+        ));
+    }
+    let origin = AssetOrigin::configured().ok_or_else(|| {
+        crate::api::ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "gateway.agent_assets_disabled",
+            "The Gateway has no HTTPS release origin.",
+        )
+    })?;
+    let expected_url = origin
+        .pin(version, Platform::DarwinArm64, release.sha256.clone())
+        .url;
+    if release.url != expected_url {
+        return Err(invalid(
+            "macOS agent release.url must be the Gateway darwin-arm64 agent-asset download pin for desired_version",
+        ));
+    }
+    let Some(verify) = state.hooks.verify_darwin_agent_pin else {
+        return Err(crate::api::ApiError::conflict(
+            DARWIN_ASSET_NOT_READY,
+            "Verified retained signed macOS agent verification is unavailable.",
+        )
+        .with_details(json!({
+            "platform": Platform::DarwinArm64.as_str(),
+            "reason": "unconfigured",
+            "retryable": false,
+        })));
+    };
+    let verified = verify(state, version, release).await?;
+    if verified.commit != version || verified.release != *release {
+        return Err(invalid(
+            "macOS agent pin does not match the verified retained signed archive",
+        ));
+    }
+    Ok(verified)
+}
+
+/// Re-verifies a macOS core agent Tool pin at dispatch, failing closed on missing `AssetOrigin`,
+/// stored legacy/external pins, or missing/corrupt/unverified retained signed archives.
+async fn verify_darwin_dispatch(
+    state: &AppState,
+    tool: &Tool,
+) -> Result<Option<VerifiedDarwinPin>, JobError> {
+    if !tool.is_core() {
+        return Ok(None);
+    }
+    let Some(node) = db::get_node(&tool.node).await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    if node.platform != "macos" {
+        return Ok(None);
+    }
+    verify_darwin_pin(
+        state,
+        tool.desired_version.as_deref(),
+        tool.release.as_ref(),
+    )
+    .await
+    .map(Some)
+    .map_err(|error| JobError::coded(error.code, error.message))
+}
+
 /// Runs the normal Tool write while the calling Operation holds the node across multiple phases.
 pub async fn write_held(
     state: &AppState,
@@ -181,15 +291,22 @@ pub async fn write_held(
     } else {
         action::TOOL_UPDATE
     };
-    let res = match require_online(state, &tool.node).await {
-        Ok(()) => match write_input(tool).await {
-            Ok(params) => send_action(state, &tool.node, kind, params).await,
-            Err(e) => Err(e.into()),
-        },
+    let mut verified_darwin = None;
+    let res = match verify_darwin_dispatch(state, tool).await {
+        Ok(verified) => {
+            verified_darwin = verified;
+            match require_online(state, &tool.node).await {
+                Ok(()) => match write_input(tool).await {
+                    Ok(params) => send_action(state, &tool.node, kind, params).await,
+                    Err(e) => Err(e.into()),
+                },
+                Err(e) => Err(e),
+            }
+        }
         Err(e) => Err(e),
     };
     let res = match res {
-        Ok(out) => settle_write(state, tool, out).await,
+        Ok(out) => settle_write(state, tool, out, verified_darwin.as_ref()).await,
         Err(e) => Err(e),
     };
     record_write(tool, verb, tool.rollback_intent().as_ref(), &res).await?;
@@ -201,7 +318,12 @@ pub async fn write_held(
 pub const ROLLED_BACK: &str = "tool.upgrade_rolled_back";
 
 /// Checks the agent's release receipt and, for a swap, waits for the terminal heartbeat.
-async fn settle_write(state: &AppState, tool: &Tool, mut out: Value) -> JobResult {
+async fn settle_write(
+    state: &AppState,
+    tool: &Tool,
+    mut out: Value,
+    verified_darwin: Option<&VerifiedDarwinPin>,
+) -> JobResult {
     if !tool.is_core() {
         return Ok(out);
     }
@@ -235,6 +357,14 @@ async fn settle_write(state: &AppState, tool: &Tool, mut out: Value) -> JobResul
         ));
     }
     let digest = binary_digest(out["binary_sha256"].as_str())?;
+    if let Some(verified) = verified_darwin
+        && (digest == release.sha256 || digest != verified.binary_sha256)
+    {
+        return Err(JobError::coded(
+            "tool.agent_runtime_drift",
+            "the running macOS agent binary digest does not match the verified signed release",
+        ));
+    }
     if tool
         .confirmed_agent_binary()
         .is_some_and(|expected| expected != digest)
@@ -432,6 +562,19 @@ pub async fn converge_tools(
     if tools.is_empty() {
         return Ok(json!({"repositories": [], "tools": [], "changed": 0}));
     }
+    let core = tools.iter().find(|t| t.is_core());
+    let verified_darwin = match core {
+        Some(tool) => match verify_darwin_dispatch(state, tool).await {
+            Ok(verified) => verified,
+            Err(e) => {
+                tdb::set_failed(tool.id, verb_of(tool), error_code(&e), Utc::now())
+                    .await
+                    .map_err(db_err)?;
+                return Err(e);
+            }
+        },
+        None => None,
+    };
     let params = converge_params(tools).await?;
     for t in tools {
         tdb::set_status(
@@ -459,7 +602,6 @@ pub async fn converge_tools(
         }
     };
     let mut failures = Vec::new();
-    let core = tools.iter().find(|t| t.is_core());
     let mut core_result = None;
     if let Some(repositories) = out["repositories"].as_array() {
         record_repository_outcomes(node, repositories, &mut failures).await?;
@@ -477,7 +619,13 @@ pub async fn converge_tools(
                     result["error"].as_str().unwrap_or("failed"),
                 ))
             } else {
-                settle_write(state, tool, result.clone()).await
+                settle_write(
+                    state,
+                    tool,
+                    result.clone(),
+                    tool.is_core().then_some(verified_darwin.as_ref()).flatten(),
+                )
+                .await
             };
             match &settled {
                 Ok(v) => *result = v.clone(),

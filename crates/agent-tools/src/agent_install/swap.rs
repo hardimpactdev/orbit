@@ -59,6 +59,23 @@ pub struct Plan {
     pub unit: String,
     /// The agent's state folder, which holds the heartbeat health file and the install record.
     pub state: PathBuf,
+    /// How `version` is activated (`versioned` on Linux, `fixed_live` on macOS).
+    #[serde(default)]
+    pub target_mode: runtime::ActivationMode,
+    /// How `previous` ran before this swap, so rollback restores the right layout.
+    #[serde(default)]
+    pub previous_mode: runtime::ActivationMode,
+    /// Expected SHA-256 of `<root>/<version>/bin/orbit-agent`, checked on fixed-path activation
+    /// and matched against the restarted agent's health file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_binary_sha256: Option<String>,
+    /// Expected SHA-256 of `<root>/<previous>/bin/orbit-agent`, checked when rolling back `live`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_binary_sha256: Option<String>,
+    /// Optional prior recovery version to retain across pruning (for example the original
+    /// pre-migration version during a same-version fixed-path activation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_version: Option<String>,
 }
 
 /// The node, as the swap sees it. Tests use a fake.
@@ -91,6 +108,33 @@ pub trait Host {
     fn flip(&mut self, root: &Path, version: &str) -> std::io::Result<()> {
         runtime::flip(root, version)
     }
+    /// Verifies a candidate binary before activating it into `<root>/live/bin/orbit-agent`.
+    /// On macOS this enforces the strict Developer ID Application signature policy.
+    fn verify_fixed_binary(&mut self, _binary: &Path) -> Result<(), crate::ToolError> {
+        Ok(())
+    }
+    /// Activates `version` using `mode`: flips `current -> version` for `Versioned`, or atomically
+    /// installs `<root>/<version>/bin/orbit-agent` into `<root>/live/bin/orbit-agent` and points
+    /// `current -> live` for `FixedLive`.
+    fn activate(
+        &mut self,
+        root: &Path,
+        version: &str,
+        mode: runtime::ActivationMode,
+        expected_binary_sha256: Option<&str>,
+    ) -> Result<(), crate::ToolError> {
+        match mode {
+            runtime::ActivationMode::Versioned => self
+                .flip(root, version)
+                .map_err(|err| crate::ToolError::new("tool.agent_replace_failed", err.to_string())),
+            runtime::ActivationMode::FixedLive => {
+                runtime::activate_live(root, version, expected_binary_sha256, |bin| {
+                    self.verify_fixed_binary(bin)
+                })
+                .map(|_| ())
+            }
+        }
+    }
     fn now(&self) -> Instant;
     fn sleep(&mut self, duration: Duration);
 }
@@ -119,15 +163,39 @@ pub fn run(plan: &Plan, host: &mut impl Host) -> InstallRecord {
 }
 
 /// Best-effort cleanup of older `<root>/<version>` folders after a confirmed install.
-/// Keeps `current` (`plan.version`), `previous` (1 rollback target), and any version referenced
-/// by a running executable on the host (e.g. `orbit-proxy.service`).
+/// Keeps `current` / active `live` version (`plan.version`), `previous` (rollback target), any
+/// recorded `recovery_version`, and any version referenced by a running executable on the host
+/// (e.g. `orbit-proxy.service`). Never prunes during a same-version fixed-path migration so the
+/// original pre-migration recovery version remains intact on disk.
 fn prune_old_versions(plan: &Plan, host: &mut impl Host) {
+    runtime::sweep_live_stages(&plan.root);
+    if plan.version == plan.previous {
+        return;
+    }
     let mut keep = BTreeSet::new();
     keep.insert(plan.version.clone());
     if runtime::valid_version(&plan.previous) {
         keep.insert(plan.previous.clone());
     }
+    if let Some(recovery) = plan
+        .recovery_version
+        .as_deref()
+        .filter(|v| runtime::valid_version(v))
+    {
+        keep.insert(recovery.to_owned());
+    }
     match runtime::current(&plan.root) {
+        Ok(Some(current)) if current == runtime::LIVE => {
+            if let Some(active) = runtime::live_version(&plan.root) {
+                keep.insert(active);
+            } else {
+                tracing::warn!(
+                    root = %plan.root.display(),
+                    "skipping agent version prune: cannot read active live version"
+                );
+                return;
+            }
+        }
         Ok(Some(current)) => {
             keep.insert(current);
         }
@@ -141,6 +209,11 @@ fn prune_old_versions(plan: &Plan, host: &mut impl Host) {
             return;
         }
     }
+    if runtime::live_dir(&plan.root).exists()
+        && let Some(active) = runtime::live_version(&plan.root)
+    {
+        keep.insert(active);
+    }
     let exes = match host.running_exes() {
         Ok(exes) => exes,
         Err(err) => {
@@ -153,7 +226,9 @@ fn prune_old_versions(plan: &Plan, host: &mut impl Host) {
         }
     };
     for exe in exes {
-        if let Some(version) = runtime::version_for_root(&plan.root, &exe) {
+        if let Some(running) = runtime::inspect_running(&plan.root, &exe) {
+            keep.insert(running.version().to_owned());
+        } else if let Some(version) = runtime::version_for_root(&plan.root, &exe) {
             keep.insert(version);
         }
     }
@@ -187,20 +262,27 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
     // proxy is refreshed, and inactive, missing, or unrelated services are never started.
     let proxy = host.managed_proxy(&plan.root);
 
-    if let Err(err) = host.flip(&plan.root, &plan.version) {
-        // The agent was not restarted, so the previous version still runs. The flip may have failed after its rename
-        // (syncing the folder), so `current` must point at `previous` again before the swap reports a rollback.
-        let error = format!("tool.agent_replace_failed: flip current: {err}");
-        return match restore_current(plan, host) {
+    if let Err(err) = host.activate(
+        &plan.root,
+        &plan.version,
+        plan.target_mode,
+        plan.target_binary_sha256.as_deref(),
+    ) {
+        // The agent was not restarted, so the previous version still runs. Activation may have
+        // failed after renaming `current` or `live`, so restore the previous on-disk layout before
+        // reporting a rollback.
+        let code = err.code;
+        let error = format!("{code}: activate {}: {}", plan.version, err.detail);
+        return match restore_previous(plan, host) {
             Ok(()) => (
                 InstallOutcome::RolledBack,
-                Some(orbit_proto::ActionError::from(error).with_code("tool.agent_replace_failed")),
+                Some(orbit_proto::ActionError::from(error).with_code(code)),
             ),
             Err(restore) => (
                 InstallOutcome::RollbackFailed,
                 Some(
                     orbit_proto::ActionError::from(format!(
-                        "{error}; tool.agent_rollback_failed: current is not {}: {restore}",
+                        "{error}; tool.agent_rollback_failed: previous {} could not be restored: {restore}",
                         plan.previous
                     ))
                     .with_code("tool.agent_rollback_failed"),
@@ -208,10 +290,25 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
             ),
         };
     }
-    tracing::info!(version = %plan.version, "current flipped; restarting the agent");
-    if !healthy(plan, host, &plan.version) {
+    tracing::info!(
+        version = %plan.version,
+        mode = ?plan.target_mode,
+        "target version activated; restarting the agent"
+    );
+    if !healthy(
+        plan,
+        host,
+        &plan.version,
+        plan.target_mode,
+        plan.target_binary_sha256.as_deref(),
+    ) {
         let error = "tool.agent_health_check_failed: the new agent did not come up and stay active";
-        tracing::warn!(previous = %plan.previous, error, "flipping current back");
+        tracing::warn!(
+            previous = %plan.previous,
+            previous_mode = ?plan.previous_mode,
+            error,
+            "restoring previous version"
+        );
         return rollback(plan, host, error, None);
     }
 
@@ -243,21 +340,27 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
     (InstallOutcome::Installed, None)
 }
 
-/// Flips `current` back to `plan.previous` and restores the previous agent (and any restarted
-/// managed proxy). Always tries to bring the previous agent back even when the proxy rollback
-/// fails so the node can report `RollbackFailed` to the Gateway.
+/// Restores `plan.previous` in `plan.previous_mode` and restarts the previous agent (and any
+/// restarted managed proxy). Always tries to bring the previous agent back even when the proxy
+/// rollback fails so the node can report `RollbackFailed` to the Gateway.
 fn rollback(
     plan: &Plan,
     host: &mut impl Host,
     error: &str,
     proxy: Option<&ManagedProxy>,
 ) -> (InstallOutcome, Option<orbit_proto::ActionError>) {
-    if let Err(err) = host.flip(&plan.root, &plan.previous) {
+    if let Err(err) = host.activate(
+        &plan.root,
+        &plan.previous,
+        plan.previous_mode,
+        plan.previous_binary_sha256.as_deref(),
+    ) {
         return (
             InstallOutcome::RollbackFailed,
             Some(
                 orbit_proto::ActionError::from(format!(
-                    "{error}; tool.agent_rollback_failed: flip back: {err}"
+                    "{error}; tool.agent_rollback_failed: restore {}: {err}",
+                    plan.previous
                 ))
                 .with_code("tool.agent_rollback_failed"),
             ),
@@ -267,7 +370,13 @@ fn rollback(
         Some(proxy) => proxy_healthy(plan, host, proxy, &plan.previous),
         None => true,
     };
-    let agent_ok = healthy(plan, host, &plan.previous);
+    let agent_ok = healthy(
+        plan,
+        host,
+        &plan.previous,
+        plan.previous_mode,
+        plan.previous_binary_sha256.as_deref(),
+    );
     match (agent_ok, proxy_ok) {
         (true, true) => (
             InstallOutcome::RolledBack,
@@ -375,43 +484,164 @@ fn proxy_healthy(plan: &Plan, host: &mut impl Host, proxy: &ManagedProxy, versio
     true
 }
 
-/// Makes `current` point at `plan.previous` when it does not already.
-fn restore_current(plan: &Plan, host: &mut impl Host) -> std::io::Result<()> {
-    if runtime::current(&plan.root)?.as_deref() == Some(plan.previous.as_str()) {
-        return Ok(());
-    }
-    tracing::warn!(previous = %plan.previous, "current moved before the flip failed; pointing it back");
-    let flipped = host.flip(&plan.root, &plan.previous);
-    match runtime::current(&plan.root)? {
-        Some(current) if current == plan.previous => Ok(()),
-        current => Err(flipped
-            .err()
-            .unwrap_or_else(|| std::io::Error::other(format!("current points at {current:?}")))),
+/// Ensures the on-disk layout matches `plan.previous` in `plan.previous_mode` when it does not
+/// already (for example after an activation failure mid-way).
+fn restore_previous(plan: &Plan, host: &mut impl Host) -> Result<(), String> {
+    match plan.previous_mode {
+        runtime::ActivationMode::Versioned => {
+            if runtime::current(&plan.root)
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                == Some(plan.previous.as_str())
+            {
+                return Ok(());
+            }
+            tracing::warn!(
+                previous = %plan.previous,
+                "current moved before activation failed; pointing it back"
+            );
+            let restored = host.activate(
+                &plan.root,
+                &plan.previous,
+                runtime::ActivationMode::Versioned,
+                None,
+            );
+            match runtime::current(&plan.root).map_err(|e| e.to_string())? {
+                Some(current) if current == plan.previous => Ok(()),
+                current => Err(restored.err().map_or_else(
+                    || format!("current points at {current:?}"),
+                    |e| e.to_string(),
+                )),
+            }
+        }
+        runtime::ActivationMode::FixedLive => {
+            let live_matches = runtime::current(&plan.root)
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                == Some(runtime::LIVE)
+                && runtime::live_version(&plan.root).as_deref() == Some(plan.previous.as_str())
+                && plan.previous_binary_sha256.as_deref().is_none_or(|sha| {
+                    runtime::sha256_file(&runtime::live_agent(&plan.root))
+                        .ok()
+                        .as_deref()
+                        == Some(sha)
+                });
+            if live_matches {
+                return Ok(());
+            }
+            tracing::warn!(
+                previous = %plan.previous,
+                "live state moved before activation failed; restoring previous fixed-path binary"
+            );
+            host.activate(
+                &plan.root,
+                &plan.previous,
+                runtime::ActivationMode::FixedLive,
+                plan.previous_binary_sha256.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            if runtime::current(&plan.root)
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                == Some(runtime::LIVE)
+                && runtime::live_version(&plan.root).as_deref() == Some(plan.previous.as_str())
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "live does not match previous version {}",
+                    plan.previous
+                ))
+            }
+        }
     }
 }
 
-/// Restarts the agent and waits until its main process runs `version`'s binary, has published a
-/// heartbeat, and stays the same active process for the health window.
-fn healthy(plan: &Plan, host: &mut impl Host, version: &str) -> bool {
+fn exe_matches(
+    plan: &Plan,
+    host: &mut impl Host,
+    pid: u32,
+    version: &str,
+    mode: runtime::ActivationMode,
+    expected_binary_sha256: Option<&str>,
+) -> bool {
+    let Some(exe) = host.exe(pid) else {
+        return false;
+    };
+    match mode {
+        runtime::ActivationMode::Versioned => {
+            runtime::version_for_root(&plan.root, &exe).as_deref() == Some(version)
+        }
+        runtime::ActivationMode::FixedLive => {
+            runtime::is_live_exe_path(&plan.root, &exe)
+                && runtime::current(&plan.root).ok().flatten().as_deref() == Some(runtime::LIVE)
+                && runtime::live_version(&plan.root).as_deref() == Some(version)
+                && expected_binary_sha256.is_none_or(|sha| {
+                    runtime::sha256_file(&runtime::live_agent(&plan.root))
+                        .ok()
+                        .as_deref()
+                        == Some(sha)
+                })
+        }
+    }
+}
+
+fn running_matches(
+    plan: &Plan,
+    host: &mut impl Host,
+    pid: u32,
+    version: &str,
+    mode: runtime::ActivationMode,
+    expected_binary_sha256: Option<&str>,
+) -> bool {
+    if !exe_matches(plan, host, pid, version, mode, expected_binary_sha256) {
+        return false;
+    }
+    let Some(h) = host.health() else {
+        return false;
+    };
+    if h.pid != pid || h.runtime_version.as_deref() != Some(version) {
+        return false;
+    }
+    match mode {
+        runtime::ActivationMode::FixedLive => {
+            let digest_ok = expected_binary_sha256
+                .map_or(h.sha256.is_some(), |sha| h.sha256.as_deref() == Some(sha));
+            let exe_ok = h
+                .exe
+                .as_deref()
+                .is_some_and(|reported| runtime::is_live_exe_path(&plan.root, reported));
+            digest_ok && exe_ok
+        }
+        runtime::ActivationMode::Versioned => match (expected_binary_sha256, h.sha256.as_deref()) {
+            (Some(expected), Some(actual)) => actual == expected,
+            _ => true,
+        },
+    }
+}
+
+/// Restarts the agent and waits until its main process runs `version`'s binary in `mode` (with a
+/// fresh PID), has published a matching heartbeat, and stays the same active process for the
+/// health window.
+fn healthy(
+    plan: &Plan,
+    host: &mut impl Host,
+    version: &str,
+    mode: runtime::ActivationMode,
+    expected_binary_sha256: Option<&str>,
+) -> bool {
+    let before_pid = host.main_pid(&plan.unit);
     if !host.restart(&plan.unit) {
         return false;
     }
     let deadline = host.now() + HEALTH_WAIT;
     let pid = loop {
-        if let Some(pid) = host.main_pid(&plan.unit) {
-            let beat = host
-                .health()
-                .is_some_and(|h| h.pid == pid && h.runtime_version.as_deref() == Some(version));
-            // The binary may be reported through `current` or an aliased root; it must resolve to `version`'s.
-            if beat
-                && host
-                    .exe(pid)
-                    .and_then(|exe| runtime::version_for_root(&plan.root, &exe))
-                    .as_deref()
-                    == Some(version)
-            {
-                break pid;
-            }
+        if let Some(pid) = host.main_pid(&plan.unit)
+            && Some(pid) != before_pid
+            && host.active(&plan.unit)
+            && running_matches(plan, host, pid, version, mode, expected_binary_sha256)
+        {
+            break pid;
         }
         if host.now() >= deadline {
             return false;
@@ -421,7 +651,10 @@ fn healthy(plan: &Plan, host: &mut impl Host, version: &str) -> bool {
     let until = host.now() + HEALTH_WINDOW;
     while host.now() < until {
         host.sleep(POLL);
-        if !host.active(&plan.unit) || host.main_pid(&plan.unit) != Some(pid) {
+        if !host.active(&plan.unit)
+            || host.main_pid(&plan.unit) != Some(pid)
+            || !exe_matches(plan, host, pid, version, mode, expected_binary_sha256)
+        {
             return false;
         }
     }
@@ -623,6 +856,8 @@ mod tests {
                 pid: self.pid,
                 runtime_version: Some(version),
                 sent_at: Utc::now(),
+                sha256: None,
+                exe: None,
             })
         }
         fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
@@ -711,6 +946,11 @@ mod tests {
             previous: "v1".into(),
             unit: "orbit-agent.service".into(),
             state,
+            target_mode: runtime::ActivationMode::Versioned,
+            previous_mode: runtime::ActivationMode::Versioned,
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
         }
     }
 

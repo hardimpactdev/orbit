@@ -615,8 +615,10 @@ class GitHubTests(unittest.TestCase):
 
     def publish_directory(self, directory, sha, names):
         for name in names:
-            (directory / name).write_bytes(b"bytes")
-            (directory / f"{name}.sha256").write_text(f"{'c' * 64}  {name}\n")
+            payload = f"bytes:{name}".encode()
+            (directory / name).write_bytes(payload)
+            digest = github.hashlib.sha256(payload).hexdigest()
+            (directory / f"{name}.sha256").write_text(f"{digest}  {name}\n")
 
     def test_publishing_the_agent_needs_linux_and_darwin_pairs(self):
         sha = "a" * 40
@@ -630,23 +632,128 @@ class GitHubTests(unittest.TestCase):
                     github.publish(directory, sha, ["orbit-agent"])
                 release.assert_not_called()
 
-    def test_darwin_publish_retry_pairs_checksum_with_the_published_binary(self):
-        sha, digest = "a" * 40, "b" * 64
+    def test_first_publish_uploads_only_linux_assets_and_preserves_historical_darwin(self):
+        sha = "a" * 40
+        gateway = f"orbit-gateway-{sha}-linux-x86_64"
         linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
         darwin = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
-        old = {"state": "uploaded", "digest": f"sha256:{digest}", "name": darwin}
+
+        def pair(name, created_at, asset_id):
+            return [
+                {"id": asset_id, "name": name, "created_at": created_at, "state": "uploaded"},
+                {"id": asset_id + 1, "name": f"{name}.sha256", "created_at": created_at, "state": "uploaded"},
+            ]
+
+        historical = []
+        next_id = 100
+        # Keep-window historical Darwin pairs plus KEEP_BUILDS + 1 Linux agent pairs.
+        for i in range(github.KEEP_BUILDS):
+            historical.extend(pair(f"orbit-agent-{i:040x}-darwin-arm64.tar.gz", f"2026-11-{i + 1:02}", next_id))
+            next_id += 2
+        for i in range(github.KEEP_BUILDS + 1):
+            historical.extend(pair(f"orbit-agent-{i:040x}-linux-x86_64.tar.gz", f"2026-12-{i + 1:02}", next_id))
+            next_id += 2
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            self.publish_directory(directory, sha, [gateway, linux, darwin])
+            darwin_checksum_before = (directory / f"{darwin}.sha256").read_text()
+            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "rolling_release", return_value=1),
+                  patch.object(github, "assets", side_effect=[[], historical]),
+                  patch.object(github, "upload") as upload,
+                  patch.object(github, "gh") as gh):
+                github.publish(directory, sha, ["orbit-gateway", "orbit-agent"])
+            uploaded = [call.args[1].name for call in upload.call_args_list]
+            self.assertEqual(uploaded, [linux, f"{linux}.sha256", gateway, f"{gateway}.sha256"])
+            self.assertEqual((directory / f"{darwin}.sha256").read_text(), darwin_checksum_before)
+            # Only the excess oldest Linux agent pair (ids for i=0) is pruned; no historical Darwin asset is deleted.
+            deleted_paths = [call.args[3] for call in gh.call_args_list]
+            oldest_linux_pair = pair(f"orbit-agent-{0:040x}-linux-x86_64.tar.gz", "2026-12-01", 100 + 2 * github.KEEP_BUILDS)
+            self.assertEqual(deleted_paths, [
+                f"repos/example/orbit/releases/assets/{oldest_linux_pair[1]['id']}",
+                f"repos/example/orbit/releases/assets/{oldest_linux_pair[0]['id']}",
+            ])
+
+    def test_agent_publish_retry_pairs_only_linux_checksum_and_never_uploads_darwin(self):
+        sha, linux_digest, darwin_digest = "a" * 40, "b" * 64, "d" * 64
+        linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+        darwin = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+        # Retry with Linux binary already uploaded and a legacy pre-existing Darwin asset without checksum.
+        existing = [
+            {"id": 1, "state": "uploaded", "digest": f"sha256:{linux_digest}", "name": linux},
+            {"id": 2, "state": "uploaded", "digest": f"sha256:{darwin_digest}", "name": darwin},
+        ]
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             self.publish_directory(directory, sha, [linux, darwin])
+            darwin_checksum_before = (directory / f"{darwin}.sha256").read_text()
             with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
                   patch.object(github, "rolling_release", return_value=1),
-                  patch.object(github, "assets", side_effect=[[old], []]),
-                  patch.object(github.subprocess, "run"),
-                  patch.object(github, "upload") as upload):
+                  patch.object(github, "assets", side_effect=[existing, existing]),
+                  patch.object(github, "upload") as upload,
+                  patch.object(github, "gh") as gh):
                 github.publish(directory, sha, ["orbit-agent"])
-            self.assertEqual((directory / f"{darwin}.sha256").read_text(), f"{digest}  {darwin}\n")
-            uploaded = {call.args[1].name for call in upload.call_args_list}
-            self.assertEqual(uploaded, {linux, f"{linux}.sha256", f"{darwin}.sha256"})
+            self.assertEqual((directory / f"{linux}.sha256").read_text(), f"{linux_digest}  {linux}\n")
+            self.assertEqual((directory / f"{darwin}.sha256").read_text(), darwin_checksum_before)
+            uploaded = [call.args[1].name for call in upload.call_args_list]
+            self.assertEqual(uploaded, [f"{linux}.sha256"])
+            gh.assert_not_called()
+
+    def test_agent_publish_retry_rejects_missing_or_mismatched_published_linux_digest(self):
+        sha, linux_digest = "a" * 40, "b" * 64
+        linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+        darwin = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+        cases = [
+            ("missing published binary digest", [{"state": "uploaded", "digest": "", "name": linux}],
+             "GitHub has no SHA-256"),
+            ("mismatched published checksum digest", [
+                {"state": "uploaded", "digest": f"sha256:{linux_digest}", "name": linux},
+                {"state": "uploaded", "digest": f"sha256:{'0' * 64}", "name": f"{linux}.sha256"},
+            ], "published checksum does not match"),
+        ]
+        for label, existing, pattern in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                self.publish_directory(directory, sha, [linux, darwin])
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                      patch.object(github, "rolling_release", return_value=1),
+                      patch.object(github, "assets", return_value=existing),
+                      patch.object(github, "upload") as upload):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        github.publish(directory, sha, ["orbit-agent"])
+                    upload.assert_not_called()
+
+    def test_publish_rejects_missing_or_malformed_checksums_before_release_lookup(self):
+        sha = "a" * 40
+        linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+        darwin = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+        cases = [
+            ("missing darwin checksum", lambda d: (d / f"{darwin}.sha256").unlink(), ValueError),
+            ("missing linux checksum", lambda d: (d / f"{linux}.sha256").unlink(), ValueError),
+            ("malformed darwin checksum", lambda d: (d / f"{darwin}.sha256").write_text("not-a-checksum\n"),
+             subprocess.CalledProcessError),
+            ("mismatched darwin checksum", lambda d: (d / f"{darwin}.sha256").write_text(f"{'0' * 64}  {darwin}\n"),
+             subprocess.CalledProcessError),
+            ("malformed linux checksum", lambda d: (d / f"{linux}.sha256").write_text("not-a-checksum\n"),
+             subprocess.CalledProcessError),
+            ("mismatched linux checksum", lambda d: (d / f"{linux}.sha256").write_text(f"{'0' * 64}  {linux}\n"),
+             subprocess.CalledProcessError),
+            ("wrong commit asset", lambda d: (d / f"orbit-agent-{'b' * 40}-linux-x86_64.tar.gz").write_bytes(b"x"),
+             ValueError),
+        ]
+        for label, mutate, exc_type in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                self.publish_directory(directory, sha, [linux, darwin])
+                mutate(directory)
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                      patch.object(github, "rolling_release") as release,
+                      patch.object(github, "upload") as upload):
+                    with self.assertRaises(exc_type):
+                        github.publish(directory, sha, ["orbit-agent"])
+                    release.assert_not_called()
+                    upload.assert_not_called()
 
 
 if __name__ == "__main__":

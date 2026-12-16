@@ -512,6 +512,109 @@ async fn frozen_resume_cursor_does_not_keep_the_reader_in_history() {
     assert!(e.newer(id).is_none());
 }
 
+/// A generic decode error (`mark_stale`) freezes the committed cursor without wiping cached rows
+/// or older history on `resubscribe` / `open_thread`, while a scoped `refresh_thread` explicitly
+/// resets the stream to fetch an authoritative snapshot.
+#[tokio::test]
+async fn stale_stream_preserves_committed_cursor_and_older_history_while_refresh_resets() {
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(
+        Path::new(db::IN_MEMORY),
+        Settings {
+            threads_in_memory: Some(0),
+            ..Settings::default()
+        },
+    )
+    .await;
+    open(&mut e, id).await;
+    t.snapshot(&mut e, 0..120);
+    settle(&e, id).await;
+    assert_eq!(
+        e.cursor(id),
+        Some(9_000_000),
+        "initial snapshot commits cursor"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_000),
+        "initial resume cursor uses committed cursor"
+    );
+
+    // Generic decode error marks stale: later live events must not advance the committed cursor,
+    // and resubscribe / reopen must keep resuming from the last known good cursor without wiping
+    // older cached history.
+    e.mark_stale(id);
+    t.send(&mut e, 120);
+    settle(&e, id).await;
+    assert_eq!(
+        e.cursor(id),
+        Some(9_000_000),
+        "stale stream keeps last known good committed cursor"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_000),
+        "resubscribe/open after generic decode error keeps committed cursor instead of wiping cache"
+    );
+    assert!(
+        e.resubscribe(id),
+        "resubscribe succeeds for subscribed stale thread"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_000),
+        "resubscribe does not enter resetting or clear cursor"
+    );
+    e.close_thread(id);
+    open(&mut e, id).await;
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_000),
+        "reopening a stale thread preserves committed cursor"
+    );
+    let reply = answer(e.seek(id, "item-10")).await;
+    assert!(
+        e.finish_seek(id, reply),
+        "older cached history remains intact after generic decode error"
+    );
+
+    // Scoped question-only reconcile explicitly calls `refresh_thread`, which resets to request
+    // an authoritative snapshot (`resume_cursor == None`) until the snapshot arrives.
+    assert!(
+        e.refresh_thread(id),
+        "scoped refresh_thread succeeds for subscribed thread"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        None,
+        "scoped refresh_thread requests a fresh authoritative snapshot"
+    );
+    let page = t.page(60..121, false);
+    let mut fresh = t.snapshot.clone();
+    fresh["snapshotSequence"] = json!(9_000_050);
+    fresh["projection"]["visibleTurnItems"] = json!(page.items);
+    fresh["historyCursor"] = json!(page.next_cursor);
+    fresh["hasMoreHistory"] = json!(page.has_more_history);
+    let generation = e.sub_generation.get(id).copied();
+    e.handle_for(
+        id,
+        generation,
+        from_json(fresh).unwrap_or_else(|err| panic!("{err}")),
+    );
+    settle(&e, id).await;
+    assert_eq!(
+        e.cursor(id),
+        Some(9_000_050),
+        "fresh snapshot advances committed cursor after scoped refresh"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_050),
+        "fresh snapshot clears resetting/stale state"
+    );
+}
+
 #[tokio::test]
 async fn newer_with_a_gap_keeps_live_rows_out_and_replays_edits_once() {
     let t = Transcript::new();

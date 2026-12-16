@@ -91,3 +91,35 @@ cases:
           expect: {status: 422, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: darwin-agent-asset-pin-not-ready-and-download-grant-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, agent-assets, darwin-signed]
+    summary: >-
+      GET /api/v1/gateway/agent-assets/{commit}?platform=darwin-arm64 refuses commits without a verified
+      retained signed Darwin Technician archive with 409 gateway.agent_asset_not_ready (or 503
+      gateway.agent_assets_disabled when ORBIT_GATEWAY_RELEASE_URL is unset) without unsigned fallback;
+      darwin-arm64 downloads refuse missing, unbound, or invalid grants with 403 gateway.agent_asset_forbidden.
+    act:
+      - api:
+          method: GET
+          path: gateway/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?platform=darwin-arm64
+          expect:
+            status: [409, 503]
+            code: [gateway.agent_asset_not_ready, gateway.agent_assets_disabled]
+            request: none
+      - api:
+          method: GET
+          path: gateway/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?platform=darwin-arm64
+          expect: {status: 403, code: gateway.agent_asset_forbidden, request: none}
+      - api:
+          method: GET
+          path: gateway/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?platform=darwin-arm64&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: gateway.agent_asset_forbidden, request: none}
+      - api:
+          method: GET
+          path: gateway/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?platform=darwin-arm64&node=gateway&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: gateway.agent_asset_forbidden, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

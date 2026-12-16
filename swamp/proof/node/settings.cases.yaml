@@ -47,6 +47,124 @@ cases:
           path: nodes/app-dev/settings
           body: {nested_fleet_source: "default/orbit-base"}
           expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_slots: 0}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_slots: 65}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: "yes"}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: linux-task-settings-set-readback-and-clear
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [main, succeeded, validation]
+    summary: >-
+      A Linux node accepts task_instances and task_slots through PATCH /api/v1/nodes/{node}/settings,
+      rejects task_slots: 0 without mutating stored settings, and clears both back to null.
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 4}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.task_instances, equals: true}
+              - {path: data.settings.task_slots, equals: 4}
+      - api:
+          method: GET
+          path: nodes/app-dev
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.task_instances, equals: true}
+              - {path: data.settings.task_slots, equals: 4}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_slots: 0}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: nodes/app-dev
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.task_instances, equals: true}
+              - {path: data.settings.task_slots, equals: 4}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: null, task_slots: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.task_instances, is_null: true}
+              - {path: data.settings.task_slots, is_null: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: non-linux-node-refuses-task-settings-and-allows-null-clear
+    batch: fresh-fleet
+    covers: [refused, validation]
+    summary: >-
+      A non-Linux node rejects non-null task_instances and task_slots with 422 validation.failed
+      without mutation, while allowing null clears.
+    setup:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: proof-mac-task-settings
+            agent: false
+            platform: macos
+            wireguard_ip: "10.232.2.213"
+          expect: {status: 201, request: none}
+    act:
+      - api:
+          method: PATCH
+          path: nodes/proof-mac-task-settings/settings
+          body: {task_instances: true}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/proof-mac-task-settings/settings
+          body: {task_slots: 4}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: nodes/proof-mac-task-settings
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.task_instances, is_null: true}
+              - {path: data.settings.task_slots, is_null: true}
+      - api:
+          method: PATCH
+          path: nodes/proof-mac-task-settings/settings
+          body: {task_instances: null, task_slots: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.task_instances, is_null: true}
+              - {path: data.settings.task_slots, is_null: true}
     expect:
       - unchanged: {since: act, what: [operations]}
 

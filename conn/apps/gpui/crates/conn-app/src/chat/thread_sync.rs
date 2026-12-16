@@ -200,6 +200,10 @@ impl ChatView {
                 _ => None,
             })
             .collect();
+        // Drop settled question states immediately so pending reconciliation timers cancel even
+        // before the next render frame calls `ensure_card_inputs`.
+        self.user_input_cards
+            .retain(|id, _| self.pending_card_ids.contains(id));
         self.incoming_approvals = thread.pending_approvals();
         self.incoming_questions = thread
             .entries

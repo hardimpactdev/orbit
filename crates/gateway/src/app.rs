@@ -367,6 +367,13 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         resolve_bootstrap_agent: Some(|state| {
             Box::pin(crate::gateway_release::agent_assets::ensure_bootstrap_agent(state))
         }),
+        verify_darwin_agent_pin: Some(|state, desired_version, release| {
+            Box::pin(crate::gateway_release::agent_assets::verify_darwin_pin(
+                state,
+                desired_version,
+                release,
+            ))
+        }),
         refresh_cluster_routes: Some(|state, members| {
             Box::pin(operations::clusters::refresh_routes(state, members))
         }),
@@ -803,6 +810,9 @@ mod tests {
             "DROP TABLE ci_scaleset_macos_assignments".to_owned(),
             "DROP TABLE ci_scaleset_macos_sets".to_owned(),
             "DROP TABLE ci_scaleset_proofs".to_owned(),
+            "DROP TABLE ci_actions_jobs".to_owned(),
+            "DROP TABLE ci_actions_attempts".to_owned(),
+            "DROP TABLE ci_actions_sources".to_owned(),
             "DROP TABLE node_maintenance_receipts".to_owned(),
             "DROP TABLE database_user_reservations".to_owned(),
             "DROP TABLE conn_port_reservations".to_owned(),

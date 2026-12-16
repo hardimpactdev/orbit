@@ -95,6 +95,8 @@ const SETTINGS_KEYS: &[&str] = &[
     "nested_fleet_source",
     "nested_memory_cap_gib",
     "max_concurrent_vms",
+    "task_instances",
+    "task_slots",
 ];
 
 fn opt_u32(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u32>>> {
@@ -145,6 +147,23 @@ fn opt_u8(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u8>>> 
             n.as_u64()
                 .and_then(|v| u8::try_from(v).ok())
                 .unwrap_or(u8::MAX),
+        ))),
+        Some(_) => Err(ApiError::validation(
+            key,
+            format!("The {key} field must be an integer or null."),
+        )),
+    }
+}
+
+fn opt_u16_int(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u16>>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        // Any other number is mapped to u16::MAX so `RoleSettings::validate` refuses it by name.
+        Some(Value::Number(n)) => Ok(Some(Some(
+            n.as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(u16::MAX),
         ))),
         Some(_) => Err(ApiError::validation(
             key,
@@ -218,6 +237,16 @@ fn opt_string_list(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Opti
     }
 }
 
+/// Whether updating a node's role settings changed `task_instances` or `task_slots`.
+/// Any change (including opting out a replica, which can return a default node to unconfigured
+/// fallback mode) can reopen Linux task admission, so all changes wake the Linux FIFO queue.
+pub(super) fn linux_task_settings_changed(
+    prev: &orbit_proto::RoleSettings,
+    next: &orbit_proto::RoleSettings,
+) -> bool {
+    prev.task_instances != next.task_instances || prev.task_slots != next.task_slots
+}
+
 /// Validates and merges a JSON `settings` patch into `current.settings`.
 ///
 /// Refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while the node
@@ -226,6 +255,7 @@ fn opt_string_list(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Opti
 /// orphan existing containers.
 pub(super) fn apply_settings_patch(
     current: &db::Node,
+    effective_platform: &str,
     raw: &Value,
 ) -> ApiResult<orbit_proto::RoleSettings> {
     let Value::Object(map) = raw else {
@@ -298,8 +328,46 @@ pub(super) fn apply_settings_patch(
     if let Some(v) = opt_u8(map, "max_concurrent_vms")? {
         next.max_concurrent_vms = v;
     }
+    if let Some(v) = opt_bool(map, "task_instances")? {
+        next.task_instances = v;
+    }
+    if let Some(v) = opt_u16_int(map, "task_slots")? {
+        next.task_slots = v;
+    }
     if let Err(err) = next.validate() {
         return Err(ApiError::validation(err.field, err.message));
+    }
+    // Only a macOS node runs task VMs; clearing the setting is fine anywhere.
+    if next.max_concurrent_vms.is_some()
+        && next.max_concurrent_vms != current.settings.max_concurrent_vms
+        && effective_platform != "macos"
+    {
+        return Err(ApiError::validation(
+            "max_concurrent_vms",
+            format!(
+                "only a macOS node takes max_concurrent_vms; node {} runs {effective_platform}",
+                current.name,
+            ),
+        ));
+    }
+    // Only a Linux node takes task_instances and task_slots; clearing either with null is fine anywhere.
+    if map.get("task_instances").is_some_and(|v| !v.is_null()) && effective_platform != "linux" {
+        return Err(ApiError::validation(
+            "task_instances",
+            format!(
+                "only a Linux node takes task_instances; node {} runs {effective_platform}",
+                current.name,
+            ),
+        ));
+    }
+    if map.get("task_slots").is_some_and(|v| !v.is_null()) && effective_platform != "linux" {
+        return Err(ApiError::validation(
+            "task_slots",
+            format!(
+                "only a Linux node takes task_slots; node {} runs {effective_platform}",
+                current.name,
+            ),
+        ));
     }
     let storage_changed = next.instance_project != current.settings.instance_project
         || next.instance_pool != current.settings.instance_pool
@@ -453,25 +521,10 @@ async fn update_node(
     let settings = match body.get("settings") {
         None => None,
         Some(raw) => {
-            let next = apply_settings_patch(&current, raw)?;
+            let next = apply_settings_patch(&current, platform.unwrap_or(&current.platform), raw)?;
             (next != current.settings).then_some(next)
         }
     };
-    // Only a macOS node runs task VMs; clearing the setting is fine anywhere.
-    if let Some(next) = &settings
-        && next.max_concurrent_vms.is_some()
-        && next.max_concurrent_vms != current.settings.max_concurrent_vms
-        && platform.unwrap_or(&current.platform) != "macos"
-    {
-        return Err(ApiError::validation(
-            "max_concurrent_vms",
-            format!(
-                "only a macOS node takes max_concurrent_vms; node {} runs {}",
-                current.name,
-                platform.unwrap_or(&current.platform)
-            ),
-        ));
-    }
     if let Some(n) = name
         && !valid_name(n)
     {
@@ -622,6 +675,9 @@ async fn update_node(
             // equal cap sends none.
             if next.concurrent_vms() > current.settings.concurrent_vms() {
                 crate::extensions::vm_capacity_raised(&current.name).await?;
+            }
+            if linux_task_settings_changed(&current.settings, next) {
+                crate::extensions::linux_task_capacity_changed().await?;
             }
         }
         if let Some(address) = &address {

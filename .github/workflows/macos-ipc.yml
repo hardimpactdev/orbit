@@ -16,7 +16,7 @@ jobs:
     # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted human same-repo PRs,
     # same-repo PRs authored and triggered by the official `orbit-nckrtl[bot]` GitHub App
     # (user ID 331678173, type Bot), human pushes to main, or verified `github-merge-queue[bot]`
-    # (user ID 118344674, type Bot) pushes to main; hosted xcode-27 otherwise.
+    # (user ID 118344674, type Bot) pushes to main (including reruns by owner `nckrtl`); hosted xcode-27 otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_NICK_CI_ENABLED == 'true'
@@ -53,7 +53,8 @@ jobs:
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
-      && github.triggering_actor == 'github-merge-queue[bot]'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
@@ -101,15 +102,6 @@ jobs:
         with:
           clean: true
           persist-credentials: false
-      - name: Cap self-hosted build parallelism
-        if: runner.environment != 'github-hosted'
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"
-          [[ "$build_jobs" =~ ^[1-9][0-9]?$ && "$build_jobs" -ge 1 && "$build_jobs" -le 32 ]] \
-            || { echo "::error::Invalid ORBIT_CI_BUILD_JOBS: $build_jobs (expected integer 1..32)" >&2; exit 1; }
-          echo "ORBIT_SWIFT_BUILD_JOBS=$build_jobs" >> "$GITHUB_ENV"
       - name: Test OrbitCore and compile the onboarding state
         env:
           TMPDIR: ${{ runner.temp }}
