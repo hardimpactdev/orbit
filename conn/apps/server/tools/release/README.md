@@ -56,19 +56,20 @@ write access. Only the signing Mac needs the Developer ID identity.
   moves it to such a release.
 - **No self-hosted runner.** The release workflow never names `conn-mac-release`.
   The signing identity never reaches a workflow job.
-- **No pull request job on a self-hosted runner (except the three reviewed `orbit-mini-vm` checks), and no signing, release, Swift IPC or Linux job on one for any event.**
+- **No pull request job on a self-hosted runner (except the seven reviewed macOS CI/build opt-ins), and no `conn-server-release.yml`, attest/verify, or Linux job on one for any event.**
   `workflows.test.mjs` holds these rules over every workflow above this folder: every job a
   `pull_request` event or a reusable-workflow call can start runs on a GitHub-hosted runner (a
-  call to this repository's own reusable workflow is checked through that file), with **three**
+  call to this repository's own reusable workflow is checked through that file), with **seven**
   strictly scoped exceptions under `REVIEWED_PR_SELF_HOSTED_RUNS_ON` in `release-lib.mjs` (never
-  treated as GitHub-hosted): `.github/workflows/ci.yml` `macos-agent` (master
-  `ORBIT_MINI_VM_ENABLED`), `.github/workflows/conn-gpui-checks.yml` `macos` (master +
-  default-off `ORBIT_MINI_VM_GPUI_ENABLED`), and `.github/workflows/conn-ios-checks.yml` `apple`
-  (master + default-off `ORBIT_MINI_VM_IOS_ENABLED`). Each read-only, unsigned job routes to the
-  fixed self-hosted label `orbit-mini-vm` only under its exact reviewed routing expression on
-  `hardimpactdev/orbit` for trusted human same-repo pull requests (`OWNER`, `MEMBER`,
-  `COLLABORATOR`, or the verified human account ID `18613261` matching PR author, actor and
-  triggering actor), same-repo pull requests authored and triggered by the official
+  treated as GitHub-hosted): `.github/workflows/ci.yml` `macos-agent` (`ORBIT_MINI_VM_ENABLED` ->
+  `orbit-mini-vm`), plus `.github/workflows/ci.yml` `release-agent-darwin`,
+  `.github/workflows/macos-ipc.yml` `swift`, `.github/workflows/conn-gpui-checks.yml` `macos`,
+  `.github/workflows/conn-ios-checks.yml` `apple`, and `.github/workflows/apple-signing-inputs.yml`
+  `build-station` and `build-commander` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`). Each read-only,
+  unsigned job routes to its fixed repo-level self-hosted label only under its exact reviewed
+  routing expression on `hardimpactdev/orbit` for trusted human same-repo pull requests (`OWNER`,
+  `MEMBER`, `COLLABORATOR`, or the verified human account ID `18613261` matching PR author, actor
+  and triggering actor), same-repo pull requests authored and triggered by the official
   `orbit-nckrtl[bot]` GitHub App (immutable bot user ID `331678173`, `type: Bot`, matching PR
   author, actor, `actor_id`, `triggering_actor` and `sender`), human pushes to `refs/heads/main`,
   or verified `github-merge-queue[bot]` pushes to `refs/heads/main` (immutable bot user ID
@@ -76,14 +77,14 @@ write access. Only the signing Mac needs the Developer ID identity.
   falls back to GitHub-hosted `xcode-27` for forks, untrusted users, all other bots (including
   Dependabot), mismatched triggers, other automated pushes (including pushes by
   `orbit-nckrtl[bot]`), `merge_group`, `workflow_dispatch`, other events, alternate repositories,
-  missing metadata or any required flag off/unset. No workflow names the signing Mac's runner
+  missing metadata or the required flag off/unset. No workflow names the signing Mac's runner
   (`conn-mac-release`), and the only jobs on the reviewed non-hosted list are Orbit's nightly Core
-  YAML job and those three `orbit-mini-vm` checks (none runs on the signing Mac account or touches
+  YAML job and those seven macOS CI/build opt-ins (none runs on the signing Mac account or touches
   signing prerequisites; prerequisite 1 still forbids any runner on the signing user, root or an
-  admin). For manual hosted fallback on new runs (set `ORBIT_MINI_VM_GPUI_ENABLED`,
-  `ORBIT_MINI_VM_IOS_ENABLED` or master `ORBIT_MINI_VM_ENABLED` off/unset, or trigger
-  `workflow_dispatch`), repo-only registration and fork approval caveats, see
-  `monorepo/README.md#ci`. `tools/check.sh --group rust` runs these tests in CI.
+  admin). For manual hosted fallback on new runs (set `ORBIT_NICK_CI_ENABLED` or
+  `ORBIT_MINI_VM_ENABLED` off/unset, or trigger `workflow_dispatch`), repo-only registration and fork
+  approval caveats, see `monorepo/README.md#ci`. `tools/check.sh --group rust` runs these tests in
+  CI.
 - **The signer runs nothing from the artifact.** `sign-macos.sh` runs from its own install. It
   checks, with GET requests only:
   - that the tag points at the given commit, and that the commit is on `main`;

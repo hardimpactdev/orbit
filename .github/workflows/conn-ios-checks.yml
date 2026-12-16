@@ -5,8 +5,8 @@ name: Conn iOS checks
 #
 # - bindings (Linux): the project's file references, and the UniFFI Swift bindings regenerated
 #   from conn-ffi and compared with ConnCore/Generated (unformatted, so no swift-format differs);
-# - apple (GitHub-hosted `xcode-27`, or dedicated `orbit-mini-vm` when both `ORBIT_MINI_VM_ENABLED`
-#   and `ORBIT_MINI_VM_IOS_ENABLED` are `'true'` on hardimpactdev/orbit for trusted runs): every
+# - apple (GitHub-hosted `xcode-27`, or dedicated `orbit-nick` runners when `ORBIT_NICK_CI_ENABLED`
+#   is `'true'` on hardimpactdev/orbit for trusted runs): every
 #   Swift file parses, conn-ffi builds for the iOS device and simulator into ConnCore.xcframework,
 #   and the generated bindings typecheck against the iOS SDK together with every app file that does
 #   not need DesignKit (scripts/designkit_free.py).
@@ -99,16 +99,15 @@ jobs:
 
   apple:
     name: iOS core and Swift (macos-arm64)
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-mini-vm` when both master
-    # `ORBIT_MINI_VM_ENABLED` and `ORBIT_MINI_VM_IOS_ENABLED` are `'true'` on hardimpactdev/orbit
-    # for trusted human same-repo PRs, same-repo PRs authored and triggered by the official
-    # `orbit-nckrtl[bot]` GitHub App (user ID 331678173, type Bot), human pushes to main, or
-    # verified `github-merge-queue[bot]` (user ID 118344674, type Bot) pushes to main; hosted
-    # xcode-27 otherwise (unsigned, no keychain, no secrets, no DesignKit).
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # `ORBIT_NICK_CI_ENABLED` is `'true'` on hardimpactdev/orbit for trusted human same-repo PRs,
+    # same-repo PRs authored and triggered by the official `orbit-nckrtl[bot]` GitHub App
+    # (user ID 331678173, type Bot), human pushes to main, or verified `github-merge-queue[bot]`
+    # (user ID 118344674, type Bot) pushes to main; hosted xcode-27 otherwise (unsigned, no
+    # keychain, no secrets, no DesignKit).
     runs-on: >-
       ${{
-      vars.ORBIT_MINI_VM_ENABLED == 'true'
-      && vars.ORBIT_MINI_VM_IOS_ENABLED == 'true'
+      vars.ORBIT_NICK_CI_ENABLED == 'true'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -146,7 +145,7 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
-      && 'orbit-mini-vm' || 'xcode-27'
+      && 'orbit-nick' || 'xcode-27'
       }}
     timeout-minutes: 60
     defaults:
@@ -157,8 +156,7 @@ jobs:
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
         env:
-          ROUTE_FLAG_ENABLED: ${{ vars.ORBIT_MINI_VM_ENABLED == 'true' }}
-          ROUTE_IOS_FLAG_ENABLED: ${{ vars.ORBIT_MINI_VM_IOS_ENABLED == 'true' }}
+          ROUTE_FLAG_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
           ROUTE_REPO_MATCH: ${{ github.repository == 'hardimpactdev/orbit' }}
           ROUTE_ACTOR_HUMAN: ${{ github.actor != '' && !endsWith(github.actor, '[bot]') }}
           ROUTE_TRIGGERING_ACTOR_HUMAN: ${{ github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') }}
@@ -218,9 +216,9 @@ jobs:
             tools="Command Line Tools ($dev_dir)"
           fi
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $tools"
-          echo "orbit-mini-vm routing: flag=${ROUTE_FLAG_ENABLED:-unset} ios_flag=${ROUTE_IOS_FLAG_ENABLED:-unset} repo=${ROUTE_REPO_MATCH:-unset} actor=${ROUTE_ACTOR_HUMAN:-unset} triggering_actor=${ROUTE_TRIGGERING_ACTOR_HUMAN:-unset} sender_user=${ROUTE_SENDER_USER:-unset}"
-          echo "orbit-mini-vm event: push_main=${ROUTE_EVENT_PUSH_MAIN:-unset} pull_request=${ROUTE_EVENT_PR:-unset} merge_queue_bot_push=${ROUTE_PUSH_MERGE_QUEUE_BOT_MATCH:-unset}"
-          echo "orbit-mini-vm pr: same_head_repo=${ROUTE_PR_SAME_REPO:-unset} human_user=${ROUTE_PR_HUMAN_USER:-unset} trusted_assoc=${ROUTE_PR_TRUSTED_ASSOC:-unset} account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset} app_bot_match=${ROUTE_PR_APP_BOT_MATCH:-unset}"
+          echo "orbit-nick routing: flag=${ROUTE_FLAG_ENABLED:-unset} repo=${ROUTE_REPO_MATCH:-unset} actor=${ROUTE_ACTOR_HUMAN:-unset} triggering_actor=${ROUTE_TRIGGERING_ACTOR_HUMAN:-unset} sender_user=${ROUTE_SENDER_USER:-unset}"
+          echo "orbit-nick event: push_main=${ROUTE_EVENT_PUSH_MAIN:-unset} pull_request=${ROUTE_EVENT_PR:-unset} merge_queue_bot_push=${ROUTE_PUSH_MERGE_QUEUE_BOT_MATCH:-unset}"
+          echo "orbit-nick pr: same_head_repo=${ROUTE_PR_SAME_REPO:-unset} human_user=${ROUTE_PR_HUMAN_USER:-unset} trusted_assoc=${ROUTE_PR_TRUSTED_ASSOC:-unset} account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset} app_bot_match=${ROUTE_PR_APP_BOT_MATCH:-unset}"
           [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::conn-ios-checks apple requires macOS 27 with the macOS 27 SDK"; exit 1; }
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -228,30 +226,30 @@ jobs:
           clean: true
           persist-credentials: false
 
-      - name: Isolate Mini VM work and temp directories
+      - name: Isolate self-hosted work and temp directories
         if: runner.environment != 'github-hosted'
         working-directory: .
         run: |
           set -euo pipefail
           export LC_ALL=C
           umask 077
-          work_re='^/tmp/om\.[A-Za-z0-9]{8}$'
-          work_root="$(mktemp -d /tmp/om.XXXXXXXX)"
+          work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+          work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
           trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
-          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected Mini VM work directory: $work_root" >&2; exit 1; }
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
           chmod 700 "$work_root"
           mkdir -m 700 "$work_root/target" "$work_root/tmp"
           {
-            echo "CARGO_BUILD_JOBS=2"
+            echo "CARGO_BUILD_JOBS=4"
             echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
-            echo "ORBIT_MINI_VM_WORK_DIR=$work_root"
+            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
           } >> "$GITHUB_ENV"
           trap - EXIT
 
-      # On Mini VM, skip dtolnay/rust-toolchain so rustup's default (1.100.1 for orbit-agent)
-      # stays unchanged; conn/rust-toolchain.toml selects 1.99.1 per directory, and Verify pinned
-      # Rust toolchain installs any missing 1.99.1 toolchain, components or iOS targets unprivileged.
+      # On self-hosted runners, skip dtolnay/rust-toolchain so rustup's default stays unchanged;
+      # conn/rust-toolchain.toml selects 1.99.1 per directory, and Verify pinned Rust toolchain
+      # installs any missing 1.99.1 toolchain, components or iOS targets unprivileged under a lock.
       - name: Setup Rust
         if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -272,21 +270,53 @@ jobs:
           expected="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
           [[ -n "$expected" && "$expected" == "$RUST_TOOLCHAIN" ]] || { echo "::error::Expected rust-toolchain.toml channel ${RUST_TOOLCHAIN}, got: ${expected:-missing}"; exit 1; }
           if [[ "$RUNNER_ENV" != "github-hosted" ]]; then
+            need_install=0
             installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
             installed_targets="$(rustup target list --toolchain "$expected" --installed 2>/dev/null || true)"
             if ! grep -Eq '^rustc(-|$)' <<<"$installed_components"; then
-              rustup toolchain install "$expected" --profile minimal --component rustfmt,clippy --target aarch64-apple-ios,aarch64-apple-ios-sim --no-self-update
+              need_install=1
             else
               for comp in rustfmt clippy; do
                 if ! grep -Eq "^${comp}(-|$)" <<<"$installed_components"; then
-                  rustup component add --toolchain "$expected" "$comp"
+                  need_install=1
                 fi
               done
               for target in aarch64-apple-ios aarch64-apple-ios-sim; do
                 if ! grep -qx "$target" <<<"$installed_targets"; then
-                  rustup target add --toolchain "$expected" "$target"
+                  need_install=1
                 fi
               done
+            fi
+            if [[ "$need_install" == "1" ]]; then
+              lock_dir="/tmp/orbit-nick-rustup.lock"
+              acquired_lock=0
+              trap 'if [[ "$acquired_lock" == "1" ]]; then rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
+              for _ in $(seq 1 180); do
+                if mkdir "$lock_dir" 2>/dev/null; then
+                  acquired_lock=1
+                  break
+                fi
+                sleep 1
+              done
+              [[ "$acquired_lock" == "1" ]] || { echo "::error::Timed out waiting for rustup lock $lock_dir"; exit 1; }
+              installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
+              installed_targets="$(rustup target list --toolchain "$expected" --installed 2>/dev/null || true)"
+              if ! grep -Eq '^rustc(-|$)' <<<"$installed_components"; then
+                rustup toolchain install "$expected" --profile minimal --component rustfmt,clippy --target aarch64-apple-ios,aarch64-apple-ios-sim --no-self-update
+              else
+                for comp in rustfmt clippy; do
+                  if ! grep -Eq "^${comp}(-|$)" <<<"$installed_components"; then
+                    rustup component add --toolchain "$expected" "$comp"
+                  fi
+                done
+                for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+                  if ! grep -qx "$target" <<<"$installed_targets"; then
+                    rustup target add --toolchain "$expected" "$target"
+                  fi
+                done
+              fi
+              rmdir "$lock_dir" 2>/dev/null || true
+              acquired_lock=0
             fi
           fi
           rustup show active-toolchain
@@ -356,18 +386,18 @@ jobs:
             conn/target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-      - name: Clean up Mini VM work and temp directories
-        if: always() && runner.environment != 'github-hosted' && env.ORBIT_MINI_VM_WORK_DIR != ''
+      - name: Clean up self-hosted work and temp directories
+        if: always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''
         working-directory: .
         run: |
           set -euo pipefail
           export LC_ALL=C
-          work_root="${ORBIT_MINI_VM_WORK_DIR:-}"
+          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
           if [[ -n "$work_root" ]]; then
-            work_re='^/tmp/om\.[A-Za-z0-9]{8}$'
-            [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe Mini VM work directory: $work_root" >&2; exit 1; }
+            work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+            [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
             if [[ -e "$work_root" ]]; then
-              [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe Mini VM work directory: $work_root" >&2; exit 1; }
+              [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
               rm -rf -- "$work_root"
             fi
           fi
@@ -404,7 +434,7 @@ jobs:
           | Check | Result |
           | --- | --- |
           | Linux: project references, regenerated UniFFI bindings equal ConnCore/Generated | $BINDINGS |
-          | macOS (hosted xcode-27 or opted-in orbit-mini-vm): Swift parse, conn-ffi iOS builds and ConnCore.xcframework, iOS SDK typecheck of the bindings and the DesignKit-free app files | $APPLE |
+          | macOS (hosted xcode-27 or opted-in orbit-nick): Swift parse, conn-ffi iOS builds and ConnCore.xcframework, iOS SDK typecheck of the bindings and the DesignKit-free app files | $APPLE |
 
           **Not proved here.** DesignKit is private and never reaches pull request CI, so this run
           does not build, link or sign the Conn app, typecheck the files that import DesignKit, or

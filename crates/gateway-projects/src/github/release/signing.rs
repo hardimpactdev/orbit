@@ -56,8 +56,21 @@ const OUTER_ZIP_OVERHEAD_BYTES: u64 = 1024 * 1024;
 /// Allowed GitHub-hosted runner labels for macOS unsigned build jobs.
 const HOSTED_MACOS_LABELS: &[&str] = &["xcode-27"];
 
+/// Allowed dedicated repo-level self-hosted runner label for macOS unsigned build jobs
+/// (`orbit-nick`, gated by `ORBIT_NICK_CI_ENABLED == 'true'` on canonical `main` pushes).
+const SELF_HOSTED_MACOS_BUILD_LABEL: &str = "orbit-nick";
+
 /// Allowed GitHub-hosted runner labels for isolated Linux gate/attest/verify jobs.
 const HOSTED_LINUX_LABELS: &[&str] = &["ubuntu-24.04"];
+
+#[derive(Clone, Copy)]
+enum RunnerPolicy {
+    /// Strictly GitHub-hosted runner in the `GitHub Actions` runner group.
+    Hosted(&'static [&'static str]),
+    /// Either GitHub-hosted `xcode-27` (`GitHub Actions` group) or the dedicated repo-level
+    /// `orbit-nick` Mac runner (`Default` runner group).
+    MacOsBuild,
+}
 
 /// Closed set of Orbit products enabled for production automatic Hub signing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1335,56 +1348,56 @@ fn verify_product_in_run(
         );
     }
 
-    let checks_verdict = match verify_unique_hosted_job(
+    let checks_verdict = match verify_unique_job(
         jobs,
         run,
         sha,
         CHECKS_VERDICT_JOB_NAME,
-        HOSTED_LINUX_LABELS,
+        RunnerPolicy::Hosted(HOSTED_LINUX_LABELS),
         &[],
     ) {
         Ok(job) => job,
         Err(err) => return ProductDiscovery::Rejected(err),
     };
-    let required_checks = match verify_unique_hosted_job(
+    let required_checks = match verify_unique_job(
         jobs,
         run,
         sha,
         REQUIRED_CHECKS_JOB_NAME,
-        HOSTED_LINUX_LABELS,
+        RunnerPolicy::Hosted(HOSTED_LINUX_LABELS),
         &[],
     ) {
         Ok(job) => job,
         Err(err) => return ProductDiscovery::Rejected(err),
     };
-    let build_job = match verify_unique_hosted_job(
+    let build_job = match verify_unique_job(
         jobs,
         run,
         sha,
         contract.build_job,
-        HOSTED_MACOS_LABELS,
+        RunnerPolicy::MacOsBuild,
         &[],
     ) {
         Ok(job) => job,
         Err(err) => return ProductDiscovery::Rejected(err),
     };
-    let attest_job = match verify_unique_hosted_job(
+    let attest_job = match verify_unique_job(
         jobs,
         run,
         sha,
         contract.attest_job,
-        HOSTED_LINUX_LABELS,
+        RunnerPolicy::Hosted(HOSTED_LINUX_LABELS),
         &[],
     ) {
         Ok(job) => job,
         Err(err) => return ProductDiscovery::Rejected(err),
     };
-    let verify_job = match verify_unique_hosted_job(
+    let verify_job = match verify_unique_job(
         jobs,
         run,
         sha,
         contract.verify_job,
-        HOSTED_LINUX_LABELS,
+        RunnerPolicy::Hosted(HOSTED_LINUX_LABELS),
         contract.verify_steps,
     ) {
         Ok(job) => job,
@@ -1607,12 +1620,12 @@ struct VerifiedJobTiming {
     completed_at: DateTime<Utc>,
 }
 
-fn verify_unique_hosted_job(
+fn verify_unique_job(
     jobs: &[WorkflowJob],
     run: &WorkflowRun,
     sha: &str,
     expected_name: &str,
-    allowed_hosted_labels: &[&str],
+    runner_policy: RunnerPolicy,
     required_steps: &[&str],
 ) -> std::result::Result<VerifiedJobTiming, SigningVerificationError> {
     let err = |code: &'static str, message: String| SigningVerificationError {
@@ -1686,12 +1699,12 @@ fn verify_unique_hosted_job(
             format!("required job {expected_name:?} completed_at precedes started_at"),
         ));
     }
-    if !is_trusted_hosted_runner(job, allowed_hosted_labels) {
+    if !is_trusted_runner(job, runner_policy) {
         return Err(err(
             "macos_signing.ci_runner_untrusted",
             format!(
-                "required job {expected_name:?} did not run on an approved GitHub-hosted runner (labels={:?})",
-                job.labels
+                "required job {expected_name:?} did not run on an approved runner (labels={:?}, group={:?})",
+                job.labels, job.runner_group_name
             ),
         ));
     }
@@ -1826,6 +1839,28 @@ fn is_clean_unpinned_commander_bootstrap(
             .is_some()
         && unique_step_with_conclusion("Confirm verified Commander artifact record", "skipped")
             .is_some()
+}
+
+fn is_trusted_runner(job: &WorkflowJob, policy: RunnerPolicy) -> bool {
+    match policy {
+        RunnerPolicy::Hosted(allowed_labels) => is_trusted_hosted_runner(job, allowed_labels),
+        RunnerPolicy::MacOsBuild => {
+            is_trusted_hosted_runner(job, HOSTED_MACOS_LABELS)
+                || is_trusted_self_hosted_macos_build_runner(job)
+        }
+    }
+}
+
+fn is_trusted_self_hosted_macos_build_runner(job: &WorkflowJob) -> bool {
+    if job.labels.len() != 1 || job.labels[0] != SELF_HOSTED_MACOS_BUILD_LABEL {
+        return false;
+    }
+    if let Some(group) = job.runner_group_name.as_deref()
+        && !group.eq_ignore_ascii_case("Default")
+    {
+        return false;
+    }
+    true
 }
 
 fn is_trusted_hosted_runner(job: &WorkflowJob, allowed_labels: &[&str]) -> bool {
@@ -4469,5 +4504,69 @@ mod tests {
             ProductDiscovery::None,
             "clean unpinned-bootstrap Commander build on COMMIT_A must return None without falling back to older COMMIT_B"
         );
+    }
+
+    #[test]
+    fn macos_build_runner_policy_accepts_orbit_nick_and_keeps_linux_gates_hosted() {
+        let now = Utc::now();
+        let make_job = |labels: &[&str], group: Option<&str>| WorkflowJob {
+            id: 1,
+            run_id: 100,
+            run_attempt: 1,
+            head_sha: COMMIT_A.to_owned(),
+            name: "build".to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            started_at: Some(now),
+            completed_at: Some(now),
+            labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+            runner_group_name: group.map(str::to_owned),
+            steps: vec![],
+        };
+
+        // macOS build producer accepts hosted xcode-27 or repo-level orbit-nick.
+        assert!(is_trusted_runner(
+            &make_job(&["xcode-27"], Some("GitHub Actions")),
+            RunnerPolicy::MacOsBuild
+        ));
+        assert!(is_trusted_runner(
+            &make_job(&["orbit-nick"], Some("Default")),
+            RunnerPolicy::MacOsBuild
+        ));
+        assert!(is_trusted_runner(
+            &make_job(&["orbit-nick"], None),
+            RunnerPolicy::MacOsBuild
+        ));
+
+        // Rejects wrong runner group, extra labels, orbit-mini-vm, or self-hosted tags.
+        for (labels, group) in [
+            (&["orbit-nick"][..], Some("GitHub Actions")),
+            (&["orbit-nick"][..], Some("Custom Group")),
+            (&["xcode-27"][..], Some("Default")),
+            (&["self-hosted", "orbit-nick"][..], Some("Default")),
+            (&["self-hosted", "xcode-27"][..], Some("GitHub Actions")),
+            (&["orbit-mini-vm"][..], Some("Default")),
+            (&["ubuntu-24.04"][..], Some("GitHub Actions")),
+            (&[][..], Some("Default")),
+        ] {
+            assert!(
+                !is_trusted_runner(&make_job(labels, group), RunnerPolicy::MacOsBuild),
+                "expected rejection for labels={labels:?}, group={group:?}"
+            );
+        }
+
+        // Linux gate/attest/verify jobs never accept orbit-nick or Default group.
+        assert!(is_trusted_runner(
+            &make_job(&["ubuntu-24.04"], Some("GitHub Actions")),
+            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+        ));
+        assert!(!is_trusted_runner(
+            &make_job(&["orbit-nick"], Some("Default")),
+            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+        ));
+        assert!(!is_trusted_runner(
+            &make_job(&["ubuntu-24.04"], Some("Default")),
+            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+        ));
     }
 }
