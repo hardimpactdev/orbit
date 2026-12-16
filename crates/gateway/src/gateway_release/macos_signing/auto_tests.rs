@@ -13,11 +13,14 @@ use data_encoding::HEXLOWER;
 use laravel::Application;
 use orbit_gateway_core::db::{self, Status, activities, idempotency as idb, tools};
 use orbit_gateway_core::macos_signing::{
-    APPROVED_REPOSITORY, SignError, SigningTimeouts, error_code, hub_caller,
+    APPROVED_REPOSITORY, SignError, SignedCefRuntimeBinding, SigningTimeouts, error_code,
+    hub_caller,
 };
 use orbit_proto::macos_signing::{
-    AppSignReceipt, BinarySignReceipt, OutputObjectRef, SIGNING_HOST, Sha256Hex, SignOrder,
-    TRUSTED_TEAM_ID,
+    AppSignReceipt, ApprovedBundle, ApprovedChromium, BinarySignReceipt, CEF_ASSET_NAME,
+    CEF_FRAMEWORK_IDENTIFIER, CEF_FRAMEWORK_NAME, CEF_PACKAGE_ROOT_NAME, CEF_PLATFORM,
+    CEF_RELEASE_TAG, CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA256, CEF_VERSION, ChromiumSignReceipt,
+    OutputObjectRef, SIGNING_HOST, Sha256Hex, SignOrder, TRUSTED_TEAM_ID,
 };
 use orbit_proto::{action, object};
 use serde_json::json;
@@ -27,7 +30,7 @@ use super::*;
 use crate::api::tests::{SERVING_NODE, record_serving, state};
 use crate::bus::{Bus, fake::Agent};
 use crate::gateway_release::automation::{self, Change, change};
-use crate::gateway_release::macos_signing::APPROVED_STATION_PROOF;
+use crate::gateway_release::macos_signing::{APPROVED_STATION_PROOF, chromium};
 use crate::gateway_release::records::{self, Admission, Trigger};
 use crate::github::release::{
     DownloadedArtifactZip, Inspection, ProductDiscovery, SigningInspection, SigningProduct,
@@ -45,6 +48,13 @@ const BINARY_DIGEST_WRONG: &str =
 const UNSIGNED_STATION_ZIP: &[u8] = b"PK\x03\x04unsigned-station-bundle-v1";
 const UNSIGNED_STATION_ZIP_CHANGED: &[u8] = b"PK\x03\x04unsigned-station-bundle-v2-changed";
 const SIGNED_STATION_ZIP: &[u8] = b"PK\x03\x04signed-station-bundle-ok";
+const SIGNED_COMMANDER_ZIP: &[u8] = b"PK\x03\x04signed-commander-bundle-ok";
+const CEF_ARCHIVE_SHA256_1: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const CEF_ARCHIVE_SHA256_2: &str =
+    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const CEF_ARCHIVE_BYTES_1: u64 = 150_000_000;
+const CEF_ARCHIVE_BYTES_2: u64 = 151_000_000;
 
 fn sha256_hex(bytes: &[u8]) -> Sha256Hex {
     Sha256Hex::parse(&HEXLOWER.encode(&Sha256::digest(bytes))).expect("valid sha256")
@@ -229,18 +239,23 @@ fn make_signing_agent(calls: Arc<AtomicUsize>, signed_tarball: Arc<Vec<u8>>) -> 
         let out_bucket = object::out_bucket("orbit", node);
         match order {
             SignOrder::App(app_order) => {
+                let signed_bytes = match app_order.bundle {
+                    ApprovedBundle::Station => SIGNED_STATION_ZIP,
+                    ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
+                };
                 agent.put_object(
                     &out_bucket,
                     app_order.output_object.as_str(),
-                    SIGNED_STATION_ZIP.to_vec(),
+                    signed_bytes.to_vec(),
                 );
                 let receipt = AppSignReceipt {
                     bundle: app_order.bundle,
                     bundle_id: app_order.expected_bundle_id,
                     team_id: TRUSTED_TEAM_ID.into(),
-                    signed_helpers: Vec::new(),
-                    sha256: sha256_hex(SIGNED_STATION_ZIP),
-                    bytes: SIGNED_STATION_ZIP.len() as u64,
+                    signed_helpers: app_order.helpers,
+                    signed_cef_runtime: app_order.signed_cef_runtime,
+                    sha256: sha256_hex(signed_bytes),
+                    bytes: signed_bytes.len() as u64,
                     output: OutputObjectRef {
                         bucket: out_bucket,
                         object: app_order.output_object,
@@ -434,6 +449,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
                 agent_station: ProductDiscovery::Candidate(station_cand_1.clone()),
                 darwin_technician: ProductDiscovery::Candidate(tech_cand_1.clone()),
+                commander: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
@@ -449,6 +465,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     let bytes = match cand.product {
                         SigningProduct::AgentStation => station_zip_1.clone(),
                         SigningProduct::DarwinTechnician => tech_zip_1.clone(),
+                        SigningProduct::Commander => unreachable!("no Commander in this test"),
                     };
                     let dir = dir.to_path_buf();
                     async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -548,6 +565,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
                 agent_station: ProductDiscovery::Candidate(station_cand_rebuilt),
                 darwin_technician: ProductDiscovery::None,
+                commander: ProductDiscovery::None,
             };
             reconcile(
                 &gateway,
@@ -626,6 +644,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
             agent_station: ProductDiscovery::Candidate(station_cand_1.clone()),
             darwin_technician: ProductDiscovery::Candidate(tech_cand_1.clone()),
+            commander: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -638,6 +657,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 let bytes = match cand.product {
                     SigningProduct::AgentStation => station_zip_1.clone(),
                     SigningProduct::DarwinTechnician => tech_zip_1.clone(),
+                    SigningProduct::Commander => unreachable!("no Commander in this test"),
                 };
                 let dir = dir.to_path_buf();
                 async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -667,6 +687,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
             agent_station: ProductDiscovery::Candidate(station_cand_changed),
             darwin_technician: ProductDiscovery::None,
+            commander: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -781,6 +802,7 @@ async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_th
         ],
         agent_station: ProductDiscovery::None,
         darwin_technician: ProductDiscovery::Candidate(cand),
+        commander: ProductDiscovery::None,
     };
 
     let outcome = reconcile(
@@ -794,7 +816,10 @@ async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_th
     )
     .await
     .unwrap();
-    assert!(matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert!(
+        matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
+        "expected WaitForMiniPresence while mini runs old agent, got {outcome:?}"
+    );
     assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
     let hub = hub_caller(&gateway).await.unwrap();
     let key = idempotency_key(SigningProduct::DarwinTechnician, COMMIT_2);
@@ -835,6 +860,7 @@ async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_th
         ],
         agent_station: ProductDiscovery::Candidate(station_cand),
         darwin_technician: inspection.darwin_technician.clone(),
+        commander: ProductDiscovery::None,
     };
     let outcome = reconcile(
         &gateway,
@@ -892,7 +918,10 @@ async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_th
     )
     .await
     .unwrap();
-    assert!(matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert!(
+        matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
+        "expected WaitForMiniPresence while mini runs old agent, got {outcome:?}"
+    );
     assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
 
     // 4. While mini holds the `Node` lock for `tool.update` (just like `fleet::update_macos`):
@@ -971,7 +1000,10 @@ async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_th
     )
     .await
     .unwrap();
-    assert!(matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert!(
+        matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
+        "expected WaitForMiniPresence while mini runs old agent, got {outcome:?}"
+    );
     assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
 
     // 5b. Wrong running binary digest despite matching safe descendant commit -> refused!
@@ -995,7 +1027,10 @@ async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_th
     )
     .await
     .unwrap();
-    assert!(matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert!(
+        matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
+        "expected WaitForMiniPresence while mini runs old agent, got {outcome:?}"
+    );
     assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
     assert!(
         idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &key)
@@ -1147,6 +1182,7 @@ async fn automation_gating_blocks_when_disabled_paused_unadopted_or_during_self_
             message: "artifact modified after verification".into(),
         }),
         darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
     };
     let gateway_ref = gateway.clone();
     let db_path_ref = db_path.clone();
@@ -1257,7 +1293,7 @@ fn rejects_prior_proof_bad_outer_zip_bad_manifest_and_non_ustar_or_non_0755_tech
     );
     let proof_file = write_downloaded_zip(dir.path(), &proof_zip);
     assert!(matches!(
-        extract_and_bind_artifact_zip(&proof_cand, proof_file.file.path()),
+        extract_and_bind_artifact_zip(&proof_cand, proof_file.file.path(), None),
         Err(SignError::PolicyViolation(_))
     ));
 
@@ -1307,7 +1343,7 @@ fn rejects_prior_proof_bad_outer_zip_bad_manifest_and_non_ustar_or_non_0755_tech
     );
     let tag_file = write_downloaded_zip(dir.path(), &tag_zip);
     assert!(matches!(
-        extract_and_bind_artifact_zip(&tag_cand, tag_file.file.path()),
+        extract_and_bind_artifact_zip(&tag_cand, tag_file.file.path(), None),
         Err(SignError::PolicyViolation(_))
     ));
 
@@ -1323,7 +1359,7 @@ fn rejects_prior_proof_bad_outer_zip_bad_manifest_and_non_ustar_or_non_0755_tech
     );
     let traversal_file = write_downloaded_zip(dir.path(), &traversal_zip);
     assert!(matches!(
-        extract_and_bind_artifact_zip(&traversal_cand, traversal_file.file.path()),
+        extract_and_bind_artifact_zip(&traversal_cand, traversal_file.file.path(), None),
         Err(SignError::ArchiveInvalid(_))
     ));
 
@@ -1342,7 +1378,7 @@ fn rejects_prior_proof_bad_outer_zip_bad_manifest_and_non_ustar_or_non_0755_tech
     );
     let symlink_file = write_downloaded_zip(dir.path(), &symlink_zip);
     assert!(matches!(
-        extract_and_bind_artifact_zip(&symlink_cand, symlink_file.file.path()),
+        extract_and_bind_artifact_zip(&symlink_cand, symlink_file.file.path(), None),
         Err(SignError::ArchiveInvalid(_))
     ));
 
@@ -1365,7 +1401,7 @@ fn rejects_prior_proof_bad_outer_zip_bad_manifest_and_non_ustar_or_non_0755_tech
         let file = write_downloaded_zip(dir.path(), &outer);
         assert!(
             matches!(
-                extract_and_bind_artifact_zip(&cand, file.file.path()),
+                extract_and_bind_artifact_zip(&cand, file.file.path(), None),
                 Err(SignError::ArchiveInvalid(_))
             ),
             "bad Darwin Technician tarball must fail closed"
@@ -1471,7 +1507,8 @@ async fn recovers_from_offline_login_and_locked_keychain_without_double_signing_
             bundle: app_order.bundle,
             bundle_id: app_order.expected_bundle_id,
             team_id: TRUSTED_TEAM_ID.into(),
-            signed_helpers: Vec::new(),
+            signed_helpers: app_order.helpers,
+            signed_cef_runtime: app_order.signed_cef_runtime,
             sha256: sha256_hex(SIGNED_STATION_ZIP),
             bytes: SIGNED_STATION_ZIP.len() as u64,
             output: OutputObjectRef {
@@ -1511,6 +1548,7 @@ async fn recovers_from_offline_login_and_locked_keychain_without_double_signing_
         main_commits: vec![COMMIT_1.into()],
         agent_station: ProductDiscovery::Candidate(cand),
         darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -1609,6 +1647,7 @@ async fn recovers_from_offline_login_and_locked_keychain_without_double_signing_
         main_commits: vec![COMMIT_1.into()],
         agent_station: ProductDiscovery::Candidate(changed_cand),
         darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -1681,6 +1720,7 @@ async fn recovers_from_offline_login_and_locked_keychain_without_double_signing_
         main_commits: vec![COMMIT_1.into()],
         agent_station: ProductDiscovery::Candidate(rebuilt_cand),
         darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
     };
     reconcile_with_policy(
         &gateway,
@@ -1790,6 +1830,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         main_commits: vec![COMMIT_1.into()],
         agent_station: ProductDiscovery::Candidate(cand_1),
         darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -1825,6 +1866,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         main_commits: vec![COMMIT_1.into()],
         agent_station: ProductDiscovery::Candidate(cand_1_rerun),
         darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -1865,6 +1907,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         main_commits: vec![COMMIT_2.into(), COMMIT_1.into()],
         agent_station: ProductDiscovery::Candidate(cand_2),
         darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
     };
     let outcome_0 = reconcile_with_policy(
         &gateway,
@@ -1959,6 +2002,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         main_commits: vec![COMMIT_1.into()],
         agent_station: ProductDiscovery::Candidate(cand.clone()),
         darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -2098,7 +2142,8 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
             bundle: app_order.bundle,
             bundle_id: app_order.expected_bundle_id,
             team_id: TRUSTED_TEAM_ID.into(),
-            signed_helpers: Vec::new(),
+            signed_helpers: app_order.helpers,
+            signed_cef_runtime: app_order.signed_cef_runtime,
             sha256: sha256_hex(SIGNED_STATION_ZIP),
             bytes: SIGNED_STATION_ZIP.len() as u64,
             output: OutputObjectRef {
@@ -2196,6 +2241,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         main_commits: vec![COMMIT_2.into(), COMMIT_1.into()],
         agent_station: ProductDiscovery::Candidate(cand_2.clone()),
         darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
     };
     let post_outcome = reconcile_with_policy(
         &gateway,
@@ -2241,4 +2287,1196 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
     .unwrap();
     assert_eq!(repeat_post, ReconcileOutcome::Idle);
     assert_eq!(mini_calls.load(Ordering::SeqCst), 2);
+}
+
+#[derive(Default)]
+struct CommanderBundleOpts {
+    omit_cef_bytes_key: bool,
+    different_cef_renderer: bool,
+    extra_macos_binary: bool,
+    include_code_signature: bool,
+}
+
+fn make_commander_inner_zip(
+    version: &str,
+    commit: &str,
+    cef_pin: Option<(&str, &str, u64)>,
+    opts: CommanderBundleOpts,
+) -> Vec<u8> {
+    let mut plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.nckrtl.conn</string>
+    <key>CFBundleExecutable</key>
+    <string>conn-app</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{version}</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>OrbitSourceCommit</key>
+    <string>{commit}</string>
+"#
+    );
+    if let Some((cef_ver, cef_sha, cef_bytes)) = cef_pin {
+        plist.push_str(&format!(
+            "    <key>OrbitCefVersion</key>\n    <string>{cef_ver}</string>\n"
+        ));
+        plist.push_str(&format!(
+            "    <key>OrbitCefArchiveSha256</key>\n    <string>{cef_sha}</string>\n"
+        ));
+        if !opts.omit_cef_bytes_key {
+            plist.push_str(&format!(
+                "    <key>OrbitCefArchiveBytes</key>\n    <integer>{cef_bytes}</integer>\n"
+            ));
+        }
+    }
+    plist.push_str("</dict>\n</plist>\n");
+    let plist_bytes = plist.into_bytes();
+
+    let helper_bin = b"\xcf\xfa\xed\xfe-cef-helper-macho".to_vec();
+    let renderer_bin = if opts.different_cef_renderer {
+        b"\xcf\xfa\xed\xfe-cef-renderer-DIFFERENT".to_vec()
+    } else {
+        helper_bin.clone()
+    };
+
+    let mut entries: Vec<(&str, Vec<u8>, Option<u32>)> = vec![
+        (
+            "Conn GPUI.app/Contents/Info.plist",
+            plist_bytes,
+            Some(0o100_644),
+        ),
+        (
+            "Conn GPUI.app/Contents/MacOS/conn-app",
+            b"\xcf\xfa\xed\xfe-conn-app-macho".to_vec(),
+            Some(0o100_755),
+        ),
+        (
+            "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+            b"\xcf\xfa\xed\xfe-browser-panel-macho".to_vec(),
+            Some(0o100_755),
+        ),
+        (
+            "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+            b"\xcf\xfa\xed\xfe-database-helper-macho".to_vec(),
+            Some(0o100_755),
+        ),
+        (
+            "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+            helper_bin,
+            Some(0o100_755),
+        ),
+        (
+            "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+            renderer_bin,
+            Some(0o100_755),
+        ),
+    ];
+    if opts.extra_macos_binary {
+        entries.push((
+            "Conn GPUI.app/Contents/MacOS/unexpected-helper",
+            b"\xcf\xfa\xed\xfe-unexpected".to_vec(),
+            Some(0o100_755),
+        ));
+    }
+    if opts.include_code_signature {
+        entries.push((
+            "Conn GPUI.app/Contents/_CodeSignature/CodeResources",
+            b"<plist/>".to_vec(),
+            Some(0o100_644),
+        ));
+    }
+
+    let borrowed: Vec<(&str, &[u8], Option<u32>)> = entries
+        .iter()
+        .map(|(name, data, mode)| (*name, data.as_slice(), *mode))
+        .collect();
+    make_outer_zip(&borrowed)
+}
+
+fn make_commander_outer_zip(version: &str, inner_zip_bytes: &[u8]) -> Vec<u8> {
+    let zip_name = format!("conn-gpui-{version}-macos-arm64-unsigned.zip");
+    make_outer_zip(&[(&zip_name, inner_zip_bytes, Some(0o100_644))])
+}
+
+struct SeedCefOpts<'a> {
+    archive_sha256: &'a str,
+    archive_bytes: u64,
+    receipt_team_id: &'a str,
+    receipt_upstream_sha256: &'a str,
+    retained: bool,
+    meta_sha256_override: Option<&'a str>,
+    meta_bytes_override: Option<u64>,
+    slot_attempt: u32,
+}
+
+impl<'a> SeedCefOpts<'a> {
+    fn valid(archive_sha256: &'a str, archive_bytes: u64) -> Self {
+        Self {
+            archive_sha256,
+            archive_bytes,
+            receipt_team_id: TRUSTED_TEAM_ID,
+            receipt_upstream_sha256: CEF_UPSTREAM_SHA256,
+            retained: true,
+            meta_sha256_override: None,
+            meta_bytes_override: None,
+            slot_attempt: 0,
+        }
+    }
+}
+
+async fn seed_published_cef_runtime(
+    gateway: &AppState,
+    db_path: &Path,
+    opts: SeedCefOpts<'_>,
+) -> Uuid {
+    let policy = chromium::compiled_policy();
+    let hub = hub_caller(gateway).await.expect("hub caller");
+    let op_id = Uuid::new_v4();
+    let now = Utc::now();
+    let slot_key = chromium::slot_idempotency_key(&policy, opts.slot_attempt);
+
+    let receipt = ChromiumSignReceipt {
+        chromium: ApprovedChromium::CefFrameworkArm64,
+        cef_version: CEF_VERSION.into(),
+        platform: CEF_PLATFORM.into(),
+        package_root_name: CEF_PACKAGE_ROOT_NAME.into(),
+        framework_name: CEF_FRAMEWORK_NAME.into(),
+        identifier: CEF_FRAMEWORK_IDENTIFIER.into(),
+        team_id: opts.receipt_team_id.into(),
+        signed_identifiers: vec![CEF_FRAMEWORK_IDENTIFIER.into()],
+        upstream_sha256: Sha256Hex::parse(opts.receipt_upstream_sha256).expect("upstream sha"),
+        sha256: Sha256Hex::parse(opts.archive_sha256).expect("archive sha"),
+        bytes: opts.archive_bytes,
+        output: OutputObjectRef {
+            bucket: object::out_bucket("orbit", SIGNING_HOST),
+            object: orbit_proto::macos_signing::ObjectKey::parse("chromium-test-out-zip")
+                .expect("object key"),
+        },
+    };
+
+    let chromium_policy_id = orbit_gateway_core::macos_signing::ChromiumTarget::CefFrameworkArm64
+        .policy()
+        .id;
+    let op = db::Operation {
+        id: op_id,
+        node: SIGNING_HOST.into(),
+        kind: action::MACOS_APP_SIGN.into(),
+        input: json!({
+            "policy": chromium_policy_id,
+            "chromium": ApprovedChromium::CefFrameworkArm64,
+            "cef_version": CEF_VERSION,
+            "platform": CEF_PLATFORM,
+            "package_root_name": CEF_PACKAGE_ROOT_NAME,
+            "framework_name": CEF_FRAMEWORK_NAME,
+            "identifier": CEF_FRAMEWORK_IDENTIFIER,
+            "team_id": TRUSTED_TEAM_ID,
+            "repository": APPROVED_REPOSITORY,
+            "source_commit": COMMIT_1,
+            "retained": opts.retained,
+            "input": {
+                "object": "macos-signing/in/chromium-test.tar.bz2",
+                "sha256": CEF_UPSTREAM_SHA256,
+                "bytes": CEF_UPSTREAM_BYTES,
+            },
+            "output_object": "chromium-test-out-zip",
+        }),
+        status: Status::Succeeded,
+        result: Some(json!({
+            "policy": chromium_policy_id,
+            "retained": opts.retained,
+            "retained_artifact": "signed.zip",
+            "receipt": receipt,
+        })),
+        error: None,
+        error_code: None,
+        created_at: now,
+        finished_at: Some(now),
+    };
+    db::insert_operation(&op)
+        .await
+        .expect("insert chromium operation");
+    db::finish_operation(&op)
+        .await
+        .expect("finish chromium operation");
+
+    idb::store(
+        &idb::NewRecord {
+            caller: &hub.idempotency_scope,
+            scope: action::MACOS_APP_SIGN,
+            key: &slot_key,
+            fingerprint: "test-chromium-fingerprint",
+            secret_verifier: None,
+            operation_id: op_id,
+        },
+        now,
+    )
+    .await
+    .expect("store chromium idempotency record");
+
+    let meta_sha = opts.meta_sha256_override.unwrap_or(opts.archive_sha256);
+    let meta_bytes = opts.meta_bytes_override.unwrap_or(opts.archive_bytes);
+    let pin_key = policy.idempotency_key();
+    activities::insert(&activities::NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: chromium::AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: "/api/v1/gateway/release-automation".into(),
+        status: "succeeded",
+        http_status: Some(200),
+        error_code: None,
+        message: Some("signed and verified published Chromium runtime".into()),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_signing".into()),
+        target_id: Some(pin_key.clone()),
+        operation_id: Some(op_id.to_string()),
+        duration_ms: 0,
+        properties: json!({
+            "outcome": "published",
+            "idempotency_key": slot_key,
+            "cef_version": CEF_VERSION,
+            "platform": CEF_PLATFORM,
+            "release_tag": CEF_RELEASE_TAG,
+            "asset_name": CEF_ASSET_NAME,
+            "public_url": policy.public_download_url(),
+            "signed_sha256": meta_sha,
+            "signed_bytes": meta_bytes,
+            "source_commit": COMMIT_1,
+        }),
+        created_at: now,
+    })
+    .await
+    .expect("record chromium published activity");
+
+    let root = retention_storage_root(db_path).expect("retention root");
+    ensure_protected_private_dir(&root).expect("ensure private retention root");
+    let meta_path = chromium::metadata_path(db_path, &policy).expect("metadata path");
+    let meta_doc = chromium::VerifiedChromiumMetadata {
+        schema: 1,
+        cef_version: CEF_VERSION.into(),
+        platform: CEF_PLATFORM.into(),
+        pin_key,
+        upstream_sha256: CEF_UPSTREAM_SHA256.into(),
+        upstream_bytes: CEF_UPSTREAM_BYTES,
+        release_tag: CEF_RELEASE_TAG.into(),
+        asset_name: CEF_ASSET_NAME.into(),
+        public_url: policy.public_download_url(),
+        signed_sha256: meta_sha.into(),
+        signed_bytes: meta_bytes,
+        operation_id: op_id,
+        source_commit: COMMIT_1.into(),
+        verified_at: now,
+    };
+    let json_bytes = serde_json::to_vec_pretty(&meta_doc).expect("serialize metadata");
+    fs::write(&meta_path, &json_bytes).expect("write chromium metadata");
+    fs::set_permissions(&meta_path, Permissions::from_mode(0o600)).expect("chmod 0600");
+    op_id
+}
+
+#[tokio::test]
+async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed_bytes_or_cef_binding()
+ {
+    let (_dir, db_path) = private_test_db_dir();
+    let app_key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let mini_calls = Arc::new(AtomicUsize::new(0));
+    let signed_tarball = Arc::new(make_ustar_tarball(
+        "orbit-agent",
+        0o755,
+        b"signed-orbit-agent-macho",
+        false,
+        false,
+    ));
+    let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
+
+    let inner_zip_1 = make_commander_inner_zip(
+        "0.9.0",
+        COMMIT_1,
+        Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+        CommanderBundleOpts::default(),
+    );
+    let outer_zip_1 = make_commander_outer_zip("0.9.0", &inner_zip_1);
+    let cmd_cand_1 = verified_candidate(
+        SigningProduct::Commander,
+        COMMIT_1,
+        8001,
+        1,
+        9801,
+        &outer_zip_1,
+    );
+
+    let app1 = crate::app::testing_on(&db_path, &app_key, Arc::clone(&agent));
+    let (cmd_op_id, cmd_retained_path) = app1
+        .scope(async || {
+            crate::app::migrate().await.expect("migrate");
+            record_serving().await;
+            let gateway = state(&app1).await;
+            register_mini(
+                &gateway,
+                true,
+                Some(COMMIT_1),
+                Some(BINARY_DIGEST_1),
+                Some(COMMIT_1),
+                Some(BINARY_DIGEST_1),
+            )
+            .await;
+            seed_published_cef_runtime(
+                &gateway,
+                &db_path,
+                SeedCefOpts::valid(CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1),
+            )
+            .await;
+
+            let inspection = SigningInspection {
+                branch_head: COMMIT_1.into(),
+                main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
+                agent_station: ProductDiscovery::None,
+                darwin_technician: ProductDiscovery::None,
+                commander: ProductDiscovery::Candidate(cmd_cand_1.clone()),
+            };
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let downloads_cb = Arc::clone(&downloads);
+            let outcome = reconcile_products(
+                &gateway,
+                &db_path,
+                Some(COMMIT_1),
+                &inspection,
+                &[SigningProduct::Commander],
+                fast_timeouts(),
+                || async { Ok(true) },
+                |cand, dir| {
+                    assert_eq!(cand.product, SigningProduct::Commander);
+                    downloads_cb.fetch_add(1, Ordering::SeqCst);
+                    let bytes = outer_zip_1.clone();
+                    let dir = dir.to_path_buf();
+                    async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+                },
+            )
+            .await
+            .expect("commander first reconcile");
+            assert_eq!(outcome, ReconcileOutcome::Idle);
+            assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(downloads.load(Ordering::SeqCst), 1);
+
+            let hub = hub_caller(&gateway).await.unwrap();
+            let cmd_key = idempotency_key(SigningProduct::Commander, COMMIT_1);
+            assert_eq!(cmd_key, format!("auto:commander:{COMMIT_1}"));
+            let cmd_rec = idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &cmd_key)
+                .await
+                .unwrap()
+                .expect("commander key stored");
+
+            let retained_root = retention_storage_root(&db_path).unwrap();
+            let cmd_dir = retained_root.join(cmd_rec.operation_id.to_string());
+            assert_eq!(
+                fs::read(cmd_dir.join("signed.zip")).unwrap(),
+                SIGNED_COMMANDER_ZIP
+            );
+            assert_eq!(fs::metadata(&cmd_dir).unwrap().mode() & 0o7777, 0o700);
+            assert_eq!(
+                fs::metadata(cmd_dir.join("signed.zip")).unwrap().mode() & 0o7777,
+                0o600
+            );
+
+            // Watermark advances ONLY for Commander, leaving Station and Technician independent.
+            let watermarks = settled_watermarks(&gateway).await.unwrap();
+            assert_eq!(watermarks.agent_station, None);
+            assert_eq!(watermarks.darwin_technician, None);
+            let wm = watermarks.commander.expect("commander watermark set");
+            assert_eq!(wm.source_commit, COMMIT_1);
+            assert_eq!(wm.run_id, 8001);
+            assert_eq!(wm.run_attempt, 1);
+
+            // Steady-state tick skips download and never calls mini.
+            reconcile_products(
+                &gateway,
+                &db_path,
+                Some(COMMIT_1),
+                &inspection,
+                &[SigningProduct::Commander],
+                fast_timeouts(),
+                || async { Ok(true) },
+                |_, _| async { panic!("commander steady-state must not re-download") },
+            )
+            .await
+            .expect("commander steady-state");
+            assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+            // Rebuilt identical unsigned bytes in a new CI run/attempt/artifact ID replays
+            // without touching mini!
+            let outer_zip_rebuilt = make_commander_outer_zip("0.9.0", &inner_zip_1);
+            let cmd_cand_rebuilt = verified_candidate(
+                SigningProduct::Commander,
+                COMMIT_1,
+                8002,
+                2,
+                9802,
+                &outer_zip_rebuilt,
+            );
+            let rebuilt_inspection = SigningInspection {
+                branch_head: COMMIT_1.into(),
+                main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
+                agent_station: ProductDiscovery::None,
+                darwin_technician: ProductDiscovery::None,
+                commander: ProductDiscovery::Candidate(cmd_cand_rebuilt),
+            };
+            reconcile_products(
+                &gateway,
+                &db_path,
+                Some(COMMIT_1),
+                &rebuilt_inspection,
+                &[SigningProduct::Commander],
+                fast_timeouts(),
+                || async { Ok(true) },
+                |_, dir| {
+                    let bytes = outer_zip_rebuilt.clone();
+                    let dir = dir.to_path_buf();
+                    async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+                },
+            )
+            .await
+            .expect("commander rebuilt replay");
+            assert_eq!(
+                mini_calls.load(Ordering::SeqCst),
+                1,
+                "commander rebuilt same-bytes must replay without re-signing"
+            );
+
+            // Simulate lost reply before audit row persisted, then restart Gateway below.
+            db::sql("DELETE FROM activities WHERE command = ?1")
+                .unwrap()
+                .bind(AUDIT_COMMAND)
+                .update()
+                .await
+                .unwrap();
+
+            (cmd_rec.operation_id, cmd_dir.join("signed.zip"))
+        })
+        .await;
+    drop(app1);
+
+    let app2 = crate::app::testing_on(&db_path, &app_key, Arc::clone(&agent));
+    app2.scope(async || {
+        let gateway = state(&app2).await;
+        let mut beat = crate::presence::test_beat(SIGNING_HOST);
+        beat.version = "0.1.0".into();
+        beat.seal_key = agent.seal_key(SIGNING_HOST);
+        beat.runtime_version = Some(COMMIT_1.into());
+        beat.sha256 = Some(BINARY_DIGEST_1.into());
+        gateway.presence.test_put(beat, Utc::now());
+
+        // 1. Restart replay on lost reply never calls mini.
+        let restart_inspection = SigningInspection {
+            branch_head: COMMIT_1.into(),
+            main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
+            agent_station: ProductDiscovery::None,
+            darwin_technician: ProductDiscovery::None,
+            commander: ProductDiscovery::Candidate(cmd_cand_1.clone()),
+        };
+        reconcile_products(
+            &gateway,
+            &db_path,
+            Some(COMMIT_1),
+            &restart_inspection,
+            &[SigningProduct::Commander],
+            fast_timeouts(),
+            || async { Ok(true) },
+            |_, dir| {
+                let bytes = outer_zip_1.clone();
+                let dir = dir.to_path_buf();
+                async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+            },
+        )
+        .await
+        .expect("commander restart replay");
+        assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Changed unsigned bytes (different version string) for SAME `(Commander, COMMIT_1)` ->
+        //    refused with `operation.idempotency_conflict`, never calls mini, keeps retained bytes.
+        let inner_zip_changed = make_commander_inner_zip(
+            "0.9.1",
+            COMMIT_1,
+            Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+            CommanderBundleOpts::default(),
+        );
+        let outer_zip_changed = make_commander_outer_zip("0.9.1", &inner_zip_changed);
+        let cmd_cand_changed = verified_candidate(
+            SigningProduct::Commander,
+            COMMIT_1,
+            8003,
+            1,
+            9803,
+            &outer_zip_changed,
+        );
+        let conflict_inspection = SigningInspection {
+            branch_head: COMMIT_1.into(),
+            main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
+            agent_station: ProductDiscovery::None,
+            darwin_technician: ProductDiscovery::None,
+            commander: ProductDiscovery::Candidate(cmd_cand_changed),
+        };
+        reconcile_products(
+            &gateway,
+            &db_path,
+            Some(COMMIT_1),
+            &conflict_inspection,
+            &[SigningProduct::Commander],
+            fast_timeouts(),
+            || async { Ok(true) },
+            |_, dir| {
+                let bytes = outer_zip_changed.clone();
+                let dir = dir.to_path_buf();
+                async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+            },
+        )
+        .await
+        .expect("commander changed-bytes conflict");
+        assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&cmd_retained_path).unwrap(), SIGNED_COMMANDER_ZIP);
+
+        let rows = activities::list(
+            &activities::Filter {
+                command: Some(AUDIT_COMMAND),
+                ..Default::default()
+            },
+            20,
+        )
+        .await
+        .unwrap();
+        assert!(rows.iter().any(|r| {
+            r.properties["product"] == "commander"
+                && r.properties["outcome"] == "conflict"
+                && r.properties["run_id"] == 8003
+                && r.error_code.as_deref() == Some("operation.idempotency_conflict")
+        }));
+
+        // 3. Verify `operation_matches_bound_input` ALSO detects a changed `signed_cef_runtime`
+        //    on the same `(Commander, COMMIT_1)` operation!
+        let op = db::get_operation(cmd_op_id).await.unwrap().unwrap();
+        let diff_cef = SignedCefRuntimeBinding::for_pinned(
+            Sha256Hex::parse(CEF_ARCHIVE_SHA256_2).unwrap(),
+            CEF_ARCHIVE_BYTES_2,
+        )
+        .unwrap();
+        let diff_release = orbit_gateway_core::macos_signing::ApprovedRelease::new_commander(
+            APPROVED_REPOSITORY,
+            "0.9.0",
+            COMMIT_1,
+            sha256_hex(&inner_zip_1),
+            diff_cef,
+        )
+        .unwrap();
+        let diff_bound = BoundSigningInput {
+            artifact: ApprovedArtifact::App(diff_release),
+            input_sha256: sha256_hex(&inner_zip_1),
+            input_bytes: inner_zip_1.len() as u64,
+            payload_bytes: inner_zip_1.clone(),
+        };
+        assert!(
+            !operation_matches_bound_input(&op, &diff_bound),
+            "operation_matches_bound_input must reject a different signed_cef_runtime binding"
+        );
+    })
+    .await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_never_calls_mini_and_never_blocks_station_or_technician(
+    app: Application,
+) {
+    record_serving().await;
+    let (_dir, db_path) = private_test_db_dir();
+    let mini_calls = Arc::new(AtomicUsize::new(0));
+    let unsigned_tarball = make_ustar_tarball(
+        "orbit-agent",
+        0o755,
+        b"unsigned-orbit-agent-macho",
+        false,
+        false,
+    );
+    let signed_tarball = Arc::new(make_ustar_tarball(
+        "orbit-agent",
+        0o755,
+        b"signed-orbit-agent-macho",
+        false,
+        false,
+    ));
+    let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
+
+    let mut gateway = (*state(&app).await).clone();
+    gateway.bus = Arc::new(
+        Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(Arc::clone(&agent)),
+    );
+    register_mini(
+        &gateway,
+        true,
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
+    )
+    .await;
+
+    let station_zip = make_station_outer_zip("0.9.0", COMMIT_1, 8101, 1, UNSIGNED_STATION_ZIP);
+    let tech_zip = make_technician_outer_zip(COMMIT_1, &unsigned_tarball);
+    let cmd_inner = make_commander_inner_zip(
+        "0.9.0",
+        COMMIT_1,
+        Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+        CommanderBundleOpts::default(),
+    );
+    let cmd_outer = make_commander_outer_zip("0.9.0", &cmd_inner);
+
+    let inspection = SigningInspection {
+        branch_head: COMMIT_1.into(),
+        main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
+        agent_station: ProductDiscovery::Candidate(verified_candidate(
+            SigningProduct::AgentStation,
+            COMMIT_1,
+            8101,
+            1,
+            9811,
+            &station_zip,
+        )),
+        darwin_technician: ProductDiscovery::Candidate(verified_candidate(
+            SigningProduct::DarwinTechnician,
+            COMMIT_1,
+            8101,
+            1,
+            9812,
+            &tech_zip,
+        )),
+        commander: ProductDiscovery::Candidate(verified_candidate(
+            SigningProduct::Commander,
+            COMMIT_1,
+            8101,
+            1,
+            9813,
+            &cmd_outer,
+        )),
+    };
+
+    // 1. No published Chromium record yet:
+    //    - Station and Technician sign cleanly!
+    //    - Commander defers cleanly with ZERO downloads, ZERO mini calls, ZERO keys spent!
+    let outcome = reconcile(
+        &gateway,
+        &db_path,
+        Some(COMMIT_1),
+        &inspection,
+        fast_timeouts(),
+        || async { Ok(true) },
+        |cand, dir| {
+            assert_ne!(
+                cand.product,
+                SigningProduct::Commander,
+                "Commander must NOT download when published Chromium runtime is absent"
+            );
+            let bytes = match cand.product {
+                SigningProduct::AgentStation => station_zip.clone(),
+                SigningProduct::DarwinTechnician => tech_zip.clone(),
+                SigningProduct::Commander => unreachable!(),
+            };
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .expect("reconcile with missing CEF runtime");
+    assert_eq!(outcome, ReconcileOutcome::Idle);
+    assert_eq!(
+        mini_calls.load(Ordering::SeqCst),
+        2,
+        "Station and Technician both signed cleanly while Commander deferred"
+    );
+
+    let hub = hub_caller(&gateway).await.unwrap();
+    let cmd_key = idempotency_key(SigningProduct::Commander, COMMIT_1);
+    assert!(
+        idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &cmd_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "Commander must NOT spend its idempotency key when CEF runtime is absent"
+    );
+    let wms = settled_watermarks(&gateway).await.unwrap();
+    assert!(wms.agent_station.is_some());
+    assert!(wms.darwin_technician.is_some());
+    assert_eq!(wms.commander, None);
+
+    // 2. Corrupt/tampered Chromium records fail closed on Commander without downloading or calling mini:
+    //    (a) Wrong team_id in ChromiumSignReceipt
+    //    (b) Non-retained Chromium Operation (`retained: false`)
+    //    (c) Mismatched `signed_sha256` between private metadata and Chromium Operation receipt
+    //    (d) Wrong `upstream_sha256` in ChromiumSignReceipt
+    let corrupt_cases = [
+        SeedCefOpts {
+            receipt_team_id: "BADTEAM999",
+            ..SeedCefOpts::valid(CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)
+        },
+        SeedCefOpts {
+            retained: false,
+            slot_attempt: 1,
+            ..SeedCefOpts::valid(CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)
+        },
+        SeedCefOpts {
+            meta_sha256_override: Some(CEF_ARCHIVE_SHA256_2),
+            slot_attempt: 2,
+            ..SeedCefOpts::valid(CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)
+        },
+        SeedCefOpts {
+            receipt_upstream_sha256: CEF_ARCHIVE_SHA256_2,
+            slot_attempt: 3,
+            ..SeedCefOpts::valid(CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)
+        },
+    ];
+    for (idx, opts) in corrupt_cases.into_iter().enumerate() {
+        // Clear prior activities so each corrupt case records fresh evidence cleanly.
+        db::sql("DELETE FROM activities WHERE command IN (?1, ?2)")
+            .unwrap()
+            .bind(AUDIT_COMMAND)
+            .bind(chromium::AUDIT_COMMAND)
+            .update()
+            .await
+            .unwrap();
+        seed_published_cef_runtime(&gateway, &db_path, opts).await;
+
+        let cmd_only = SigningInspection {
+            branch_head: COMMIT_1.into(),
+            main_commits: vec![COMMIT_1.into()],
+            agent_station: ProductDiscovery::None,
+            darwin_technician: ProductDiscovery::None,
+            commander: inspection.commander.clone(),
+        };
+        let res = reconcile_products(
+            &gateway,
+            &db_path,
+            Some(COMMIT_1),
+            &cmd_only,
+            &[SigningProduct::Commander],
+            fast_timeouts(),
+            || async { Ok(true) },
+            |_, _| async {
+                panic!("corrupt Chromium runtime case {idx} must fail closed before downloading")
+            },
+        )
+        .await
+        .expect("corrupt CEF runtime reconcile");
+        assert_eq!(res, ReconcileOutcome::Idle);
+        assert_eq!(
+            mini_calls.load(Ordering::SeqCst),
+            2,
+            "corrupt Chromium runtime case {idx} must never call mini"
+        );
+        let rows = activities::list(
+            &activities::Filter {
+                command: Some(AUDIT_COMMAND),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.properties["product"] == "commander"
+                    && r.properties["outcome"] == "failed"),
+            "corrupt Chromium runtime case {idx} must record truthful failed audit: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers_extra_binary_and_existing_signature()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let expected_cef = SignedCefRuntimeBinding::for_pinned(
+        Sha256Hex::parse(CEF_ARCHIVE_SHA256_1).unwrap(),
+        CEF_ARCHIVE_BYTES_1,
+    )
+    .unwrap();
+
+    // 1. Valid pinned Commander bundle binds cleanly with exact SignedCefRuntimeBinding!
+    let valid_inner = make_commander_inner_zip(
+        "0.9.0",
+        COMMIT_1,
+        Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+        CommanderBundleOpts::default(),
+    );
+    let valid_outer = make_commander_outer_zip("0.9.0", &valid_inner);
+    let valid_cand = verified_candidate(
+        SigningProduct::Commander,
+        COMMIT_1,
+        8201,
+        1,
+        9821,
+        &valid_outer,
+    );
+    let valid_file = write_downloaded_zip(dir.path(), &valid_outer);
+    let bound =
+        extract_and_bind_artifact_zip(&valid_cand, valid_file.file.path(), Some(&expected_cef))
+            .expect("valid pinned Commander must bind cleanly");
+    assert_eq!(bound.artifact.signed_cef_runtime(), Some(&expected_cef));
+
+    // 2. Calling without `expected_cef` (`None`) fails closed.
+    assert!(matches!(
+        extract_and_bind_artifact_zip(&valid_cand, valid_file.file.path(), None),
+        Err(SignError::PolicyViolation(_))
+    ));
+
+    // 3. Negative bundle cases that MUST fail closed with PolicyViolation:
+    let bad_bundles: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "unpinned-bootstrap (missing OrbitCef* keys)",
+            make_commander_inner_zip("0.9.0", COMMIT_1, None, CommanderBundleOpts::default()),
+        ),
+        (
+            "partial OrbitCef* keys (missing OrbitCefArchiveBytes)",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    omit_cef_bytes_key: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "mismatched OrbitCefVersion",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((
+                    "999.0.0+g0000000+chromium-999.0.0.0",
+                    CEF_ARCHIVE_SHA256_1,
+                    CEF_ARCHIVE_BYTES_1,
+                )),
+                CommanderBundleOpts::default(),
+            ),
+        ),
+        (
+            "mismatched OrbitCefArchiveSha256",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_2, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts::default(),
+            ),
+        ),
+        (
+            "mismatched OrbitCefArchiveBytes",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_2)),
+                CommanderBundleOpts::default(),
+            ),
+        ),
+        (
+            "non-identical conn-cef-helper and conn-cef-renderer",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    different_cef_renderer: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "unexpected extra binary under Contents/MacOS/",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    extra_macos_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "pre-existing _CodeSignature",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    include_code_signature: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+    ];
+
+    for (label, inner) in bad_bundles {
+        let outer = make_commander_outer_zip("0.9.0", &inner);
+        let cand = verified_candidate(SigningProduct::Commander, COMMIT_1, 8202, 1, 9822, &outer);
+        let file = write_downloaded_zip(dir.path(), &outer);
+        let res = extract_and_bind_artifact_zip(&cand, file.file.path(), Some(&expected_cef));
+        assert!(
+            matches!(res, Err(SignError::PolicyViolation(_))),
+            "expected PolicyViolation for {label}, got {res:?}"
+        );
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_mini_ready_and_recover_session_unavailable(
+    app: Application,
+) {
+    record_serving().await;
+    let (_dir, db_path) = private_test_db_dir();
+    let mini_calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&mini_calls);
+    let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
+    let slot_cb = Arc::clone(&slot);
+
+    // Agent signs Station normally, fails Commander attempt 1 with `session_unavailable`,
+    // then signs Commander attempt 2 (`:r1`) cleanly!
+    let agent = Agent::new_with_node(move |node, kind, params| {
+        assert_eq!(node, SIGNING_HOST);
+        assert_eq!(kind, action::MACOS_APP_SIGN);
+        let call_num = calls_cb.fetch_add(1, Ordering::SeqCst);
+        let order: SignOrder = serde_json::from_value(params.clone()).expect("valid SignOrder");
+        order.validate().expect("order validates");
+        let SignOrder::App(app_order) = order else {
+            panic!("expected AppSignOrder");
+        };
+        if app_order.bundle == ApprovedBundle::ConnGpui && call_num == 1 {
+            return Err(orbit_proto::ActionError::coded(
+                error_code::SESSION_UNAVAILABLE,
+                "primary_user console logged out on mini",
+            ));
+        }
+        let signed_bytes = match app_order.bundle {
+            ApprovedBundle::Station => SIGNED_STATION_ZIP,
+            ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
+        };
+        let agent = slot_cb
+            .lock()
+            .expect("agent slot")
+            .clone()
+            .expect("agent installed");
+        let out_bucket = object::out_bucket("orbit", node);
+        agent.put_object(
+            &out_bucket,
+            app_order.output_object.as_str(),
+            signed_bytes.to_vec(),
+        );
+        let receipt = AppSignReceipt {
+            bundle: app_order.bundle,
+            bundle_id: app_order.expected_bundle_id,
+            team_id: TRUSTED_TEAM_ID.into(),
+            signed_helpers: app_order.helpers,
+            signed_cef_runtime: app_order.signed_cef_runtime,
+            sha256: sha256_hex(signed_bytes),
+            bytes: signed_bytes.len() as u64,
+            output: OutputObjectRef {
+                bucket: out_bucket,
+                object: app_order.output_object,
+            },
+        };
+        Ok(serde_json::to_value(receipt).expect("serialize app receipt"))
+    });
+    *slot.lock().expect("agent slot") = Some(Arc::clone(&agent));
+
+    let mut gateway = (*state(&app).await).clone();
+    gateway.bus = Arc::new(
+        Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(Arc::clone(&agent)),
+    );
+    // Mini online reporting only `version = "0.1.0"` and `runtime_version = None` (old agent!).
+    register_mini(
+        &gateway,
+        true,
+        None,
+        None,
+        Some(OLD_AGENT),
+        Some(BINARY_DIGEST_1),
+    )
+    .await;
+    seed_published_cef_runtime(
+        &gateway,
+        &db_path,
+        SeedCefOpts::valid(CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1),
+    )
+    .await;
+
+    let station_zip = make_station_outer_zip("0.9.1", COMMIT_2, 8301, 1, UNSIGNED_STATION_ZIP);
+    let cmd_inner = make_commander_inner_zip(
+        "0.9.1",
+        COMMIT_2,
+        Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+        CommanderBundleOpts::default(),
+    );
+    let cmd_outer = make_commander_outer_zip("0.9.1", &cmd_inner);
+    let inspection = SigningInspection {
+        branch_head: COMMIT_3.into(),
+        main_commits: vec![
+            COMMIT_3.into(),
+            COMMIT_2.into(),
+            COMMIT_1.into(),
+            OLD_AGENT.into(),
+        ],
+        agent_station: ProductDiscovery::Candidate(verified_candidate(
+            SigningProduct::AgentStation,
+            COMMIT_2,
+            8301,
+            1,
+            9831,
+            &station_zip,
+        )),
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::Candidate(verified_candidate(
+            SigningProduct::Commander,
+            COMMIT_2,
+            8301,
+            1,
+            9832,
+            &cmd_outer,
+        )),
+    };
+
+    const ZERO_SCHEDULE: &[Duration] = &[Duration::from_secs(0)];
+    let policy = RecoveryPolicy {
+        max_recovery_attempts: 3,
+        schedule: ZERO_SCHEDULE,
+        cap: Duration::from_secs(0),
+    };
+
+    // 1. Old mini (`version = "0.1.0"`, `runtime_version = None`):
+    //    - Station signs cleanly (`call_num == 0`).
+    //    - Commander defers (`WaitForMiniPresence`), zero Commander downloads, zero Commander keys spent!
+    let outcome = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        Some(COMMIT_2),
+        &inspection,
+        fast_timeouts(),
+        policy,
+        || async { Ok(true) },
+        |cand, dir| {
+            assert_eq!(
+                cand.product,
+                SigningProduct::AgentStation,
+                "Commander must not download while mini runs old agent"
+            );
+            let bytes = station_zip.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
+        "expected WaitForMiniPresence while mini runs old agent, got {outcome:?}"
+    );
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    let hub = hub_caller(&gateway).await.unwrap();
+    let cmd_key = idempotency_key(SigningProduct::Commander, COMMIT_2);
+    assert!(
+        idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &cmd_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "Commander primary key must NOT be spent while mini is unready"
+    );
+
+    // 2. Update mini to safe descendant `COMMIT_3` with confirmed digest `BINARY_DIGEST_2`.
+    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+        .await
+        .unwrap()
+        .unwrap();
+    let release = tools::Release {
+        url: format!(
+            "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_3}/download?platform=darwin-arm64"
+        ),
+        sha256: "b".repeat(64),
+        source: "orbit-agent".into(),
+        unit: None,
+    };
+    tools::set_intent(
+        tool.id,
+        Some(COMMIT_3),
+        None,
+        Some(&release),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_installed(tool.id, Some(COMMIT_3), Some(BINARY_DIGEST_2), Utc::now())
+        .await
+        .unwrap();
+    let mut beat = crate::presence::test_beat(SIGNING_HOST);
+    beat.version = "0.1.0".into();
+    beat.seal_key = agent.seal_key(SIGNING_HOST);
+    beat.runtime_version = Some(COMMIT_3.into());
+    beat.sha256 = Some(BINARY_DIGEST_2.into());
+    gateway.presence.test_put(beat, Utc::now());
+
+    // 3. First Commander attempt hits `session_unavailable` -> RetryAfter!
+    let outcome_1 = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        Some(COMMIT_2),
+        &inspection,
+        fast_timeouts(),
+        policy,
+        || async { Ok(true) },
+        |cand, dir| {
+            assert_eq!(cand.product, SigningProduct::Commander);
+            let bytes = cmd_outer.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome_1, ReconcileOutcome::RetryAfter { .. }));
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 2);
+
+    // 4. Recovery slot `:r1` signs Commander cleanly and advances Commander watermark!
+    let outcome_2 = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        Some(COMMIT_2),
+        &inspection,
+        fast_timeouts(),
+        policy,
+        || async { Ok(true) },
+        |cand, dir| {
+            assert_eq!(cand.product, SigningProduct::Commander);
+            let bytes = cmd_outer.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome_2, ReconcileOutcome::Idle);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 3);
+
+    let r1_key = slot_idempotency_key(SigningProduct::Commander, COMMIT_2, 1);
+    assert!(
+        idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &r1_key)
+            .await
+            .unwrap()
+            .is_some(),
+        "Commander recovery slot :r1 must be stored after succeeding"
+    );
+    let wms = settled_watermarks(&gateway).await.unwrap();
+    assert_eq!(wms.agent_station.unwrap().source_commit, COMMIT_2);
+    assert_eq!(wms.darwin_technician, None);
+    assert_eq!(wms.commander.unwrap().source_commit, COMMIT_2);
 }

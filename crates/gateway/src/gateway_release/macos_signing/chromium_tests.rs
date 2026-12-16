@@ -833,6 +833,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
                     bundle_id: app_order.expected_bundle_id,
                     team_id: TRUSTED_TEAM_ID.into(),
                     signed_helpers: Vec::new(),
+                    signed_cef_runtime: app_order.signed_cef_runtime,
                     sha256: sha256_hex(signed),
                     bytes: signed.len() as u64,
                     output: OutputObjectRef {
@@ -978,6 +979,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
         main_commits: vec![NEWER_COMMIT.into(), PIN_COMMIT.into()],
         agent_station: crate::github::release::ProductDiscovery::Candidate(station_cand),
         darwin_technician: crate::github::release::ProductDiscovery::None,
+        commander: crate::github::release::ProductDiscovery::None,
     };
     let station_outcome = super::super::auto::reconcile(
         &gateway,

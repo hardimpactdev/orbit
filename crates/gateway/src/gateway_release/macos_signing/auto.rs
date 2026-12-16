@@ -19,7 +19,7 @@
 //!   verified before dispatching so a one-use signing key is never spent against an older
 //!   Technician binary on first wake.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::Read as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
@@ -38,12 +38,15 @@ use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::macos_signing::{
     APPROVED_REPOSITORY, ApprovedArtifact, ApprovedBinaryRelease, ApprovedRelease, BinaryTarget,
     ReleaseTarget, RetainedOutcome, RetainedSignedArtifact, SignArtifactRequest, SignError,
-    SigningTimeouts, error_code, hub_caller, sign_artifact_retained_with_timeouts,
+    SignedCefRuntimeBinding, SigningTimeouts, error_code, hub_caller,
+    sign_artifact_retained_with_timeouts,
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
-    MAX_BINARY_EXTRACTED_BYTES, ORBIT_AGENT_BINARY_NAME, SIGNING_HOST, Sha256Hex,
-    is_valid_release_version, is_valid_source_commit,
+    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES, ORBIT_AGENT_BINARY_NAME,
+    ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY, ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY,
+    ORBIT_CEF_VERSION_PLIST_KEY, SIGNING_HOST, Sha256Hex, is_valid_release_version,
+    is_valid_source_commit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,6 +55,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::APPROVED_STATION_PROOF;
+use super::chromium::{self as chromium_auto, PublishedCefRuntime};
 use crate::AppState;
 use crate::github::release::{
     ArtifactDownloadError, DownloadedArtifactZip, ProductDiscovery, SigningInspection,
@@ -73,6 +77,18 @@ const STAGING_DIR_NAME: &str = "macos-signing-staging";
 
 /// Maximum Station unsigned manifest JSON size inside the verified artifact ZIP (2 MiB).
 const MAX_STATION_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum `Conn GPUI.app/Contents/Info.plist` size inside a verified Commander ZIP (256 KiB).
+const MAX_COMMANDER_INFO_PLIST_BYTES: u64 = 256 * 1024;
+
+/// Exact set of executable files required under `Conn GPUI.app/Contents/MacOS/`.
+const COMMANDER_MACOS_ENTRIES: &[&str] = &[
+    "conn-app",
+    "conn-browser-panel",
+    "conn-cef-helper",
+    "conn-cef-renderer",
+    "conn-database-helper",
+];
 
 /// Local ZIP file header magic (`PK\x03\x04`).
 const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
@@ -221,6 +237,8 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
             SigningProduct::DarwinTechnician,
         )
         .await?,
+        commander: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Commander)
+            .await?,
     })
 }
 
@@ -656,9 +674,13 @@ struct StationManifestEntry {
 ///   refusal of the prior `0.7.7` one-time proof commit/digest.
 /// - Strict Darwin Technician `tar.gz` validation: conventional `ustar`, mode `0755`, single
 ///   non-empty regular `orbit-agent` entry within `MAX_BINARY_EXTRACTED_BYTES`.
+/// - Strict Commander Desktop `.app` ZIP validation: exact 5 `Contents/MacOS/*` executables with
+///   byte-identical pre-sign `conn-cef-helper`/`conn-cef-renderer`, refusal of `unpinned-bootstrap`
+///   bundles, and exact `Info.plist` `OrbitCef*` binding against `expected_cef`.
 pub(crate) fn extract_and_bind_artifact_zip(
     candidate: &VerifiedCiSigningInput,
     outer_zip_path: &Path,
+    expected_cef: Option<&SignedCefRuntimeBinding>,
 ) -> Result<BoundSigningInput, SignError> {
     if !candidate
         .repository
@@ -691,6 +713,9 @@ pub(crate) fn extract_and_bind_artifact_zip(
     match candidate.product {
         SigningProduct::AgentStation => extract_station_outer_zip(candidate, &mut archive),
         SigningProduct::DarwinTechnician => extract_technician_outer_zip(candidate, &mut archive),
+        SigningProduct::Commander => {
+            extract_commander_outer_zip(candidate, &mut archive, expected_cef)
+        }
     }
 }
 
@@ -1063,6 +1088,548 @@ fn verify_darwin_technician_tarball(tarball_bytes: &[u8]) -> Result<(), SignErro
     Ok(())
 }
 
+fn extract_commander_outer_zip(
+    candidate: &VerifiedCiSigningInput,
+    archive: &mut zip::ZipArchive<File>,
+    expected_cef: Option<&SignedCefRuntimeBinding>,
+) -> Result<BoundSigningInput, SignError> {
+    let Some(expected_cef) = expected_cef else {
+        return Err(SignError::PolicyViolation(
+            "Commander signing requires a verified published Chromium runtime binding".into(),
+        ));
+    };
+    expected_cef
+        .validate()
+        .map_err(SignError::PolicyViolation)?;
+
+    let max_zip = candidate.product.contract().max_inner_payload_bytes;
+    let mut entries = read_checked_flat_zip_entries(archive, 1, |name| {
+        if name.starts_with("conn-gpui-") && name.ends_with("-macos-arm64-unsigned.zip") {
+            Ok(max_zip)
+        } else {
+            Err(SignError::ArchiveInvalid(format!(
+                "unexpected file {name:?} in verified Commander signing artifact"
+            )))
+        }
+    })?;
+    let (zip_name, zip_bytes) = entries
+        .pop()
+        .ok_or_else(|| SignError::ArchiveInvalid("missing Commander unsigned ZIP".into()))?;
+
+    let version = zip_name
+        .strip_prefix("conn-gpui-")
+        .and_then(|rest| rest.strip_suffix("-macos-arm64-unsigned.zip"))
+        .ok_or_else(|| {
+            SignError::ArchiveInvalid(format!("unexpected Commander ZIP name {zip_name:?}"))
+        })?
+        .to_owned();
+    if !is_valid_release_version(&version) {
+        return Err(SignError::ValidationFailed(format!(
+            "invalid Commander release version {version:?} in {zip_name:?}"
+        )));
+    }
+    if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
+        return Err(SignError::ArchiveInvalid(
+            "extracted Commander unsigned archive is missing PK local ZIP header".into(),
+        ));
+    }
+
+    verify_commander_unsigned_zip(&zip_bytes, &version, &candidate.source_commit, expected_cef)?;
+
+    let actual_bytes = zip_bytes.len() as u64;
+    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
+    let actual_sha = Sha256Hex::parse(&actual_sha_hex)
+        .ok_or_else(|| SignError::Internal("computed Commander SHA-256 invalid".into()))?;
+    let release = ApprovedRelease::new_commander(
+        APPROVED_REPOSITORY,
+        version,
+        candidate.source_commit.clone(),
+        actual_sha.clone(),
+        expected_cef.clone(),
+    )?;
+
+    Ok(BoundSigningInput {
+        artifact: ApprovedArtifact::App(release),
+        input_sha256: actual_sha,
+        input_bytes: actual_bytes,
+        payload_bytes: zip_bytes,
+    })
+}
+
+fn verify_commander_unsigned_zip(
+    zip_bytes: &[u8],
+    expected_version: &str,
+    expected_commit: &str,
+    expected_cef: &SignedCefRuntimeBinding,
+) -> Result<(), SignError> {
+    let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|err| {
+        SignError::ArchiveInvalid(format!("Commander inner archive is not a valid ZIP: {err}"))
+    })?;
+    if inner.is_empty() || inner.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Commander inner ZIP entry count {} must be within 1..={MAX_ARCHIVE_ENTRIES}",
+            inner.len()
+        )));
+    }
+
+    let policy = ReleaseTarget::Commander.policy();
+    let app_prefix = format!("{}/", policy.bundle_name());
+    let macos_prefix = format!("{app_prefix}Contents/MacOS/");
+    let info_plist_path = format!("{app_prefix}Contents/Info.plist");
+
+    let mut seen_names = HashSet::with_capacity(inner.len());
+    let mut macos_entries = BTreeSet::new();
+    let mut info_plist_bytes: Option<Vec<u8>> = None;
+    let mut cef_helper_digest: Option<(u64, [u8; 32])> = None;
+    let mut cef_renderer_digest: Option<(u64, [u8; 32])> = None;
+
+    for index in 0..inner.len() {
+        let mut entry = inner.by_index(index).map_err(|err| {
+            SignError::ArchiveInvalid(format!("read Commander inner ZIP entry {index}: {err}"))
+        })?;
+        let name = entry
+            .name()
+            .map_err(|err| {
+                SignError::ArchiveInvalid(format!(
+                    "invalid Commander inner ZIP entry name at {index}: {err}"
+                ))
+            })?
+            .into_owned();
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.as_bytes().contains(&0)
+            || name.split('/').any(|seg| seg == "..")
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unsafe path {name:?} in Commander unsigned ZIP"
+            )));
+        }
+        if !seen_names.insert(name.clone()) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "duplicate entry {name:?} in Commander unsigned ZIP"
+            )));
+        }
+        if entry.is_symlink() {
+            return Err(SignError::ArchiveInvalid(format!(
+                "symlink entry {name:?} refused in Commander unsigned ZIP"
+            )));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind != 0 && kind != 0o100_000 && kind != 0o040_000 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "non-regular entry {name:?} (mode {mode:#o}) in Commander unsigned ZIP"
+                )));
+            }
+        }
+        if name.contains("_CodeSignature") {
+            return Err(SignError::PolicyViolation(format!(
+                "unsigned Commander ZIP unexpectedly contains code signature metadata {name:?}"
+            )));
+        }
+        if name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("._"))
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "AppleDouble entry {name:?} refused in Commander unsigned ZIP"
+            )));
+        }
+        if name != policy.bundle_name() && !name.starts_with(&app_prefix) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unexpected top-level entry {name:?} outside {app_prefix:?} in Commander unsigned ZIP"
+            )));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+
+        if let Some(rel) = name.strip_prefix(&macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under Contents/MacOS/"
+                )));
+            }
+            macos_entries.insert(rel.to_owned());
+            if rel == "conn-cef-helper" || rel == "conn-cef-renderer" {
+                let declared = entry.size();
+                if declared == 0 || declared > MAX_ARCHIVE_BYTES {
+                    return Err(SignError::ArchiveInvalid(format!(
+                        "Commander helper {rel:?} size {declared} is out of bounds"
+                    )));
+                }
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut total = 0u64;
+                let mut limited = (&mut entry).take(MAX_ARCHIVE_BYTES.saturating_add(1));
+                loop {
+                    let read = limited.read(&mut buf).map_err(|err| {
+                        SignError::ArchiveInvalid(format!("read Commander helper {rel:?}: {err}"))
+                    })?;
+                    if read == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(read as u64);
+                    if total > MAX_ARCHIVE_BYTES {
+                        return Err(SignError::ArchiveInvalid(format!(
+                            "Commander helper {rel:?} exceeded size bound"
+                        )));
+                    }
+                    hasher.update(&buf[..read]);
+                }
+                if total != declared {
+                    return Err(SignError::ArchiveInvalid(format!(
+                        "Commander helper {rel:?} extracted length {total} disagreed with header {declared}"
+                    )));
+                }
+                let digest: [u8; 32] = hasher.finalize().into();
+                if rel == "conn-cef-helper" {
+                    cef_helper_digest = Some((total, digest));
+                } else {
+                    cef_renderer_digest = Some((total, digest));
+                }
+            }
+        } else if name == info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Commander Info.plist size {declared} must be within 1..={MAX_COMMANDER_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read Commander Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "Commander Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            info_plist_bytes = Some(raw);
+        }
+    }
+
+    let expected_macos: BTreeSet<String> = COMMANDER_MACOS_ENTRIES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    if macos_entries != expected_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "Commander Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
+        )));
+    }
+    match (cef_helper_digest, cef_renderer_digest) {
+        (Some((len_a, sha_a)), Some((len_b, sha_b)))
+            if len_a > 0 && len_a == len_b && constant_time_eq(&sha_a, &sha_b) => {}
+        _ => {
+            return Err(SignError::PolicyViolation(
+                "Commander conn-cef-helper and conn-cef-renderer must be non-empty and byte-identical pre-sign".into(),
+            ));
+        }
+    }
+
+    let Some(plist_raw) = info_plist_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Commander unsigned ZIP is missing {info_plist_path}"
+        )));
+    };
+    let plist_xml = std::str::from_utf8(&plist_raw).map_err(|_| {
+        SignError::PolicyViolation("Commander Info.plist is not valid UTF-8 XML".into())
+    })?;
+    let plist = parse_top_level_plist_values(plist_xml)?;
+
+    let require_str = |key: &str, want: &str| -> Result<(), SignError> {
+        match plist.strings.get(key).map(String::as_str) {
+            Some(actual) if actual == want => Ok(()),
+            Some(actual) => Err(SignError::PolicyViolation(format!(
+                "Commander Info.plist {key} ({actual:?}) does not match expected {want:?}"
+            ))),
+            None => Err(SignError::PolicyViolation(format!(
+                "Commander Info.plist is missing required string key {key}"
+            ))),
+        }
+    };
+    require_str("CFBundleIdentifier", policy.bundle_id())?;
+    require_str("CFBundleExecutable", policy.bundle.executable_name())?;
+    require_str("CFBundlePackageType", "APPL")?;
+    require_str("CFBundleShortVersionString", expected_version)?;
+    require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
+
+    // Strictly reject `unpinned-bootstrap` bundles (missing all three OrbitCef* keys), partial
+    // pins, or any bundle whose OrbitCef* keys disagree with the Hub's verified published
+    // Chromium runtime.
+    let has_cef_ver = plist.present_keys.contains(ORBIT_CEF_VERSION_PLIST_KEY);
+    let has_cef_sha = plist
+        .present_keys
+        .contains(ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY);
+    let has_cef_bytes = plist
+        .present_keys
+        .contains(ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY);
+    if !has_cef_ver && !has_cef_sha && !has_cef_bytes {
+        return Err(SignError::PolicyViolation(
+            "refusing unpinned-bootstrap Commander bundle without OrbitCef* Info.plist pins; requires a new eligible pinned main build".into(),
+        ));
+    }
+    if !(has_cef_ver && has_cef_sha && has_cef_bytes) {
+        return Err(SignError::PolicyViolation(
+            "Commander Info.plist contains incomplete OrbitCef* runtime pins".into(),
+        ));
+    }
+    for key in &plist.present_keys {
+        if key.starts_with("OrbitCef")
+            && key != ORBIT_CEF_VERSION_PLIST_KEY
+            && key != ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY
+            && key != ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "Commander Info.plist contains unexpected OrbitCef* key {key:?}"
+            )));
+        }
+    }
+
+    require_str(ORBIT_CEF_VERSION_PLIST_KEY, &expected_cef.cef_version)?;
+    let Some(plist_sha) = plist.strings.get(ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY) else {
+        return Err(SignError::PolicyViolation(format!(
+            "Commander Info.plist {ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY} must be a string"
+        )));
+    };
+    if !constant_time_eq(
+        plist_sha.as_bytes(),
+        expected_cef.archive_sha256.as_str().as_bytes(),
+    ) {
+        return Err(SignError::PolicyViolation(
+            "Commander Info.plist OrbitCefArchiveSha256 disagreed with Hub verified published Chromium runtime".into(),
+        ));
+    }
+    let Some(&plist_bytes) = plist.integers.get(ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY) else {
+        return Err(SignError::PolicyViolation(format!(
+            "Commander Info.plist {ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY} must be an integer"
+        )));
+    };
+    if u64::try_from(plist_bytes).ok() != Some(expected_cef.archive_bytes) {
+        return Err(SignError::PolicyViolation(format!(
+            "Commander Info.plist OrbitCefArchiveBytes ({plist_bytes}) disagreed with Hub verified published Chromium runtime ({})",
+            expected_cef.archive_bytes
+        )));
+    }
+    Ok(())
+}
+
+struct TopLevelPlistValues {
+    present_keys: BTreeSet<String>,
+    strings: BTreeMap<String, String>,
+    integers: BTreeMap<String, i64>,
+}
+
+fn unescape_xml_entities(input: &str) -> Result<String, SignError> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return Err(SignError::PolicyViolation(
+                "unterminated XML entity in Commander Info.plist".into(),
+            ));
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {
+                return Err(SignError::PolicyViolation(format!(
+                    "unsupported XML entity &{entity}; in Commander Info.plist"
+                )));
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistValues, SignError> {
+    let mut s = xml.trim();
+    let Some(plist_start) = s.find("<plist") else {
+        return Err(SignError::PolicyViolation(
+            "Commander Info.plist is not an XML property list".into(),
+        ));
+    };
+    s = &s[plist_start..];
+    let Some(plist_tag_end) = s.find('>') else {
+        return Err(SignError::PolicyViolation(
+            "malformed <plist> tag in Commander Info.plist".into(),
+        ));
+    };
+    s = &s[plist_tag_end + 1..];
+    let Some(plist_close) = s.rfind("</plist>") else {
+        return Err(SignError::PolicyViolation(
+            "missing </plist> closing tag in Commander Info.plist".into(),
+        ));
+    };
+    s = s[..plist_close].trim();
+
+    let mut cursor = 0usize;
+    let mut depth = 0usize;
+    let mut seen_root_dict = false;
+    let mut pending_key: Option<String> = None;
+    let mut present_keys = BTreeSet::new();
+    let mut strings = BTreeMap::new();
+    let mut integers = BTreeMap::new();
+
+    while cursor < s.len() {
+        let rest = &s[cursor..];
+        let trimmed = rest.trim_start();
+        cursor += rest.len() - trimmed.len();
+        if cursor >= s.len() {
+            break;
+        }
+        if s[cursor..].starts_with("<!--") {
+            let Some(end) = s[cursor..].find("-->") else {
+                return Err(SignError::PolicyViolation(
+                    "unterminated XML comment in Commander Info.plist".into(),
+                ));
+            };
+            cursor += end + 3;
+            continue;
+        }
+        if !s[cursor..].starts_with('<') {
+            return Err(SignError::PolicyViolation(
+                "unexpected character data in Commander Info.plist".into(),
+            ));
+        }
+        let Some(tag_end_rel) = s[cursor..].find('>') else {
+            return Err(SignError::PolicyViolation(
+                "unterminated XML tag in Commander Info.plist".into(),
+            ));
+        };
+        let tag = s[cursor + 1..cursor + tag_end_rel].trim();
+        cursor += tag_end_rel + 1;
+
+        match tag {
+            "dict" => {
+                if depth == 0 {
+                    if seen_root_dict {
+                        return Err(SignError::PolicyViolation(
+                            "Commander Info.plist has multiple root dicts".into(),
+                        ));
+                    }
+                    seen_root_dict = true;
+                } else if depth == 1 {
+                    pending_key.take();
+                }
+                depth += 1;
+            }
+            "/dict" => {
+                if depth == 0 {
+                    return Err(SignError::PolicyViolation(
+                        "unbalanced </dict> in Commander Info.plist".into(),
+                    ));
+                }
+                depth -= 1;
+            }
+            "array" => {
+                if depth == 0 {
+                    return Err(SignError::PolicyViolation(
+                        "Commander Info.plist root must be <dict>".into(),
+                    ));
+                }
+                if depth == 1 {
+                    pending_key.take();
+                }
+                depth += 1;
+            }
+            "/array" => {
+                if depth == 0 {
+                    return Err(SignError::PolicyViolation(
+                        "unbalanced </array> in Commander Info.plist".into(),
+                    ));
+                }
+                depth -= 1;
+            }
+            "dict/" | "array/" | "true/" | "false/" | "string/" | "data/" => {
+                if depth == 1 {
+                    if tag == "string/"
+                        && let Some(key) = pending_key.take()
+                    {
+                        strings.insert(key, String::new());
+                    } else {
+                        pending_key.take();
+                    }
+                }
+            }
+            "key" => {
+                let Some(end_rel) = s[cursor..].find("</key>") else {
+                    return Err(SignError::PolicyViolation(
+                        "unterminated <key> in Commander Info.plist".into(),
+                    ));
+                };
+                let raw_key = &s[cursor..cursor + end_rel];
+                cursor += end_rel + "</key>".len();
+                if depth == 1 {
+                    let key = unescape_xml_entities(raw_key)?;
+                    if !present_keys.insert(key.clone()) {
+                        return Err(SignError::PolicyViolation(format!(
+                            "duplicate top-level key {key:?} in Commander Info.plist"
+                        )));
+                    }
+                    pending_key = Some(key);
+                }
+            }
+            "string" | "integer" | "real" | "date" | "data" => {
+                let close = format!("</{tag}>");
+                let Some(end_rel) = s[cursor..].find(&close) else {
+                    return Err(SignError::PolicyViolation(format!(
+                        "unterminated <{tag}> in Commander Info.plist"
+                    )));
+                };
+                let raw_val = &s[cursor..cursor + end_rel];
+                cursor += end_rel + close.len();
+                if depth == 1
+                    && let Some(key) = pending_key.take()
+                {
+                    if tag == "string" {
+                        strings.insert(key, unescape_xml_entities(raw_val)?);
+                    } else if tag == "integer" {
+                        let parsed = raw_val.trim().parse::<i64>().map_err(|_| {
+                            SignError::PolicyViolation(format!(
+                                "invalid integer for {key:?} in Commander Info.plist"
+                            ))
+                        })?;
+                        integers.insert(key, parsed);
+                    }
+                }
+            }
+            other => {
+                return Err(SignError::PolicyViolation(format!(
+                    "unsupported XML tag <{other}> in Commander Info.plist"
+                )));
+            }
+        }
+    }
+
+    if !seen_root_dict || depth != 0 || pending_key.is_some() {
+        return Err(SignError::PolicyViolation(
+            "malformed root <dict> structure in Commander Info.plist".into(),
+        ));
+    }
+
+    Ok(TopLevelPlistValues {
+        present_keys,
+        strings,
+        integers,
+    })
+}
+
 /// Snapshot of `mini`'s presence state used to wake `automation::run` via
 /// `gateway.presence.changes()` only when `mini` itself changes (coming online, swapping, or
 /// restarting into a new Technician revision/digest) without polling.
@@ -1287,11 +1854,19 @@ pub(crate) enum ReconcileOutcome {
     },
 }
 
-/// Reconciles automated Hub signing for Agent Station and Darwin Technician inside the enabled,
-/// adopted, unpaused release automation loop using the production [`RecoveryPolicy`].
+/// Reconciles automated Hub signing for Agent Station, Darwin Technician, and Commander Desktop
+/// inside the enabled, adopted, unpaused release automation loop using the production
+/// [`RecoveryPolicy`].
 ///
 /// Errors are recorded truthfully in `activities` and logged, and NEVER pause or block main
 /// Gateway / fleet release automation.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "production automation calls reconcile_products so Chromium runs between Station/Technician and Commander"
+    )
+)]
 pub(crate) async fn reconcile<D, F, G, GF>(
     gateway: &AppState,
     database_path: &Path,
@@ -1307,11 +1882,12 @@ where
     D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
     F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
-    reconcile_with_policy(
+    reconcile_products_with_policy(
         gateway,
         database_path,
         target_agent_sha,
         inspection,
+        &SigningProduct::ALL,
         timeouts,
         RecoveryPolicy::default(),
         gate_open,
@@ -1322,6 +1898,41 @@ where
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "reconciles a selected product subset so Station/Technician, Chromium, and Commander stay error-isolated"
+)]
+pub(crate) async fn reconcile_products<D, F, G, GF>(
+    gateway: &AppState,
+    database_path: &Path,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    products: &[SigningProduct],
+    timeouts: SigningTimeouts,
+    gate_open: G,
+    download_zip: D,
+) -> db::Result<ReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
+    F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
+{
+    reconcile_products_with_policy(
+        gateway,
+        database_path,
+        target_agent_sha,
+        inspection,
+        products,
+        timeouts,
+        RecoveryPolicy::default(),
+        gate_open,
+        download_zip,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
     reason = "injectable RecoveryPolicy entry point for deterministic recovery tests"
 )]
 pub(crate) async fn reconcile_with_policy<D, F, G, GF>(
@@ -1329,6 +1940,41 @@ pub(crate) async fn reconcile_with_policy<D, F, G, GF>(
     database_path: &Path,
     target_agent_sha: Option<&str>,
     inspection: &SigningInspection,
+    timeouts: SigningTimeouts,
+    recovery: RecoveryPolicy,
+    gate_open: G,
+    download_zip: D,
+) -> db::Result<ReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
+    F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
+{
+    reconcile_products_with_policy(
+        gateway,
+        database_path,
+        target_agent_sha,
+        inspection,
+        &SigningProduct::ALL,
+        timeouts,
+        recovery,
+        gate_open,
+        download_zip,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal product-subset reconciliation with injectable RecoveryPolicy for tests"
+)]
+async fn reconcile_products_with_policy<D, F, G, GF>(
+    gateway: &AppState,
+    database_path: &Path,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    products: &[SigningProduct],
     timeouts: SigningTimeouts,
     recovery: RecoveryPolicy,
     mut gate_open: G,
@@ -1345,7 +1991,7 @@ where
     let mut wait_presence: Option<MiniPresenceSnapshot> = None;
     let mut earliest_retry: Option<Instant> = None;
 
-    for product in SigningProduct::ALL {
+    for &product in products {
         if !gate_open().await? {
             return Ok(ReconcileOutcome::Idle);
         }
@@ -1658,7 +2304,23 @@ fn operation_matches_bound_input(op: &Operation, bound: &BoundSigningInput) -> b
             .is_some_and(|v| v == expected),
         None => op.input.get("release_version").is_none(),
     };
-    policy_matches && commit_matches && sha_matches && bytes_matches && version_matches
+    let cef_matches = match bound.artifact.signed_cef_runtime() {
+        Some(expected) => op
+            .input
+            .get("signed_cef_runtime")
+            .and_then(|v| serde_json::from_value::<SignedCefRuntimeBinding>(v.clone()).ok())
+            .is_some_and(|actual| actual == *expected),
+        None => op
+            .input
+            .get("signed_cef_runtime")
+            .is_none_or(Value::is_null),
+    };
+    policy_matches
+        && commit_matches
+        && sha_matches
+        && bytes_matches
+        && version_matches
+        && cef_matches
 }
 
 fn chrono_duration(duration: Duration) -> TimeDelta {
@@ -1702,6 +2364,74 @@ where
     if already_handled_exact_artifact(&hub.idempotency_scope, candidate).await? {
         return Ok(CandidateOutcome::Done);
     }
+
+    // Commander Desktop requires a locally verified, publicly verified published Chromium (CEF)
+    // runtime binding matching the settled retained Chromium signing Operation's receipt (zero
+    // fresh CEF network calls). When absent, defer cleanly without downloading, spending a key,
+    // or blocking Station, Technician, Polar, Chromium, or main releases.
+    let expected_cef = if candidate.product == SigningProduct::Commander {
+        let chromium_policy = chromium_auto::compiled_policy();
+        match chromium_auto::resolve_verified_published_cef_binding(
+            database_path,
+            &hub.idempotency_scope,
+            &chromium_policy,
+        )
+        .await?
+        {
+            PublishedCefRuntime::Verified(binding) => Some(binding),
+            PublishedCefRuntime::Missing => {
+                let msg = format!(
+                    "deferring Commander signing: no publicly verified published Chromium runtime record exists yet for pinned CEF {} ({})",
+                    chromium_policy.cef_version, chromium_policy.platform
+                );
+                tracing::info!(
+                    product = candidate.product.id(),
+                    commit = %candidate.source_commit,
+                    run_id = candidate.run_id,
+                    artifact_id = candidate.artifact_id,
+                    %msg,
+                    "deferring Commander automatic signing until published Chromium runtime is verified"
+                );
+                record_audit_if_new(
+                    candidate,
+                    &primary_key,
+                    "transient",
+                    "failed",
+                    Some("macos_signing.cef_runtime_missing"),
+                    Some(&msg),
+                    None,
+                    None,
+                )
+                .await?;
+                return Ok(CandidateOutcome::Done);
+            }
+            PublishedCefRuntime::Invalid { code, message } => {
+                tracing::warn!(
+                    product = candidate.product.id(),
+                    commit = %candidate.source_commit,
+                    run_id = candidate.run_id,
+                    artifact_id = candidate.artifact_id,
+                    error_code = code,
+                    %message,
+                    "refusing Commander signing: local published Chromium record failed consistency verification"
+                );
+                record_audit_if_new(
+                    candidate,
+                    &primary_key,
+                    "failed",
+                    "failed",
+                    Some(code),
+                    Some(&message),
+                    None,
+                    None,
+                )
+                .await?;
+                return Ok(CandidateOutcome::Done);
+            }
+        }
+    } else {
+        None
+    };
 
     // Inspect existing slots BEFORE downloading or spending a fresh one-use signing key.
     let active_pre_admission_key = match peek_slot_state(
@@ -1934,8 +2664,9 @@ where
 
     let outer_path = downloaded.file.path().to_path_buf();
     let candidate_owned = candidate.clone();
+    let expected_cef_owned = expected_cef;
     let bound = tokio::task::spawn_blocking(move || {
-        extract_and_bind_artifact_zip(&candidate_owned, &outer_path)
+        extract_and_bind_artifact_zip(&candidate_owned, &outer_path, expected_cef_owned.as_ref())
     })
     .await
     .map_err(|err| laravel::Error::msg(format!("extract outer signing artifact: {err}")))?;
