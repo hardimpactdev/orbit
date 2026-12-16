@@ -482,8 +482,7 @@ async fn attempt(
 /// A resumed start whose copy is ready but whose first implementer turn could not be handed off: the task needs
 /// attention for the turn, not the start. A requested start reports it to its caller, who retries with `task:start`.
 async fn turn_failed(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
-    // A wake that failed already flagged `wake_failed` with the wake's error.
-    if trigger == Trigger::Requested || error.code == wake::WAKE_FAILED {
+    if trigger == Trigger::Requested {
         return Ok(());
     }
     tasks::transaction(async {

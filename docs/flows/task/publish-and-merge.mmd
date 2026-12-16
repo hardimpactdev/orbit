@@ -69,7 +69,7 @@ sequenceDiagram
       G->>D: Append a fixup subtask<br/>Address trusted GitHub feedback
       G->>GH: Withdraw the pull request from the merge queue<br/>only when it is queued
       %%> What it does:
-      %%> - the webhook answers once the round is recorded and the pull request is withdrawn; the round's turn goes out in its own internal Operation, `tasks.feedback_dispatch`, under the task lock, so a wake that outlasts GitHub's webhook timeout still sends it or flags `wake_failed`
+      %%> - the webhook answers once the round is recorded and the pull request is withdrawn; the round's turn goes out in its own internal Operation, `tasks.feedback_dispatch`, under the task lock; when the task instance sleeps it only records a wake request and lets go of the lock, so a second delivery is recorded at once and the wake's end sends the round or flags `wake_failed`
     else merge conflict with the default branch
       GH-)G: push to the default branch<br/>new base commit
       %%> What it does:
@@ -94,14 +94,15 @@ sequenceDiagram
       end
     end
     opt a fixup round started<br/>every branch except the third red round
-      G->>I: Wake a sleeping task instance and wait until it is ready<br/>instance.wake · see task/park-and-wake
+      G-)I: Wake a sleeping task instance first<br/>tasks.wake · no task lock held · see task/park-and-wake
       %%> What it does:
-      %%> - a task instance that is awake needs no wake; a sleeping one is woken, and the round waits until its Conn Server answers
+      %%> - a task instance that is awake needs no wake; for a sleeping one the round records a wake request and returns, so the task lock goes at once; the wake runs as its own Operation and its end sends the round's turn
+      %%> - a merge round records nothing and answers `409 tasks.instance_waking`; the wake's end asks the merge queue to look at the pull request again, which starts the round
       alt wake fails or the task instance is not ready
         I--xG: 503 instance.wake_failed
         G->>D: Flag needs_attention<br/>wake_failed · round kept · no turn sent
         %%> What it does:
-        %%> - the round does not start: a fix-up subtask stays open with its turn queued, and `task:start` wakes the task instance again and sends it; a merge round records nothing, so its base is not marked tried and the next merge-queue check starts it again; a red CI round is not counted
+        %%> - the round does not start: a fix-up subtask stays open with its turn queued, and `task:start` requests the wake again; a red CI round is not counted
       else task instance awake and ready
         G->>I: Fixup round in the same Instance<br/>implementer · tasks.check · reviewer
         %%> What it does:

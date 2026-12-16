@@ -146,8 +146,11 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     if already_published(task, &review.commit).await? {
         return Ok(());
     }
-    // A wake that fails starts no release: the publication waits for `task:start`, and nothing counts as published.
-    wake::ensure(&**host, task).await??;
+    // A release starts only on an awake task instance; nothing counts as published meanwhile. The end of the wake
+    // starts a publication that should publish; `task:complete` answers `tasks.instance_waking` and is repeated.
+    if !wake::ready(&**host, task).await? {
+        return Err(wake::waking());
+    }
     // Recorded before the first step, so a release that fails or ends without a known outcome still counts as started.
     tasks::transaction(async { mark_release_started(task, Utc::now()).await }).await?;
     let result = publish(host, task, review).await;

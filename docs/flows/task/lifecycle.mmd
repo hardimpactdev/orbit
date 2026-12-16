@@ -73,7 +73,7 @@ sequenceDiagram
   G->>I: Create the task Instance<br/>restricted copy of the default · or macOS VM
   %%> What it does:
   %%> - a start that must wait (the default is refreshing, or the macOS host has no free VM slot) keeps the task in `todo` with `start_waiting` and resumes on its own
-  %%> - `task:start` on a task whose task instance sleeps wakes it and waits until it is ready before it resumes or retries; a wake that fails flags `needs_attention` with reason `wake_failed` (see `task/park-and-wake`)
+  %%> - `task:start` on a task whose task instance sleeps requests a wake and answers at once; the wake runs as its own Operation without the task lock and resumes the step when it ends, or flags `needs_attention` with reason `wake_failed` (see `task/park-and-wake`)
   I-->>G: Instance active
   G->>D: Apply the model guard and mark running<br/>instance_id · started_at
   opt interactive task (mode: interactive)
@@ -130,7 +130,7 @@ sequenceDiagram
     %%> - a macOS task VM cannot sleep and keeps its slot until it is destroyed; a task flagged `needs_attention` before publication stays awake
   end
   %%> What it does:
-  %%> - trusted review feedback, a merge conflict found when the default branch moves, or red CI wakes the same Instance for a fixup round: the Gateway wakes a parked Instance and waits until it is ready, then runs implementer, check, reviewer, and a push to the same pull request; a wake that fails flags `needs_attention` with reason `wake_failed` instead of sending a turn
+  %%> - trusted review feedback, a merge conflict found when the default branch moves, or red CI wakes the same Instance for a fixup round: a step that finds the task instance asleep records a wake request and returns without holding the task lock; the wake runs as its own Operation and then sends the round (implementer, check, reviewer, and a push to the same pull request), or flags `needs_attention` with reason `wake_failed` instead of sending a turn
   %%> - after the round the task parks again
   %%> - during a round the task shows `running`, then `reviewing`, and returns to `waiting_for_review` once the new commit is pushed; the pull request stays open
   %%> - after three red CI rounds in a row the task needs attention with reason `ci_failed` instead of starting a fourth

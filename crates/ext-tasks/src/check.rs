@@ -84,8 +84,10 @@ pub(crate) fn start(
                     "The task has no active Instance.",
                 )
             })?;
-        // The pending check stays recorded while its task instance cannot be woken; `task:start` starts it.
-        wake::ensure_instance(&**host, task, instance).await??;
+        // The pending check stays recorded while its task instance wakes; the end of the wake starts it.
+        if !wake::ready_instance(&**host, task, instance).await? {
+            return Ok(());
+        }
         let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
         let worker = Arc::clone(host);
         let PendingCheck {

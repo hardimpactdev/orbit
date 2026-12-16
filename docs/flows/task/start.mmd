@@ -33,24 +33,23 @@ sequenceDiagram
   else admitted
     G-->>C: 202 Accepted<br/>tasks.provision · or tasks.sync for a publication retry
     alt waiting_for_review flagged wake_failed
-      G->>I: Wake the sleeping task instance and wait until it is ready<br/>instance.wake · see task/park-and-wake
-      alt ready
-        I-->>G: Task instance awake<br/>Conn Server answers
+      alt task instance awake and no Operation holds it
         G->>D: Clear the flag<br/>attention cleared
         G->>G: Resume the step the wake held back<br/>pending check · publication · queued turn
         %%> What it does:
-        %%> - a pending check starts, an approved commit that should publish and has not is published (see `task/publish-and-merge`), and a queued agent turn is sent; a merge round recorded nothing before its wake, so the next merge-queue check starts it again
-        G-->>C: Operation succeeded
-      else wake fails again
-        I--xG: 503 instance.wake_failed<br/>the wake's error
-        G->>D: Keep needs_attention<br/>wake_failed · the wake's error · step kept
-        G--xC: Operation failed<br/>tasks.instance_wake_failed
+        %%> - a pending check starts, an approved commit that should publish and has not is published (see `task/publish-and-merge`), and a queued agent turn is sent
+      else asleep, or an Operation holds it
+        G->>D: Record the wake request<br/>step kept · task lock released when the start ends
+        G-)I: Wake it as its own Operation<br/>tasks.wake · see task/park-and-wake
+        %%> What it does:
+        %%> - the start does not wait for the wake: the wake's end takes the task lock, clears the flag and resumes the step, or flags `wake_failed` again with the wake's error; it also asks the merge queue to look at the pull request again, which starts a merge round the wake held back
       end
+      G-->>C: Operation succeeded
     else waiting_for_review flagged publish_failed
       opt the task's Instance sleeps
-        G->>I: Wake it and wait until it is ready<br/>instance.wake · see task/park-and-wake
+        G-)I: Request the wake and leave the publication pending<br/>tasks.wake · see task/park-and-wake
         %%> Errors:
-        %%> - a wake that fails flags `needs_attention` `wake_failed` and fails the Operation with `tasks.instance_wake_failed`; nothing is exported or pushed
+        %%> - the retry fails with `409 tasks.instance_waking`; the wake's end publishes, or flags `wake_failed`; nothing is exported or pushed before the task instance is awake
       end
       G->>GH: Retry the publication<br/>tasks.sync · tasks.publish · tasks.pr_ready · see task/publish-and-merge
       %%> What it does:
@@ -69,7 +68,7 @@ sequenceDiagram
       %%> What it does:
       %%> - reserves one `task-{id}-{uuid}` name on the first start; every later start, resumed start and retry reuses it, so the task and all its subtasks share one copy
       %%> - records that a start was requested before it asks for the copy, so a signal that comes between the refusal and the recorded wait still finds the task
-      %%> - a `running` or `reviewing` task whose task instance sleeps (an operator put it to sleep, or a wake for the step failed) is woken and waited on before its check starts or its turn is resent; a wake that fails flags `needs_attention` `wake_failed` and fails with `tasks.instance_wake_failed` instead of sending a turn (see `task/park-and-wake`)
+      %%> - a `running` or `reviewing` task whose task instance sleeps (an operator put it to sleep, or a wake for the step failed) gets a wake request instead of a resent turn: the start answers at once, and the wake's end starts the check or resends the turn; a wake that fails flags `needs_attention` `wake_failed` (see `task/park-and-wake`)
       alt macOS runner
         G->>D: Admit against the host's VM slots<br/>max_concurrent_vms · held slots · FIFO queue
         %%> What it does:

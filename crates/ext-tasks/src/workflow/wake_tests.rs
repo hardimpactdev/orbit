@@ -38,6 +38,8 @@ struct Fake {
     power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
+    /// While set, a wake waits for it, as one the node is still carrying out.
+    gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The error the next wake fails with; `None` wakes the task instance.
     wake_error: Mutex<Option<String>>,
     calls: Mutex<Vec<&'static str>>,
@@ -398,6 +400,10 @@ impl Host for Fake {
     fn instance_wake(&self, _id: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             self.called("instance_wake");
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             // The wake waits for a running sleep to end: then the task instance sleeps.
             if std::mem::take(&mut *self.sleeping.lock().unwrap()) {
                 *self.power.lock().unwrap() = "asleep";
@@ -717,6 +723,38 @@ async fn feedback_round(host: &Arc<dyn Host>, group: &Row) {
     dispatch_feedback(&**host, group.id).await.unwrap();
 }
 
+/// Waits for the background wake a step just requested to start and end, with every Operation it started.
+async fn woken(fake: &Fake) {
+    for _ in 0..400 {
+        if fake
+            .operations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.facts.kind == wake::KIND && run.job.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    loop {
+        let running: Vec<Uuid> = fake
+            .operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.job.is_some())
+            .map(|run| run.facts.id)
+            .collect();
+        if running.is_empty() {
+            break;
+        }
+        for id in running {
+            fake.settle(id).await;
+        }
+    }
+}
+
 fn attention(task: &Row) -> Option<AttentionReason> {
     task.attention.as_ref().map(|attention| attention.reason)
 }
@@ -757,6 +795,7 @@ async fn github_feedback_wakes_the_sleeping_task_instance_then_sends_the_round(_
     published(&group).await;
     let fake = fake("asleep").await;
     feedback_round(&fake.host(), &group).await;
+    woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
     let task = tasks::find(group.id).await.unwrap();
@@ -787,6 +826,7 @@ async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_
     *fake.wake_error.lock().unwrap() = Some("instance.container_start_failed".into());
     let host = fake.host();
     feedback_round(&host, &group).await;
+    woken(&fake).await;
 
     // No turn reached the sleeping task instance, and the task says why.
     assert_eq!(fake.calls(), ["instance_wake"]);
@@ -824,6 +864,7 @@ async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_
     // task:start wakes the task instance and sends the kept round.
     *fake.wake_error.lock().unwrap() = None;
     start(&host, group.id).await.unwrap();
+    woken(&fake).await;
     assert_eq!(
         fake.calls(),
         ["instance_wake", "instance_wake", "task_turn"]
@@ -850,6 +891,7 @@ async fn task_start_recovery_wakes_before_it_resends_the_turn(_app: Application)
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("asleep").await;
     start(&fake.host(), group.id).await.unwrap();
+    woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
@@ -883,16 +925,7 @@ async fn the_project_check_wakes_first(_app: Application) {
     )
     .await
     .unwrap();
-    let started: Vec<Uuid> = fake
-        .operations
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|run| run.facts.id)
-        .collect();
-    for id in started {
-        fake.settle(id).await.unwrap();
-    }
+    woken(&fake).await;
 
     // The wake comes first; what follows a passed check (the reviewer's turn) depends on the job's timing.
     assert_eq!(fake.calls()[..2], ["instance_wake", "instance_check"]);
@@ -903,17 +936,21 @@ async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
     let fake = fake("asleep").await;
-    start_merge_round(
-        &*fake.host(),
-        group.id,
-        MergeRound {
-            head: commit(HEAD),
-            base: commit(BASE),
-            base_branch: "main".into(),
-        },
-    )
-    .await
-    .unwrap();
+    let round = MergeRound {
+        head: commit(HEAD),
+        base: commit(BASE),
+        base_branch: "main".into(),
+    };
+    // The round records nothing and asks for the wake; the merge queue looks at the pull request again after it.
+    let refused = start_merge_round(&*fake.host(), group.id, round.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.instance_waking");
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    start_merge_round(&*fake.host(), group.id, round)
+        .await
+        .unwrap();
 
     assert_eq!(
         fake.calls(),
@@ -978,6 +1015,7 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
 
     let fake = fake("asleep").await;
     start(&fake.host(), group.id).await.unwrap();
+    woken(&fake).await;
 
     assert_eq!(
         fake.calls(),
@@ -1024,9 +1062,45 @@ async fn a_step_during_a_running_sleep_waits_for_it_then_wakes(_app: Application
     let fake = fake("awake").await;
     *fake.sleeping.lock().unwrap() = true;
     feedback_round(&fake.host(), &group).await;
+    woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn gateway_start_does_not_wait_for_a_wake_and_the_step_goes_out_after_it(_app: Application) {
+    let group = task_with_instance().await;
+    // A turn the Gateway saved and never sent before it stopped.
+    let workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("asleep").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let host = fake.host();
+
+    // The node is still carrying out the wake, and the Gateway's start goes on.
+    tokio::time::timeout(Duration::from_secs(5), reconcile(&host))
+        .await
+        .expect("the Gateway's start waited for the wake")
+        .unwrap();
+    assert!(!fake.calls().contains(&"task_turn"));
+
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
     assert!(turn_accepted(
         &store::workflow(group.id).await.unwrap().unwrap()
     ));

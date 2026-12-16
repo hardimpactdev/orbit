@@ -852,12 +852,20 @@ pub(crate) async fn start(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
         Ok(())
     })
     .await?;
-    // Recovery wakes a sleeping task instance first, also when no step is left: that clears `wake_failed`.
-    wake::ensure(&**host, task).await??;
+    // A sleeping task instance is woken first, also when no step is left: a ready one clears `wake_failed`. While it
+    // wakes, the start returns and the wake resumes the step.
+    if !wake::ready(&**host, task).await? {
+        return Ok(());
+    }
+    resume(host, task).await
+}
+
+/// Carries on with the task's pending step: a pending Project check, a publication that should start, or a queued
+/// agent turn. Called with the task lock, by `task:start` and by the end of a wake.
+pub(crate) async fn resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     if let Some(pending) = pending_check(task).await? {
         check::start(host, task, pending).await
     } else if should_publish(task).await? {
-        // A publication whose wake failed before it started.
         publish::release(host, task).await
     } else {
         dispatch_with_host(host, task).await
@@ -893,8 +901,11 @@ pub(crate) async fn start_merge_round(
         .await?
         .and_then(|binding| binding.instance_id)
         .ok_or_else(unavailable)?;
-    // A wake that fails records no round, so the base is not marked tried and the next trigger starts it again.
-    wake::ensure_instance(host, task, instance).await??;
+    // A round records nothing before its task instance is awake: the base is not marked tried, and the end of the wake
+    // asks the merge queue to look at the pull request again.
+    if !wake::ready_instance(host, task, instance).await? {
+        return Err(wake::waking());
+    }
     host.prepare_task_merge(instance, round.clone()).await?;
     let instruction = format!(
         concat!(
@@ -1056,13 +1067,9 @@ fn dispatch_inner<'a>(
                     ),
                 )));
             };
-            // The turn stays pending while its task instance cannot be woken; `task:start` sends it once it is.
-            if let Err(error) = wake::ensure(host, task).await? {
-                return Ok(if first_accepted.is_some() {
-                    Ok(first_accepted)
-                } else {
-                    Err(error)
-                });
+            // The turn stays pending while its task instance wakes; the end of the wake sends it.
+            if !wake::ready(host, task).await? {
+                return Ok(Ok(first_accepted));
             }
             let agent = store::agent(agent_id).await?;
             let work = tasks::find(workflow.work).await?;
@@ -1858,7 +1865,15 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
 }
 
 pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
+    // A wake a restart interrupted starts again in the background; its end resumes the steps that waited for it.
+    let waking = tasks_store::requested_wakes().await?;
+    for task in &waking {
+        wake::start(*task);
+    }
     for task in store::active_workflows().await? {
+        if waking.contains(&task) {
+            continue;
+        }
         let _lock = match host.try_lock(SLUG, &task.to_string()) {
             Ok(lock) => lock,
             Err(error) if error.code == "extension.busy" => continue,

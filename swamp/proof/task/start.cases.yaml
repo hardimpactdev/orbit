@@ -608,7 +608,7 @@ cases:
     timeout: 7200
     covers:
       - "once the first turn failed (the model upstream refuses) and the task is flagged, nothing automatic reaches the task instance, so the operator's sleep stays until task:start"
-      - "a running task whose task instance an operator put to sleep is accepted by task:start, which wakes the task instance before it resends the turn"
+      - "a running task whose task instance an operator put to sleep is accepted by task:start, which records a wake request and answers without waiting; the wake runs as its own Operation and resends the turn after it"
       - "the wake is an instance.wake Operation on the task instance, and the task instance is awake afterwards"
       - "the start's Operation succeeds and the task stays running: nothing failed against the sleeping task instance"
     summary: >-
@@ -709,10 +709,12 @@ cases:
                   - {path: status, equals: succeeded}
                   - {path: result.instance_id, equals: "${copy}"}
         expect:
+          # The start answers before the wake ends: the wake runs in its own Operation.
           - api:
               method: GET
               path: operations
               query: {kind: instance.wake, limit: 1}
+              until_seconds: 900
               expect:
                 status: 200
                 json:
@@ -721,6 +723,7 @@ cases:
           - api:
               method: GET
               path: "instances/${copy}"
+              until_seconds: 900
               expect:
                 status: 200
                 json:
