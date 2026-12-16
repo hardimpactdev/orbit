@@ -126,6 +126,11 @@ sequenceDiagram
         end
       else Linux runner (default)
         G->>I: Clone the Project's default<br/>restricted copy · reserved name
+        %%> What it does:
+        %%> - a start first requested after `instance:promote` names the eligible new default: no Instance holds the reserved name yet, so core places the copy from the Project's current `default`
+        %%> - a start that a restart interrupted after core created the copy but before the task recorded `instance_id` sends the same request again; core finds the restricted copy under the reserved name and places it from its record, not from a default promoted meanwhile (see `instance/create`)
+        %%> - that retry keeps the copy's Instance ID, Project, branch, source, node, `root`, `agent_home_files` and succeeded `instance.create`: core replays that Operation, sends no second create order, and the task binds it once and starts one implementer
+        %%> - a waiting start with no created copy resumes as before, and a task already bound to its Instance keeps it; the Tasks Start request is unchanged
         alt default is refreshing, failed or catching up
           I--xG: 409 instance.default_seed_in_flight
           G->>D: Record the wait<br/>waiting code · message · since · start policy
@@ -170,6 +175,7 @@ sequenceDiagram
           G--xC: Operation failed<br/>refusal code and message
           %%> Errors:
           %%> - core clone refusals such as `instance.default_missing`, `instance.default_elsewhere` or `instance.host_unavailable` fail `tasks.provision` and are not retried
+          %%> - an Instance under the reserved name that is not this task's restricted copy, or whose recorded placement differs, is refused `409 instance.placement_conflict` (`instance.removal_conflict` while it is destroyed); the start never falls back to the new default
         end
       end
     end
