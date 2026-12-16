@@ -290,7 +290,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn resolve_node_preserves_symlink_name_for_multicall_shims() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::os::unix::fs::symlink;
 
         let dir = std::env::temp_dir().join(format!(
             "conn-devices-node-shim-{}",
@@ -301,8 +301,7 @@ mod tests {
         std::fs::create_dir_all(&real_bin).unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir_all(&shim_bin).unwrap_or_else(|e| panic!("{e}"));
         let target = real_bin.join("vp");
-        std::fs::write(&target, "#!/bin/sh\nbasename \"$0\"\n").unwrap_or_else(|e| panic!("{e}"));
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+        conn_support::test_util::executable(&target, "#!/bin/sh\nbasename \"$0\"\n")
             .unwrap_or_else(|e| panic!("{e}"));
         let link = shim_bin.join("node");
         symlink("../current/bin/vp", &link).unwrap_or_else(|e| panic!("{e}"));
@@ -318,6 +317,11 @@ mod tests {
         let out = Run::new(resolved.display().to_string(), Vec::<String>::new())
             .output()
             .await;
+        assert!(
+            out.spawn_error.is_none(),
+            "running resolved node shim failed to spawn: {:?}",
+            out.spawn_error
+        );
         assert_eq!(
             out.stdout.trim(),
             "node",
