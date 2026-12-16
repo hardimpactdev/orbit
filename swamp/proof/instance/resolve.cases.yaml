@@ -4,7 +4,7 @@
 command: instance:resolve
 chart: instance/resolve
 target: app-dev
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 1
 
@@ -49,12 +49,13 @@ cases:
   - id: resolve-active-and-sleeping-instance
     batch: service-fleet
     exclusive: true
-    timeout: 1200
-    covers: [main, read, asleep, alternate-binding, activity]
+    timeout: 1500
+    covers: [main, read, no-operation, current-grant, asleep, alternate-binding, unsafe-target, activity]
     summary: >-
-      A web Instance created with a domain resolves by its Route's exact name (any case) to only its ID; after it
-      sleeps it still resolves and stays asleep; after its Route is renamed only the new name resolves. Activity keeps
-      the literal path and never the host.
+      A web Instance created with a domain resolves by its Route's exact name (any case) to only its ID and the read
+      starts no Operation; another node resolves it only while it holds a grant to the Instance's node, checked on each
+      read; after it sleeps it still resolves and stays asleep; after its Route is renamed only the new name resolves; a
+      custom upstream Route serves no Instance and answers 404. Activity keeps the literal path and never the host.
     setup:
       - project_fixture: {as: proj, type: generic}
     stages:
@@ -90,6 +91,63 @@ cases:
                   - {path: data, type: array, min_len: 1}
                   - {path: data.0.properties.path, equals: /api/v1/instances/resolve}
         expect: []
+      - act:
+          # Reads alone: the match, an unserved name and a malformed name start nothing and wake nothing.
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "proof-resolve.${gateway.domain_suffix}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.instance_id, equals: "${inst_id}"}
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "unserved-resolve-proof.${gateway.domain_suffix}"}
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "proof-resolve.${gateway.domain_suffix}:8443"}
+              expect: {status: 422, code: validation.failed, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          # app-prod keeps only an unrelated grant (to itself), so admission passes and the resolved Instance's own
+          # node decides. No grant to app-dev answers the same 404 as no match; the grant answers the ID; its removal
+          # ends the answer at the very next read.
+          - api: {method: DELETE, path: nodes/gateway/access/app-prod, expect: {status: 200, request: none}}
+          - api: {method: DELETE, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api: {method: PUT, path: nodes/app-prod/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "proof-resolve.${gateway.domain_suffix}"}
+              as: app-prod
+              expect: {status: 404, code: not_found, request: none}
+          - api: {method: PUT, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "proof-resolve.${gateway.domain_suffix}"}
+              as: app-prod
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.instance_id, equals: "${inst_id}"}
+          - api: {method: DELETE, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "proof-resolve.${gateway.domain_suffix}"}
+              as: app-prod
+              expect: {status: 404, code: not_found, request: none}
+          - api: {method: DELETE, path: nodes/app-prod/access/app-prod, expect: {status: 200, request: none}}
+        expect:
+          - unchanged: {since: act, what: [operations]}
       - act:
           - api:
               method: POST
@@ -145,5 +203,25 @@ cases:
               method: GET
               path: instances/resolve
               query: {domain: "proof-resolve.${gateway.domain_suffix}"}
+              expect: {status: 404, code: not_found, request: none}
+        expect: []
+      - act:
+          # A custom upstream Route is published but serves no Instance: unsafe, so no identity.
+          - api:
+              method: POST
+              path: routes
+              body:
+                domain: "proof-resolve-proxy.${gateway.domain_suffix}"
+                publication: private
+                node: app-dev
+                upstream: "http://127.0.0.1:18083"
+              operation_seconds: 180
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "proof-resolve-proxy.${gateway.domain_suffix}"}
               expect: {status: 404, code: not_found, request: none}
         expect: []
