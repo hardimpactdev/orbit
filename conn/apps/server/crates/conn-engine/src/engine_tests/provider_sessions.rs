@@ -455,3 +455,566 @@ async fn antigravity_keeps_recovering_after_replacement_open_fails() {
         "retry must not attempt to resume the abandoned native session again: {resumes:?}"
     );
 }
+
+/// A delegated child whose original run (A) launched a Claude background command, settled,
+/// and then ran a separate follow-up (B).
+mod delayed {
+    use super::*;
+    use conn_provider::ProviderEvent;
+    use conn_provider_support::ids::turn_item_from_item;
+    use tokio::sync::mpsc::Sender;
+
+    pub(super) const CHILD: &str = "thread:delegated-task:d1";
+    pub(super) const ORIGINAL: &str = "node:delegated-task:d1";
+    pub(super) const RUN_A: &str = "run:thread:delegated-task:d1:1";
+    pub(super) const RUN_B: &str = "run:thread:delegated-task:d1:2";
+    pub(super) const AT: &str = "2026-01-01T00:00:00.000Z";
+
+    pub(super) struct Family {
+        pub(super) engine: SqliteEngine,
+        pub(super) fake: Arc<FakeProvider>,
+        pub(super) child:
+            Subscription<conn_contract::ThreadStreamItem, conn_contract::GetThreadProjectionError>,
+        _db: TempDb,
+    }
+
+    /// A Claude command row as the adapter writes it for a `Bash` call with
+    /// `run_in_background`: completed once the call returned, its task still running.
+    pub(super) fn command_item(run: &str, provider_thread: &str, tool: &str) -> Value {
+        json!({"id": turn_item_from_item("claudeAgent", tool), "threadId": CHILD, "runId": run,
+            "nodeId": null, "providerThreadId": provider_thread, "providerTurnId": format!("turn:{run}"),
+            "nativeItemRef": {"driver": "claudeAgent", "nativeId": tool, "strength": "strong"},
+            "parentItemId": null, "ordinal": 0, "type": "command_execution",
+            "input": "sleep 600 && date", "status": "completed", "title": null,
+            "startedAt": AT, "completedAt": AT, "updatedAt": AT})
+    }
+
+    /// The roster entry Claude's `task_started` writes: the launching call and its row.
+    pub(super) fn launched_task(task: &str, tool: &str) -> Value {
+        json!({"taskId": task, "kind": "command", "description": "sleep 600",
+            "nativeItemId": tool, "itemId": turn_item_from_item("claudeAgent", tool),
+            "sourceThreadId": CHILD, "command": "sleep 600 && date"})
+    }
+
+    /// What `background_tasks_changed` alone knows of a task.
+    pub(super) fn sparse_task(task: &str) -> Value {
+        json!({"taskId": task, "kind": "command", "description": "sleep 600"})
+    }
+
+    impl Family {
+        /// t1 runs and hangs, delegates `d1`, whose original run A hangs too.
+        pub(super) async fn start(name: &str, provider: FakeProvider) -> Self {
+            let db = TempDb::new(name);
+            let (engine, fake) = open_with(&db, provider);
+            hanging_parent(&engine).await;
+            dispatch(&engine, delegate("d1", "hang", None)).await;
+            let mut child = engine
+                .subscribe_thread(from_json(json!({"threadId": CHILD})).unwrap())
+                .await
+                .unwrap();
+            next(&mut child).await;
+            until_provider_turn(&mut child).await;
+            Self {
+                engine,
+                fake,
+                child,
+                _db: db,
+            }
+        }
+
+        /// The live session's event channel (the child's session opened last).
+        pub(super) fn events(&self) -> Sender<ProviderEvent> {
+            crate::lock(&self.fake.last_events)
+                .as_ref()
+                .unwrap()
+                .upgrade()
+                .unwrap()
+        }
+
+        pub(super) async fn provider_thread(&self) -> Value {
+            projection(&self.engine, CHILD).await["providerThreads"][0].clone()
+        }
+
+        pub(super) async fn send(&self, event: Value) {
+            self.events().send(from_json(event).unwrap()).await.unwrap();
+        }
+
+        /// Waits for the next stored child event that `matches`.
+        pub(super) async fn until(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
+            loop {
+                let item = next(&mut self.child).await;
+                if matches(&item["event"]) {
+                    return item["event"].clone();
+                }
+            }
+        }
+
+        /// Writes `item` through the provider and waits until it is stored.
+        pub(super) async fn item(&mut self, item: Value) {
+            let id = item["id"].clone();
+            self.send(json!({"type": "turn_item.updated", "turnItem": item}))
+                .await;
+            self.until(|e| e["type"] == "turn-item.updated" && e["payload"]["id"] == id)
+                .await;
+        }
+
+        /// Sends the roster with `tasks` as the provider sends it (no run), from `session`
+        /// when given, and returns the projected tasks once it is stored.
+        pub(super) async fn roster_from(&mut self, tasks: Value, session: Option<&str>) -> Value {
+            let mut thread = self.provider_thread().await;
+            thread["pendingBackgroundTasks"] = tasks.clone();
+            if let Some(session) = session {
+                thread["providerSessionId"] = json!(session);
+            }
+            self.send(json!({"type": "provider_thread.updated", "providerThread": thread}))
+                .await;
+            self.until(|e| {
+                e["type"] == "provider-thread.updated"
+                    && e["payload"]["pendingBackgroundTasks"] == tasks
+            })
+            .await;
+            self.tasks().await
+        }
+
+        pub(super) async fn roster(&mut self, tasks: Value) -> Value {
+            self.roster_from(tasks, None).await
+        }
+
+        pub(super) async fn tasks(&self) -> Value {
+            self.provider_thread().await["pendingBackgroundTasks"].clone()
+        }
+
+        /// Ends run `ordinal` as the provider does, after `text` as its last reply.
+        pub(super) async fn settle(&mut self, ordinal: u64, run: &str, text: &str) {
+            let provider_thread = self.provider_thread().await["id"].clone();
+            let id = format!("{run}:final");
+            self.send(json!({"type": "message.updated", "message": {
+                "createdBy": "agent", "creationSource": "provider", "id": format!("message:{id}"),
+                "threadId": CHILD, "runId": run, "nodeId": null, "role": "assistant", "text": text,
+                "attachments": [], "streaming": false, "createdAt": AT, "updatedAt": AT}}))
+                .await;
+            self.item(json!({"id": format!("turn-item:{id}"), "threadId": CHILD, "runId": run,
+                "nodeId": null, "providerThreadId": provider_thread, "providerTurnId": format!("turn:{run}"),
+                "nativeItemRef": null, "parentItemId": null, "ordinal": 0, "status": "completed",
+                "title": null, "startedAt": AT, "completedAt": AT, "updatedAt": AT,
+                "type": "assistant_message", "messageId": format!("message:{id}"), "text": text,
+                "streaming": false}))
+                .await;
+            self.send(json!({"type": "turn.terminal", "providerThreadId": provider_thread,
+                "providerTurnId": format!("turn:{run}"), "runOrdinal": ordinal, "status": "completed",
+                "threadDisposition": "reusable", "childTurnsContinue": true}))
+                .await;
+            run_to_end(&self.engine, CHILD, run).await;
+        }
+
+        /// Settles run A, so the original task reaches the parent, then starts follow-up B
+        /// with `text` and waits until its provider turn runs.
+        pub(super) async fn original_then_follow_up(&mut self, text: &str) {
+            self.settle(1, RUN_A, "original done").await;
+            let parent = until_projected(&self.engine, "t1", |p| {
+                p["subagents"][0]["id"] == ORIGINAL && p["subagents"][0]["completedAt"].is_string()
+            })
+            .await;
+            assert_eq!(parent["subagents"][0]["result"], "original done");
+            self.start_follow_up(text).await;
+        }
+
+        /// Starts follow-up B with `text` and waits until its provider turn runs.
+        pub(super) async fn start_follow_up(&mut self, text: &str) {
+            dispatch(&self.engine, message(CHILD, "follow", text)).await;
+            let turn = format!("turn:{RUN_B}");
+            self.until(|e| {
+                e["type"] == "provider-turn.updated"
+                    && e["payload"]["id"] == turn
+                    && e["payload"]["status"] == "running"
+            })
+            .await;
+        }
+
+        /// The parent's row of the follow-up task.
+        pub(super) async fn follow_up(&self) -> Value {
+            let parent = projection(&self.engine, "t1").await;
+            let rows = parent["subagents"].as_array().unwrap();
+            let rows: Vec<&Value> = rows.iter().filter(|r| r["id"] != ORIGINAL).collect();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            rows[0].clone()
+        }
+
+        /// The roster tasks of every provider-thread event stored for the child.
+        pub(super) async fn raw_rosters(&self) -> Vec<Value> {
+            self.engine
+                .stored_events(0, 10_000)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    e["event"]["type"] == "provider-thread.updated"
+                        && e["event"]["threadId"] == CHILD
+                })
+                .map(|e| e["event"]["payload"]["pendingBackgroundTasks"].clone())
+                .collect()
+        }
+    }
+
+    pub(super) fn with_run(task: &Value, run: &str) -> Value {
+        let mut task = task.clone();
+        task["runId"] = json!(run);
+        task
+    }
+
+    pub(super) fn awaited(task: &Value) -> Value {
+        let mut task = task.clone();
+        task["awaited"] = json!(true);
+        task
+    }
+}
+
+use delayed::{
+    CHILD, Family, ORIGINAL, RUN_A, RUN_B, awaited, command_item, launched_task, sparse_task,
+    with_run,
+};
+
+/// Doc 227 Phase 2E: a Claude command that run A launched first reaches the roster while a
+/// separate follow-up B runs. It belongs to A, whether its launch evidence comes first or
+/// follows a sparse entry, so B may wait on it and clear it without owning it, and B's result
+/// reaches the parent while A's command stays on the child.
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_claude_command_keeps_its_launch_run() {
+    for sparse_first in [false, true] {
+        let mut family = Family::start(
+            &format!("delayed-claude-launch-run-{sparse_first}"),
+            FakeProvider::new("claudeAgent"),
+        )
+        .await;
+        let provider_thread = family.provider_thread().await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        family
+            .item(command_item(RUN_A, &provider_thread, "toolu_launch"))
+            .await;
+        // The fake's `background-task-hang` lists `bg-1` with nothing but its id at B's start.
+        family
+            .original_then_follow_up(if sparse_first {
+                "background-task-hang"
+            } else {
+                "hang"
+            })
+            .await;
+        let launched = launched_task("bg-1", "toolu_launch");
+        let mut sent = vec![];
+        if sparse_first {
+            // No evidence yet: the entry takes the active run, as before.
+            let started = family
+                .until(|e| {
+                    e["type"] == "provider-thread.updated"
+                        && e["payload"]["pendingBackgroundTasks"][0]["taskId"] == "bg-1"
+                })
+                .await;
+            assert!(started["payload"]["pendingBackgroundTasks"][0]["nativeItemId"].is_null());
+            sent.push(started["payload"]["pendingBackgroundTasks"].clone());
+            let tasks = family.tasks().await;
+            assert_eq!(tasks[0]["taskId"], "bg-1", "{tasks}");
+            assert_eq!(tasks[0]["runId"], RUN_B, "{tasks}");
+        }
+        let tasks = family.roster(json!([launched])).await;
+        sent.push(json!([launched]));
+        assert_eq!(tasks, json!([with_run(&launched, RUN_A)]), "{sparse_first}");
+
+        // B marks it, through the live session or as Claude's roster reports it.
+        let marked = if sparse_first {
+            let wait = family
+                .engine
+                .await_background_tasks(CHILD.into(), vec!["bg-1".into()], true)
+                .await
+                .unwrap();
+            assert_eq!(wait.matched, ["bg-1"]);
+            let marked = family
+                .until(|e| {
+                    e["type"] == "provider-thread.updated"
+                        && e["payload"]["pendingBackgroundTasks"][0]["awaited"] == true
+                })
+                .await;
+            sent.push(marked["payload"]["pendingBackgroundTasks"].clone());
+            family.tasks().await
+        } else {
+            let marked = json!([awaited(&sparse_task("bg-1"))]);
+            sent.push(marked.clone());
+            family.roster(marked).await
+        };
+        assert_eq!(marked[0]["runId"], RUN_A, "{marked}");
+        assert_eq!(marked[0]["awaited"], true);
+
+        // B's own work ends: its result reaches the parent though A's command is awaited.
+        family.settle(2, RUN_B, "follow-up done").await;
+        let follow_up = family.follow_up().await;
+        assert!(
+            follow_up["completedAt"].is_string(),
+            "B's result is held by A's command: {follow_up}"
+        );
+        assert_eq!(follow_up["status"], "completed");
+        assert_eq!(follow_up["result"], "follow-up done");
+        let child = projection(&family.engine, CHILD).await;
+        let runs: Vec<_> = child["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["id"].clone(), r["delegatedTaskId"].clone()))
+            .collect();
+        assert_eq!(runs[1], (json!(RUN_B), follow_up["id"].clone()), "{runs:?}");
+        // A's command still shows on the child, awaited, under A.
+        let held = &child["providerThreads"][0]["pendingBackgroundTasks"];
+        assert_eq!(held[0]["runId"], RUN_A, "{held}");
+        assert_eq!(held[0]["awaited"], true);
+        let shell = family
+            .engine
+            .inner()
+            .db(|store| {
+                let tx = store.tx()?;
+                let row = crate::shell::thread_shell(&tx, CHILD);
+                tx.rollback();
+                row
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            shell["pendingBackgroundTasks"][0]["taskId"], "bg-1",
+            "{shell}"
+        );
+
+        // Clearing the wait leaves the owner as it is.
+        let cleared = if sparse_first {
+            let wait = family
+                .engine
+                .await_background_tasks(CHILD.into(), vec!["bg-1".into()], false)
+                .await
+                .unwrap();
+            assert_eq!(wait.matched, ["bg-1"]);
+            let cleared = family
+                .until(|e| {
+                    e["type"] == "provider-thread.updated"
+                        && e["payload"]["pendingBackgroundTasks"][0]["taskId"] == "bg-1"
+                        && e["payload"]["pendingBackgroundTasks"][0]["awaited"].is_null()
+                })
+                .await;
+            sent.push(cleared["payload"]["pendingBackgroundTasks"].clone());
+            family.tasks().await
+        } else {
+            let cleared = json!([sparse_task("bg-1")]);
+            sent.push(cleared.clone());
+            family.roster(cleared).await
+        };
+        assert_eq!(cleared[0]["runId"], RUN_A, "{cleared}");
+        assert!(cleared[0]["awaited"].is_null());
+
+        // A label never crosses a known session replacement.
+        let replaced = json!([sparse_task("bg-1")]);
+        sent.push(replaced.clone());
+        let tasks = family
+            .roster_from(replaced.clone(), Some("provider-session:replacement"))
+            .await;
+        assert_eq!(
+            tasks, replaced,
+            "no run is active, and A's label stays behind"
+        );
+
+        // The provider's events are stored as it sent them, in order: no run added.
+        let raw = family.raw_rosters().await;
+        let mut rest = raw.iter();
+        for tasks in &sent {
+            assert!(
+                rest.any(|stored| stored == tasks),
+                "{sparse_first}: {tasks} not stored as sent: {raw:?}"
+            );
+        }
+    }
+}
+
+/// Control: a command B launched itself belongs to B. While B waits on it, B's result stays
+/// with the child; once B clears the wait, the result reaches the parent.
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_claude_command_of_the_follow_up_holds_its_result() {
+    let mut family = Family::start(
+        "delayed-claude-follow-up-command",
+        FakeProvider::new("claudeAgent"),
+    )
+    .await;
+    family.original_then_follow_up("background-task-hang").await;
+    let provider_thread = family.provider_thread().await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    family
+        .item(command_item(RUN_B, &provider_thread, "toolu_follow_up"))
+        .await;
+    let launched = launched_task("bg-1", "toolu_follow_up");
+    let tasks = family.roster(json!([launched])).await;
+    assert_eq!(tasks, json!([with_run(&launched, RUN_B)]));
+    let wait = family
+        .engine
+        .await_background_tasks(CHILD.into(), vec!["bg-1".into()], true)
+        .await
+        .unwrap();
+    assert_eq!(wait.matched, ["bg-1"]);
+    family
+        .until(|e| {
+            e["type"] == "provider-thread.updated"
+                && e["payload"]["pendingBackgroundTasks"][0]["awaited"] == true
+        })
+        .await;
+    family.settle(2, RUN_B, "follow-up done").await;
+    let follow_up = family.follow_up().await;
+    assert!(follow_up["completedAt"].is_null(), "{follow_up}");
+    let wait = family
+        .engine
+        .await_background_tasks(CHILD.into(), vec!["bg-1".into()], false)
+        .await
+        .unwrap();
+    assert_eq!(wait.matched, ["bg-1"]);
+    let parent = until_projected(&family.engine, "t1", |p| {
+        p["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] != ORIGINAL && r["completedAt"].is_string())
+    })
+    .await;
+    let follow_up = family.follow_up().await;
+    assert_eq!(follow_up["status"], "completed", "{parent}");
+    assert_eq!(follow_up["result"], "follow-up done");
+    assert_eq!(family.tasks().await[0]["runId"], RUN_B);
+}
+
+/// Control: without complete, consistent launch evidence a delayed entry keeps the earlier
+/// rule (the active run), and a run the provider names stays.
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_claude_command_without_launch_proof_keeps_the_active_run() {
+    let mut family = Family::start(
+        "delayed-claude-without-proof",
+        FakeProvider::new("claudeAgent"),
+    )
+    .await;
+    let provider_thread = family.provider_thread().await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    family
+        .item(command_item(RUN_A, &provider_thread, "toolu_launch"))
+        .await;
+    // A tool row of another kind, and a row under the Claude id with another driver's ref.
+    let mut tool = command_item(RUN_A, &provider_thread, "toolu_tool");
+    tool["type"] = json!("dynamic_tool");
+    tool["toolName"] = json!("Read");
+    tool["input"] = json!({});
+    family.item(tool).await;
+    let mut foreign = command_item(RUN_A, &provider_thread, "toolu_foreign");
+    foreign["nativeItemRef"]["driver"] = json!("codex");
+    family.item(foreign).await;
+    let mut weak = command_item(RUN_A, &provider_thread, "toolu_weak");
+    weak["nativeItemRef"]["strength"] = json!("weak");
+    family.item(weak).await;
+    family.original_then_follow_up("hang").await;
+
+    let explicit = with_run(&launched_task("explicit", "toolu_launch"), "run:named");
+    assert_eq!(family.roster(json!([explicit])).await, json!([explicit]));
+    let mut other_item = launched_task("other-item", "toolu_launch");
+    other_item["itemId"] = json!("turn-item:another");
+    let mut other_source = launched_task("other-source", "toolu_launch");
+    other_source["sourceThreadId"] = json!("t1");
+    let mut monitor = launched_task("monitor", "toolu_launch");
+    monitor["kind"] = json!("monitor");
+    for task in [
+        other_item,
+        other_source,
+        monitor,
+        launched_task("wrong-kind", "toolu_tool"),
+        launched_task("wrong-driver", "toolu_foreign"),
+        launched_task("weak", "toolu_weak"),
+        launched_task("unknown", "toolu_missing"),
+        sparse_task("absent"),
+    ] {
+        let tasks = family.roster(json!([task])).await;
+        assert_eq!(tasks, json!([with_run(&task, RUN_B)]), "{task}");
+    }
+    // Two entries naming one call prove nothing about either.
+    let first = launched_task("first", "toolu_launch");
+    let second = launched_task("second", "toolu_launch");
+    let tasks = family.roster(json!([first, second])).await;
+    assert_eq!(
+        tasks,
+        json!([with_run(&first, RUN_B), with_run(&second, RUN_B)])
+    );
+}
+
+/// Control: after the session is replaced, reused task and tool ids prove nothing: A's row
+/// came from the earlier session.
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_claude_command_after_a_session_change_keeps_the_active_run() {
+    let mut family = Family::start(
+        "delayed-claude-session-change",
+        FakeProvider::new("claudeAgent"),
+    )
+    .await;
+    let provider_thread = family.provider_thread().await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    family
+        .item(command_item(RUN_A, &provider_thread, "toolu_launch"))
+        .await;
+    let launched = launched_task("bg-1", "toolu_launch");
+    let tasks = family.roster(json!([launched])).await;
+    assert_eq!(tasks, json!([with_run(&launched, RUN_A)]));
+    family.settle(1, RUN_A, "original done").await;
+    family.engine.inner().close_session(CHILD).await;
+    assert_eq!(family.tasks().await, json!([]));
+    family.start_follow_up("hang").await;
+    let sessions: Vec<_> = projection(&family.engine, CHILD).await["providerSessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["id"].clone(), s["status"].clone()))
+        .collect();
+    assert_eq!(
+        sessions,
+        [
+            (
+                json!(format!("provider-session:{CHILD}:{RUN_A}")),
+                json!("stopped")
+            ),
+            (
+                json!(format!("provider-session:{CHILD}:{RUN_B}")),
+                json!("ready")
+            ),
+        ],
+        "B runs in a new session"
+    );
+    let tasks = family.roster(json!([launched])).await;
+    assert_eq!(tasks, json!([with_run(&launched, RUN_B)]));
+}
+
+/// Control: another provider's roster keeps the earlier rule, whatever its rows say.
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_claude_command_rule_leaves_other_providers_alone() {
+    let mut family = Family::start(
+        "delayed-claude-other-provider",
+        FakeProvider::new("claudeAgent").with_driver("codex"),
+    )
+    .await;
+    let provider_thread = family.provider_thread().await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut row = command_item(RUN_A, &provider_thread, "call_launch");
+    row["id"] = json!(conn_provider_support::ids::turn_item_from_item(
+        "codex",
+        "call_launch"
+    ));
+    row["nativeItemRef"]["driver"] = json!("codex");
+    family.item(row.clone()).await;
+    family.original_then_follow_up("hang").await;
+    let mut task = launched_task("bg-1", "call_launch");
+    task["itemId"] = row["id"].clone();
+    let tasks = family.roster(json!([task])).await;
+    assert_eq!(tasks, json!([with_run(&task, RUN_B)]));
+}
