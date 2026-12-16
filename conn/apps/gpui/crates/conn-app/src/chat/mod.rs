@@ -420,6 +420,9 @@ pub(crate) struct ChatView {
     queue: queue_tray::QueueState,
     /// Messages on their way to the server, which the tray shows below the queued ones.
     pending_sends: Vec<PendingSendRow>,
+    /// Optimistic user bubbles for newly sent messages on an idle connected thread so Send feels
+    /// instant before the server echoes `turn-item:{messageId}`.
+    optimistic_sends: Vec<conn_state::TimelineEntry>,
     composer: Entity<Composer>,
     _input_sub: Subscription,
     /// Live connection for card actions (answers, secrets, omitted tool output).
@@ -759,6 +762,7 @@ impl ChatView {
             editing_queued_run_id: None,
             queue: queue_tray::QueueState::new(),
             pending_sends: Vec::new(),
+            optimistic_sends: Vec::new(),
             composer,
             _input_sub: input_sub,
             connection,

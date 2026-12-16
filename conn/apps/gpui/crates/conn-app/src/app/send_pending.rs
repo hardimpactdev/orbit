@@ -165,7 +165,9 @@ impl PendingSends {
             }
             let scope = OutboxScope::new(account, "");
             crate::live::RT.block_on(async move {
-                let store = Outbox::open(&path, scope)
+                let outbox_file = conn_cache::outbox_path(&path);
+                let legacy = (path != std::path::Path::new(":memory:")).then_some(path.as_path());
+                let store = Outbox::open_dedicated(&outbox_file, legacy, scope)
                     .await
                     .map_err(|err| err.to_string())?;
                 store.recover().await.map_err(|err| err.to_string())?;
@@ -284,6 +286,48 @@ impl PendingSends {
                 }),
         );
         rows
+    }
+
+    /// Optimistic user bubbles for newly sent messages on an idle, connected thread at the live
+    /// tail so pressing Send shows the user's message immediately at 0 ms before the server echo.
+    /// Uses `turn-item:{messageId}` so the server's echoed row replaces it in-place with zero jump.
+    pub(crate) fn optimistic_entries(
+        &self,
+        environment: Option<&str>,
+        thread_id: &str,
+        connected: bool,
+        working: bool,
+        at_tail: bool,
+    ) -> Vec<conn_state::TimelineEntry> {
+        if !connected || working || !at_tail {
+            return Vec::new();
+        }
+        let Some(env) = environment else {
+            return Vec::new();
+        };
+        self.thread_entries(env, thread_id)
+            .filter(|entry| {
+                // Messages with attachments carry temporary pre-claim upload ids; let the
+                // server's echo adopt `ChatView::sent_images` under the claimed server ids.
+                entry.files.is_empty()
+                    && entry.intent != SendIntent::Queue
+                    && matches!(
+                        entry.state,
+                        OutboxState::Pending | OutboxState::Sending | OutboxState::Accepted
+                    )
+            })
+            .map(|entry| conn_state::TimelineEntry::User {
+                id: format!("turn-item:{}", entry.message_id),
+                text: entry.text.clone(),
+                created_by_agent: false,
+                sender: None,
+                created_at: None,
+                attachments: Vec::new(),
+                is_steer: false,
+                review_comments: Vec::new(),
+                run_id: None,
+            })
+            .collect()
     }
 
     /// Records a generated send that is on its way and returns its id.
@@ -410,17 +454,26 @@ impl ConnApp {
         self.sends.ensure(&account);
         self.reconcile_outbox();
         self.pump_outbox(cx);
-        let rows = match self.layout.selected_thread_id.as_deref() {
-            Some(thread_id) if self.draft.is_none() => self.sends.rows(
-                self.thread_env(thread_id),
-                thread_id,
-                self.thread_connected(thread_id),
-                now_ms(),
-            ),
-            _ => Vec::new(),
+        let (rows, optimistic, selected_thread) = match self.layout.selected_thread_id.as_deref() {
+            Some(thread_id) if self.draft.is_none() => {
+                let env = self.thread_env(thread_id);
+                let connected = self.thread_connected(thread_id);
+                let thread = self.thread(thread_id);
+                let working = thread.is_some_and(|t| t.working);
+                let at_tail = thread.is_none_or(|t| !t.has_newer_history);
+                (
+                    self.sends.rows(env, thread_id, connected, now_ms()),
+                    self.sends
+                        .optimistic_entries(env, thread_id, connected, working, at_tail),
+                    thread,
+                )
+            }
+            _ => (Vec::new(), Vec::new(), None),
         };
-        self.chat
-            .update(cx, |chat, cx| chat.set_pending_sends(rows, cx));
+        self.chat.update(cx, |chat, cx| {
+            chat.set_pending_sends(rows, cx);
+            chat.set_optimistic_sends(optimistic, selected_thread, cx);
+        });
     }
 
     /// Ends the entries whose message the thread in memory already shows, in whatever state:

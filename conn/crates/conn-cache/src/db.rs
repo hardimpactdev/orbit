@@ -16,9 +16,42 @@ use crate::rows::{self, Row};
 
 /// Bumped when the tables change; an older file is dropped and refetched (`open`), except a
 /// version [`open_file`] upgrades in place.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS rows (
+  env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+  ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+  body TEXT NOT NULL,
+  UNIQUE (env, thread, kind, id));
+CREATE INDEX IF NOT EXISTS rows_timeline ON rows(env, thread, ord) WHERE ord IS NOT NULL;
+CREATE INDEX IF NOT EXISTS rows_by_run ON rows(env, thread, kind, run);
+CREATE INDEX IF NOT EXISTS rows_control_run ON rows(env, thread, run) WHERE ord IS NULL;
+CREATE INDEX IF NOT EXISTS rows_control_live ON rows(env, thread) WHERE ord IS NULL AND live = 1;
+CREATE INDEX IF NOT EXISTS rows_remote_subagents ON rows(env, thread)
+  WHERE kind = 'subagents'
+    AND json_extract(body, '$.status') IN ('pending', 'running', 'waiting')
+    AND json_extract(body, '$.remoteChild.environmentId') IS NOT NULL
+    AND json_extract(body, '$.remoteChild.threadId') IS NOT NULL;
+CREATE TABLE IF NOT EXISTS history_ranges (
+  env TEXT NOT NULL, thread TEXT NOT NULL, lo REAL NOT NULL, hi REAL NOT NULL, older TEXT,
+  PRIMARY KEY (env, thread, lo)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rows_visible_id ON rows(env, thread, json_extract(body, '$.item.id')) WHERE kind = 'visible';
+CREATE TABLE IF NOT EXISTS threads (
+  env TEXT NOT NULL, thread TEXT NOT NULL,
+  cursor INTEGER, older TEXT, record TEXT,
+  opened_at INTEGER NOT NULL DEFAULT 0, active_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (env, thread)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shells (
+  env TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS attachment_images (
+  position INTEGER PRIMARY KEY, environment TEXT NOT NULL, thread TEXT NOT NULL,
+  version TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(environment,thread,version));
+";
+
+/// The tables of version 3 (before the outbox and `ROWID` migration), to build an old file in tests.
+#[cfg(test)]
+pub(crate) const SCHEMA_V3_FOR_TEST: &str = "
 CREATE TABLE IF NOT EXISTS rows (
   env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
   ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
@@ -43,10 +76,6 @@ CREATE TABLE IF NOT EXISTS attachment_images (
   position INTEGER PRIMARY KEY, environment TEXT NOT NULL, thread TEXT NOT NULL,
   version TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(environment,thread,version));
 ";
-
-/// The tables of version 3, before the outbox, to build an old file in tests.
-#[cfg(test)]
-pub(crate) const SCHEMA_V3_FOR_TEST: &str = SCHEMA;
 
 /// Window bounds: whole turns, until 5 user turns or 40 rows, never past 75 rows or 1 MiB.
 const MIN_ROWS: usize = 40;
@@ -123,6 +152,9 @@ pub(crate) struct ThreadWrite {
     pub edits: HashMap<String, Row>,
     /// Drop the thread from the device.
     pub forget: bool,
+    /// Drop disconnected scroll-back `history_ranges` (and their rows) for a closed thread while
+    /// preserving its continuous live tail and `older` cursor.
+    pub trim_disconnected: bool,
     pub rows: HashMap<(String, String), Option<Row>>,
     pub record: Option<Value>,
     pub record_fields: Option<Value>,
@@ -146,6 +178,11 @@ impl ThreadWrite {
                 ..later
             };
             return;
+        }
+        if !later.spans.is_empty() {
+            self.trim_disconnected = false;
+        } else {
+            self.trim_disconnected |= later.trim_disconnected;
         }
         self.edits.extend(later.edits);
         self.spans.extend(later.spans);
@@ -191,10 +228,18 @@ fn ms_of(record: &Value) -> i64 {
 /// The path [`open`] reads as "a database in memory".
 pub(crate) const IN_MEMORY: &str = ":memory:";
 
-/// One pool per file for the whole process: every environment's task shares its one
-/// connection, so their writes queue in the pool instead of failing on `SQLITE_BUSY`.
+/// One writer pool per file for the whole process: every environment's task shares its one
+/// writer connection, so their writes queue in the pool instead of failing on `SQLITE_BUSY`.
 static POOLS: std::sync::Mutex<Vec<(std::path::PathBuf, SqlitePool)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Read-only WAL pools per file so concurrent thread opens, index loads, image fetches, and
+/// remote-child queries never block behind writes, shell saves, or incremental vacuums.
+static READ_POOLS: std::sync::Mutex<Vec<(std::path::PathBuf, SqlitePool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Concurrent WAL reader connections per device database file.
+const READER_POOL_SIZE: u32 = 4;
 
 /// Bound WAL growth on the device database (4 MiB).
 const JOURNAL_SIZE_LIMIT_BYTES: &str = "4194304";
@@ -258,6 +303,61 @@ fn shared(path: &Path) -> Option<SqlitePool> {
         .map(|(_, pool)| pool.clone())
 }
 
+fn shared_read(path: &Path) -> Option<SqlitePool> {
+    READ_POOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(p, pool)| p == path && !pool.is_closed())
+        .map(|(_, pool)| pool.clone())
+}
+
+/// Opens (or reuses) a read-only WAL connection pool for `path`. In-memory databases share the
+/// single writer `fallback` pool because SQLite `:memory:` is per-connection.
+pub(crate) async fn open_read(
+    path: &Path,
+    fallback: &SqlitePool,
+) -> Result<SqlitePool, sqlx::Error> {
+    if path == Path::new(IN_MEMORY) {
+        return Ok(fallback.clone());
+    }
+    if let Some(pool) = shared_read(path) {
+        return Ok(pool);
+    }
+    let pool = SqlitePoolOptions::new()
+        .max_connections(READER_POOL_SIZE)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .read_only(true)
+                .create_if_missing(false)
+                .pragma("query_only", "ON")
+                .busy_timeout(std::time::Duration::from_secs(5)),
+        )
+        .await?;
+    let first = {
+        let mut pools = READ_POOLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pools.retain(|(_, pool)| !pool.is_closed());
+        let first = pools
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, pool)| pool.clone());
+        if first.is_none() {
+            pools.push((path.to_owned(), pool.clone()));
+        }
+        first
+    };
+    match first {
+        Some(first) => {
+            pool.close().await;
+            Ok(first)
+        }
+        None => Ok(pool),
+    }
+}
+
 async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let mut file = std::fs::OpenOptions::new();
     file.create(true).append(true);
@@ -284,15 +384,49 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .fetch_one(&pool)
         .await?;
     if version != SCHEMA_VERSION {
-        // Versions 2, 3 and 4 only add indexes and tables. Keep existing rows; the outbox (4)
-        // holds unsent messages and is never dropped.
-        if !matches!(version, 1..=3) {
+        // Versions 1 through 5 upgrade in place. Keep existing rows and convert `rows` from
+        // `WITHOUT ROWID` to a standard `ROWID` table so the six secondary indexes store 8-byte
+        // rowids instead of duplicating the composite text key and cramming large JSON bodies
+        // into the primary key B-tree.
+        if !matches!(version, 1..=5) {
             pool.execute(
                 "DROP TABLE IF EXISTS history_ranges; DROP TABLE IF EXISTS rows; DROP TABLE IF EXISTS threads;
              DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS thread_views;
              DROP TABLE IF EXISTS thread_task_links; DROP TABLE IF EXISTS thread_outlines;",
             )
             .await?;
+        } else {
+            let rows_sql: Option<String> = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rows'",
+            )
+            .fetch_optional(&pool)
+            .await?;
+            if rows_sql
+                .as_deref()
+                .is_some_and(|sql| sql.to_ascii_uppercase().contains("WITHOUT ROWID"))
+            {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                sqlx::query(
+                    "CREATE TABLE rows_v6 (
+                       env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+                       ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+                       body TEXT NOT NULL,
+                       UNIQUE (env, thread, kind, id))",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO rows_v6 (env, thread, kind, id, ord, run, live, seq, body)
+                     SELECT env, thread, kind, id, ord, run, live, seq, body FROM rows",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("DROP TABLE rows").execute(&mut *tx).await?;
+                sqlx::query("ALTER TABLE rows_v6 RENAME TO rows")
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
         }
         pool.execute(SCHEMA).await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -300,6 +434,7 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         )))
         .execute(&pool)
         .await?;
+        let _ = incremental_vacuum(&pool).await;
     }
     // Every version keeps the outbox: an older file gains it here, untouched rows and all.
     pool.execute(crate::outbox::SCHEMA).await?;
@@ -358,12 +493,12 @@ pub(crate) async fn open_existing(path: &Path) -> Result<(SqlitePool, bool), sql
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    // Versions 1 and 2 have a single continuous tail.
+    // Versions 1 and 2 have a single continuous tail; 3+ track ranges and partial indexes.
     if !(1..=SCHEMA_VERSION).contains(&version) {
         pool.close().await;
         return Err(sqlx::Error::RowNotFound);
     }
-    Ok((pool, version == SCHEMA_VERSION))
+    Ok((pool, version >= 3))
 }
 
 pub(crate) async fn read_index(
@@ -595,6 +730,26 @@ pub(crate) async fn commit(
                 .await?;
             continue;
         }
+        if write.trim_disconnected {
+            let ranges: Vec<(f64, f64)> = sqlx::query_as(
+                "DELETE FROM history_ranges WHERE env = ? AND thread = ? RETURNING lo, hi",
+            )
+            .bind(env)
+            .bind(&thread)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (lo, hi) in ranges {
+                sqlx::query(
+                    "DELETE FROM rows WHERE env = ? AND thread = ? AND ord IS NOT NULL AND ord >= ? AND ord <= ?",
+                )
+                .bind(env)
+                .bind(&thread)
+                .bind(lo)
+                .bind(hi)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         for mut span in write.spans {
             let rows = std::mem::take(&mut span.rows);
             if let Some(cursor) = merge_span(&mut tx, env, &thread, span).await? {
@@ -613,20 +768,26 @@ pub(crate) async fn commit(
             match row {
                 Some(row) => {
                     sqlx::query(
-                        "INSERT OR REPLACE INTO rows (env, thread, kind, id, ord, run, live, seq, body)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO rows (env, thread, kind, id, ord, run, live, seq, body)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT (env, thread, kind, id) DO UPDATE SET
+                           ord = excluded.ord,
+                           run = excluded.run,
+                           live = excluded.live,
+                           seq = excluded.seq,
+                           body = excluded.body",
                     )
-                        .bind(env)
-                        .bind(&thread)
-                        .bind(kind)
-                        .bind(id)
-                        .bind(row.ord)
-                        .bind(&row.run)
-                        .bind(row.live)
-                        .bind(seq)
-                        .bind(row.body.to_string())
-                        .execute(&mut *tx)
-                        .await?;
+                    .bind(env)
+                    .bind(&thread)
+                    .bind(kind)
+                    .bind(id)
+                    .bind(row.ord)
+                    .bind(&row.run)
+                    .bind(row.live)
+                    .bind(seq)
+                    .bind(row.body.to_string())
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 None => {
                     sqlx::query(
@@ -1284,5 +1445,55 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
         let all = active_remote_children(&pool).await.unwrap_or_default();
         assert!(all.iter().any(|w| w.thread_id == "child-5"), "{all:?}");
+    }
+
+    #[tokio::test]
+    async fn active_remote_children_uses_partial_index_and_reader_pool_does_not_block_on_writer() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("threads.sqlite3");
+        let writer = open(&path).await.unwrap_or_else(|e| panic!("{e}"));
+        let reader = open_read(&path, &writer)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let plan_rows = sqlx::query(
+            "EXPLAIN QUERY PLAN
+             SELECT thread,
+                    json_extract(body, '$.remoteChild.environmentId'),
+                    json_extract(body, '$.remoteChild.threadId')
+             FROM rows
+             WHERE kind = 'subagents'
+               AND json_extract(body, '$.status') IN ('pending', 'running', 'waiting')
+               AND json_extract(body, '$.remoteChild.environmentId') IS NOT NULL
+               AND json_extract(body, '$.remoteChild.threadId') IS NOT NULL",
+        )
+        .fetch_all(&reader)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        let plan = plan_rows
+            .iter()
+            .map(|row| row.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("rows_remote_subagents"),
+            "expected rows_remote_subagents index, got:\n{plan}"
+        );
+
+        // Hold an open write transaction on the single writer connection while reading concurrently.
+        let mut tx = writer.begin().await.unwrap_or_else(|e| panic!("{e}"));
+        sqlx::query("INSERT INTO shells (env, body) VALUES ('e1', X'0102')")
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let found = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            active_remote_children(&reader),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("reader pool stalled behind open writer transaction"))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(found.is_empty());
+        tx.rollback().await.unwrap_or_else(|e| panic!("{e}"));
     }
 }

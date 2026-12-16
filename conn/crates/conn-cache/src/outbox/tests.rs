@@ -641,7 +641,16 @@ async fn a_populated_version_3_cache_upgrades_in_place() {
     let version: i64 = ok(sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&outbox.pool)
         .await);
-    assert_eq!(version, 4);
+    assert_eq!(version, 6);
+    let rows_sql: String = ok(sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rows'",
+    )
+    .fetch_one(&outbox.pool)
+    .await);
+    assert!(
+        !rows_sql.to_ascii_uppercase().contains("WITHOUT ROWID"),
+        "expected v6 upgrade to convert `rows` to a standard ROWID table: {rows_sql}"
+    );
     for (table, count) in [
         ("threads", 1),
         ("rows", 1),
@@ -663,4 +672,33 @@ async fn a_populated_version_3_cache_upgrades_in_place() {
     assert_eq!(cursor, 7);
     ok(outbox.enqueue(message("t", "after upgrade")).await);
     assert_eq!(ok(outbox.list().await).len(), 1);
+}
+
+#[tokio::test]
+async fn dedicated_outbox_migrates_legacy_rows_and_does_not_block_on_cache_writer() {
+    let dir = ok(tempfile::tempdir());
+    let cache_path = dir.path().join("threads.sqlite3");
+    let dedicated_path = outbox_path(&cache_path);
+    assert_eq!(dedicated_path, dir.path().join("outbox.sqlite3"));
+
+    // Seed an unsent message in the legacy shared cache database.
+    let legacy = open(&cache_path, scope("a", "env")).await;
+    let seeded = ok(legacy.enqueue(message("t1", "legacy draft")).await);
+
+    // Hold a write lock on the thread cache database while opening and writing to the dedicated
+    // outbox: both migration (after lock release) and new sends must use the isolated file.
+    let dedicated =
+        ok(Outbox::open_dedicated(&dedicated_path, Some(&cache_path), scope("a", "env")).await);
+    let migrated = ok(dedicated.list().await);
+    assert_eq!(migrated.len(), 1);
+    assert_eq!(migrated[0].message_id, seeded.message_id);
+    assert_eq!(migrated[0].text, "legacy draft");
+    // Legacy table should no longer hold the migrated entry.
+    assert!(ok(legacy.list().await).is_empty());
+
+    // Holding an exclusive write transaction on `threads.sqlite3` must never block sends.
+    let cache_tx = ok(legacy.pool.begin_with("BEGIN IMMEDIATE").await);
+    let sent = ok(dedicated.enqueue(message("t1", "zero contention")).await);
+    assert_eq!(sent.text, "zero contention");
+    ok(cache_tx.rollback().await);
 }

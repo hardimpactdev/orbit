@@ -852,3 +852,51 @@ fn a_send_while_a_turn_runs_queues_or_steers_as_chosen(cx: &mut TestAppContext) 
         );
     }
 }
+
+#[gpui_kit::test]
+fn an_idle_send_appears_optimistically_at_once_and_dedupes_on_echo(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
+    // The testkit snapshot carries an active run; mark the thread idle so Send starts a new turn.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            if let Some(thread) = app.thread_mut(OPEN) {
+                thread.working = false;
+                thread.revision = thread.revision.wrapping_add(1);
+            }
+            app.sync_chat(cx);
+        });
+    });
+
+    let before_rows = cx.read(|cx| app.read(cx).chat.read(cx).timeline_rows_for_test());
+    send(cx, window, &app, "instant optimistic bubble", Vec::new());
+    // Before the server echoes the message (and before SLOW_SEND_AFTER), the user bubble is
+    // already visible in the timeline and persisted in the dedicated outbox.sqlite3 file.
+    assert!(
+        dir.path().join("outbox.sqlite3").exists(),
+        "dedicated outbox.sqlite3 created beside threads.sqlite3"
+    );
+    let message_id = cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.chat.read(cx).timeline_rows_for_test(),
+            before_rows + 1,
+            "optimistic user bubble shows immediately at t=0"
+        );
+        entries(app)[0].message_id.clone()
+    });
+    // When the server echoes the exact turn-item:{message_id}, the bubble deduplicates in place.
+    show_in_thread(cx, &app, &message_id);
+    settle(cx);
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.chat.read(cx).timeline_rows_for_test(),
+            before_rows + 1,
+            "server echo replaces optimistic bubble without duplication"
+        );
+        assert!(entries(app).is_empty(), "reconciled outbox entry removed");
+    });
+}
