@@ -69,24 +69,25 @@ pub(crate) const AUDIT_COMMAND: &str = "gateway:auto-signing:reconcile";
 /// Audit command recorded in `activities` for durable macOS fixed-path migration outcomes.
 pub(crate) const MACOS_FIXED_PATH_AUDIT_COMMAND: &str = "gateway:auto-release:macos-fixed-path";
 
-/// Approved live `mini` Technician baseline commit (`112da45a`) permitted solely for the initial
+/// Approved live `mini` Technician baseline commit (`13e0444d`) permitted solely for the initial
 /// transition to signed fixed-path Darwin Technician builds. Never re-admitted after `mini` has
 /// migrated to a confirmed signed Technician worker.
-pub(crate) const TRUSTED_BASELINE_SIGNER_COMMIT: &str = "112da45a4483ad4eafe7917ae9a73f747446d225";
+pub(crate) const TRUSTED_BASELINE_SIGNER_COMMIT: &str = "13e0444dba5c539042b74e2bc3b59aec7cc6a32f";
 
-/// Confirmed observed running executable SHA-256 of the approved `112da45a` baseline on both Macs.
+/// Confirmed observed running executable SHA-256 of the approved `13e0444d` baseline on both Macs.
 pub(crate) const TRUSTED_BASELINE_SIGNER_BINARY_SHA256: &str =
-    "af8743a963e0cf143dece3014621c1ad3e0dcd72b39847b5134a90dd45bec411";
+    "58fa490ccb10ff8c426032d1fd98273a7aac1de31e39dd476c32e44f2a33c70c";
 
-/// Confirmed tarball SHA-256 of the approved `112da45a` baseline bound by both Macs' successful
+/// Confirmed tarball SHA-256 of the approved `13e0444d` baseline bound by both Macs' successful
 /// `tool.update` receipts.
 pub(crate) const TRUSTED_BASELINE_SIGNER_TARBALL_SHA256: &str =
-    "884d8656b24c6176fe4f8b759fc750a48ab35327536d15c0b793bbcd7966c07f";
+    "e34410eba60c3c00946c6c1fe27fd66b6f9bf2e0e784e6b270604b0592f7822e";
 
-/// Pre-migration `refs/heads/main` tip prior to fixed-path migration support. Commits at or older
-/// than this commit on `main` lack fixed-path migration support and must not be installed as the
-/// first signed Darwin Technician release.
-pub(crate) const PRE_MIGRATION_MAIN_COMMIT: &str = "44a6950c08a1cd1e381cfeebf7494be80a27e1bc";
+/// Exact stable Mac fixed-path Technician implementation commit required (or a proven
+/// descendant on protected `refs/heads/main`) before any unmigrated Mac performs its initial
+/// signed install.
+pub(crate) const DARWIN_FIXED_PATH_CAPABLE_COMMIT: &str =
+    "4397f0a3e78f52a436503c33f524f08c46c7cae3";
 
 /// Audit path recorded alongside [`AUDIT_COMMAND`].
 const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
@@ -1709,8 +1710,8 @@ pub(crate) enum SigningFleetReadiness {
 /// - **Darwin Technician:** NEVER relies on `node.version` / `hb.version` (which both report
 ///   `"0.1.0"` on live `mini` and `nick`) or stale `tool.installed_version`, and NEVER admits
 ///   arbitrary legacy workers. Requires a fresh online heartbeat with a 40-char `runtime_version`,
-///   observed binary SHA-256, and converged healthy managed `orbit-agent` `Tool` matching either:
-///   1. The exact approved initial transition baseline (`112da45a`) with exact confirmed binary
+///   observed binary SHA-256, and confirmed managed `orbit-agent` `Tool` intent matching either:
+///   1. The exact approved initial transition baseline (`13e0444d`) with exact confirmed binary
 ///      and tarball digests, SOLELY before `mini` has ever migrated to a confirmed signed Darwin
 ///      Technician worker (never re-admitted after migration); or
 ///   2. A previously confirmed, durably retained signed Darwin Technician worker whose verified
@@ -1911,7 +1912,7 @@ fn eq_hex_digest(actual: &str, expected: &str) -> bool {
 }
 
 /// Returns `true` once `mini` has durably installed/migrated to any confirmed signed Darwin
-/// Technician binary, permanently closing re-admission of the initial `112da45a` baseline.
+/// Technician binary, permanently closing re-admission of the initial `13e0444d` baseline.
 pub(crate) async fn mini_has_migrated_to_signed_worker() -> db::Result<bool> {
     let migrated_activity: Option<i64> = db::sql(
         "SELECT 1
@@ -1990,7 +1991,7 @@ async fn has_verified_main_signing_audit(
 }
 
 /// Strictly validates `mini` as an authorized Darwin Technician signing worker:
-/// - Initial transition ONLY: exact approved baseline commit (`112da45a`) AND exact confirmed
+/// - Initial transition ONLY: exact approved baseline commit (`13e0444d`) AND exact confirmed
 ///   observed binary + tarball digests, solely while `mini` has never migrated to a signed worker.
 /// - Post-migration / steady state: previously confirmed, durably retained signed Darwin
 ///   Technician worker with matching live + confirmed binary and tarball digests and verified
@@ -2045,28 +2046,40 @@ async fn check_darwin_technician_signer_ready(
             ),
         });
     }
-    let Some(release) = tool.release.as_ref() else {
+    // Validate against the exact `confirmed_intent` of the running release (rather than
+    // `tool.status`, `tool.desired_version`, or `tool.confirmed_agent_binary()`), so a failed
+    // swap that rolled `mini` back onto a verified previous release (`status = "failed"`,
+    // `desired_version = N`) does not lock `mini` out from signing fix release `N+1`.
+    let Some(confirmed) = tool.confirmed_intent.as_ref() else {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} orbit-agent tool release pin"
+            "waiting for signing node {SIGNING_HOST} confirmed orbit-agent intent"
         )));
     };
-    if tool.status != "installed"
-        || tool.installed_version.as_deref() != Some(running_sha)
-        || tool.desired_version.as_deref() != Some(running_sha)
+    if confirmed.installed_version.as_deref() != Some(running_sha)
+        || confirmed.desired_version.as_deref() != Some(running_sha)
     {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} orbit-agent tool convergence (status={:?}, running={running_sha}, installed={:?}, desired={:?})",
-            tool.status, tool.installed_version, tool.desired_version
+            "waiting for signing node {SIGNING_HOST} confirmed_intent version to match running Technician (running={running_sha}, confirmed_installed={:?}, confirmed_desired={:?})",
+            confirmed.installed_version, confirmed.desired_version
         )));
     }
-    let Some(confirmed_binary) = tool.confirmed_agent_binary() else {
+    let Some(confirmed_release) = confirmed
+        .release
+        .as_ref()
+        .filter(|rel| rel.source == tools::AGENT_PACKAGE && rel.unit.is_none())
+    else {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} confirmed orbit-agent binary digest"
+            "waiting for signing node {SIGNING_HOST} valid confirmed_intent release pin"
+        )));
+    };
+    let Some(confirmed_binary) = confirmed.binary_sha256.as_deref() else {
+        return Ok(outdated(format!(
+            "waiting for signing node {SIGNING_HOST} confirmed_intent binary digest"
         )));
     };
     if !eq_hex_digest(running_binary_sha, confirmed_binary) {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician pin"
+            "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician intent"
         )));
     }
 
@@ -2078,9 +2091,11 @@ async fn check_darwin_technician_signer_ready(
                 "refusing legacy baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST} after migration to a signed worker"
             )));
         }
-        if !eq_hex_digest(running_binary_sha, TRUSTED_BASELINE_SIGNER_BINARY_SHA256)
-            || !eq_hex_digest(confirmed_binary, TRUSTED_BASELINE_SIGNER_BINARY_SHA256)
-            || !eq_hex_digest(&release.sha256, TRUSTED_BASELINE_SIGNER_TARBALL_SHA256)
+        if !eq_hex_digest(confirmed_binary, TRUSTED_BASELINE_SIGNER_BINARY_SHA256)
+            || !eq_hex_digest(
+                &confirmed_release.sha256,
+                TRUSTED_BASELINE_SIGNER_TARBALL_SHA256,
+            )
         {
             return Ok(outdated(format!(
                 "refusing baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST}: observed or confirmed digests do not match approved baseline"
@@ -2154,12 +2169,14 @@ async fn check_darwin_technician_signer_ready(
             retained.binary_sha256().as_str(),
             retained.archive_sha256().as_str(),
         )
-        || !eq_hex_digest(running_binary_sha, retained.binary_sha256().as_str())
         || !eq_hex_digest(confirmed_binary, retained.binary_sha256().as_str())
-        || !eq_hex_digest(&release.sha256, retained.archive_sha256().as_str())
+        || !eq_hex_digest(
+            &confirmed_release.sha256,
+            retained.archive_sha256().as_str(),
+        )
     {
         return Ok(outdated(format!(
-            "refusing Technician worker {running_sha} on {SIGNING_HOST}: running or pinned digests do not match confirmed signed worker"
+            "refusing Technician worker {running_sha} on {SIGNING_HOST}: running or confirmed digests do not match confirmed signed worker"
         )));
     }
 

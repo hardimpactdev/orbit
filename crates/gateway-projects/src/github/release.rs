@@ -19,7 +19,7 @@ pub use signing::{
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use laravel::http::client::reqwest::Method;
+use laravel::http::{StatusCode, client::reqwest::Method};
 
 use super::checks::{RequiredCheckState, check_runs, valid_check_name, valid_sha};
 use super::repository::{CANDIDATES, Commit, repository_installation, repository_read_token};
@@ -102,6 +102,34 @@ impl Settings {
             .green
             .is_some())
     }
+
+    /// Returns whether `commit` equals `base` or descends from `base` on protected `refs/heads/main`.
+    ///
+    /// First confirms `commit` is reachable on `refs/heads/main` (without sending `base` to GitHub
+    /// if `commit` is not on `main`). When `commit` is on `main` and `base` is not yet present on
+    /// GitHub (`404 Not Found` on `/compare`), returns `Ok(false)` cleanly; transient GitHub errors
+    /// propagate as `Err(GitHubError::Unavailable)` so callers defer with retry.
+    pub async fn is_same_or_descendant_on_main(
+        &self,
+        api: &str,
+        commit: &str,
+        base: &str,
+    ) -> Result<bool> {
+        if !valid_sha(commit) || !valid_sha(base) {
+            return Err(GitHubError::Invalid("commit"));
+        }
+        let source = Source::open(self, api).await?;
+        let source = &source;
+        let rows = source.commits(&format!("refs/heads/{BRANCH}")).await?;
+        is_same_or_descendant_on_main_with(
+            &rows,
+            commit,
+            base,
+            |head, ancestor| async move { source.descends_from(&head, &ancestor).await },
+            |head, ancestor| async move { source.descends_from_optional_base(&head, &ancestor).await },
+        )
+        .await
+    }
 }
 
 struct Source<'a> {
@@ -174,6 +202,21 @@ impl<'a> Source<'a> {
     }
 
     async fn descends_from(&self, head: &str, base: &str) -> Result<bool> {
+        self.compare_descends_from(head, base, UnknownBase::Unavailable)
+            .await
+    }
+
+    async fn descends_from_optional_base(&self, head: &str, base: &str) -> Result<bool> {
+        self.compare_descends_from(head, base, UnknownBase::NotAncestor)
+            .await
+    }
+
+    async fn compare_descends_from(
+        &self,
+        head: &str,
+        base: &str,
+        unknown_base: UnknownBase,
+    ) -> Result<bool> {
         if !valid_sha(head) || !valid_sha(base) {
             return Err(GitHubError::Invalid("commit"));
         }
@@ -187,19 +230,70 @@ impl<'a> Source<'a> {
                 .query([("per_page", 1)]),
         )
         .await?;
-        let data = ok_json(&reply)?;
-        let merge_base = data["merge_base_commit"]["sha"]
-            .as_str()
-            .filter(|sha| valid_sha(sha));
-        if data["base_commit"]["sha"] != base || merge_base.is_none() {
-            return Err(GitHubError::Unavailable);
-        }
-        match data["status"].as_str() {
-            Some("ahead") if merge_base == Some(base) => Ok(true),
-            Some("behind" | "identical" | "diverged") => Ok(false),
-            _ => Err(GitHubError::Unavailable),
-        }
+        parse_compare_descends_from(&reply, base, unknown_base)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnknownBase {
+    Unavailable,
+    NotAncestor,
+}
+
+fn parse_compare_descends_from(
+    reply: &super::Answer,
+    base: &str,
+    unknown_base: UnknownBase,
+) -> Result<bool> {
+    if unknown_base == UnknownBase::NotAncestor && reply.status() == StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    let data = ok_json(reply)?;
+    let merge_base = data["merge_base_commit"]["sha"]
+        .as_str()
+        .filter(|sha| valid_sha(sha));
+    if data["base_commit"]["sha"] != base || merge_base.is_none() {
+        return Err(GitHubError::Unavailable);
+    }
+    match data["status"].as_str() {
+        Some("ahead") if merge_base == Some(base) => Ok(true),
+        Some("behind" | "identical" | "diverged") => Ok(false),
+        _ => Err(GitHubError::Unavailable),
+    }
+}
+
+async fn is_same_or_descendant_on_main_with<DM, MF, DB, BF>(
+    main_rows: &[Commit],
+    commit: &str,
+    base: &str,
+    descends_main: DM,
+    descends_base: DB,
+) -> Result<bool>
+where
+    DM: FnOnce(String, String) -> MF,
+    MF: Future<Output = Result<bool>>,
+    DB: FnOnce(String, String) -> BF,
+    BF: Future<Output = Result<bool>>,
+{
+    let main_head = main_rows
+        .first()
+        .map(|row| row.sha.as_str())
+        .filter(|sha| valid_sha(sha))
+        .ok_or(GitHubError::Unavailable)?;
+
+    // First prove `commit` is reachable on protected `refs/heads/main`.
+    let on_main = if commit == main_head || main_rows.iter().any(|row| row.sha == commit) {
+        true
+    } else {
+        descends_main(main_head.to_owned(), commit.to_owned()).await?
+    };
+    if !on_main {
+        return Ok(false);
+    }
+    if commit == base {
+        return Ok(true);
+    }
+    descends_base(commit.to_owned(), base.to_owned()).await
 }
 
 #[derive(Debug)]
@@ -480,5 +574,121 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(selection.green, None);
+    }
+
+    #[tokio::test]
+    async fn main_descendant_check_requires_main_reachability_and_fails_closed_on_missing_or_squashed_base()
+     {
+        const BASE: &str = "4397f0a3e78f52a436503c33f524f08c46c7cae3";
+
+        // 1. Exact base commit present on main -> true without comparing against itself.
+        let rows = vec![commit(HEAD, &[BASE]), commit(BASE, &[])];
+        assert_eq!(
+            is_same_or_descendant_on_main_with(
+                &rows,
+                BASE,
+                BASE,
+                async |_, _| panic!("base is already in main page"),
+                async |_, _| panic!("exact match needs no compare"),
+            )
+            .await,
+            Ok(true)
+        );
+
+        // 2. Normal merge descendant on main -> true.
+        assert_eq!(
+            is_same_or_descendant_on_main_with(
+                &rows,
+                HEAD,
+                BASE,
+                async |_, _| panic!("head is already in main page"),
+                async |h, b| {
+                    assert_eq!(h, HEAD);
+                    assert_eq!(b, BASE);
+                    Ok(true)
+                },
+            )
+            .await,
+            Ok(true)
+        );
+
+        // 3. Unmerged side-branch commit -> false without ever querying base.
+        assert_eq!(
+            is_same_or_descendant_on_main_with(
+                &rows,
+                SIDE,
+                BASE,
+                async |h, c| {
+                    assert_eq!(h, HEAD);
+                    assert_eq!(c, SIDE);
+                    Ok(false)
+                },
+                async |_, _| panic!("side commit must not query base"),
+            )
+            .await,
+            Ok(false)
+        );
+
+        // 4. Transient GitHub error propagates as Unavailable so callers defer with retry.
+        assert_eq!(
+            is_same_or_descendant_on_main_with(
+                &rows,
+                HEAD,
+                BASE,
+                async |_, _| panic!("head is already in main page"),
+                async |_, _| Err(GitHubError::Unavailable),
+            )
+            .await,
+            Err(GitHubError::Unavailable)
+        );
+
+        // 5. Compare response parser: 404 with UnknownBase::NotAncestor -> Ok(false) (branch not
+        //    yet pushed or squashed), while 500 -> Err(Unavailable) and 200 ahead -> Ok(true).
+        let make_answer = |status: StatusCode, body: serde_json::Value| super::super::Answer {
+            status,
+            headers: Default::default(),
+            body: serde_json::to_vec(&body).unwrap(),
+        };
+        let not_found = make_answer(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"message": "Not Found"}),
+        );
+        assert_eq!(
+            parse_compare_descends_from(&not_found, BASE, UnknownBase::NotAncestor),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_compare_descends_from(&not_found, BASE, UnknownBase::Unavailable),
+            Err(GitHubError::Unavailable)
+        );
+        let server_err = make_answer(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({}));
+        assert_eq!(
+            parse_compare_descends_from(&server_err, BASE, UnknownBase::NotAncestor),
+            Err(GitHubError::Unavailable)
+        );
+        let ahead = make_answer(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "ahead",
+                "base_commit": {"sha": BASE},
+                "merge_base_commit": {"sha": BASE},
+            }),
+        );
+        assert_eq!(
+            parse_compare_descends_from(&ahead, BASE, UnknownBase::NotAncestor),
+            Ok(true)
+        );
+        let diverged = make_answer(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "diverged",
+                "base_commit": {"sha": BASE},
+                "merge_base_commit": {"sha": DEPLOYED},
+            }),
+        );
+        assert_eq!(
+            parse_compare_descends_from(&diverged, BASE, UnknownBase::NotAncestor),
+            Ok(false)
+        );
     }
 }

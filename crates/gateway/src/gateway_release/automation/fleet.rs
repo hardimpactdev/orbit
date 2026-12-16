@@ -26,10 +26,7 @@ use crate::{
         tools::{self, Release, Tool},
     },
     gateway_release::{
-        macos_signing::auto::{
-            MACOS_FIXED_PATH_AUDIT_COMMAND, PRE_MIGRATION_MAIN_COMMIT,
-            TRUSTED_BASELINE_SIGNER_COMMIT,
-        },
+        macos_signing::auto::{MACOS_FIXED_PATH_AUDIT_COMMAND, TRUSTED_BASELINE_SIGNER_COMMIT},
         polar::polar_lock_key,
     },
     github::release::Platform,
@@ -42,20 +39,32 @@ use super::{Gate, Work, decode, json_error};
 /// Canonical canary macOS host that must be healthy, confirmed, and migrated before `mini`.
 const CANARY_MAC_HOST: &str = POLAR_HOST;
 
-/// Maximum bounded recovery retries when a macOS `tool.update` pass is interrupted by a Gateway
-/// restart, transient disconnect, or lingering legacy swap helper (`tool.agent_update_busy`).
+/// Maximum bounded recovery retries per `(node, sha)` across all macOS `tool.update` attempts
+/// when interrupted by a Gateway restart, transient disconnect, unconfirmed swap, or busy helper.
 const MAX_INTERRUPTED_MACOS_RETRIES: usize = 3;
 
-/// Short cooldown before retrying after `tool.agent_update_busy` so a lingering `112da45a` swap
-/// LaunchDaemon has time to exit cleanly without burning all retries in milliseconds.
-const BUSY_HELPER_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
+/// Bounded cooldown before retrying any retryable macOS `tool.update` failure so an interrupted
+/// or unconfirmed pass (or lingering `13e0444d` swap LaunchDaemon) never enters a hot loop.
+const MACOS_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// Optional environment variable specifying an explicit minimum 40-char commit SHA on `main`
-/// required before unmigrated macOS nodes may perform their initial fixed-path migration install.
-pub(super) const DARWIN_FIXED_PATH_MIN_COMMIT_ENV: &str = "ORBIT_DARWIN_FIXED_PATH_MIN_COMMIT";
+/// Cooldown before retrying when GitHub ancestry proof for initial macOS fixed-path migration
+/// fails transiently (defers safely with retry rather than falling into permanent `Idle`).
+const MIGRATION_CHECK_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Audit path recorded alongside [`MACOS_FIXED_PATH_AUDIT_COMMAND`].
 const MIGRATION_AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+
+/// Result of proving whether a target commit is eligible for initial macOS fixed-path migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MigrationEligibility {
+    /// Target commit equals [`DARWIN_FIXED_PATH_CAPABLE_COMMIT`] or is a proven descendant on
+    /// protected `refs/heads/main`.
+    Eligible,
+    /// Target commit is proven not eligible (pre-migration, off-main, squashed, or baseline).
+    Ineligible,
+    /// Transient source/GitHub failure while checking ancestry; defer with bounded retry.
+    RetryableError,
+}
 
 /// Verified agent release pin resolved for one platform.
 ///
@@ -310,7 +319,7 @@ pub(super) async fn wait_until_macos_ready(
         }
         let mut any_busy = false;
         for name in nodes {
-            if macos_node_busy_with_work(gateway, name).await? {
+            if macos_node_busy(gateway, name, NodeLockCheck::Include).await? {
                 any_busy = true;
                 break;
             }
@@ -364,10 +373,21 @@ fn is_darwin_not_ready_retryable(error: &ApiError) -> Option<bool> {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeLockCheck {
+    Include,
+    AlreadyHeld,
+}
+
 /// Returns `true` when `node` currently has any active node/tool operation, swap, CI Scale Set
 /// job, macOS signing run, Polar release, or other open operation targeting `node`.
-pub(super) async fn macos_node_busy_with_work(gateway: &AppState, node: &str) -> Result<bool> {
-    if gateway.locks.held(&Key::new(ResourceKind::Node, node))
+async fn macos_node_busy(
+    gateway: &AppState,
+    node: &str,
+    lock_check: NodeLockCheck,
+) -> Result<bool> {
+    if (lock_check == NodeLockCheck::Include
+        && gateway.locks.held(&Key::new(ResourceKind::Node, node)))
         || gateway
             .locks
             .held(&Key::new(ResourceKind::MacosSigning, node))
@@ -459,7 +479,7 @@ pub(super) async fn has_completed_fixed_path_migration(node: &str) -> Result<boo
     Ok(found.is_some())
 }
 
-async fn has_migration_audit(node: &str, sha: &str, outcome: &str, op_id: Uuid) -> Result<bool> {
+async fn has_migrated_audit(node: &str, sha: &str, op_id: Uuid) -> Result<bool> {
     let found: Option<i64> = db::sql(
         "SELECT 1
          FROM activities
@@ -468,32 +488,25 @@ async fn has_migration_audit(node: &str, sha: &str, outcome: &str, op_id: Uuid) 
            AND target_node = ?2
            AND target_id = ?3
            AND operation_id = ?4
-           AND json_extract(properties, '$.outcome') = ?5
+           AND json_extract(properties, '$.outcome') = 'migrated'
          LIMIT 1",
     )?
     .bind(MACOS_FIXED_PATH_AUDIT_COMMAND)
     .bind(node)
     .bind(format!("{node}:{sha}"))
     .bind(op_id.to_string())
-    .bind(outcome)
     .scalar()
     .await?;
     Ok(found.is_some())
 }
 
-struct MigrationAudit<'a> {
-    node: &'a str,
-    sha: &'a str,
-    outcome: &'a str,
-    status: &'static str,
-    error_code: Option<&'a str>,
-    message: Option<&'a str>,
+async fn record_migrated_audit_if_new(
+    node: &str,
+    sha: &str,
     operation_id: Uuid,
     properties: Value,
-}
-
-async fn record_migration_audit_if_new(audit: MigrationAudit<'_>) -> Result<()> {
-    if has_migration_audit(audit.node, audit.sha, audit.outcome, audit.operation_id).await? {
+) -> Result<()> {
+    if has_migrated_audit(node, sha, operation_id).await? {
         return Ok(());
     }
     activities::insert(&NewActivity {
@@ -501,39 +514,27 @@ async fn record_migration_audit_if_new(audit: MigrationAudit<'_>) -> Result<()> 
         command: MACOS_FIXED_PATH_AUDIT_COMMAND.into(),
         method: "SYSTEM".into(),
         path: MIGRATION_AUDIT_PATH.into(),
-        status: audit.status,
-        http_status: Some(if audit.status == "succeeded" {
-            200
-        } else {
-            409
-        }),
-        error_code: audit.error_code.map(str::to_owned),
-        message: audit.message.map(orbit_redact::redact_credentials),
+        status: "succeeded",
+        http_status: Some(200),
+        error_code: None,
+        message: Some("macOS agent fixed-path migration confirmed".into()),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(audit.node.to_owned()),
+        target_node: Some(node.to_owned()),
         target_type: Some("macos_agent_migration".into()),
-        target_id: Some(format!("{}:{}", audit.node, audit.sha)),
-        operation_id: Some(audit.operation_id.to_string()),
+        target_id: Some(format!("{node}:{sha}")),
+        operation_id: Some(operation_id.to_string()),
         duration_ms: 0,
-        properties: audit.properties,
+        properties,
         created_at: Utc::now(),
     })
     .await?;
     Ok(())
 }
 
-/// Recent `tool.update` operations for one macOS node's core `orbit-agent` Tool targeting `sha`.
-struct NodeTargetOps {
-    pass1: Vec<Operation>,
-    pass2: Vec<Operation>,
-}
-
-async fn load_macos_target_ops(
-    node: &str,
-    sha: &str,
-    tarball_sha256: &str,
-) -> Result<NodeTargetOps> {
+/// Loads `tool.update` operations for one macOS node's core `orbit-agent` Tool targeting `sha`,
+/// ordered oldest-first by insertion sequence.
+async fn load_macos_target_ops(node: &str, sha: &str) -> Result<Vec<Operation>> {
     let rows = db::sql(
         "SELECT id
          FROM operations
@@ -552,33 +553,41 @@ async fn load_macos_target_ops(
     .select()
     .await?;
 
-    let mut pass1 = Vec::new();
-    let mut pass2 = Vec::new();
+    let mut ops = Vec::with_capacity(rows.len());
     for row in rows {
         let raw_id: String = row.try_get(0)?;
         let Ok(id) = Uuid::parse_str(&raw_id) else {
             continue;
         };
-        let Some(op) = db::get_operation(id).await? else {
-            continue;
-        };
-        let prev = op.input.get("previous");
-        let prev_version = prev
-            .and_then(|v| v.get("desired_version"))
-            .and_then(Value::as_str);
-        let prev_tarball = prev
-            .and_then(|v| v.get("release"))
-            .and_then(|v| v.get("sha256"))
-            .and_then(Value::as_str);
-        let is_same_sha_pin = prev_version == Some(sha)
-            && prev_tarball.is_some_and(|prev_sha| eq_hex_digest(prev_sha, tarball_sha256));
-        if is_same_sha_pin {
-            pass2.push(op);
-        } else {
-            pass1.push(op);
+        if let Some(op) = db::get_operation(id).await? {
+            ops.push(op);
         }
     }
-    Ok(NodeTargetOps { pass1, pass2 })
+    Ok(ops)
+}
+
+/// Returns `true` when `op` was dispatched from an already-confirmed signed intent for the exact
+/// same `(sha, tarball_sha256, binary_sha256)` — i.e., a confirmed Pass 2 update.
+fn is_confirmed_same_sha_pin(
+    op: &Operation,
+    sha: &str,
+    tarball_sha256: &str,
+    binary_sha256: &str,
+) -> bool {
+    let Some(prev) = op.input.get("previous") else {
+        return false;
+    };
+    prev.get("desired_version").and_then(Value::as_str) == Some(sha)
+        && prev.get("installed_version").and_then(Value::as_str) == Some(sha)
+        && prev
+            .get("release")
+            .and_then(|v| v.get("sha256"))
+            .and_then(Value::as_str)
+            .is_some_and(|prev_sha| eq_hex_digest(prev_sha, tarball_sha256))
+        && prev
+            .get("binary_sha256")
+            .and_then(Value::as_str)
+            .is_some_and(|prev_bin| eq_hex_digest(prev_bin, binary_sha256))
 }
 
 fn op_confirms_signed_binary(
@@ -587,7 +596,7 @@ fn op_confirms_signed_binary(
     tarball_sha256: &str,
     binary_sha256: &str,
 ) -> bool {
-    if op.status != db::Status::Succeeded {
+    if op.status != db::Status::Succeeded || eq_hex_digest(binary_sha256, tarball_sha256) {
         return false;
     }
     let Some(res) = op.result.as_ref() else {
@@ -604,14 +613,6 @@ fn op_confirms_signed_binary(
             .is_some_and(|actual| eq_hex_digest(actual, binary_sha256))
 }
 
-fn op_install_id(op: &Operation) -> Option<Uuid> {
-    op.result
-        .as_ref()
-        .and_then(|res| res.get("install_id"))
-        .and_then(Value::as_str)
-        .and_then(|raw| Uuid::parse_str(raw).ok())
-}
-
 fn op_outcome(op: &Operation) -> Option<&str> {
     op.result
         .as_ref()
@@ -619,137 +620,42 @@ fn op_outcome(op: &Operation) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-async fn pass1_upgraded_from_legacy_or_baseline(op: &Operation) -> Result<bool> {
-    let Some(prev_version) = op
-        .input
-        .get("previous")
-        .and_then(|v| v.get("desired_version"))
-        .and_then(Value::as_str)
-    else {
-        return Ok(true);
-    };
-    if matches!(
-        prev_version,
-        TRUSTED_BASELINE_SIGNER_COMMIT | PRE_MIGRATION_MAIN_COMMIT
-    ) {
-        return Ok(true);
-    }
-    let policy = orbit_gateway_core::macos_signing::BinaryTarget::DarwinTechnician.policy();
-    let prev_signed: Option<i64> = db::sql(
-        "SELECT 1
-         FROM operations
-         WHERE kind = ?1
-           AND status = 'succeeded'
-           AND json_extract(result, '$.policy') = ?2
-           AND json_extract(result, '$.receipt.source_commit') = ?3
-         LIMIT 1",
-    )?
-    .bind(orbit_proto::action::MACOS_APP_SIGN)
-    .bind(policy.id)
-    .bind(prev_version)
-    .scalar()
-    .await?;
-    Ok(prev_signed.is_none())
-}
-
-enum Pass2Settlement {
-    Pending,
-    Migrated,
-    FailedNoSwap,
-}
-
-/// Inspects settled Pass 2 operations for `(node, sha, tarball_sha256, binary_sha256)` and
-/// durably records either `migrated` or `failed` in `activities` so restarts never loop.
-async fn settle_pass2_migration(
-    gateway: &AppState,
+/// Settles fixed-path migration when a capable signed agent completes a same-SHA same-pin second
+/// confirmed `tool.update` with verified actual signed `binary_sha256` and `applied` or
+/// `unchanged` outcome (on a capable agent, `unchanged` is only returned from verified live path).
+///
+/// Only called after [`MigrationEligibility::Eligible`] is proven for `sha`.
+async fn try_settle_pass2_migration(
     node: &str,
     sha: &str,
     tarball_sha256: &str,
     binary_sha256: &str,
-    pass1_succeeded: &Operation,
-    pass2_ops: &[Operation],
-) -> Result<Pass2Settlement> {
-    let pass1_install_id = op_install_id(pass1_succeeded);
-    let legacy_origin = pass1_upgraded_from_legacy_or_baseline(pass1_succeeded).await?;
-    let hb_install = gateway
-        .presence
-        .online_heartbeat(node)
-        .and_then(|hb| hb.install);
+    ops: &[Operation],
+) -> Result<bool> {
+    let Some(pass2_op) = ops.iter().rev().find(|op| {
+        is_confirmed_same_sha_pin(op, sha, tarball_sha256, binary_sha256)
+            && op_confirms_signed_binary(op, sha, tarball_sha256, binary_sha256)
+            && matches!(op_outcome(op), Some("applied" | "unchanged"))
+    }) else {
+        return Ok(false);
+    };
 
-    let mut had_prior_pass2_attempt = false;
-    for op in pass2_ops {
-        if op_confirms_signed_binary(op, sha, tarball_sha256, binary_sha256) {
-            let pass2_install_id = op_install_id(op);
-            let outcome = op_outcome(op);
-            let swapped_distinct = outcome == Some("applied")
-                && pass2_install_id.is_some()
-                && pass2_install_id != pass1_install_id;
-            let hb_confirms_distinct_swap = hb_install.as_ref().is_some_and(|install| {
-                install.outcome == InstallOutcome::Installed
-                    && install.version == sha
-                    && Some(install.id) != pass1_install_id
-            });
-            let unchanged_valid = outcome == Some("unchanged")
-                && (!legacy_origin || had_prior_pass2_attempt || hb_confirms_distinct_swap);
-
-            if swapped_distinct || unchanged_valid {
-                record_migration_audit_if_new(MigrationAudit {
-                    node,
-                    sha,
-                    outcome: "migrated",
-                    status: "succeeded",
-                    error_code: None,
-                    message: Some("macOS agent fixed-path migration confirmed"),
-                    operation_id: op.id,
-                    properties: json!({
-                        "outcome": "migrated",
-                        "node": node,
-                        "source_commit": sha,
-                        "tarball_sha256": tarball_sha256,
-                        "binary_sha256": binary_sha256,
-                        "pass1_operation_id": pass1_succeeded.id.to_string(),
-                        "pass1_install_id": pass1_install_id.map(|id| id.to_string()),
-                        "pass2_operation_id": op.id.to_string(),
-                        "pass2_install_id": pass2_install_id.map(|id| id.to_string()),
-                        "pass2_outcome": outcome,
-                    }),
-                })
-                .await?;
-                return Ok(Pass2Settlement::Migrated);
-            }
-
-            let msg = format!(
-                "second same-SHA tool.update on {node} for {sha} returned {:?} without a distinct fixed-path swap after legacy install",
-                outcome
-            );
-            tracing::warn!(%node, %sha, operation_id = %op.id, %msg);
-            record_migration_audit_if_new(MigrationAudit {
-                node,
-                sha,
-                outcome: "failed",
-                status: "failed",
-                error_code: Some("tool.agent_fixed_path_migration_not_performed"),
-                message: Some(&msg),
-                operation_id: op.id,
-                properties: json!({
-                    "outcome": "failed",
-                    "node": node,
-                    "source_commit": sha,
-                    "tarball_sha256": tarball_sha256,
-                    "binary_sha256": binary_sha256,
-                    "pass1_operation_id": pass1_succeeded.id.to_string(),
-                    "pass1_install_id": pass1_install_id.map(|id| id.to_string()),
-                    "pass2_operation_id": op.id.to_string(),
-                    "pass2_outcome": outcome,
-                }),
-            })
-            .await?;
-            return Ok(Pass2Settlement::FailedNoSwap);
-        }
-        had_prior_pass2_attempt = true;
-    }
-
-    Ok(Pass2Settlement::Pending)
+    record_migrated_audit_if_new(
+        node,
+        sha,
+        pass2_op.id,
+        json!({
+            "outcome": "migrated",
+            "node": node,
+            "source_commit": sha,
+            "tarball_sha256": tarball_sha256,
+            "binary_sha256": binary_sha256,
+            "pass2_operation_id": pass2_op.id.to_string(),
+            "pass2_outcome": op_outcome(pass2_op),
+        }),
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Checks whether `node` is online, idle, not swapping, and both its live heartbeat and converged
@@ -805,7 +711,7 @@ async fn macos_node_healthy_on(
     {
         return Ok(false);
     }
-    if macos_node_busy_with_work(gateway, node_name).await? {
+    if macos_node_busy(gateway, node_name, NodeLockCheck::Include).await? {
         return Ok(false);
     }
     Ok(true)
@@ -818,7 +724,9 @@ enum RetryVerdict {
     Halted,
 }
 
-fn evaluate_pass_retry(ops: &[Operation]) -> RetryVerdict {
+/// Evaluates ONE shared retry budget and cooldown across all `tool.update` attempts for
+/// `(node, sha)` (Pass 1 and Pass 2 combined).
+fn evaluate_node_sha_retry(ops: &[Operation]) -> RetryVerdict {
     if ops.iter().any(|op| op.status.is_open()) {
         return RetryVerdict::Busy;
     }
@@ -833,28 +741,26 @@ fn evaluate_pass_retry(ops: &[Operation]) -> RetryVerdict {
             if !is_interrupted_or_transient_tool_error(last.error_code.as_deref()) {
                 return RetryVerdict::Halted;
             }
-            let interrupted_count = ops
+            let retryable_failures = ops
                 .iter()
                 .filter(|op| {
                     op.status == db::Status::Failed
                         && is_interrupted_or_transient_tool_error(op.error_code.as_deref())
                 })
                 .count();
-            if interrupted_count >= MAX_INTERRUPTED_MACOS_RETRIES {
+            if retryable_failures >= MAX_INTERRUPTED_MACOS_RETRIES {
                 return RetryVerdict::Halted;
             }
-            if last.error_code.as_deref() == Some("tool.agent_update_busy") {
-                let finished = last.finished_at.unwrap_or(last.created_at);
-                let retry_at = finished
-                    + TimeDelta::from_std(BUSY_HELPER_RETRY_COOLDOWN)
-                        .unwrap_or_else(|_| TimeDelta::seconds(3));
-                let now = Utc::now();
-                if now < retry_at {
-                    let remaining = (retry_at - now)
-                        .to_std()
-                        .unwrap_or(Duration::from_millis(50));
-                    return RetryVerdict::CoolingDown(Instant::now() + remaining);
-                }
+            let finished = last.finished_at.unwrap_or(last.created_at);
+            let retry_at = finished
+                + TimeDelta::from_std(MACOS_RETRY_COOLDOWN)
+                    .unwrap_or_else(|_| TimeDelta::seconds(5));
+            let now = Utc::now();
+            if now < retry_at {
+                let remaining = (retry_at - now)
+                    .to_std()
+                    .unwrap_or(Duration::from_millis(50));
+                return RetryVerdict::CoolingDown(Instant::now() + remaining);
             }
             RetryVerdict::Allow
         }
@@ -878,66 +784,58 @@ async fn plan_macos_node_action(
     sha: &str,
     tarball_sha256: &str,
     binary_sha256: &str,
-    migration_allowed: bool,
+    migration_eligibility: MigrationEligibility,
 ) -> Result<MacosNodeAction> {
-    if macos_node_busy_with_work(gateway, &tool.node).await?
+    if macos_node_busy(gateway, &tool.node, NodeLockCheck::Include).await?
         || matches!(tool.status.as_str(), "updating" | "installing")
     {
         return Ok(MacosNodeAction::Busy);
     }
 
-    let ops = load_macos_target_ops(&tool.node, sha, tarball_sha256).await?;
+    let ops = load_macos_target_ops(&tool.node, sha).await?;
     let mut migrated = has_completed_fixed_path_migration(&tool.node).await?;
 
-    if !migrated
-        && let Some(pass1_ok) = ops
-            .pass1
-            .iter()
-            .rev()
-            .find(|op| op_confirms_signed_binary(op, sha, tarball_sha256, binary_sha256))
-    {
-        match settle_pass2_migration(
-            gateway,
-            &tool.node,
-            sha,
-            tarball_sha256,
-            binary_sha256,
-            pass1_ok,
-            &ops.pass2,
-        )
-        .await?
-        {
-            Pass2Settlement::Migrated => migrated = true,
-            Pass2Settlement::FailedNoSwap => return Ok(MacosNodeAction::Halted),
-            Pass2Settlement::Pending => {}
+    if !migrated {
+        match migration_eligibility {
+            MigrationEligibility::Ineligible => return Ok(MacosNodeAction::DeferredPreMigration),
+            MigrationEligibility::RetryableError => {
+                return Ok(MacosNodeAction::RetryAfter(
+                    Instant::now() + MIGRATION_CHECK_RETRY_COOLDOWN,
+                ));
+            }
+            MigrationEligibility::Eligible => {}
+        }
+
+        if try_settle_pass2_migration(&tool.node, sha, tarball_sha256, binary_sha256, &ops).await? {
+            migrated = true;
         }
     }
 
+    if migrated
+        && macos_node_healthy_on(gateway, &tool.node, sha, tarball_sha256, binary_sha256).await?
+    {
+        return Ok(MacosNodeAction::UpToDate);
+    }
+
+    match evaluate_node_sha_retry(&ops) {
+        RetryVerdict::Busy => return Ok(MacosNodeAction::Busy),
+        RetryVerdict::CoolingDown(deadline) => return Ok(MacosNodeAction::RetryAfter(deadline)),
+        RetryVerdict::Halted => return Ok(MacosNodeAction::Halted),
+        RetryVerdict::Allow => {}
+    }
+
+    if tool.status == "failed"
+        && tool.desired_version.as_deref() == Some(sha)
+        && tool
+            .release
+            .as_ref()
+            .is_some_and(|r| eq_hex_digest(&r.sha256, tarball_sha256))
+        && !is_interrupted_or_transient_tool_error(tool.error_code.as_deref())
+    {
+        return Ok(MacosNodeAction::Halted);
+    }
+
     if migrated {
-        if macos_node_healthy_on(gateway, &tool.node, sha, tarball_sha256, binary_sha256).await? {
-            return Ok(MacosNodeAction::UpToDate);
-        }
-        // Check combined operations for this target commit on an already-migrated node.
-        let mut all_ops: Vec<Operation> = ops.pass1.into_iter().chain(ops.pass2).collect();
-        all_ops.sort_by_key(|op| op.created_at);
-        match evaluate_pass_retry(&all_ops) {
-            RetryVerdict::Busy => return Ok(MacosNodeAction::Busy),
-            RetryVerdict::CoolingDown(deadline) => {
-                return Ok(MacosNodeAction::RetryAfter(deadline));
-            }
-            RetryVerdict::Halted => return Ok(MacosNodeAction::Halted),
-            RetryVerdict::Allow => {}
-        }
-        if tool.status == "failed"
-            && tool.desired_version.as_deref() == Some(sha)
-            && tool
-                .release
-                .as_ref()
-                .is_some_and(|r| eq_hex_digest(&r.sha256, tarball_sha256))
-            && !is_interrupted_or_transient_tool_error(tool.error_code.as_deref())
-        {
-            return Ok(MacosNodeAction::Halted);
-        }
         if tool.status == "installed"
             && tool.desired_version.as_deref() == Some(sha)
             && tool.installed_version.as_deref() == Some(sha)
@@ -954,31 +852,15 @@ async fn plan_macos_node_action(
         return Ok(MacosNodeAction::DispatchUpdate { pass2: false });
     }
 
-    // Unmigrated node: two-pass fixed-path migration.
-    let pass1_succeeded = ops
-        .pass1
-        .iter()
-        .rev()
-        .find(|op| op_confirms_signed_binary(op, sha, tarball_sha256, binary_sha256));
+    // Unmigrated node with proven eligible commit: check whether Pass 1 has terminally settled.
+    let pass1_succeeded = ops.iter().rev().find(|op| {
+        !is_confirmed_same_sha_pin(op, sha, tarball_sha256, binary_sha256)
+            && op_confirms_signed_binary(op, sha, tarball_sha256, binary_sha256)
+    });
 
     if let Some(pass1_op) = pass1_succeeded {
-        // Ensure Pass 1's operation is terminally settled before issuing Pass 2.
         if pass1_op.finished_at.is_none() {
             return Ok(MacosNodeAction::Busy);
-        }
-        // Pass 1 settled: check Pass 2 eligibility and retry guard.
-        match evaluate_pass_retry(&ops.pass2) {
-            RetryVerdict::Busy => return Ok(MacosNodeAction::Busy),
-            RetryVerdict::CoolingDown(deadline) => {
-                return Ok(MacosNodeAction::RetryAfter(deadline));
-            }
-            RetryVerdict::Halted => return Ok(MacosNodeAction::Halted),
-            RetryVerdict::Allow => {}
-        }
-        if tool.status == "failed"
-            && !is_interrupted_or_transient_tool_error(tool.error_code.as_deref())
-        {
-            return Ok(MacosNodeAction::Halted);
         }
         let tool_ready_for_pass2 = tool.desired_version.as_deref() == Some(sha)
             && tool
@@ -1013,26 +895,6 @@ async fn plan_macos_node_action(
         return Ok(MacosNodeAction::DispatchUpdate { pass2: true });
     }
 
-    // Pass 1 has not succeeded yet: require fresh migration-capable commit first.
-    if !migration_allowed {
-        return Ok(MacosNodeAction::DeferredPreMigration);
-    }
-    match evaluate_pass_retry(&ops.pass1) {
-        RetryVerdict::Busy => return Ok(MacosNodeAction::Busy),
-        RetryVerdict::CoolingDown(deadline) => return Ok(MacosNodeAction::RetryAfter(deadline)),
-        RetryVerdict::Halted => return Ok(MacosNodeAction::Halted),
-        RetryVerdict::Allow => {}
-    }
-    if tool.status == "failed"
-        && tool.desired_version.as_deref() == Some(sha)
-        && tool
-            .release
-            .as_ref()
-            .is_some_and(|r| eq_hex_digest(&r.sha256, tarball_sha256))
-        && !is_interrupted_or_transient_tool_error(tool.error_code.as_deref())
-    {
-        return Ok(MacosNodeAction::Halted);
-    }
     Ok(MacosNodeAction::DispatchUpdate { pass2: false })
 }
 
@@ -1163,22 +1025,23 @@ fn outdated(tool: &Tool, sha: &str) -> bool {
 /// Enforces:
 /// - No version suffix and no unsigned fallback; `DARWIN_ASSET_NOT_READY` defers Darwin only
 ///   without pausing Linux.
-/// - First install on unmigrated Macs requires a fresh migration-capable commit (`migration_allowed`).
+/// - First install on unmigrated Macs requires a proven migration-capable commit
+///   (`migration_eligibility`).
 /// - Sequences `nick` healthy, confirmed, and migrated strictly before `mini`.
 /// - Refuses swaps during active CI, signing, Polar, or other release work.
 /// - Runs a second idempotent same signed SHA+pin `tool.update` after Pass 1 settles to move from
-///   the legacy `112da45a` versioned layout to the fixed live path, then upgrades directly thereafter.
+///   the legacy `13e0444d` versioned layout to the fixed live path, then upgrades directly thereafter.
 async fn update_macos<M, MF>(
     gateway: &AppState,
     gate: &Gate<'_>,
     sha: &str,
     agents: &[Tool],
     pin: ApiResult<ResolvedPin>,
-    mut migration_allowed: M,
+    mut migration_eligibility: M,
 ) -> Result<MacosWait>
 where
     M: FnMut(String) -> MF + Send,
-    MF: Future<Output = Result<bool>> + Send,
+    MF: Future<Output = Result<MigrationEligibility>> + Send,
 {
     if !is_valid_source_commit(sha) {
         tracing::warn!(%sha, "refusing macOS agent rollout with non-40-hex commit version");
@@ -1227,7 +1090,7 @@ where
         .await?
         .is_some_and(|node| node.platform == "macos" && node.agent);
 
-    let mut cached_migration_allowed: Option<bool> = None;
+    let mut cached_migration_eligibility: Option<MigrationEligibility> = None;
     let mut busy_nodes: Vec<String> = Vec::new();
     let mut watch_presence: Vec<(String, NodePresenceSnapshot)> = Vec::new();
     let mut earliest_deadline: Option<Instant> = None;
@@ -1253,7 +1116,7 @@ where
                     %sha,
                     "deferring mini Technician update until canary nick is healthy, confirmed, and migrated"
                 );
-                if macos_node_busy_with_work(gateway, CANARY_MAC_HOST).await?
+                if macos_node_busy(gateway, CANARY_MAC_HOST, NodeLockCheck::Include).await?
                     && !busy_nodes.iter().any(|n| n == CANARY_MAC_HOST)
                 {
                     busy_nodes.push(CANARY_MAC_HOST.to_owned());
@@ -1264,18 +1127,20 @@ where
         }
 
         let needs_migration_check = !has_completed_fixed_path_migration(&agent.node).await?;
-        let allowed = if needs_migration_check {
-            if let Some(allowed) = cached_migration_allowed {
-                allowed
+        let eligibility = if needs_migration_check {
+            if let Some(cached) = cached_migration_eligibility {
+                cached
             } else {
-                let allowed = sha != TRUSTED_BASELINE_SIGNER_COMMIT
-                    && sha != PRE_MIGRATION_MAIN_COMMIT
-                    && migration_allowed(sha.to_owned()).await?;
-                cached_migration_allowed = Some(allowed);
-                allowed
+                let eligibility = if sha == TRUSTED_BASELINE_SIGNER_COMMIT {
+                    MigrationEligibility::Ineligible
+                } else {
+                    migration_eligibility(sha.to_owned()).await?
+                };
+                cached_migration_eligibility = Some(eligibility);
+                eligibility
             }
         } else {
-            true
+            MigrationEligibility::Eligible
         };
 
         let action = plan_macos_node_action(
@@ -1284,7 +1149,7 @@ where
             sha,
             &pin.release.sha256,
             expected_binary_sha256,
-            allowed,
+            eligibility,
         )
         .await?;
 
@@ -1327,7 +1192,7 @@ where
                 let release_pin = pin.release.clone();
                 let admitted = api::transaction(async || {
                     if !gate.open().await?
-                        || macos_node_busy_excluding_node_lock(gateway, &agent.node).await?
+                        || macos_node_busy(gateway, &agent.node, NodeLockCheck::AlreadyHeld).await?
                     {
                         return Ok(None);
                     }
@@ -1402,69 +1267,6 @@ where
     }
 }
 
-/// Same active-work guard as [`macos_node_busy_with_work`], called after this caller already holds
-/// the exclusive `ResourceKind::Node` claim for `node` inside its admission transaction.
-async fn macos_node_busy_excluding_node_lock(gateway: &AppState, node: &str) -> Result<bool> {
-    if gateway
-        .locks
-        .held(&Key::new(ResourceKind::MacosSigning, node))
-        || gateway
-            .locks
-            .held(&Key::new(ResourceKind::CiScaleSet, format!("node:{node}")))
-        || (node == CANARY_MAC_HOST && gateway.locks.held(&polar_lock_key()))
-    {
-        return Ok(true);
-    }
-    if gateway
-        .presence
-        .online_heartbeat(node)
-        .and_then(|hb| hb.install)
-        .is_some_and(|install| install.outcome == InstallOutcome::Swapping)
-    {
-        return Ok(true);
-    }
-    if db::has_running_node_operation(node).await? {
-        return Ok(true);
-    }
-    let open_op: Option<i64> = db::sql(
-        "SELECT 1
-         FROM operations
-         WHERE node = ?1
-           AND status IN ('queued', 'running')
-         LIMIT 1",
-    )?
-    .bind(node)
-    .scalar()
-    .await?;
-    if open_op.is_some() {
-        return Ok(true);
-    }
-    let active_ci_assignment: Option<i64> = db::sql(
-        "SELECT 1
-         FROM ci_scaleset_macos_assignments
-         WHERE node = ?1
-           AND phase NOT IN ('cleaned', 'quarantined')
-         LIMIT 1",
-    )?
-    .bind(node)
-    .scalar()
-    .await?;
-    if active_ci_assignment.is_some() {
-        return Ok(true);
-    }
-    let active_ci_set: Option<i64> = db::sql(
-        "SELECT 1
-         FROM ci_scaleset_macos_sets
-         WHERE node = ?1
-           AND phase NOT IN ('cleaned', 'quarantined')
-         LIMIT 1",
-    )?
-    .bind(node)
-    .scalar()
-    .await?;
-    Ok(active_ci_set.is_some())
-}
-
 /// Resolve any asset before acquiring node locks. Recheck the batch under the admission transaction.
 pub(super) async fn roll_out<P, M, MF>(
     gateway: &AppState,
@@ -1473,12 +1275,12 @@ pub(super) async fn roll_out<P, M, MF>(
     agent_sha: Option<&str>,
     gate: &Gate<'_>,
     mut resolve_pin: impl FnMut(String, Platform) -> P + Send,
-    migration_allowed: M,
+    migration_eligibility: M,
 ) -> Result<RolloutOutcome>
 where
     P: Future<Output = ApiResult<ResolvedPin>> + Send,
     M: FnMut(String) -> MF + Send,
-    MF: Future<Output = Result<bool>> + Send,
+    MF: Future<Output = Result<MigrationEligibility>> + Send,
 {
     let full = fleet.gateway_changed(gateway_sha);
     let agent_changed = fleet.last_rolled_out_agent_sha.as_deref() != agent_sha;
@@ -1487,7 +1289,7 @@ where
         && !batch.macos.is_empty()
     {
         let pin = resolve_pin(sha.to_owned(), Platform::DarwinArm64).await;
-        update_macos(gateway, gate, sha, &batch.macos, pin, migration_allowed).await?
+        update_macos(gateway, gate, sha, &batch.macos, pin, migration_eligibility).await?
     } else {
         MacosWait::Idle
     };

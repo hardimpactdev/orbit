@@ -984,7 +984,7 @@ async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_th
     assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
     drop(node_claim);
 
-    // 5. Pin Tool to the approved initial baseline (`112da45a`) with exact tarball & binary
+    // 5. Pin Tool to the approved initial baseline (`13e0444d`) with exact tarball & binary
     //    digests, and verify active swap + digest mismatch are refused before final ready wake.
     let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
         .await
@@ -4472,7 +4472,7 @@ async fn darwin_technician_bootstrap_post_migration_provenance_and_invalid_signe
         commander: ProductDiscovery::None,
     };
 
-    // 1. Arbitrary legacy/unsigned commit on mini (not 112da45a and no retained signed record) -> REFUSED.
+    // 1. Arbitrary legacy/unsigned commit on mini (not 13e0444d and no retained signed record) -> REFUSED.
     register_mini(
         &gateway,
         true,
@@ -4497,7 +4497,7 @@ async fn darwin_technician_bootstrap_post_migration_provenance_and_invalid_signe
     assert!(matches!(out, ReconcileOutcome::WaitForMiniPresence(_)));
     assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
 
-    // 2. Baseline 112da45a with wrong tarball digest -> REFUSED.
+    // 2. Baseline 13e0444d with wrong tarball digest -> REFUSED.
     let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
@@ -4550,7 +4550,7 @@ async fn darwin_technician_bootstrap_post_migration_provenance_and_invalid_signe
     assert!(matches!(out, ReconcileOutcome::WaitForMiniPresence(_)));
     assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
 
-    // 3. Exact approved baseline 112da45a + exact binary + exact tarball -> signs COMMIT_1 and triggers RecheckFleet.
+    // 3. Exact approved baseline 13e0444d + exact binary + exact tarball -> signs COMMIT_1 and triggers RecheckFleet.
     let good_baseline_release = tools::Release {
         sha256: TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
         ..bad_baseline_release
@@ -4665,7 +4665,7 @@ async fn darwin_technician_bootstrap_post_migration_provenance_and_invalid_signe
         commander: ProductDiscovery::None,
     };
 
-    // 4. After migration, re-admitting old 112da45a baseline is PERMANENTLY REFUSED!
+    // 4. After migration, re-admitting old 13e0444d baseline is PERMANENTLY REFUSED!
     let out = reconcile_products(
         &gateway,
         &db_path,
@@ -4741,6 +4741,455 @@ async fn darwin_technician_bootstrap_post_migration_provenance_and_invalid_signe
         || async { Ok(true) },
         |_, dir| {
             let bytes = tech_zip_2.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, ReconcileOutcome::RecheckFleet);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 2);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn darwin_technician_signing_allows_rolled_back_mini_via_confirmed_intent_and_rejects_mismatches(
+    app: Application,
+) {
+    const COMMIT_3: &str = "7777777777777777777777777777777777777777";
+    const COMMIT_4: &str = "8888888888888888888888888888888888888888";
+
+    record_serving().await;
+    let (_dir, db_path) = private_test_db_dir();
+
+    let unsigned_2 = make_ustar_tarball("orbit-agent", 0o755, b"unsigned-tech-fix-2", false, false);
+    let unsigned_4 = make_ustar_tarball("orbit-agent", 0o755, b"unsigned-tech-fix-4", false, false);
+    let signed_tarball = Arc::new(make_ustar_tarball(
+        "orbit-agent",
+        0o755,
+        b"signed-tech-fix-macho",
+        false,
+        false,
+    ));
+
+    let mini_calls = Arc::new(AtomicUsize::new(0));
+    let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
+
+    let mut gateway = (*state(&app).await).clone();
+    gateway.bus = Arc::new(
+        Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(Arc::clone(&agent)),
+    );
+
+    register_mini(&gateway, true, None, None, None, None).await;
+    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Establish confirmed 13e0444d baseline intent first.
+    let baseline_release = tools::Release {
+        url: format!(
+            "https://gateway.orbit/api/v1/gateway/agent-assets/{TRUSTED_BASELINE_SIGNER_COMMIT}/download?platform=darwin-arm64"
+        ),
+        sha256: TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
+        source: "orbit-agent".into(),
+        unit: None,
+    };
+    tools::set_intent(
+        tool.id,
+        Some(TRUSTED_BASELINE_SIGNER_COMMIT),
+        None,
+        Some(&baseline_release),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_installed(
+        tool.id,
+        Some(TRUSTED_BASELINE_SIGNER_COMMIT),
+        Some(TRUSTED_BASELINE_SIGNER_BINARY_SHA256),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    // Simulate failed swap from 13e0444d -> COMMIT_1 (N): desired_version & release move to COMMIT_1
+    // and status becomes "failed", while confirmed_intent & live heartbeat stay on 13e0444d.
+    let failed_n_release = tools::Release {
+        url: format!(
+            "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_1}/download?platform=darwin-arm64"
+        ),
+        sha256: "b".repeat(64),
+        source: "orbit-agent".into(),
+        unit: None,
+    };
+    tools::set_intent(
+        tool.id,
+        Some(COMMIT_1),
+        None,
+        Some(&failed_n_release),
+        "updating",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let mut beat = crate::presence::test_beat(SIGNING_HOST);
+    beat.version = "0.1.0".into();
+    beat.seal_key = agent.seal_key(SIGNING_HOST);
+    beat.runtime_version = Some(TRUSTED_BASELINE_SIGNER_COMMIT.into());
+    beat.sha256 = Some(TRUSTED_BASELINE_SIGNER_BINARY_SHA256.into());
+    gateway.presence.test_put(beat.clone(), Utc::now());
+
+    let tech_zip_2 = make_technician_outer_zip(COMMIT_2, &unsigned_2);
+    let tech_cand_2 = verified_candidate(
+        SigningProduct::DarwinTechnician,
+        COMMIT_2,
+        5201,
+        1,
+        9701,
+        &tech_zip_2,
+    );
+    let insp_2 = SigningInspection {
+        branch_head: COMMIT_2.into(),
+        main_commits: vec![
+            COMMIT_2.into(),
+            COMMIT_1.into(),
+            TRUSTED_BASELINE_SIGNER_COMMIT.into(),
+        ],
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::Candidate(tech_cand_2),
+        commander: ProductDiscovery::None,
+    };
+
+    // 1. While tool.status is "updating" or "installing", signing MUST still be blocked.
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_2),
+        &insp_2,
+        &[SigningProduct::DarwinTechnician],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("updating status must block signing") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
+
+    tools::set_intent(
+        tool.id,
+        Some(COMMIT_1),
+        None,
+        Some(&failed_n_release),
+        "installing",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_2),
+        &insp_2,
+        &[SigningProduct::DarwinTechnician],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("installing status must block signing") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Rollback Case 1 (initial baseline): swap fails -> status="failed", desired=COMMIT_1,
+    //    confirmed_agent_binary() is None, yet confirmed_intent + live hb match exact 13e0444d
+    //    baseline -> mini signs fix release COMMIT_2 (N+1) cleanly!
+    tools::set_failed(
+        tool.id,
+        "update",
+        "tool.agent_health_check_failed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let rolled_back_tool = tools::get(tool.id).await.unwrap().unwrap();
+    assert_eq!(rolled_back_tool.status, "failed");
+    assert_eq!(rolled_back_tool.desired_version.as_deref(), Some(COMMIT_1));
+    assert!(rolled_back_tool.confirmed_agent_binary().is_none());
+
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_2),
+        &insp_2,
+        &[SigningProduct::DarwinTechnician],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, dir| {
+            let bytes = tech_zip_2.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, ReconcileOutcome::RecheckFleet);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // Load retained signed COMMIT_2 and simulate mini migrating onto it.
+    let hub = hub_caller(&gateway).await.unwrap();
+    let storage_root = retention_storage_root(&db_path).unwrap();
+    let retained_2 = lookup_retained_darwin_technician(&gateway, &hub, COMMIT_2, &storage_root)
+        .await
+        .unwrap()
+        .expect("COMMIT_2 retained");
+    let mut mig_op = crate::operations::record(
+        SIGNING_HOST,
+        crate::operations::tools::UPDATE,
+        json!({
+            "tool_id": tool.id,
+            "manager": tools::AGENT_MANAGER,
+            "package": tools::AGENT_PACKAGE,
+            "desired_version": COMMIT_2,
+        }),
+    )
+    .await
+    .unwrap();
+    mig_op.status = Status::Succeeded;
+    mig_op.finished_at = Some(Utc::now());
+    mig_op.result = Some(json!({
+        "status": "installed",
+        "outcome": "applied",
+        "installed_version": COMMIT_2,
+        "source_sha256": retained_2.archive_sha256().as_str(),
+        "binary_sha256": retained_2.binary_sha256().as_str(),
+    }));
+    db::finish_operation(&mig_op).await.unwrap();
+    assert!(mini_has_migrated_to_signed_worker().await.unwrap());
+
+    let tech_zip_4 = make_technician_outer_zip(COMMIT_4, &unsigned_4);
+    let tech_cand_4 = verified_candidate(
+        SigningProduct::DarwinTechnician,
+        COMMIT_4,
+        5202,
+        1,
+        9702,
+        &tech_zip_4,
+    );
+    let insp_4 = SigningInspection {
+        branch_head: COMMIT_4.into(),
+        main_commits: vec![
+            COMMIT_4.into(),
+            COMMIT_3.into(),
+            COMMIT_2.into(),
+            COMMIT_1.into(),
+            TRUSTED_BASELINE_SIGNER_COMMIT.into(),
+        ],
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::Candidate(tech_cand_4),
+        commander: ProductDiscovery::None,
+    };
+
+    // 3. After migration, rolled-back 13e0444d baseline is PERMANENTLY BARRED even with intact confirmed_intent.
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_4),
+        &insp_4,
+        &[SigningProduct::DarwinTechnician],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("baseline must stay barred after migration even on rollback") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Mismatch rejections against confirmed_intent on signed COMMIT_2:
+    // 4a. Live heartbeat on COMMIT_2 while confirmed_intent still points at 13e0444d -> REFUSED.
+    beat.runtime_version = Some(COMMIT_2.into());
+    beat.sha256 = Some(retained_2.binary_sha256().as_str().to_owned());
+    gateway.presence.test_put(beat.clone(), Utc::now());
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_4),
+        &insp_4,
+        &[SigningProduct::DarwinTechnician],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("mismatched confirmed_intent version must fail closed") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // 4b. Confirmed tarball digest mismatch -> REFUSED.
+    let bad_tarball_release = tools::Release {
+        url: format!(
+            "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_2}/download?platform=darwin-arm64"
+        ),
+        sha256: "e".repeat(64),
+        source: "orbit-agent".into(),
+        unit: None,
+    };
+    tools::set_intent(
+        tool.id,
+        Some(COMMIT_2),
+        None,
+        Some(&bad_tarball_release),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_installed(
+        tool.id,
+        Some(COMMIT_2),
+        Some(retained_2.binary_sha256().as_str()),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_4),
+        &insp_4,
+        &[SigningProduct::DarwinTechnician],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("mismatched confirmed_intent tarball must fail closed") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // 4c. Confirmed binary digest mismatch -> REFUSED.
+    let signed_release_2 = tools::Release {
+        sha256: retained_2.archive_sha256().as_str().to_owned(),
+        ..bad_tarball_release
+    };
+    tools::set_intent(
+        tool.id,
+        Some(COMMIT_2),
+        None,
+        Some(&signed_release_2),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_installed(tool.id, Some(COMMIT_2), Some(&"9".repeat(64)), Utc::now())
+        .await
+        .unwrap();
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_4),
+        &insp_4,
+        &[SigningProduct::DarwinTechnician],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("mismatched confirmed_intent binary must fail closed") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // 4d. Missing confirmed_intent -> REFUSED.
+    db::sql("UPDATE tools SET confirmed_intent = NULL WHERE id = ?1")
+        .unwrap()
+        .bind(tool.id)
+        .update()
+        .await
+        .unwrap();
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_4),
+        &insp_4,
+        &[SigningProduct::DarwinTechnician],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("missing confirmed_intent must fail closed") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, ReconcileOutcome::WaitForMiniPresence(_)));
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // 5. Rollback Case 2 (post-migration signed worker): mini is confirmed on signed COMMIT_2,
+    //    then fails swapping to COMMIT_3 (status="failed", desired=COMMIT_3,
+    //    confirmed_agent_binary() is None) -> mini still signs fix release COMMIT_4 (N+1)!
+    tools::set_intent(
+        tool.id,
+        Some(COMMIT_2),
+        None,
+        Some(&signed_release_2),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_installed(
+        tool.id,
+        Some(COMMIT_2),
+        Some(retained_2.binary_sha256().as_str()),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let failed_3_release = tools::Release {
+        url: format!(
+            "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_3}/download?platform=darwin-arm64"
+        ),
+        sha256: "d".repeat(64),
+        source: "orbit-agent".into(),
+        unit: None,
+    };
+    tools::set_intent(
+        tool.id,
+        Some(COMMIT_3),
+        None,
+        Some(&failed_3_release),
+        "updating",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_failed(
+        tool.id,
+        "update",
+        "tool.agent_health_check_failed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let rolled_back_signed = tools::get(tool.id).await.unwrap().unwrap();
+    assert_eq!(rolled_back_signed.status, "failed");
+    assert_eq!(
+        rolled_back_signed.desired_version.as_deref(),
+        Some(COMMIT_3)
+    );
+    assert!(rolled_back_signed.confirmed_agent_binary().is_none());
+
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_4),
+        &insp_4,
+        &[SigningProduct::DarwinTechnician],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, dir| {
+            let bytes = tech_zip_4.clone();
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }
         },

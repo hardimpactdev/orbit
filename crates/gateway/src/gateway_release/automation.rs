@@ -642,44 +642,28 @@ async fn resolve_rollout_pin(
     }
 }
 
-/// Verifies that `sha` is a fresh migration-capable Agent commit on `refs/heads/main` before any
-/// unmigrated macOS node performs its first signed install.
+/// Verifies that `sha` equals [`macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT`] or is a proven
+/// descendant on protected `refs/heads/main` before any unmigrated macOS node performs its first
+/// signed install. Transient GitHub/source errors return [`fleet::MigrationEligibility::RetryableError`]
+/// so automation defers safely with retry rather than entering permanent `Idle`.
 async fn darwin_migration_commit_eligible(
     gateway: &AppState,
     release: &super::Service,
     sha: &str,
     retry: impl Fn(&github::GitHubError) -> bool + Copy,
-) -> Result<bool> {
-    if !is_valid_source_commit(sha)
-        || sha == macos_auto::TRUSTED_BASELINE_SIGNER_COMMIT
-        || sha == macos_auto::PRE_MIGRATION_MAIN_COMMIT
-    {
-        return Ok(false);
+) -> Result<fleet::MigrationEligibility> {
+    if !is_valid_source_commit(sha) || sha == macos_auto::TRUSTED_BASELINE_SIGNER_COMMIT {
+        return Ok(fleet::MigrationEligibility::Ineligible);
     }
-    let floor = match std::env::var(fleet::DARWIN_FIXED_PATH_MIN_COMMIT_ENV) {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let trimmed = raw.trim().to_owned();
-            if !is_valid_source_commit(&trimmed) {
-                tracing::warn!(
-                    env = fleet::DARWIN_FIXED_PATH_MIN_COMMIT_ENV,
-                    "ignoring invalid non-40-hex Darwin migration floor; failing closed"
-                );
-                return Ok(false);
-            }
-            if sha == trimmed {
-                return Ok(true);
-            }
-            trimmed
-        }
-        _ => macos_auto::PRE_MIGRATION_MAIN_COMMIT.to_owned(),
-    };
-    let found = github::retry_webhook_read(
+    let eligible = github::retry_webhook_read(
         || async {
             time::timeout(
                 CHECK_TIMEOUT,
-                release
-                    .source
-                    .newer_green_agent(&gateway.github_api, Some(floor.as_str())),
+                release.source.is_same_or_descendant_on_main(
+                    &gateway.github_api,
+                    sha,
+                    macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT,
+                ),
             )
             .await
             .unwrap_or(Err(github::GitHubError::Unavailable))
@@ -687,12 +671,17 @@ async fn darwin_migration_commit_eligible(
         retry,
     )
     .await;
-    match found {
-        Ok(Some(newer)) => Ok(newer == sha),
-        Ok(None) => Ok(false),
+    match eligible {
+        Ok(true) => Ok(fleet::MigrationEligibility::Eligible),
+        Ok(false) => Ok(fleet::MigrationEligibility::Ineligible),
         Err(error) => {
-            tracing::warn!(%error, %sha, %floor, "could not verify Darwin migration commit ancestry on main");
-            Ok(false)
+            tracing::warn!(
+                %error,
+                %sha,
+                required_base = macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT,
+                "could not verify Darwin migration commit ancestry on main; deferring with retry"
+            );
+            Ok(fleet::MigrationEligibility::RetryableError)
         }
     }
 }
@@ -1095,7 +1084,7 @@ where
         inspect,
         newer_agent,
         resolve_pin,
-        async |_| Ok(true),
+        async |_| Ok(fleet::MigrationEligibility::Eligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
         async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
     )
@@ -1114,7 +1103,7 @@ async fn tick_with_signing<I, A, P, M, MF, S, R>(
     inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
     newer_agent: impl FnOnce(Option<String>) -> A + Send,
     resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
-    darwin_migration_allowed: M,
+    darwin_migration_eligibility: M,
     reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
     reconcile_polar: impl FnOnce(Option<String>, SigningGate) -> R + Send,
 ) -> Result<Work>
@@ -1123,7 +1112,7 @@ where
     A: Future<Output = github::Result<Option<String>>> + Send,
     P: Future<Output = ApiResult<fleet::ResolvedPin>> + Send,
     M: FnMut(String) -> MF + Send,
-    MF: Future<Output = Result<bool>> + Send,
+    MF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
     S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
     R: Future<Output = Result<polar_auto::PolarReconcileOutcome>> + Send,
 {
@@ -1235,7 +1224,7 @@ where
         agent_sha.as_deref(),
         &gate,
         resolve_pin,
-        darwin_migration_allowed,
+        darwin_migration_eligibility,
     )
     .await?;
     if !matches!(rollout.work, Work::Idle) {
@@ -1414,7 +1403,7 @@ where
                 let fut = resolve_pin(commit, platform);
                 async move { fut.await.map(fleet::ResolvedPin::linux) }
             },
-            async |_| Ok(true),
+            async |_| Ok(fleet::MigrationEligibility::Eligible),
             reconcile_signing,
             async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
         )
@@ -1604,7 +1593,7 @@ mod tests {
             },
             async |_| Ok(None),
             async |_, _| panic!("unexpected pin lookup"),
-            async |_| Ok(true),
+            async |_| Ok(fleet::MigrationEligibility::Eligible),
             async move |_, _| {
                 sc.fetch_add(1, Ordering::SeqCst);
                 Ok(macos_auto::ReconcileOutcome::RetryAfter {
@@ -1641,7 +1630,7 @@ mod tests {
             },
             async |_| Ok(None),
             async |_, _| panic!("unexpected pin lookup"),
-            async |_| Ok(true),
+            async |_| Ok(fleet::MigrationEligibility::Eligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::WaitForMiniSigning),
             async |_, _| Err(laravel::Error::msg("transient polar db hiccup")),
         )

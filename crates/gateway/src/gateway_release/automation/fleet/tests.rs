@@ -785,7 +785,7 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
             Platform::DarwinArm64 => Err(darwin_not_ready_err("missing", true)),
             Platform::LinuxX86_64 => Ok(platform_resolved_pin(&sha, platform)),
         },
-        async |_| Ok(true),
+        async |_| Ok(MigrationEligibility::Eligible),
         async |_, _| panic!("Linux fleet rollout runs before signing on this tick"),
         async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
     )
@@ -828,7 +828,7 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
             assert_eq!(platform, Platform::DarwinArm64);
             Err(darwin_not_ready_err("missing", true))
         },
-        async |_| Ok(true),
+        async |_| Ok(MigrationEligibility::Eligible),
         async move |_, _| {
             signing_ran_cb.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(macos_auto::ReconcileOutcome::RecheckFleet)
@@ -856,7 +856,7 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
         },
         async |_| Ok(None),
         async |_, _| Err(darwin_not_ready_err("corrupt", false)),
-        async |_| Ok(true),
+        async |_| Ok(MigrationEligibility::Eligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
         async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
     )
@@ -865,7 +865,7 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
     assert!(matches!(work, Work::Idle));
     assert!(!super::super::is_paused().await.unwrap());
 
-    // 4. Pre-migration commit (migration_allowed = false) MUST NOT install onto unmigrated Macs.
+    // 4. Pre-migration commit (MigrationEligibility::Ineligible) MUST NOT install onto unmigrated Macs.
     let work = tick_with_signing(
         &gateway,
         || Some(GATEWAY.to_owned()),
@@ -877,7 +877,7 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
         },
         async |_| Ok(None),
         async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
-        async |_| Ok(false),
+        async |_| Ok(MigrationEligibility::Ineligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
         async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
     )
@@ -889,6 +889,38 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
         work,
         Work::WaitForMacosRollout { .. } | Work::Idle
     ));
+
+    // 5. Transient GitHub ancestry error (MigrationEligibility::RetryableError) MUST defer safely
+    //    with a retry deadline, never falling into permanent Idle.
+    let work = tick_with_signing(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(None),
+        async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
+        async |_| Ok(MigrationEligibility::RetryableError),
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    assert!(
+        matches!(
+            work,
+            Work::WaitForMacosRollout {
+                deadline: Some(_),
+                ..
+            }
+        ),
+        "transient eligibility failure must defer with retry deadline, got {work:?}"
+    );
 }
 
 #[laravel::test(app = testing_with_darwin_origin)]
@@ -955,7 +987,7 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
         let install_id = Uuid::new_v4();
         let previous = sim.version.clone();
         if sim.version == TRUSTED_BASELINE_SIGNER_COMMIT {
-            // Pass 1 (old 112da45a helper): lands on versioned path!
+            // Pass 1 (old 13e0444d helper): lands on versioned path!
             sim.version = target_version.clone();
             sim.fixed_live = false;
         } else {
@@ -1023,7 +1055,7 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
                         Platform::DarwinArm64 => ResolvedPin::darwin(release, binary.into()),
                     })
                 },
-                async |_| Ok(true),
+                async |_| Ok(MigrationEligibility::Eligible),
                 async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
                 async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
             )
@@ -1032,7 +1064,7 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
         }
     };
 
-    // Tick 1: nick runs Pass 1 (112da45a -> versioned AGENT); mini is NOT touched!
+    // Tick 1: nick runs Pass 1 (13e0444d -> versioned AGENT); mini is NOT touched!
     let w = run_tick(AGENT).await;
     assert!(matches!(w, Work::WaitForMacosRollout { .. }));
     assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
@@ -1154,7 +1186,7 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
             },
             async |_| Ok(Some(AGENT.into())),
             async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
-            async |_| Ok(true),
+            async |_| Ok(MigrationEligibility::Eligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
             async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
         )
@@ -1214,16 +1246,12 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
     nick_mig_op.status = db::Status::Succeeded;
     nick_mig_op.finished_at = Some(now);
     db::finish_operation(&nick_mig_op).await.unwrap();
-    record_migration_audit_if_new(MigrationAudit {
-        node: CANARY_MAC_HOST,
-        sha: AGENT,
-        outcome: "migrated",
-        status: "succeeded",
-        error_code: None,
-        message: Some("migrated"),
-        operation_id: nick_mig_op.id,
-        properties: json!({"outcome": "migrated", "node": CANARY_MAC_HOST, "source_commit": AGENT}),
-    })
+    record_migrated_audit_if_new(
+        CANARY_MAC_HOST,
+        AGENT,
+        nick_mig_op.id,
+        json!({"outcome": "migrated", "node": CANARY_MAC_HOST, "source_commit": AGENT}),
+    )
     .await
     .unwrap();
 
@@ -1238,7 +1266,7 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
 }
 
 #[laravel::test(app = testing_with_darwin_origin)]
-async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap_without_loops(
+async fn macos_migration_handles_restart_unified_retry_budget_manual_bypass_and_unchanged_live(
     app: Application,
 ) {
     record_serving().await;
@@ -1250,9 +1278,14 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
     let now = Utc::now();
     let nick_tool = tool(CANARY_MAC_HOST).await;
     let signed_pin = platform_pin(AGENT, Platform::DarwinArm64);
+    let baseline_pin = test_origin().pin(
+        TRUSTED_BASELINE_SIGNER_COMMIT,
+        Platform::DarwinArm64,
+        TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
+    );
     let pass1_install_id = Uuid::new_v4();
 
-    // Seed completed Pass 1 on nick (upgraded from 112da45a baseline).
+    // Seed completed Pass 1 on nick (upgraded from 13e0444d baseline).
     let mut p1 = operations::record(
         CANARY_MAC_HOST,
         operations::tools::UPDATE,
@@ -1263,11 +1296,9 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
             "desired_version": AGENT,
             "previous": {
                 "desired_version": TRUSTED_BASELINE_SIGNER_COMMIT,
-                "release": {
-                    "url": test_origin().pin(TRUSTED_BASELINE_SIGNER_COMMIT, Platform::DarwinArm64, TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into()).url,
-                    "sha256": TRUSTED_BASELINE_SIGNER_TARBALL_SHA256,
-                    "source": "orbit-agent",
-                },
+                "installed_version": TRUSTED_BASELINE_SIGNER_COMMIT,
+                "release": baseline_pin,
+                "binary_sha256": TRUSTED_BASELINE_SIGNER_BINARY_SHA256,
             }
         }),
     )
@@ -1311,7 +1342,26 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
     });
     gateway.presence.test_put(nick_hb.clone(), now);
 
-    // 1. Pass 2 fails with tool.agent_update_busy (lingering 112da45a helper) -> bounded cooldown!
+    // 1. Manual bypass guard: even if Pass 1 succeeded for an Ineligible pre-migration commit,
+    //    automation MUST defer without dispatching Pass 2 or marking nick migrated.
+    let action = plan_macos_node_action(
+        &gateway,
+        &tool(CANARY_MAC_HOST).await,
+        AGENT,
+        DIGEST,
+        DARWIN_BINARY_DIGEST,
+        MigrationEligibility::Ineligible,
+    )
+    .await
+    .unwrap();
+    assert_eq!(action, MacosNodeAction::DeferredPreMigration);
+    assert!(
+        !has_completed_fixed_path_migration(CANARY_MAC_HOST)
+            .await
+            .unwrap()
+    );
+
+    // 2. Pass 2 fails with tool.agent_update_busy (lingering 13e0444d helper) -> bounded cooldown!
     let mut busy_p2 = operations::record(
         CANARY_MAC_HOST,
         operations::tools::UPDATE,
@@ -1322,7 +1372,9 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
             "desired_version": AGENT,
             "previous": {
                 "desired_version": AGENT,
+                "installed_version": AGENT,
                 "release": signed_pin,
+                "binary_sha256": DARWIN_BINARY_DIGEST,
             }
         }),
     )
@@ -1342,7 +1394,7 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
         AGENT,
         DIGEST,
         DARWIN_BINARY_DIGEST,
-        true,
+        MigrationEligibility::Eligible,
     )
     .await
     .unwrap();
@@ -1366,16 +1418,16 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
         AGENT,
         DIGEST,
         DARWIN_BINARY_DIGEST,
-        true,
+        MigrationEligibility::Eligible,
     )
     .await
     .unwrap();
     assert_eq!(action, MacosNodeAction::DispatchUpdate { pass2: true });
 
-    // 2. Simulate Gateway restart interrupting a Pass 2 retry, followed by a retry that lands on
-    //    `outcome: "unchanged"` (agent already moved to fixed live path during downtime) ->
-    //    completes migration durably without looping!
-    let mut retry_ok = operations::record(
+    // 3. Capable signed agent's confirmed same-SHA same-pin Pass 2 returning `unchanged` with
+    //    verified signed `binary_sha256` establishes live durably across restarts (zero legacy
+    //    heuristics needed; `unchanged` on capable agent is only possible from verified live path).
+    let mut pass2_unchanged = operations::record(
         CANARY_MAC_HOST,
         operations::tools::UPDATE,
         json!({
@@ -1385,22 +1437,24 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
             "desired_version": AGENT,
             "previous": {
                 "desired_version": AGENT,
+                "installed_version": AGENT,
                 "release": signed_pin,
+                "binary_sha256": DARWIN_BINARY_DIGEST,
             }
         }),
     )
     .await
     .unwrap();
-    retry_ok.status = db::Status::Succeeded;
-    retry_ok.finished_at = Some(Utc::now());
-    retry_ok.result = Some(json!({
+    pass2_unchanged.status = db::Status::Succeeded;
+    pass2_unchanged.finished_at = Some(Utc::now());
+    pass2_unchanged.result = Some(json!({
         "status": "installed",
         "outcome": "unchanged",
         "installed_version": AGENT,
         "source_sha256": DIGEST,
         "binary_sha256": DARWIN_BINARY_DIGEST,
     }));
-    db::finish_operation(&retry_ok).await.unwrap();
+    db::finish_operation(&pass2_unchanged).await.unwrap();
     tools::set_installed(
         nick_tool.id,
         Some(AGENT),
@@ -1410,13 +1464,14 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
     .await
     .unwrap();
 
+    // Even if Gateway restarted before writing the migration audit, re-planning settles it durably.
     let action = plan_macos_node_action(
         &gateway,
         &tool(CANARY_MAC_HOST).await,
         AGENT,
         DIGEST,
         DARWIN_BINARY_DIGEST,
-        true,
+        MigrationEligibility::Eligible,
     )
     .await
     .unwrap();
@@ -1427,11 +1482,11 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
             .unwrap()
     );
 
-    // 3. On mini: if the VERY FIRST Pass 2 after legacy 112da45a install returns `unchanged`
-    //    with zero swap (hb.install.id == pass1_install_id), halt durably without looping!
+    // 4. Interrupted Pass 1 leaves desired_version at target AGENT and status="failed":
+    //    MUST cool down (no hot loop!), retry after cooldown, and share ONE retry budget across
+    //    Pass 1 + Pass 2 attempts for (mini, AGENT)!
     let mini_tool = tool(SIGNING_HOST).await;
-    let mini_p1_install = Uuid::new_v4();
-    let mut mp1 = operations::record(
+    let mut mp1_interrupted = operations::record(
         SIGNING_HOST,
         operations::tools::UPDATE,
         json!({
@@ -1441,28 +1496,72 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
             "desired_version": AGENT,
             "previous": {
                 "desired_version": TRUSTED_BASELINE_SIGNER_COMMIT,
-                "release": {
-                    "url": test_origin().pin(TRUSTED_BASELINE_SIGNER_COMMIT, Platform::DarwinArm64, TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into()).url,
-                    "sha256": TRUSTED_BASELINE_SIGNER_TARBALL_SHA256,
-                    "source": "orbit-agent",
-                },
+                "installed_version": TRUSTED_BASELINE_SIGNER_COMMIT,
+                "release": baseline_pin,
+                "binary_sha256": TRUSTED_BASELINE_SIGNER_BINARY_SHA256,
             }
         }),
     )
     .await
     .unwrap();
-    mp1.status = db::Status::Succeeded;
-    mp1.finished_at = Some(now);
-    mp1.result = Some(json!({
-        "status": "installed",
-        "outcome": "applied",
-        "install_id": mini_p1_install,
-        "installed_version": AGENT,
-        "source_sha256": DIGEST,
-        "binary_sha256": DARWIN_BINARY_DIGEST,
-    }));
-    db::finish_operation(&mp1).await.unwrap();
-    let mut mp2_noswap = operations::record(
+    mp1_interrupted.status = db::Status::Failed;
+    mp1_interrupted.error_code = Some("operation.interrupted".into());
+    mp1_interrupted.finished_at = Some(Utc::now());
+    db::finish_operation(&mp1_interrupted).await.unwrap();
+    tools::set_intent(
+        mini_tool.id,
+        Some(AGENT),
+        None,
+        Some(&signed_pin),
+        "updating",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_failed(mini_tool.id, "update", "operation.interrupted", Utc::now())
+        .await
+        .unwrap();
+
+    // Immediately after interrupted Pass 1: MUST return RetryAfter (no hot loop!).
+    let action = plan_macos_node_action(
+        &gateway,
+        &tool(SIGNING_HOST).await,
+        AGENT,
+        DIGEST,
+        DARWIN_BINARY_DIGEST,
+        MigrationEligibility::Eligible,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(action, MacosNodeAction::RetryAfter(_)),
+        "interrupted Pass 1 must cool down instead of hot-looping, got {action:?}"
+    );
+
+    // After cooldown elapses: retries Pass 1 (pass2: false).
+    let past = (Utc::now() - TimeDelta::seconds(10)).to_rfc3339();
+    db::sql("UPDATE operations SET finished_at = ?1 WHERE id = ?2")
+        .unwrap()
+        .bind(&past)
+        .bind(mp1_interrupted.id.to_string())
+        .update()
+        .await
+        .unwrap();
+    let action = plan_macos_node_action(
+        &gateway,
+        &tool(SIGNING_HOST).await,
+        AGENT,
+        DIGEST,
+        DARWIN_BINARY_DIGEST,
+        MigrationEligibility::Eligible,
+    )
+    .await
+    .unwrap();
+    assert_eq!(action, MacosNodeAction::DispatchUpdate { pass2: false });
+
+    // Suppose Pass 1 retry succeeds (1 retry spent), then Pass 2 fails twice (2 + 1 = 3 total
+    // retryable failures across Pass 1 + Pass 2) -> unified (node, sha) budget is exhausted -> Halted!
+    let mut mp1_ok = operations::record(
         SIGNING_HOST,
         operations::tools::UPDATE,
         json!({
@@ -1471,49 +1570,60 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
             "package": tools::AGENT_PACKAGE,
             "desired_version": AGENT,
             "previous": {
-                "desired_version": AGENT,
-                "release": signed_pin,
+                "desired_version": TRUSTED_BASELINE_SIGNER_COMMIT,
+                "installed_version": TRUSTED_BASELINE_SIGNER_COMMIT,
+                "release": baseline_pin,
+                "binary_sha256": TRUSTED_BASELINE_SIGNER_BINARY_SHA256,
             }
         }),
     )
     .await
     .unwrap();
-    mp2_noswap.status = db::Status::Succeeded;
-    mp2_noswap.finished_at = Some(now);
-    mp2_noswap.result = Some(json!({
+    mp1_ok.status = db::Status::Succeeded;
+    mp1_ok.finished_at = Some(Utc::now() - TimeDelta::seconds(10));
+    mp1_ok.result = Some(json!({
         "status": "installed",
-        "outcome": "unchanged",
+        "outcome": "applied",
         "installed_version": AGENT,
         "source_sha256": DIGEST,
         "binary_sha256": DARWIN_BINARY_DIGEST,
     }));
-    db::finish_operation(&mp2_noswap).await.unwrap();
-    tools::set_intent(
-        mini_tool.id,
-        Some(AGENT),
-        None,
-        Some(&signed_pin),
-        "installed",
-        now,
-    )
-    .await
-    .unwrap();
+    db::finish_operation(&mp1_ok).await.unwrap();
     tools::set_installed(mini_tool.id, Some(AGENT), Some(DARWIN_BINARY_DIGEST), now)
         .await
         .unwrap();
     let mut mini_hb = gateway.presence.online_heartbeat(SIGNING_HOST).unwrap();
     mini_hb.runtime_version = Some(AGENT.into());
     mini_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
-    mini_hb.install = Some(orbit_proto::InstallRecord {
-        id: mini_p1_install,
-        version: AGENT.into(),
-        previous: TRUSTED_BASELINE_SIGNER_COMMIT.into(),
-        outcome: InstallOutcome::Installed,
-        error: None,
-        error_code: None,
-        at: now,
-    });
     gateway.presence.test_put(mini_hb, now);
+
+    for code in ["tool.agent_swap_unconfirmed", "operation.interrupted"] {
+        let mut mp2_fail = operations::record(
+            SIGNING_HOST,
+            operations::tools::UPDATE,
+            json!({
+                "tool_id": mini_tool.id,
+                "manager": tools::AGENT_MANAGER,
+                "package": tools::AGENT_PACKAGE,
+                "desired_version": AGENT,
+                "previous": {
+                    "desired_version": AGENT,
+                    "installed_version": AGENT,
+                    "release": signed_pin,
+                    "binary_sha256": DARWIN_BINARY_DIGEST,
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        mp2_fail.status = db::Status::Failed;
+        mp2_fail.error_code = Some(code.into());
+        mp2_fail.finished_at = Some(Utc::now() - TimeDelta::seconds(10));
+        db::finish_operation(&mp2_fail).await.unwrap();
+    }
+    tools::set_failed(mini_tool.id, "update", "operation.interrupted", Utc::now())
+        .await
+        .unwrap();
 
     let action = plan_macos_node_action(
         &gateway,
@@ -1521,7 +1631,7 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
         AGENT,
         DIGEST,
         DARWIN_BINARY_DIGEST,
-        true,
+        MigrationEligibility::Eligible,
     )
     .await
     .unwrap();
@@ -1532,7 +1642,7 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
             .unwrap()
     );
 
-    // 4. Terminal failure (`tool.agent_health_check_failed`) on next commit halts without loops.
+    // 5. Terminal failure (`tool.agent_health_check_failed`) on next commit halts without loops.
     let mut failed_next = operations::record(
         CANARY_MAC_HOST,
         operations::tools::UPDATE,
@@ -1543,7 +1653,9 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
             "desired_version": NEXT,
             "previous": {
                 "desired_version": AGENT,
+                "installed_version": AGENT,
                 "release": signed_pin,
+                "binary_sha256": DARWIN_BINARY_DIGEST,
             }
         }),
     )
@@ -1559,7 +1671,7 @@ async fn macos_migration_handles_restart_busy_helper_terminal_failure_and_noswap
         NEXT,
         DARWIN_NEXT_TARBALL_DIGEST,
         DARWIN_NEXT_BINARY_DIGEST,
-        true,
+        MigrationEligibility::Eligible,
     )
     .await
     .unwrap();
