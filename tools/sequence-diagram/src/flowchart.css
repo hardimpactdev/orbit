@@ -31,6 +31,30 @@
   text-transform: uppercase;
 }
 
+.flow .fc-chart-title {
+  fill: var(--text);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.flow .fc-sg-collapsed {
+  fill: var(--card);
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.flow .fc-sg-badge {
+  fill: color-mix(in srgb, var(--lane) 82%, var(--card));
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.flow .fc-sg-badge-text {
+  fill: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+}
+
 .flow .fc-shape {
   fill: var(--card);
   stroke: var(--border);

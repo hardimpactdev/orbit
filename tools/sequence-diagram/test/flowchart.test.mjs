@@ -120,10 +120,39 @@ function assertLayoutInvariants(laid, context) {
     }
   }
 
-  // 4. Every subgraph frame contains all of its direct nodes and child subgraphs.
+  // 4. Every open subgraph frame contains all of its direct nodes and child subgraphs;
+  // collapsed subgraphs act as closed boxes that hide their members and do not overlap nodes/labels/each other.
   const nodeMap = new Map(laid.nodes.map((n) => [n.node.id, n]));
   const sgMap = new Map(laid.subgraphs.map((s) => [s.subgraph.id, s]));
+  const collapsedSgs = laid.subgraphs.filter((s) => s.collapsed);
+  for (let i = 0; i < collapsedSgs.length; i++) {
+    const cs = collapsedSgs[i];
+    assert.ok(
+      cs.x >= -0.5 && cs.y >= -0.5 && cs.x + cs.width <= laid.width + 0.5 && cs.y + cs.height <= laid.height + 0.5,
+      `${context}: collapsed subgraph ${cs.subgraph.id} stays inside canvas bounds`
+    );
+    for (const n of laid.nodes) {
+      assert.equal(rectsOverlap(cs, n, 0.5), false, `${context}: collapsed subgraph ${cs.subgraph.id} overlaps node ${n.node.id}`);
+    }
+    for (let j = i + 1; j < collapsedSgs.length; j++) {
+      assert.equal(
+        rectsOverlap(cs, collapsedSgs[j], 0.5),
+        false,
+        `${context}: collapsed subgraphs ${cs.subgraph.id} and ${collapsedSgs[j].subgraph.id} overlap`
+      );
+    }
+    for (const la of labels) {
+      const ra = { x: la.x - la.width / 2, y: la.y - la.height / 2, width: la.width, height: la.height };
+      assert.equal(rectsOverlap(cs, ra, 0.5), false, `${context}: label overlaps collapsed subgraph ${cs.subgraph.id}`);
+    }
+  }
   for (const ls of laid.subgraphs) {
+    if (ls.collapsed) {
+      for (const nid of ls.subgraph.nodeIds) {
+        assert.equal(nodeMap.has(nid), false, `${context}: collapsed subgraph ${ls.subgraph.id} should hide member node ${nid}`);
+      }
+      continue;
+    }
     for (const nid of ls.subgraph.nodeIds) {
       const n = nodeMap.get(nid);
       assert.ok(n, `${context}: subgraph ${ls.subgraph.id} references missing node ${nid}`);
@@ -1029,4 +1058,118 @@ Second real line with plain_snake_case_name and very long description that shoul
   assert.ok(!out.svg.includes('<b>raw</b>'), 'markdown HTML tags must be escaped');
   assert.ok(out.svg.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
   assert.ok(out.svg.includes('&lt;b&gt;raw&lt;/b&gt;'));
+});
+
+test('supports collapsed subgraphs, ellipse syntax, two-headed o--o / x--x edges, YAML front matter, and %%{init}%%', () => {
+  // 1. Collapsed subgraph: edges to internal members attach to the collapsed box boundary
+  const colSrc = `flowchart TD
+    In[Input] --> M1
+    subgraph one ["Auth Pipeline"]
+      M1[Step 1] --> M2[Step 2]
+    end
+    M2 --> Out[Output]
+    one@{ view: collapsed }`;
+
+  for (const dir of ALL_DIRECTIONS) {
+    const src = colSrc.replace('flowchart TD', `flowchart ${dir}`);
+    const parsed = parseFlowchart(src);
+    assert.equal(parsed.subgraphs[0].collapsed, true);
+    const laid = layoutFlowchart(parsed);
+    assertLayoutInvariants(laid, `collapsed (${dir})`);
+    assert.deepEqual(
+      laid.nodes.map((n) => n.node.id).sort(),
+      ['In', 'Out']
+    );
+    const box = laid.subgraphs.find((s) => s.subgraph.id === 'one');
+    assert.ok(box && box.collapsed && box.collapsedCount === 2);
+    // Incoming edge (In -> one) must end on the collapsed box border
+    const inEdge = laid.edges.find((e) => e.edge.from === 'In');
+    assert.ok(inEdge && inEdge.edge.to === 'one' && inEdge.edge.toIsSubgraph);
+    const endPt = inEdge.points.at(-1);
+    const onBoxX = Math.abs(endPt.x - box.x) <= 1.5 || Math.abs(endPt.x - (box.x + box.width)) <= 1.5;
+    const onBoxY = Math.abs(endPt.y - box.y) <= 1.5 || Math.abs(endPt.y - (box.y + box.height)) <= 1.5;
+    assert.ok(onBoxX || onBoxY, `collapsed (${dir}): incoming edge endpoint not on collapsed box border`);
+
+    // Outgoing edge (one -> Out) must start on the collapsed box border
+    const outEdge = laid.edges.find((e) => e.edge.to === 'Out');
+    assert.ok(outEdge && outEdge.edge.from === 'one' && outEdge.edge.fromIsSubgraph);
+    const startPt = outEdge.points[0];
+    const startOnBoxX = Math.abs(startPt.x - box.x) <= 1.5 || Math.abs(startPt.x - (box.x + box.width)) <= 1.5;
+    const startOnBoxY = Math.abs(startPt.y - box.y) <= 1.5 || Math.abs(startPt.y - (box.y + box.height)) <= 1.5;
+    assert.ok(startOnBoxX || startOnBoxY, `collapsed (${dir}): outgoing edge start point not on collapsed box border`);
+  }
+  const colSvg = renderFlowchartSvg(colSrc).svg;
+  assert.ok(colSvg.includes('data-collapsed="true"'));
+  assert.ok(colSvg.includes('fc-sg-badge'));
+  assert.ok(colSvg.includes('+ 2'));
+
+  // 2. Classic ellipse id(-text-) + text inside ellipse
+  const ellSrc = 'flowchart LR\n  E(-Ellipse Label-) --> F(-Second line<br/>inside ellipse-)';
+  const ellParsed = parseFlowchart(ellSrc);
+  assert.equal(ellParsed.nodes[0].shape, 'ellipse');
+  assert.equal(ellParsed.nodes[1].shape, 'ellipse');
+  const ellLaid = layoutFlowchart(ellParsed);
+  for (const ln of ellLaid.nodes) assertTextInsideShape(ln, `ellipse ${ln.node.id}`);
+  assert.ok(renderFlowchartSvg(ellSrc).svg.includes('<ellipse '));
+
+  // 3. Two-headed o--o and x--x (and longer/dotted/thick variants)
+  const twoHeadSrc = `flowchart LR
+    A o--o B
+    B x--x C
+    C o-.-o D
+    D x==x E`;
+  const twoParsed = parseFlowchart(twoHeadSrc);
+  assert.equal(twoParsed.edges[0].startHead, 'circle');
+  assert.equal(twoParsed.edges[0].endHead, 'circle');
+  assert.equal(twoParsed.edges[1].startHead, 'cross');
+  assert.equal(twoParsed.edges[1].endHead, 'cross');
+  assert.equal(twoParsed.edges[2].startHead, 'circle');
+  assert.equal(twoParsed.edges[2].endHead, 'circle');
+  assert.equal(twoParsed.edges[3].startHead, 'cross');
+  assert.equal(twoParsed.edges[3].endHead, 'cross');
+  const twoSvg = renderFlowchartSvg(twoHeadSrc).svg;
+  assert.equal((twoSvg.match(/class="fc-head-circle"/g) || []).length, 4);
+  assert.equal((twoSvg.match(/class="fc-head-cross"/g) || []).length, 4);
+
+  // 4. YAML front matter title + config.flowchart.curve + ignored unknown config
+  const yamlSrc = `---
+title: Deployment Verification Flow
+config:
+  theme: dark
+  look: handDrawn
+  flowchart:
+    curve: cardinal
+    nodeSpacing: 60
+    htmlLabels: false
+---
+flowchart TD
+  A[Start] --> B[End]`;
+  const yamlParsed = parseFlowchart(yamlSrc);
+  assert.equal(yamlParsed.title, 'Deployment Verification Flow');
+  assert.equal(yamlParsed.config.curve, 'curved');
+  const yamlLaid = layoutFlowchart(yamlParsed);
+  assert.ok(yamlLaid.titleLines.includes('Deployment Verification Flow'));
+  assert.ok(yamlLaid.nodes[0].y > yamlLaid.titleY, 'nodes must sit below chart title');
+  const yamlSvg = renderFlowchartSvg(yamlSrc).svg;
+  assert.ok(yamlSvg.includes('class="fc-chart-title"'));
+  assert.ok(yamlSvg.includes('Deployment Verification Flow'));
+  assert.ok(yamlSvg.includes('data-routing="curved"'));
+
+  // YAML front matter with linear/step curve maps to orthogonal even if option asks curved
+  const yamlOrtho = `---
+config:
+  flowchart:
+    curve: stepAfter
+---
+flowchart TD
+  A --> B`;
+  assert.ok(renderFlowchartSvg(yamlOrtho, { edgeStyle: 'curved' }).svg.includes('data-routing="orthogonal"'));
+
+  // 5. %%{init: ...}%% directives accepted (with curve and arbitrary ignored config)
+  const initSrc = `%%{init: {'theme': 'forest', 'flowchart': {'curve': 'basis', 'rankSpacing': 40}}}%%
+flowchart LR
+  A[Init] --> B[Works]`;
+  const initParsed = parseFlowchart(initSrc);
+  assert.equal(initParsed.config.curve, 'curved');
+  assert.ok(renderFlowchartSvg(initSrc).svg.includes('data-routing="curved"'));
 });

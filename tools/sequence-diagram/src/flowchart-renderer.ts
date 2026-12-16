@@ -51,7 +51,35 @@ function renderNodeText(ln: LayoutNode): string {
 }
 
 function renderSubgraph(ls: LayoutSubgraph): string {
-  const { x, y, width: w, height: h, titleLines, titleFormattedLines, depth, subgraph } = ls;
+  const { x, y, width: w, height: h, titleLines, titleFormattedLines, depth, subgraph, collapsed, collapsedCount } = ls;
+  if (collapsed) {
+    const badgeText = collapsedCount > 0 ? `+ ${collapsedCount}` : '+';
+    const badgeW = Math.max(24, Math.ceil(badgeText.length * 6.5 + 14));
+    const badgeH = 20;
+    const badgeX = x + w - 14 - badgeW;
+    const badgeY = y + h / 2 - badgeH / 2;
+    const lineH = 17.5;
+    const linesToDraw = titleLines.length > 0 ? titleLines : [subgraph.title || subgraph.id];
+    const totalH = linesToDraw.length * lineH;
+    const startY = y + h / 2 - totalH / 2 + 13;
+
+    const parts: string[] = [
+      `<g class="fc-subgraph fc-subgraph-collapsed" data-subgraph="${escAttr(subgraph.id)}" data-collapsed="true">`,
+      `<rect class="fc-shape fc-sg-collapsed" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="10"/>`,
+      `<rect class="fc-sg-badge" x="${fmt(badgeX)}" y="${fmt(badgeY)}" width="${fmt(badgeW)}" height="${badgeH}" rx="10"/>`,
+      `<text class="fc-sg-badge-text" x="${fmt(badgeX + badgeW / 2)}" y="${fmt(badgeY + 13.5)}" text-anchor="middle">${esc(badgeText)}</text>`,
+    ];
+    linesToDraw.forEach((line, i) => {
+      const fl = titleFormattedLines[i];
+      const inner = fl ? renderFormattedLine(fl, true) : esc(decode(line));
+      parts.push(
+        `<text class="fc-lbl fc-lbl-strong fc-sg-collapsed-title" x="${fmt(x + 16)}" y="${fmt(startY + i * lineH)}">${inner}</text>`
+      );
+    });
+    parts.push('</g>');
+    return parts.join('');
+  }
+
   const cls = depth > 1 ? 'fc-sg fc-sg-nested' : 'fc-sg';
   const parts: string[] = [
     `<g class="fc-subgraph" data-subgraph="${escAttr(subgraph.id)}">`,
@@ -283,9 +311,18 @@ export function renderFlowchartSvg(
     );
   }
 
-  // Layer 1: Subgraph frames
+  // Optional chart title from YAML front matter / init directive
+  if (laid.titleLines.length > 0) {
+    const titleParts = laid.titleLines.map(
+      (line, idx) =>
+        `<text class="fc-chart-title" x="${fmt(laid.width / 2)}" y="${fmt(laid.titleY + idx * 21)}" text-anchor="middle">${esc(decode(line))}</text>`
+    );
+    out.push(`<g class="fc-title-group">${titleParts.join('')}</g>`);
+  }
+
+  // Layer 1: Open subgraph frames
   for (const ls of laid.subgraphs) {
-    out.push(renderSubgraph(ls));
+    if (!ls.collapsed) out.push(renderSubgraph(ls));
   }
 
   // Layer 2: Edge paths & arrowheads (below nodes so arrowheads kiss node borders cleanly)
@@ -296,7 +333,10 @@ export function renderFlowchartSvg(
     if (labelSvg) edgeLabels.push(labelSvg);
   }
 
-  // Layer 3: Nodes
+  // Layer 3: Nodes and collapsed subgraph boxes
+  for (const ls of laid.subgraphs) {
+    if (ls.collapsed) out.push(renderSubgraph(ls));
+  }
   for (const ln of laid.nodes) {
     out.push(
       `<g class="fc-node" data-node="${escAttr(ln.node.id)}">${renderNodeShape(ln)}${renderNodeText(ln)}</g>`
@@ -314,7 +354,8 @@ export function renderFlowchartSvg(
       : '';
 
   const rootCls = `fc-svg${nodeStyle === 'flat' ? ' fc-flat' : ''}${canvasMode === 'transparent' ? ' fc-transparent' : ''}`;
-  const svg = `<svg class="${rootCls}" viewBox="0 0 ${laid.width} ${laid.height}" width="${laid.width}" height="${laid.height}" role="img" aria-label="Flowchart diagram">${defs}${out.join('')}</svg>`;
+  const ariaLabel = laid.title ? `Flowchart: ${escAttr(laid.title)}` : 'Flowchart diagram';
+  const svg = `<svg class="${rootCls}" viewBox="0 0 ${laid.width} ${laid.height}" width="${laid.width}" height="${laid.height}" role="img" aria-label="${ariaLabel}">${defs}${out.join('')}</svg>`;
 
   return {
     svg,

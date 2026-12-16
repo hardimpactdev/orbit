@@ -185,6 +185,41 @@ Literal <b>HTML</b> is always escaped\`"]
   end`,
   },
   {
+    id: 'collapsed-subgraphs',
+    title: 'Collapsed Subgraphs (view: collapsed)',
+    description:
+      'Subgraphs marked with @{ view: collapsed } draw as a single closed card with a collapsed marker; edges targeting internal members attach to the box.',
+    source: `flowchart LR
+  Req([Incoming Job]) --> A
+  subgraph one ["Auth & Policy Checks"]
+    A[Verify Token] --> B[Check Quota] --> C[Sign Receipt]
+  end
+  C --> Run[Execute Task]
+  Run --> Done([Complete])
+  one@{ view: collapsed }`,
+  },
+  {
+    id: 'frontmatter-ellipse-heads',
+    title: 'Front Matter Title & Config, %%{init}%%, Ellipse & Two-Headed Edges',
+    description:
+      'YAML front matter title above the chart, config.flowchart.curve mapped to curved routing, ignored extra config keys, %%{init}%% directive, (-ellipse-) syntax, and o--o / x--x edges.',
+    source: `---
+title: Nightly Sync & Health Verification
+config:
+  theme: neutral
+  look: classic
+  flowchart:
+    curve: basis
+    nodeSpacing: 45
+---
+%%{init: {'themeVariables': {'fontSize': '14px'}}}%%
+flowchart LR
+  Start(-Schedule Trigger-) o--o Peer(-Peer Node-)
+  Peer -->|sync| Store[(State DB)]
+  Peer x--x Dead(-Unreachable-)
+  Store --> Done(-Finished-)`,
+  },
+  {
     id: 'directions-suite',
     title: 'All 5 Flow Directions (TD, TB, BT, LR, RL)',
     description: 'The exact same graph rendered in every Mermaid flowchart direction.',

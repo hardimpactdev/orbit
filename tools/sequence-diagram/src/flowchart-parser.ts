@@ -491,8 +491,16 @@ function normalizeLabelInfo(raw: string, alreadyUnquoted = false): NormalizedLab
 function stripLineComment(line: string): string {
   let inQuotes = false;
   let inMd = false;
+  let inInit = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
+    if (inInit) {
+      if (ch === '}' && line[i + 1] === '%' && line[i + 2] === '%') {
+        inInit = false;
+        i += 2;
+      }
+      continue;
+    }
     if (inMd) {
       if (ch === '`' && line[i + 1] === '"') {
         inMd = false;
@@ -511,7 +519,11 @@ function stripLineComment(line: string): string {
     }
     if (!inQuotes && ch === '%' && line[i + 1] === '%') {
       // Keep %%{...}%% directive blocks intact; strip ordinary %% comments.
-      if (line[i + 2] === '{') continue;
+      if (line[i + 2] === '{') {
+        inInit = true;
+        i += 2;
+        continue;
+      }
       return line.slice(0, i);
     }
   }
@@ -895,6 +907,12 @@ function isArrowStartAt(s: string, pos: number): boolean {
   if (ch === '=' && next === '=') return true;
   if (ch === '~' && next === '~') return true;
   if (ch === '<' && (next === '-' || next === '=')) return true;
+  if (
+    (ch === 'o' || ch === 'x') &&
+    (s.startsWith('--', pos + 1) || s.startsWith('-.', pos + 1) || s.startsWith('==', pos + 1))
+  ) {
+    return true;
+  }
   return false;
 }
 
