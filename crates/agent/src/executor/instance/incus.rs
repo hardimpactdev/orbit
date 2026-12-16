@@ -578,6 +578,94 @@ pub fn ensure(project: &str, name: &str, secs: u64, state: InstanceState) -> Res
     .map_err(incus_error)
 }
 
+/// Sets or clears `boot.autostart` on an existing container. `Some(false)` keeps the container stopped across host
+/// reboots; `None` removes the key so Incus uses its normal last-power-state behavior. Answers whether anything changed.
+pub fn set_boot_autostart(
+    project: &str,
+    name: &str,
+    autostart: Option<bool>,
+) -> Result<bool, String> {
+    if let Some(enabled) = autostart {
+        let changed = orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
+            project: project.into(),
+            instance: name.into(),
+            config: BTreeMap::from([(
+                "boot.autostart".into(),
+                if enabled { "true" } else { "false" }.into(),
+            )]),
+            timeout_ms: 30_000,
+            socket: None,
+        })
+        .map_err(incus_error)?;
+        return Ok(changed > 0);
+    }
+    let local = Local::default();
+    let path = format!("/1.0/instances/{name}?project={project}");
+    let Some((mut doc, tag)) = local
+        .query_tagged::<serde_json::Value>(&path, after(30))
+        .map_err(incus_error)?
+    else {
+        return Err(format!("container {name} not found"));
+    };
+    let removed = doc
+        .get_mut("config")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|config| config.remove("boot.autostart"))
+        .is_some();
+    if !removed {
+        return Ok(false);
+    }
+    local
+        .change("PUT", &path, Some(&doc), tag.as_deref(), after(60))
+        .map_err(incus_error)?;
+    Ok(true)
+}
+
+/// Summary of one local container returned by [`list_containers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedContainer {
+    pub name: String,
+    pub status: String,
+    pub boot_autostart: Option<String>,
+}
+
+/// Lists containers in Incus `project` with their status and `boot.autostart` setting. Returns empty when `project`
+/// does not exist yet on this node.
+pub fn list_containers(project: &str) -> Result<Vec<ListedContainer>, String> {
+    let local = Local::default();
+    let path = format!("/1.0/instances?project={project}&recursion=1");
+    let list = match local.query::<serde_json::Value>(&path, after(30)) {
+        Ok(list) => list,
+        Err(failure)
+            if failure.code == "incus.api_failed"
+                && (failure.detail.contains("Project not found")
+                    || failure.detail.contains("404")) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(failure) => return Err(incus_error(failure)),
+    };
+    let Some(items) = list.as_array() else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.to_owned();
+            let status = item.get("status")?.as_str()?.to_owned();
+            let boot_autostart = item
+                .pointer("/config/boot.autostart")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Some(ListedContainer {
+                name,
+                status,
+                boot_autostart,
+            })
+        })
+        .collect())
+}
+
 /// Redacts `text` with [`orbit_redact::redact_credentials`], then keeps its last `lines` non-empty
 /// lines joined with ` | `, at most 1,000 characters.
 pub fn tail(text: &str, lines: usize) -> String {

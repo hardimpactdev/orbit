@@ -1089,10 +1089,36 @@ pub struct IdleSleepRequest {
     pub idle_instance_id: u64,
 }
 
+/// A node checks whether an Instance is an active authoritative development default eligible for
+/// automatic idle sleep (used when node-wide idle hibernation is disabled and for headless
+/// containers; uses its own field name so older Gateways fail closed instead of approving
+/// non-default Instances).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultIdleSleepRequest {
+    pub idle_default_instance_id: u64,
+}
+
+/// Policy classification for a development-default idle sleep check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultSleepPolicy {
+    /// Active authoritative Linux development default eligible to auto-sleep now.
+    Eligible,
+    /// Active authoritative Linux development default explicitly exempted via `never_sleep` or an attached Node service.
+    Exempt,
+    /// Active authoritative Linux development default temporarily busy with an in-flight Operation.
+    Busy,
+    /// Not an active authoritative Linux development default (feature, task, staged, production, VM, or unknown).
+    Ineligible,
+}
+
 /// Whether the Instance is eligible for idle sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleSleepReply {
     pub eligible: bool,
+    /// Present for `DefaultIdleSleepRequest` answers so nodes distinguish explicit exemption from busy/ineligible/unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_policy: Option<DefaultSleepPolicy>,
 }
 
 /// An Instance's power, as the Gateway records it.
@@ -1264,6 +1290,16 @@ mod tests {
         assert_eq!(run.schedule_id, "nightly");
         let idle: IdleSleepRequest = read(json!({"idle_instance_id": 3}));
         assert_eq!(idle.idle_instance_id, 3);
+        let default_idle: DefaultIdleSleepRequest = read(json!({"idle_default_instance_id": 7}));
+        assert_eq!(default_idle.idle_default_instance_id, 7);
+        // Distinct field name guarantees older Gateways fail closed on DefaultIdleSleepRequest.
+        assert!(
+            serde_json::from_value::<IdleSleepRequest>(json!({"idle_default_instance_id": 7}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<PowerNotice>(json!({"idle_default_instance_id": 7})).is_err()
+        );
         let settings: RoleSettings = read(json!({"caddy_http_port": 8080}));
         assert_eq!(settings.caddy_http_port, Some(8080));
         let check: HealthCheck = read(json!({"command": ["true"]}));

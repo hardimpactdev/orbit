@@ -104,6 +104,23 @@ pub fn hold(id: u64) -> Guard {
     }
 }
 
+/// Holds an Instance immediately if no active order currently holds it, preserving any prior finished timestamp.
+pub fn try_hold(id: u64) -> Option<Guard> {
+    let mut ids = HELD.ids.lock().unwrap_or_else(PoisonError::into_inner);
+    if matches!(ids.get(&id), Some(Activity::Held)) {
+        return None;
+    }
+    let previous = match ids.insert(id, Activity::Held) {
+        Some(Activity::Finished(at)) => Some(at),
+        _ => None,
+    };
+    Some(Guard {
+        id,
+        previous,
+        record_activity: true,
+    })
+}
+
 /// Holds an idle Instance only if no action has started or finished in its idle window.
 pub fn try_hold_idle(id: u64, idle: Duration) -> Option<Guard> {
     let mut ids = HELD.ids.lock().unwrap_or_else(PoisonError::into_inner);
@@ -217,6 +234,22 @@ mod tests {
         wake.preserve_activity();
         drop(wake);
         assert!(try_hold_idle(id, idle).is_some());
+    }
+
+    #[test]
+    fn try_hold_blocks_only_while_actively_held_and_preserves_activity() {
+        let id = 900_006;
+        let idle = Duration::from_secs(3600);
+        let active = hold(id);
+        assert!(try_hold(id).is_none());
+        drop(active);
+        // Inside idle window: try_hold_idle refuses, but try_hold (for startup recovery) succeeds.
+        assert!(try_hold_idle(id, idle).is_none());
+        let mut recovery = try_hold(id).expect("recovery acquires unheld instance");
+        recovery.preserve_activity();
+        drop(recovery);
+        // Prior activity timestamp was preserved.
+        assert!(try_hold_idle(id, idle).is_none());
     }
 
     #[test]

@@ -447,6 +447,8 @@ async fn serve() -> anyhow::Result<()> {
         logs,
         dns,
         running: running.clone(),
+        hibernation: config.hibernation.clone(),
+        recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
     };
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;

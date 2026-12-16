@@ -32,18 +32,27 @@ Wake prefetches the web server's and any SSR runtime's recorded memory pages bac
 
 Lifecycle actions that need a sleeping development container running ([`instance:deploy`](/api/instance/deploy), `instance:setup`, [`instance:clone`](/api/instance/clone), [`instance:rename`](/api/instance/rename) with `branch`, and [`instance:destroy`](/api/instance/destroy) when teardown steps are configured, including on a `failed`, `asleep` Instance) wake it through the power path first without waiting for an HTTP app probe, write `instance.env` the same way, and only then update `power` to `awake`. A rolled-back [`instance:transfer`](/api/instance/transfer) wakes the source the same way.
 
+### Automatic sleep for development defaults
+
+Active authoritative development `default` Instances — including nested-fleet and headless defaults that have no Route — sleep automatically between refreshes so their memory is reclaimed to swap (or stopped when memory does not fit in swap) while their seed snapshots remain readable.
+
+- **After creation and refresh:** [`instance:create`](/api/instance/create) puts a newly seeded development `default` to sleep once its Route and Schedules are installed and it becomes `active`. [`instance:deploy`](/api/instance/deploy) wakes a sleeping default to refresh it, updates its seed, and returns it to sleep on succeeded, unchanged, and failed refreshes (keeping the previous usable seed and never masking a deploy failure). If the default was already awake with recent website traffic or an explicit wake inside the idle window, automatic post-refresh sleep is skipped so active use is not interrupted.
+- **After host reboot:** non-exempt development defaults set `boot.autostart=false` so a host reboot leaves them stopped until needed for a refresh or a website visit. When the agent starts, it detects stopped non-exempt defaults configured with `boot.autostart=false` (retrying with bounded backoff while the container runtime or the web proxy finishes starting after boot), swaps any direct Routes onto the wake socket, discards stale freeze plans, and reports `power: asleep` to the Gateway so the first visit or deploy boots the container cleanly at its pinned address. Feature and task copies clear `boot.autostart` before boot and keep their normal last-power-state behavior. When an awake default becomes exempt (`never_sleep`, an attached Node service, or `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP`), the agent clears `boot.autostart=false` without waking manually stopped containers.
+- **Stateless seed copies:** creating a feature copy, task copy, or replica reads the default's immutable `seed-<commit>` snapshot (and paired inner volume snapshot for nested-fleet Projects) directly without waking a frozen or stopped default.
+- **Exemptions:** set `never_sleep` with [`instance:update`](/api/instance/update), attach a Node service, or add the Instance ID to `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` on its node to keep a default awake.
+
 ### How Orbit knows an Instance is idle
 
 The node's web proxy counts the requests of every host it serves. The agent reads those counters once per sleep interval. An increase records a visit. When the agent starts, its first read starts a new idle window.
 
-An Instance can sleep when its development container or production live release is running, its node serves a Route for it, and the agent has seen neither a visit nor recent Instance work for a whole idle window. A running production Schedule keeps its release awake. The agent checks the Instance's policy with the Gateway before it starts an idle sleep. It starts at most five sleeps per check. Set `never_sleep` with [`instance:update`](/api/instance/update) to keep an Instance awake.
+When `ORBIT_HIBERNATION_CONTAINER_SLEEP` is `true`, any running routed development container or production live release can sleep after a full idle window with neither a visit nor recent Instance work (a running production Schedule keeps its release awake). When `ORBIT_HIBERNATION_CONTAINER_SLEEP` is `false` or unset, the sweep still runs on the same idle and sweep intervals, scoped strictly to active authoritative development `default` Instances (both routed via web proxy counters and headless via running containers) so a visited or manually woken default sleeps again after inactivity without enabling automatic sleep for feature, task, or production workloads. The agent checks each candidate's policy with the Gateway before starting an idle sleep and starts at most five sleeps per check. Set `never_sleep` with [`instance:update`](/api/instance/update) to keep an Instance awake.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `ORBIT_HIBERNATION_CONTAINER_SLEEP` | `false` | `true` lets idle Instances sleep by themselves. |
+| `ORBIT_HIBERNATION_CONTAINER_SLEEP` | `false` | `true` lets all eligible routed Instances sleep when idle; `false` limits idle sleep to authoritative development `default` Instances. |
 | `ORBIT_HIBERNATION_IDLE_SECONDS` | `3600` | How long an Instance is idle before it sleeps. |
 | `ORBIT_HIBERNATION_SWEEP_SECONDS` | `600` (at least `60`) | The sleep interval: how often the agent checks. |
-| `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` | none | Comma-separated Instance IDs that never sleep by themselves. |
+| `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` | none | Comma-separated Instance IDs that never sleep automatically. |
 
 ## Power on and off
 

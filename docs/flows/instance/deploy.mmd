@@ -7,7 +7,8 @@ sequenceDiagram
   %% deviation: early-exit branch (deployed: false) when workspace and seed already match commit, and check phase runs before retaking seed
   %% deviation: a default with automatic deployment on refreshes its seed through the same policy as production (instance:auto-deploy:enable); its copies wait while it refreshes, after a failed refresh, and while it catches up
   %% deviation: a nested default runs the fleet phase (runtime of the commit, agents, converge, proof) before the seed retake and retakes the paired seed (container and inner volume)
-  %% not built yet: sleep/wake power helper and PHP version-link phase during default deploy
+  %% deviation: an authoritative development default wakes before refresh (resuming frozen or booting stopped), refreshes and publishes its seed, and automatically returns to sleep when not exempt or in active use (covering succeeded, unchanged, and failed refreshes without masking deploy failures)
+  %% not built yet: PHP version-link phase during default deploy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -49,14 +50,21 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
+    opt Default is asleep
+      G->>N: Publish instance.wake order<br/>&lt;op&gt;.instance.wake.deploy-wake · web: false
+      N->>A: Resume frozen or boot stopped container
+      A-->>N: Receipt
+      N-->>G: Deliver receipt
+      G->>D: Record power: awake
+    end
     G->>D: Plan Instance Processes<br/>new Project processes reserved creating
     G->>N: Publish instance.deploy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the node is online and publishes one sealed whole-action `instance.deploy` order (`<op>.instance.deploy.0`, 90 min timeout)
+    %%> - confirms the node is online and publishes one sealed whole-action `instance.deploy` order (`<op>.instance.deploy.0`, 90 min timeout) with its `boot_autostart` policy (`false` for non-exempt defaults, restored to default when `never_sleep` is set)
     N->>A: Deliver order<br/>journal check first
-    Note over A: Start, fetch, probe<br/>Incus running · mirror · workspace
+    Note over A: Start, fetch, probe<br/>Incus running · boot.autostart · mirror · workspace
     %%> What it does:
-    %%> - `start`: starts the Incus container if stopped
+    %%> - `start`: wakes the container through the power path if stopped or frozen locally (for example after a host reboot before power reconciliation), and converges `boot.autostart` on the default container (honoring Agent-side `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` by restoring normal startup semantics)
     %%> - Apply the same development PHP settings as create before setup and reconcile the verified bridge when starting the classic web unit, including an unchanged revision.
     %%> - `fetch`: fetches the branch into the node's mirror; verifies `commit` is on the branch's first-parent chain (`deployment.commit_not_on_branch`)
     %%> - `probe`: refuses tracked changes (`deployment.checkout_dirty`), a wrong or diverged branch (`deployment.branch_diverged`), or a commit older than `HEAD` (`deployment.commit_behind_checkout`)
@@ -82,16 +90,28 @@ sequenceDiagram
       %%> - with `nested`: the inner guests stop with the units and start again with them, every one tried even when one fails; `next-{commit}` is taken on the inner volume first, then the container; the rename moves the volume first; a seed counts only when both halves hold it, so a half-taken pair is retaken on the next run and copies never start from it
       %%> - retaking the seed of the same commit moves the current `seed-{commit}` aside to `prev-{commit}` until the new one holds the name; a failed rename puts it back and a cut-off run gets it back on its next run, so the current pair is never lost
       opt Not built yet (Orbit default deploy steps)
-        %% not built yet: sleep/wake power helper and PHP version-link phase
-        Note over A: Power helper · PHP version link<br/>not built yet
+        %% not built yet: PHP version-link phase
+        Note over A: PHP version link<br/>not built yet
       end
       A-->>N: Publish receipt<br/>deployed: true · commit · seed · phases
     end
     N-->>G: Deliver receipt
     alt deploy succeeds
-      G->>D: Save seed and apply Process plan<br/>seed_snapshot · seed_commit · finish Operation
+      G->>D: Save seed and apply Process plan<br/>seed_snapshot · seed_commit · checkpoint deploy.committed
       %%> Result:
-      %%> - in one transaction, updates `seed_snapshot` and `seed_commit`, applies planned Process specs (`active` with observed `runtime_status`), and deletes removed Project-process copies (even when `deployed` is `false`); marks `instance.deploy` `succeeded`; a nested default's result also carries the agent's `fleet` answer
+      %%> - in one transaction, updates `seed_snapshot` and `seed_commit`, applies planned Process specs (`active` with observed `runtime_status`), and deletes removed Project-process copies (even when `deployed` is `false`); a nested default's result also carries the agent's `fleet` answer
+      opt Authoritative development default without never_sleep
+        G->>N: Publish automatic instance.sleep order<br/>&lt;op&gt;.instance.sleep.deploy-sleep · automatic · respect_recent_activity
+        N->>A: Skip if node-exempt or active use; else swap to wake.sock and freeze or stop
+        A-->>N: Receipt (slept or skipped)
+        N-->>G: Deliver receipt
+        G->>D: Record power: asleep and checkpoint deploy.sleep<br/>incomplete sleep rolls back via wake without failing deploy
+        %%> What it does:
+        %%> - runs inside the `instance.deploy` Operation after committing the seed (on both `deployed: true` and `deployed: false`), holding the Instance lock so no sleep/copy/wake race occurs (only when the running agent positively signaled `automatic_sleep: true` on its receipt, keeping Gateway-first mixed-version upgrades fail-safe)
+        %%> - when the default was already awake before deploy, respects recent HTTP traffic or explicit wake activity within `ORBIT_HIBERNATION_IDLE_SECONDS` so active use is not interrupted (idle sweep sleeps it later); when woken for deploy, sleeps immediately unless node-exempt or hit by a new visit
+        %%> - on `instance.container_sleep_incomplete`, rolls back via `instance.wake` so the container stays healthy while preserving the committed seed and deployment record
+      end
+      G->>D: Finish Operation<br/>Operation succeeded
       %%> - once the Operation's holds are released, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts)
       opt Enabled development replicas
         G->>D: Invalidate earlier generations with the seed update
@@ -99,9 +119,15 @@ sequenceDiagram
         %%> A failed destination blocks only new copies there. See instance:replica:set.
       end
     else deploy fails or times out
+      opt Authoritative development default without never_sleep
+        G->>N: Best-effort automatic instance.sleep<br/>&lt;op&gt;.instance.sleep.deploy-fail-sleep · do not mask deploy error
+        N->>A: Return idle default to sleep (or rollback wake if incomplete)
+        A-->>N: Receipt
+        N-->>G: Deliver receipt
+      end
       G->>D: Mark Operation failed<br/>previous seed and records stay
       %%> Result:
-      %%> - keeps the previous seed so copies continue starting from the last deployed commit; deletes only `creating` reservations from this plan and keeps all other Process records unchanged; marks `instance.deploy` `failed`
+      %%> - keeps the previous seed so copies continue starting from the last deployed commit; deletes only `creating` reservations from this plan and keeps all other Process records unchanged; marks `instance.deploy` `failed` without masking the original deploy failure even if best-effort sleep fails
       %%> - with the default's automatic deployment on, new copies refuse `409 instance.default_seed_in_flight` (`details.reason: refresh_failed`, naming the deployment, commit and error code) until a deploy of the default succeeds or automatic deployment is enabled again or turned off; copies already running are unaffected
     end
     loop poll_after_seconds (2–15 s) until terminal
