@@ -1110,3 +1110,4 @@ async fn wal_reader_pool_settings_and_concurrent_reads_during_write_tx() {
 }
 
 mod history_windows;
+mod thread_read;
