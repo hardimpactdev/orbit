@@ -288,10 +288,73 @@ pub enum MarkdownBlock {
     ArtifactTemplate(ArtifactTemplate),
 }
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash as _, Hasher as _};
+
+const MARKDOWN_CACHE_LIMIT: usize = 256;
+const HIGHLIGHT_CACHE_LIMIT: usize = 512;
+
+struct BoundedCache<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    limit: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(limit.min(64)),
+            order: VecDeque::with_capacity(limit.min(64)),
+            limit,
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        if self.map.len() >= self.limit
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+}
+
+fn quick_hash(text: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+thread_local! {
+    static MARKDOWN_CACHE: RefCell<BoundedCache<(u64, usize), (String, Vec<MarkdownBlock>)>> =
+        RefCell::new(BoundedCache::new(MARKDOWN_CACHE_LIMIT));
+    static HIGHLIGHT_CACHE: RefCell<BoundedCache<(String, u64, usize), (String, Vec<SyntaxSpan>)>> =
+        RefCell::new(BoundedCache::new(HIGHLIGHT_CACHE_LIMIT));
+}
+
 /// Parses GitHub-flavored Markdown into a list of render-ready [`MarkdownBlock`]s. Top-level
 /// `::artifact-template` directives become [`MarkdownBlock::ArtifactTemplate`]; one with invalid
 /// attributes stays a paragraph of its source line.
 pub fn parse_markdown(src: &str) -> Vec<MarkdownBlock> {
+    let key = (quick_hash(src), src.len());
+    if let Some(hit) = MARKDOWN_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&key)
+            .and_then(|(cached_src, blocks)| (cached_src == src).then_some(blocks))
+    }) {
+        return hit;
+    }
     let mut blocks = Vec::new();
     for segment in artifact_template::split_segments(src) {
         match segment {
@@ -303,6 +366,14 @@ pub fn parse_markdown(src: &str) -> Vec<MarkdownBlock> {
                 link: None,
             }])),
         }
+    }
+    // Skip caching huge transient strings (> 256 KiB) to keep UI thread-local memory bounded.
+    if src.len() <= 256 * 1024 {
+        MARKDOWN_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .insert(key, (src.to_owned(), blocks.clone()));
+        });
     }
     blocks
 }
@@ -576,6 +647,16 @@ pub fn highlight_code_spans(language: &str, code: &str) -> Vec<SyntaxSpan> {
     let Some(syntax) = find_syntax(language) else {
         return Vec::new();
     };
+    let cache_key = (syntax.name.clone(), quick_hash(code), code.len());
+    if let Some(hit) = HIGHLIGHT_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&cache_key)
+            .and_then(|(cached_code, spans)| (cached_code == code).then_some(spans))
+    }) {
+        return hit;
+    }
+    let original_code = code;
     // PHP's syntax reads plain text until an opening tag, as a `.php` file does, so a snippet
     // without one is parsed after a tag that is dropped from the result.
     let php_prefix = (syntax.name == "PHP" && !code.contains("<?")).then_some("<?php\n");
@@ -617,6 +698,13 @@ pub fn highlight_code_spans(language: &str, code: &str) -> Vec<SyntaxSpan> {
         for span in &mut spans {
             span.range = span.range.start.saturating_sub(skip)..span.range.end - skip;
         }
+    }
+    if original_code.len() <= 256 * 1024 {
+        HIGHLIGHT_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .insert(cache_key, (original_code.to_owned(), spans.clone()));
+        });
     }
     spans
 }

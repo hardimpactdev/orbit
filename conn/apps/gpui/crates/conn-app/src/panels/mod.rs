@@ -2697,6 +2697,18 @@ impl RightPanel {
         thread_shell: Option<&conn_state::ThreadShell>,
         cx: &mut Context<'_, Self>,
     ) {
+        let same_connection = match (&self.web_panel_connection, &files_connection) {
+            (Some(a), Some(b)) => a.same_connection(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.project_id == project_id
+            && self.workspace_root == workspace_root
+            && self.thread_id == thread_id
+            && same_connection
+        {
+            return;
+        }
         if self.project_id != project_id || self.workspace_root != workspace_root {
             let key = project_id.clone();
             for_each_project_panel(self, key, workspace_root.clone(), cx);
