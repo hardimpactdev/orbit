@@ -1,0 +1,149 @@
+# Swamp proof cases for the `instance` family: `instance:resolve`.
+# GET /api/v1/instances/resolve?domain=HOST reads the one active, published app Route for the exact host and answers
+# only its active Instance's numeric ID, for a caller who may read that Instance now. A read: no Operation, no wake.
+command: instance:resolve
+chart: instance/resolve
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refusals-without-a-match
+    batch: standing-fixture
+    covers: [refused, not-found, validation]
+    summary: >-
+      An unserved host answers 404 not_found; a missing, repeated or malformed domain answers 422 validation.failed;
+      the literal path never reaches instance:show. Nothing starts.
+    act:
+      - api:
+          method: GET
+          path: instances/resolve
+          query: {domain: "unserved-resolve-proof.${gateway.domain_suffix}"}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: instances/resolve
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: instances/resolve
+          query: {domain: "https://ludix.test"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: instances/resolve
+          query: {domain: "*.ludix.test"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: "instances/resolve?domain=a.test&domain=b.test"
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: instances/999999
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: resolve-active-and-sleeping-instance
+    batch: service-fleet
+    exclusive: true
+    timeout: 1200
+    covers: [main, read, asleep, alternate-binding, activity]
+    summary: >-
+      A web Instance created with a domain resolves by its Route's exact name (any case) to only its ID; after it
+      sleeps it still resolves and stays asleep; after its Route is renamed only the new name resolves. Activity keeps
+      the literal path and never the host.
+    setup:
+      - project_fixture: {as: proj, type: generic}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: instances
+              body: {project: "${proj.slug}", node: app-dev, name: default, domain: "proof-resolve.${gateway.domain_suffix}"}
+              operation_seconds: 600
+              save:
+                data.input.instance_id: inst_id
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "PROOF-RESOLVE.${gateway.domain_suffix}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, has_keys: [instance_id]}
+                  - {path: data.instance_id, equals: "${inst_id}"}
+          - api:
+              method: GET
+              path: activities
+              query: {include_reads: "true", command: "instance:resolve", status: succeeded}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, min_len: 1}
+                  - {path: data.0.properties.path, equals: /api/v1/instances/resolve}
+        expect: []
+      - act:
+          - api:
+              method: POST
+              path: "instances/${inst_id}/sleep"
+              operation_seconds: 180
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "proof-resolve.${gateway.domain_suffix}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.instance_id, equals: "${inst_id}"}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${inst_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.power, equals: asleep}
+      - act:
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${inst_id}"}
+              save:
+                data.0.id: route_id
+              expect: {status: 200, request: none}
+          - api:
+              method: PATCH
+              path: "routes/${route_id}"
+              body: {domain: "proof-resolve-alt.${gateway.domain_suffix}"}
+              operation_seconds: 180
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "proof-resolve-alt.${gateway.domain_suffix}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.instance_id, equals: "${inst_id}"}
+          - api:
+              method: GET
+              path: instances/resolve
+              query: {domain: "proof-resolve.${gateway.domain_suffix}"}
+              expect: {status: 404, code: not_found, request: none}
+        expect: []

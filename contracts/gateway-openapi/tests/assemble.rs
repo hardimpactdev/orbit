@@ -6,8 +6,9 @@ use orbit_gateway_openapi::{
     ExportError, Fixtures, HTTP_ONLY, assemble, components, fragment, to_bytes,
 };
 use orbit_gateway_operations::{
-    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, KernelObservation, Method, OPERATIONS,
-    Operation, OperationRecord, Response, Schema, conn_environment_session as session, conn_me,
+    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, InstanceResolution, KernelObservation,
+    Method, OPERATIONS, Operation, OperationRecord, Response, Schema,
+    conn_environment_session as session, conn_me, instance_resolve as resolve,
     instance_wake as wake, operation_show as show,
 };
 use serde::de::DeserializeOwned;
@@ -126,7 +127,13 @@ fn missing_duplicate_and_leftover_routes_are_refused() {
         }
     );
     // A definition removed from Rust leaves its last output behind.
-    let err = assemble(DOCUMENT, &[&session::OPERATION], &fixtures()).expect_err("orphan");
+    let without_show = [
+        &session::OPERATION,
+        &wake::OPERATION,
+        &conn_me::OPERATION,
+        &resolve::OPERATION,
+    ];
+    let err = assemble(DOCUMENT, &without_show, &fixtures()).expect_err("orphan");
     assert_eq!(err, ExportError::Orphan(SHOW_PATH.into()));
     // A path item nobody fills.
     let mut doc = document();
@@ -228,6 +235,7 @@ fn http_only_is_explicit_on_every_derived_operation() {
         show::OPERATION.auth,
         wake::OPERATION.auth,
         conn_me::OPERATION.auth,
+        resolve::OPERATION.auth,
     ];
     assert_eq!(
         auth,
@@ -242,6 +250,10 @@ fn http_only_is_explicit_on_every_derived_operation() {
             },
             Auth {
                 access: Access::ServingNodeGrant,
+                http_only: false
+            },
+            Auth {
+                access: Access::AnyNodeGrant,
                 http_only: false
             },
             Auth {
@@ -317,6 +329,7 @@ fn derived_schemas_agree_with_the_wire_types() {
     agrees::<ErrorBody>("ErrorResponse", &refusal);
     let me: Value = serde_json::from_str(include_str!("../../conn-me.json")).expect("conn-me.json");
     agrees::<ConnMe>("ConnMe", &me["bound"]["data"]);
+    agrees::<InstanceResolution>("InstanceResolution", &json!({ "instance_id": 263 }));
     let derived = components();
     let names: Vec<&String> = derived.keys().collect();
     assert_eq!(
@@ -328,6 +341,7 @@ fn derived_schemas_agree_with_the_wire_types() {
             "OperationStatus",
             "ErrorResponse",
             "ConnMe",
+            "InstanceResolution",
             "KernelObservation",
             "TimeObservation",
             "TimeSourceKind",
@@ -514,6 +528,7 @@ fn every_example_decodes_with_its_operation() {
                     "operation-show" => show::decode(r.status, &bytes).map(|_| ()),
                     "instance-wake" => wake::decode(r.status, &bytes).map(|_| ()),
                     "conn-me" => conn_me::decode(r.status, &bytes).map(|_| ()),
+                    "instance-resolve" => resolve::decode(r.status, &bytes).map(|_| ()),
                     other => panic!("{other}: no reader"),
                 };
                 ok.unwrap_or_else(|err| panic!("{at}: {err}"));

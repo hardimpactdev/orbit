@@ -1,7 +1,6 @@
 sequenceDiagram
   %% command: instance:resolve
   %% kind: instance.resolve
-  %% not built yet: instance:resolve (GET /api/v1/instances/resolve and the instance-resolve MCP tool)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -25,6 +24,7 @@ sequenceDiagram
     %%> - reads the one Route whose `domain` equals the name; Route domains are unique, so there is at most one
     %%> - the Route must be `active`, name an `instance_id`, and sit on the node that Instance lives on; a `pending`, `failed` or `removing` Route, or a custom proxy Route, does not serve an Instance
     %%> - the Instance must be `active`; `creating`, `failed` and `destroying` Instances serve nothing
+    %%> - the Instance's Project must serve web pages; an Instance of a package Project serves no host name
     %%> - only the Route decides: the name the Instance's Route binds resolves even when it differs from the Instance's `domain` field, for example after `route:update` renamed the Route
     %%> - checks the caller's access to that Instance now, with the rule `instance:show` uses (grants to its node and to its worker node when it has one, or Gateway authority)
     %%> Not included:
