@@ -49,14 +49,28 @@ async fn seed_single_run_5k(db: &TempDb, mode: SnapshotMode) -> (SqliteEngine, A
 
     let conn = rusqlite::Connection::open(db.path()).unwrap();
     let tx = conn.unchecked_transaction().unwrap();
+    let base_ordinal: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(ordinal), 0) FROM entities WHERE thread_id = 't1' AND kind = 'turnItems'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let base_first_seq: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(first_seq), 0) FROM entities WHERE thread_id = 't1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     let mut insert = tx
         .prepare("INSERT INTO entities VALUES ('t1', ?1, ?2, ?3, 1, ?4, ?5)")
         .unwrap();
     let pad = "x".repeat(480);
     let extra = 4_998_usize;
     for n in 1..=extra {
-        let ordinal = i64::try_from(n + 10).unwrap();
-        let first_seq = i64::try_from(100 + n * 2).unwrap();
+        let ordinal = base_ordinal + i64::try_from(n).unwrap();
+        let first_seq = base_first_seq + i64::try_from(n * 2).unwrap();
         let msg_id = format!("m-{n:05}");
         let item_id = format!("i-{n:05}");
         let text = format!("reply-{n:05}-{pad}");
@@ -96,6 +110,7 @@ async fn seed_single_run_5k(db: &TempDb, mode: SnapshotMode) -> (SqliteEngine, A
 
     // Add delegated completion, workflow script, message-only state, and (when streaming) an
     // older streaming message outside the 75-item window.
+    let tail_first_seq = base_first_seq + i64::try_from(extra * 2 + 10).unwrap();
     let mut delegated = msg_template.clone();
     delegated["id"] = json!("m-delegated");
     delegated["text"] = json!("delegated wake");
@@ -106,7 +121,7 @@ async fn seed_single_run_5k(db: &TempDb, mode: SnapshotMode) -> (SqliteEngine, A
         .execute(rusqlite::params![
             "messages",
             "m-delegated",
-            20_001_i64,
+            tail_first_seq + 1,
             None::<i64>,
             delegated.to_string()
         ])
@@ -121,7 +136,7 @@ async fn seed_single_run_5k(db: &TempDb, mode: SnapshotMode) -> (SqliteEngine, A
         .execute(rusqlite::params![
             "messages",
             "m-workflow",
-            20_002_i64,
+            tail_first_seq + 2,
             None::<i64>,
             workflow.to_string()
         ])
@@ -135,7 +150,7 @@ async fn seed_single_run_5k(db: &TempDb, mode: SnapshotMode) -> (SqliteEngine, A
         .execute(rusqlite::params![
             "messages",
             "m-only",
-            20_003_i64,
+            tail_first_seq + 3,
             None::<i64>,
             msg_only.to_string()
         ])
@@ -150,26 +165,33 @@ async fn seed_single_run_5k(db: &TempDb, mode: SnapshotMode) -> (SqliteEngine, A
             .execute(rusqlite::params![
                 "messages",
                 "m-stream-old",
-                20_004_i64,
+                tail_first_seq + 4,
                 None::<i64>,
                 old_stream.to_string()
             ])
             .unwrap();
-
-        run_row["status"] = json!("running");
-        run_row["completedAt"] = Value::Null;
-        tx.execute(
-            "UPDATE entities SET body = ?1 WHERE thread_id = 't1' AND kind = 'runs' AND id = ?2",
-            rusqlite::params![run_row.to_string(), run_id],
-        )
-        .unwrap();
     }
 
     drop(insert);
     tx.commit().unwrap();
     drop(conn);
 
-    open(db)
+    let (engine, provider) = open(db);
+    if matches!(mode, SnapshotMode::Streaming) {
+        // Flip the seeded run to `running` after open so restart recovery does not cancel it.
+        run_row["status"] = json!("running");
+        run_row["completedAt"] = Value::Null;
+        engine
+            .inner()
+            .write(move |tx| {
+                tx.append(crate::store::Draft::new("t1", "run.updated", run_row))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    (engine, provider)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -238,6 +260,7 @@ async fn single_run_5k_snapshot_stays_bounded_preserves_dedupe_and_recovers_all_
             "m-delegated",
             "m-workflow",
             "m-only",
+            "m-04924",
             "m-04998",
         ] {
             assert!(
@@ -252,18 +275,20 @@ async fn single_run_5k_snapshot_stays_bounded_preserves_dedupe_and_recovers_all_
             );
         }
         assert!(
-            !msg_texts.contains_key("m-00001") && !msg_texts.contains_key("m-04920"),
+            !msg_texts.contains_key("m-00001") && !msg_texts.contains_key("m-04923"),
             "{name}: older finalized recoverable duplicates must be trimmed"
         );
 
         // Verify `textOmitted` is never set without a matching canonical message body, and
         // restore window texts the way clients do.
+        let mut omitted_count = 0_usize;
         let mut recovered: Vec<(String, String)> = visible
             .iter()
             .map(|row| {
                 let item = &row["item"];
                 let id = row["sourceItemId"].as_str().unwrap().to_owned();
                 let text = if item["textOmitted"] == true {
+                    omitted_count += 1;
                     let msg_id = item["messageId"].as_str().unwrap();
                     let body = *msg_texts
                         .get(msg_id)
@@ -276,6 +301,10 @@ async fn single_run_5k_snapshot_stays_bounded_preserves_dedupe_and_recovers_all_
                 (id, text)
             })
             .collect();
+        assert_eq!(
+            omitted_count, 75,
+            "{name}: every window assistant message should dedupe against canonical messages"
+        );
 
         // Page back through `/history` and verify full turn items without canonical messages
         // recover every visible ID and text exactly once.
@@ -338,12 +367,162 @@ async fn single_run_5k_snapshot_stays_bounded_preserves_dedupe_and_recovers_all_
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn active_single_run_5k_with_queued_follow_up_keeps_75_row_window_and_queued_message() {
+    let db = TempDb::new("bounded-5k-active-queued");
+    let (engine, _) = seed_single_run_5k(&db, SnapshotMode::Streaming).await;
+
+    dispatch(
+        &engine,
+        json!({
+            "type": "message.dispatch",
+            "commandId": "send-queued",
+            "threadId": "t1",
+            "messageId": "message:send-queued",
+            "text": "queued follow-up prompt",
+            "attachments": [],
+            "dispatchMode": {"type": "queue_after_active"},
+            "createdBy": "user",
+            "creationSource": "web",
+        }),
+    )
+    .await;
+
+    let mut stream = engine
+        .subscribe_thread(
+            from_json(json!({
+                "threadId": "t1",
+                "acceptBoundedSnapshot": true,
+                "acceptCompactTurnItems": true,
+                "acceptDedupedBodies": true,
+                "requestCompletionMarker": true,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let snap = next(&mut stream).await;
+    let synced = next(&mut stream).await;
+    assert_eq!(snap["kind"], "snapshot");
+    assert_eq!(synced["kind"], "synchronized");
+
+    // The queued follow-up turn item is hidden while queued, so no visible user turn appears
+    // in the tail: the window stays at 75 rows and under 256 KiB while preserving both the
+    // active run's user message and the queued user message.
+    let frame_bytes = snap.to_string().len();
+    assert!(
+        frame_bytes < 256 * 1024,
+        "active single-run with queued follow-up stays under 256 KiB ({frame_bytes} bytes)"
+    );
+    let proj = &snap["projection"];
+    let visible = proj["visibleTurnItems"].as_array().unwrap();
+    assert_eq!(visible.len(), crate::history::PAGE_POLICY.max_items);
+
+    let msg_texts: HashMap<&str, &str> = proj["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| Some((m["id"].as_str()?, m["text"].as_str()?)))
+        .collect();
+    for required in [
+        "message:send-0",
+        "message:send-queued",
+        "m-delegated",
+        "m-workflow",
+        "m-only",
+        "m-00005",
+        "m-stream-old",
+        "m-04924",
+        "m-04998",
+    ] {
+        assert!(
+            msg_texts.contains_key(required),
+            "missing required message {required}"
+        );
+    }
+    assert!(
+        !msg_texts.contains_key("m-00001") && !msg_texts.contains_key("m-04923"),
+        "older finalized recoverable duplicates stay trimmed"
+    );
+
+    let mut omitted_count = 0_usize;
+    let mut recovered: Vec<(String, String)> = visible
+        .iter()
+        .map(|row| {
+            let item = &row["item"];
+            let id = row["sourceItemId"].as_str().unwrap().to_owned();
+            let text = if item["textOmitted"] == true {
+                omitted_count += 1;
+                let msg_id = item["messageId"].as_str().unwrap();
+                let body = *msg_texts
+                    .get(msg_id)
+                    .expect("textOmitted must have matching message body");
+                assert!(!body.is_empty(), "restored body must be non-empty");
+                body.to_owned()
+            } else {
+                item["text"].as_str().unwrap().to_owned()
+            };
+            (id, text)
+        })
+        .collect();
+    assert_eq!(
+        omitted_count, 75,
+        "every window assistant message should dedupe against canonical messages"
+    );
+    let mut cursor = snap["historyCursor"].as_str().map(str::to_owned);
+    let mut pages = 0_usize;
+    while let Some(next_cursor) = cursor {
+        let crate::ThreadHistory::Page(page) = engine
+            .thread_history_page("t1".into(), next_cursor, None, crate::HistoryView::Timeline)
+            .await
+            .unwrap()
+        else {
+            panic!("/history page failed");
+        };
+        assert!(
+            page.get("messages").is_none(),
+            "/history must return full turn items without canonical messages"
+        );
+        let mut chunk: Vec<(String, String)> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert!(
+                    row["item"].get("textOmitted").is_none(),
+                    "/history item must never set textOmitted"
+                );
+                (
+                    row["sourceItemId"].as_str().unwrap().to_owned(),
+                    row["item"]["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        chunk.append(&mut recovered);
+        recovered = chunk;
+        cursor = page["nextCursor"].as_str().map(str::to_owned);
+        pages += 1;
+        assert!(pages < 200, "history paging must terminate");
+    }
+    assert_eq!(
+        recovered.len(),
+        5_000,
+        "queued item stays hidden from /history"
+    );
+    assert_eq!(recovered[0].1, "initial prompt");
+    assert_eq!(recovered[1].1, "echo: initial prompt");
+
+    drop(stream);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn single_run_5k_preserves_queued_user_messages_replay_single_delivery_and_rollback() {
     let db = TempDb::new("bounded-5k-queued-reconnect");
     let (engine, _) = seed_single_run_5k(&db, SnapshotMode::Completed).await;
 
-    // Start a live hanging run and wait until its provider turn is running, then queue a
-    // follow-up user message behind it so no startup events race with the snapshot sequence.
+    // Start a live hanging run (which appends a visible newer user prompt at the tail,
+    // triggering the 500-row / 1 MiB user-turn policy window) and queue a follow-up user
+    // message behind it so no startup events race with the snapshot sequence.
     let mut watch = engine
         .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
         .await
@@ -392,29 +571,112 @@ async fn single_run_5k_preserves_queued_user_messages_replay_single_delivery_and
     let synced = next(&mut live).await;
     assert_eq!(snap["kind"], "snapshot");
     assert_eq!(synced["kind"], "synchronized");
-    assert!(
-        snap.to_string().len() < 256 * 1024,
-        "snapshot with queued run stays compact ({} bytes)",
-        snap.to_string().len()
+    let visible = snap["projection"]["visibleTurnItems"].as_array().unwrap();
+    assert_eq!(
+        visible.len(),
+        crate::history::PAGE_POLICY.max_turn_items,
+        "newer visible user prompt activates the 500-row user-turn window"
     );
-    let msg_ids: HashSet<&str> = snap["projection"]["messages"]
+    let snap_bytes = snap.to_string().len();
+    assert!(
+        snap_bytes <= crate::history::PAGE_POLICY.max_encoded_bytes,
+        "user-turn policy window stays within PAGE_POLICY.max_encoded_bytes ({snap_bytes} bytes)"
+    );
+    let msg_texts: HashMap<&str, &str> = snap["projection"]["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|m| m["id"].as_str())
+        .filter_map(|m| Some((m["id"].as_str()?, m["text"].as_str()?)))
         .collect();
     assert!(
-        msg_ids.contains("message:send-hang"),
+        msg_texts.contains_key("message:send-hang"),
         "active live run userMessageId preserved"
     );
     assert!(
-        msg_ids.contains("message:send-queued"),
+        msg_texts.contains_key("message:send-queued"),
         "queued user message preserved"
     );
     assert!(
-        !msg_ids.contains("m-00001"),
-        "older finalized duplicate from previous run remains trimmed"
+        msg_texts.contains_key("m-delegated") && msg_texts.contains_key("m-workflow"),
+        "special messages preserved"
     );
+    assert!(
+        msg_texts.contains_key("m-04500") && msg_texts.contains_key("m-04998"),
+        "500-row window canonical messages preserved"
+    );
+    assert!(
+        !msg_texts.contains_key("m-00001") && !msg_texts.contains_key("m-04499"),
+        "older finalized duplicates outside the 500-row window remain trimmed"
+    );
+
+    // Every `textOmitted` row in the 500-row window matches a canonical message, and `/history`
+    // recovers all 5,001 visible items (5,000 from run 1 + `send-hang`) without loss.
+    let mut omitted_count = 0_usize;
+    let mut recovered: Vec<(String, String)> = visible
+        .iter()
+        .map(|row| {
+            let item = &row["item"];
+            let id = row["sourceItemId"].as_str().unwrap().to_owned();
+            let text = if item["textOmitted"] == true {
+                omitted_count += 1;
+                let msg_id = item["messageId"].as_str().unwrap();
+                let body = *msg_texts
+                    .get(msg_id)
+                    .expect("textOmitted must always have matching message body");
+                assert!(!body.is_empty(), "restored body must be non-empty");
+                body.to_owned()
+            } else {
+                item["text"].as_str().unwrap().to_owned()
+            };
+            (id, text)
+        })
+        .collect();
+    assert_eq!(
+        omitted_count,
+        crate::history::PAGE_POLICY.max_turn_items,
+        "every 500-row window message item should dedupe against canonical messages"
+    );
+    let mut cursor = snap["historyCursor"].as_str().map(str::to_owned);
+    let mut pages = 0_usize;
+    while let Some(next_cursor) = cursor {
+        let crate::ThreadHistory::Page(page) = engine
+            .thread_history_page("t1".into(), next_cursor, None, crate::HistoryView::Timeline)
+            .await
+            .unwrap()
+        else {
+            panic!("/history page failed");
+        };
+        assert!(
+            page.get("messages").is_none(),
+            "/history must return full turn items without canonical messages"
+        );
+        let mut chunk: Vec<(String, String)> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert!(
+                    row["item"].get("textOmitted").is_none(),
+                    "/history item must never set textOmitted"
+                );
+                (
+                    row["sourceItemId"].as_str().unwrap().to_owned(),
+                    row["item"]["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        chunk.append(&mut recovered);
+        recovered = chunk;
+        cursor = page["nextCursor"].as_str().map(str::to_owned);
+        pages += 1;
+        assert!(pages < 200, "history paging must terminate");
+    }
+    assert_eq!(recovered.len(), 5_001, "all 5,001 visible items recovered");
+    let unique_ids: HashSet<&str> = recovered.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(unique_ids.len(), 5_001);
+    assert_eq!(recovered[0].1, "initial prompt");
+    assert_eq!(recovered[1].1, "echo: initial prompt");
+    assert_eq!(recovered[5_000].1, "hang");
     let seq0 = snap["snapshotSequence"].as_u64().unwrap();
 
     // Commit one live streaming message update on the active run and verify single delivery on
@@ -544,11 +806,26 @@ async fn single_run_5k_preserves_queued_user_messages_replay_single_delivery_and
         "post-rollback bounded snapshot stays compact"
     );
     let visible_after = reset["projection"]["visibleTurnItems"].as_array().unwrap();
+    assert_eq!(
+        visible_after.len(),
+        crate::history::PAGE_POLICY.max_items,
+        "rolling back the newer user prompt drops the window back to 75 rows"
+    );
     assert!(
         visible_after
             .iter()
             .all(|row| row["item"]["runId"] != live_run_id.as_str()),
         "rolled-back run items are hidden from visibleTurnItems"
+    );
+    let reset_msg_ids: HashSet<&str> = reset["projection"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(
+        reset_msg_ids.contains("message:send-queued"),
+        "queued user message remains preserved after rollback"
     );
 
     drop(after_rollback);

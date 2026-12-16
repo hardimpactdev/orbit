@@ -97,19 +97,15 @@ fn single_run_5k_bounded_snapshot_trims_before_hydration_and_recovers_all_via_hi
         let store = Store::open(Path::new(":memory:")).unwrap();
         seed_single_run(&store.conn, count, mode);
 
-        // Add queued user message, delegated completion, workflow script, message-only row, and
-        // (when streaming) an older streaming message outside the 75-item window.
+        // Add delegated completion, workflow script, message-only row, and (when streaming) a
+        // queued follow-up run behind active `run-0` plus an older streaming message outside
+        // the 75-item window. In Completed mode `run-0` stays the latest run so trimming is
+        // exercised directly on `run-0` under `history::message_scope`.
         store
             .conn
             .execute_batch(
                 r#"
                 INSERT INTO entities VALUES
-                  ('t', 'runs', 'run-q', 20000, 20000, 2,
-                    '{"id":"run-q","ordinal":2,"status":"queued","userMessageId":"m-queued"}'),
-                  ('t', 'messages', 'm-queued', 20001, 20001, NULL,
-                    '{"id":"m-queued","runId":"run-q","role":"user","text":"queued prompt","streaming":false}'),
-                  ('t', 'turnItems', 'i-queued', 20002, 20002, 5000,
-                    '{"id":"i-queued","threadId":"t","ordinal":5000,"runId":"run-q","type":"user_message","inputIntent":"queued_turn","status":"pending","messageId":"m-queued","text":"queued prompt"}'),
                   ('t', 'messages', 'm-delegated', 20003, 20003, NULL,
                     '{"id":"m-delegated","runId":"run-0","role":"user","text":"child done","delegatedCompletion":{"taskIds":["t1"]},"streaming":false}'),
                   ('t', 'messages', 'm-workflow', 20004, 20004, NULL,
@@ -122,16 +118,24 @@ fn single_run_5k_bounded_snapshot_trims_before_hydration_and_recovers_all_via_hi
         if matches!(mode, SingleRunMode::Streaming) {
             store
                 .conn
-                .execute(
-                    "INSERT INTO entities VALUES ('t', 'messages', 'm-stream-old', 20006, 20006, NULL,
-                     '{\"id\":\"m-stream-old\",\"runId\":\"run-0\",\"role\":\"assistant\",\"text\":\"still streaming\",\"streaming\":true}')",
-                    [],
+                .execute_batch(
+                    r#"
+                    INSERT INTO entities VALUES
+                      ('t', 'runs', 'run-q', 20000, 20000, 2,
+                        '{"id":"run-q","ordinal":2,"status":"queued","userMessageId":"m-queued"}'),
+                      ('t', 'messages', 'm-queued', 20001, 20001, NULL,
+                        '{"id":"m-queued","runId":"run-q","role":"user","text":"queued prompt","streaming":false}'),
+                      ('t', 'turnItems', 'i-queued', 20002, 20002, 5000,
+                        '{"id":"i-queued","threadId":"t","ordinal":5000,"runId":"run-q","type":"user_message","inputIntent":"queued_turn","createdBy":"user","status":"pending","messageId":"m-queued","text":"queued prompt"}'),
+                      ('t', 'messages', 'm-stream-old', 20006, 20006, NULL,
+                        '{"id":"m-stream-old","runId":"run-0","role":"assistant","text":"still streaming","streaming":true}');
+                    "#,
                 )
                 .unwrap();
         }
 
         // Guard: fail if bounded_thread reads the body of ANY trimmed message (m-00001..m-04924)
-        // or ANY unselected turnItem (i-00000..i-04924).
+        // or ANY unselected turnItem (i-00000..i-04924, or hidden i-queued).
         store
             .conn
             .execute_batch(
@@ -149,11 +153,11 @@ fn single_run_5k_bounded_snapshot_trims_before_hydration_and_recovers_all_via_hi
                 .prepare("INSERT INTO allowed VALUES (?1, ?2)")
                 .unwrap();
             allow.execute(params!["messages", "m-00000"]).unwrap();
-            allow.execute(params!["messages", "m-queued"]).unwrap();
             allow.execute(params!["messages", "m-delegated"]).unwrap();
             allow.execute(params!["messages", "m-workflow"]).unwrap();
             allow.execute(params!["messages", "m-only"]).unwrap();
             if matches!(mode, SingleRunMode::Streaming) {
+                allow.execute(params!["messages", "m-queued"]).unwrap();
                 allow.execute(params!["messages", "m-00005"]).unwrap();
                 allow.execute(params!["messages", "m-stream-old"]).unwrap();
             }
@@ -180,7 +184,6 @@ fn single_run_5k_bounded_snapshot_trims_before_hydration_and_recovers_all_via_hi
         let msg_ids: HashSet<&str> = messages.iter().filter_map(|m| m["id"].as_str()).collect();
         for required in [
             "m-00000",
-            "m-queued",
             "m-delegated",
             "m-workflow",
             "m-only",
@@ -190,6 +193,10 @@ fn single_run_5k_bounded_snapshot_trims_before_hydration_and_recovers_all_via_hi
             assert!(msg_ids.contains(required), "must retain {required}");
         }
         if matches!(mode, SingleRunMode::Streaming) {
+            assert!(
+                msg_ids.contains("m-queued"),
+                "queued follow-up message retained"
+            );
             assert!(
                 msg_ids.contains("m-00005") && msg_ids.contains("m-stream-old"),
                 "active streaming messages outside window retained"
@@ -202,7 +209,7 @@ fn single_run_5k_bounded_snapshot_trims_before_hydration_and_recovers_all_via_hi
         let expected_msgs = if matches!(mode, SingleRunMode::Streaming) {
             75 + 7
         } else {
-            75 + 5
+            75 + 4
         };
         assert_eq!(messages.len(), expected_msgs);
         assert!(
@@ -271,6 +278,141 @@ fn single_run_5k_bounded_snapshot_trims_before_hydration_and_recovers_all_via_hi
             assert_eq!(text, format!("payload-{n:05}-{pad}"));
         }
     }
+}
+
+#[test]
+fn completed_run_with_held_queued_run_follows_message_scope_and_visibility() {
+    let count = 5_000;
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    seed_single_run(&store.conn, count, SingleRunMode::Completed);
+    store
+        .conn
+        .execute_batch(
+            r#"
+            INSERT INTO entities VALUES
+              ('t', 'runs', 'run-q', 20000, 20000, 2,
+                '{"id":"run-q","ordinal":2,"status":"queued","queueHeld":true,"userMessageId":"m-queued"}'),
+              ('t', 'messages', 'm-queued', 20001, 20001, NULL,
+                '{"id":"m-queued","runId":"run-q","role":"user","text":"queued prompt","streaming":false}'),
+              ('t', 'turnItems', 'i-queued', 20002, 20002, 5000,
+                '{"id":"i-queued","threadId":"t","ordinal":5000,"runId":"run-q","type":"user_message","inputIntent":"queued_turn","createdBy":"user","status":"pending","messageId":"m-queued","text":"queued prompt"}'),
+              ('t', 'messages', 'm-delegated', 20003, 20003, NULL,
+                '{"id":"m-delegated","runId":"run-0","role":"user","text":"child done","delegatedCompletion":{"taskIds":["t1"]},"streaming":false}'),
+              ('t', 'messages', 'm-workflow', 20004, 20004, NULL,
+                '{"id":"m-workflow","runId":"run-0","role":"user","text":"script","workflowScript":true,"streaming":false}'),
+              ('t', 'messages', 'm-only', 20005, 20005, NULL,
+                '{"id":"m-only","runId":"run-0","role":"assistant","text":"message only state","streaming":false}');
+            "#,
+        )
+        .unwrap();
+
+    // `run-q` is the latest run (ordinal 2), so under `history::message_scope` only `run-q`
+    // (live + latest), the 75 window items of completed `run-0`, and special messages hydrate;
+    // out-of-window completed-run messages (including `m-00000` and `m-only`) and hidden
+    // `i-queued` are never read.
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TABLE allowed(kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(kind, id));
+             CREATE TEMP VIEW entities AS SELECT thread_id, kind, id, first_seq, seq, ordinal,
+               CASE WHEN kind NOT IN ('turnItems', 'messages')
+                    OR EXISTS(SELECT 1 FROM allowed WHERE allowed.kind = main.entities.kind AND allowed.id = main.entities.id)
+                 THEN body ELSE json('unselected body') END AS body
+             FROM main.entities;",
+        )
+        .unwrap();
+    {
+        let mut allow = store
+            .conn
+            .prepare("INSERT INTO allowed VALUES (?1, ?2)")
+            .unwrap();
+        allow.execute(params!["messages", "m-queued"]).unwrap();
+        allow.execute(params!["messages", "m-delegated"]).unwrap();
+        allow.execute(params!["messages", "m-workflow"]).unwrap();
+        for n in (count - 75)..count {
+            allow
+                .execute(params!["turnItems", format!("i-{n:05}")])
+                .unwrap();
+            allow
+                .execute(params!["messages", format!("m-{n:05}")])
+                .unwrap();
+        }
+    }
+
+    let db = store.reader();
+    let bounded = db.bounded_thread("t").unwrap().unwrap();
+    let visible = bounded.projection["visibleTurnItems"].as_array().unwrap();
+    let messages = bounded.projection["messages"].as_array().unwrap();
+    assert_eq!(visible.len(), 75, "hidden queued_turn keeps 75-row window");
+    let msg_ids: HashSet<&str> = messages.iter().filter_map(|m| m["id"].as_str()).collect();
+    for required in [
+        "m-queued",
+        "m-delegated",
+        "m-workflow",
+        "m-04925",
+        "m-04999",
+    ] {
+        assert!(msg_ids.contains(required), "must retain {required}");
+    }
+    for excluded in ["m-00000", "m-00001", "m-04924", "m-only"] {
+        assert!(
+            !msg_ids.contains(excluded),
+            "non-latest completed run out-of-window message {excluded} stays excluded"
+        );
+    }
+    assert_eq!(messages.len(), 75 + 3);
+    assert!(
+        bounded.projection.to_string().len() < 256 * 1024,
+        "bounded projection stays compact (< 256 KiB)"
+    );
+
+    // `/history` still recovers all 5,000 visible items including `i-00000` while hiding `i-queued`.
+    store
+        .conn
+        .execute_batch("DROP VIEW entities; DROP TABLE allowed;")
+        .unwrap();
+    let mut recovered: Vec<String> = visible
+        .iter()
+        .map(|row| row["sourceItemId"].as_str().unwrap().to_owned())
+        .collect();
+    let mut cursor = bounded.history_cursor;
+    let mut pages = 0_usize;
+    while let Some(next_cursor) = cursor {
+        let page = db
+            .history_page(
+                "t",
+                1,
+                &decode_cursor(&next_cursor).unwrap(),
+                None,
+                HistoryView::Timeline,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            page.get("messages").is_none(),
+            "/history returns full turn items without canonical messages"
+        );
+        let mut chunk: Vec<String> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert!(
+                    row["item"].get("textOmitted").is_none(),
+                    "/history item must not set textOmitted"
+                );
+                row["sourceItemId"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        chunk.append(&mut recovered);
+        recovered = chunk;
+        cursor = page["nextCursor"].as_str().map(str::to_owned);
+        pages += 1;
+        assert!(pages < 200, "history paging must terminate");
+    }
+    assert_eq!(recovered.len(), count);
+    assert_eq!(recovered.first().map(String::as_str), Some("i-00000"));
+    assert_eq!(recovered.last().map(String::as_str), Some("i-04999"));
 }
 
 #[test]
