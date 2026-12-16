@@ -334,6 +334,7 @@ function expandSubgraphsForSelfLoops(
 function shiftAcrossCutX(laid: LaidOutFlowchart, cutX: number, dx: number, expandedSgId: string, skipEdgeIdx: number): void {
   const shiftedNodes = new Set<string>();
   const shiftedSgs = new Set<string>();
+  const grownSgs = new Set<string>([expandedSgId]);
   for (const n of laid.nodes) {
     if (n.x >= cutX - 1) {
       n.x += dx;
@@ -348,6 +349,7 @@ function shiftAcrossCutX(laid: LaidOutFlowchart, cutX: number, dx: number, expan
       shiftedSgs.add(s.subgraph.id);
     } else if (s.x < cutX - 1 && s.x + s.width >= cutX - 1) {
       s.width += dx;
+      grownSgs.add(s.subgraph.id);
     }
   }
   for (const e of laid.edges) {
@@ -358,13 +360,13 @@ function shiftAcrossCutX(laid: LaidOutFlowchart, cutX: number, dx: number, expan
       if (pt.x < cutX - 1) continue;
       if (i === 0) {
         const keepAttached = e.edge.fromIsSubgraph
-          ? e.edge.from === expandedSgId || shiftedSgs.has(e.edge.from)
+          ? grownSgs.has(e.edge.from) || shiftedSgs.has(e.edge.from)
           : shiftedNodes.has(e.edge.from);
         if (!keepAttached) continue;
       }
       if (i === nPts - 1) {
         const keepAttached = e.edge.toIsSubgraph
-          ? e.edge.to === expandedSgId || shiftedSgs.has(e.edge.to)
+          ? grownSgs.has(e.edge.to) || shiftedSgs.has(e.edge.to)
           : shiftedNodes.has(e.edge.to);
         if (!keepAttached) continue;
       }
@@ -379,6 +381,7 @@ function shiftAcrossCutX(laid: LaidOutFlowchart, cutX: number, dx: number, expan
 function shiftLeftOfCutX(laid: LaidOutFlowchart, cutX: number, dx: number, expandedSgId: string, skipEdgeIdx: number): void {
   const shiftedNodes = new Set<string>();
   const shiftedSgs = new Set<string>();
+  const grownSgs = new Set<string>([expandedSgId]);
   for (const n of laid.nodes) {
     if (n.x + n.width <= cutX + 1) {
       n.x -= dx;
@@ -394,6 +397,7 @@ function shiftLeftOfCutX(laid: LaidOutFlowchart, cutX: number, dx: number, expan
     } else if (s.x <= cutX + 1 && s.x + s.width > cutX + 1) {
       s.x -= dx;
       s.width += dx;
+      grownSgs.add(s.subgraph.id);
     }
   }
   for (const e of laid.edges) {
@@ -404,13 +408,13 @@ function shiftLeftOfCutX(laid: LaidOutFlowchart, cutX: number, dx: number, expan
       if (pt.x > cutX + 1) continue;
       if (i === 0) {
         const keepAttached = e.edge.fromIsSubgraph
-          ? e.edge.from === expandedSgId || shiftedSgs.has(e.edge.from)
+          ? grownSgs.has(e.edge.from) || shiftedSgs.has(e.edge.from)
           : shiftedNodes.has(e.edge.from);
         if (!keepAttached) continue;
       }
       if (i === nPts - 1) {
         const keepAttached = e.edge.toIsSubgraph
-          ? e.edge.to === expandedSgId || shiftedSgs.has(e.edge.to)
+          ? grownSgs.has(e.edge.to) || shiftedSgs.has(e.edge.to)
           : shiftedNodes.has(e.edge.to);
         if (!keepAttached) continue;
       }
@@ -425,6 +429,7 @@ function shiftLeftOfCutX(laid: LaidOutFlowchart, cutX: number, dx: number, expan
 function shiftAcrossCutY(laid: LaidOutFlowchart, cutY: number, dy: number, expandedSgId: string, skipEdgeIdx: number): void {
   const shiftedNodes = new Set<string>();
   const shiftedSgs = new Set<string>();
+  const grownSgs = new Set<string>([expandedSgId]);
   for (const n of laid.nodes) {
     if (n.y >= cutY - 1) {
       n.y += dy;
@@ -439,6 +444,7 @@ function shiftAcrossCutY(laid: LaidOutFlowchart, cutY: number, dy: number, expan
       shiftedSgs.add(s.subgraph.id);
     } else if (s.y < cutY - 1 && s.y + s.height >= cutY - 1) {
       s.height += dy;
+      grownSgs.add(s.subgraph.id);
     }
   }
   for (const e of laid.edges) {
@@ -449,13 +455,13 @@ function shiftAcrossCutY(laid: LaidOutFlowchart, cutY: number, dy: number, expan
       if (pt.y < cutY - 1) continue;
       if (i === 0) {
         const keepAttached = e.edge.fromIsSubgraph
-          ? e.edge.from === expandedSgId || shiftedSgs.has(e.edge.from)
+          ? grownSgs.has(e.edge.from) || shiftedSgs.has(e.edge.from)
           : shiftedNodes.has(e.edge.from);
         if (!keepAttached) continue;
       }
       if (i === nPts - 1) {
         const keepAttached = e.edge.toIsSubgraph
-          ? e.edge.to === expandedSgId || shiftedSgs.has(e.edge.to)
+          ? grownSgs.has(e.edge.to) || shiftedSgs.has(e.edge.to)
           : shiftedNodes.has(e.edge.to);
         if (!keepAttached) continue;
       }
@@ -470,6 +476,7 @@ function shiftAcrossCutY(laid: LaidOutFlowchart, cutY: number, dy: number, expan
 function shiftAboveCutY(laid: LaidOutFlowchart, cutY: number, dy: number, expandedSgId: string, skipEdgeIdx: number): void {
   const shiftedNodes = new Set<string>();
   const shiftedSgs = new Set<string>();
+  const grownSgs = new Set<string>([expandedSgId]);
   for (const n of laid.nodes) {
     if (n.y + n.height <= cutY + 1) {
       n.y -= dy;
@@ -485,6 +492,7 @@ function shiftAboveCutY(laid: LaidOutFlowchart, cutY: number, dy: number, expand
     } else if (s.y <= cutY + 1 && s.y + s.height > cutY + 1) {
       s.y -= dy;
       s.height += dy;
+      grownSgs.add(s.subgraph.id);
     }
   }
   for (const e of laid.edges) {
@@ -495,13 +503,13 @@ function shiftAboveCutY(laid: LaidOutFlowchart, cutY: number, dy: number, expand
       if (pt.y > cutY + 1) continue;
       if (i === 0) {
         const keepAttached = e.edge.fromIsSubgraph
-          ? e.edge.from === expandedSgId || shiftedSgs.has(e.edge.from)
+          ? grownSgs.has(e.edge.from) || shiftedSgs.has(e.edge.from)
           : shiftedNodes.has(e.edge.from);
         if (!keepAttached) continue;
       }
       if (i === nPts - 1) {
         const keepAttached = e.edge.toIsSubgraph
-          ? e.edge.to === expandedSgId || shiftedSgs.has(e.edge.to)
+          ? grownSgs.has(e.edge.to) || shiftedSgs.has(e.edge.to)
           : shiftedNodes.has(e.edge.to);
         if (!keepAttached) continue;
       }
