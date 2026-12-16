@@ -143,7 +143,7 @@ pub(super) fn sync_model_forwarding(ctx: &Context) -> Result<(), String> {
     Ok(())
 }
 
-fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), String> {
+fn dev_container_names(project: &str) -> Result<Vec<String>, String> {
     #[derive(Deserialize)]
     struct Container {
         name: String,
@@ -155,27 +155,50 @@ fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), Str
             Instant::now() + Duration::from_secs(30),
         )
         .map_err(incus::incus_error)?;
-    for container in list.into_iter().flatten() {
-        let name = &container.name;
+    Ok(list
+        .into_iter()
+        .flatten()
+        .map(|container| container.name)
+        .collect())
+}
+
+/// Reconciles each `instance-<id>` container in `names` under its Instance lock without advancing idle activity.
+fn reconcile_dev_containers_with(
+    names: &[String],
+    mut status: impl FnMut(&str) -> Result<Option<String>, String>,
+    mut reconcile: impl FnMut(u64, &str, &str) -> Result<(), String>,
+    warning: &str,
+) {
+    for name in names {
         let Some(id) = name
             .strip_prefix("instance-")
-            .and_then(|id| id.parse().ok())
+            .and_then(|id| id.parse::<u64>().ok())
         else {
             continue;
         };
-        let _lock = super::instance_lock::hold(id);
-        let update = (|| match incus::instance(project, name)?
-            .as_ref()
-            .map(|instance| instance.status.as_str())
-        {
-            Some("Running") => rebind::sync_running_model_env(ctx, project, name),
-            Some("Stopped") => rebind::sync_model_env(ctx, project, name).map(|_| ()),
+        let _lock = super::instance_lock::hold_preserving_activity(id);
+        let update = (|| match status(name)?.as_deref() {
+            Some(state @ ("Running" | "Stopped")) => reconcile(id, name, state),
             _ => Ok(()),
         })();
         if let Err(error) = update {
-            tracing::warn!(instance = id, %error, "Instance model configuration could not be reconciled");
+            tracing::warn!(instance = id, %error, "{warning}");
         }
     }
+}
+
+fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), String> {
+    let names = dev_container_names(project)?;
+    reconcile_dev_containers_with(
+        &names,
+        |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
+        |_id, name, state| match state {
+            "Running" => rebind::sync_running_model_env(ctx, project, name),
+            "Stopped" => rebind::sync_model_env(ctx, project, name).map(|_| ()),
+            _ => Ok(()),
+        },
+        "Instance model configuration could not be reconciled",
+    );
     Ok(())
 }
 
@@ -200,31 +223,12 @@ fn reconcile_project_after_runtime(
     available: &[&str],
     runtime_cli_changed: bool,
 ) -> Result<(), String> {
-    #[derive(Deserialize)]
-    struct Container {
-        name: String,
-    }
-
-    let list = orbit_incus::Local::default()
-        .query_optional::<Vec<Container>>(
-            &format!("/1.0/instances?project={project}&recursion=1"),
-            Instant::now() + Duration::from_secs(30),
-        )
-        .map_err(incus::incus_error)?;
-    for container in list.into_iter().flatten() {
-        let name = &container.name;
-        let Some(id) = name
-            .strip_prefix("instance-")
-            .and_then(|id| id.parse().ok())
-        else {
-            continue;
-        };
-        let _lock = super::instance_lock::hold(id);
-        let update = (|| match incus::instance(project, name)?
-            .as_ref()
-            .map(|instance| instance.status.as_str())
-        {
-            Some("Running") => {
+    let names = dev_container_names(project)?;
+    reconcile_dev_containers_with(
+        &names,
+        |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
+        |id, name, state| match state {
+            "Running" => {
                 let restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
                 if !restarted
                     && !available.is_empty()
@@ -244,13 +248,11 @@ fn reconcile_project_after_runtime(
                 }
                 Ok(())
             }
-            Some("Stopped") => rebind::sync_model_env(ctx, project, name).map(|_| ()),
+            "Stopped" => rebind::sync_model_env(ctx, project, name).map(|_| ()),
             _ => Ok(()),
-        })();
-        if let Err(error) = update {
-            tracing::warn!(instance = id, %error, "Instance Conn reconciliation after runtime failed");
-        }
-    }
+        },
+        "Instance Conn reconciliation after runtime failed",
+    );
     Ok(())
 }
 
@@ -1806,5 +1808,114 @@ mod tests {
             Some(1_887_436 * 1024)
         );
         assert_eq!(parse_mem_total_bytes("MemFree: 500000 kB\n"), None);
+    }
+
+    #[test]
+    fn background_reconciliation_preserves_idle_activity_and_serializes() {
+        use std::sync::mpsc;
+
+        use super::super::instance_lock;
+
+        let idle = Duration::from_secs(3600);
+        let idle_id = 901_501;
+        let active_id = 901_502;
+        let expired_id = 901_503;
+        let busy_id = 901_504;
+
+        // Real activity on `active_id` must survive recurring reconciliation without advancing.
+        drop(instance_lock::hold(active_id));
+        let active_at = instance_lock::finished_at(active_id).expect("real activity recorded");
+
+        let expired_at = Instant::now().checked_sub(idle + Duration::from_secs(1));
+        if let Some(at) = expired_at {
+            instance_lock::set_finished_at_for_test(expired_id, at);
+        }
+
+        let names = vec![
+            format!("instance-{idle_id}"),
+            format!("instance-{active_id}"),
+            format!("instance-{expired_id}"),
+            "not-an-instance".to_owned(),
+        ];
+
+        // Repeated model-forwarding / post-runtime reconciliation passes across Running (ok & err),
+        // Stopped, Frozen (skipped), and status lookup failures never advance idle activity.
+        for pass in 0..4 {
+            reconcile_dev_containers_with(
+                &names,
+                |name| match pass {
+                    0 => Ok(Some("Running".to_owned())),
+                    1 => Ok(Some("Stopped".to_owned())),
+                    2 => Ok(Some("Frozen".to_owned())),
+                    _ => Err(format!("incus transient error for {name}")),
+                },
+                |id, _name, _state| {
+                    assert!(
+                        instance_lock::try_hold_idle(id, idle).is_none(),
+                        "in-flight reconciliation must block idle sleep"
+                    );
+                    if pass == 0 && id == idle_id {
+                        return Err("reconcile failure".into());
+                    }
+                    Ok(())
+                },
+                "test reconciliation warning",
+            );
+        }
+
+        assert_eq!(instance_lock::finished_at(idle_id), None);
+        assert!(
+            instance_lock::try_hold_idle(idle_id, idle).is_some(),
+            "idle default must still sleep despite recurring background reconciliation"
+        );
+        assert_eq!(
+            instance_lock::finished_at(active_id),
+            Some(active_at),
+            "prior real activity timestamp must survive recurring reconciliation"
+        );
+        assert!(
+            instance_lock::try_hold_idle(active_id, idle).is_none(),
+            "real activity must continue delaying idle sleep"
+        );
+        if expired_at.is_some() {
+            assert!(
+                instance_lock::try_hold_idle(expired_id, idle).is_some(),
+                "expired activity must allow idle sleep at cutoff despite maintenance"
+            );
+        }
+
+        // Lock contention: while reconciliation runs, concurrent orders block until it finishes.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let busy_names = vec![format!("instance-{busy_id}")];
+        let worker = std::thread::spawn(move || {
+            reconcile_dev_containers_with(
+                &busy_names,
+                |_| Ok(Some("Running".to_owned())),
+                |id, _, _| {
+                    assert!(instance_lock::try_hold_idle(id, idle).is_none());
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+                "test reconciliation warning",
+            );
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(instance_lock::try_hold_idle(busy_id, idle).is_none());
+        let (got_lock_tx, got_lock_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _order = instance_lock::hold(busy_id);
+            got_lock_tx.send(()).unwrap();
+        });
+        assert_eq!(
+            got_lock_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "concurrent order must wait while reconciliation holds the Instance lock"
+        );
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        got_lock_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
     }
 }
