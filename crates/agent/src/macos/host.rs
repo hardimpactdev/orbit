@@ -2406,31 +2406,6 @@ pub fn control_process(
 }
 
 /// Finds the IPv4 address of the interface that routes to `gateway.orbit` (e.g. `utun9` -> `10.44.0.6`).
-pub fn orbit_ip() -> Option<String> {
-    let route = Command::new("route")
-        .args(["-n", "get", "gateway.orbit"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let route_out = String::from_utf8_lossy(&route.stdout);
-    let iface = route_out
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("interface:"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let ifcfg = Command::new("ifconfig")
-        .arg(iface)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let ifcfg_out = String::from_utf8_lossy(&ifcfg.stdout);
-    ifcfg_out
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("inet "))
-        .and_then(|rest| rest.split_whitespace().next())
-        .map(ToOwned::to_owned)
-}
-
 pub fn local_hostname() -> String {
     Command::new("scutil")
         .args(["--get", "LocalHostName"])

@@ -390,12 +390,13 @@ async fn serve_subscription(writer: &mut OwnedWriteHalf, state: Arc<IpcState>) {
 
 fn status_json(state: &IpcState) -> Value {
     let saved = state.saved_clone();
+    // Local files only: status answers whether or not the tunnel, its DNS or a startup restore is ready. The
+    // address is the selected profile's; with none selected there is no reliable Orbit address to report.
     let networks = state.wireguard.list();
     let ip = networks
         .iter()
         .find(|n| n.active)
-        .and_then(|n| n.ip.clone())
-        .or_else(host::orbit_ip);
+        .and_then(|n| n.ip.clone());
     let activity = state.activity.lock().map(|g| g.clone()).unwrap_or_default();
     json!({
         "enrolled": saved.node.is_some() && config::nats_key_path(&state.state_dir).exists(),
@@ -638,12 +639,13 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
         }
         "networks.connect" => {
             let id = req.params["id"].as_str().unwrap_or("");
-            state.wireguard.connect(id)?;
-            let message = match state.wireguard.interface() {
-                Some(ifname) => format!("Connected to {id} on {ifname}"),
-                None => format!("Connected to {id}"),
-            };
-            state.record_activity("reconnect", message, None, "ok");
+            let ifname = state.wireguard.connect(id)?;
+            state.record_activity(
+                "reconnect",
+                format!("Connected to {id} on {ifname}"),
+                None,
+                "ok",
+            );
             Ok(json!({ "active": id }))
         }
         "networks.disconnect" => {
@@ -662,6 +664,10 @@ mod tests {
     use super::*;
 
     fn state(dir: &Path) -> Arc<IpcState> {
+        state_with(dir, WireGuardManager::new(dir))
+    }
+
+    fn state_with(dir: &Path, wireguard: WireGuardManager) -> Arc<IpcState> {
         let (enroll_tx, _) = watch::channel(None);
         let state_dir = dir.to_string_lossy().into_owned();
         let sync = Arc::new(MacSync::new(&state_dir));
@@ -674,7 +680,7 @@ mod tests {
             changed: Arc::new(Notify::new()),
             sync,
             activity: Mutex::new(Vec::new()),
-            wireguard: WireGuardManager::new(dir),
+            wireguard,
             enroll_tx,
         })
     }
@@ -690,6 +696,85 @@ mod tests {
             answers.push(serde_json::from_str(&line).unwrap());
         }
         answers
+    }
+
+    /// Swift's `AgentClient` gives `status` this long to answer.
+    const SWIFT_STATUS_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// Sends one request over the socket, as `AgentClient` does, and returns the answer and how long it took.
+    async fn request(socket: &Path, method: &str, params: Value) -> (Value, Duration) {
+        let started = std::time::Instant::now();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        let mut line = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+        line.push(b'\n');
+        stream.write_all(&line).await.unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let answer = tokio::time::timeout(SWIFT_STATUS_DEADLINE, lines.next_line())
+            .await
+            .unwrap_or_else(|_| panic!("{method} missed the Swift deadline"))
+            .unwrap()
+            .unwrap();
+        (serde_json::from_str(&answer).unwrap(), started.elapsed())
+    }
+
+    /// Status reads local state only: neither a stalled endpoint lookup nor a held tunnel slot delays it, and
+    /// with no network selected it reports no address rather than probing for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_answers_within_the_swift_deadline_while_a_lookup_stalls() {
+        use super::super::wireguard::tests::{StalledResolver, named_network};
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("agent.sock");
+        let stall = Arc::new(StalledResolver::default());
+        let (wg, _sys, _ends) = WireGuardManager::mock_with_resolver_for_test(
+            dir.path(),
+            stall.resolver("192.0.2.10:51820".parse().unwrap()),
+        );
+        wg.import("home", Some("Home"), &named_network("10.44.0.6"))
+            .unwrap();
+        let st = state_with(dir.path(), wg.clone());
+        tokio::spawn(serve(bind(&socket).unwrap(), Arc::clone(&st)));
+
+        // Disconnected, with a lookup stalled: status answers at once, every time, and claims no address.
+        let connect = tokio::spawn({
+            let socket = socket.clone();
+            async move { request(&socket, "networks.connect", json!({"id": "home"})).await }
+        });
+        tokio::task::spawn_blocking({
+            let stall = Arc::clone(&stall);
+            move || stall.wait_for_call()
+        })
+        .await
+        .unwrap();
+        for _ in 0..5 {
+            let (status, took) = request(&socket, "status", json!({})).await;
+            assert_eq!(status["ok"], true, "{status}");
+            assert_eq!(status["data"]["ip"], Value::Null, "no network is active");
+            assert_eq!(status["data"]["networks"][0]["active"], false);
+            assert!(took < Duration::from_secs(1), "status took {took:?}");
+        }
+
+        // A connect that holds the tunnel slot does not delay status either.
+        {
+            let _held = wg.hold_slot_for_test();
+            let (status, took) = request(&socket, "status", json!({})).await;
+            assert_eq!(status["ok"], true, "{status}");
+            assert!(took < Duration::from_secs(1), "status took {took:?}");
+        }
+
+        // Once the endpoint resolves, the connect finishes and status reports the active network.
+        stall.release();
+        let (connected, _) = connect.await.unwrap();
+        assert_eq!(connected["data"]["active"], "home", "{connected}");
+        let (status, _) = request(&socket, "status", json!({})).await;
+        assert_eq!(status["data"]["ip"], "10.44.0.6");
+        assert_eq!(status["data"]["networks"][0]["active"], true);
+        assert!(
+            st.activity.lock().unwrap()[0]
+                .title
+                .starts_with("Connected to home on utun"),
+            "connect records its interface"
+        );
     }
 
     #[test]

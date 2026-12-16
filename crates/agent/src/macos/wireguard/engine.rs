@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::config::{Endpoint, WgConfig};
 use super::routes::RouteTable;
 use super::utun::TunDevice;
+use super::{Resolver, system_resolve};
 
 /// How often the engine runs each session's timers: handshakes, rekeys and keepalives.
 const TIMER_TICK: Duration = Duration::from_millis(250);
@@ -53,6 +54,7 @@ pub struct Engine {
     static_private: StaticSecret,
     static_public: PublicKey,
     rate_limiter: Arc<RateLimiter>,
+    resolve: Arc<Resolver>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -112,7 +114,13 @@ impl Engine {
             static_private,
             static_public,
             rate_limiter,
+            resolve: Arc::new(system_resolve),
         }
+    }
+
+    /// Resolves stale endpoint names with `resolve` instead of the system resolver.
+    pub fn resolving_with(self, resolve: Arc<Resolver>) -> Self {
+        Self { resolve, ..self }
     }
 
     /// Runs until `cancel` fires (`Ok`) or the tunnel device fails (`Err`).
@@ -287,9 +295,11 @@ impl Engine {
             peer.last_resolve = Some(now);
             peer.resolving = true;
             let tx = tx.clone();
-            tokio::spawn(async move {
-                let addr = tokio::net::lookup_host((host.as_str(), port))
-                    .await
+            let resolve = Arc::clone(&self.resolve);
+            // A blocking thread: the engine's runtime shuts down without waiting for it, so a stalled lookup
+            // never holds up a disconnect.
+            tokio::task::spawn_blocking(move || {
+                let addr = resolve(&host, port)
                     .ok()
                     .and_then(|addrs| pick_address(addrs, ipv6));
                 let _ = tx.send((index, addr));
