@@ -37,7 +37,8 @@ fn both_are_published_operations() {
             "conn-environment-session",
             "operation-show",
             "instance-wake",
-            "conn-me"
+            "conn-me",
+            "instance-resolve"
         ]
     );
     assert_eq!(

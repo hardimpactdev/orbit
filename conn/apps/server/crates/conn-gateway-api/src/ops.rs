@@ -3,7 +3,7 @@
 //! One struct per Gateway operation in `operations.txt`.
 
 /// sha256 of the Gateway document this code comes from (`openapi.source`).
-pub const OPENAPI_SHA256: &str = "11db072a5d3b3013e67cb909e10ac8d8a481b75af47487f3be0a787a0d11f3f0";
+pub const OPENAPI_SHA256: &str = "72450aed8f4e34b58c843d02e9930982f6899d6805bf9ad90a353aed3b261fe8";
 /// The `operationId` of every generated operation.
 pub const OPERATION_IDS: &[&str] = &[
     "conn-environment-register",

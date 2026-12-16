@@ -222,11 +222,7 @@ fn path(operation: &contract::Operation, value: &str) -> String {
     let encoded = encode_component(value);
     let mut path = operation.path.to_owned();
     for parameter in operation.parameters {
-        let location = match parameter {
-            contract::Parameter::Component { location, .. } => *location,
-            contract::Parameter::Path { .. } => contract::Location::Path,
-        };
-        if location == contract::Location::Path {
+        if parameter.location() == contract::Location::Path {
             path = path.replace(&format!("{{{}}}", parameter.name()), &encoded);
         }
     }
