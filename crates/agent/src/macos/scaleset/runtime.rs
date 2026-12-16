@@ -14,7 +14,7 @@
 //!   teardown (preventing signals to recycled PIDs), and durable quarantine of escaped pipe
 //!   holders or uncertain cleanup state
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
@@ -35,7 +35,8 @@ use super::host::{
     SpawnedProcess,
 };
 use super::policy::{
-    NativeRunnerConfig, RunnerAccount, verify_config, verify_host_profile, verify_runner_account,
+    NativeRunnerConfig, RunnerAccount, verify_config, verify_host_profile, verify_no_home_overlap,
+    verify_primary_user, verify_runner_account,
 };
 use super::state::{
     DurableStore, LedgerRecord, QuarantineScope, RunRecordError, SlotLoad, SlotRecord,
@@ -119,6 +120,30 @@ impl<H: Host> NativeRunner<H> {
         state.snapshot()
     }
 
+    /// Returns whether startup recovery should run for this Technician instance (either native
+    /// execution is explicitly opted in, or durable slot state exists on disk from a prior run).
+    #[must_use]
+    pub fn should_recover_on_startup(&self) -> bool {
+        verify_config(&self.config).is_ok()
+            || SlotId::ALL
+                .into_iter()
+                .any(|slot| !matches!(self.store.load_slot(slot), SlotLoad::Absent))
+    }
+
+    /// Triggers cancellation for an in-flight order (either during preflight or active slot
+    /// execution) purely in memory without touching the host lock or disk.
+    ///
+    /// Returns `true` when the order was active in this runner and signaled immediately.
+    #[must_use]
+    pub fn signal_active_order(&self, order_id: &str) -> bool {
+        let state = self.state.lock().expect("scaleset runtime lock poisoned");
+        if let Some(handle) = state.active_cancels.get(order_id) {
+            handle.trigger();
+            return true;
+        }
+        false
+    }
+
     /// Ensures this controller holds the canonical host-wide exclusive lock across processes
     /// regardless of `state_dir`.
     fn ensure_host_lock(&self) -> Result<(), ScalesetError> {
@@ -162,6 +187,7 @@ impl<H: Host> NativeRunner<H> {
         {
             let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
             if state.phase != LifecyclePhase::Fresh
+                || !state.in_preflight_orders.is_empty()
                 || state
                     .slots
                     .iter()
@@ -860,6 +886,20 @@ impl<H: Host> NativeRunner<H> {
         action_id: Uuid,
         params: &mut serde_json::Value,
     ) -> ActionResult {
+        self.execute_order_action_with_cancel(order_id, action_id, params, None)
+    }
+
+    /// Executes one opened [`action::CI_SCALESET_RUN`] order payload while observing an external
+    /// in-flight cancellation flag (bridged from [`crate::macos::nats::InFlight`]) with zero race
+    /// window between order claim and slot acquisition.
+    #[must_use]
+    pub fn execute_order_action_with_cancel(
+        &self,
+        order_id: &str,
+        action_id: Uuid,
+        params: &mut serde_json::Value,
+        external_cancel: Option<Arc<AtomicBool>>,
+    ) -> ActionResult {
         let parsed = RunAssignment::deserialize(&*params);
         orbit_proto::seal::zeroize_value(params);
         *params = serde_json::Value::Null;
@@ -889,7 +929,7 @@ impl<H: Host> NativeRunner<H> {
         };
         let common = req.common();
         let job = JobAssignment::from_common(order_id, common);
-        match self.execute_inner(job) {
+        match self.execute_inner(job, external_cancel.as_ref()) {
             Ok(outcome) => {
                 let result = outcome.into_macos_result(common.run_id, common.runner_name);
                 match serde_json::to_value(result) {
@@ -942,11 +982,15 @@ impl<H: Host> NativeRunner<H> {
     /// third waits upstream), replay refusal, cancellation, startup failure, timeout, execution
     /// failure, or unverified cleanup (which durably quarantines the slot).
     pub fn execute(&self, assignment: JobAssignment<'_>) -> Result<JobOutcome, ScalesetError> {
-        self.execute_inner(assignment)
+        self.execute_inner(assignment, None)
             .map_err(|failure| failure.error)
     }
 
-    fn execute_inner(&self, assignment: JobAssignment<'_>) -> Result<JobOutcome, ExecutionFailure> {
+    fn execute_inner(
+        &self,
+        assignment: JobAssignment<'_>,
+        external_cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<JobOutcome, ExecutionFailure> {
         assignment
             .validate(&self.config.timeout_bounds)
             .map_err(|msg| {
@@ -954,28 +998,63 @@ impl<H: Host> NativeRunner<H> {
             })?;
 
         if let Err(err) = verify_config(&self.config) {
-            return Err(self.pre_claim_failure(&assignment, err));
-        }
-
-        if let Err(err) = self.host.verify_production_bootstrap() {
-            return Err(self.pre_claim_failure(
-                &assignment,
-                ScalesetError::UnsupportedProductionBootstrap(err),
-            ));
+            return Err(self.pre_claim_failure(&assignment, err, false));
         }
 
         self.ensure_host_lock()
             .map_err(ExecutionFailure::unverified)?;
+
+        // Enforce durable + in-flight duplicate exclusion and cancellation fencing BEFORE running
+        // any host/bootstrap preflight checks, keeping `(order_id, run_id)` excluded continuously
+        // from before preflight through cleanup.
+        let preflight = self.enter_preflight(&assignment, external_cancel)?;
+
+        if let Err(err) = self.host.verify_production_bootstrap(
+            &self.config.runner_entrypoint,
+            &self.config.runner_source_dir,
+        ) {
+            return Err(self.pre_claim_failure(
+                &assignment,
+                ScalesetError::UnsupportedProductionBootstrap(err),
+                true,
+            ));
+        }
+
+        if preflight.cancel.is_cancelled() {
+            return Err(self.preflight_cancelled(&assignment));
+        }
+
+        let primary_user = match self.config.primary_user.as_deref() {
+            Some(name) => {
+                let probed = match self.host.probe_primary_user(name) {
+                    Ok(acct) => acct,
+                    Err(err) => {
+                        return Err(self.pre_claim_failure(
+                            &assignment,
+                            ScalesetError::InvalidRunnerAccount(format!(
+                                "probe primary_user '{name}': {err}"
+                            )),
+                            true,
+                        ));
+                    }
+                };
+                match verify_primary_user(Some(name), probed) {
+                    Ok(acct) => acct,
+                    Err(err) => return Err(self.pre_claim_failure(&assignment, err, true)),
+                }
+            }
+            None => None,
+        };
 
         let profile = self.host.probe_host().map_err(|err| {
             ExecutionFailure::unverified(ScalesetError::StateError(format!(
                 "probe host profile: {err}"
             )))
         })?;
-        if let Err(err) = verify_host_profile(&profile) {
+        if let Err(err) = verify_host_profile(&profile, primary_user.as_ref()) {
             return Err(match err {
                 ScalesetError::StateError(_) => ExecutionFailure::unverified(err),
-                other => self.pre_claim_failure(&assignment, other),
+                other => self.pre_claim_failure(&assignment, other, true),
             });
         }
 
@@ -985,13 +1064,18 @@ impl<H: Host> NativeRunner<H> {
                 return Err(self.pre_claim_failure(
                     &assignment,
                     ScalesetError::InvalidRunnerAccount(format!("probe account: {err}")),
+                    true,
                 ));
             }
         };
         let account = match verify_runner_account(account) {
             Ok(account) => account,
-            Err(err) => return Err(self.pre_claim_failure(&assignment, err)),
+            Err(err) => return Err(self.pre_claim_failure(&assignment, err, true)),
         };
+
+        if let Err(err) = verify_no_home_overlap(&self.config, &account, primary_user.as_ref()) {
+            return Err(self.pre_claim_failure(&assignment, err, true));
+        }
 
         let entrypoint = match self
             .host
@@ -999,9 +1083,11 @@ impl<H: Host> NativeRunner<H> {
         {
             Ok(entrypoint) => entrypoint,
             Err(err) => {
-                return Err(
-                    self.pre_claim_failure(&assignment, ScalesetError::UntrustedRunnerInstall(err))
-                );
+                return Err(self.pre_claim_failure(
+                    &assignment,
+                    ScalesetError::UntrustedRunnerInstall(err),
+                    true,
+                ));
             }
         };
 
@@ -1011,19 +1097,23 @@ impl<H: Host> NativeRunner<H> {
         {
             Ok(runner_source) => runner_source,
             Err(err) => {
-                return Err(
-                    self.pre_claim_failure(&assignment, ScalesetError::UntrustedRunnerInstall(err))
-                );
+                return Err(self.pre_claim_failure(
+                    &assignment,
+                    ScalesetError::UntrustedRunnerInstall(err),
+                    true,
+                ));
             }
         };
 
         if let Err(err) = self.host.verify_jobs_root(&self.config.jobs_root) {
-            return Err(
-                self.pre_claim_failure(&assignment, ScalesetError::UntrustedRunnerInstall(err))
-            );
+            return Err(self.pre_claim_failure(
+                &assignment,
+                ScalesetError::UntrustedRunnerInstall(err),
+                true,
+            ));
         }
 
-        let claim = self.claim_slot(&assignment, &profile.boot_id)?;
+        let claim = self.claim_slot(preflight, &assignment, &profile.boot_id)?;
 
         if claim.cancel.is_cancelled() {
             return self
@@ -1174,12 +1264,187 @@ impl<H: Host> NativeRunner<H> {
         &self,
         assignment: &JobAssignment<'_>,
         error: ScalesetError,
+        allow_own_preflight: bool,
     ) -> ExecutionFailure {
         let state = self.state.lock().expect("scaleset runtime lock poisoned");
         let disposition = self
-            .prove_not_created_locked(&state, assignment)
+            .prove_not_created_locked(&state, assignment, allow_own_preflight)
             .then_some(CleanupDisposition::NotCreated);
         ExecutionFailure::with_disposition(error, disposition)
+    }
+
+    fn preflight_cancelled(&self, assignment: &JobAssignment<'_>) -> ExecutionFailure {
+        let state = self.state.lock().expect("scaleset runtime lock poisoned");
+        let proved = self.prove_not_created_locked(&state, assignment, true);
+        let disposition = proved.then_some(CleanupDisposition::NotCreated);
+        let detail = if proved {
+            "order was cancelled during preflight before execution started".into()
+        } else {
+            "order was cancelled during preflight; durable absence could not be verified".into()
+        };
+        ExecutionFailure::with_disposition(
+            ScalesetError::Cancelled {
+                cleanup_verified: proved,
+                disposition,
+                quarantined_slot: None,
+                detail,
+            },
+            disposition,
+        )
+    }
+
+    /// Enforces durable and in-flight duplicate exclusion + cancellation fencing BEFORE any host
+    /// or bootstrap preflight probe runs, holding `(order_id, run_id)` excluded continuously until
+    /// `claim_slot` transfers ownership into a slot or the returned [`PreflightGuard`] drops.
+    fn enter_preflight<'a>(
+        &'a self,
+        assignment: &JobAssignment<'_>,
+        external_cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<PreflightGuard<'a, H>, ExecutionFailure> {
+        let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
+
+        if state.phase == LifecyclePhase::Recovering {
+            return Err(ExecutionFailure::unverified(ScalesetError::StateError(
+                "cannot admit jobs while startup recovery is running".into(),
+            )));
+        }
+
+        // Refuse duplicate in-preflight, active, or slot-tracked order_id or run_id.
+        if state.in_preflight_orders.contains(assignment.order_id)
+            || state.active_cancels.contains_key(assignment.order_id)
+            || state.slots.iter().any(|entry| match entry {
+                SlotEntry::Active(active) => active.order_id == assignment.order_id,
+                SlotEntry::Quarantined(q) => q.order_id.as_deref() == Some(assignment.order_id),
+                SlotEntry::Free => false,
+            })
+        {
+            return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                code: "ci.scaleset_duplicate_order",
+                detail: format!("order {} is already running", assignment.order_id),
+            }));
+        }
+        if state.in_preflight_runs.contains(assignment.run_id)
+            || state.slots.iter().any(|entry| match entry {
+                SlotEntry::Active(active) => active.run_id == assignment.run_id,
+                SlotEntry::Quarantined(q) => q.run_id.as_deref() == Some(assignment.run_id),
+                SlotEntry::Free => false,
+            })
+        {
+            return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                code: "ci.scaleset_replay_refused",
+                detail: format!("run {} is already running", assignment.run_id),
+            }));
+        }
+
+        // Check durable order fence / replay ledger (fail closed on corrupt/unreadable ledger).
+        match self
+            .store
+            .load_order(assignment.order_id)
+            .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?
+        {
+            Some(LedgerRecord::Fenced { .. }) => {
+                let proved = self.prove_not_created_locked(&state, assignment, false);
+                let disposition = proved.then_some(CleanupDisposition::NotCreated);
+                let detail = if proved {
+                    "order was cancelled before execution started".into()
+                } else {
+                    "order was cancelled before execution started; durable absence could not be verified"
+                        .into()
+                };
+                return Err(ExecutionFailure::with_disposition(
+                    ScalesetError::Cancelled {
+                        cleanup_verified: proved,
+                        disposition,
+                        quarantined_slot: None,
+                        detail,
+                    },
+                    disposition,
+                ));
+            }
+            Some(LedgerRecord::Started { .. }) => {
+                return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                    code: "ci.scaleset_interrupted",
+                    detail: format!(
+                        "order {} already started in an earlier run; one-use JIT config cannot be replayed",
+                        assignment.order_id
+                    ),
+                }));
+            }
+            Some(LedgerRecord::Finished { .. }) => {
+                return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                    code: "ci.scaleset_replay_refused",
+                    detail: format!(
+                        "order {} already finished; one-use JIT config cannot be replayed",
+                        assignment.order_id
+                    ),
+                }));
+            }
+            None => {}
+        }
+
+        if self
+            .store
+            .has_run(assignment.run_id)
+            .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?
+        {
+            return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
+                code: "ci.scaleset_replay_refused",
+                detail: format!(
+                    "run {} was already recorded on this host; one-use JIT config cannot be replayed",
+                    assignment.run_id
+                ),
+            }));
+        }
+
+        // Fail closed immediately before preflight if any durable slot file on disk is corrupt.
+        for slot in SlotId::ALL {
+            if let SlotLoad::Corrupt(detail) = self.store.load_slot(slot) {
+                return Err(ExecutionFailure::unverified(ScalesetError::StateError(
+                    format!("ambiguous durable slot state for {slot}: {detail}"),
+                )));
+            }
+        }
+
+        let cancel = Arc::new(OrderCancelHandle::new());
+        state
+            .in_preflight_orders
+            .insert(assignment.order_id.to_owned());
+        state.in_preflight_runs.insert(assignment.run_id.to_owned());
+        state
+            .active_cancels
+            .insert(assignment.order_id.to_owned(), Arc::clone(&cancel));
+
+        if external_cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            cancel.trigger();
+            let proved = self.prove_not_created_locked(&state, assignment, true);
+            let disposition = proved.then_some(CleanupDisposition::NotCreated);
+            state.in_preflight_orders.remove(assignment.order_id);
+            state.in_preflight_runs.remove(assignment.run_id);
+            state.active_cancels.remove(assignment.order_id);
+            let detail = if proved {
+                "order was cancelled before preflight started".into()
+            } else {
+                "order was cancelled before preflight started; durable absence could not be verified"
+                    .into()
+            };
+            return Err(ExecutionFailure::with_disposition(
+                ScalesetError::Cancelled {
+                    cleanup_verified: proved,
+                    disposition,
+                    quarantined_slot: None,
+                    detail,
+                },
+                disposition,
+            ));
+        }
+
+        Ok(PreflightGuard {
+            runner: self,
+            order_id: assignment.order_id.to_owned(),
+            run_id: assignment.run_id.to_owned(),
+            cancel,
+            disarmed: false,
+        })
     }
 
     /// Positively proves durable absence (`NotCreated`) for `assignment` while holding both
@@ -1194,11 +1459,19 @@ impl<H: Host> NativeRunner<H> {
         &self,
         state: &RuntimeState,
         assignment: &JobAssignment<'_>,
+        allow_own_preflight: bool,
     ) -> bool {
         if state.host_lock.is_none() || state.phase == LifecyclePhase::Recovering {
             return false;
         }
-        if state.active_cancels.contains_key(assignment.order_id) {
+        let own_preflight = allow_own_preflight
+            && state.in_preflight_orders.contains(assignment.order_id)
+            && state.in_preflight_runs.contains(assignment.run_id);
+        if !own_preflight
+            && (state.active_cancels.contains_key(assignment.order_id)
+                || state.in_preflight_orders.contains(assignment.order_id)
+                || state.in_preflight_runs.contains(assignment.run_id))
+        {
             return false;
         }
 
@@ -1269,6 +1542,7 @@ impl<H: Host> NativeRunner<H> {
 
     fn claim_slot(
         &self,
+        mut preflight: PreflightGuard<'_, H>,
         assignment: &JobAssignment<'_>,
         boot_id: &str,
     ) -> Result<SlotClaim, ExecutionFailure> {
@@ -1280,14 +1554,32 @@ impl<H: Host> NativeRunner<H> {
             )));
         }
 
-        // Refuse duplicate in-flight or slot-tracked order_id or run_id.
-        if state.active_cancels.contains_key(assignment.order_id)
-            || state.slots.iter().any(|entry| match entry {
-                SlotEntry::Active(active) => active.order_id == assignment.order_id,
-                SlotEntry::Quarantined(q) => q.order_id.as_deref() == Some(assignment.order_id),
-                SlotEntry::Free => false,
-            })
-        {
+        if preflight.cancel.is_cancelled() {
+            let proved = self.prove_not_created_locked(&state, assignment, true);
+            let disposition = proved.then_some(CleanupDisposition::NotCreated);
+            let detail = if proved {
+                "order was cancelled before execution started".into()
+            } else {
+                "order was cancelled before execution started; durable absence could not be verified"
+                    .into()
+            };
+            return Err(ExecutionFailure::with_disposition(
+                ScalesetError::Cancelled {
+                    cleanup_verified: proved,
+                    disposition,
+                    quarantined_slot: None,
+                    detail,
+                },
+                disposition,
+            ));
+        }
+
+        // Refuse duplicate slot-tracked order_id or run_id.
+        if state.slots.iter().any(|entry| match entry {
+            SlotEntry::Active(active) => active.order_id == assignment.order_id,
+            SlotEntry::Quarantined(q) => q.order_id.as_deref() == Some(assignment.order_id),
+            SlotEntry::Free => false,
+        }) {
             return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
                 code: "ci.scaleset_duplicate_order",
                 detail: format!("order {} is already running", assignment.order_id),
@@ -1304,14 +1596,14 @@ impl<H: Host> NativeRunner<H> {
             }));
         }
 
-        // Check durable order fence / replay ledger.
+        // Re-check durable order fence / replay ledger right before slot claim.
         match self
             .store
             .load_order(assignment.order_id)
             .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?
         {
             Some(LedgerRecord::Fenced { .. }) => {
-                let proved = self.prove_not_created_locked(&state, assignment);
+                let proved = self.prove_not_created_locked(&state, assignment, true);
                 let disposition = proved.then_some(CleanupDisposition::NotCreated);
                 let detail = if proved {
                     "order was cancelled before execution started".into()
@@ -1380,7 +1672,7 @@ impl<H: Host> NativeRunner<H> {
                 .filter(|s| matches!(s, SlotEntry::Quarantined(_)))
                 .count();
             let disposition = self
-                .prove_not_created_locked(&state, assignment)
+                .prove_not_created_locked(&state, assignment, true)
                 .then_some(CleanupDisposition::NotCreated);
             return Err(ExecutionFailure::with_disposition(
                 ScalesetError::SlotsFull {
@@ -1444,7 +1736,8 @@ impl<H: Host> NativeRunner<H> {
         // Once any job is admitted, one-time startup recovery is permanently closed.
         state.phase = LifecyclePhase::Running;
 
-        let cancel = Arc::new(OrderCancelHandle::new());
+        // Atomically transfer ownership of the cancel handle from `PreflightGuard` to `SlotClaim`.
+        let cancel = preflight.disarm_locked(&mut state);
         state.slots[slot.index()] = SlotEntry::Active(ActiveEntry {
             order_id: assignment.order_id.to_owned(),
             run_id: assignment.run_id.to_owned(),
@@ -1452,9 +1745,6 @@ impl<H: Host> NativeRunner<H> {
             pgid: ActivePgid::PreSpawn,
             started_at,
         });
-        state
-            .active_cancels
-            .insert(assignment.order_id.to_owned(), Arc::clone(&cancel));
 
         Ok(SlotClaim {
             slot,
@@ -2425,6 +2715,10 @@ fn build_spawn_spec(
     env.insert("PATH".into(), RUNNER_PATH.to_owned());
     env.insert("LANG".into(), "en_US.UTF-8".into());
     env.insert("LC_ALL".into(), "en_US.UTF-8".into());
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+    env.insert("HOMEBREW_NO_AUTO_UPDATE".into(), "1".into());
+    env.insert("HOMEBREW_NO_ENV_HINTS".into(), "1".into());
 
     SpawnSpec {
         program: entrypoint,
@@ -2548,6 +2842,41 @@ struct DrivenProcess {
     cleanup_deadline: Instant,
 }
 
+/// RAII guard keeping `(order_id, run_id)` excluded during preflight until either transferred
+/// atomically into [`SlotClaim`] or dropped on pre-claim exit.
+struct PreflightGuard<'a, H: Host> {
+    runner: &'a NativeRunner<H>,
+    order_id: String,
+    run_id: String,
+    cancel: Arc<OrderCancelHandle>,
+    disarmed: bool,
+}
+
+impl<H: Host> PreflightGuard<'_, H> {
+    fn disarm_locked(&mut self, state: &mut RuntimeState) -> Arc<OrderCancelHandle> {
+        self.disarmed = true;
+        state.in_preflight_orders.remove(&self.order_id);
+        state.in_preflight_runs.remove(&self.run_id);
+        Arc::clone(&self.cancel)
+    }
+}
+
+impl<H: Host> Drop for PreflightGuard<'_, H> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut state = self
+            .runner
+            .state
+            .lock()
+            .expect("scaleset runtime lock poisoned");
+        state.in_preflight_orders.remove(&self.order_id);
+        state.in_preflight_runs.remove(&self.run_id);
+        state.active_cancels.remove(&self.order_id);
+    }
+}
+
 struct SlotClaim {
     slot: SlotId,
     order_id: String,
@@ -2664,6 +2993,8 @@ struct RuntimeState {
     phase: LifecyclePhase,
     slots: [SlotEntry; HOST_SLOT_COUNT],
     active_cancels: HashMap<String, Arc<OrderCancelHandle>>,
+    in_preflight_orders: HashSet<String>,
+    in_preflight_runs: HashSet<String>,
 }
 
 impl RuntimeState {
@@ -2744,6 +3075,8 @@ impl RuntimeState {
             phase: LifecyclePhase::Fresh,
             slots,
             active_cancels: HashMap::new(),
+            in_preflight_orders: HashSet::new(),
+            in_preflight_runs: HashSet::new(),
         }
     }
 

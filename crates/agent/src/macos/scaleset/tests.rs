@@ -24,20 +24,24 @@ use super::host::{
     SpawnSpec, SpawnedProcess,
 };
 use super::policy::{
-    HostArch, HostOs, HostProfile, HostTrust, NativeExecution, NativeRunnerConfig, RunnerAccount,
-    SessionMode,
+    ALLOWED_NATIVE_NODE, HostArch, HostOs, HostProfile, HostTrust, NativeExecution,
+    NativeRunnerConfig, RunnerAccount, RunnerSessionState, SessionMode,
 };
 use super::runtime::NativeRunner;
 use super::state::{DurableStore, LedgerRecord, SlotRecord};
 use super::system::{
-    LIBPROC_MAX_PIDS, LibprocLimits, LocalPidIdentity, MACOS_PROC_FLAG_INEXIT, MACOS_SZOMB,
-    MacosBsdInfo, MacosBsdInfoLookup, MacosPidInfoError, MacosProcOps, SystemHost,
-    acquire_local_host_lock, effective_uid, inspect_local_pgid, inspect_local_pgid_live,
-    inspect_local_pid_identity, inspect_macos_pgid_owners_with,
-    inspect_macos_runner_processes_with, local_path_exists, local_process_start_time,
-    local_slot_dir_is_empty, lookup_macos_bsdinfo, prepare_local_job_dirs, remove_local_job_dir,
-    restore_writable_tree_nofollow, signal_local_pgid, spawn_local_unix_runner,
-    verify_local_entrypoint, verify_local_jobs_root, verify_local_runner_source,
+    BootstrapPins, CANONICAL_HOST_LOCK_PATH, CONTROLLER_ROOT, DEFAULT_JOBS_ROOT,
+    DEFAULT_RUNNER_ENTRYPOINT, DEFAULT_RUNNER_SOURCE_DIR, LIBPROC_MAX_PIDS, LibprocLimits,
+    LocalPidIdentity, MACOS_PROC_FLAG_INEXIT, MACOS_SZOMB, MacosBsdInfo, MacosBsdInfoLookup,
+    MacosPidInfoError, MacosProcOps, PINNED_RUNNER_PLATFORM, PINNED_RUNNER_SHA256,
+    PINNED_RUNNER_TARBALL, PINNED_RUNNER_TREE_SHA256, PINNED_RUNNER_VERSION, RUNNER_PATH,
+    RunnerInstallManifest, SystemHost, acquire_local_host_lock, compute_runner_tree_sha256,
+    effective_uid, inspect_local_pgid, inspect_local_pgid_live, inspect_local_pid_identity,
+    inspect_macos_pgid_owners_with, inspect_macos_runner_processes_with, local_path_exists,
+    local_process_start_time, local_slot_dir_is_empty, lookup_macos_bsdinfo, manifest_path_for,
+    prepare_local_job_dirs, remove_local_job_dir, restore_writable_tree_nofollow, sha256_hex,
+    signal_local_pgid, spawn_local_unix_runner, verify_local_entrypoint, verify_local_jobs_root,
+    verify_local_production_bootstrap, verify_local_runner_source,
 };
 use super::types::{
     CancelOrderReply, CleanupAttestation, CleanupDisposition, JobAssignment, JobDirs, JobTimeouts,
@@ -57,8 +61,11 @@ struct TrackedSpawnedPgid {
 struct FakeHostState {
     profile: HostProfile,
     account: Option<RunnerAccount>,
+    primary_account: Option<RunnerAccount>,
     real_process_uid: u32,
     lock_path: PathBuf,
+    bootstrap_pins: Option<BootstrapPins>,
+    preflight_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     fail_spawn: Option<String>,
     fail_remove_dir: Option<String>,
     fail_signal_sequence: Vec<Option<String>>,
@@ -88,6 +95,7 @@ impl OfflineUnixHost {
                     os: HostOs::MacOs,
                     arch: HostArch::Arm64,
                     session: SessionMode::Headless,
+                    runner_session: RunnerSessionState::Headless,
                     effective_uid: 0,
                     boot_id: "boot-test-1".into(),
                 },
@@ -98,8 +106,17 @@ impl OfflineUnixHost {
                     home: PathBuf::from("/Users/ci-runner"),
                     is_privileged_group_member: false,
                 }),
+                primary_account: Some(RunnerAccount {
+                    username: "nick".into(),
+                    uid: 501,
+                    gid: 20,
+                    home: PathBuf::from("/Users/nick"),
+                    is_privileged_group_member: true,
+                }),
                 real_process_uid: uid,
                 lock_path,
+                bootstrap_pins: None,
+                preflight_hook: None,
                 fail_spawn: None,
                 fail_remove_dir: None,
                 fail_signal_sequence: Vec::new(),
@@ -153,9 +170,21 @@ impl Host for OfflineUnixHost {
         acquire_local_host_lock(&lock_path, false)
     }
 
-    fn verify_production_bootstrap(&self) -> Result<(), String> {
-        // Offline tests explicitly bypass the production macOS Runner 2.339.0 gate to test the
-        // runtime mechanics; production `SystemHost` fail-closed behavior is tested separately.
+    fn verify_production_bootstrap(
+        &self,
+        entrypoint: &Path,
+        source_dir: &Path,
+    ) -> Result<(), String> {
+        let (hook, pins) = {
+            let guard = self.inner.lock().expect("fake host lock");
+            (guard.preflight_hook.clone(), guard.bootstrap_pins.clone())
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        if let Some(pins) = pins {
+            verify_local_production_bootstrap(entrypoint, source_dir, &pins, false)?;
+        }
         Ok(())
     }
 
@@ -169,6 +198,14 @@ impl Host for OfflineUnixHost {
             .account
             .clone()
             .filter(|a| a.username == username || a.username != RUNNER_USER))
+    }
+
+    fn probe_primary_user(&self, username: &str) -> Result<Option<RunnerAccount>, String> {
+        let guard = self.inner.lock().expect("fake host lock");
+        Ok(guard
+            .primary_account
+            .clone()
+            .filter(|a| a.username == username))
     }
 
     fn verify_runner_entrypoint(&self, path: &Path) -> Result<PathBuf, String> {
@@ -984,7 +1021,8 @@ fn test_config(root: &Path, script: PathBuf, source_dir: PathBuf) -> NativeRunne
     NativeRunnerConfig {
         execution: NativeExecution::Enabled,
         trust: HostTrust::Trusted,
-        primary_user: Some("developer".into()),
+        node: Some(ALLOWED_NATIVE_NODE.into()),
+        primary_user: Some("nick".into()),
         runner_entrypoint: script,
         runner_source_dir: source_dir,
         jobs_root: root.join("jobs"),
@@ -1079,22 +1117,27 @@ fn disabled_by_default_untrusted_and_production_bootstrap_fail_closed() {
     assert_eq!(err.code(), "ci.macos_untrusted_host");
     assert_eq!(runner.status().free_count(), 2);
 
-    // Production `SystemHost` fails closed even if config is enabled + trusted, keeping real Mac
-    // activation impossible until Runner 2.339.0 macOS arm64 bootstrap is verified.
-    let prod_runner = NativeRunner::new(&root, test_config(&root, script, source));
+    // Production `SystemHost` fails closed on non-root / unbootstrapped hosts.
+    let prod_runner = NativeRunner::new(&root, test_config(&root, script.clone(), source.clone()));
     let prod_err = prod_runner
         .execute(sample_assignment("ord-prod-1", "run-prod-1", jit))
         .unwrap_err();
-    assert_eq!(prod_err.code(), "ci.macos_bootstrap_unsupported");
-    assert!(matches!(
-        prod_err,
-        ScalesetError::UnsupportedProductionBootstrap(_)
-    ));
-
-    // Production `SystemHost` also refuses non-root host lock acquisition.
     if effective_uid() != 0 {
+        assert_eq!(prod_err.code(), "ci.scaleset_lock_held");
         let lock_err = SystemHost::new().acquire_host_lock().unwrap_err();
         assert!(lock_err.contains("requires root"), "{lock_err}");
+        let boot_err = SystemHost::new()
+            .verify_production_bootstrap(&script, &source)
+            .unwrap_err();
+        assert!(boot_err.contains("root controller"), "{boot_err}");
+    } else {
+        assert!(
+            matches!(
+                prod_err.code(),
+                "ci.scaleset_lock_held" | "ci.macos_bootstrap_unsupported"
+            ),
+            "{prod_err:?}"
+        );
     }
 }
 
@@ -1136,10 +1179,14 @@ fn unsupported_os_arch_session_account_root_controller_install_and_input_are_den
         assert_eq!(err.code(), "ci.macos_unsupported_arch");
     }
 
-    // Interactive console session refused.
-    {
+    // Interactive console session by `ci-runner` (UID 503) or an unconfigured user (UID 502) refused.
+    for denied_uid in [RUNNER_UID, 502_u32] {
         let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
-        host.mutate(|s| s.profile.session = SessionMode::Interactive { console_uid: 501 });
+        host.mutate(|s| {
+            s.profile.session = SessionMode::Interactive {
+                console_uid: denied_uid,
+            }
+        });
         let runner = NativeRunner::with_host(
             &root,
             test_config(&root, script.clone(), source.clone()),
@@ -5430,7 +5477,9 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         let state_dir = root.join("state-fresh");
         let host = OfflineUnixHost::trusted_macos_arm64(lock);
         host.mutate(|s| {
-            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+            s.profile.session = SessionMode::Interactive {
+                console_uid: RUNNER_UID,
+            };
         });
         let runner = NativeRunner::with_host(
             &state_dir,
@@ -5534,10 +5583,12 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         assert!(!lock_dis.exists());
 
         // 2b. Host switched to NotHeadless after restart (unrecovered Starting slot + Started ledger):
-        //     original error preserved, zero cleanup evidence.
+        //     durable duplicate exclusion refuses BEFORE preflight with zero cleanup evidence.
         let host_nh = OfflineUnixHost::trusted_macos_arm64(root.join("ev-int-nh.lock"));
         host_nh.mutate(|s| {
-            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+            s.profile.session = SessionMode::Interactive {
+                console_uid: RUNNER_UID,
+            };
         });
         let runner_nh = NativeRunner::with_host(
             &state_dir,
@@ -5548,7 +5599,10 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         let res_nh =
             runner_nh.execute_order_action("ord.ev.int.1", uuid::Uuid::new_v4(), &mut p_nh);
         assert!(!res_nh.ok);
-        assert_eq!(res_nh.error_code.as_deref(), Some("ci.macos_not_headless"));
+        assert_eq!(
+            res_nh.error_code.as_deref(),
+            Some("ci.scaleset_duplicate_order")
+        );
         assert!(
             res_nh.output.is_null(),
             "interrupted assignment redispatched under NotHeadless must not attest NotCreated: {:?}",
@@ -5556,7 +5610,8 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         );
 
         // 2c. Even if startup recovery cleared the slot (e.g. rebooted Active slot), orders/ + runs/
-        //     still record the prior start; redispatch under changed preflight MUST emit zero evidence!
+        //     still record the prior start; redispatch under changed preflight is refused BEFORE
+        //     preflight by durable duplicate exclusion and emits zero evidence!
         let state_rec = root.join("state-int-recovered");
         let store_rec = DurableStore::new(&state_rec);
         store_rec
@@ -5575,7 +5630,9 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
             .unwrap();
         let host_rec = OfflineUnixHost::trusted_macos_arm64(root.join("ev-int-rec.lock"));
         host_rec.mutate(|s| {
-            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+            s.profile.session = SessionMode::Interactive {
+                console_uid: RUNNER_UID,
+            };
         });
         let runner_rec = NativeRunner::with_host(
             &state_rec,
@@ -5586,16 +5643,16 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         assert_eq!(runner_rec.status().free_count(), 2);
 
         // Same order_id + same run_id, same order_id + new run_id, and new order_id + same run_id:
-        for (oid, rid) in [
-            ("ord.ev.rec.1", "mac-rec-1"),
-            ("ord.ev.rec.1", "mac-rec-new-run"),
-            ("ord.ev.rec.new", "mac-rec-1"),
+        for (oid, rid, expected_code) in [
+            ("ord.ev.rec.1", "mac-rec-1", "ci.scaleset_interrupted"),
+            ("ord.ev.rec.1", "mac-rec-new-run", "ci.scaleset_interrupted"),
+            ("ord.ev.rec.new", "mac-rec-1", "ci.scaleset_replay_refused"),
         ] {
             let dup = sample_macos_wire_assignment(rid, "runner-dup", "jit-dup", 5, 5);
             let mut p = serde_json::to_value(&dup).unwrap();
             let res = runner_rec.execute_order_action(oid, uuid::Uuid::new_v4(), &mut p);
             assert!(!res.ok);
-            assert_eq!(res.error_code.as_deref(), Some("ci.macos_not_headless"));
+            assert_eq!(res.error_code.as_deref(), Some(expected_code));
             assert!(
                 res.output.is_null(),
                 "historical duplicate ({oid}, {rid}) under changed preflight must emit no evidence"
@@ -5624,16 +5681,19 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         assert!(res_q1.output.is_null());
         assert_eq!(runner.status().quarantined_count(), 1);
 
-        // Redispatch quarantined assignment under changed preflight -> original error, no evidence.
+        // Redispatch quarantined assignment under changed preflight -> durable duplicate exclusion
+        // refuses BEFORE preflight with zero cleanup evidence.
         host.mutate(|s| {
-            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+            s.profile.session = SessionMode::Interactive {
+                console_uid: RUNNER_UID,
+            };
         });
         let mut pq1_retry = serde_json::to_value(&q1).unwrap();
         let res_q1_retry =
             runner.execute_order_action("ord.ev.q.1", uuid::Uuid::new_v4(), &mut pq1_retry);
         assert_eq!(
             res_q1_retry.error_code.as_deref(),
-            Some("ci.macos_not_headless")
+            Some("ci.scaleset_duplicate_order")
         );
         assert!(res_q1_retry.output.is_null());
 
@@ -5730,16 +5790,18 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         assert!(res_dr.output.is_null());
 
         // 4c. Concurrent duplicate order_id and run_id while host preflight is NotHeadless:
-        //     original preflight error preserved, NO cleanup evidence!
+        //     durable duplicate exclusion refuses BEFORE preflight, NO cleanup evidence!
         host.mutate(|s| {
-            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+            s.profile.session = SessionMode::Interactive {
+                console_uid: RUNNER_UID,
+            };
         });
         let mut pdo_nh = serde_json::to_value(&dup_oid).unwrap();
         let res_do_nh =
             runner.execute_order_action("ord.ev.live.1", uuid::Uuid::new_v4(), &mut pdo_nh);
         assert_eq!(
             res_do_nh.error_code.as_deref(),
-            Some("ci.macos_not_headless")
+            Some("ci.scaleset_duplicate_order")
         );
         assert!(res_do_nh.output.is_null());
 
@@ -5748,7 +5810,7 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
             runner.execute_order_action("ord.ev.other.ord", uuid::Uuid::new_v4(), &mut pdr_nh);
         assert_eq!(
             res_dr_nh.error_code.as_deref(),
-            Some("ci.macos_not_headless")
+            Some("ci.scaleset_replay_refused")
         );
         assert!(res_dr_nh.output.is_null());
 
@@ -5849,21 +5911,27 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
             res_fcor.output
         );
 
+        // Corrupt slot file fails closed BEFORE preflight with ci.scaleset_state_failed and NO evidence.
         host.mutate(|s| {
-            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+            s.profile.session = SessionMode::Interactive {
+                console_uid: RUNNER_UID,
+            };
         });
         let nh_cor = sample_macos_wire_assignment("mac-nh-corrupt", "runner-nhc", "jit-nhc", 5, 5);
         let mut pnhc = serde_json::to_value(&nh_cor).unwrap();
         let res_nhc =
             runner.execute_order_action("ord.ev.nh.corrupt", uuid::Uuid::new_v4(), &mut pnhc);
-        assert_eq!(res_nhc.error_code.as_deref(), Some("ci.macos_not_headless"));
+        assert_eq!(
+            res_nhc.error_code.as_deref(),
+            Some("ci.scaleset_state_failed")
+        );
         assert!(
             res_nhc.output.is_null(),
-            "preflight refusal with corrupt slot file must not attest NotCreated: {:?}",
+            "corrupt slot file must fail closed without attesting NotCreated: {:?}",
             res_nhc.output
         );
 
-        // Remove corrupt slot file, then corrupt order ledger entry -> preflight refusal emits NO evidence.
+        // Remove corrupt slot file, then corrupt order ledger entry -> fails closed BEFORE preflight.
         fs::remove_file(state_dir.join("scaleset").join("slots").join("slot-0.json")).unwrap();
         fs::create_dir_all(state_dir.join("scaleset").join("orders")).unwrap();
         fs::write(
@@ -5879,15 +5947,15 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
             runner.execute_order_action("ord.ev.corrupt.ord", uuid::Uuid::new_v4(), &mut pordc);
         assert_eq!(
             res_ordc.error_code.as_deref(),
-            Some("ci.macos_not_headless")
+            Some("ci.scaleset_state_failed")
         );
         assert!(
             res_ordc.output.is_null(),
-            "preflight refusal with corrupt order ledger must not attest NotCreated: {:?}",
+            "corrupt order ledger must fail closed without attesting NotCreated: {:?}",
             res_ordc.output
         );
 
-        // Failed state read (runs path is a regular file -> ENOTDIR) -> preflight refusal emits NO evidence.
+        // Failed state read (runs path is a regular file -> ENOTDIR) -> fails closed BEFORE preflight.
         let bad_runs_state = root.join("state-bad-runs");
         fs::create_dir_all(bad_runs_state.join("scaleset")).unwrap();
         fs::write(bad_runs_state.join("scaleset").join("runs"), b"not-a-dir").unwrap();
@@ -5897,7 +5965,9 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
             {
                 let h = OfflineUnixHost::trusted_macos_arm64(root.join("ev-bad-runs.lock"));
                 h.mutate(|s| {
-                    s.profile.session = SessionMode::Interactive { console_uid: 501 };
+                    s.profile.session = SessionMode::Interactive {
+                        console_uid: RUNNER_UID,
+                    };
                 });
                 h
             },
@@ -5910,11 +5980,11 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         );
         assert_eq!(
             res_run_err.error_code.as_deref(),
-            Some("ci.macos_not_headless")
+            Some("ci.scaleset_state_failed")
         );
         assert!(
             res_run_err.output.is_null(),
-            "preflight refusal with unreadable runs state must not attest NotCreated: {:?}",
+            "unreadable runs state must fail closed without attesting NotCreated: {:?}",
             res_run_err.output
         );
 
@@ -5990,5 +6060,899 @@ fn host_lock_drop_unlocks_immediately_even_when_duplicated_descriptor_survives_d
         drop(dup);
         assert!(acquire_local_host_lock(&lock_path, false).is_err());
         drop(next);
+    }
+}
+
+#[test]
+fn active_personal_desktop_policy_allows_nick_console_and_refuses_runner_gui_or_non_nick_opt_in() {
+    // Canonical controller tree stays under /opt/orbit-ci (never /private/var/run or /Users).
+    assert_eq!(CONTROLLER_ROOT, "/opt/orbit-ci");
+    for path in [
+        CANONICAL_HOST_LOCK_PATH,
+        DEFAULT_RUNNER_ENTRYPOINT,
+        DEFAULT_RUNNER_SOURCE_DIR,
+        DEFAULT_JOBS_ROOT,
+    ] {
+        assert!(
+            path.starts_with("/opt/orbit-ci/"),
+            "controller path {path} must live under /opt/orbit-ci/"
+        );
+        assert!(!path.starts_with("/private/var/run"));
+        assert!(!path.starts_with("/Users"));
+    }
+    assert!(RUNNER_PATH.starts_with("/opt/orbit-ci/tools/bin:"));
+    assert!(!RUNNER_PATH.contains("/Users"));
+
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let script = write_script(&root, "bootstrap.sh", MACOS_BOOTSTRAP_CONTRACT);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nset -eu\necho desktop-ok\n");
+
+    // 1. Active personal desktop (Nick UID 501 at /dev/console) with headless ci-runner (UID 503) succeeds.
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    host.mutate(|s| {
+        s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        s.profile.runner_session = RunnerSessionState::Headless;
+    });
+    let runner = NativeRunner::with_host(
+        &root.join("state-desktop"),
+        test_config(&root, script.clone(), source.clone()),
+        host.clone(),
+    );
+    let jit = ProtectedJitConfig::try_new("jit-desktop-ok").unwrap();
+    let outcome = runner
+        .execute(sample_assignment("op.desk.ok", "mac-desk-ok", jit))
+        .expect("Nick's active personal console login must be allowed while ci-runner is headless");
+    assert_eq!(outcome.exit_code, 0);
+    assert!(outcome.cleanup_verified);
+    assert!(outcome.output_tail.contains("desktop-ok"));
+
+    // 2. ci-runner GUI / Fast User Switching session active (gui/503) refused even while Nick owns /dev/console.
+    host.mutate(|s| {
+        s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        s.profile.runner_session =
+            RunnerSessionState::GuiActive("launchd domain gui/503 is active".into());
+    });
+    let err = runner
+        .execute(sample_assignment("op.desk.fws", "mac-desk-fws", jit))
+        .unwrap_err();
+    assert_eq!(err.code(), "ci.macos_not_headless");
+
+    // 3. Unknown ci-runner session state fails closed.
+    host.mutate(|s| {
+        s.profile.runner_session = RunnerSessionState::Unknown("launchctl unavailable".into());
+    });
+    let err = runner
+        .execute(sample_assignment("op.desk.unk", "mac-desk-unk", jit))
+        .unwrap_err();
+    assert_eq!(err.code(), "ci.macos_not_headless");
+
+    // 4. Interactive console without a configured primary_user is refused.
+    let host_no_primary = OfflineUnixHost::trusted_macos_arm64(root.join("desk-noprim.lock"));
+    host_no_primary.mutate(|s| {
+        s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        s.profile.runner_session = RunnerSessionState::Headless;
+    });
+    let mut cfg_no_primary = test_config(&root, script.clone(), source.clone());
+    cfg_no_primary.primary_user = None;
+    let runner_no_primary =
+        NativeRunner::with_host(&root.join("state-noprim"), cfg_no_primary, host_no_primary);
+    let err = runner_no_primary
+        .execute(sample_assignment("op.desk.noprim", "mac-desk-noprim", jit))
+        .unwrap_err();
+    assert_eq!(err.code(), "ci.macos_not_headless");
+
+    // 5. primary_user aliasing ci-runner, UID 503, or root UID 0 is refused.
+    for (name, uid) in [(RUNNER_USER, 501), ("nick", RUNNER_UID), ("nick", 0)] {
+        let h = OfflineUnixHost::trusted_macos_arm64(root.join(format!("desk-alias-{uid}.lock")));
+        h.mutate(|s| {
+            s.primary_account = Some(RunnerAccount {
+                username: name.into(),
+                uid,
+                gid: 20,
+                home: PathBuf::from("/Users/nick"),
+                is_privileged_group_member: true,
+            });
+        });
+        let mut cfg = test_config(&root, script.clone(), source.clone());
+        cfg.primary_user = Some(name.into());
+        let r = NativeRunner::with_host(&root.join(format!("state-alias-{uid}")), cfg, h);
+        let err = r
+            .execute(sample_assignment("op.desk.alias", "mac-desk-alias", jit))
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.macos_runner_account_invalid");
+    }
+
+    // 6. Explicit opt-in on any node other than `nick` (or None) is refused.
+    for denied_node in [None, Some("mini".to_owned()), Some("studio".to_owned())] {
+        let mut cfg = test_config(&root, script.clone(), source.clone());
+        cfg.node = denied_node;
+        let r = NativeRunner::with_host(
+            &root.join("state-bad-node"),
+            cfg,
+            OfflineUnixHost::trusted_macos_arm64(root.join("desk-badnode.lock")),
+        );
+        let err = r
+            .execute(sample_assignment("op.desk.node", "mac-desk-node", jit))
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.macos_untrusted_host");
+    }
+
+    // 7. Personal /Users path overrides for controller/runner/jobs are refused.
+    for mutate_cfg in [
+        Box::new(|c: &mut NativeRunnerConfig| {
+            c.jobs_root = PathBuf::from("/Users/nick/jobs");
+        }) as Box<dyn FnOnce(&mut NativeRunnerConfig)>,
+        Box::new(|c: &mut NativeRunnerConfig| {
+            c.runner_entrypoint = PathBuf::from("/Users/nick/bootstrap");
+        }),
+        Box::new(|c: &mut NativeRunnerConfig| {
+            c.runner_source_dir = PathBuf::from("/Users/nick/runner");
+        }),
+    ] {
+        let mut cfg = test_config(&root, script.clone(), source.clone());
+        mutate_cfg(&mut cfg);
+        let r = NativeRunner::with_host(
+            &root.join("state-users-path"),
+            cfg,
+            OfflineUnixHost::trusted_macos_arm64(root.join("desk-users.lock")),
+        );
+        let err = r
+            .execute(sample_assignment("op.desk.users", "mac-desk-users", jit))
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.macos_runner_install_untrusted");
+    }
+}
+
+#[test]
+fn production_bootstrap_integrity_verification_passes_pristine_bundle_and_fails_closed_on_tamper() {
+    let tmp = TestTempDir::new();
+    let root = tmp.path().join("orbit-ci");
+    let libexec = root.join("libexec");
+    let runner_dir = root.join("runner").join(PINNED_RUNNER_VERSION);
+    let bin_dir = runner_dir.join("bin");
+    let ext_bin = runner_dir.join("externals/node24/bin");
+    let ext_target_dir = runner_dir.join("externals/node24/lib/node_modules/npm/bin");
+    fs::create_dir_all(&libexec).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&ext_bin).unwrap();
+    fs::create_dir_all(&ext_target_dir).unwrap();
+
+    let entrypoint = write_script(
+        &libexec,
+        "orbit-ci-macos-bootstrap",
+        MACOS_BOOTSTRAP_CONTRACT,
+    );
+    write_script(
+        &runner_dir,
+        "run.sh",
+        "#!/bin/sh\nset -eu\n[ -L ./externals/node24/bin/npm ]\necho verified-bootstrap\n",
+    );
+    write_script(&runner_dir, "run-helper.sh.template", "#!/bin/sh\nexit 0\n");
+    write_script(&bin_dir, "Runner.Listener", "listener-bin");
+    fs::write(bin_dir.join("Runner.Listener.dll"), b"listener-dll").unwrap();
+    fs::set_permissions(
+        bin_dir.join("Runner.Listener.dll"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    write_script(&bin_dir, "Runner.Worker", "worker-bin");
+    fs::write(bin_dir.join("Runner.Worker.dll"), b"worker-dll").unwrap();
+    fs::set_permissions(
+        bin_dir.join("Runner.Worker.dll"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    write_script(&ext_target_dir, "npm-cli.js", "#!/usr/bin/env node\n");
+    std::os::unix::fs::symlink(
+        "../lib/node_modules/npm/bin/npm-cli.js",
+        ext_bin.join("npm"),
+    )
+    .unwrap();
+
+    let (tree_sha, all_hashes) = compute_runner_tree_sha256(&runner_dir, false).unwrap();
+    let key_names = [
+        "run.sh",
+        "run-helper.sh.template",
+        "bin/Runner.Listener",
+        "bin/Runner.Listener.dll",
+        "bin/Runner.Worker",
+        "bin/Runner.Worker.dll",
+    ];
+    let key_files: std::collections::BTreeMap<String, String> = key_names
+        .iter()
+        .map(|k| ((*k).to_owned(), all_hashes[*k].clone()))
+        .collect();
+    let pins = BootstrapPins {
+        runner_version: PINNED_RUNNER_VERSION.to_owned(),
+        platform: PINNED_RUNNER_PLATFORM.to_owned(),
+        tarball_name: PINNED_RUNNER_TARBALL.to_owned(),
+        tarball_sha256: PINNED_RUNNER_SHA256.to_owned(),
+        tree_sha256: tree_sha.clone(),
+        bootstrap_contract: MACOS_BOOTSTRAP_CONTRACT.to_owned(),
+        key_files: key_files.clone(),
+    };
+    let manifest = RunnerInstallManifest {
+        schema_version: 1,
+        runner_version: PINNED_RUNNER_VERSION.to_owned(),
+        platform: PINNED_RUNNER_PLATFORM.to_owned(),
+        tarball_name: PINNED_RUNNER_TARBALL.to_owned(),
+        tarball_sha256: PINNED_RUNNER_SHA256.to_owned(),
+        tree_sha256: tree_sha,
+        bootstrap_sha256: sha256_hex(MACOS_BOOTSTRAP_CONTRACT.as_bytes()),
+        key_files,
+    };
+    let manifest_path = manifest_path_for(&runner_dir).unwrap();
+    let orig_manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    fs::write(&manifest_path, &orig_manifest_bytes).unwrap();
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Direct verification and end-to-end NativeRunner execution succeed on pristine pinned bundle.
+    verify_local_production_bootstrap(&entrypoint, &runner_dir, &pins, false)
+        .expect("pristine pinned bundle must pass bootstrap verification");
+
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    host.mutate(|s| s.bootstrap_pins = Some(pins.clone()));
+    let runner = NativeRunner::with_host(
+        &root.join("state"),
+        test_config(&root, entrypoint.clone(), runner_dir.clone()),
+        host,
+    );
+
+    let ok_assign = sample_macos_wire_assignment("mac-boot-ok", "runner-boot-ok", "jit-ok", 10, 5);
+    let mut params = serde_json::to_value(&ok_assign).unwrap();
+    let res = runner.execute_order_action("ord.boot.ok", uuid::Uuid::new_v4(), &mut params);
+    assert!(res.ok, "pristine bundle must execute cleanly: {res:?}");
+    let RunOutcome::MacosNative(out) = serde_json::from_value::<RunOutcome>(res.output).unwrap()
+    else {
+        panic!("expected MacosNative outcome");
+    };
+    assert_eq!(out.exit_code, 0);
+    assert!(out.cleanup_verified);
+    assert!(out.output_tail.contains("verified-bootstrap"));
+
+    let assert_boot_refused = |idx: usize, label: &str| {
+        let req = sample_macos_wire_assignment(
+            &format!("mac-boot-fail-{idx}"),
+            "runner-boot-fail",
+            "jit-fail",
+            10,
+            5,
+        );
+        let mut p = serde_json::to_value(&req).unwrap();
+        let r = runner.execute_order_action(
+            &format!("ord.boot.fail.{idx}"),
+            uuid::Uuid::new_v4(),
+            &mut p,
+        );
+        assert!(!r.ok, "{label} must be refused");
+        assert_eq!(
+            r.error_code.as_deref(),
+            Some("ci.macos_bootstrap_unsupported"),
+            "{label}: {r:?}"
+        );
+    };
+
+    // 1. Tampered bootstrap script fails closed.
+    fs::write(&entrypoint, format!("{MACOS_BOOTSTRAP_CONTRACT}# tamper\n")).unwrap();
+    assert_boot_refused(1, "tampered bootstrap script");
+    fs::write(&entrypoint, MACOS_BOOTSTRAP_CONTRACT).unwrap();
+
+    // 2. Missing manifest fails closed.
+    fs::remove_file(&manifest_path).unwrap();
+    assert_boot_refused(2, "missing manifest");
+
+    // 3. Corrupt manifest fails closed.
+    fs::write(&manifest_path, b"{bad json").unwrap();
+    assert_boot_refused(3, "corrupt manifest");
+
+    // 4. Version-mismatched manifest fails closed.
+    let mut bad_manifest = manifest.clone();
+    bad_manifest.runner_version = "2.999.0".into();
+    fs::write(&manifest_path, serde_json::to_vec(&bad_manifest).unwrap()).unwrap();
+    assert_boot_refused(4, "mismatched manifest version");
+    fs::write(&manifest_path, &orig_manifest_bytes).unwrap();
+
+    // 5. Tampered key file fails closed.
+    let listener = bin_dir.join("Runner.Listener");
+    let orig_listener = fs::read(&listener).unwrap();
+    fs::write(&listener, b"tampered-listener").unwrap();
+    assert_boot_refused(5, "tampered Runner.Listener");
+    fs::write(&listener, orig_listener).unwrap();
+
+    // 6. Extra file altering canonical tree SHA-256 fails closed.
+    let extra = runner_dir.join("extra.txt");
+    fs::write(&extra, b"unexpected").unwrap();
+    assert_boot_refused(6, "extra file changing tree_sha256");
+    fs::remove_file(&extra).unwrap();
+
+    // 7. Non-pristine .credentials residue fails closed.
+    let cred = runner_dir.join(".credentials");
+    fs::write(&cred, b"{}").unwrap();
+    assert_boot_refused(7, "non-pristine .credentials residue");
+    fs::remove_file(&cred).unwrap();
+
+    // 8. Escaping symlink inside runner source fails closed.
+    let bad_link = runner_dir.join("escape");
+    std::os::unix::fs::symlink("../../etc/passwd", &bad_link).unwrap();
+    assert_boot_refused(8, "escaping symlink in runner source");
+    fs::remove_file(&bad_link).unwrap();
+
+    // Confirm production constants are non-empty valid 64-hex digests.
+    assert_eq!(PINNED_RUNNER_SHA256.len(), 64);
+    assert_eq!(PINNED_RUNNER_TREE_SHA256.len(), 64);
+}
+
+#[test]
+fn preflight_durable_duplicate_exclusion_and_preflight_cancellation_are_race_free() {
+    use std::sync::mpsc;
+
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let script = write_script(&root, "bootstrap.sh", MACOS_BOOTSTRAP_CONTRACT);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nset -eu\necho preflight-ok\n");
+
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let hook_calls_clone = Arc::clone(&hook_calls);
+    host.mutate(|s| {
+        s.preflight_hook = Some(Arc::new(move || {
+            let n = hook_calls_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }
+        }));
+    });
+
+    let runner = Arc::new(NativeRunner::with_host(
+        &root.join("state"),
+        test_config(&root, script.clone(), source.clone()),
+        host.clone(),
+    ));
+
+    // Launch Order A and pause it inside preflight (after enter_preflight, before claim_slot).
+    let runner_a = Arc::clone(&runner);
+    let handle_a = thread::spawn(move || {
+        let req = sample_macos_wire_assignment("mac-pf-1", "runner-pf-1", "jit-pf-1", 10, 5);
+        let mut p = serde_json::to_value(&req).unwrap();
+        runner_a.execute_order_action("ord.pf.1", uuid::Uuid::new_v4(), &mut p)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Order A entered preflight");
+
+    // While Order A is still in preflight, duplicate order_id AND duplicate run_id fail closed
+    // immediately BEFORE running preflight_hook and emit zero cleanup evidence.
+    let dup_order = sample_macos_wire_assignment("mac-pf-other", "runner-dup", "jit-dup", 10, 5);
+    let mut p_dup_ord = serde_json::to_value(&dup_order).unwrap();
+    let res_dup_ord = runner.execute_order_action("ord.pf.1", uuid::Uuid::new_v4(), &mut p_dup_ord);
+    assert_eq!(
+        res_dup_ord.error_code.as_deref(),
+        Some("ci.scaleset_duplicate_order")
+    );
+    assert!(res_dup_ord.output.is_null());
+
+    let dup_run = sample_macos_wire_assignment("mac-pf-1", "runner-dup2", "jit-dup2", 10, 5);
+    let mut p_dup_run = serde_json::to_value(&dup_run).unwrap();
+    let res_dup_run = runner.execute_order_action("ord.pf.2", uuid::Uuid::new_v4(), &mut p_dup_run);
+    assert_eq!(
+        res_dup_run.error_code.as_deref(),
+        Some("ci.scaleset_replay_refused")
+    );
+    assert!(res_dup_run.output.is_null());
+    assert_eq!(
+        hook_calls.load(Ordering::SeqCst),
+        1,
+        "duplicates must be rejected before preflight runs"
+    );
+
+    // Release Order A and confirm it succeeds.
+    release_tx.send(()).unwrap();
+    let res_a = handle_a.join().unwrap();
+    assert!(res_a.ok, "Order A must succeed: {res_a:?}");
+
+    // Post-completion replays by order_id or run_id are rejected BEFORE preflight.
+    let mut p_rep_ord = serde_json::to_value(&dup_order).unwrap();
+    let res_rep_ord = runner.execute_order_action("ord.pf.1", uuid::Uuid::new_v4(), &mut p_rep_ord);
+    assert_eq!(
+        res_rep_ord.error_code.as_deref(),
+        Some("ci.scaleset_replay_refused")
+    );
+    assert!(res_rep_ord.output.is_null());
+
+    let mut p_rep_run = serde_json::to_value(&dup_run).unwrap();
+    let res_rep_run = runner.execute_order_action("ord.pf.3", uuid::Uuid::new_v4(), &mut p_rep_run);
+    assert_eq!(
+        res_rep_run.error_code.as_deref(),
+        Some("ci.scaleset_replay_refused")
+    );
+    assert!(res_rep_run.output.is_null());
+    assert_eq!(
+        hook_calls.load(Ordering::SeqCst),
+        1,
+        "durable replay exclusion must refuse before preflight runs"
+    );
+
+    // Pre-signaled external cancel flag aborts immediately before preflight with NotCreated.
+    let pre_cancel = Arc::new(AtomicBool::new(true));
+    let cancel_req =
+        sample_macos_wire_assignment("mac-pf-cancel-0", "runner-pf-c0", "jit-c0", 10, 5);
+    let mut p_c0 = serde_json::to_value(&cancel_req).unwrap();
+    let res_c0 = runner.execute_order_action_with_cancel(
+        "ord.pf.cancel.0",
+        uuid::Uuid::new_v4(),
+        &mut p_c0,
+        Some(pre_cancel),
+    );
+    assert_eq!(res_c0.error_code.as_deref(), Some("operation.cancelled"));
+    let ev0: CleanupAttestation = serde_json::from_value(res_c0.output).unwrap();
+    assert_eq!(
+        ev0,
+        CleanupAttestation::MacosNative(MacosCleanupEvidence {
+            run_id: "mac-pf-cancel-0".into(),
+            runner_name: "runner-pf-c0".into(),
+            cleanup_verified: true,
+            disposition: CleanupDisposition::NotCreated,
+        })
+    );
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+
+    // Cancellation signaled mid-preflight via `signal_active_order` aborts with NotCreated and never spawns.
+    let (pf2_in_tx, pf2_in_rx) = mpsc::channel::<()>();
+    let (pf2_go_tx, pf2_go_rx) = mpsc::channel::<()>();
+    let pf2_in_tx = Arc::new(Mutex::new(Some(pf2_in_tx)));
+    let pf2_go_rx = Arc::new(Mutex::new(pf2_go_rx));
+    host.mutate(|s| {
+        s.preflight_hook = Some(Arc::new(move || {
+            if let Some(tx) = pf2_in_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = pf2_go_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }));
+    });
+    let runner_b = Arc::clone(&runner);
+    let handle_b = thread::spawn(move || {
+        let req = sample_macos_wire_assignment("mac-pf-cancel-1", "runner-pf-c1", "jit-c1", 10, 5);
+        let mut p = serde_json::to_value(&req).unwrap();
+        runner_b.execute_order_action_with_cancel(
+            "ord.pf.cancel.1",
+            uuid::Uuid::new_v4(),
+            &mut p,
+            Some(Arc::new(AtomicBool::new(false))),
+        )
+    });
+    pf2_in_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Order B entered preflight");
+    assert!(
+        runner.signal_active_order("ord.pf.cancel.1"),
+        "preflight order must be wakeable via signal_active_order"
+    );
+    pf2_go_tx.send(()).unwrap();
+    let res_b = handle_b.join().unwrap();
+    assert_eq!(res_b.error_code.as_deref(), Some("operation.cancelled"));
+    let ev1: CleanupAttestation = serde_json::from_value(res_b.output).unwrap();
+    assert_eq!(
+        ev1,
+        CleanupAttestation::MacosNative(MacosCleanupEvidence {
+            run_id: "mac-pf-cancel-1".into(),
+            runner_name: "runner-pf-c1".into(),
+            cleanup_verified: true,
+            disposition: CleanupDisposition::NotCreated,
+        })
+    );
+    assert_eq!(runner.status().free_count(), 2);
+}
+
+#[tokio::test]
+async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap_and_isolated_cancel()
+ {
+    use async_nats::jetstream::AckKind;
+    use orbit_proto::jetstream::Acknowledge;
+    use orbit_proto::jetstream::testing::{Recorder, Sent};
+    use orbit_proto::seal::SealKey;
+    use orbit_proto::{ActionError, ActionRequest, ActionResult, Order, Receipt, action};
+
+    use crate::journal::Journal;
+    use crate::orders::{ClaimBusy, OrderConsumer, OrderDelivery, OrderHandler, ReceiptSink};
+
+    struct MemDelivery {
+        payload: Vec<u8>,
+        acks: Recorder,
+    }
+    impl MemDelivery {
+        fn new(order: &Order) -> (Self, Recorder) {
+            let acks = Recorder::default();
+            (
+                Self {
+                    payload: serde_json::to_vec(order).unwrap(),
+                    acks: acks.clone(),
+                },
+                acks,
+            )
+        }
+    }
+    impl Acknowledge for MemDelivery {
+        async fn acknowledge(&self, kind: AckKind) -> Result<(), async_nats::Error> {
+            self.acks.acknowledge(kind).await
+        }
+        async fn acknowledge_confirmed(&self) -> Result<(), async_nats::Error> {
+            self.acks.acknowledge_confirmed().await
+        }
+    }
+    impl OrderDelivery for MemDelivery {
+        fn payload(&self) -> &[u8] {
+            &self.payload
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MemReceipts(Arc<Mutex<Vec<Receipt>>>);
+    impl MemReceipts {
+        fn take_for(&self, order_id: &str) -> Receipt {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.order == order_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing receipt for {order_id}"))
+        }
+    }
+    impl ReceiptSink for MemReceipts {
+        async fn publish_receipt(&self, receipt: &Receipt, _fresh: bool) -> bool {
+            self.0.lock().unwrap().push(receipt.clone());
+            true
+        }
+    }
+
+    struct InFlightClaim {
+        map: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
+        order: String,
+        cancel: Arc<AtomicBool>,
+    }
+    impl Drop for InFlightClaim {
+        fn drop(&mut self) {
+            self.map.lock().unwrap().remove(&self.order);
+        }
+    }
+
+    struct MacDispatchAdapter {
+        runner: Arc<NativeRunner<OfflineUnixHost>>,
+        in_flight: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
+    }
+    impl MacDispatchAdapter {
+        fn signal_cancel(&self, order_id: &str) -> bool {
+            if let Some(flag) = self.in_flight.lock().unwrap().get(order_id) {
+                flag.store(true, Ordering::Release);
+            }
+            self.runner.signal_active_order(order_id)
+        }
+    }
+    impl OrderHandler for MacDispatchAdapter {
+        type Claim = InFlightClaim;
+        type After = ();
+
+        fn claim(&self, order_id: &str) -> Result<Self::Claim, ClaimBusy> {
+            let mut map = self.in_flight.lock().unwrap();
+            if map.contains_key(order_id) {
+                return Err(ClaimBusy::Running);
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            map.insert(order_id.to_owned(), Arc::clone(&cancel));
+            Ok(InFlightClaim {
+                map: Arc::clone(&self.in_flight),
+                order: order_id.to_owned(),
+                cancel,
+            })
+        }
+
+        async fn execute<D: OrderDelivery>(
+            &self,
+            _delivery: &D,
+            claim: &Self::Claim,
+            resuming: bool,
+            _expires_at: chrono::DateTime<Utc>,
+            mut request: ActionRequest,
+            _ack_wait: Duration,
+        ) -> (ActionResult, Option<Self::After>) {
+            if resuming && request.kind == action::CI_SCALESET_RUN {
+                orbit_proto::seal::zeroize_value(&mut request.params);
+                return (
+                    ActionResult::failure(
+                        request.id,
+                        ActionError::coded(
+                            "ci.scaleset_interrupted",
+                            "the agent stopped while the ci.scaleset_run ran",
+                        ),
+                    ),
+                    None,
+                );
+            }
+            let runner = Arc::clone(&self.runner);
+            let order_id = claim.order.clone();
+            let cancel_flag = Arc::clone(&claim.cancel);
+            let res = tokio::task::spawn_blocking(move || {
+                runner.execute_order_action_with_cancel(
+                    &order_id,
+                    request.id,
+                    &mut request.params,
+                    Some(cancel_flag),
+                )
+            })
+            .await
+            .unwrap();
+            (res, None)
+        }
+
+        async fn on_settled(
+            &self,
+            _order: &Order,
+            _result: &ActionResult,
+            _fresh: bool,
+            _acked: bool,
+            _after: Option<Self::After>,
+        ) {
+        }
+    }
+
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let marker_dir = root.join("markers");
+    let release_gate = root.join("release.gate");
+    fs::create_dir_all(&marker_dir).unwrap();
+
+    let script = write_script(&root, "bootstrap.sh", MACOS_BOOTSTRAP_CONTRACT);
+    let source = create_pinned_runner_source(
+        &root,
+        &format!(
+            "#!/bin/sh\nset -eu\necho \"started $ORBIT_CI_RUN_ID\" > \"{}/$ORBIT_CI_RUN_ID.started\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\necho \"ran $ORBIT_CI_RUN_ID $ACTIONS_RUNNER_INPUT_JITCONFIG\"\n",
+            marker_dir.display(),
+            release_gate.display()
+        ),
+    );
+
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    host.mutate(|s| {
+        // Exercise active personal desktop (Nick UID 501) through the full sealed pipeline.
+        s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        s.profile.runner_session = RunnerSessionState::Headless;
+    });
+    let runner = Arc::new(NativeRunner::with_host(
+        &root.join("state"),
+        test_config(&root, script, source),
+        host,
+    ));
+    let journal_dir = root.join("journal");
+    let journal = Journal::open(&journal_dir).unwrap();
+    let key = Arc::new(SealKey::generate());
+    let wrong_key = SealKey::generate();
+    let receipts = MemReceipts::default();
+    let consumer = Arc::new(OrderConsumer {
+        node: ALLOWED_NATIVE_NODE.into(),
+        journal: journal.clone(),
+        seal: Arc::clone(&key),
+        receipts: receipts.clone(),
+        handler: MacDispatchAdapter {
+            runner: Arc::clone(&runner),
+            in_flight: Arc::default(),
+        },
+    });
+
+    let seal_job = |order_id: &str,
+                    run_id: &str,
+                    runner_name: &str,
+                    jit: &str,
+                    expires_at: chrono::DateTime<Utc>,
+                    pub_key: &str| {
+        let assign = sample_macos_wire_assignment(run_id, runner_name, jit, 30, 10);
+        let params = serde_json::to_value(&assign).unwrap();
+        Order::sealed(
+            order_id.into(),
+            action::CI_SCALESET_RUN.into(),
+            ALLOWED_NATIVE_NODE,
+            &params,
+            expires_at,
+            pub_key,
+        )
+        .unwrap()
+    };
+
+    let future = Utc::now() + chrono::TimeDelta::minutes(5);
+    let past = Utc::now() - chrono::TimeDelta::minutes(1);
+
+    // 1. Authentication: order sealed to wrong key is refused without running.
+    let bad_key_order = seal_job(
+        "op.pipe.badkey",
+        "mac-pipe-badkey",
+        "runner-badkey",
+        "JIT_CANARY_BADKEY_9911",
+        future,
+        &wrong_key.public(),
+    );
+    let (d_bad, a_bad) = MemDelivery::new(&bad_key_order);
+    consumer.handle(d_bad, Duration::from_secs(30)).await;
+    assert_eq!(a_bad.sent(), [Sent::DoubleAck]);
+    assert!(!receipts.take_for("op.pipe.badkey").result.ok);
+
+    // 2. Expiry: expired order is refused before opening.
+    let expired_order = seal_job(
+        "op.pipe.expired",
+        "mac-pipe-expired",
+        "runner-expired",
+        "JIT_CANARY_EXPIRED_9922",
+        past,
+        &key.public(),
+    );
+    let (d_exp, a_exp) = MemDelivery::new(&expired_order);
+    consumer.handle(d_exp, Duration::from_secs(30)).await;
+    assert_eq!(a_exp.sent(), [Sent::DoubleAck]);
+    let exp_receipt = receipts.take_for("op.pipe.expired");
+    assert!(!exp_receipt.result.ok);
+    assert!(
+        exp_receipt
+            .result
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("expired")
+    );
+
+    // 3. At-most-once journal: interrupted order fails ci.scaleset_interrupted and never replays.
+    journal
+        .start("op.pipe.interrupted", action::CI_SCALESET_RUN)
+        .unwrap();
+    let int_order = seal_job(
+        "op.pipe.interrupted",
+        "mac-pipe-int",
+        "runner-int",
+        "JIT_CANARY_INT_9933",
+        future,
+        &key.public(),
+    );
+    let (d_int, a_int) = MemDelivery::new(&int_order);
+    consumer.handle(d_int, Duration::from_secs(30)).await;
+    assert_eq!(a_int.sent(), [Sent::DoubleAck]);
+    assert_eq!(
+        receipts
+            .take_for("op.pipe.interrupted")
+            .result
+            .error_code
+            .as_deref(),
+        Some("ci.scaleset_interrupted")
+    );
+
+    // 4. Two concurrent sealed jobs overlap; third gets ci.slots_exhausted (waits upstream);
+    //    cancelling Job 1 leaves Job 2 unaffected.
+    let canary_1 = "JIT_CANARY_PIPE_JOB1_774411";
+    let canary_2 = "JIT_CANARY_PIPE_JOB2_885522";
+    let canary_3 = "JIT_CANARY_PIPE_JOB3_996633";
+    let order_1 = seal_job(
+        "op.pipe.1",
+        "mac-pipe-1",
+        "orbit-ci-nick-1",
+        canary_1,
+        future,
+        &key.public(),
+    );
+    let order_2 = seal_job(
+        "op.pipe.2",
+        "mac-pipe-2",
+        "orbit-ci-nick-2",
+        canary_2,
+        future,
+        &key.public(),
+    );
+    let order_3 = seal_job(
+        "op.pipe.3",
+        "mac-pipe-3",
+        "orbit-ci-nick-3",
+        canary_3,
+        future,
+        &key.public(),
+    );
+
+    let c1 = Arc::clone(&consumer);
+    let (d1, a1) = MemDelivery::new(&order_1);
+    let task_1 = tokio::spawn(async move { c1.handle(d1, Duration::from_secs(30)).await });
+
+    let c2 = Arc::clone(&consumer);
+    let (d2, a2) = MemDelivery::new(&order_2);
+    let task_2 = tokio::spawn(async move { c2.handle(d2, Duration::from_secs(30)).await });
+
+    // Wait for BOTH concurrent jobs to actually be running simultaneously on the two host slots.
+    let m1 = marker_dir.join("mac-pipe-1.started");
+    let m2 = marker_dir.join("mac-pipe-2.started");
+    tokio::task::spawn_blocking(move || {
+        wait_for_file(&m1, Duration::from_secs(5));
+        wait_for_file(&m2, Duration::from_secs(5));
+    })
+    .await
+    .unwrap();
+    assert_eq!(runner.status().active_count(), 2);
+
+    // Third concurrent sealed order fails immediately with ci.slots_exhausted + NotCreated.
+    let (d3, a3) = MemDelivery::new(&order_3);
+    consumer.handle(d3, Duration::from_secs(30)).await;
+    assert_eq!(a3.sent(), [Sent::DoubleAck]);
+    let r3 = receipts.take_for("op.pipe.3");
+    assert!(!r3.result.ok);
+    assert_eq!(r3.result.error_code.as_deref(), Some("ci.slots_exhausted"));
+    let ev3: CleanupAttestation = serde_json::from_value(r3.result.output.clone()).unwrap();
+    assert_eq!(
+        ev3,
+        CleanupAttestation::MacosNative(MacosCleanupEvidence {
+            run_id: "mac-pipe-3".into(),
+            runner_name: "orbit-ci-nick-3".into(),
+            cleanup_verified: true,
+            disposition: CleanupDisposition::NotCreated,
+        })
+    );
+
+    // Selectively cancel Job 1 while Job 2 keeps running.
+    assert!(consumer.handler.signal_cancel("op.pipe.1"));
+    task_1.await.unwrap();
+    assert_eq!(a1.sent(), [Sent::DoubleAck]);
+    let r1 = receipts.take_for("op.pipe.1");
+    assert!(!r1.result.ok);
+    assert_eq!(r1.result.error_code.as_deref(), Some("operation.cancelled"));
+    let ev1: CleanupAttestation = serde_json::from_value(r1.result.output.clone()).unwrap();
+    assert_eq!(
+        ev1,
+        CleanupAttestation::MacosNative(MacosCleanupEvidence {
+            run_id: "mac-pipe-1".into(),
+            runner_name: "orbit-ci-nick-1".into(),
+            cleanup_verified: true,
+            disposition: CleanupDisposition::RemovedAndAbsent,
+        })
+    );
+    assert_eq!(
+        runner.status().active_count(),
+        1,
+        "Job 2 must remain active after Job 1 is cancelled"
+    );
+
+    // Release Job 2 and verify clean completion, redaction, and zero secret residue in journal.
+    fs::write(&release_gate, b"go\n").unwrap();
+    task_2.await.unwrap();
+    assert_eq!(a2.sent(), [Sent::DoubleAck]);
+    let r2 = receipts.take_for("op.pipe.2");
+    assert!(r2.result.ok, "Job 2 must complete cleanly: {r2:?}");
+    let RunOutcome::MacosNative(res2) =
+        serde_json::from_value::<RunOutcome>(r2.result.output.clone()).unwrap()
+    else {
+        panic!("expected MacosNative outcome");
+    };
+    assert_eq!(res2.exit_code, 0);
+    assert!(res2.cleanup_verified);
+    assert!(
+        !res2.output_tail.contains(canary_2),
+        "JIT canary leaked into receipt output_tail"
+    );
+    assert_eq!(runner.status().free_count(), 2);
+
+    // Verify zero JIT canary residue anywhere in journal files or receipts.
+    let all_receipts = serde_json::to_string(&*receipts.0.lock().unwrap()).unwrap();
+    for canary in [canary_1, canary_2, canary_3] {
+        assert!(!all_receipts.contains(canary));
+    }
+    for entry in fs::read_dir(&journal_dir).unwrap() {
+        let content = fs::read_to_string(entry.unwrap().path()).unwrap();
+        for canary in [canary_1, canary_2, canary_3] {
+            assert!(!content.contains(canary));
+        }
     }
 }

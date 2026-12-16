@@ -325,7 +325,9 @@ pub enum ScalesetError {
     Disabled,
     /// Host is not explicitly marked trusted for native execution.
     UntrustedHost,
-    /// Production macOS Runner 2.339.0 bootstrap is not verified/supported yet (fail-closed).
+    /// Host node name is not explicitly permitted for native macOS execution (`nick` only).
+    UntrustedNode(String),
+    /// Production macOS Runner 2.339.0 bootstrap or pinned runner bundle integrity check failed.
     UnsupportedProductionBootstrap(String),
     /// Canonical host-wide exclusive lock is already held by another controller instance or cannot
     /// be acquired safely.
@@ -391,7 +393,7 @@ impl ScalesetError {
         match self {
             Self::InvalidInput(_) => "ci.scaleset_input_invalid",
             Self::Disabled => "ci.macos_native_disabled",
-            Self::UntrustedHost => "ci.macos_untrusted_host",
+            Self::UntrustedHost | Self::UntrustedNode(_) => "ci.macos_untrusted_host",
             Self::UnsupportedProductionBootstrap(_) => "ci.macos_bootstrap_unsupported",
             Self::HostLockContended(_) => "ci.scaleset_lock_held",
             Self::RecoveryRefused(_) => "ci.scaleset_recovery_refused",
@@ -481,6 +483,7 @@ impl ScalesetError {
             Self::InvalidInput(_)
             | Self::Disabled
             | Self::UntrustedHost
+            | Self::UntrustedNode(_)
             | Self::UnsupportedProductionBootstrap(_)
             | Self::HostLockContended(_)
             | Self::RecoveryRefused(_)
@@ -560,6 +563,12 @@ impl fmt::Display for ScalesetError {
             Self::Disabled => f.write_str("native macOS CI Scale Set runner is disabled"),
             Self::UntrustedHost => {
                 f.write_str("native macOS CI Scale Set runner requires a trusted host")
+            }
+            Self::UntrustedNode(detail) => {
+                write!(
+                    f,
+                    "native macOS CI Scale Set runner node policy refused: {detail}"
+                )
             }
             Self::UnsupportedProductionBootstrap(detail) => {
                 write!(

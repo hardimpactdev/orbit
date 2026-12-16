@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+umask 077
+runner_dir="${ORBIT_CI_RUNNER_DIR:?missing ORBIT_CI_RUNNER_DIR}"
+runner_exec="${ORBIT_CI_RUNNER_EXEC:?missing ORBIT_CI_RUNNER_EXEC}"
+case "$runner_dir" in
+    /*) ;;
+    *)
+        echo "orbit-ci-macos-bootstrap: ORBIT_CI_RUNNER_DIR must be absolute" >&2
+        exit 66
+        ;;
+esac
+case "$runner_exec" in
+    "$runner_dir"/*) ;;
+    *)
+        echo "orbit-ci-macos-bootstrap: runner executable outside staged runner dir" >&2
+        exit 66
+        ;;
+esac
+if [ ! -f "$runner_exec" ] || [ ! -x "$runner_exec" ]; then
+    echo "orbit-ci-macos-bootstrap: staged runner executable missing or not executable" >&2
+    exit 65
+fi
+IFS= read -r jit_config || [ -n "${jit_config:-}" ]
+if [ -z "${jit_config:-}" ]; then
+    echo "orbit-ci-macos-bootstrap: missing jit config" >&2
+    exit 64
+fi
+export ACTIONS_RUNNER_INPUT_JITCONFIG="$jit_config"
+unset jit_config
+cd "$runner_dir"
+exec "$runner_exec" </dev/null

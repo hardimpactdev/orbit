@@ -602,6 +602,7 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                     subject_prefix: Some(subject_prefix),
                     primary_user: Some(account.name),
                     auto_maintain: saved.auto_maintain,
+                    ci_scaleset: saved.ci_scaleset.clone(),
                 };
                 config::write_nats_seed(&state.state_dir, nats_seed)?;
                 config::save(&state.state_dir, &updated)?;
