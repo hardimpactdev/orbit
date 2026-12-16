@@ -1,7 +1,7 @@
 import { decode, esc } from './renderer.ts';
 import { parseFlowchart } from './flowchart-parser.ts';
 import { layoutFlowchart } from './flowchart-layout.ts';
-import { renderInlineIconBadge, renderNodeShape, toneVar } from './flowchart-shapes.ts';
+import { renderNodeShape, renderOrbitIconChip, toneVar } from './flowchart-shapes.ts';
 import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, FormattedLine, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
 
 let patternCounter = 0;
@@ -31,22 +31,22 @@ function renderFormattedLine(spans: FormattedLine, baseBold: boolean): string {
 }
 
 function renderNodeText(ln: LayoutNode): string {
-  const { x, y, width: w, height: h, lines, formattedLines, node, decisionKind, textBox, tone } = ln;
-  const hasInlineIcon = Boolean(node.media?.inlineIcon);
-  if (lines.length === 0 && !hasInlineIcon) return '';
+  const { x, y, width: w, height: h, lines, formattedLines, node, decisionKind, textBox } = ln;
+  const inlineIcon = node.shape === 'icon' && node.media?.icon ? undefined : node.media?.inlineIcon;
+  if (lines.length === 0 && !inlineIcon) return '';
   const lineH = 17.5;
   const textCy = textBox ? textBox.y + textBox.height / 2 : y + h / 2;
 
-  if (lines.length === 0 && hasInlineIcon) {
+  if (lines.length === 0 && inlineIcon) {
     const iconX = textBox ? textBox.x + textBox.width / 2 : x + w / 2;
-    return renderInlineIconBadge(iconX, textCy, tone);
+    return renderOrbitIconChip(inlineIcon, iconX, textCy);
   }
 
   let iconSvg = '';
   let textX = textBox ? textBox.x + textBox.width / 2 : x + w / 2;
-  if (hasInlineIcon && textBox) {
-    iconSvg = renderInlineIconBadge(textBox.x + 8, textCy, tone);
-    textX = textBox.x + 20 + (textBox.width - 20) / 2;
+  if (inlineIcon && textBox) {
+    iconSvg = renderOrbitIconChip(inlineIcon, textBox.x + 14, textCy);
+    textX = textBox.x + 36 + (textBox.width - 36) / 2;
   }
 
   const totalH = lines.length * lineH;

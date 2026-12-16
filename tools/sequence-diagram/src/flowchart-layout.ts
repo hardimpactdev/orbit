@@ -470,9 +470,10 @@ function computeNodeGeometry(
 
   const styled = wrapStyledText(node.label, node.isMarkdown, maxTextW, 13, baseBold, autoWrap);
   const { lines, formattedLines } = styled;
-  const inlineIconExtra = node.media?.inlineIcon ? (lines.length > 0 ? 20 : 18) : 0;
+  const inlineIcon = node.shape === 'icon' && node.media?.icon ? undefined : node.media?.inlineIcon;
+  const inlineIconExtra = inlineIcon ? (lines.length > 0 ? 36 : 28) : 0;
   const textW = lines.length > 0 ? Math.max(styled.textWidth + inlineIconExtra, 16) : inlineIconExtra;
-  const textH = lines.length > 0 ? lines.length * NODE_LINE_H : inlineIconExtra > 0 ? 18 : 0;
+  const textH = lines.length > 0 ? Math.max(lines.length * NODE_LINE_H, inlineIcon ? 28 : 0) : inlineIcon ? 28 : 0;
 
   // 1. Decision shapes
   if (isDecision && decisionStyle === 'diamond') {
@@ -490,19 +491,25 @@ function computeNodeGeometry(
     return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 8, textW, textH), decisionKind };
   }
 
-  // 2. Stand-in media shapes (icon & img)
-  if (node.shape === 'icon') {
-    const iconH = node.media?.height ?? 48;
-    const form = node.media?.form ?? 'none';
-    const boxSize = form === 'none' ? iconH : iconH + 16;
+  // 2. Media shapes (Orbit icon chip & framed image placeholder)
+  // Unmapped icon nodes have no icon and fall through to standard rectangular label-only sizing.
+  if (node.shape === 'icon' && node.media?.icon) {
+    const chipSize = 28;
     const padX = 16;
     const padY = 10;
-    const gap = lines.length > 0 ? 8 : 0;
-    const w = Math.max(boxSize + padX * 2, Math.ceil(textW + padX * 2), 76);
-    const h = Math.ceil(padY * 2 + boxSize + gap + textH);
-    const pos = node.media?.pos ?? 'b';
-    const textCy = pos === 't' ? padY + textH / 2 : padY + boxSize + gap + textH / 2;
-    return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, textCy, textW, textH), decisionKind };
+    const gap = lines.length > 0 ? 6 : 0;
+    const w = lines.length > 0 ? Math.max(84, Math.ceil(textW + padX * 2)) : 48;
+    const h = lines.length > 0 ? Math.ceil(padY * 2 + chipSize + gap + textH) : 48;
+    const pos = node.media.pos ?? 'b';
+    const textCy = pos === 't' ? padY + textH / 2 : padY + chipSize + gap + textH / 2;
+    return {
+      width: w,
+      height: h,
+      lines,
+      formattedLines,
+      textRelBox: lines.length > 0 ? makeCenteredTextRel(w / 2, textCy, textW, textH) : null,
+      decisionKind,
+    };
   }
 
   if (node.shape === 'img') {

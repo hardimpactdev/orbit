@@ -1,3 +1,7 @@
+import type { ICON_NAMES } from './icons.ts';
+
+export type OrbitIconName = (typeof ICON_NAMES)[number];
+
 export type FlowchartDirection = 'TD' | 'TB' | 'BT' | 'LR' | 'RL';
 
 export type NodeShape =
@@ -58,7 +62,7 @@ export type NodeShape =
   | 'tag-doc'
   | 'tag-rect'
   | 'text'
-  // Held-for-decision stand-in shapes
+  // Media shapes (Orbit icon or framed image placeholder)
   | 'icon'
   | 'img';
 
@@ -66,12 +70,13 @@ export type IconForm = 'square' | 'circle' | 'rounded' | 'none';
 export type MediaLabelPos = 't' | 'b';
 
 export interface NodeMediaSpec {
+  icon?: OrbitIconName | undefined;
   form?: IconForm | undefined;
   pos?: MediaLabelPos | undefined;
   width?: number | undefined;
   height?: number | undefined;
   constraint?: 'on' | 'off' | undefined;
-  inlineIcon?: boolean | undefined;
+  inlineIcon?: OrbitIconName | undefined;
 }
 
 export interface TextSpan {

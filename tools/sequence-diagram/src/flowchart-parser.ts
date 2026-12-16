@@ -1,4 +1,4 @@
-import type { ClassDefStyle, EdgeHead, EdgeLineStyle, EdgeRoutingStyle, FlowchartConfig, FlowchartDirection, FlowchartLimits, FlowEdge, FlowNode, FlowSubgraph, IconForm, MediaLabelPos, NodeMediaSpec, NodeShape, OrbitTone, ParsedFlowchart } from './flowchart-types.ts';
+import type { ClassDefStyle, EdgeHead, EdgeLineStyle, EdgeRoutingStyle, FlowchartConfig, FlowchartDirection, FlowchartLimits, FlowEdge, FlowNode, FlowSubgraph, IconForm, MediaLabelPos, NodeMediaSpec, NodeShape, OrbitIconName, OrbitTone, ParsedFlowchart } from './flowchart-types.ts';
 
 export const DEFAULT_FLOWCHART_LIMITS: Readonly<FlowchartLimits> = Object.freeze({
   maxBytes: 512 * 1024,
@@ -437,12 +437,63 @@ export function resolveClassDefTone(name: string, props: Record<string, string>)
   return null;
 }
 
-const FA_TOKEN_RE = /\b(?:fa|fab|fas|far|fal|fad|fak):fa-[A-Za-z0-9_-]+\b/gi;
+const FA_TOKEN_RE = /\b(?:fa|fab|fas|far|fal|fad|fak):fa-([A-Za-z0-9_-]+)\b/gi;
+
+// Explicit map from requested icon names (after stripping any pack: and fa- prefix) to Orbit's ten icons.
+export const ORBIT_ICON_MAP: Readonly<Record<string, OrbitIconName>> = {
+  terminal: 'terminal',
+  console: 'terminal',
+  shell: 'terminal',
+  cli: 'terminal',
+  desktop: 'desktop',
+  laptop: 'desktop',
+  computer: 'desktop',
+  monitor: 'desktop',
+  mobile: 'mobile',
+  phone: 'mobile',
+  smartphone: 'mobile',
+  browser: 'browser',
+  globe: 'browser',
+  window: 'browser',
+  web: 'browser',
+  gateway: 'gateway',
+  network: 'gateway',
+  route: 'gateway',
+  door: 'gateway',
+  shield: 'gateway',
+  router: 'gateway',
+  workflow: 'workflow',
+  sitemap: 'workflow',
+  diagram: 'workflow',
+  project: 'workflow',
+  pipeline: 'workflow',
+  server: 'server',
+  host: 'server',
+  machine: 'server',
+  database: 'database',
+  db: 'database',
+  storage: 'database',
+  cloud: 'cloud',
+  lsp: 'lsp',
+  code: 'lsp',
+  ide: 'lsp',
+  editor: 'lsp',
+  'file-code': 'lsp',
+};
+
+export function resolveOrbitIcon(raw: string): OrbitIconName | null {
+  let key = raw.trim().toLowerCase();
+  if (!key) return null;
+  const colon = key.indexOf(':');
+  if (colon >= 0) key = key.slice(colon + 1);
+  if (key.startsWith('fa-')) key = key.slice(3);
+  return Object.hasOwn(ORBIT_ICON_MAP, key) ? ORBIT_ICON_MAP[key]! : null;
+}
 
 interface NormalizedLabel {
   text: string;
   isMarkdown: boolean;
-  inlineIcon: boolean;
+  inlineIcon: OrbitIconName | undefined;
 }
 
 function normalizeLabelInfo(raw: string, alreadyUnquoted = false): NormalizedLabel {
@@ -462,9 +513,15 @@ function normalizeLabelInfo(raw: string, alreadyUnquoted = false): NormalizedLab
     isMarkdown = true;
   }
 
-  let inlineIcon = false;
-  if (FA_TOKEN_RE.test(s)) {
-    inlineIcon = true;
+  let inlineIcon: OrbitIconName | undefined;
+  let hasFaToken = false;
+  for (const m of s.matchAll(FA_TOKEN_RE)) {
+    hasFaToken = true;
+    if (!inlineIcon && m[1]) {
+      inlineIcon = resolveOrbitIcon(m[1]) ?? undefined;
+    }
+  }
+  if (hasFaToken) {
     s = s.replace(FA_TOKEN_RE, '').replace(/[ \t]{2,}/g, ' ');
   }
 
@@ -474,8 +531,8 @@ function normalizeLabelInfo(raw: string, alreadyUnquoted = false): NormalizedLab
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/\\n/g, '\n');
 
-  if (isMarkdown) {
-    // Trim leading indentation from multi-line markdown strings while preserving explicit blank lines.
+  if (isMarkdown || hasFaToken) {
+    // Trim leading/trailing whitespace on each line while preserving explicit blank lines.
     s = s
       .split('\n')
       .map((line) => line.trim())
@@ -926,7 +983,7 @@ interface ParsedNodeExpr {
   shape: NodeShape | null;
   label: string | null;
   isMarkdown: boolean;
-  inlineIcon: boolean;
+  inlineIcon: OrbitIconName | undefined;
   hasExplicitLabel: boolean;
   media?: NodeMediaSpec | undefined;
   meta?: ParsedMetaRaw | undefined;
@@ -1134,7 +1191,7 @@ class LineScanner {
     let shape: NodeShape | null = null;
     let label: string | null = null;
     let isMarkdown = false;
-    let inlineIcon = false;
+    let inlineIcon: OrbitIconName | undefined;
     let hasExplicitLabel = false;
     let media: NodeMediaSpec | undefined;
     let meta: ParsedMetaRaw | undefined;
@@ -1159,6 +1216,7 @@ class LineScanner {
       }
       if (e['icon']) {
         shape = 'icon';
+        const resolvedIcon = resolveOrbitIcon(e['icon'].value);
         const formRaw = e['form']?.value.toLowerCase();
         const form: IconForm =
           formRaw === 'square' || formRaw === 'circle' || formRaw === 'rounded' ? formRaw : 'none';
@@ -1166,7 +1224,7 @@ class LineScanner {
         const pos: MediaLabelPos = posRaw === 't' ? 't' : 'b';
         const hNum = e['h'] ? Number(e['h'].value) : 48;
         const height = Number.isFinite(hNum) && hNum > 0 ? Math.max(24, Math.min(160, hNum)) : 48;
-        media = { form, pos, height };
+        media = { ...(resolvedIcon ? { icon: resolvedIcon } : {}), form, pos, height };
       } else if (e['img']) {
         // Security: discard img URL immediately; never retain or emit it anywhere.
         shape = 'img';
@@ -1195,7 +1253,7 @@ class LineScanner {
         inlineIcon = norm.inlineIcon;
         hasExplicitLabel = true;
       } else if (shape !== null) {
-        if (EMPTY_DEFAULT_LABEL_SHAPES.has(shape)) {
+        if (EMPTY_DEFAULT_LABEL_SHAPES.has(shape) && !(shape === 'icon' && !media?.icon)) {
           label = '';
           hasExplicitLabel = false;
         } else {
@@ -1554,17 +1612,27 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     const existing = nodeMap.get(expr.id);
     if (existing) {
       if (expr.shape !== null && expr.label !== null) {
+        const allowEmptyDefault =
+          EMPTY_DEFAULT_LABEL_SHAPES.has(expr.shape) && !(expr.shape === 'icon' && !expr.media?.icon);
         existing.shape = expr.shape;
-        existing.label = expr.hasExplicitLabel || EMPTY_DEFAULT_LABEL_SHAPES.has(expr.shape) ? expr.label : expr.label || expr.id;
+        existing.label = expr.hasExplicitLabel || allowEmptyDefault ? expr.label : expr.label || expr.id;
         existing.isMarkdown = expr.isMarkdown;
         existing.hasExplicitLabel = expr.hasExplicitLabel;
         existing.declared = true;
+        if (!expr.inlineIcon && existing.media?.inlineIcon) {
+          const rest: NodeMediaSpec = { ...existing.media };
+          delete rest.inlineIcon;
+          existing.media = Object.keys(rest).length > 0 ? rest : undefined;
+        }
       }
       if (expr.media) {
-        existing.media = { ...existing.media, ...expr.media };
+        existing.media =
+          expr.shape === 'icon'
+            ? { ...existing.media, ...expr.media, icon: expr.media.icon }
+            : { ...existing.media, ...expr.media };
       }
       if (expr.inlineIcon) {
-        existing.media = { ...existing.media, inlineIcon: true };
+        existing.media = { ...existing.media, inlineIcon: expr.inlineIcon };
       }
       for (const cls of expr.classes) {
         if (!existing.classes.includes(cls)) existing.classes.push(cls);
@@ -1583,14 +1651,18 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     }
 
     const shape: NodeShape = expr.shape ?? 'rect';
+    const allowEmptyDefault =
+      EMPTY_DEFAULT_LABEL_SHAPES.has(shape) && !(shape === 'icon' && !expr.media?.icon);
     const label =
       expr.label !== null
-        ? expr.hasExplicitLabel || EMPTY_DEFAULT_LABEL_SHAPES.has(shape)
+        ? expr.hasExplicitLabel || allowEmptyDefault
           ? expr.label
           : expr.label || expr.id
         : expr.id;
     const media: NodeMediaSpec | undefined =
-      expr.media || expr.inlineIcon ? { ...expr.media, ...(expr.inlineIcon ? { inlineIcon: true } : {}) } : undefined;
+      expr.media || expr.inlineIcon
+        ? { ...expr.media, ...(expr.inlineIcon ? { inlineIcon: expr.inlineIcon } : {}) }
+        : undefined;
 
     const node: FlowNode = {
       id: expr.id,

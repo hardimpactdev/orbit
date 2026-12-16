@@ -1,6 +1,6 @@
 import { renderSequenceDiagramSvg } from './src/index.ts';
 import { renderFlowchartSvg } from './src/flowchart-renderer.ts';
-import { HELD_FOR_DECISION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from './samples.js';
+import { ICONS_IMAGES_ANIMATION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from './samples.js';
 import {
   INSTALL_SEQUENCE_URL,
   renderElementCloseups,
@@ -267,7 +267,7 @@ function renderSampleList(listId, samples) {
 function renderGallery() {
   renderSampleList('gallery-list', SAMPLES);
   renderSampleList('named-shapes-list', NAMED_SHAPES_SAMPLES);
-  renderSampleList('held-decision-list', HELD_FOR_DECISION_SAMPLES);
+  renderSampleList('icons-images-animation-list', ICONS_IMAGES_ANIMATION_SAMPLES);
 }
 
 function renderFamilySection() {

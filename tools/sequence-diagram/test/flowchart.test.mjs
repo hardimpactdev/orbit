@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { NAMED_SHAPE_SHORT_NAMES, parseFlowchart } from '../src/flowchart-parser.ts';
+import { ICON_NAMES, icon } from '../src/icons.ts';
+import { NAMED_SHAPE_SHORT_NAMES, ORBIT_ICON_MAP, parseFlowchart, resolveOrbitIcon } from '../src/flowchart-parser.ts';
 import { layoutFlowchart } from '../src/flowchart-layout.ts';
 import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
-import { HELD_FOR_DECISION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from '../playground/samples.js';
+import { ICONS_IMAGES_ANIMATION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from '../playground/samples.js';
 import {
   CLOSEUP_DEFINITIONS,
   INSTALL_SEQUENCE_URL,
@@ -1174,27 +1175,155 @@ flowchart LR
   assert.ok(renderFlowchartSvg(initSrc).svg.includes('data-routing="curved"'));
 });
 
-test('supports held-for-decision stand-ins safely: icons, zero-URL image placeholders, and static animation/step pills', () => {
-  assert.equal(HELD_FOR_DECISION_SAMPLES.length, 3);
+function extractNodeGroupSvg(svg, nodeId) {
+  const re = new RegExp(`<g class="fc-node" data-node="${nodeId}">([\\s\\S]*?)</g>`);
+  const m = svg.match(re);
+  assert.ok(m, `Expected node group for "${nodeId}" in SVG`);
+  return m[1];
+}
 
-  // 1. Icon shapes + inline fa:fa-* tokens (no external icon fonts/packs)
+function chipCenter(chipMatch) {
+  return [
+    Number((Number(chipMatch[1]) + 14).toFixed(1)),
+    Number((Number(chipMatch[2]) + 14).toFixed(1)),
+  ];
+}
+
+test('applies final rules for icons, images, and animation safely', () => {
+  assert.equal(ICONS_IMAGES_ANIMATION_SAMPLES.length, 4);
+
+  // 1. Explicit Orbit icon mapping table covers all 10 icons and only those 10 icons
+  const mappedTargets = new Set(Object.values(ORBIT_ICON_MAP));
+  for (const target of mappedTargets) {
+    assert.ok(ICON_NAMES.includes(target), `Unexpected mapping target "${target}"`);
+  }
+  for (const name of ICON_NAMES) {
+    assert.ok(mappedTargets.has(name), `Orbit icon "${name}" has no entry in ORBIT_ICON_MAP`);
+    assert.equal(resolveOrbitIcon(name), name);
+    assert.equal(resolveOrbitIcon(`fa:${name}`), name);
+    assert.equal(resolveOrbitIcon(`fas:fa-${name}`), name);
+  }
+  assert.equal(resolveOrbitIcon('fa:user'), null);
+  assert.equal(resolveOrbitIcon('fa:rocket'), null);
+  assert.equal(resolveOrbitIcon('fa:check'), null);
+  assert.equal(resolveOrbitIcon('https://evil.example/icon.svg'), null);
+
+  // 2. Icon shapes (matched vs unmapped) and inline fa:/fab:/fas:/far:/fal:/fad:/fak: tokens
   const iconSrc = `flowchart LR
     U@{ icon: "fa:user", form: "circle", label: "User", pos: "b", h: 44 } --> S@{ icon: "fa:server", form: "square", label: "Server", pos: "t", h: 36 }
     S --> R@{ icon: "fa:box", form: "rounded", label: "Box", pos: "b", h: 40 }
-    R --> N@{ icon: "fa:bolt", label: "Bare", pos: "b", h: 32 }
-    N --> Inline["fa:fa-check Verified"]`;
+    R --> Bare@{ icon: "fa:unicorn" }
+    Bare --> BadUrl@{ icon: "https://evil.example/x.svg", label: "Safe" }
+    BadUrl --> MatchInline["fa:fa-database Primary DB"]
+    MatchInline --> UnmatchInline["fa:fa-check Verified"]
+    UnmatchInline -->|"fas:fa-check edge ok"| AllPrefixes["fab:fa-cloud Cloud Node"]
+    subgraph sg_fa ["far:fa-globe Web Tier"]
+      P1["fas:fa-code Code"] --> P2["fal:fa-phone Call"]
+      P2 --> P3["fad:fa-sitemap Flow"]
+      P3 --> P4["fak:fa-terminal Term"]
+      P4 --> P5["fa:fa-check fa:fa-server Multi"]
+    end`;
   const iconParsed = parseFlowchart(iconSrc);
-  assert.equal(iconParsed.nodes[0].shape, 'icon');
-  assert.equal(iconParsed.nodes[0].media.form, 'circle');
-  assert.equal(iconParsed.nodes[1].media.pos, 't');
-  assert.equal(iconParsed.nodes[4].media.inlineIcon, true);
-  assert.equal(iconParsed.nodes[4].label, 'Verified');
-  const iconOut = renderFlowchartSvg(iconSrc);
-  assert.ok(iconOut.svg.includes('class="fc-placeholder-glyph"'));
-  assert.ok(!/fa:fa-/i.test(iconOut.svg), 'raw fa:fa-* token should be replaced by placeholder glyph');
-  assert.ok(!/fontawesome|@import|https?:/i.test(iconOut.svg), 'no external font or URL should be emitted');
+  const byId = new Map(iconParsed.nodes.map((n) => [n.id, n]));
+  assert.equal(byId.get('U').shape, 'icon');
+  assert.equal(byId.get('U').media.icon, undefined);
+  assert.equal(byId.get('S').media.icon, 'server');
+  assert.equal(byId.get('S').media.pos, 't');
+  assert.equal(byId.get('Bare').label, 'Bare');
+  assert.equal(byId.get('BadUrl').media.icon, undefined);
+  assert.equal(byId.get('MatchInline').media.inlineIcon, 'database');
+  assert.equal(byId.get('MatchInline').label, 'Primary DB');
+  assert.equal(byId.get('UnmatchInline').media, undefined);
+  assert.equal(byId.get('UnmatchInline').label, 'Verified');
+  assert.equal(byId.get('AllPrefixes').media.inlineIcon, 'cloud');
+  assert.equal(byId.get('P1').media.inlineIcon, 'lsp');
+  assert.equal(byId.get('P2').media.inlineIcon, 'mobile');
+  assert.equal(byId.get('P3').media.inlineIcon, 'workflow');
+  assert.equal(byId.get('P4').media.inlineIcon, 'terminal');
+  assert.equal(byId.get('P5').media.inlineIcon, 'server');
+  assert.equal(byId.get('P5').label, 'Multi');
 
-  // 2. Image shapes: framed placeholder at requested w x h, ZERO http/URL/image tag in SVG
+  const iconOut = renderFlowchartSvg(iconSrc);
+  assert.ok(!/class="fc-placeholder-glyph"/.test(iconOut.svg), 'icon nodes must not emit placeholder glyphs');
+  assert.ok(!/\b(?:fa|fab|fas|far|fal|fad|fak):/i.test(iconOut.svg), 'fa: tokens must never appear in output text');
+  assert.ok(!/fontawesome|@import|https?:|evil\.example/i.test(iconOut.svg), 'no external font or URL should be emitted');
+  assert.ok(iconOut.svg.includes('edge ok'));
+  assert.ok(iconOut.svg.includes('Web Tier'));
+
+  // Verify mapped icon node contains chip, exact Orbit icon SVG, and label (pos: "t" places label above chip)
+  const serverGroup = extractNodeGroupSvg(iconOut.svg, 'S');
+  const serverChip = serverGroup.match(/<rect class="chip" x="([0-9.-]+)" y="([0-9.-]+)" width="28" height="28" rx="3"\/>/);
+  assert.ok(serverChip, 'mapped icon node S should render a 28x28 chip');
+  const [sx, sy] = chipCenter(serverChip);
+  const expectedServerIcon = icon('server', sx, sy, '', (s) => s);
+  assert.ok(serverGroup.includes(expectedServerIcon), 'mapped icon node S must contain Orbit server icon path');
+  assert.ok(serverGroup.includes('>Server</text>'));
+  const serverLaid = layoutFlowchart(iconParsed).nodes.find((n) => n.node.id === 'S');
+  assert.ok(Number(serverChip[2]) > serverLaid.textBox.y + serverLaid.textBox.height, 'pos: "t" chip must sit below text');
+
+  // Verify icon-only matched node and inline icons inside non-rect shapes
+  const extraSrc = `flowchart LR
+    Solo@{ icon: "fa:cloud" } --> D{"fa:fa-route Route?"}
+    D --> C(("fa:fa-globe Web"))
+    C --> St(["fa:fa-terminal Run CLI"])`;
+  const extraLaid = layoutFlowchart(parseFlowchart(extraSrc));
+  for (const ln of extraLaid.nodes) {
+    assertTextInsideShape(ln, `extra icon node ${ln.node.id}`);
+  }
+  const extraSvg = renderFlowchartSvg(extraSrc).svg;
+  const soloGroup = extractNodeGroupSvg(extraSvg, 'Solo');
+  assert.ok(soloGroup.includes('class="chip"') && soloGroup.includes('class="glyph"'));
+  assert.ok(!/<text\b/.test(soloGroup), 'icon-only matched node without label should emit no <text>');
+
+  // Verify unmapped icon nodes contain only their label and no icon/chip/placeholder glyph
+  for (const [id, expectedLabel] of [
+    ['U', 'User'],
+    ['R', 'Box'],
+    ['Bare', 'Bare'],
+    ['BadUrl', 'Safe'],
+    ['UnmatchInline', 'Verified'],
+  ]) {
+    const g = extractNodeGroupSvg(iconOut.svg, id);
+    assert.ok(g.includes(`>${expectedLabel}</text>`), `${id} should keep label "${expectedLabel}"`);
+    assert.ok(!/class="chip"|class="glyph|fc-placeholder-glyph|<path\b|<circle\b/.test(g), `${id} must contain only its label with no glyph`);
+  }
+
+  // Verify matched inline icon contains chip, exact Orbit database icon path, and remaining label
+  const inlineGroup = extractNodeGroupSvg(iconOut.svg, 'MatchInline');
+  const inlineChip = inlineGroup.match(/<rect class="chip" x="([0-9.-]+)" y="([0-9.-]+)" width="28" height="28" rx="7"\/>/);
+  assert.ok(inlineChip, 'matched inline fa: token should render a 28x28 chip');
+  const [ix, iy] = chipCenter(inlineChip);
+  const expectedDbIcon = icon('database', ix, iy, '', (s) => s);
+  assert.ok(inlineGroup.includes(expectedDbIcon), 'matched inline fa: token must contain Orbit database icon path');
+  assert.ok(inlineGroup.includes('>Primary DB</text>'));
+
+  // 3. Playground row of all 10 Orbit icons renders each mapped icon on one horizontal row in TD
+  const orbitSample = ICONS_IMAGES_ANIMATION_SAMPLES.find((s) => s.id === 'media-orbit-icons');
+  assert.ok(orbitSample);
+  const orbitLaid = layoutFlowchart(parseFlowchart(orbitSample.source));
+  assert.equal(orbitLaid.nodes.length, 10);
+  const rowY = orbitLaid.nodes[0].y;
+  for (let i = 1; i < orbitLaid.nodes.length; i++) {
+    assert.ok(Math.abs(orbitLaid.nodes[i].y - rowY) < 0.5, 'all 10 Orbit icon nodes should sit on one row');
+    assert.ok(orbitLaid.nodes[i].x > orbitLaid.nodes[i - 1].x, 'row nodes should progress left to right');
+  }
+  const orbitSvg = renderFlowchartSvg(orbitSample.source).svg;
+  const renderedIcons = new Set();
+  for (const ln of orbitLaid.nodes) {
+    const name = ln.node.media?.icon;
+    assert.ok(name && ICON_NAMES.includes(name));
+    renderedIcons.add(name);
+    const g = extractNodeGroupSvg(orbitSvg, ln.node.id);
+    const chip = g.match(/<rect class="chip" x="([0-9.-]+)" y="([0-9.-]+)" width="28" height="28" rx="7"\/>/);
+    assert.ok(chip, `icon row node ${ln.node.id} should render a chip`);
+    const [cx, cy] = chipCenter(chip);
+    const expected = icon(name, cx, cy, '', (s) => s);
+    assert.ok(g.includes(expected), `icon row node ${ln.node.id} must include Orbit "${name}" icon path`);
+    assert.ok(g.includes(`>${name}</text>`));
+  }
+  assert.equal(renderedIcons.size, ICON_NAMES.length);
+
+  // 4. Image shapes: framed placeholder at requested w x h, ZERO http/URL/image tag in SVG
   const imgSrc = `flowchart TD
     Pic1@{ img: "https://evil.example.com/secret.png?token=123", label: "Diagram Preview", w: 120, h: 72, pos: "b", constraint: "on" }
     Pic2@{ img: "http://another.example/pic.jpg", label: "Top Caption", w: 96, h: 54, pos: "t", constraint: "off" }
@@ -1210,7 +1339,7 @@ test('supports held-for-decision stand-ins safely: icons, zero-URL image placeho
   assert.ok(imgOut.svg.includes('Diagram Preview'));
   assert.ok(imgOut.svg.includes('Top Caption'));
 
-  // 3. Animation & step numbers: static edges, no motion, step number shown on edge label pill
+  // 5. Animation & step numbers: static edges, no motion, step number shown on edge label pill
   const animSrc = `---
 config:
   flowchart:
@@ -1241,20 +1370,47 @@ flowchart LR
   assert.ok(animOut.svg.includes('fc-step-num'));
   assert.ok(!/<animate|@keyframes|animation:/i.test(animOut.svg), 'edges must be static with no motion');
 
-  // 4. All Held-for-decision playground samples pass geometric invariants in all 5 directions
-  for (const sample of HELD_FOR_DECISION_SAMPLES) {
+  // 6. All Icons, images and animation playground samples pass geometric invariants in all 5 directions
+  for (const sample of ICONS_IMAGES_ANIMATION_SAMPLES) {
     for (const dir of ALL_DIRECTIONS) {
       const redirected = rewriteHeaderDirection(sample.source, dir);
       const parsed = parseFlowchart(redirected);
       const laid = layoutFlowchart(parsed);
       assertLayoutInvariants(laid, `${sample.id} (${dir})`);
+      const out = renderFlowchartSvg(redirected);
+      assert.ok(!/<animate|@keyframes|animation:/i.test(out.svg), `${sample.id} (${dir}) must contain no motion`);
+      assert.ok(!/\b(?:fa|fab|fas|far|fal|fad|fak):/i.test(out.svg), `${sample.id} (${dir}) must not emit fa: tokens`);
       for (const ln of laid.nodes) {
         assertTextInsideShape(ln, `${sample.id} (${dir}) node ${ln.node.id}`);
+        if (ln.node.shape === 'icon' && ln.node.media?.icon && ln.textBox) {
+          const g = extractNodeGroupSvg(out.svg, ln.node.id);
+          const chip = g.match(/<rect class="chip" x="([0-9.-]+)" y="([0-9.-]+)" width="28" height="28"/);
+          assert.ok(chip, `${sample.id} (${dir}) node ${ln.node.id} missing chip`);
+          const chipRect = { x: Number(chip[1]), y: Number(chip[2]), width: 28, height: 28 };
+          assert.ok(
+            chipRect.x >= ln.x - 0.1 &&
+              chipRect.x + chipRect.width <= ln.x + ln.width + 0.1 &&
+              chipRect.y >= ln.y - 0.1 &&
+              chipRect.y + chipRect.height <= ln.y + ln.height + 0.1,
+            `${sample.id} (${dir}) node ${ln.node.id}: chip outside node bounds`
+          );
+          assert.ok(!rectsOverlap(chipRect, ln.textBox), `${sample.id} (${dir}) node ${ln.node.id}: chip overlaps text`);
+        }
       }
-      if (sample.id === 'held-images') {
-        const out = renderFlowchartSvg(redirected);
-        assert.ok(!/http/i.test(out.svg), `held-images (${dir}) SVG must contain no http`);
+      if (sample.id === 'media-images') {
+        assert.ok(!/http/i.test(out.svg), `media-images (${dir}) SVG must contain no http`);
       }
     }
+  }
+
+  // 7. No <animate anywhere across all valid gallery, named-shape, and acceptance chart outputs
+  for (const src of [
+    NICKS_CHART,
+    ...SAMPLES.filter((s) => !s.expectError).flatMap((s) =>
+      s.multiDirection ? s.multiDirection.map((m) => m.source) : [s.source]
+    ),
+    ...NAMED_SHAPES_SAMPLES.map((s) => s.source),
+  ]) {
+    assert.ok(!/<animate/i.test(renderFlowchartSvg(src).svg), 'no flowchart output may contain <animate');
   }
 });

@@ -1,4 +1,6 @@
-import type { LayoutNode, OrbitTone } from './flowchart-types.ts';
+import { icon } from './icons.ts';
+import { esc } from './renderer.ts';
+import type { IconForm, LayoutNode, OrbitIconName, OrbitTone } from './flowchart-types.ts';
 
 function fmt(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, '');
@@ -144,26 +146,20 @@ function buildCurlyBrace(bx: number, y: number, h: number, side: 'left' | 'right
   );
 }
 
-function renderIconPlaceholderGlyph(cx: number, cy: number, size: number, strokeCol: string): string {
-  // Neutral geometric placeholder glyph (no external icon fonts or packs).
-  const half = Math.max(7, Math.min(18, size * 0.34));
-  const gap = Math.max(2, half * 0.24);
-  const cell = (half * 2 - gap) / 2;
-  const x0 = cx - half;
-  const y0 = cy - half;
+export function renderOrbitIconChip(
+  name: OrbitIconName,
+  cx: number,
+  cy: number,
+  form: IconForm = 'none'
+): string {
+  const size = 28;
+  const rx = form === 'circle' ? 14 : form === 'square' ? 3 : 7;
+  const ix = Number(cx.toFixed(1));
+  const iy = Number(cy.toFixed(1));
   return (
-    `<g class="fc-placeholder-glyph" style="stroke:${strokeCol}">` +
-    `<rect x="${fmt(x0)}" y="${fmt(y0)}" width="${fmt(cell)}" height="${fmt(cell)}" rx="2"/>` +
-    `<rect x="${fmt(x0 + cell + gap)}" y="${fmt(y0)}" width="${fmt(cell)}" height="${fmt(cell)}" rx="2"/>` +
-    `<rect x="${fmt(x0)}" y="${fmt(y0 + cell + gap)}" width="${fmt(cell)}" height="${fmt(cell)}" rx="2"/>` +
-    `<circle cx="${fmt(x0 + cell + gap + cell / 2)}" cy="${fmt(y0 + cell + gap + cell / 2)}" r="${fmt(cell / 2)}"/>` +
-    `</g>`
+    `<rect class="chip" x="${fmt(ix - size / 2)}" y="${fmt(iy - size / 2)}" width="${size}" height="${size}" rx="${rx}"/>` +
+    icon(name, ix, iy, '', esc)
   );
-}
-
-export function renderInlineIconBadge(x: number, cy: number, tone: OrbitTone): string {
-  const strokeCol = tone !== 'gray' ? toneVar(tone) : 'var(--muted)';
-  return renderIconPlaceholderGlyph(x, cy, 14, strokeCol);
 }
 
 export function renderNodeShape(ln: LayoutNode): string {
@@ -657,26 +653,18 @@ export function renderNodeShape(ln: LayoutNode): string {
       return `<polygon class="${shapeClass}" points="${pts}"${style}/>`;
     }
 
-    // --- Held-for-decision safe stand-ins (icon & img) ---
+    // --- Media shapes (Orbit icon chip & framed image placeholder) ---
     case 'icon': {
-      const iconH = node.media?.height ?? 48;
+      const iconName = node.media?.icon;
+      const card = `<rect class="${shapeClass}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="10"${style}/>`;
+      if (!iconName) return card;
+      const chipSize = 28;
       const form = node.media?.form ?? 'none';
-      const boxSize = form === 'none' ? iconH : iconH + 16;
       const pos = node.media?.pos ?? 'b';
       const padY = 10;
-      const boxY = pos === 't' ? y + h - padY - boxSize : y + padY;
-      const boxX = cx - boxSize / 2;
-      const glyphCy = boxY + boxSize / 2;
-      const glyphStroke = tone !== 'gray' ? toneVar(tone) : 'var(--muted)';
-      let frameSvg = '';
-      if (form === 'circle') {
-        frameSvg = `<circle class="${shapeClass}" cx="${fmt(cx)}" cy="${fmt(glyphCy)}" r="${fmt(boxSize / 2)}"${style}/>`;
-      } else if (form === 'square') {
-        frameSvg = `<rect class="${shapeClass}" x="${fmt(boxX)}" y="${fmt(boxY)}" width="${fmt(boxSize)}" height="${fmt(boxSize)}" rx="3"${style}/>`;
-      } else if (form === 'rounded') {
-        frameSvg = `<rect class="${shapeClass}" x="${fmt(boxX)}" y="${fmt(boxY)}" width="${fmt(boxSize)}" height="${fmt(boxSize)}" rx="10"${style}/>`;
-      }
-      return frameSvg + renderIconPlaceholderGlyph(cx, glyphCy, iconH, glyphStroke);
+      const chipCy =
+        lines.length === 0 ? cy : pos === 't' ? y + h - padY - chipSize / 2 : y + padY + chipSize / 2;
+      return card + renderOrbitIconChip(iconName, cx, chipCy, form);
     }
 
     case 'img': {

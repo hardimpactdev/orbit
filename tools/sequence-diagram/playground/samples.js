@@ -321,30 +321,47 @@ export const NAMED_SHAPES_SAMPLES = [
   },
 ];
 
-export const HELD_FOR_DECISION_SAMPLES = [
+export const ICONS_IMAGES_ANIMATION_SAMPLES = [
   {
-    id: 'held-icons',
-    title: 'Icon Shapes & Inline fa:fa-* Tokens (Neutral Stand-in)',
+    id: 'media-orbit-icons',
+    title: 'Orbit Icon Set (All 10 Mapped Icons)',
     description:
-      'Accepts @{ icon, form, label, pos, h } and inline fa:fa-* tokens using a neutral geometric placeholder glyph without loading any external icon font or pack.',
-    source: `flowchart LR
-  I1@{ icon: "fa:user", form: "circle", label: "Circle Icon", pos: "b", h: 40 } --> I2@{ icon: "fa:server", form: "rounded", label: "Rounded Top", pos: "t", h: 40 }
-  I2 --> I3@{ icon: "fa:shield", form: "square", label: "Square Icon", pos: "b", h: 40 }
-  I3 --> I4["fa:fa-check Inline Icon Label"]`,
+      'Each node requests a mapped icon name and renders the matching Orbit icon from icons.ts in the sequence-card chip style.',
+    source: `flowchart TD
+  I1@{ icon: "fa:shell", label: "terminal" }
+  I2@{ icon: "fa:laptop", label: "desktop" }
+  I3@{ icon: "fa:phone", label: "mobile" }
+  I4@{ icon: "fa:globe", label: "browser" }
+  I5@{ icon: "fa:route", label: "gateway" }
+  I6@{ icon: "fa:sitemap", label: "workflow" }
+  I7@{ icon: "fa:server", label: "server" }
+  I8@{ icon: "fa:database", label: "database" }
+  I9@{ icon: "fa:cloud", label: "cloud" }
+  I10@{ icon: "fa:code", label: "lsp" }`,
   },
   {
-    id: 'held-images',
-    title: 'Image Shapes (Safe Framed Placeholder, Zero Network/URLs)',
+    id: 'media-icon-fallbacks',
+    title: 'Unmapped Icons & Inline fa: Tokens',
+    description:
+      'Unmapped @{ icon } nodes render only the label with no placeholder glyph. Inline fa: tokens are stripped; matches draw the Orbit icon chip beside the remaining text.',
+    source: `flowchart LR
+  U1@{ icon: "fa:user", form: "circle", label: "User (no match)" } --> U2@{ icon: "fa:rocket", form: "rounded", label: "Rocket (no match)" }
+  U2 --> F1["fa:fa-database Primary DB"]
+  F1 --> F2["fa:fa-check Verified"]`,
+  },
+  {
+    id: 'media-images',
+    title: 'Image Shapes (Framed Placeholder, Never Loaded)',
     description:
       'Accepts @{ img, label, w, h, pos, constraint } and draws a framed placeholder at the requested size; the image URL is discarded at parse time and never emitted.',
     source: `flowchart LR
   Img1@{ img: "https://example.invalid/diagram-thumb.png", label: "Preview (bottom)", w: 100, h: 64, pos: "b", constraint: "on" } --> Img2@{ img: "https://example.invalid/banner.png", label: "Label on top", w: 112, h: 56, pos: "t", constraint: "off" }`,
   },
   {
-    id: 'held-animation',
-    title: 'Edge Animation & Steps (Static Rendering + Step Number Pill)',
+    id: 'media-animation',
+    title: 'Edge Animation & Steps (Static, Step Numbers on Labels)',
     description:
-      'Accepts animate: true, animation: fast|slow, step: N, and flowchart.stepNumbers / stepDuration; edges render statically with no motion and step numbers appear on the label pill.',
+      'Accepts animate: true, animation: fast|slow, step: N, and flowchart.stepNumbers / stepDuration; edges are drawn still and step: N shows the number on the edge label.',
     source: `---
 config:
   flowchart:
