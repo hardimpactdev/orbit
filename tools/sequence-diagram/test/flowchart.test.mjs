@@ -1468,8 +1468,8 @@ test('enforces flowchart input limits with plain-words errors and works from the
     /Subgraph nesting exceeds the 2-level limit\./
   );
 
-  // Shared browser bundle exposes parseFlowchart, renderFlowchartSvg, and FLOWCHART_LIMITS
-  const bundle = readFileSync(new URL('../../../docs/sequence-diagram.js', import.meta.url), 'utf8');
+  // Full browser bundle exposes parseFlowchart, renderFlowchartSvg, and FLOWCHART_LIMITS
+  const bundle = readFileSync(new URL('../dist/diagram.js', import.meta.url), 'utf8');
   const sandbox = { TextEncoder };
   vm.runInNewContext(bundle, sandbox);
   const api = sandbox.OrbitSequenceDiagram;
