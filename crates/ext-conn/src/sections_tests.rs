@@ -251,7 +251,7 @@ fn panels_hold_builtin_and_orbit_panels_with_distinct_ids() {
 }
 
 #[test]
-fn an_orbit_panel_needs_a_web_url_or_a_loopback_dev_url() {
+fn an_orbit_panel_needs_a_web_url_or_a_loopback_or_https_dev_url() {
     let with = |change: &dyn Fn(&mut Value)| {
         let mut p = orbit_panel();
         change(&mut p);
@@ -308,9 +308,62 @@ fn an_orbit_panel_needs_a_web_url_or_a_loopback_dev_url() {
     };
     assert_eq!(dev("http://localhost:5173/"), Vec::<String>::new());
     assert_eq!(dev("http://[::1]:8080"), Vec::<String>::new());
-    assert_eq!(dev("http://localhost/"), ["v.items.0.dev.url"]);
-    assert_eq!(dev("http://example.com:80/"), ["v.items.0.dev.url"]);
-    assert_eq!(dev("http://127.0.0.1:70000/"), ["v.items.0.dev.url"]);
+    assert_eq!(dev("http://127.0.0.1:5173/app/"), Vec::<String>::new());
+    for good in [
+        "https://tasks-status-icons.orbit.test/__orbit/vite/",
+        "https://tasks-status-icons.orbit.test",
+        "https://tasks.orbit.test:8443/app?x=1#top",
+        "HTTPS://Tasks.Orbit.Test/",
+        "https://10.44.0.1/",
+        "https://[fd00::1]:443/",
+        "https://[::1]/",
+    ] {
+        assert_eq!(dev(good), Vec::<String>::new(), "{good}");
+    }
+    for bad in [
+        "http://localhost/",
+        "http://127.0.0.1/app",
+        "http://example.com:80/",
+        "http://tasks.orbit.test/",
+        "http://10.44.0.1:5173/",
+        "http://127.0.0.1:70000/",
+        "http://localhost:0/",
+        "http://localhost:http/",
+        "http://user@localhost:5173/",
+        "https://user:pw@tasks.orbit.test/",
+        "https://user@tasks.orbit.test/",
+        "https://[:::]/",
+        "https://[::1/",
+        "https://[::1]x/",
+        "https://[1.2.3.4]/",
+        "https://tasks..orbit.test/",
+        "https://.orbit.test/",
+        "https://-tasks.orbit.test/",
+        "https://tasks-.orbit.test/",
+        "https://999.1.1.1/",
+        "https://:443/",
+        "https:///path",
+        "https://tasks.orbit.test:0/",
+        "https://tasks.orbit.test:65536/",
+        "https://tasks.orbit.test:/",
+        "https://tasks.orbit.test:https/",
+        "https://exa%mple.com/",
+        "ftp://tasks.orbit.test/",
+        "ws://localhost:5173/",
+    ] {
+        assert_eq!(dev(bad), ["v.items.0.dev.url"], "{bad}");
+    }
+    let mut p = orbit_panel();
+    p["dev"] = json!({"node": "mac", "path": "/src/app", "url": "http://example.com/"});
+    let mut v = Validator::default();
+    check(&mut v, PANELS, "v", &json!({"schema": 2, "items": [p]}));
+    let refusal = v.finish().unwrap_err();
+    assert_eq!(
+        refusal.details.unwrap()["v.items.0.dev.url"],
+        json!([
+            "Use an HTTP loopback URL with an explicit port or an HTTPS URL, with no credentials."
+        ])
+    );
     assert_eq!(
         with(&|p| p["tools"] = json!([{"name": "run"}, {"name": "run"}])),
         ["v.items.0.tools.1.name"]

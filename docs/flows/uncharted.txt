@@ -9,7 +9,6 @@ cluster/create.cases.yaml
 cluster/router-set.cases.yaml
 cluster/router-unset.cases.yaml
 conn/environment-register.cases.yaml
-conn/profile.cases.yaml
 database/update.cases.yaml
 database/write.cases.yaml
 document/entries.cases.yaml
