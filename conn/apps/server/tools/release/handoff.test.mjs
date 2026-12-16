@@ -216,9 +216,40 @@ test("approval: an approved review by a preflight approver; two-person needs ano
 
 test("binding: the artifact's manifest and attestation come from this run's build and attest jobs", () => {
   some(runCheck((c) => { c.manifest.run.id = "8999"; }), /manifest is from run 8999/);
-  some(runCheck((c) => { c.manifest.run.attempt = "2"; }), /attempt 2 has no successful hosted build/);
-  some(runCheck((c) => { job(c, R.JOBS.macos).labels = ["self-hosted"]; }), /no successful hosted build/);
-  some(runCheck((c) => { job(c, R.JOBS.macos).labels = ["xcode-26"]; }), /no successful hosted build/);
+  some(runCheck((c) => { c.manifest.run.attempt = "2"; }), /attempt 2 has no successful macOS build/);
+  // Unsigned macOS build job accepts GitHub-hosted xcode-27 or repo-level orbit-nick in Default.
+  NodeAssert.deepEqual(
+    runCheck((c) => { Object.assign(job(c, R.JOBS.macos), { labels: ["orbit-nick"], runner_group_name: "Default" }); }),
+    [],
+  );
+  // Rejects missing/wrong runner group, extra labels, other self-hosted labels, or non-xcode-27.
+  for (const [labels, group] of [
+    [["orbit-nick"], null],
+    [["orbit-nick"], undefined],
+    [["orbit-nick"], "GitHub Actions"],
+    [["orbit-nick"], "Custom Group"],
+    [["orbit-nick"], "default"],
+    [["self-hosted", "orbit-nick"], "Default"],
+    [["self-hosted"], "Default"],
+    [["orbit-mini-vm"], "Default"],
+    [["xcode-27"], "Default"],
+    [["xcode-26"], "GitHub Actions"],
+    [["ubuntu-24.04"], "GitHub Actions"],
+  ]) {
+    some(
+      runCheck((c) => { Object.assign(job(c, R.JOBS.macos), { labels, runner_group_name: group }); }),
+      /no successful macOS build/,
+    );
+  }
+  // Draft and attest jobs stay strictly GitHub-hosted: orbit-nick in Default is refused.
+  some(
+    runCheck((c) => { Object.assign(job(c, R.JOBS.draft), { labels: ["orbit-nick"], runner_group_name: "Default" }); }),
+    /draft job did not succeed/,
+  );
+  some(
+    runCheck((c) => { Object.assign(job(c, R.JOBS.attest), { labels: ["orbit-nick"], runner_group_name: "Default" }); }),
+    /no attestation from run 9001/,
+  );
   const uri = (u) => (c) => { c.attestation[0].verificationResult.signature.certificate.runInvocationURI = u; };
   some(runCheck(uri("https://github.com/hardimpactdev/orbit/actions/runs/8999/attempts/1")), /no attestation from run 9001/);
   some(runCheck(uri("https://github.com/hardimpactdev/orbit/actions/runs/9001/attempts/3")), /no attestation from run 9001/);
