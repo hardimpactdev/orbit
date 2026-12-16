@@ -1690,6 +1690,14 @@ pub(crate) enum SigningFleetReadiness {
 ///   `candidate.source_commit` (and any newer green published `target_agent_sha` on `main`) or a
 ///   safe descendant on `main`, not swapping/updating, and matching `tool.confirmed_agent_binary()`
 ///   when present.
+/// - **Commander Desktop:** independent of Commander's app `source_commit` (so GPUI-only commits
+///   ahead of the last agent release never stall, and older first-proof inputs predating rollout
+///   never dispatch to a pre-activation `mini`). Requires a fresh online heartbeat reporting a
+///   40-char `runtime_version` matching the Hub fleet rollout's selected compatible
+///   `target_agent_sha` (or a safe descendant proven on `main`), plus a healthy converged managed
+///   `orbit-agent` `Tool` (`status == "installed"`, `release.is_some()`, `desired_version ==
+///   installed_version == runtime_version`, and `hb.sha256` matching `tool.confirmed_agent_binary()`
+///   when recorded).
 pub(crate) async fn check_signing_fleet_ready(
     gateway: &AppState,
     target_agent_sha: Option<&str>,
@@ -1752,8 +1760,9 @@ pub(crate) async fn check_signing_fleet_ready(
         return Ok(SigningFleetReadiness::Ready);
     }
 
-    // Darwin Technician admission: require a fresh heartbeat reporting a real 40-char commit SHA
-    // (never `node.version` / `hb.version` such as "0.1.0", and never stale `tool.installed_version`).
+    // Both Darwin Technician and Commander require a fresh heartbeat reporting a real 40-char
+    // commit SHA (never `node.version` / `hb.version` such as "0.1.0", and never stale
+    // `tool.installed_version`).
     let Some(running_sha) = hb.runtime_version.as_deref() else {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
@@ -1772,37 +1781,115 @@ pub(crate) async fn check_signing_fleet_ready(
         });
     }
 
-    // Running Technician revision must be `candidate.source_commit` or a safe descendant proven on
-    // `refs/heads/main`.
-    if !inspection.is_same_or_descendant_on_main(running_sha, &candidate.source_commit) {
-        return Ok(SigningFleetReadiness::WaitForPresence {
-            code: "macos_signing.signer_outdated",
-            message: format!(
-                "waiting for signing node {SIGNING_HOST} to run Technician {} or a safe descendant on main (running={running_sha})",
-                candidate.source_commit
-            ),
-        });
+    match candidate.product {
+        SigningProduct::AgentStation => unreachable!("handled above"),
+        SigningProduct::DarwinTechnician => {
+            // Running Technician revision must be `candidate.source_commit` or a safe descendant
+            // proven on `refs/heads/main`.
+            if !inspection.is_same_or_descendant_on_main(running_sha, &candidate.source_commit) {
+                return Ok(SigningFleetReadiness::WaitForPresence {
+                    code: "macos_signing.signer_outdated",
+                    message: format!(
+                        "waiting for signing node {SIGNING_HOST} to run Technician {} or a safe descendant on main (running={running_sha})",
+                        candidate.source_commit
+                    ),
+                });
+            }
+
+            // If fleet rollout knows a newer green published Darwin Technician commit on `main`,
+            // wait for `mini` to converge to that commit (or a safe descendant) as well.
+            if let Some(target_sha) = target_agent_sha
+                && is_valid_source_commit(target_sha)
+                && inspection.is_same_or_descendant_on_main(target_sha, &candidate.source_commit)
+                && !inspection.is_same_or_descendant_on_main(running_sha, target_sha)
+            {
+                return Ok(SigningFleetReadiness::WaitForPresence {
+                    code: "macos_signing.signer_outdated",
+                    message: format!(
+                        "waiting for signing node {SIGNING_HOST} to finish updating Technician to green release {target_sha} (running={running_sha})"
+                    ),
+                });
+            }
+        }
+        SigningProduct::Commander => {
+            // Commander capability depends strictly on the compatible Technician release selected
+            // by this Hub's fleet rollout — never on Commander's own app `source_commit`, so
+            // GPUI-only builds ahead of the last agent commit sign immediately without waiting for
+            // an unrelated future agent release, and older first-proof inputs never dispatch to a
+            // pre-activation `mini`.
+            let Some(expected_agent_sha) =
+                target_agent_sha.filter(|sha| is_valid_source_commit(sha))
+            else {
+                return Ok(SigningFleetReadiness::WaitForPresence {
+                    code: "macos_signing.signer_outdated",
+                    message: format!(
+                        "waiting for Hub fleet rollout to select a compatible Technician release for {SIGNING_HOST}"
+                    ),
+                });
+            };
+            let compatible = running_sha == expected_agent_sha
+                || inspection.is_same_or_descendant_on_main(running_sha, expected_agent_sha);
+            if !compatible {
+                return Ok(SigningFleetReadiness::WaitForPresence {
+                    code: "macos_signing.signer_outdated",
+                    message: format!(
+                        "waiting for signing node {SIGNING_HOST} to finish updating Technician to fleet-selected release {expected_agent_sha} (running={running_sha})"
+                    ),
+                });
+            }
+        }
     }
 
-    // If fleet rollout knows a newer green published Darwin Technician commit on `main`, wait for
-    // `mini` to converge to that commit (or a safe descendant) as well.
-    if let Some(target_sha) = target_agent_sha
-        && is_valid_source_commit(target_sha)
-        && inspection.is_same_or_descendant_on_main(target_sha, &candidate.source_commit)
-        && !inspection.is_same_or_descendant_on_main(running_sha, target_sha)
-    {
-        return Ok(SigningFleetReadiness::WaitForPresence {
-            code: "macos_signing.signer_outdated",
-            message: format!(
-                "waiting for signing node {SIGNING_HOST} to finish updating Technician to green release {target_sha} (running={running_sha})"
-            ),
-        });
-    }
-
-    // Check managed agent Tool state and confirmed binary digest when present.
-    if let Some(tool) =
-        tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
-    {
+    // Check managed agent Tool state and confirmed binary digest.
+    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
+    if candidate.product == SigningProduct::Commander {
+        let Some(tool) = tool else {
+            return Ok(SigningFleetReadiness::WaitForPresence {
+                code: "macos_signing.signer_outdated",
+                message: format!(
+                    "waiting for signing node {SIGNING_HOST} managed orbit-agent tool registration"
+                ),
+            });
+        };
+        if matches!(tool.status.as_str(), "updating" | "installing") {
+            return Ok(SigningFleetReadiness::WaitForPresence {
+                code: "macos_signing.signer_updating",
+                message: format!(
+                    "waiting for signing node {SIGNING_HOST} agent Tool status {:?} to finish",
+                    tool.status
+                ),
+            });
+        }
+        let converged = tool.status == "installed"
+            && tool.release.is_some()
+            && tool.installed_version.as_deref() == Some(running_sha)
+            && tool.desired_version.as_deref() == Some(running_sha);
+        if !converged {
+            return Ok(SigningFleetReadiness::WaitForPresence {
+                code: "macos_signing.signer_outdated",
+                message: format!(
+                    "waiting for signing node {SIGNING_HOST} orbit-agent tool convergence (status={:?}, running={running_sha}, installed={:?}, desired={:?})",
+                    tool.status, tool.installed_version, tool.desired_version
+                ),
+            });
+        }
+        if let Some(expected_digest) = tool.confirmed_agent_binary() {
+            let matches_digest = hb.sha256.as_deref().is_some_and(|actual| {
+                constant_time_eq(
+                    actual.to_ascii_lowercase().as_bytes(),
+                    expected_digest.to_ascii_lowercase().as_bytes(),
+                )
+            });
+            if !matches_digest {
+                return Ok(SigningFleetReadiness::WaitForPresence {
+                    code: "macos_signing.signer_outdated",
+                    message: format!(
+                        "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician pin"
+                    ),
+                });
+            }
+        }
+    } else if let Some(tool) = tool {
         if matches!(tool.status.as_str(), "updating" | "installing") {
             return Ok(SigningFleetReadiness::WaitForPresence {
                 code: "macos_signing.signer_updating",
@@ -2399,6 +2486,55 @@ where
                     "failed",
                     Some("macos_signing.cef_runtime_missing"),
                     Some(&msg),
+                    None,
+                    None,
+                )
+                .await?;
+                return Ok(CandidateOutcome::Done);
+            }
+            PublishedCefRuntime::Unavailable { code, message } => {
+                if let Some(deadline) = pending_pre_admission_retry_cooldown(
+                    &hub.idempotency_scope,
+                    candidate,
+                    &primary_key,
+                )
+                .await?
+                {
+                    return Ok(CandidateOutcome::RetryAfter(deadline));
+                }
+                tracing::warn!(
+                    product = candidate.product.id(),
+                    commit = %candidate.source_commit,
+                    run_id = candidate.run_id,
+                    artifact_id = candidate.artifact_id,
+                    error_code = code,
+                    %message,
+                    "deferring Commander signing: local published Chromium metadata temporarily unavailable"
+                );
+                let err = SignError::TransferFailed {
+                    code,
+                    message: message.clone(),
+                };
+                if let Some(outcome) = handle_pre_admission_retryable(
+                    &hub.idempotency_scope,
+                    candidate,
+                    &primary_key,
+                    None,
+                    None,
+                    &err,
+                    recovery,
+                )
+                .await?
+                {
+                    return Ok(outcome);
+                }
+                record_audit_if_new(
+                    candidate,
+                    &primary_key,
+                    "transient",
+                    "failed",
+                    Some(code),
+                    Some(&message),
                     None,
                     None,
                 )
