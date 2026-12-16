@@ -358,33 +358,29 @@ pub(crate) async fn subscribe_thread(
             };
             match event_kind {
                 WakeKind::Closed => return,
-                WakeKind::Durable => {
-                    loop {
-                        let (id, after) = (thread_id.clone(), cursor);
-                        let events = match inner
-                            .read(move |store| {
-                                store.thread_events_after(&id, after, LIVE_READ_BATCH)
-                            })
-                            .await
-                        {
-                            Ok(events) => events,
-                            Err(e) => {
-                                fail(&tx, error(e)).await;
-                                return;
-                            }
-                        };
-                        let full = events.len() == LIVE_READ_BATCH;
-                        for event in events {
-                            cursor = event.0;
-                            if !send(&tx, event_item(event), error).await {
-                                return;
-                            }
+                WakeKind::Durable => loop {
+                    let (id, after) = (thread_id.clone(), cursor);
+                    let events = match inner
+                        .read(move |store| store.thread_events_after(&id, after, LIVE_READ_BATCH))
+                        .await
+                    {
+                        Ok(events) => events,
+                        Err(e) => {
+                            fail(&tx, error(e)).await;
+                            return;
                         }
-                        if !full {
-                            break;
+                    };
+                    let full = events.len() == LIVE_READ_BATCH;
+                    for event in events {
+                        cursor = event.0;
+                        if !send(&tx, event_item(event), error).await {
+                            return;
                         }
                     }
-                }
+                    if !full {
+                        break;
+                    }
+                },
                 WakeKind::Preview => {
                     if let Some(rx) = preview_rx.as_mut() {
                         let _ = rx.borrow_and_update();

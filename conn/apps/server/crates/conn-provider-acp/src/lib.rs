@@ -562,6 +562,7 @@ impl Provider for AcpProvider {
                 })),
                 observer: None,
                 tool_results: self.config.tool_results.clone(),
+                lazy_session_new: false,
                 self_command: self.config.self_command.clone().unwrap_or_else(|| {
                     std::env::current_exe()
                         .map(|p| p.display().to_string())

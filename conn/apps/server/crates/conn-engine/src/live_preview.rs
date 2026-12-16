@@ -415,11 +415,27 @@ mod tests {
         let hub = LivePreviewHub::default();
         let mut cursor = PreviewCursor::new();
 
-        hub.update("t1", "i1", None, "assistant_message", None, json!({}), "Hello world");
+        hub.update(
+            "t1",
+            "i1",
+            None,
+            "assistant_message",
+            None,
+            json!({}),
+            "Hello world",
+        );
         let first = hub.frames_for("t1", &mut cursor);
         let e1 = first[0]["epoch"].as_u64().expect("epoch");
 
-        hub.update("t1", "i1", None, "assistant_message", None, json!({}), "Revised text");
+        hub.update(
+            "t1",
+            "i1",
+            None,
+            "assistant_message",
+            None,
+            json!({}),
+            "Revised text",
+        );
         let second = hub.frames_for("t1", &mut cursor);
         assert_eq!(second.len(), 1);
         assert_eq!(second[0]["action"], "replace");
@@ -432,11 +448,27 @@ mod tests {
         let hub = LivePreviewHub::default();
         let mut cursor = PreviewCursor::new();
 
-        hub.update("t1", "i1", None, "assistant_message", None, json!({}), "small");
+        hub.update(
+            "t1",
+            "i1",
+            None,
+            "assistant_message",
+            None,
+            json!({}),
+            "small",
+        );
         assert_eq!(hub.frames_for("t1", &mut cursor).len(), 1);
 
         let huge = "x".repeat(MAX_ITEM_BYTES + 1);
-        hub.update("t1", "i1", None, "assistant_message", None, json!({}), &huge);
+        hub.update(
+            "t1",
+            "i1",
+            None,
+            "assistant_message",
+            None,
+            json!({}),
+            &huge,
+        );
         let cleared = hub.frames_for("t1", &mut cursor);
         assert_eq!(cleared.len(), 1);
         assert_eq!(cleared[0]["action"], "clear");
@@ -448,9 +480,25 @@ mod tests {
         let mut fast = PreviewCursor::new();
         let mut late = PreviewCursor::new();
 
-        hub.update("t1", "i1", None, "assistant_message", Some(1), json!({}), "Part 1");
+        hub.update(
+            "t1",
+            "i1",
+            None,
+            "assistant_message",
+            Some(1),
+            json!({}),
+            "Part 1",
+        );
         let _ = hub.frames_for("t1", &mut fast);
-        hub.update("t1", "i1", None, "assistant_message", Some(1), json!({}), "Part 1 + Part 2");
+        hub.update(
+            "t1",
+            "i1",
+            None,
+            "assistant_message",
+            Some(1),
+            json!({}),
+            "Part 1 + Part 2",
+        );
 
         let fast_frames = hub.frames_for("t1", &mut fast);
         assert_eq!(fast_frames[0]["action"], "append");

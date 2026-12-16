@@ -223,8 +223,9 @@ impl ChatView {
         self.sync_question_panel(thread);
         self.sync_working_timer(cx);
         let sync_start = std::time::Instant::now();
+        let displayed = thread.displayed_entries();
         let stats = self.cache.sync(
-            &thread.entries,
+            &displayed,
             &self.entry_timings,
             &self.turn_checkpoints,
             self.working && !self.has_newer_history,

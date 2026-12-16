@@ -2660,7 +2660,10 @@ impl Inner {
                             }
                             let streaming_flag = draft.payload["streaming"] == true;
                             let run = draft.payload["runId"].as_str().map(str::to_owned);
-                            let text = draft.payload["text"].as_str().unwrap_or_default().to_owned();
+                            let text = draft.payload["text"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
                             Some((
                                 draft.thread_id.clone(),
                                 item_id,

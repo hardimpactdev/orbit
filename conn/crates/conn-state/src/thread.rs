@@ -1019,6 +1019,94 @@ impl ThreadState {
         }
     }
 
+    /// Returns timeline entries with ephemeral live text previews overlaid at render time.
+    ///
+    /// Zero-allocation when no live preview is active. Never mutates durable [`Self::entries`],
+    /// never inserts synthetic `User` entries (so outbox echo detection stays exact), and
+    /// places brand-new streaming previews at their reserved `ordinal` position before any
+    /// later tool items.
+    #[must_use]
+    pub fn displayed_entries(&self) -> std::borrow::Cow<'_, [TimelineEntry]> {
+        if self.live_previews.is_empty() || self.has_newer_history {
+            return std::borrow::Cow::Borrowed(&self.entries);
+        }
+        let mut entries = self.entries.clone();
+        let mut matched: HashSet<&str> = HashSet::new();
+        for entry in &mut entries {
+            match entry {
+                TimelineEntry::Assistant {
+                    id,
+                    markdown,
+                    streaming,
+                    ..
+                } => {
+                    if let Some(overlay) = self.live_previews.get(id.as_str()) {
+                        matched.insert(overlay.item_id.as_str());
+                        if overlay.text.len() > markdown.len()
+                            && overlay.text.starts_with(markdown.as_str())
+                        {
+                            *markdown = overlay.text.clone();
+                            *streaming = true;
+                        }
+                    }
+                }
+                TimelineEntry::Thinking {
+                    id,
+                    text,
+                    streaming,
+                } => {
+                    if let Some(overlay) = self.live_previews.get(id.as_str()) {
+                        matched.insert(overlay.item_id.as_str());
+                        if overlay.text.len() > text.len()
+                            && overlay.text.starts_with(text.as_str())
+                        {
+                            *text = overlay.text.clone();
+                            *streaming = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut unseen: Vec<&LivePreviewOverlay> = self
+            .live_previews
+            .values()
+            .filter(|ov| !matched.contains(ov.item_id.as_str()) && !ov.text.is_empty())
+            .collect();
+        // Deterministic placement order by reserved ordinal, then epoch, then item_id.
+        unseen.sort_by(|a, b| {
+            (a.ordinal.unwrap_or(i64::MAX), a.epoch, a.item_id.as_str()).cmp(&(
+                b.ordinal.unwrap_or(i64::MAX),
+                b.epoch,
+                b.item_id.as_str(),
+            ))
+        });
+        let mut ordinals = self.ordinals.clone();
+        for ov in unseen {
+            let synthetic = if ov.item_type == "reasoning" {
+                TimelineEntry::Thinking {
+                    id: ov.item_id.clone(),
+                    text: ov.text.clone(),
+                    streaming: true,
+                }
+            } else {
+                TimelineEntry::Assistant {
+                    id: ov.item_id.clone(),
+                    markdown: ov.text.clone(),
+                    streaming: true,
+                    created_at: None,
+                    run_id: ov.run_id.clone(),
+                    status: ItemStatus::Running,
+                }
+            };
+            if let Some(ord) = ov.ordinal {
+                ordinals.insert(ov.item_id.clone(), ord);
+            }
+            upsert_entry(&mut entries, synthetic, ov.ordinal, &ordinals);
+        }
+        std::borrow::Cow::Owned(entries)
+    }
+
     /// Drops every ephemeral live preview (e.g. on reconnect or reset).
     pub fn clear_live_previews(&mut self) -> bool {
         if self.live_previews.is_empty() {
@@ -5668,8 +5756,15 @@ mod live_preview_tests {
         state.sequence = Some(10);
 
         assert!(state.apply(preview("replace", "i1", 1, None, None, Some("Hello"))));
-        assert_eq!(state.sequence, Some(10), "live preview must not advance sequence");
-        assert!(state.entries.is_empty(), "live preview must not mutate durable entries");
+        assert_eq!(
+            state.sequence,
+            Some(10),
+            "live preview must not advance sequence"
+        );
+        assert!(
+            state.entries.is_empty(),
+            "live preview must not mutate durable entries"
+        );
         assert_eq!(state.displayed_text("i1", ""), "Hello");
 
         assert!(state.apply(preview("append", "i1", 1, Some(5), Some(" world"), None)));
@@ -5693,6 +5788,42 @@ mod live_preview_tests {
         // Matching epoch clears overlay.
         assert!(state.apply(preview("clear", "i1", 2, None, None, None)));
         assert!(state.live_preview("i1").is_none());
+    }
+
+    #[test]
+    fn displayed_entries_places_unseen_preview_at_reserved_ordinal_without_mutating_entries() {
+        use super::{ItemStatus, TimelineEntry};
+
+        let mut state = ThreadState::new("t1");
+        state.entries.push(TimelineEntry::Tool {
+            id: "tool-1".to_owned(),
+            kind: "command".to_owned(),
+            title: "cargo test".to_owned(),
+            detail: None,
+            status: ItemStatus::Running,
+            output_omitted: false,
+        });
+        state.ordinals.insert("tool-1".to_owned(), 5);
+
+        // Preview has reserved ordinal 2 (before tool-1 at ordinal 5).
+        assert!(state.apply(preview("replace", "i1", 1, None, None, Some("First token"))));
+        assert_eq!(state.entries.len(), 1, "durable entries stay untouched");
+
+        let displayed = state.displayed_entries();
+        assert_eq!(displayed.len(), 2);
+        assert_eq!(displayed[0].id(), "i1");
+        assert_eq!(displayed[1].id(), "tool-1");
+        match &displayed[0] {
+            TimelineEntry::Assistant {
+                markdown,
+                streaming,
+                ..
+            } => {
+                assert_eq!(markdown, "First token");
+                assert!(*streaming);
+            }
+            other => panic!("expected synthetic Assistant entry, got {other:?}"),
+        }
     }
 }
 
