@@ -242,7 +242,7 @@ pub struct Connection {
     http_base_url: url::Url,
     bearer: Arc<RwLock<Option<String>>>,
     http: reqwest::Client,
-    asset_http: Arc<std::sync::OnceLock<Result<reqwest::Client, String>>>,
+    no_redirect_http: Arc<std::sync::OnceLock<Result<reqwest::Client, String>>>,
     rt: tokio::runtime::Handle,
     auth_rejected: Arc<AtomicBool>,
     identity_mismatch: Arc<std::sync::Mutex<Option<String>>>,
@@ -324,7 +324,7 @@ impl Connection {
             http_base_url,
             bearer,
             http,
-            asset_http: Default::default(),
+            no_redirect_http: Default::default(),
             rt: rt.clone(),
             auth_rejected,
             identity_mismatch,
@@ -498,7 +498,8 @@ impl Connection {
             .ok()
             .and_then(|t| t.clone())
             .ok_or_else(|| ClientError::Auth("No active connection.".into()))?;
-        let http = self.http.clone();
+        // The bearer goes to this one URL: a redirect is an error, never a second request.
+        let http = self.no_redirect_http()?;
         self.run_on_tokio(
             async move {
                 let res = http
@@ -671,7 +672,7 @@ impl Connection {
     ) -> Result<Vec<u8>, ClientError> {
         let created = self.create_attachment_url(attachment_id).await?;
         let url = self.signed_asset_url(&created.relative_url)?;
-        let http = self.asset_http()?;
+        let http = self.no_redirect_http()?;
         self.run_on_tokio(download_bytes(http, url, None, None), "attachment download")
             .await
     }
@@ -702,8 +703,10 @@ impl Connection {
         Ok(url)
     }
 
-    fn asset_http(&self) -> Result<reqwest::Client, ClientError> {
-        self.asset_http
+    /// A client that sends no `Referer` and never follows a redirect: a 3xx answer comes back as
+    /// is, so neither a signed asset URL nor the bearer leaves the server the request was for.
+    fn no_redirect_http(&self) -> Result<reqwest::Client, ClientError> {
+        self.no_redirect_http
             .get_or_init(|| {
                 reqwest::Client::builder()
                     .referer(false)
@@ -732,7 +735,13 @@ impl Connection {
                 )
                 .await?;
                 let url = this.signed_asset_url(&created.relative_url)?;
-                download_bytes(this.asset_http()?, url, limit, Some(deadlines.download)).await
+                download_bytes(
+                    this.no_redirect_http()?,
+                    url,
+                    limit,
+                    Some(deadlines.download),
+                )
+                .await
             },
             "attachment download",
         )
@@ -912,6 +921,14 @@ impl Connection {
         let _ = self
             .cmd_tx
             .send(Command::SubscribeThread(thread_id.to_owned()));
+    }
+
+    /// Replaces `thread_id`'s subscription with a fresh `orchestration.subscribeThread` request
+    /// omitting `afterSequence` so the server returns an authoritative snapshot.
+    pub fn refresh_thread(&self, thread_id: &str) {
+        let _ = self
+            .cmd_tx
+            .send(Command::RefreshThread(thread_id.to_owned()));
     }
 
     /// Subscribes `thread_id` for a local store that owns its cursor: the stream opens with the
@@ -1837,5 +1854,167 @@ mod deadline_tests {
         let err = result.expect_err("a body that never ends times out");
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(started.elapsed() <= Duration::from_secs(30));
+    }
+}
+
+/// The bearer-carrying JSON calls (the pull request diff among them) against a local server.
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    /// A tiny HTTP/1.1 server: `answer(path)` gives the status and extra headers.
+    /// Returns its address and the `(path, authorization)` of every pull request call it saw.
+    async fn diff_fixture(
+        answer: impl Fn(&str) -> (String, Vec<(String, String)>) + Send + Sync + 'static,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                let answer = Arc::clone(&answer);
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buffer).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                    let authorization = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("authorization")
+                            .then(|| value.trim().to_owned())
+                    });
+                    if path.contains("pull-requests") {
+                        log.lock().expect("log").push((path.clone(), authorization));
+                    }
+                    let (status, headers) = answer(&path);
+                    let body = if status.starts_with("200") {
+                        r#"{"patch":"diff --git a/x b/x","truncated":false,"nextCursor":null}"#
+                    } else {
+                        ""
+                    };
+                    let mut reply = format!(
+                        "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n",
+                        body.len()
+                    );
+                    for (name, value) in headers {
+                        reply.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    reply.push_str("\r\n");
+                    reply.push_str(body);
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (address, seen)
+    }
+
+    fn diff_input() -> conn_contract::PullRequestDiffInput {
+        conn_contract::PullRequestDiffInput {
+            project_id: "p1".to_owned(),
+            host: Some("github.com".to_owned()),
+            expected_account_id: None,
+            allow_stale: None,
+            repository: "nckrtl/conn".to_owned(),
+            number: 715,
+            cursor: None,
+            commit: None,
+            path: None,
+        }
+    }
+
+    fn diff_connection(base: &str) -> Connection {
+        let config = ServerConfig {
+            http_base_url: url::Url::parse(base).expect("base"),
+            credential: Credential::Bearer("synthetic-station-bearer".to_owned()),
+        };
+        Connection::start(config, &tokio::runtime::Handle::current()).0
+    }
+
+    #[tokio::test]
+    async fn the_authenticated_diff_call_succeeds_and_never_follows_a_redirect() {
+        let (target, target_seen) = diff_fixture(|_| ("200 OK".to_owned(), Vec::new())).await;
+        let target_port = target.port();
+        let (start, start_seen) = diff_fixture(move |path| {
+            let code = path
+                .split('/')
+                .find_map(|segment| segment.strip_prefix("r"))
+                .and_then(|code| code.parse::<u16>().ok());
+            let Some(code) = code else {
+                return ("200 OK".to_owned(), Vec::new());
+            };
+            let location = if path.contains("/same/") {
+                "/api/pull-requests/diff".to_owned()
+            } else if path.contains("/scheme/") {
+                format!("https://127.0.0.1:{target_port}/api/pull-requests/diff")
+            } else if path.contains("/host/") {
+                format!("http://localhost:{target_port}/api/pull-requests/diff")
+            } else {
+                format!("http://127.0.0.1:{target_port}/api/pull-requests/diff")
+            };
+            (
+                format!("{code} Redirect"),
+                vec![("location".to_owned(), location)],
+            )
+        })
+        .await;
+
+        // A normal call carries the bearer to its server and decodes the page.
+        let page = diff_connection(&format!("http://{start}/"))
+            .pull_request_diff_page(diff_input())
+            .await
+            .expect("diff page");
+        assert_eq!(page.patch, "diff --git a/x b/x");
+        assert_eq!(
+            start_seen.lock().expect("log").last().cloned(),
+            Some((
+                "/api/pull-requests/diff".to_owned(),
+                Some("Bearer synthetic-station-bearer".to_owned())
+            ))
+        );
+
+        for code in [301, 302, 303, 307, 308] {
+            for case in ["same", "port", "host", "scheme"] {
+                let connection = diff_connection(&format!("http://{start}/r{code}/{case}/"));
+                let error = connection
+                    .pull_request_diff_page(diff_input())
+                    .await
+                    .expect_err("a redirect is not followed");
+                assert!(
+                    error.to_string().contains(&code.to_string()),
+                    "{code} {case}: {error}"
+                );
+                let untyped = connection
+                    .pull_request_diff(serde_json::json!({}))
+                    .await
+                    .expect_err("a redirect is not followed");
+                assert!(
+                    !untyped.to_string().contains("synthetic-station-bearer"),
+                    "{code} {case}: {untyped}"
+                );
+            }
+        }
+        assert!(
+            target_seen.lock().expect("log").is_empty(),
+            "no redirect target was asked"
+        );
+        // One call per attempt, all at the start server's redirecting paths.
+        let start_calls = start_seen.lock().expect("log").len();
+        assert_eq!(start_calls, 1 + 5 * 4 * 2);
     }
 }

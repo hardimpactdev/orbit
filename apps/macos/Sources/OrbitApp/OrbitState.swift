@@ -218,14 +218,19 @@ final class OrbitState {
 
     /// Returns the daemon status without ever registering a competing `SMAppService` daemon.
     /// A live socket wins for every build. A managed install is only waited on. Otherwise only the
-    /// canonical installed Orbit.app may register its bundled daemon; any other copy waits and
-    /// then refuses without touching Service Management.
+    /// canonical installed Orbit.app with a verified Developer ID signed `orbit-agent` may register
+    /// its bundled daemon; any other copy waits and then refuses without touching Service Management.
     func readyDaemon() async throws -> AgentStatus {
         let effects = daemonEffects
         return try await Self.readyDaemon(
             status: { try await effects.status() },
             externalInstalled: { effects.externalInstalled() },
-            registrationEligibility: { RegistrationEligibility.evaluate(effects.bundle()) },
+            registrationEligibility: {
+                await RegistrationEligibility.evaluate(
+                    effects.bundle(),
+                    verifyBundledAgent: effects.verifyBundledAgent
+                )
+            },
             approveBundledDaemon: {
                 try Self.requireDaemonApproval(
                     status: { effects.serviceStatus() },
@@ -241,7 +246,7 @@ final class OrbitState {
     static func readyDaemon(
         status: () async throws -> AgentStatus,
         externalInstalled: () -> Bool,
-        registrationEligibility: () -> RegistrationEligibility,
+        registrationEligibility: () async -> RegistrationEligibility,
         approveBundledDaemon: () throws -> Void,
         timeout: Duration = .seconds(5),
         pollInterval: Duration = .milliseconds(200)
@@ -254,7 +259,12 @@ final class OrbitState {
         let external = externalInstalled()
         // Eligibility is decided only when registration is otherwise on the table. It never
         // claims ownership of an existing daemon; it only says whether this copy may register.
-        let refusal: String? = external ? nil : registrationEligibility().refusal
+        let refusal: String?
+        if external {
+            refusal = nil
+        } else {
+            refusal = await registrationEligibility().refusal
+        }
         if !external, refusal == nil {
             try approveBundledDaemon()
         }

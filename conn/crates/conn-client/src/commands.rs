@@ -244,7 +244,10 @@ fn extract_rpc_message(val: &serde_json::Value) -> Option<String> {
     {
         return Some(msg.trim().to_owned());
     }
-    if let Some(reasons) = val.get("reasons").and_then(serde_json::Value::as_array) {
+    if let Some(reasons) = val
+        .as_array()
+        .or_else(|| val.get("reasons").and_then(serde_json::Value::as_array))
+    {
         for reason in reasons {
             if let Some(err) = reason.get("error").and_then(extract_rpc_message) {
                 return Some(err);
@@ -1116,7 +1119,33 @@ mod tests {
         }));
         assert_eq!(
             format_client_error(&err),
-            "Provider instance \"codex\" is disabled."
+            "Provider instance \"codex\" is disabled.",
+            "object reasons array extracts nested message"
+        );
+    }
+
+    #[test]
+    fn format_client_error_extracts_bare_cause_array_message() {
+        let fail = crate::ClientError::Rpc(json!([{
+            "_tag": "Fail",
+            "error": {
+                "message": "Answer validation failed."
+            }
+        }]));
+        assert_eq!(
+            format_client_error(&fail),
+            "Answer validation failed.",
+            "bare cause array from driver Exit::Failure extracts message"
+        );
+
+        let die = crate::ClientError::Rpc(json!([{
+            "_tag": "Die",
+            "defect": "Unexpected handler defect"
+        }]));
+        assert_eq!(
+            format_client_error(&die),
+            "Unexpected handler defect",
+            "bare cause array extracts defect string"
         );
     }
 

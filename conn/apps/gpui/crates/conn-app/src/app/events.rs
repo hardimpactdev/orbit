@@ -325,6 +325,7 @@ impl ConnApp {
         self.restore_history(cx);
         self.sync_pending_sends(cx);
         self.sync_annotations_state(project_id.as_deref(), cx);
+        self.settle_question_reconciles(cx);
     }
 
     /// Moves connection events onto the GPUI thread, one batch per wake.
@@ -543,9 +544,22 @@ impl ConnApp {
                 }
                 if matches!(status, ConnectionStatus::Connected) {
                     self.orbit.connecting_server_id = None;
+                    let env = self.server_url.clone();
+                    self.clear_stream_retries_for_env(env.as_deref());
                 } else {
                     // A reconnect may reach another server: its next snapshot confirms who.
                     self.primary_confirmed = false;
+                    if matches!(
+                        status,
+                        ConnectionStatus::Reconnecting { .. } | ConnectionStatus::Failed(_)
+                    ) {
+                        let env = self.server_url.clone();
+                        self.fail_question_reconciles_for_env(
+                            env.as_deref(),
+                            "Connection lost. Try again.",
+                            cx,
+                        );
+                    }
                 }
                 self.perf_shell_pending = true;
                 self.watch_primary_status(&status, cx);
@@ -586,7 +600,19 @@ impl ConnApp {
                     .map(|(_, opened_at)| (thread_stream_item_kind(&item), *opened_at));
                 let apply_start = std::time::Instant::now();
                 let env = self.server_url.clone();
+                let synchronized = matches!(
+                    item,
+                    conn_contract::OrchestrationV2ThreadStreamItem::Synchronized(_)
+                );
                 self.apply_thread_item(env.as_deref(), &thread_id, generation, item);
+                if synchronized {
+                    self.note_thread_stream_synchronized(
+                        env.as_deref(),
+                        &thread_id,
+                        generation,
+                        cx,
+                    );
+                }
                 if self.task_agent_thread() == Some(thread_id.as_str()) {
                     self.sync_task_agent_chat(cx);
                 }
@@ -606,7 +632,7 @@ impl ConnApp {
                 generation,
             } => {
                 let env = self.server_url.clone();
-                self.thread_stale(env.as_deref(), &thread_id, generation);
+                self.thread_stale(env.as_deref(), &thread_id, generation, cx);
             }
             ClientEvent::ServerConfig(event) => self.apply_server_config_event(*event, cx),
             ClientEvent::PanelRequest(request) => {
@@ -649,14 +675,17 @@ impl ConnApp {
                         .as_deref()
                         .is_some_and(conn_cache::is_thread_not_found_error)
                     {
+                        self.clear_thread_recovery(env.as_deref(), &key, cx);
                         self.forget_missing_thread(env.as_deref(), &key, generation);
                         return;
                     }
                     if self.keeps_stream(&key) {
-                        // A refused stream stays down until the next connection: asking again at once
-                        // loops against a server that refuses it.
+                        // A refused stream stays down unless it is an actively open thread, which
+                        // gets a narrow, bounded backoff retry so plain fallback recovers without
+                        // looping against a permanently refusing server.
                         if let Some(error) = error {
                             eprintln!("thread stream {key} ended: {error}");
+                            self.handle_thread_stream_error(env.as_deref(), &key, generation, cx);
                         } else {
                             self.ended_threads.insert(key);
                             self.resubscribe_ended_threads();

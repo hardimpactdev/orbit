@@ -1,12 +1,17 @@
 //! Timeline reads: the bounded thread, history pages, the outline, jump windows and the
 //! transcript, each read row by row with the visibility rule and what a run fork inherits.
 
-use rusqlite::params;
+use std::collections::{HashSet, VecDeque};
+
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::seek::{Direction, Timeline};
 use crate::transcript::RowSink;
-use crate::{HistoryAnchor, HistoryView, ThreadHistory, history};
+use crate::{
+    HistoryAnchor, HistoryView, ThreadHistory, ThreadReadPage, ThreadReadQuery,
+    ThreadReadSelection, ThreadReadView, history,
+};
 
 use super::read_thread::sort_messages_by_turn_items;
 use super::receipts::{ReceiptOwner, latest_sequence};
@@ -221,23 +226,7 @@ impl StoreRead<'_> {
         )?;
         let turn_items = history::window_turn_items(&control["thread"]["id"], &rows, dependencies);
         self.hydrate_control(thread_id, &mut control, &cohort, &turn_items)?;
-        let (message_ids, run_ids) = history::message_scope(&control, &turn_items);
-        let mut messages = self.query_json(
-            "SELECT body FROM entities WHERE thread_id=?1 AND kind='messages' AND id IN (
-                SELECT value FROM json_each(?2)
-                UNION ALL
-                SELECT id FROM history_rows INDEXED BY history_messages WHERE thread_id=?1 AND kind='messages'
-                  AND descriptor ->> '$.runId' IN (SELECT value FROM json_each(?3))
-                UNION ALL
-                SELECT id FROM history_rows INDEXED BY history_special_messages WHERE thread_id=?1 AND kind='messages'
-                  AND descriptor ->> '$.special'=1
-             ) ORDER BY first_seq",
-            params![
-                thread_id,
-                Value::from(message_ids).to_string(),
-                Value::from(run_ids).to_string()
-            ],
-        )?;
+        let mut messages = self.bounded_messages(thread_id, &timeline, &control, &turn_items)?;
         sort_messages_by_turn_items(&mut messages, &turn_items);
         let latest_local_turn_ordinal = self
             .conn
@@ -254,6 +243,115 @@ impl StoreRead<'_> {
             has_more_history: window.has_more_history,
             latest_local_turn_ordinal,
         }))
+    }
+
+    /// Select and hydrate canonical messages for a bounded snapshot using compact descriptors
+    /// first, trimming older finalized duplicates only when their visible turn item is
+    /// recoverable through `/history`.
+    fn bounded_messages(
+        &self,
+        thread_id: &str,
+        timeline: &Timeline,
+        control: &Value,
+        turn_items: &[Value],
+    ) -> StoreResult<Vec<Value>> {
+        let (message_ids, run_ids) = history::message_scope(control, turn_items);
+        let required: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
+        let queued_runs = history::queued_run_ids(control);
+
+        let run_messages: Vec<history::MessageDescriptor> = if run_ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, descriptor FROM history_rows INDEXED BY history_messages
+                     WHERE thread_id = ?1 AND kind = 'messages'
+                       AND descriptor ->> '$.runId' IN (SELECT value FROM json_each(?2))
+                     ORDER BY first_seq",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(
+                    params![thread_id, Value::from(run_ids).to_string()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, raw) = row.map_err(err)?;
+                let descriptor = parse(raw)?;
+                let streaming_val = descriptor.get("streaming");
+                out.push(history::MessageDescriptor {
+                    id,
+                    run_id: descriptor["runId"].as_str().map(str::to_owned),
+                    streaming: streaming_val.and_then(Value::as_i64) == Some(1)
+                        || streaming_val.and_then(Value::as_bool) == Some(true),
+                    known_finalized: streaming_val.is_some(),
+                    special: descriptor["special"].as_i64() == Some(1)
+                        || descriptor["special"].as_bool() == Some(true),
+                    bytes: descriptor["bytes"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(0),
+                });
+            }
+            out
+        };
+
+        let selected_run_ids = if history::run_messages_fit(&run_messages, &required, &queued_runs)
+        {
+            run_messages.into_iter().map(|m| m.id).collect()
+        } else {
+            let candidate_ids =
+                history::trimmable_candidate_ids(&run_messages, &required, &queued_runs);
+            let recoverable: HashSet<String> = if candidate_ids.is_empty() {
+                HashSet::new()
+            } else {
+                let local = timeline.0.last();
+                self.query_json(
+                    "SELECT descriptor FROM history_rows INDEXED BY history_turn_item_messages
+                     WHERE thread_id = ?1 AND kind = 'turnItems'
+                       AND descriptor ->> '$.type' IN ('user_message', 'assistant_message')
+                       AND descriptor ->> '$.messageId' IS NOT NULL
+                       AND descriptor ->> '$.messageId' IN (SELECT value FROM json_each(?2))",
+                    params![thread_id, json!(candidate_ids).to_string()],
+                )?
+                .into_iter()
+                .filter(|item| {
+                    !matches!(
+                        item["status"].as_str(),
+                        Some("pending" | "running" | "waiting")
+                    ) && local.is_some_and(|segment| segment.shows(item))
+                })
+                .filter_map(|item| item["messageId"].as_str().map(str::to_owned))
+                .collect()
+            };
+            history::select_bounded_run_messages(
+                &run_messages,
+                &required,
+                &queued_runs,
+                &recoverable,
+            )
+        };
+        drop(required);
+
+        let mut hydrate_ids = Vec::with_capacity(message_ids.len() + selected_run_ids.len());
+        let mut seen = HashSet::new();
+        for id in message_ids.into_iter().chain(selected_run_ids) {
+            if seen.insert(id.clone()) {
+                hydrate_ids.push(id);
+            }
+        }
+        self.query_json(
+            "SELECT body FROM entities WHERE thread_id=?1 AND kind='messages' AND id IN (
+                SELECT value FROM json_each(?2)
+                UNION ALL
+                SELECT id FROM history_rows INDEXED BY history_special_messages WHERE thread_id=?1 AND kind='messages'
+                  AND descriptor ->> '$.special'=1
+             ) ORDER BY first_seq",
+            params![thread_id, Value::from(hydrate_ids).to_string()],
+        )
     }
 
     /// Load the live records, the runs represented in this window and their dependencies.
@@ -456,6 +554,280 @@ impl StoreRead<'_> {
         Ok(Some(conn_contract::ThreadOutline {
             snapshot_sequence: self.high_water(),
             markers: outline.markers,
+        }))
+    }
+
+    /// Bounded read for `conn_thread_read`: scans compact descriptors through [`Self::visible_rows`]
+    /// to assign global zero-based visible positions and select only the requested page, then
+    /// materializes only those selected items, their message provenance, and the thread metadata.
+    pub(crate) fn thread_read(
+        &self,
+        thread_id: &str,
+        query: &ThreadReadQuery,
+    ) -> StoreResult<Option<ThreadReadPage>> {
+        let Some((thread, updated_at)) = self.live_thread(thread_id)? else {
+            return Ok(None);
+        };
+        if !thread["deletedAt"].is_null() {
+            return Ok(None);
+        }
+        let mut sink = ThreadReadSink::new(query.view, &query.selection);
+        self.visible_rows(&thread, &mut sink)?;
+
+        let mut item_stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'turnItems' AND id = ?2",
+            )
+            .map_err(err)?;
+        let mut rows = Vec::with_capacity(sink.selected.len());
+        let mut message_ids = Vec::new();
+        let mut seen_messages = HashSet::new();
+        for selected in sink.selected {
+            let item = match selected.synthetic_item {
+                Some(item) => item,
+                None => {
+                    let body: String = item_stmt
+                        .query_row(
+                            params![selected.source_thread_id, selected.source_item_id],
+                            |row| row.get(0),
+                        )
+                        .map_err(err)?;
+                    parse(body)?
+                }
+            };
+            if matches!(
+                item["type"].as_str(),
+                Some("user_message" | "assistant_message")
+            ) && let Some(message_id) = item["messageId"].as_str()
+                && seen_messages.insert(message_id.to_owned())
+            {
+                message_ids.push(message_id.to_owned());
+            }
+            rows.push(json!({
+                "position": selected.position,
+                "visibility": selected.visibility,
+                "sourceThreadId": selected.source_thread_id,
+                "sourceItemId": selected.source_item_id,
+                "item": item,
+            }));
+        }
+
+        let mut messages = Vec::with_capacity(message_ids.len());
+        if !message_ids.is_empty() {
+            let mut msg_stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'messages' AND id = ?2",
+                )
+                .map_err(err)?;
+            for message_id in &message_ids {
+                let Some(body) = msg_stmt
+                    .query_row(params![thread_id, message_id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
+                    .map_err(err)?
+                else {
+                    continue;
+                };
+                let message = parse(body)?;
+                let mut meta = json!({
+                    "id": message["id"],
+                    "createdBy": message["createdBy"],
+                    "creationSource": message["creationSource"],
+                });
+                if let Some(sender) = message.get("senderThreadId") {
+                    meta["senderThreadId"] = sender.clone();
+                }
+                messages.push(meta);
+            }
+        }
+
+        let run_count: usize = self
+            .conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM history_rows INDEXED BY history_latest_run
+                 WHERE thread_id = ?1 AND kind = 'runs'",
+            )
+            .map_err(err)?
+            .query_row([thread_id], |row| row.get::<_, i64>(0))
+            .map_err(err)?
+            .max(0) as usize;
+        let latest_run_id: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM history_rows INDEXED BY history_latest_run
+                 WHERE thread_id = ?1 AND kind = 'runs'
+                 ORDER BY ordinal DESC, first_seq DESC
+                 LIMIT 1",
+            )
+            .map_err(err)?
+            .query_row([thread_id], |row| row.get(0))
+            .optional()
+            .map_err(err)?;
+        let active_run_id: Option<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, ordinal, first_seq FROM history_rows INDEXED BY history_active
+                     WHERE thread_id = ?1 AND kind = 'runs'
+                       AND kind NOT IN ('turnItems','messages')
+                       AND descriptor ->> '$.status' IN ('preparing','starting','running','waiting')",
+                )
+                .map_err(err)?;
+            let mut active_rows = stmt
+                .query_map([thread_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(err)?;
+            active_rows.sort_by_key(|(_, ordinal, first_seq)| ((*ordinal).max(0), *first_seq));
+            active_rows.pop().map(|(id, _, _)| id)
+        };
+        let recent_run_ids: Vec<String> = if query.run_limit == 0 {
+            Vec::new()
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id FROM history_rows INDEXED BY history_latest_run
+                     WHERE thread_id = ?1 AND kind = 'runs'
+                     ORDER BY ordinal DESC, first_seq ASC
+                     LIMIT ?2",
+                )
+                .map_err(err)?;
+            let limit = i64::try_from(query.run_limit).unwrap_or(i64::MAX);
+            stmt.query_map(params![thread_id, limit], |row| row.get(0))
+                .map_err(err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(err)?
+        };
+
+        let mut wanted_runs = Vec::new();
+        let mut seen_runs = HashSet::new();
+        for id in recent_run_ids
+            .iter()
+            .chain(latest_run_id.iter())
+            .chain(active_run_id.iter())
+        {
+            if seen_runs.insert(id.as_str()) {
+                wanted_runs.push(id.as_str());
+            }
+        }
+        let hydrated_runs = if wanted_runs.is_empty() {
+            Vec::new()
+        } else {
+            self.query_json(
+                "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'runs'
+                 AND id IN (SELECT value FROM json_each(?2)) ORDER BY first_seq",
+                params![thread_id, json!(wanted_runs).to_string()],
+            )?
+        };
+        let latest_run = latest_run_id
+            .as_deref()
+            .and_then(|id| hydrated_runs.iter().find(|run| run["id"] == id).cloned());
+        let active_run = active_run_id
+            .as_deref()
+            .and_then(|id| hydrated_runs.iter().find(|run| run["id"] == id).cloned());
+        let recent_set: HashSet<&str> = recent_run_ids.iter().map(String::as_str).collect();
+        let mut recent_runs: Vec<Value> = hydrated_runs
+            .into_iter()
+            .filter(|run| run["id"].as_str().is_some_and(|id| recent_set.contains(id)))
+            .collect();
+        recent_runs.sort_by_key(|run| std::cmp::Reverse(run["ordinal"].as_u64().unwrap_or(0)));
+
+        let mut seen_attempts = HashSet::new();
+        let attempt_ids: Vec<&str> = recent_runs
+            .iter()
+            .filter_map(|run| run["activeAttemptId"].as_str())
+            .filter(|id| seen_attempts.insert(*id))
+            .collect();
+        let provider_turns = if attempt_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.query_json(
+                "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'providerTurns'
+                 AND id IN (
+                     SELECT id FROM history_rows INDEXED BY history_cohort
+                     WHERE thread_id = ?1 AND kind = 'providerTurns'
+                       AND kind NOT IN ('turnItems','messages')
+                       AND (CASE WHEN kind='providerTurns' THEN descriptor ->> '$.runAttemptId'
+                            ELSE descriptor ->> '$.runId' END) IN (SELECT value FROM json_each(?2))
+                 ) ORDER BY first_seq",
+                params![thread_id, json!(attempt_ids).to_string()],
+            )?
+            .into_iter()
+            .map(|turn| {
+                json!({
+                    "runAttemptId": turn["runAttemptId"],
+                    "ordinal": turn["ordinal"],
+                    "model": turn["model"],
+                })
+            })
+            .collect()
+        };
+
+        let pending_rows = self.query_json(
+            "SELECT descriptor FROM history_rows INDEXED BY history_active
+             WHERE thread_id = ?1 AND kind = 'runtimeRequests'
+               AND kind NOT IN ('turnItems','messages')
+               AND descriptor ->> '$.status' = 'pending'
+             ORDER BY first_seq",
+            [thread_id],
+        )?;
+        let pending_request_count = pending_rows.len();
+        let user_input_ids: Vec<&str> = pending_rows
+            .iter()
+            .filter(|request| request["kind"] == "user_input")
+            .filter_map(|request| request["id"].as_str())
+            .collect();
+        let asked_ids: HashSet<String> = if user_input_ids.is_empty() {
+            HashSet::new()
+        } else {
+            self.query_json(
+                "SELECT descriptor FROM history_rows INDEXED BY history_questions
+                 WHERE thread_id = ?1 AND kind = 'turnItems'
+                   AND descriptor ->> '$.type' IN ('user_input_request','approval_request')
+                   AND descriptor ->> '$.requestId' IN (SELECT value FROM json_each(?2))",
+                params![thread_id, json!(user_input_ids).to_string()],
+            )?
+            .into_iter()
+            .filter(|item| item["type"] == "user_input_request")
+            .filter_map(|item| item["requestId"].as_str().map(str::to_owned))
+            .collect()
+        };
+        let pending_requests: Vec<Value> = pending_rows
+            .iter()
+            .filter(|request| {
+                request["kind"] != "user_input"
+                    || request["id"]
+                        .as_str()
+                        .is_some_and(|id| asked_ids.contains(id))
+            })
+            .map(|request| json!({"requestId": request["id"], "kind": request["kind"]}))
+            .collect();
+
+        Ok(Some(ThreadReadPage {
+            thread,
+            updated_at,
+            item_count: sink.item_count,
+            run_count,
+            latest_run,
+            active_run,
+            recent_runs,
+            provider_turns,
+            pending_request_count,
+            pending_requests,
+            rows,
+            messages,
+            has_more: sink.has_more,
+            has_earlier: sink.has_earlier,
         }))
     }
 
@@ -794,5 +1166,114 @@ impl StoreRead<'_> {
             }),
         });
         Ok(())
+    }
+}
+
+struct SelectedRow {
+    position: usize,
+    visibility: String,
+    source_thread_id: String,
+    source_item_id: String,
+    synthetic_item: Option<Value>,
+}
+
+struct ThreadReadSink<'a> {
+    view: ThreadReadView,
+    selection: &'a ThreadReadSelection,
+    item_count: usize,
+    selected: VecDeque<SelectedRow>,
+    has_more: bool,
+    has_earlier: bool,
+}
+
+impl<'a> ThreadReadSink<'a> {
+    fn new(view: ThreadReadView, selection: &'a ThreadReadSelection) -> Self {
+        let capacity = match selection {
+            ThreadReadSelection::ItemId(_) => 1,
+            ThreadReadSelection::NewestFirst { limit, .. }
+            | ThreadReadSelection::OldestFirst { limit, .. } => (*limit).min(100),
+        };
+        Self {
+            view,
+            selection,
+            item_count: 0,
+            selected: VecDeque::with_capacity(capacity),
+            has_more: false,
+            has_earlier: false,
+        }
+    }
+}
+
+impl RowSink for ThreadReadSink<'_> {
+    const ITEMS_SQL: &'static str = crate::outline::ROWS;
+
+    fn has_room(&self, _: u64) -> bool {
+        true
+    }
+
+    fn push(
+        &mut self,
+        visibility: &str,
+        source_thread_id: Value,
+        source_item_id: Value,
+        item: Value,
+        item_bytes: Option<usize>,
+    ) -> Result<bool, String> {
+        let position = self.item_count;
+        self.item_count += 1;
+        let kind = item["type"].as_str().unwrap_or_default();
+        let matches_view = match self.view {
+            ThreadReadView::Activity => true,
+            ThreadReadView::Messages => {
+                matches!(kind, "user_message" | "assistant_message" | "proposed_plan")
+            }
+        };
+        let make_entry = |item: Value| SelectedRow {
+            position,
+            visibility: visibility.to_owned(),
+            source_thread_id: source_thread_id.as_str().unwrap_or_default().to_owned(),
+            source_item_id: source_item_id.as_str().unwrap_or_default().to_owned(),
+            synthetic_item: item_bytes.is_none().then_some(item),
+        };
+        match self.selection {
+            ThreadReadSelection::ItemId(target) => {
+                if source_item_id.as_str() == Some(target.as_str()) {
+                    self.selected.push_back(make_entry(item));
+                }
+            }
+            ThreadReadSelection::NewestFirst {
+                after,
+                before,
+                limit,
+            } => {
+                let pos = i64::try_from(position).unwrap_or(i64::MAX);
+                let in_bounds =
+                    before.is_none_or(|b| (position as u64) < b) && after.is_none_or(|a| pos > a);
+                if matches_view && in_bounds {
+                    if *limit == 0 {
+                        self.has_earlier = true;
+                    } else {
+                        if self.selected.len() == *limit {
+                            self.selected.pop_front();
+                            self.has_earlier = true;
+                        }
+                        self.selected.push_back(make_entry(item));
+                    }
+                }
+            }
+            ThreadReadSelection::OldestFirst { after, limit } => {
+                if matches_view {
+                    let pos = i64::try_from(position).unwrap_or(i64::MAX);
+                    if pos <= *after {
+                        self.has_earlier = true;
+                    } else if self.selected.len() < *limit {
+                        self.selected.push_back(make_entry(item));
+                    } else {
+                        self.has_more = true;
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 }

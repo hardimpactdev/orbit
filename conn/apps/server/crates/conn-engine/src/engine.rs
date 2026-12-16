@@ -3190,6 +3190,20 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn thread_read(
+        &self,
+        thread_id: ThreadId,
+        query: crate::ThreadReadQuery,
+    ) -> BoxFuture<'_, Result<Option<crate::ThreadReadPage>, EngineError<GetThreadProjectionError>>>
+    {
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.thread_read(thread_id.as_str(), &query))
+                .await
+                .map_err(EngineError::Internal)
+        })
+    }
+
     fn thread_history_window(
         &self,
         thread_id: ThreadId,

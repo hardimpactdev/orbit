@@ -2900,27 +2900,46 @@ class WorkflowTests(unittest.TestCase):
                 f"{hashlib.sha256(darwin_bytes_a2).hexdigest()}  {darwin_name}\n"
             )
 
-            # Simulate Attempt 1 already having published immutable assets to builds-main.
+            # First publish validates both Linux and Darwin attempt artifacts, but uploads only Linux publicly.
+            first_uploaded = []
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
+                mock.patch.object(github, "rolling_release", return_value=77),
+                mock.patch.object(github, "assets", return_value=[]),
+                mock.patch.object(github, "upload", side_effect=lambda *a: first_uploaded.append(a[1].name)),
+            ):
+                github.publish(assets_dir, sha, ["orbit-agent"])
+            self.assertEqual(first_uploaded, [linux_name, f"{linux_name}.sha256"])
+
+            # Simulate Attempt 1 already having published immutable Linux assets (and also with legacy Darwin).
             linux_a1_sha = hashlib.sha256(b"linux-attempt-1").hexdigest()
             darwin_a1_sha = hashlib.sha256(b"darwin-attempt-1").hexdigest()
             linux_a1_csum = f"{linux_a1_sha}  {linux_name}\n".encode()
             darwin_a1_csum = f"{darwin_a1_sha}  {darwin_name}\n".encode()
-            existing = [
+            linux_existing = [
                 {"id": 1, "name": linux_name, "state": "uploaded", "digest": f"sha256:{linux_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
                 {"id": 2, "name": f"{linux_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(linux_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
+            ]
+            legacy_existing = linux_existing + [
                 {"id": 3, "name": darwin_name, "state": "uploaded", "digest": f"sha256:{darwin_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
                 {"id": 4, "name": f"{darwin_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(darwin_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
             ]
-            uploaded = []
-            with (
-                mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
-                mock.patch.object(github, "rolling_release", return_value=77),
-                mock.patch.object(github, "assets", return_value=existing),
-                mock.patch.object(github, "upload", side_effect=lambda *a: uploaded.append(a)),
-            ):
-                github.publish(assets_dir, sha, ["orbit-agent"])
-            # Already-published Attempt 1 assets stay immutable; full rerun succeeds with zero overwrites.
-            self.assertEqual(uploaded, [])
+            for existing in (linux_existing, legacy_existing):
+                uploaded = []
+                (linux_dir / f"{linux_name}.sha256").write_text(
+                    f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+                )
+                with (
+                    mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
+                    mock.patch.object(github, "rolling_release", return_value=77),
+                    mock.patch.object(github, "assets", return_value=existing),
+                    mock.patch.object(github, "upload", side_effect=lambda *a: uploaded.append(a)),
+                    mock.patch.object(github, "gh") as gh_mock,
+                ):
+                    github.publish(assets_dir, sha, ["orbit-agent"])
+                # Already-published Attempt 1 assets stay immutable; full rerun succeeds with zero overwrites or deletions.
+                self.assertEqual(uploaded, [])
+                gh_mock.assert_not_called()
 
             # Negative control: if attempt-1 and attempt-2 were mixed (broken pattern), publish refuses.
             dup_dir = assets_dir / "release-orbit-agent-attempt-1"

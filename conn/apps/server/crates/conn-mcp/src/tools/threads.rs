@@ -2,8 +2,10 @@
 
 use std::time::Duration;
 
-use conn_contract::{OrchestrationV2LinkedSender, from_json};
-use conn_engine::EngineError;
+use conn_contract::{OrchestrationV2LinkedSender, ThreadId, from_json};
+use conn_engine::{
+    EngineError, ThreadReadPage, ThreadReadQuery, ThreadReadSelection, ThreadReadView,
+};
 use serde_json::{Value, json};
 
 use super::{
@@ -22,7 +24,6 @@ const DEFAULT_ITEM_MAX_CHARS: usize = 500;
 const READ_RESULT_MAX_BYTES: usize = 30_000;
 const DEFAULT_WAIT_MS: u64 = 10 * 60 * 1000;
 pub(super) const MAX_WAIT_MS: u64 = 60 * 60 * 1000;
-const MESSAGE_VIEW_TYPES: [&str; 3] = ["user_message", "assistant_message", "proposed_plan"];
 
 fn thread_id(args: &Args) -> &str {
     str_arg(args, "threadId").unwrap_or_default()
@@ -164,8 +165,49 @@ pub(super) async fn list(cx: &Cx<'_>, args: &Args) -> ToolResult {
     }))
 }
 
+async fn read_thread_page(
+    cx: &Cx<'_>,
+    thread_id: &str,
+    query: &ThreadReadQuery,
+) -> Result<ThreadReadPage, ToolError> {
+    match cx
+        .engine()
+        .thread_read(ThreadId::from(thread_id), query.clone())
+        .await
+    {
+        Ok(Some(page)) => Ok(page),
+        Ok(None) | Err(EngineError::Rejected(_)) => Err(fail(
+            "thread_not_found",
+            format!("Thread {thread_id} is no longer available."),
+        )),
+        Err(EngineError::Internal(message)) => Err(internal(message)),
+    }
+}
+
+/// Bounded read of `threadId` with the same `thread_<id>` chip fallback as [`chip_thread`].
+async fn chip_thread_read(
+    cx: &Cx<'_>,
+    args: &Args,
+    query: &ThreadReadQuery,
+) -> Result<ThreadReadPage, ToolError> {
+    let id = thread_id(args);
+    let found = read_thread_page(cx, id, query).await;
+    if let Some(bare) = id.strip_prefix("thread_").filter(|bare| !bare.is_empty())
+        && matches!(
+            found,
+            Err(ToolError::Failure {
+                code: "thread_not_found",
+                ..
+            })
+        )
+        && let Ok(page) = read_thread_page(cx, bare, query).await
+    {
+        return Ok(page);
+    }
+    found
+}
+
 pub(super) async fn read(cx: &Cx<'_>, args: &Args) -> ToolResult {
-    let (_, projection) = chip_thread(cx, args).await?;
     let view_name = str_arg(args, "view").unwrap_or("messages");
     let limit = u64_arg(args, "limit").map_or(DEFAULT_READ_LIMIT, |l| l.min(100) as usize);
     let max_chars =
@@ -177,53 +219,30 @@ pub(super) async fn read(cx: &Cx<'_>, args: &Args) -> ToolResult {
     // Thread callers read newest first; clients (the CLI, Swamp) page forward from the start.
     let newest_first = before.is_some()
         || (after.is_none() && item_id.is_none() && cx.caller_thread_id().is_some());
-
-    let rows: Vec<&Value> = projection["visibleTurnItems"]
-        .as_array()
-        .map(|r| r.iter().collect())
-        .unwrap_or_default();
-    let in_view = |row: &&Value| {
-        view_name == "activity"
-            || MESSAGE_VIEW_TYPES.contains(&row["item"]["type"].as_str().unwrap_or(""))
-    };
-    let position = |row: &Value| row["position"].as_i64().unwrap_or(0);
-    let (page, mut has_more, has_earlier): (Vec<&Value>, bool, bool) = if let Some(item) = item_id {
-        let found: Vec<&Value> = rows
-            .iter()
-            .copied()
-            .filter(|r| r["sourceItemId"] == item)
-            .collect();
-        (found, false, false)
+    let selection = if let Some(item) = item_id {
+        ThreadReadSelection::ItemId(item.to_owned())
     } else if newest_first {
-        let matching: Vec<&Value> = rows
-            .iter()
-            .copied()
-            .filter(in_view)
-            .filter(|r| before.is_none_or(|b| position(r) < b as i64))
-            .filter(|r| after.is_none_or(|a| position(r) > a))
-            .collect();
-        let start = matching.len().saturating_sub(limit);
-        (matching[start..].to_vec(), false, start > 0)
+        ThreadReadSelection::NewestFirst {
+            after,
+            before,
+            limit,
+        }
     } else {
-        let after = after.unwrap_or(-1);
-        let matching: Vec<&Value> = rows
-            .iter()
-            .copied()
-            .filter(in_view)
-            .filter(|r| position(r) > after)
-            .collect();
-        let earlier = rows
-            .iter()
-            .copied()
-            .filter(in_view)
-            .any(|r| position(r) <= after);
-        (
-            matching.iter().copied().take(limit).collect(),
-            matching.len() > limit,
-            earlier,
-        )
+        ThreadReadSelection::OldestFirst {
+            after: after.unwrap_or(-1),
+            limit,
+        }
     };
-    let messages: &[Value] = projection["messages"].as_array().map_or(&[], Vec::as_slice);
+    let query = ThreadReadQuery {
+        view: if view_name == "activity" {
+            ThreadReadView::Activity
+        } else {
+            ThreadReadView::Messages
+        },
+        selection,
+        run_limit,
+    };
+    let page = chip_thread_read(cx, args, &query).await?;
     let offset = if item_id.is_some() {
         u64_arg(args, "textOffset").unwrap_or(0) as usize
     } else {
@@ -234,62 +253,45 @@ pub(super) async fn read(cx: &Cx<'_>, args: &Args) -> ToolResult {
     } else {
         view::Page::Later
     };
-    let mut thread =
-        view::thread_detail(cx.config(), cx.caller, &projection, &now_iso(), page_kind);
-    // What the thread waits on, so a parent in another environment can relay it. A question
-    // counts once `conn_pending_request` can read its item.
-    let asked = |request: &Value| {
-        request["kind"] != "user_input"
-            || projection["turnItems"].as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|i| i["type"] == "user_input_request" && i["requestId"] == request["id"])
-            })
-    };
-    thread["pendingRequests"] = projection["runtimeRequests"]
-        .as_array()
-        .map_or_else(Vec::new, |requests| {
-            requests
-                .iter()
-                .filter(|r| r["status"] == "pending" && asked(r))
-                .map(|r| json!({"requestId": r["id"], "kind": r["kind"]}))
-                .collect()
-        })
-        .into();
-    let mut runs: Vec<&Value> = projection["runs"]
-        .as_array()
-        .map(|r| r.iter().collect())
-        .unwrap_or_default();
-    runs.sort_by_key(|run| std::cmp::Reverse(run["ordinal"].as_u64().unwrap_or(0)));
-    let recent_runs: Vec<Value> = runs
-        .into_iter()
-        .take(run_limit)
-        .map(|run| view::thread_run(&projection, run))
-        .collect();
-
-    let total = page.len();
-    let (items, start) = items_within_budget(
-        &json!({"thread": thread, "recentRuns": recent_runs}),
-        &page,
-        messages,
-        max_chars,
-        offset,
-        newest_first,
-    );
-    if !newest_first && items.len() < total {
-        has_more = true;
-    }
-    let earlier = (has_earlier || start > 0)
-        .then(|| items.first().map(|i| i["position"].clone()))
-        .flatten();
-    Ok(json!({
-        "thread": thread,
-        "recentRuns": recent_runs,
-        "nextPosition": items.last().map_or(Value::Null, |i| i["position"].clone()),
-        "hasMore": has_more,
-        "earlierPosition": earlier,
-        "items": items,
-    }))
+    let thread =
+        view::thread_detail_from_read(cx.config(), cx.caller, &page, &now_iso(), page_kind);
+    // Format items, enforce the byte budget and drop the materialized page off the reactor.
+    tokio::task::spawn_blocking(move || {
+        let recent_runs: Vec<Value> = page
+            .recent_runs
+            .iter()
+            .map(|run| view::thread_run(&page.provider_turns, run))
+            .collect();
+        let row_refs: Vec<&Value> = page.rows.iter().collect();
+        let total = row_refs.len();
+        let (items, start) = items_within_budget(
+            &json!({"thread": thread, "recentRuns": recent_runs}),
+            &row_refs,
+            &page.messages,
+            max_chars,
+            offset,
+            newest_first,
+        );
+        let mut has_more = page.has_more;
+        if !newest_first && items.len() < total {
+            has_more = true;
+        }
+        let earlier = (page.has_earlier || start > 0)
+            .then(|| items.first().map(|i| i["position"].clone()))
+            .flatten();
+        let result = json!({
+            "thread": thread,
+            "recentRuns": recent_runs,
+            "nextPosition": items.last().map_or(Value::Null, |i| i["position"].clone()),
+            "hasMore": has_more,
+            "earlierPosition": earlier,
+            "items": items,
+        });
+        drop(page);
+        result
+    })
+    .await
+    .map_err(|e| internal(e.to_string()))
 }
 
 /// `timelineItemsWithinBudget`: the items, taken from the end the caller pages toward, whose

@@ -478,3 +478,126 @@ cases:
                 status: 200
                 json:
                   - {path: data.previous_default, equals: true}
+
+  - id: linux-task-capacity-queue-and-opt-in-gate
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 1800
+    covers:
+      - "setting task_instances: false on the only Linux app-dev candidate causes task:start to fail fast with instance.no_eligible_task_node without queueing"
+      - "enabling task_instances: true with task_slots: 1 admits the first task and queues the second with start_waiting.code instance.task_capacity_reached and position 1"
+      - "cancelling the first task destroys its Instance and post-commit wakes the Linux FIFO queue so the waiting task provisions without timers"
+    summary: >-
+      Verify Linux task opt-in fail-fast refusal (instance.no_eligible_task_node), shared task_slots admission cap,
+      durable Linux FIFO wait (instance.task_capacity_reached), and post-commit destroy wakeup on app-dev.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: first, project_id: "${proj.id}", title: Proof Linux slot holder}
+      - task_fixture: {as: second, project_id: "${proj.id}", title: Proof Linux FIFO waiter}
+    stages:
+      - act:
+          - api:
+              method: PATCH
+              path: nodes/app-dev/settings
+              body: {task_instances: false, task_slots: null}
+              expect: {status: 200}
+          - api:
+              method: POST
+              path: "tasks/${first.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: instance.no_eligible_task_node}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${first.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.start_waiting, is_null: true}
+                  - {path: data.instance_id, is_null: true}
+      - act:
+          - api:
+              method: PATCH
+              path: nodes/app-dev/settings
+              body: {task_instances: true, task_slots: 1}
+              expect: {status: 200}
+          - api:
+              method: POST
+              path: "tasks/${first.id}/start"
+              operation_seconds: 900
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+          - api:
+              method: GET
+              path: "tasks/${first.id}"
+              until_seconds: 900
+              save: {data.instance_id: first_instance}
+              expect:
+                status: 200
+                json:
+                  - {path: data.instance_id, not_null: true}
+          - api:
+              method: POST
+              path: "tasks/${second.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${second.id}"}
+                  - {path: result.waiting.code, equals: instance.task_capacity_reached}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${second.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting.code, equals: instance.task_capacity_reached}
+                  - {path: data.start_waiting.position, equals: 1}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${first.id}/cancel"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: GET
+              path: "tasks/${second.id}"
+              until_seconds: 900
+              save: {data.instance_id: second_instance}
+              expect:
+                status: 200
+                json:
+                  - {path: data.start_waiting, is_null: true}
+                  - {path: data.instance_id, not_null: true}
+        expect:
+          - api: {method: GET, path: "instances/${first_instance}", expect: {status: 404}}
+          - api:
+              method: GET
+              path: "instances/${second_instance}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, contains: "task-${second.id}-"}
+                  - {path: data.status, equals: active}
+          - api:
+              method: PATCH
+              path: nodes/app-dev/settings
+              body: {task_instances: null, task_slots: null}
+              expect: {status: 200}

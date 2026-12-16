@@ -4633,3 +4633,204 @@ fn interruption_replay_and_snapshots_keep_open_requests_accurate() {
     assert!(open_questions(&state).is_empty());
     assert_eq!(approvals(&state), ["req-a"]);
 }
+
+/// Failures (3) & (4): a cancelled runtime request with no matching `turn-item.updated`
+/// completion must clear the waiting question timeline row (both live and after reconnect
+/// snapshots), surface any newer pending question, and reject stale waiting-item replays.
+#[test]
+fn cancelled_runtime_request_clears_waiting_question_row_and_reveals_newer_question() {
+    use open_requests::{
+        apply_all, item, question_payload, replay, request, request_payload, run_id, run_payload,
+        snapshot,
+    };
+
+    let run1 = run_id();
+    let q1_item = question_payload("item-q1", "req-q1", &run1, 2_000_001, "waiting", true);
+    let q2_item = question_payload("item-q2", "req-q2", &run1, 2_000_002, "waiting", true);
+
+    let pending_entry_ids = |state: &ThreadState| -> Vec<String> {
+        state
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TimelineEntry::UserInputRequest {
+                    id, pending: true, ..
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Live cancellation without a matching `turn-item.updated` completion settles `item-q1` and
+    // leaves the newer `item-q2` as the only pending question row.
+    let mut state = replay(&[
+        snapshot(10, vec![run_payload(&run1, 1, "running")], vec![], vec![]),
+        request(11, "req-q1", Some(&run1), "user_input", "pending", true),
+        item(12, q1_item.clone()),
+        request(13, "req-q1", Some(&run1), "user_input", "cancelled", true),
+        request(14, "req-q2", Some(&run1), "user_input", "pending", true),
+        item(15, q2_item.clone()),
+    ]);
+    assert_eq!(
+        pending_entry_ids(&state),
+        ["item-q2"],
+        "cancelled question must not remain waiting or hide a newer question"
+    );
+    let q1 = state
+        .entries
+        .iter()
+        .find(|entry| entry.id() == "item-q1")
+        .expect("cancelled question remains in timeline history");
+    assert!(
+        matches!(
+            q1,
+            TimelineEntry::UserInputRequest {
+                pending: false,
+                status: TurnItemStatus::Cancelled,
+                ..
+            }
+        ),
+        "cancelled question row should transition to non-pending Cancelled, got {q1:?}"
+    );
+
+    // Replaying the old waiting item or a stale snapshot cannot resurrect `item-q1`.
+    apply_all(&mut state, &[item(16, q1_item.clone())]);
+    assert_eq!(
+        pending_entry_ids(&state),
+        ["item-q2"],
+        "stale item replay must not resurrect cancelled question"
+    );
+    apply_all(
+        &mut state,
+        &[snapshot(
+            12,
+            vec![run_payload(&run1, 1, "running")],
+            vec![request_payload("req-q1", "user_input", "pending", true)],
+            vec![q1_item.clone(), q2_item.clone()],
+        )],
+    );
+    assert_eq!(
+        pending_entry_ids(&state),
+        ["item-q2"],
+        "stale snapshot must not resurrect cancelled question"
+    );
+
+    // Authoritative reconnect snapshot (bounded snapshot omits non-pending runtime requests while
+    // `visibleTurnItems` still holds the waiting row) reconciles `item-q1` and keeps `item-q2`.
+    let reconnected = replay(&[snapshot(
+        20,
+        vec![run_payload(&run1, 1, "running")],
+        vec![request_payload("req-q2", "user_input", "pending", true)],
+        vec![q1_item.clone(), q2_item],
+    )]);
+    assert_eq!(
+        pending_entry_ids(&reconnected),
+        ["item-q2"],
+        "reconnect snapshot omitting cancelled request must reconcile stale waiting row"
+    );
+
+    // Authoritative snapshot explicitly reporting `resolved` transitions the row to Completed.
+    let resolved_snap = replay(&[snapshot(
+        21,
+        vec![run_payload(&run1, 1, "completed")],
+        vec![request_payload("req-q1", "user_input", "resolved", true)],
+        vec![q1_item],
+    )]);
+    assert!(
+        pending_entry_ids(&resolved_snap).is_empty(),
+        "resolved runtime request must clear waiting question row"
+    );
+    let q1_resolved = resolved_snap
+        .entries
+        .iter()
+        .find(|entry| entry.id() == "item-q1")
+        .expect("resolved question remains in timeline");
+    assert!(
+        matches!(
+            q1_resolved,
+            TimelineEntry::UserInputRequest {
+                pending: false,
+                status: TurnItemStatus::Completed,
+                ..
+            }
+        ),
+        "resolved runtime request should mark stale waiting row Completed, got {q1_resolved:?}"
+    );
+}
+
+/// Preserved baseline: a real pending question (message-mode or live-mode) stays usable on run
+/// end until an authoritative terminal outcome arrives, while live approvals still clear on run
+/// end independently.
+#[test]
+fn real_pending_question_stays_usable_on_run_end_without_clearing_from_run_end_alone() {
+    use open_requests::{
+        apply_all, approval_payload, approvals, item, open_questions, question_payload, replay,
+        request, run, run_id, run_payload, snapshot,
+    };
+
+    let run1 = run_id();
+    let live_q = question_payload(
+        "item-q-live",
+        "req-q-live",
+        &run1,
+        2_000_001,
+        "waiting",
+        false,
+    );
+    let msg_q = question_payload("item-q-msg", "req-q-msg", &run1, 2_000_002, "waiting", true);
+    let approval = approval_payload("item-appr", "req-appr", &run1, 2_000_003, "waiting");
+
+    let mut state = replay(&[
+        snapshot(10, vec![run_payload(&run1, 1, "running")], vec![], vec![]),
+        request(
+            11,
+            "req-q-live",
+            Some(&run1),
+            "user_input",
+            "pending",
+            false,
+        ),
+        item(12, live_q),
+        request(13, "req-q-msg", Some(&run1), "user_input", "pending", true),
+        item(14, msg_q),
+        request(15, "req-appr", Some(&run1), "command", "pending", false),
+        item(16, approval),
+    ]);
+
+    // Ending the run alone must not clear either pending question, while the live approval ends.
+    apply_all(&mut state, &[run(17, &run1, 1, "completed")]);
+    assert!(
+        approvals(&state).is_empty(),
+        "live approval of ended run still clears independently"
+    );
+    assert_eq!(
+        open_questions(&state),
+        ["req-q-live", "req-q-msg"],
+        "real pending questions stay usable on run end"
+    );
+    assert!(
+        state.entries.iter().all(|entry| match entry {
+            TimelineEntry::UserInputRequest { pending, .. } => *pending,
+            _ => true,
+        }),
+        "question timeline entries stay pending on run end alone"
+    );
+
+    // Only an authoritative terminal request outcome settles each question.
+    apply_all(
+        &mut state,
+        &[request(
+            18,
+            "req-q-live",
+            Some(&run1),
+            "user_input",
+            "expired",
+            false,
+        )],
+    );
+    assert_eq!(
+        open_questions(&state),
+        ["req-q-msg"],
+        "authoritative expired outcome settles only its own request"
+    );
+}
