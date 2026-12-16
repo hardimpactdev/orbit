@@ -479,8 +479,10 @@ test("station: the shared build reuses the release Linux job's pins and locked s
     NodeAssert.equal(pin(archive), pin(linux), action);
   }
   NodeAssert.match(archive, /cargo metadata --locked --no-deps/);
-  NodeAssert.match(archive, /CARGO_TARGET_DIR="\$RUNNER_TEMP\/target-a" node tools\/release-tarball\.mjs --platform linux-x64/);
-  NodeAssert.match(archive, /CARGO_TARGET_DIR="\$RUNNER_TEMP\/target-b" node tools\/release-tarball\.mjs --platform linux-x64/);
+  // Both builds at one absolute target path (OUT_DIR is in the binary), deleted between them.
+  NodeAssert.equal(archive.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 2);
+  NodeAssert.match(archive, /rm -rf "\$RUNNER_TEMP\/target"\n/);
+  NodeAssert.doesNotMatch(archive, /target-[ab]/);
   NodeAssert.doesNotMatch(archive, /--binary/);
   NodeAssert.match(archive, /git log -1 --format=%ct HEAD/);
   NodeAssert.match(build, /CARGO_INCREMENTAL: 0/);

@@ -695,8 +695,10 @@ class StationLinuxOfflineTests(unittest.TestCase):
 
     def test_orbit_only_docs_only_and_orbit_app_changes_do_not_select_it(self):
         for paths in (["docs/concepts/vpn.mdx", "README.md"], ["crates/gateway/src/lib.rs"],
-                      ["apps/macos/Sources/OrbitApp/OrbitApp.swift"], ["monorepo/README.md"]):
+                      ["apps/macos/Sources/OrbitApp/OrbitApp.swift"], ["AGENTS.orbit.md"]):
             self.assertEqual(self.station(*paths), {"selected": False, "reasons": []}, paths)
+        # Orbit's own instructions: ordinary prose, not one of the exemptions no checks input may name.
+        self.assertFalse(surfaces.is_prose("AGENTS.orbit.md"))
 
     def test_only_doubts_of_the_conn_rules_or_its_release_workflows_count(self):
         result = rs.Result()

@@ -8,6 +8,9 @@ name: Linux Station build
 #   Station (tools/ci-plan/station.py), with `reproduce`: two clean builds at one commit epoch that
 #   must give the same bytes, rejection of a corrupted and an incomplete archive, and the real
 #   release-selection and signing-plan graphs. It publishes nothing.
+#   Both builds compile in the same absolute CARGO_TARGET_DIR ($RUNNER_TEMP/target), which is
+#   deleted completely between them: dependencies include generated code from their OUT_DIR, so
+#   that path is part of the binary's bytes. Only each build's kept output folder differs.
 # - station-linux.yml calls it on a main push with `upload`: one build, kept as this run attempt's
 #   artifact for that workflow's publish job.
 #
@@ -103,13 +106,15 @@ jobs:
 
       # Builds, checks --version and starts the SDK host (tools/release-tarball.mjs), in an empty
       # target folder. The packager's bytes are published unchanged under the commit-keyed name.
+      # Main builds in the same absolute target folder as pull requests and merge groups.
       - name: Build and verify the archive
         id: build
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          CARGO_TARGET_DIR="$RUNNER_TEMP/target-a" node tools/release-tarball.mjs --platform linux-x64 --out "$RUNNER_TEMP/build-a"
+          [[ ! -e "$RUNNER_TEMP/target" ]] || { echo "::error::$RUNNER_TEMP/target exists before the first build"; exit 1; }
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" node tools/release-tarball.mjs --platform linux-x64 --out "$RUNNER_TEMP/build-a"
           eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
           node tools/release/release.mjs check-archive "$RUNNER_TEMP/build-a/$n_linuxTarball" --kind linux --version "$VERSION" \
             --sha256-file "$RUNNER_TEMP/build-a/$n_linuxTarball.sha256"
@@ -127,8 +132,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # A second, independent clean build from the same commit at the same SOURCE_DATE_EPOCH must
-      # give the same bytes. Then a corrupted copy and an incomplete one (a runtime member removed,
-      # its sidecar recomputed) must both be refused.
+      # give the same bytes: the first build's whole target folder is deleted, and cargo compiles
+      # everything again at the same absolute path. Then a corrupted copy and an incomplete one
+      # (a runtime member removed, its sidecar recomputed) must both be refused.
       - name: Reproduce and reject broken archives
         if: inputs.reproduce
         env:
@@ -136,13 +142,26 @@ jobs:
           DIGEST: ${{ steps.build.outputs.sha256 }}
         run: |
           set -euo pipefail
-          CARGO_TARGET_DIR="$RUNNER_TEMP/target-b" node tools/release-tarball.mjs --platform linux-x64 --out "$RUNNER_TEMP/build-b"
+          rm -rf "$RUNNER_TEMP/target"
+          [[ ! -e "$RUNNER_TEMP/target" ]] || { echo "::error::the first build's target folder survived"; exit 1; }
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" node tools/release-tarball.mjs --platform linux-x64 --out "$RUNNER_TEMP/build-b"
           eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
           node tools/release/release.mjs check-archive "$RUNNER_TEMP/build-b/$n_linuxTarball" --kind linux --version "$VERSION" \
             --sha256-file "$RUNNER_TEMP/build-b/$n_linuxTarball.sha256"
           (cd "$RUNNER_TEMP/build-b" && sha256sum --check --strict "$n_linuxTarball.sha256")
           again="$(sha256sum "$RUNNER_TEMP/build-b/$n_linuxTarball" | cut -d ' ' -f 1)"
-          [[ "$again" == "$DIGEST" ]] || { echo "::error::two clean builds differ: $DIGEST and $again"; exit 1; }
+          if [[ "$again" != "$DIGEST" ]]; then
+            # Diagnosis only: which members differ, by listing and content hash. Nothing is repacked.
+            for side in a b; do
+              mkdir "$RUNNER_TEMP/diff-$side"
+              tar -xzf "$RUNNER_TEMP/build-$side/$n_linuxTarball" -C "$RUNNER_TEMP/diff-$side"
+              tar -tvzf "$RUNNER_TEMP/build-$side/$n_linuxTarball" > "$RUNNER_TEMP/diff-$side.list"
+              (cd "$RUNNER_TEMP/diff-$side" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/diff-$side.sha256"
+            done
+            diff "$RUNNER_TEMP/diff-a.list" "$RUNNER_TEMP/diff-b.list" || true
+            diff "$RUNNER_TEMP/diff-a.sha256" "$RUNNER_TEMP/diff-b.sha256" || true
+            echo "::error::two clean builds differ: $DIGEST and $again"; exit 1
+          fi
           echo "Reproduced: two clean builds at SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH give sha256 $DIGEST" >> "$GITHUB_STEP_SUMMARY"
           archive="orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz"
           refuses() {  # <label> <folder> <expected message>

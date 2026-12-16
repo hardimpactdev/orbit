@@ -2,8 +2,8 @@ name: Linux Station
 
 # Publishes the Linux Agent Station for each main push that changes it, as
 # orbit-station-<sha>-linux-x86_64.tar.gz and its .sha256 on Orbit's rolling builds-main release
-# (monorepo/README.md, "Linux Agent Station on builds-main"). No version bump, tag or second
-# release channel.
+# (the cross-product verification guide, "Linux Agent Station on builds-main"). No version bump,
+# tag or second release channel.
 #
 # - Select: tools/ci-plan/station.py select, the same decision ci.yml's pull request and merge group
 #   check uses (release_selection.station_linux). An uncertain selection counts as selected.
