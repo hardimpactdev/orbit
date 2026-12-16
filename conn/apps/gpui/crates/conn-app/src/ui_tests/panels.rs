@@ -1590,6 +1590,7 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
         entry_rel_path: Some("dist/index.html".to_owned()),
         synced: false,
         bundled: false,
+        placeholder: None,
     };
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -3617,6 +3618,7 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
         entry_rel_path: Some("dist/index.html".to_owned()),
         synced: false,
         bundled: true,
+        placeholder: None,
     };
 
     let close_events = Rc::new(Cell::new(0usize));
@@ -3738,6 +3740,7 @@ fn pull_request_tab_routing_and_pending_command_transitions(cx: &mut TestAppCont
         entry_rel_path: Some("dist/index.html".to_owned()),
         synced: false,
         bundled: true,
+        placeholder: None,
     };
 
     let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
@@ -3852,6 +3855,7 @@ fn make_test_pr_addon(root: &std::path::Path) -> crate::panels::addons::PanelAdd
         entry_rel_path: Some("dist/index.html".to_owned()),
         synced: false,
         bundled: true,
+        placeholder: None,
     }
 }
 

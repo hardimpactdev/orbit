@@ -1282,6 +1282,7 @@ mod tests {
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
             bundled: false,
+            placeholder: None,
         }
     }
 
@@ -1413,6 +1414,7 @@ mod tests {
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
             bundled: true,
+            placeholder: None,
         };
         let duplicate_local = sample_addon("api", "API", Some("plug"), false);
         let duplicate_orbit = sample_addon("company-api", "API", Some("plug"), true);
@@ -1607,6 +1609,7 @@ mod tests {
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
             bundled: true,
+            placeholder: None,
         };
         assert_eq!(shipped_mcp.icon_path(), "brand/mcp.svg");
 
@@ -1679,6 +1682,7 @@ mod tests {
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
             bundled: true,
+            placeholder: None,
         };
         assert_eq!(shipped_linked.icon_path(), "superhero/link.svg");
 
@@ -1759,6 +1763,7 @@ mod tests {
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
             bundled: true,
+            placeholder: None,
         };
         let addons = vec![shipped_pr];
         let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();

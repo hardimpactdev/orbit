@@ -2686,6 +2686,7 @@ mc.registerTool({{
             entry_rel_path: None,
             synced: false,
             bundled: false,
+            placeholder: None,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -2752,6 +2753,7 @@ mc.registerTool({{
             entry_rel_path: None,
             synced: true,
             bundled: false,
+            placeholder: None,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -3047,6 +3049,7 @@ mc.registerTool({{
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
             bundled: false,
+            placeholder: None,
         };
         let static_cfg = WebPanelConfig::for_addon(&local_static);
         assert!(!static_cfg.is_preview_route);
@@ -3576,6 +3579,7 @@ mc.registerTool({{
                 entry_rel_path: Some("dist/index.html".to_owned()),
                 synced: false,
                 bundled,
+                placeholder: None,
             }
         };
         for (why, addon) in [
