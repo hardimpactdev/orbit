@@ -508,7 +508,9 @@ test("station: hosted runners, pinned actions, no persisted credentials, writes 
   }
   const station = stationFile("station-linux.yml");
   const jobs = jobBlocks(station);
-  NodeAssert.deepEqual(Object.keys(jobs), ["plan", "build", "publish", "verify", "prune"]);
+  NodeAssert.deepEqual(Object.keys(jobs), ["plan", "checks", "build", "publish", "verify", "prune"]);
+  NodeAssert.match(jobs.checks, /github\.py station-checks "\$GITHUB_SHA" "\$TREE" "\$BASE_TREE" "\$PLAN_DIGEST"/);
+  NodeAssert.doesNotMatch(jobs.checks, /contents: write/);
   NodeAssert.match(station, /^permissions: \{\}$/m);
   for (const [job, block] of Object.entries(jobs)) {
     NodeAssert.equal(/contents: write/.test(block), job === "publish" || job === "prune", job);

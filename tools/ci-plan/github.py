@@ -223,8 +223,9 @@ def tested_for_main(run, tree, base_tree, repo, trusted):
             and commit_tree(parents[0]) == base_tree and carries(tree, trusted))
 
 
-def proved(tree, base_tree, plan_digest):
-    """Whether a run that tested `tree` against `base_tree` with the same plan passed Required checks with main's own CI definition."""
+def proof_runs(tree, base_tree, plan_digest):
+    """Each (run id, its latest attempt) of a pull request or merge group run that recorded the proof
+    of `tree` against `base_tree` with this plan, tested it for main and ran main's own CI definition."""
     repo = os.environ["GITHUB_REPOSITORY"]
     name = proof_name(tree, base_tree, plan_digest)
     trusted = None
@@ -246,10 +247,23 @@ def proved(tree, base_tree, plan_digest):
             if (None in trusted.values() or not tested_for_main(run, tree, base_tree, repo, trusted)
                     or not runs_mains_ci(run, trusted)):
                 continue
-            for jobs in listed(pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")):
-                if any(field(job, "name") == CHECK and field(job, "conclusion") == "success"
-                       for job in listed(field(jobs, "jobs"))):
-                    return True
+            yield run_id, attempt
+
+
+def attempt_jobs(run_id, attempt):
+    """{job name: [conclusions]} of one run attempt."""
+    jobs = {}
+    for page in listed(pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")):
+        for job in listed(field(page, "jobs")):
+            jobs.setdefault(text(job, "name"), []).append(field(job, "conclusion"))
+    return jobs
+
+
+def proved(tree, base_tree, plan_digest):
+    """Whether a run that tested `tree` against `base_tree` with the same plan passed Required checks with main's own CI definition."""
+    for run_id, attempt in proof_runs(tree, base_tree, plan_digest):
+        if "success" in attempt_jobs(run_id, attempt).get(CHECK, []):
+            return True
     return False
 
 
@@ -438,6 +452,96 @@ def station_trusted_run(sha, environ=None):
     workflow = f"{STATION_REPOSITORY}/{STATION_WORKFLOW}@refs/heads/{BRANCH}"
     if environ.get("GITHUB_WORKFLOW_REF") != workflow:
         raise StationError(f"GITHUB_WORKFLOW_REF is {environ.get('GITHUB_WORKFLOW_REF')!r}, not {workflow!r}")
+
+
+# The protected evidence a Station publication needs (station_protected_checks). ci.yml names the
+# jobs of a reusable workflow call `<caller> / <callee>`.
+VERDICT = "Checks verdict"
+STATION_CHECKS = ("Linux Station archive / Linux Station archive",
+                  "Linux Station archive / Release selection graphs")
+# How long the guard waits for ci.yml's own main push run of the commit to finish. Past this the
+# Station run fails at stage selection; a full rerun after ci.yml finished publishes it.
+CHECKS_WAIT_SECONDS = 5 * 60 * 60
+CHECKS_POLL_SECONDS = 60
+
+
+def one_success(jobs, names):
+    for name in names:
+        if jobs.get(name) != ["success"]:
+            return f"{name} is {jobs.get(name) or 'absent'}, not one success"
+    return None
+
+
+def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
+    """ci.yml's own run for the push of `sha` to main: its latest run and attempt, once completed,
+    must be a success with Required checks and Checks verdict. Waits while it is queued or running,
+    so a result still pending when the Station is ready never loses the release."""
+    sleep, now = sleep or time.sleep, now or time.time
+    workflow = WORKFLOW.rsplit("/", 1)[1]
+    deadline = now() + wait
+
+    def canonical(run):
+        return (field(run, "path") == WORKFLOW and field(run, "event") == "push" and field(run, "head_sha") == sha
+                and field(run, "head_branch") == BRANCH
+                and field(run, "repository", "full_name") == STATION_REPOSITORY
+                and field(run, "head_repository", "full_name") == STATION_REPOSITORY
+                and type(field(run, "id")) is int and type(field(run, "run_number")) is int)
+
+    while True:
+        runs = [run for page in listed(pages(f"actions/workflows/{workflow}/runs?head_sha={sha}&event=push&per_page=100"))
+                for run in listed(field(page, "workflow_runs")) if canonical(run)]
+        if runs:
+            listed_run = max(runs, key=lambda run: run["run_number"])
+            run = api(f"actions/runs/{listed_run['id']}")
+            attempt = field(run, "run_attempt")
+            if not (canonical(run) and run["id"] == listed_run["id"] and type(attempt) is int and attempt >= 1):
+                raise StationError(f"{WORKFLOW} run {listed_run['id']} is not the main push run it was listed as")
+            if field(run, "status") == "completed":
+                if field(run, "conclusion") != "success":
+                    raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt} for main push {sha} concluded "
+                                       f"{field(run, 'conclusion')}; rerun this workflow after it succeeds")
+                problem = one_success(attempt_jobs(run["id"], attempt), (CHECK, VERDICT))
+                if problem:
+                    raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt}: {problem}")
+                return {"run_id": run["id"], "run_attempt": attempt}
+        if now() >= deadline:
+            raise StationError(f"{WORKFLOW}'s main push run for {sha} has not completed after {wait} seconds; "
+                               "rerun this workflow ('Re-run all jobs') once it has")
+        sleep(CHECKS_POLL_SECONDS)
+
+
+def station_proof(tree, base_tree, plan_digest):
+    """The protected pull request or merge group run whose Station validation covers these bytes.
+
+    It is ci.yml's own tree proof (proof_runs), the evidence a main push already reuses to skip its
+    checks: a run that tested exactly `tree` against `base_tree` with main's CI definition and the
+    same plan. That run's Required checks, Checks verdict and both Linux Station check jobs must
+    each have succeeded in its latest attempt. Because station.py adds the Station check to
+    exactly the runs that select it, a selected Station that this run skipped is no proof."""
+    reasons = []
+    for run_id, attempt in proof_runs(tree, base_tree, plan_digest):
+        problem = one_success(attempt_jobs(run_id, attempt), (CHECK, VERDICT, *STATION_CHECKS))
+        if problem is None:
+            return {"run_id": run_id, "run_attempt": attempt}
+        reasons.append(f"run {run_id} attempt {attempt}: {problem}")
+    raise StationError(f"no protected pull request or merge group run validated the Linux Station for tree {tree} "
+                       f"on base tree {base_tree} with plan {plan_digest}"
+                       + (f" ({'; '.join(reasons)})" if reasons else "; a change that bypassed protected checks is "
+                          "not published"))
+
+
+def station_protected_checks(sha, tree, base_tree, plan_digest, *, environ=None, wait=CHECKS_WAIT_SECONDS,
+                             sleep=None, now=None):
+    """Both protected results for the Station of main commit `sha`, or a StationError: the exact
+    final-SHA ci.yml run (main_push_checks) and the selected Station validation bound to its tree
+    (station_proof). Read only: `actions: read`, `contents: read`, `pull-requests: read`."""
+    station_trusted_run(sha, environ)
+    for value, label in ((tree, "tree"), (base_tree, "base tree")):
+        if not COMMIT.fullmatch(value or ""):
+            raise StationError(f"not a full {label} id: {value!r}")
+    proof = station_proof(tree, base_tree, plan_digest)
+    main_run = main_push_checks(sha, wait=wait, sleep=sleep, now=now)
+    return {"main": main_run, "proof": proof}
 
 
 def station_files(directory, sha):
@@ -658,16 +762,25 @@ def main():
     station.add_argument("--sha256")
     retention = commands.add_parser("station-prune")
     retention.add_argument("sha")
+    guard = commands.add_parser("station-checks")
+    for name in ("sha", "tree", "base_tree", "plan_digest"):
+        guard.add_argument(name)
     args = parser.parse_args()
     if args.command.startswith("station-"):
         try:
-            if args.command == "station-publish":
+            if args.command == "station-checks":
+                found = station_protected_checks(args.sha, args.tree, args.base_tree, args.plan_digest)
+                print(f"main_run={found['main']['run_id']}")
+                print(f"main_attempt={found['main']['run_attempt']}")
+                print(f"proof_run={found['proof']['run_id']}")
+                print(f"proof_attempt={found['proof']['run_attempt']}")
+            elif args.command == "station-publish":
                 digest = station_publish(args.directory.resolve(), args.sha, expected=args.sha256)
                 print(f"sha256={digest}")
             else:
                 for name in station_prune(args.sha):
                     print(f"pruned {name}", file=sys.stderr)
-        except (publishing.PublishingError, StationError) as error:
+        except (publishing.PublishingError, StationError, Malformed, ValueError) as error:
             print(f"::error::{error}", file=sys.stderr)
             sys.exit(1)
         except subprocess.CalledProcessError as error:

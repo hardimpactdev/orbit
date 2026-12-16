@@ -3900,7 +3900,10 @@ class StationWorkflowTests(unittest.TestCase):
         for name, job in station["jobs"].items():
             permissions = job.get("permissions")
             self.assertIsInstance(permissions, dict, name)
-            self.assertLessEqual(set(permissions), {"contents"}, name)
+            if name == "checks":  # the protected-checks lookup reads runs, artifacts and pull requests only
+                self.assertEqual(permissions, {"contents": "read", "actions": "read", "pull-requests": "read"})
+            else:
+                self.assertLessEqual(set(permissions), {"contents"}, name)
         self.assertEqual(self.build()["permissions"], {"contents": "read"})
         for name, job in self.build()["jobs"].items():
             self.assertEqual(job["permissions"], {"contents": "read"}, name)
@@ -4169,18 +4172,19 @@ class StationWorkflowTests(unittest.TestCase):
         from test_publishing import evaluate
         jobs = self.station()["jobs"]
         self.assertEqual(jobs["build"]["needs"], "plan")
-        self.assertEqual(jobs["publish"]["needs"], ["plan", "build"])
+        self.assertEqual(jobs["checks"]["needs"], "plan")
+        self.assertEqual(jobs["publish"]["needs"], ["plan", "checks", "build"])
         self.assertEqual(jobs["verify"]["needs"], ["plan", "build", "publish"])
         self.assertEqual(jobs["prune"]["needs"], ["plan", "publish", "verify"])
 
         def runs(job, **values):
             context = {"needs.plan.outputs.selected": "true", "needs.plan.outputs.publish": "true",
-                       "needs.build.result": "success", "needs.publish.result": "success",
+                       "needs.checks.result": "success", "needs.build.result": "success", "needs.publish.result": "success",
                        "needs.verify.result": "success"}
             context.update({k.replace("__", "."): v for k, v in values.items()})
             return evaluate(jobs[job]["if"], context)
 
-        for job in ("build", "publish", "verify", "prune"):
+        for job in ("checks", "build", "publish", "verify", "prune"):
             self.assertTrue(runs(job), job)
             # An unrelated Orbit change gives no Station result; a disabled switch publishes nothing.
             self.assertFalse(runs(job, **{"needs__plan__outputs__selected": "false"}), job)
@@ -4188,6 +4192,8 @@ class StationWorkflowTests(unittest.TestCase):
             self.assertFalse(runs(job, **{"needs__plan__outputs__selected": ""}), job)
         for state in ("failure", "cancelled", "skipped"):
             self.assertFalse(runs("publish", **{"needs__build__result": state}))
+            # No protected checks, no publication: a bypass push, a failed or skipped Station check.
+            self.assertFalse(runs("publish", **{"needs__checks__result": state}))
             self.assertFalse(runs("verify", **{"needs__publish__result": state}))
             self.assertFalse(runs("prune", **{"needs__verify__result": state}))
         self.assertEqual(jobs["verify"]["name"], "Verify Linux Station archive")
@@ -4195,6 +4201,33 @@ class StationWorkflowTests(unittest.TestCase):
             self.assertNotIn("continue-on-error", job, name)
             for step in job.get("steps") or []:
                 self.assertNotIn("continue-on-error", step, name)
+
+    def test_publication_waits_for_the_protected_checks_of_this_commit_and_tree(self):
+        jobs = self.station()["jobs"]
+        plan_job, checks = jobs["plan"], jobs["checks"]
+        for output in ("tree", "base_tree", "plan_digest"):
+            self.assertEqual(plan_job["outputs"][output], f"${{{{ steps.select.outputs.{output} }}}}")
+        step = self.steps(checks)["Require ci.yml's protected results for this commit and tree"]
+        self.assertIn('github.py station-checks "$GITHUB_SHA" "$TREE" "$BASE_TREE" "$PLAN_DIGEST"', step["run"])
+        self.assertEqual(step["env"]["TREE"], "${{ needs.plan.outputs.tree }}")
+        self.assertIn("pipefail", step["run"])
+        # It waits up to github.CHECKS_WAIT_SECONDS for ci.yml's main push run, inside its own timeout.
+        self.assertGreater(checks["timeout-minutes"] * 60, github.CHECKS_WAIT_SECONDS)
+        self.assertNotIn("continue-on-error", str(checks))
+        # Only the Station waits: no ci.yml job needs this workflow (test_no_orbit_job_depends_on_a_station_job).
+        self.assertIn("checks", jobs["publish"]["needs"])
+        self.assertNotIn("checks", as_list(jobs["build"]["needs"]))  # the read-only build runs meanwhile
+        # The proof it requires is the one ci.yml publishes from pull requests and merge groups.
+        record = self.steps(load("ci.yml")["jobs"]["required"])["Publish the tree proof"]
+        self.assertEqual(record["with"]["name"], "ci-tree-v2-${{ needs.plan.outputs.tree }}-"
+                         "${{ needs.plan.outputs.base_tree }}-${{ needs.plan.outputs.plan_digest }}")
+        # And the job names it requires are the names GitHub gives the Station check's jobs.
+        ci = load("ci.yml")["jobs"]["station-linux"]
+        build = self.build()["jobs"]
+        self.assertEqual(set(github.STATION_CHECKS),
+                         {f"{ci['name']} / {build['archive']['name']}", f"{ci['name']} / {build['graph']['name']}"})
+        self.assertEqual(load("ci.yml")["jobs"]["verdict"]["name"], github.VERDICT)
+        self.assertEqual(load("ci.yml")["jobs"]["required"]["name"], github.CHECK)
 
     def test_selection_reads_the_shared_decision(self):
         plan_job = self.station()["jobs"]["plan"]
@@ -4212,14 +4245,18 @@ class StationWorkflowTests(unittest.TestCase):
         for attempts, ok in ((("2", "2", "2"), True), (("1", "2", "2"), False), (("2", "1", "2"), False),
                              (("2", "", "2"), False)):
             plan_attempt, build_attempt, current = attempts
-            status, out, summary, _ = run_step(publish, {"PLAN_ATTEMPT": plan_attempt, "BUILD_ATTEMPT": build_attempt,
-                                                         "GITHUB_RUN_ATTEMPT": current})
+            status, out, summary, _ = run_step(publish, {"PLAN_ATTEMPT": plan_attempt, "CHECKS_ATTEMPT": plan_attempt,
+                                                         "BUILD_ATTEMPT": build_attempt, "GITHUB_RUN_ATTEMPT": current})
             self.assertEqual(status == 0, ok, attempts)
             if not ok:
                 self.assertIn("Partial Workflow Rerun Refused", summary)
             status, *_ = run_step(verify, {"BUILD_ATTEMPT": build_attempt, "PUBLISH_ATTEMPT": plan_attempt,
                                            "GITHUB_RUN_ATTEMPT": current})
             self.assertEqual(status == 0, ok, attempts)
+        # Protected checks from an earlier attempt never stand in for this one.
+        status, *_ = run_step(publish, {"PLAN_ATTEMPT": "2", "CHECKS_ATTEMPT": "1", "BUILD_ATTEMPT": "2",
+                                        "GITHUB_RUN_ATTEMPT": "2"})
+        self.assertNotEqual(status, 0)
         # Only this attempt's artifact is downloaded and published.
         download = next(s for s in jobs["publish"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
         self.assertEqual(download["with"]["name"], "station-linux-x86_64-attempt-${{ github.run_attempt }}")
@@ -4255,7 +4292,8 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertEqual(github.KEEP_BUILDS, 20)
 
     def test_every_job_reports_the_commit_and_failing_stage(self):
-        expected = {"plan": "selection", "publish": "upload", "verify": "verification", "prune": "retention"}
+        expected = {"plan": "selection", "checks": "selection (protected checks)", "publish": "upload",
+                    "verify": "verification", "prune": "retention"}
         documents = [(self.station()["jobs"], expected), (self.build()["jobs"], {"archive": "build", "graph": "selection"})]
         for jobs, stages in documents:
             for job, stage in stages.items():

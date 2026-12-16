@@ -11,8 +11,10 @@ The plan digest is plan.py's, taken before that job is added. A main push runs p
 ci.yml on main never runs or waits for the Station, and a pull request's proof still matches main's
 plan. Conn's Cargo graphs load once for both the plan and the Station decision.
 
-`select` is station-linux.yml's plan. It prints `selected=`, `publish=` (the builds-main switch)
-and `reasons=` (JSON) for that run's `GITHUB_OUTPUT`, and writes the reasons to standard error.
+`select` is station-linux.yml's plan. It prints `selected=`, `publish=` (the builds-main switch),
+`reasons=` (JSON), and the push's `tree=`, `base_tree=` and `plan_digest=` (the name of ci.yml's tree
+proof, which github.py station-checks requires) for that run's `GITHUB_OUTPUT`, and writes the
+reasons to standard error.
 `all`, a push without a base, selects the Station, because every check would run.
 
 `graph-log` reads `ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -v`
@@ -144,6 +146,13 @@ def main(argv=None) -> int:
         print(f"selected={json.dumps(station['selected'])}")
         print(f"publish={json.dumps(publishing.enabled('builds-main'))}")
         print(f"reasons={json.dumps(station['reasons'], separators=(',', ':'))}")
+        # What binds the Station to its protected validation (github.py station-checks): the tree, its
+        # base tree and plan.py's digest of this push, the name ci.yml's tree proof carries.
+        print(f"tree={plan.run('git', 'rev-parse', 'HEAD^{tree}', cwd=root).decode().strip()}")
+        base_tree = "" if args.base == "all" else plan.run(
+            "git", "rev-parse", f"{args.base}^{{tree}}", cwd=root).decode().strip()
+        print(f"base_tree={base_tree}")
+        print(f"plan_digest={plan.outputs(orbit, selection)['plan_digest']}")
         return 0
     if args.explain:
         for line in selection.full:

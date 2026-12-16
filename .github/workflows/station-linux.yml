@@ -7,6 +7,10 @@ name: Linux Station
 #
 # - Select: tools/ci-plan/station.py select, the same decision ci.yml's pull request and merge group
 #   check uses (release_selection.station_linux). An uncertain selection counts as selected.
+# - Protected checks: before publication, github.py station-checks requires ci.yml's own run for
+#   this main push (latest run and attempt, waiting while it is pending) to have passed Required
+#   checks, and ci.yml's tree proof for this tree, base tree and plan to come from a protected pull
+#   request or merge group run whose Required checks and Linux Station check passed. No waiver.
 # - Build: station-linux-build.yml, the same build and verification pull requests must pass, once.
 # - Publish: the only job with contents: write. It takes this run attempt's artifact only and
 #   uploads through github.py station-publish, which refuses before any write while builds-main is
@@ -41,6 +45,9 @@ jobs:
       contents: read
     outputs:
       selected: ${{ steps.select.outputs.selected }}
+      tree: ${{ steps.select.outputs.tree }}
+      base_tree: ${{ steps.select.outputs.base_tree }}
+      plan_digest: ${{ steps.select.outputs.plan_digest }}
       publish: ${{ steps.select.outputs.publish }}
       run_attempt: ${{ steps.select.outputs.run_attempt }}
     steps:
@@ -78,6 +85,48 @@ jobs:
           echo "::error::Linux Station for $GITHUB_SHA failed at stage: selection"
           echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: selection" >> "$GITHUB_STEP_SUMMARY"
 
+  checks:
+    name: Require protected checks
+    needs: plan
+    if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    # Waits for ci.yml's main push run of this commit (github.py CHECKS_WAIT_SECONDS).
+    timeout-minutes: 320
+    # Read only: runs, attempts, jobs and artifacts, the commits and trees a proof names, and the pull
+    # request a proof's run tested.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      run_attempt: ${{ steps.checks.outputs.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci-plan
+      - name: Require ci.yml's protected results for this commit and tree
+        id: checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ needs.plan.outputs.tree }}
+          BASE_TREE: ${{ needs.plan.outputs.base_tree }}
+          PLAN_DIGEST: ${{ needs.plan.outputs.plan_digest }}
+        run: |
+          set -euo pipefail
+          python3 tools/ci-plan/github.py station-checks "$GITHUB_SHA" "$TREE" "$BASE_TREE" "$PLAN_DIGEST" | tee "$RUNNER_TEMP/checks"
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Protected checks for \`$GITHUB_SHA\`"
+            echo "ci.yml main push run $(sed -n 's/^main_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^main_attempt=//p' "$RUNNER_TEMP/checks"): Required checks passed"
+            echo "Linux Station validated by ci.yml run $(sed -n 's/^proof_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^proof_attempt=//p' "$RUNNER_TEMP/checks") for tree \`$TREE\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report the failed stage
+        if: failure()
+        run: |
+          echo "::error::Linux Station for $GITHUB_SHA failed at stage: selection (protected checks)"
+          echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: selection (protected checks)" >> "$GITHUB_STEP_SUMMARY"
+
   build:
     name: Build Linux Station
     needs: plan
@@ -91,8 +140,10 @@ jobs:
 
   publish:
     name: Publish Linux Station archive
-    needs: [plan, build]
-    if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true' && needs.build.result == 'success'
+    needs: [plan, checks, build]
+    if: >-
+      needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true'
+      && needs.checks.result == 'success' && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -105,11 +156,12 @@ jobs:
         id: attempt
         env:
           PLAN_ATTEMPT: ${{ needs.plan.outputs.run_attempt }}
+          CHECKS_ATTEMPT: ${{ needs.checks.outputs.run_attempt }}
           BUILD_ATTEMPT: ${{ needs.build.outputs.run_attempt }}
         run: |
           set -euo pipefail
-          if [[ "$PLAN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            msg="Partial workflow rerun refused (plan attempt '${PLAN_ATTEMPT:-missing}', build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Run 'Re-run all jobs' to rebuild and publish in one attempt."
+          if [[ "$PLAN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$CHECKS_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused (plan attempt '${PLAN_ATTEMPT:-missing}', checks attempt '${CHECKS_ATTEMPT:-missing}', build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Run 'Re-run all jobs' to rebuild and publish in one attempt."
             echo "::error::$msg"
             echo "### Partial Workflow Rerun Refused" >> "$GITHUB_STEP_SUMMARY"
             echo "$msg" >> "$GITHUB_STEP_SUMMARY"
