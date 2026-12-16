@@ -9,8 +9,8 @@ use std::{
 use chrono::Utc;
 use orbit_ext_ai_router::TaskPolicy;
 use orbit_extension::{
-    AgentHomeFile, Host, HostLock, HostResult, OperationFacts, OperationOutput, OperationStatus,
-    Refusal, RestrictedClone,
+    AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, OperationFacts,
+    OperationOutput, OperationStatus, Refusal, RestrictedClone,
 };
 use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED};
 use serde::{Deserialize, Serialize};
@@ -174,7 +174,7 @@ pub(crate) async fn start(
         PROVISION,
         lock,
         Box::pin(async move {
-            OperationOutput::new(attempt(&worker, id, Some(start), Trigger::Requested).await?)
+            OperationOutput::new(attempt(&worker, id, Some(start), Trigger::Requested, None).await?)
         }),
     )
     .await
@@ -328,18 +328,23 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
-    start_resumed(&host, lock, id).await
+    start_resumed(&host, lock, id, None).await
 }
 
 /// Starts the provisioning attempt of a resumed or queued start, holding the task's lock until it ends. It is the same
 /// Operation as a requested start, so a resumed one records its `waiting` or started result too.
-async fn start_resumed(host: &Arc<dyn Host>, lock: HostLock, id: i64) -> HostResult<()> {
+async fn start_resumed(
+    host: &Arc<dyn Host>,
+    lock: HostLock,
+    id: i64,
+    admitted: Option<tokio::sync::oneshot::Sender<()>>,
+) -> HostResult<()> {
     let worker = Arc::clone(host);
     host.start_operation_with_output(
         PROVISION,
         lock,
         Box::pin(async move {
-            OperationOutput::new(attempt(&worker, id, None, Trigger::Resumed).await?)
+            OperationOutput::new(attempt(&worker, id, None, Trigger::Resumed, admitted).await?)
         }),
     )
     .await?;
@@ -366,19 +371,69 @@ pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()
         }
         return Ok(());
     }
-    start_resumed(host, lock, id).await
+    start_resumed(host, lock, id, None).await
 }
 
-/// One provisioning attempt. A refusal because the default is not ready records the wait; any other failure ends it
-/// and is not retried.
+/// Starts one waiting Linux task from the FIFO capacity queue ([`queue`]). Awaits only the core
+/// admission decision (never the container build) so the FIFO worker preserves strict admission
+/// order without head-of-line blocking later tasks.
+pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
+    let lock = host.lock(SLUG, &id.to_string()).await?;
+    let binding = store::task_instance(id).await?;
+    let todo = match store::get(id).await? {
+        Some(task) => tasks::status_of(&task)? == TaskStatus::Todo,
+        None => false,
+    };
+    let waiting = todo
+        && binding.as_ref().is_some_and(|binding| {
+            binding.requested
+                && binding.instance_id.is_none()
+                && binding.host.is_none()
+                && binding
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|wait| wait.code == INSTANCE_TASK_CAPACITY_REACHED)
+        });
+    if !waiting {
+        return Ok(());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    start_resumed(host, lock, id, Some(tx)).await?;
+    let _ = rx.await;
+    Ok(())
+}
+
+/// Releases the Linux FIFO drain handoff once core admission has either admitted the clone or
+/// committed the task's updated waiting/failed state.
+struct AdmissionSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl AdmissionSignal {
+    fn signal(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for AdmissionSignal {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+/// One provisioning attempt. A refusal because the default is not ready or Linux capacity is full
+/// records the wait; any other failure ends it and is not retried.
 async fn attempt(
     host: &Arc<dyn Host>,
     id: i64,
     start: Option<Start>,
     trigger: Trigger,
+    admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
-    match provision(host, id, start).await {
+    let mut admitted = AdmissionSignal(admitted);
+    match provision(host, id, start, trigger, &mut admitted).await {
         Ok(Provisioned::Instance(instance)) => {
+            admitted.signal();
             if let Err(error) = workflow::start(host, id).await {
                 // The copy is ready; the implementer's first turn is what failed.
                 turn_failed(id, trigger, &error).await?;
@@ -389,12 +444,16 @@ async fn attempt(
                 instance_id: instance,
             })
         }
-        Ok(Provisioned::Waiting(waiting)) => Ok(Outcome::Waiting {
-            task_id: id,
-            waiting,
-        }),
+        Ok(Provisioned::Waiting(waiting)) => {
+            admitted.signal();
+            Ok(Outcome::Waiting {
+                task_id: id,
+                waiting,
+            })
+        }
         Err(error) => {
             end_wait(id, trigger, &error).await?;
+            admitted.signal();
             Err(error)
         }
     }
@@ -449,7 +508,13 @@ enum Provisioned {
     Waiting(WaitingView),
 }
 
-async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostResult<Provisioned> {
+async fn provision(
+    host: &Arc<dyn Host>,
+    id: i64,
+    start: Option<Start>,
+    trigger: Trigger,
+    admitted: &mut AdmissionSignal,
+) -> HostResult<Provisioned> {
     let requested = start.is_some();
     let (project, binding, runner) = tasks::transaction(async {
         let task = group(id).await?;
@@ -511,6 +576,11 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
     {
         return Ok(Provisioned::Waiting(waiting));
     }
+    let linux_epoch = if runner.is_none() {
+        Some(queue::linux_epoch().await)
+    } else {
+        None
+    };
     let cloned = host
         .instance_clone(RestrictedClone {
             project,
@@ -520,7 +590,17 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
         })
         .await;
     let (instance, operation) = match cloned {
-        Ok(cloned) => cloned,
+        Ok(cloned) => {
+            tasks::transaction(async {
+                if store::clear_wait(id).await? {
+                    tasks::publish(tasks::UPDATED, id).await?;
+                }
+                Ok(())
+            })
+            .await?;
+            admitted.signal();
+            cloned
+        }
         Err(refusal) if refusal.code == SEED_IN_FLIGHT => {
             let stored = start.stored_text();
             tasks::transaction(async {
@@ -537,6 +617,31 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
             .await?;
             return Ok(Provisioned::Waiting(WaitingView {
                 code: SEED_IN_FLIGHT,
+                message: refusal.message,
+            }));
+        }
+        Err(refusal) if runner.is_none() && refusal.code == INSTANCE_TASK_CAPACITY_REACHED => {
+            let stored = start.stored_text();
+            tasks::transaction(async {
+                store::wait_linux_capacity(
+                    id,
+                    INSTANCE_TASK_CAPACITY_REACHED,
+                    &refusal.message,
+                    stored.as_deref(),
+                    Utc::now(),
+                )
+                .await?;
+                tasks::publish(tasks::UPDATED, id).await
+            })
+            .await?;
+            if trigger == Trigger::Requested
+                && let Some(before) = linux_epoch
+                && queue::linux_epoch().await != before
+            {
+                queue::wake_linux(host).await;
+            }
+            return Ok(Provisioned::Waiting(WaitingView {
+                code: INSTANCE_TASK_CAPACITY_REACHED,
                 message: refusal.message,
             }));
         }

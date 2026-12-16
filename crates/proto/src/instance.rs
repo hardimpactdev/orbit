@@ -16,6 +16,14 @@ pub const INSTANCE_VM_LIMIT_REACHED: &str = "instance.vm_limit_reached";
 /// `instance.destroy` succeeds (`task/start`, `task/slot-release`).
 pub const INSTANCE_ROLLBACK_DESTROY_FAILED: &str = "instance.rollback_destroy_failed";
 
+/// Retryable refusal code of restricted Linux clone admission when every opted-in candidate node is full, offline,
+/// missing a ready replica, or lacks a free Conn port.
+pub const INSTANCE_TASK_CAPACITY_REACHED: &str = "instance.task_capacity_reached";
+
+/// Non-retryable refusal code of restricted Linux clone admission when no candidate node for the Project's default is
+/// opted in to host Linux task Instances.
+pub const INSTANCE_NO_ELIGIBLE_TASK_NODE: &str = "instance.no_eligible_task_node";
+
 /// A file installed under the agent user's home before workspace setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentHomeFile {
@@ -107,6 +115,14 @@ mod tests {
     #[test]
     fn error_code_is_the_charted_wire_string() {
         assert_eq!(INSTANCE_VM_LIMIT_REACHED, "instance.vm_limit_reached");
+        assert_eq!(
+            INSTANCE_TASK_CAPACITY_REACHED,
+            "instance.task_capacity_reached"
+        );
+        assert_eq!(
+            INSTANCE_NO_ELIGIBLE_TASK_NODE,
+            "instance.no_eligible_task_node"
+        );
     }
 
     #[test]

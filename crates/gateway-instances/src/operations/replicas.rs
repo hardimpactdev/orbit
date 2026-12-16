@@ -125,6 +125,7 @@ async fn publish(state: AppState, p: Plan, v: Verified) -> db::Result<Value> {
     if check(&state, &p).await.is_err() || !replicas::publish(id, &p.destination, &v).await? {
         return Err(laravel::Error::msg("replica superseded before publication"));
     }
+    crate::extensions::linux_task_capacity_changed().await?;
     Ok(
         json!({"source":p.source,"destination":p.destination,"generation":p.generation,"snapshot":p.snapshot}),
     )

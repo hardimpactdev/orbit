@@ -130,10 +130,15 @@ impl Extension for Tasks {
 
     fn copy_admission_may_have_reopened(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
-            let host = laravel::resolve::<dyn Host>()
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
                 .await
-                .map_err(database_error)?;
-            lifecycle::resume_waiting(&host.into(), Some(project), lifecycle::Claim::Wait).await
+                .map_err(database_error)?
+                .into();
+            lifecycle::resume_waiting(&host, Some(project), lifecycle::Claim::Wait).await?;
+            if store::has_linux_queued_starts().await? {
+                queue::wake_linux(&host).await;
+            }
+            Ok(())
         })
     }
 
@@ -144,6 +149,30 @@ impl Extension for Tasks {
                 .map_err(database_error)?
                 .into();
             queue::wake(&host, node).await;
+            Ok(())
+        })
+    }
+
+    fn linux_task_capacity_changed(&self) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            queue::wake_linux(&host).await;
+            Ok(())
+        })
+    }
+
+    fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            if store::has_linux_queued_starts().await? {
+                queue::wake_linux(&host).await;
+            }
             Ok(())
         })
     }
@@ -589,6 +618,81 @@ mod tests {
             .unwrap();
         store::request_start(id, Utc::now()).await.unwrap();
         id
+    }
+
+    #[laravel::test(app = app)]
+    async fn linux_fifo_queue_preserves_queued_at_orders_fifo_and_isolates_from_requested_starts(
+        _app: Application,
+    ) {
+        use orbit_extension::INSTANCE_TASK_CAPACITY_REACHED;
+
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p1', 'p1', 'PP1', 'github_app'), (2, 'p2', 'p2', 'PP2', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let a = requested(1).await;
+        let b = requested(2).await;
+        let seed_wait = requested(1).await;
+
+        let t1 = Utc::now();
+        let t2 = t1 + chrono::Duration::seconds(5);
+        let t3 = t1 + chrono::Duration::seconds(10);
+
+        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "full", None, t1)
+            .await
+            .unwrap();
+        store::wait_linux_capacity(b, INSTANCE_TASK_CAPACITY_REACHED, "full", None, t2)
+            .await
+            .unwrap();
+        store::wait(
+            seed_wait,
+            "instance.default_seed_in_flight",
+            "seed",
+            None,
+            t1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(store::linux_queued_starts().await.unwrap(), vec![a, b]);
+        assert!(store::has_linux_queued_starts().await.unwrap());
+        assert_eq!(store::position(a).await.unwrap(), Some(1));
+        assert_eq!(store::position(b).await.unwrap(), Some(2));
+        assert_eq!(store::position(seed_wait).await.unwrap(), None);
+        // Linux capacity waiters are drained only by the FIFO queue, never by `requested_starts`.
+        assert_eq!(
+            store::requested_starts(None).await.unwrap(),
+            vec![seed_wait]
+        );
+
+        // Re-waiting preserves original `queued_at` and FIFO order.
+        let before_a: Option<String> =
+            store::sql("SELECT queued_at FROM task_instances WHERE task_id = ?1")
+                .unwrap()
+                .bind(a)
+                .scalar()
+                .await
+                .unwrap();
+        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "still full", None, t3)
+            .await
+            .unwrap();
+        let after_a: Option<String> =
+            store::sql("SELECT queued_at FROM task_instances WHERE task_id = ?1")
+                .unwrap()
+                .bind(a)
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(after_a, before_a);
+        assert_eq!(store::linux_queued_starts().await.unwrap(), vec![a, b]);
+
+        // Clearing wait on admission removes `a` from the Linux queue so `b` moves to position 1.
+        assert!(store::clear_wait(a).await.unwrap());
+        assert_eq!(store::linux_queued_starts().await.unwrap(), vec![b]);
+        assert_eq!(store::position(a).await.unwrap(), None);
+        assert_eq!(store::position(b).await.unwrap(), Some(1));
     }
 
     #[laravel::test(app = app)]

@@ -237,6 +237,24 @@ fn opt_string_list(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Opti
     }
 }
 
+/// Whether updating a node's role settings from `prev` to `next` can reopen Linux task Instance
+/// admission (enabling `task_instances`, clearing an explicit `false`, setting/raising `task_slots`,
+/// or clearing a slot cap in legacy unconfigured mode).
+pub(super) fn linux_task_capacity_expanded(
+    prev: &orbit_proto::RoleSettings,
+    next: &orbit_proto::RoleSettings,
+) -> bool {
+    let enabled_now = next.task_instances == Some(true) && prev.task_instances != Some(true);
+    let unblocked_legacy = next.task_instances.is_none() && prev.task_instances == Some(false);
+    let slots_raised = match (prev.task_slots, next.task_slots) {
+        (None, Some(_)) => true,
+        (Some(old), Some(new)) => new > old,
+        (Some(_), None) => next.task_instances.is_none(),
+        (None, None) => false,
+    };
+    enabled_now || unblocked_legacy || slots_raised
+}
+
 /// Validates and merges a JSON `settings` patch into `current.settings`.
 ///
 /// Refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while the node
@@ -665,6 +683,9 @@ async fn update_node(
             // equal cap sends none.
             if next.concurrent_vms() > current.settings.concurrent_vms() {
                 crate::extensions::vm_capacity_raised(&current.name).await?;
+            }
+            if linux_task_capacity_expanded(&current.settings, next) {
+                crate::extensions::linux_task_capacity_changed().await?;
             }
         }
         if let Some(address) = &address {

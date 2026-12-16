@@ -31,15 +31,23 @@ struct HostQueue {
     handled: watch::Sender<u64>,
 }
 
-/// The drain workers of an application, one per macOS host.
+/// The drain workers of an application: one per macOS host plus one FIFO worker for Linux task
+/// starts waiting on shared Linux node capacity.
 #[derive(Default)]
 pub(crate) struct Queues {
     hosts: Mutex<HashMap<String, Arc<HostQueue>>>,
+    linux: Mutex<Option<Arc<HostQueue>>>,
 }
 
 impl Queues {
     fn hosts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<HostQueue>>> {
         self.hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn linux_slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<HostQueue>>> {
+        self.linux
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -58,6 +66,21 @@ impl Queues {
         hosts.insert(node.to_owned(), Arc::clone(&queue));
         (queue, true)
     }
+
+    /// The Linux FIFO queue, and whether this call made it (its worker still has to start).
+    fn linux_queue(&self) -> (Arc<HostQueue>, bool) {
+        let mut linux = self.linux_slot();
+        if let Some(queue) = linux.as_ref() {
+            return (Arc::clone(queue), false);
+        }
+        let queue = Arc::new(HostQueue {
+            notify: Notify::new(),
+            requested: AtomicU64::new(0),
+            handled: watch::Sender::new(0),
+        });
+        *linux = Some(Arc::clone(&queue));
+        (queue, true)
+    }
 }
 
 /// Sends the typed wake signal for `node`'s queue. Call it only after the change that may free a slot has committed.
@@ -74,13 +97,44 @@ pub(crate) async fn wake(host: &Arc<dyn Host>, node: &str) {
     queue.notify.notify_one();
 }
 
-/// Waits until every wake sent so far has been drained. Tests use it to know a drain ended.
+/// Sends the typed wake signal for the Linux FIFO task queue. Call only after the change that may
+/// reopen Linux task capacity or readiness has committed.
+pub(crate) async fn wake_linux(host: &Arc<dyn Host>) {
+    let Ok(queues) = laravel::resolve::<Queues>().await else {
+        tracing::warn!("the Linux task queue is not registered");
+        return;
+    };
+    let (queue, created) = queues.linux_queue();
+    queue.requested.fetch_add(1, Ordering::SeqCst);
+    if created {
+        laravel::task::spawn(run_linux(Arc::clone(host), Arc::clone(&queue)));
+    }
+    queue.notify.notify_one();
+}
+
+/// The current wake generation of the Linux FIFO queue, used to detect a wakeup that arrived while
+/// a `task:start` refusal was recording its durable wait.
+pub(crate) async fn linux_epoch() -> u64 {
+    let Ok(queues) = laravel::resolve::<Queues>().await else {
+        return 0;
+    };
+    queues
+        .linux_slot()
+        .as_ref()
+        .map_or(0, |queue| queue.requested.load(Ordering::SeqCst))
+}
+
+/// Waits until every wake sent so far (macOS host queues and the Linux FIFO queue) has been
+/// drained. Tests use it to know a drain ended.
 pub(crate) async fn settled() {
     let Ok(queues) = laravel::resolve::<Queues>().await else {
         return;
     };
-    let hosts: Vec<_> = queues.hosts().values().cloned().collect();
-    for queue in hosts {
+    let mut all: Vec<_> = queues.hosts().values().cloned().collect();
+    if let Some(linux) = queues.linux_slot().clone() {
+        all.push(linux);
+    }
+    for queue in all {
         let wanted = queue.requested.load(Ordering::SeqCst);
         let mut handled = queue.handled.subscribe();
         // The sender lives in the queue this call holds, so the channel never closes.
@@ -88,10 +142,14 @@ pub(crate) async fn settled() {
     }
 }
 
-/// Wakes every host that has a start queued: the Gateway just started, so a wake it lost still runs.
+/// Wakes every macOS host and the Linux FIFO queue if any start is queued: the Gateway just
+/// started, so a wake it lost still runs.
 pub(crate) async fn wake_queued(host: &Arc<dyn Host>) -> HostResult<()> {
     for node in store::queued_hosts().await? {
         wake(host, &node).await;
+    }
+    if store::has_linux_queued_starts().await? {
+        wake_linux(host).await;
     }
     Ok(())
 }
@@ -138,4 +196,40 @@ async fn drain(host: &Arc<dyn Host>, node: &str) -> HostResult<()> {
             return Err(error);
         }
     }
+}
+
+/// The single Linux FIFO drain worker. Event-driven on [`Notify`] with zero timers or polling.
+fn run_linux(host: Arc<dyn Host>, queue: Arc<HostQueue>) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        loop {
+            queue.notify.notified().await;
+            let wanted = queue.requested.load(Ordering::SeqCst);
+            if let Err(error) = drain_linux(&host).await {
+                tracing::warn!(code = error.code, "the Linux task queue did not drain");
+            }
+            queue
+                .handled
+                .send_modify(|handled| *handled = (*handled).max(wanted));
+        }
+    })
+}
+
+/// Drains waiting Linux task starts in strict `(queued_at ASC, task_id ASC)` FIFO order without
+/// head-of-line blocking: each task's core admission completes before the next task is checked,
+/// while a task that still waits keeps its original `queued_at` and lets later tasks for other
+/// Projects or eligible nodes proceed in the same pass.
+async fn drain_linux(host: &Arc<dyn Host>) -> HostResult<()> {
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    for task in store::linux_queued_starts().await? {
+        if let Err(error) = lifecycle::start_linux_queued(host, task).await {
+            tracing::warn!(
+                task,
+                code = error.code,
+                "a queued Linux task start did not resume"
+            );
+        }
+    }
+    Ok(())
 }
