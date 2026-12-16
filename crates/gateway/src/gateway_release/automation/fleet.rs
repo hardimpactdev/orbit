@@ -1,11 +1,15 @@
 //! Fleet rollout planning and its durable converge outcome.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_gateway_core::{
     api::constant_time_eq,
-    db::activities::{self, NewActivity},
+    db::{
+        activities::{self, NewActivity},
+        idempotency as idb,
+    },
     release_assets::DARWIN_ASSET_NOT_READY,
 };
 use orbit_proto::{
@@ -50,6 +54,28 @@ const MACOS_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 /// Cooldown before retrying when GitHub ancestry proof for initial macOS fixed-path migration
 /// fails transiently (defers safely with retry rather than falling into permanent `Idle`).
 const MIGRATION_CHECK_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// How long release automation waits after each fleet converge that failed only because a replica
+/// transfer kept an agent swap from starting, before the next one. Its length is the number of
+/// retries each `(node, agent_sha)` gets.
+const BUSY_SWAP_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+];
+
+/// The busy agent swap code ([`operations::tools::AGENT_UPDATE_BUSY`]).
+const BUSY_SWAP: &str = operations::tools::AGENT_UPDATE_BUSY;
+
+/// The only `busy_reason` release automation retries.
+const REPLICA_TRANSFER: &str = "replica_transfer";
+
+/// A node that waited for a first agent change that failed in the same converge.
+const CONVERGE_HELD: &str = "node.converge_held";
+
+/// The caller and scope of each busy-swap retry's `Idempotency-Key`.
+const RETRY_CALLER: &str = "gateway";
+const RETRY_SCOPE: &str = "gateway.release-automation.fleet-retry";
 
 /// Audit path recorded alongside [`MACOS_FIXED_PATH_AUDIT_COMMAND`].
 const MIGRATION_AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
@@ -170,6 +196,32 @@ struct Rollout {
     finished_at: Option<DateTime<Utc>>,
     error_code: Option<String>,
     message: Option<String>,
+    /// Each fleet converge of a busy-swap sequence for this target, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attempts: Vec<Attempt>,
+    /// Busy-swap retries used per node for this target, out of [`BUSY_SWAP_RETRY_DELAYS`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retries: BTreeMap<String, usize>,
+    /// When a [`Status::Deferred`] attempt retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_retry_at: Option<DateTime<Utc>>,
+}
+
+/// One fleet converge of a busy-swap sequence: the structured outcome of each node that failed or
+/// was held.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct Attempt {
+    operation_id: Uuid,
+    finished_at: DateTime<Utc>,
+    error_code: String,
+    nodes: BTreeMap<String, AttemptNode>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct AttemptNode {
+    error_code: String,
+    busy_reason: Option<String>,
+    held_by: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -177,6 +229,8 @@ struct Rollout {
 enum Status {
     Busy,
     Running,
+    /// Waits until `next_retry_at` to retry an agent swap a replica transfer kept from starting.
+    Deferred,
     Succeeded,
     Failed,
 }
@@ -193,7 +247,36 @@ impl Rollout {
             finished_at: None,
             error_code: None,
             message: None,
+            attempts: Vec::new(),
+            retries: BTreeMap::new(),
+            next_retry_at: None,
         }
+    }
+
+    /// A new attempt for the same target keeps the retries its nodes already used, so a resume,
+    /// an enable or a changed pin never resets the budget of a verified release.
+    fn continuing(mut self, latest: Option<&Self>) -> Self {
+        if let Some(latest) = latest.filter(|latest| {
+            latest.status != Status::Succeeded
+                && latest.gateway_sha == self.gateway_sha
+                && latest.agent_sha == self.agent_sha
+        }) {
+            self.retries.clone_from(&latest.retries);
+            self.attempts.clone_from(&latest.attempts);
+        }
+        self
+    }
+
+    /// The nodes a deferred attempt still has to converge: its busy and held nodes, in canary order.
+    fn pending(&self) -> Vec<String> {
+        let Some(last) = self.attempts.last() else {
+            return Vec::new();
+        };
+        self.nodes
+            .iter()
+            .filter(|node| last.nodes.contains_key(*node))
+            .cloned()
+            .collect()
     }
 
     fn fail(&mut self, status: Status, code: &str, message: &str) {
@@ -256,18 +339,10 @@ pub(super) async fn settle(fleet: &State) -> Result<Option<Work>> {
         }
         if operation.status == db::Status::Succeeded {
             rollout.status = Status::Succeeded;
+            rollout.retries.clear();
+            rollout.next_retry_at = None;
         } else {
-            rollout.fail(
-                Status::Failed,
-                operation
-                    .error_code
-                    .as_deref()
-                    .unwrap_or("gateway.fleet_rollout_failed"),
-                operation
-                    .error
-                    .as_deref()
-                    .unwrap_or("Fleet convergence failed."),
-            );
+            settle_failure(&mut rollout, &operation);
         }
         rollout.finished_at = operation.finished_at;
     } else {
@@ -279,6 +354,293 @@ pub(super) async fn settle(fleet: &State) -> Result<Option<Work>> {
     }
     db::transaction(async |_| save(&rollout).await).await?;
     Ok(Some(Work::Recheck))
+}
+
+/// Records a failed fleet converge: a busy replica transfer with retries left defers the target
+/// until the next retry; any other failure, or a busy swap with no retry left, pauses.
+fn settle_failure(rollout: &mut Rollout, operation: &Operation) {
+    let finished = operation.finished_at.unwrap_or_else(Utc::now);
+    let message = operation
+        .error
+        .as_deref()
+        .unwrap_or("Fleet convergence failed.");
+    let code = operation
+        .error_code
+        .as_deref()
+        .unwrap_or("gateway.fleet_rollout_failed");
+    let outcome = classify(operation);
+    let busy = match &outcome.verdict {
+        Verdict::Retry { busy } => Some(busy),
+        Verdict::Fail => None,
+    };
+    if busy.is_some() || !rollout.attempts.is_empty() {
+        rollout.attempts.push(Attempt {
+            operation_id: operation.id,
+            finished_at: finished,
+            error_code: if busy.is_some() { BUSY_SWAP } else { code }.to_owned(),
+            nodes: outcome.nodes,
+        });
+    }
+    rollout.next_retry_at = None;
+    match busy {
+        Some(busy) => match schedule(&mut rollout.retries, busy, finished) {
+            Some(at) => {
+                rollout.fail(Status::Deferred, BUSY_SWAP, message);
+                rollout.next_retry_at = Some(at);
+            }
+            // Out of retries: pause with the original busy code and every attempt.
+            None => rollout.fail(Status::Failed, BUSY_SWAP, message),
+        },
+        None => rollout.fail(Status::Failed, code, message),
+    }
+}
+
+/// What a failed fleet converge allows.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Every failed node is busy with a replica transfer or held by such a node of the same
+    /// Operation, and at least one is busy.
+    Retry {
+        busy: Vec<String>,
+    },
+    Fail,
+}
+
+#[derive(Debug)]
+struct Classified {
+    verdict: Verdict,
+    nodes: BTreeMap<String, AttemptNode>,
+}
+
+/// Reads only the structured per-node outcomes in the Operation's `result.nodes`: never its text,
+/// its top-level code or a timestamp. A missing or unknown outcome fails.
+fn classify(operation: &Operation) -> Classified {
+    let mut nodes = BTreeMap::new();
+    let fail = |nodes| Classified {
+        verdict: Verdict::Fail,
+        nodes,
+    };
+    let targets = operation.input["nodes"].as_array();
+    let outcomes = operation
+        .result
+        .as_ref()
+        .and_then(|result| result["nodes"].as_object());
+    let (Some(targets), Some(outcomes), db::Status::Failed) = (targets, outcomes, operation.status)
+    else {
+        return fail(nodes);
+    };
+    let mut known = true;
+    let mut busy = Vec::new();
+    let mut held = Vec::new();
+    for target in targets {
+        let Some(name) = target.as_str() else {
+            return fail(nodes);
+        };
+        let Some(outcome) = outcomes.get(name) else {
+            known = false;
+            continue;
+        };
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        let status = outcome["status"].as_str();
+        if matches!(status, Some("unchanged" | "converged")) {
+            continue;
+        }
+        let error_code = text(&outcome["error_code"]).unwrap_or_default();
+        let busy_reason = text(&outcome["busy_reason"]);
+        let held_by = text(&outcome["held_by"]["node"]);
+        match status {
+            Some("failed")
+                if error_code == BUSY_SWAP && busy_reason.as_deref() == Some(REPLICA_TRANSFER) =>
+            {
+                busy.push(name.to_owned());
+            }
+            Some("held") if error_code == CONVERGE_HELD => held.push((name, &outcome["held_by"])),
+            _ => known = false,
+        }
+        nodes.insert(
+            name.to_owned(),
+            AttemptNode {
+                error_code,
+                busy_reason,
+                held_by,
+            },
+        );
+    }
+    // A hold counts only when it names a busy node of this same Operation and that node's cause.
+    let caused_by_busy = |held_by: &Value| {
+        held_by["node"]
+            .as_str()
+            .is_some_and(|node| busy.iter().any(|b| b == node))
+            && held_by["error_code"] == BUSY_SWAP
+            && held_by["busy_reason"] == REPLICA_TRANSFER
+    };
+    if !known || busy.is_empty() || !held.iter().all(|(_, by)| caused_by_busy(by)) {
+        return fail(nodes);
+    }
+    Classified {
+        verdict: Verdict::Retry { busy },
+        nodes,
+    }
+}
+
+/// Takes each busy node's next retry and answers when the retry runs: `finished` plus the longest
+/// of their delays. `None`, with no retry taken, when any busy node used them all.
+fn schedule(
+    retries: &mut BTreeMap<String, usize>,
+    busy: &[String],
+    finished: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let mut wait = Duration::ZERO;
+    for node in busy {
+        let used = retries.get(node).copied().unwrap_or(0);
+        wait = wait.max(*BUSY_SWAP_RETRY_DELAYS.get(used)?);
+    }
+    for node in busy {
+        *retries.entry(node.clone()).or_default() += 1;
+    }
+    Some(finished + TimeDelta::from_std(wait).ok()?)
+}
+
+/// How long until `due`, or `None` once it has come.
+fn until_due(due: DateTime<Utc>, now: DateTime<Utc>) -> Option<Duration> {
+    (now < due).then(|| (due - now).to_std().unwrap_or_default())
+}
+
+/// Retries a deferred busy-swap attempt for the same target once it is due. `None` when there is
+/// no such attempt, a newer target superseded it, or its pins or nodes changed: the caller then
+/// starts a fresh attempt.
+async fn retry(
+    gateway: &AppState,
+    fleet: &State,
+    gateway_sha: &str,
+    agent_sha: Option<&str>,
+    gate: &Gate<'_>,
+) -> Result<Option<Work>> {
+    let Some(deferred) = fleet.latest.as_ref().filter(|latest| {
+        latest.status == Status::Deferred
+            && latest.gateway_sha == gateway_sha
+            && latest.agent_sha.as_deref() == agent_sha
+    }) else {
+        return Ok(None);
+    };
+    if let Some(wait) = deferred
+        .next_retry_at
+        .and_then(|due| until_due(due, Utc::now()))
+    {
+        return Ok(Some(Work::RetryFleet(Instant::now() + wait)));
+    }
+    let attempt = deferred.attempts.len();
+    let key = format!(
+        "auto-release:{gateway_sha}:{}:retry-{attempt}",
+        agent_sha.unwrap_or("none")
+    );
+    let full = fleet.gateway_changed(gateway_sha);
+    let mut rollout = deferred.clone();
+    let result = api::transaction(async || {
+        if !gate.open().await? {
+            return Ok(Some(Work::Idle));
+        }
+        // Another pass may have admitted or replaced this attempt since the read.
+        let current = state().await?.latest;
+        if current.as_ref().is_none_or(|current| {
+            current.status != Status::Deferred
+                || current.attempts.len() != attempt
+                || current.gateway_sha != gateway_sha
+                || current.agent_sha.as_deref() != agent_sha
+        }) {
+            return Ok(Some(Work::Recheck));
+        }
+        rollout.status = Status::Running;
+        rollout.started_at = Utc::now();
+        rollout.finished_at = None;
+        rollout.error_code = None;
+        rollout.message = None;
+        rollout.next_retry_at = None;
+        if let Some(existing) = idb::find(RETRY_CALLER, RETRY_SCOPE, &key).await?
+            && db::get_operation(existing.operation_id)
+                .await?
+                .is_some_and(|operation| operation.status.is_open())
+        {
+            // This attempt already has its Operation: follow it, never admit a second one. A
+            // receipt whose Operation ended belongs to an earlier sequence and is replaced below.
+            rollout.operation_id = Some(existing.operation_id);
+            save(&rollout).await?;
+            return Ok(Some(Work::WaitForFleet(existing.operation_id)));
+        }
+        let Some(targets) = retry_targets(gateway, deferred, agent_sha).await? else {
+            return Ok(None);
+        };
+        let admitted = converge::admit_many(gateway, &targets, full).await?;
+        idb::store(
+            &idb::NewRecord {
+                caller: RETRY_CALLER,
+                scope: RETRY_SCOPE,
+                key: &key,
+                fingerprint: &key,
+                secret_verifier: None,
+                operation_id: admitted.operation.id,
+            },
+            Utc::now(),
+        )
+        .await?;
+        rollout.nodes = targets;
+        rollout.operation_id = Some(admitted.operation.id);
+        save(&rollout).await?;
+        Ok(Some(Work::Fleet(admitted)))
+    })
+    .await;
+    match result {
+        Ok(work) => Ok(work),
+        // A held target waits for its lock and keeps the attempt.
+        Err(error) if error.code == "operation.target_busy" => {
+            Ok(Some(Work::Busy(deferred.pending())))
+        }
+        Err(error) => {
+            let mut rollout = deferred.clone();
+            rollout.operation_id = None;
+            rollout.next_retry_at = None;
+            rollout.fail(Status::Failed, error.code, &error.message);
+            db::transaction(async |_| {
+                if gate.open().await? {
+                    save(&rollout).await?;
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(Some(Work::Idle))
+        }
+    }
+}
+
+/// The deferred attempt's busy and held nodes, in canary order, when each is still an eligible
+/// Linux node pinned to the target. `None` otherwise: a held node never goes without the busy
+/// canary it waits for, so a changed node set or pin starts a fresh attempt instead. A node that
+/// already runs the target stays: its converge finds nothing to swap.
+async fn retry_targets(
+    gateway: &AppState,
+    deferred: &Rollout,
+    agent_sha: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    let mut targets = Vec::new();
+    for name in deferred.pending() {
+        let Some(node) = db::get_node(&name).await? else {
+            return Ok(None);
+        };
+        if !eligible(gateway, &node) || !converges(&node) {
+            return Ok(None);
+        }
+        if let Some(sha) = agent_sha {
+            let Some(tool) = tools::find(&name, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+            else {
+                return Ok(None);
+            };
+            if outdated(&tool, sha) {
+                return Ok(None);
+            }
+        }
+        targets.push(name);
+    }
+    Ok((!targets.is_empty()).then_some(targets))
 }
 
 /// During a deferred rollout, watch the same lock map Operations wake as they finish.
@@ -1293,13 +1655,17 @@ where
     } else {
         MacosWait::Idle
     };
+    if let Some(work) = retry(gateway, fleet, gateway_sha, agent_sha, gate).await? {
+        return Ok(RolloutOutcome { work, macos_wait });
+    }
     if !batch.needs_rollout(full, agent_changed) {
         return Ok(RolloutOutcome {
             work: Work::Idle,
             macos_wait,
         });
     }
-    let mut rollout = Rollout::new(gateway_sha, agent_sha, batch.nodes);
+    let mut rollout =
+        Rollout::new(gateway_sha, agent_sha, batch.nodes).continuing(fleet.latest.as_ref());
     let pin = if let Some(sha) = agent_sha.filter(|_| !batch.repin.is_empty()) {
         Some(
             resolve_pin(sha.to_owned(), Platform::LinuxX86_64)

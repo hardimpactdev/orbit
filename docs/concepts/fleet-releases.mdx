@@ -38,7 +38,7 @@ Automation retries only when at least one Node is busy and every other failed No
 
 ### Retries
 
-For each Node and verified Agent commit, automation runs up to 3 more fleet converges after 30, 60 and 120 seconds. When several Nodes are busy, each uses its next attempt and automation waits for the longest delay. Each retry reselects Nodes in [canary order](#canary-order), so a deferred canary still goes first and its wave waits behind it.
+For each Node and verified Agent commit, automation runs up to 3 more fleet converges after 30, 60 and 120 seconds. When several Nodes are busy, each uses its next attempt and automation waits for the longest delay. Each retry converges only the busy and held Nodes, in [canary order](#canary-order), so a deferred canary still goes first and its wave waits behind it. Nodes that already succeeded are not converged again. If a waiting Node goes offline or loses its Agent pin, automation starts a fresh attempt for the same release, and used retries still count.
 
 Waiting for a held target is different. When another Operation holds a target Node at admission (`operation.target_busy` or `node.busy`), automation records `busy`, admits no Operation and waits for the lock to clear. That wait never uses an attempt and never pauses automation.
 

@@ -15,6 +15,10 @@ pub struct ActionError {
     error: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failed_step: Option<String>,
+    /// Structured outcome the failure leaves for its Operation's `result`, such as each node's
+    /// outcome of a failed converge. Never holds secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    details: Option<Box<serde_json::Value>>,
 }
 
 fn default_code() -> String {
@@ -34,6 +38,7 @@ impl ActionError {
             error_code: code.unwrap_or_else(default_code),
             error: message,
             failed_step: phase,
+            details: None,
         }
     }
 
@@ -73,6 +78,18 @@ impl ActionError {
             self.failed_step = Some(phase.into());
         }
         self.error = format!("{phase}: {}", self.error);
+        self
+    }
+
+    /// Returns the structured outcome the failure carries, if any.
+    pub fn details(&self) -> Option<&serde_json::Value> {
+        self.details.as_deref()
+    }
+
+    /// Attaches a structured outcome without changing the code, text or phase.
+    #[must_use]
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(Box::new(details));
         self
     }
 

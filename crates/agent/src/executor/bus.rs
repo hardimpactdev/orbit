@@ -542,10 +542,10 @@ async fn start_swap(
         );
         let ctx = Arc::clone(ctx);
         let _ = tokio::task::spawn_blocking(move || {
-            agent_install::abandon(
+            agent_install::abandon_busy(
                 &super::tools::install_node(&ctx),
                 &plan,
-                "tool.agent_update_busy",
+                orbit_proto::BusyReason::SwapPending,
                 "another agent swap is already pending",
             );
         })
@@ -583,10 +583,10 @@ async fn refuse_busy(
     plan: agent_install::swap::Plan,
 ) {
     let _ = tokio::task::spawn_blocking(move || {
-        agent_install::abandon(
+        agent_install::abandon_busy(
             &node,
             &plan,
-            "tool.agent_update_busy",
+            orbit_proto::BusyReason::ReplicaTransfer,
             "a development replica transfer still streams from this node",
         );
     })
@@ -1430,6 +1430,10 @@ mod tests {
             assert_eq!(record.id, plan.id);
             assert_eq!(record.outcome, orbit_proto::InstallOutcome::RolledBack);
             assert_eq!(record.error_code.as_deref(), Some("tool.agent_update_busy"));
+            assert_eq!(
+                record.busy_reason,
+                Some(orbit_proto::BusyReason::ReplicaTransfer)
+            );
             drop(running.claim("op.ping.busy").expect("orders stay refused"));
             assert!(running.hold().is_some(), "background changes stay refused");
         }

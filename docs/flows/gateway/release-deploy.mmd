@@ -97,7 +97,8 @@ sequenceDiagram
       G->>D: Admit one fleet converge for the same pins and attempt number
       %%> Requirements:
       %%> - the attempt number and the Operation are recorded in one transaction with `Idempotency-Key` `auto-release:<gateway_sha>:<agent_sha>:retry-<n>`, so webhooks, periodic checks and restarts admit at most one Operation per attempt
-      %%> - the retry reselects Nodes in canary order: a deferred canary still goes first and its wave waits behind it; already current Nodes report `unchanged`
+      %%> - the retry converges only the busy and held Nodes of the deferred attempt, in canary order: a deferred canary still goes first and its wave waits behind it; Nodes that succeeded are never admitted again, and a waiting Node that already runs the target finds nothing to swap
+      %%> - a waiting Node that left the fleet or lost the target pin starts a fresh attempt for the same release instead, keeping its used retries
       %%> - the Operation settles as above; a busy target at admission defers without using the attempt
     end
   end

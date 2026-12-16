@@ -15,7 +15,7 @@ use crate::operations::JobError;
 use std::time::Duration;
 
 use chrono::Utc;
-use orbit_proto::{Heartbeat, InstallOutcome, action};
+use orbit_proto::{BusyReason, Heartbeat, InstallOutcome, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -306,7 +306,9 @@ pub async fn write_held(
         Err(e) => Err(e),
     };
     let res = match res {
-        Ok(out) => settle_write(state, tool, out, verified_darwin.as_ref()).await,
+        Ok(out) => settle_write(state, tool, out, verified_darwin.as_ref())
+            .await
+            .map_err(|failed| failed.error),
         Err(e) => Err(e),
     };
     record_write(tool, verb, tool.rollback_intent().as_ref(), &res).await?;
@@ -317,27 +319,42 @@ pub async fn write_held(
 /// again.
 pub const ROLLED_BACK: &str = "tool.upgrade_rolled_back";
 
+/// The code of an agent swap that did not start because the node was busy.
+pub const AGENT_UPDATE_BUSY: &str = "tool.agent_update_busy";
+
+/// A Tool write that failed, with what kept an agent swap from starting when the agent's swap
+/// record names it.
+#[derive(Debug)]
+struct Failed {
+    error: JobError,
+    busy_reason: Option<BusyReason>,
+}
+
+impl From<JobError> for Failed {
+    fn from(error: JobError) -> Self {
+        Self {
+            error,
+            busy_reason: None,
+        }
+    }
+}
+
 /// Checks the agent's release receipt and, for a swap, waits for the terminal heartbeat.
 async fn settle_write(
     state: &AppState,
     tool: &Tool,
     mut out: Value,
     verified_darwin: Option<&VerifiedDarwinPin>,
-) -> JobResult {
+) -> Result<Value, Failed> {
     if !tool.is_core() {
         return Ok(out);
     }
     let (Some(version), Some(release)) = (tool.desired_version.as_deref(), tool.release.as_ref())
     else {
-        return Err(JobError::coded(
-            "tool.release_invalid",
-            "the agent Tool has no pin",
-        ));
+        return Err(JobError::coded("tool.release_invalid", "the agent Tool has no pin").into());
     };
     if out["source_sha256"].as_str() != Some(release.sha256.as_str()) {
-        return Err(unconfirmed(
-            "the receipt does not confirm the pinned release digest",
-        ));
+        return Err(unconfirmed("the receipt does not confirm the pinned release digest").into());
     }
     if out["status"] == "swapping" {
         let id = out["install_id"]
@@ -352,9 +369,7 @@ async fn settle_write(
         || out["outcome"] != "unchanged"
         || out["installed_version"].as_str() != Some(version)
     {
-        return Err(unconfirmed(
-            "the receipt does not confirm the pinned version",
-        ));
+        return Err(unconfirmed("the receipt does not confirm the pinned version").into());
     }
     let digest = binary_digest(out["binary_sha256"].as_str())?;
     if let Some(verified) = verified_darwin
@@ -363,7 +378,8 @@ async fn settle_write(
         return Err(JobError::coded(
             "tool.agent_runtime_drift",
             "the running macOS agent binary digest does not match the verified signed release",
-        ));
+        )
+        .into());
     }
     if tool
         .confirmed_agent_binary()
@@ -372,7 +388,8 @@ async fn settle_write(
         return Err(JobError::coded(
             "tool.agent_runtime_drift",
             "the running agent binary differs from the confirmed release",
-        ));
+        )
+        .into());
     }
     Ok(out)
 }
@@ -398,7 +415,7 @@ async fn wait_for_swap(
     node: &str,
     id: Uuid,
     version: &str,
-) -> Result<String, JobError> {
+) -> Result<String, Failed> {
     let deadline = tokio::time::Instant::now() + SWAP_WAIT;
     let mut changes = state.presence.changes();
     loop {
@@ -426,17 +443,15 @@ async fn wait_for_swap(
                     "no heartbeat reported swap {id} within {}s; check the node",
                     SWAP_WAIT.as_secs()
                 ),
-            ));
+            )
+            .into());
         }
     }
 }
 
-/// What a heartbeat says about swap `id`: `None` while it does not report the swap's end.
-fn swap_outcome<'a>(
-    hb: &'a Heartbeat,
-    id: Uuid,
-    version: &str,
-) -> Option<Result<&'a str, JobError>> {
+/// What a heartbeat says about swap `id`: `None` while it does not report the swap's end. A busy
+/// refusal keeps the record's structured `busy_reason`.
+fn swap_outcome<'a>(hb: &'a Heartbeat, id: Uuid, version: &str) -> Option<Result<&'a str, Failed>> {
     let install = hb
         .install
         .as_ref()
@@ -444,9 +459,9 @@ fn swap_outcome<'a>(
     match install.outcome {
         InstallOutcome::Swapping => None,
         InstallOutcome::Installed if hb.runtime_version.as_deref() == Some(version) => {
-            Some(binary_digest(hb.sha256.as_deref()))
+            Some(binary_digest(hb.sha256.as_deref()).map_err(Failed::from))
         }
-        InstallOutcome::Installed => Some(Err(JobError::coded(
+        InstallOutcome::Installed => Some(Err(Failed::from(JobError::coded(
             "tool.agent_runtime_drift",
             format_args!(
                 "the swap reported installed, but the agent runs {}",
@@ -454,7 +469,7 @@ fn swap_outcome<'a>(
                     .as_deref()
                     .unwrap_or("outside the agent folder")
             ),
-        ))),
+        )))),
         InstallOutcome::RolledBack | InstallOutcome::RollbackFailed => {
             let detail = install.error.as_deref().unwrap_or("the agent swap failed");
             let (embedded_code, message) = detail
@@ -468,7 +483,10 @@ fn swap_outcome<'a>(
                     "tool.agent_rollback_failed"
                 },
             );
-            Some(Err(JobError::coded(code, message)))
+            Some(Err(Failed {
+                error: JobError::coded(code, message),
+                busy_reason: install.busy_reason.filter(|_| code == AGENT_UPDATE_BUSY),
+            }))
         }
     }
 }
@@ -611,27 +629,37 @@ pub async fn converge_tools(
             let Some(tool) = tools.iter().find(|t| result["id"] == json!(t.id)) else {
                 continue;
             };
-            let settled = if result["status"] == "failed" {
-                Err(JobError::coded(
-                    result["error_code"]
-                        .as_str()
-                        .unwrap_or("tool.manager_failed"),
-                    result["error"].as_str().unwrap_or("failed"),
-                ))
+            let (settled, busy_reason) = if result["status"] == "failed" {
+                (
+                    Err(JobError::coded(
+                        result["error_code"]
+                            .as_str()
+                            .unwrap_or("tool.manager_failed"),
+                        result["error"].as_str().unwrap_or("failed"),
+                    )),
+                    None,
+                )
             } else {
-                settle_write(
+                match settle_write(
                     state,
                     tool,
                     result.clone(),
                     tool.is_core().then_some(verified_darwin.as_ref()).flatten(),
                 )
                 .await
+                {
+                    Ok(out) => (Ok(out), None),
+                    Err(failed) => (Err(failed.error), failed.busy_reason),
+                }
             };
             match &settled {
                 Ok(v) => *result = v.clone(),
                 Err(e) => {
                     result["status"] = json!("failed");
                     result["error_code"] = json!(error_code(e));
+                    if let Some(reason) = busy_reason {
+                        result["busy_reason"] = json!(reason);
+                    }
                     failures.push(format!("tool {}/{}: {e}", tool.manager, tool.package));
                 }
             }
@@ -643,27 +671,34 @@ pub async fn converge_tools(
             )
             .await?;
             if tool.is_core() {
-                core_result = Some(settled);
+                core_result = Some((settled, busy_reason));
             }
         }
     }
     if let Some(tool) = core {
         match core_result {
-            Some(Ok(_)) => {}
-            Some(Err(e)) => return Err(e.map_message(|_| failures.join("; "))),
+            Some((Ok(_), _)) => {}
+            Some((Err(e), busy_reason)) => {
+                // The agent Tool's code leads, so the busy cause counts only when nothing else failed.
+                let sole = busy_reason.filter(|_| failures.len() == 1);
+                return Err(e
+                    .map_message(|_| failures.join("; "))
+                    .with_details(json!({"tools": out, "busy_reason": sole})));
+            }
             None => {
                 let e = unconfirmed("the converge receipt omitted the agent Tool");
                 tdb::set_failed(tool.id, verb_of(tool), error_code(&e), Utc::now())
                     .await
                     .map_err(db_err)?;
-                return Err(e);
+                return Err(e.with_details(json!({"tools": out, "busy_reason": null})));
             }
         }
     }
     if failures.is_empty() {
         Ok(out)
     } else {
-        Err(JobError::coded("tool.converge_failed", failures.join("; ")))
+        Err(JobError::coded("tool.converge_failed", failures.join("; "))
+            .with_details(json!({"tools": out, "busy_reason": null})))
     }
 }
 
@@ -739,7 +774,16 @@ pub async fn converge(state: AppState, node: String, ids: Vec<i64>) -> JobResult
     let order = step_order_id(action::TOOL_CONVERGE, "tools");
     let tools = tools_by_id(&node, &ids).await?;
     require_online(&state, &node).await?;
-    converge_tools(&state, &node, &tools, order).await
+    // A `tool.converge` Operation keeps its documented failure shape: code and text only.
+    converge_tools(&state, &node, &tools, order)
+        .await
+        .map_err(|e| {
+            JobError::from_parts(
+                e.message().to_owned(),
+                Some(e.code().to_owned()),
+                e.phase().map(str::to_owned),
+            )
+        })
 }
 
 /// tool.apt_repository_add: publishes the repository with its owned packages' pins.
@@ -834,6 +878,7 @@ mod tests {
             outcome,
             error: error.map(Into::into),
             error_code: None,
+            busy_reason: None,
             at: Utc::now(),
         }
     }
@@ -850,7 +895,8 @@ mod tests {
 
         let done = swap(id, InstallOutcome::Installed, None);
         assert_eq!(
-            swap_outcome(&heartbeat(Some(done.clone()), Some("v2")), id, "v2"),
+            swap_outcome(&heartbeat(Some(done.clone()), Some("v2")), id, "v2")
+                .map(|outcome| outcome.map_err(|failed| failed.error)),
             Some(Ok(DIGEST))
         );
         let hb = heartbeat(Some(done), Some("v1"));
@@ -858,6 +904,7 @@ mod tests {
         assert!(
             drift
                 .unwrap_err()
+                .error
                 .message()
                 .starts_with("tool.agent_runtime_drift")
         );
@@ -870,13 +917,65 @@ mod tests {
         let hb = heartbeat(Some(back), Some("v1"));
         let err = swap_outcome(&hb, id, "v2").unwrap();
         assert_eq!(
-            error_code(&err.unwrap_err()),
+            error_code(&err.unwrap_err().error),
             "tool.agent_health_check_failed"
         );
         let lost = swap(id, InstallOutcome::RollbackFailed, Some("x"));
         let hb = heartbeat(Some(lost), None);
         let err = swap_outcome(&hb, id, "v2").unwrap();
-        assert_eq!(error_code(&err.unwrap_err()), "tool.agent_rollback_failed");
+        assert_eq!(
+            error_code(&err.unwrap_err().error),
+            "tool.agent_rollback_failed"
+        );
+    }
+
+    /// Only the swap record's structured field names a busy cause, and only with the busy code.
+    #[test]
+    fn a_busy_swap_keeps_the_structured_reason_from_its_record() {
+        let id = Uuid::new_v4();
+        let refused = |code: &str, reason: Option<BusyReason>, error: &str| {
+            let mut record = swap(id, InstallOutcome::RolledBack, Some(error));
+            record.error_code = Some(code.into());
+            record.busy_reason = reason;
+            let failed = swap_outcome(&heartbeat(Some(record), Some("v1")), id, "v2")
+                .unwrap()
+                .unwrap_err();
+            (failed.error.code().to_owned(), failed.busy_reason)
+        };
+        assert_eq!(
+            refused(
+                AGENT_UPDATE_BUSY,
+                Some(BusyReason::ReplicaTransfer),
+                "tool.agent_update_busy: a development replica transfer still streams"
+            ),
+            (
+                AGENT_UPDATE_BUSY.to_owned(),
+                Some(BusyReason::ReplicaTransfer)
+            )
+        );
+        assert_eq!(
+            refused(AGENT_UPDATE_BUSY, Some(BusyReason::SwapPending), "pending").1,
+            Some(BusyReason::SwapPending)
+        );
+        // The same words in the text, but no structured reason: no busy cause is inferred.
+        assert_eq!(
+            refused(
+                AGENT_UPDATE_BUSY,
+                None,
+                "tool.agent_update_busy: a development replica transfer still streams"
+            ),
+            (AGENT_UPDATE_BUSY.to_owned(), None)
+        );
+        // A reason next to another code is never read.
+        assert_eq!(
+            refused(
+                "tool.agent_health_check_failed",
+                Some(BusyReason::ReplicaTransfer),
+                "x"
+            )
+            .1,
+            None
+        );
     }
 
     #[test]
