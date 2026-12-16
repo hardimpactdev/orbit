@@ -1047,7 +1047,7 @@ async fn wal_reader_pool_settings_and_concurrent_reads_during_write_tx() {
         .conn
         .query_row("PRAGMA cache_size", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(writer_cache, -4096, "writer cache_size is 4 MiB");
+    assert_eq!(writer_cache, -16384, "writer cache_size is 16 MiB");
 
     let mut tx = store.tx().unwrap();
     tx.append(Draft::new(
@@ -1073,7 +1073,7 @@ async fn wal_reader_pool_settings_and_concurrent_reads_during_write_tx() {
             Ok((cache, qo))
         })
         .unwrap();
-    assert_eq!(reader_cache, -2048, "reader cache_size is 2 MiB");
+    assert_eq!(reader_cache, -8192, "reader cache_size is 8 MiB");
     assert_eq!(query_only, 1, "reader is query_only");
 
     // Hold an open write transaction on the writer connection while reading from the pool.
@@ -1105,6 +1105,197 @@ async fn wal_reader_pool_settings_and_concurrent_reads_during_write_tx() {
     assert!(seen_after, "WAL reader sees committed write immediately");
 
     drop(pool);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn running_tool_updates_are_streaming_and_oversized_outputs_are_truncated() {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-engine-{}-tool-output-cap",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open(&dir.join("engine.sqlite")).unwrap();
+
+    // Multi-byte UTF-8 payload well over MAX_INLINE_TOOL_OUTPUT_BYTES (128 KiB).
+    let huge = "αβγδ".repeat(30_000); // 240,000 UTF-8 bytes
+    assert!(huge.len() > super::write::MAX_INLINE_TOOL_OUTPUT_BYTES);
+
+    let (running_seq, completed_seq) = {
+        let mut tx = store.tx().unwrap();
+        tx.append(Draft::new(
+            "t1",
+            "thread.created",
+            json!({"id": "t1", "projectId": "p1", "title": "T"}),
+        ))
+        .unwrap();
+        let r = tx
+            .append(Draft::new(
+                "t1",
+                "turn-item.updated",
+                json!({
+                    "id": "cmd-1",
+                    "type": "command_execution",
+                    "status": "running",
+                    "input": "cat huge.log",
+                    "output": "partial",
+                }),
+            ))
+            .unwrap();
+        let mut completed = json!({
+            "id": "cmd-1",
+            "type": "command_execution",
+            "status": "completed",
+            "input": "cat huge.log",
+            "output": huge,
+        });
+        super::write::cap_inline_tool_output(&mut completed);
+        let c = tx
+            .append(Draft::new("t1", "turn-item.updated", completed))
+            .unwrap();
+        tx.commit(None).unwrap();
+        (r, c)
+    };
+
+    let running_streaming: i64 = store
+        .conn
+        .query_row(
+            "SELECT streaming FROM events WHERE seq = ?1",
+            [running_seq as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let completed_streaming: i64 = store
+        .conn
+        .query_row(
+            "SELECT streaming FROM events WHERE seq = ?1",
+            [completed_seq as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        running_streaming, 1,
+        "running command_execution must be marked streaming = 1 for pruning"
+    );
+    assert_eq!(completed_streaming, 0);
+
+    let stored = store
+        .reader()
+        .entities("t1", "turnItems")
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let output = stored["output"].as_str().unwrap();
+    assert!(
+        output.len() <= super::write::MAX_INLINE_TOOL_OUTPUT_BYTES,
+        "output was {} bytes",
+        output.len()
+    );
+    assert!(output.contains("...[truncated "));
+    assert!(output.starts_with("αβγδ"));
+    assert!(output.ends_with("αβγδ"));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prune_superseded_events_advances_cursor_and_preserves_live_and_special_events() {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-engine-{}-prune-superseded",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open(&dir.join("engine.sqlite")).unwrap();
+
+    let (created_seq, run_created_seq, old_item_seq, latest_item_seq, deleted_seq) = {
+        let mut tx = store.tx().unwrap();
+        let created = tx
+            .append(Draft::new(
+                "t1",
+                "thread.created",
+                json!({"id": "t1", "projectId": "p1", "title": "T"}),
+            ))
+            .unwrap();
+        let run_created = tx
+            .append(
+                Draft::new(
+                    "t1",
+                    "run.created",
+                    json!({"id": "r1", "status": "starting", "ordinal": 1}),
+                )
+                .command(Some("cmd-1")),
+            )
+            .unwrap();
+        let old_item = tx
+            .append(Draft::new(
+                "t1",
+                "turn-item.updated",
+                json!({"id": "i1", "type": "command_execution", "status": "completed", "output": "v1"}),
+            ))
+            .unwrap();
+        let latest_item = tx
+            .append(Draft::new(
+                "t1",
+                "turn-item.updated",
+                json!({"id": "i1", "type": "command_execution", "status": "completed", "output": "v2"}),
+            ))
+            .unwrap();
+        tx.append(Draft::new(
+            "t1",
+            "message.updated",
+            json!({"id": "m1", "role": "user", "text": "searchable phrase", "streaming": false}),
+        ))
+        .unwrap();
+        let deleted = tx
+            .append(Draft::new(
+                "t1",
+                "thread.deleted",
+                json!({"id": "t1", "projectId": "p1", "title": "T"}),
+            ))
+            .unwrap();
+        tx.commit(None).unwrap();
+        (created, run_created, old_item, latest_item, deleted)
+    };
+
+    // Deleting a thread cleans up its FTS search index rows immediately.
+    let remaining_keys: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM message_keys WHERE thread_id = 't1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_keys, 0);
+
+    let removed = super::changes::prune_superseded_events(&store.conn, deleted_seq, 1024).unwrap();
+    assert_eq!(
+        removed, 1,
+        "only the superseded non-streaming row-event is removed"
+    );
+    assert_eq!(store.reader().events_pruned_through().unwrap(), deleted_seq);
+
+    let has_seq = |seq: u64| -> bool {
+        store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE seq = ?1)",
+                [seq as i64],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert!(!has_seq(old_item_seq), "superseded turn-item event pruned");
+    assert!(has_seq(latest_item_seq), "current entities.seq row kept");
+    assert!(has_seq(run_created_seq), "run.created kept for receipts");
+    assert!(has_seq(created_seq), "rowless thread.created kept");
+    assert!(has_seq(deleted_seq), "rowless thread.deleted kept");
+
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }

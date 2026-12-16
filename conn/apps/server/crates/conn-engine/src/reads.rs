@@ -491,12 +491,15 @@ impl StoreRead<'_> {
             .first()
             .and_then(|t| t["lineage"]["rootThreadId"].as_str().map(str::to_owned));
         let threads: Vec<Value> = match root {
-            Some(root) => self
-                .shell_rows()?
-                .into_iter()
-                .filter(|row| row["lineage"]["rootThreadId"] == root.as_str())
-                .filter(|row| row["archivedAt"].is_null())
-                .collect(),
+            Some(root) => self.query_json(
+                "SELECT shell FROM threads
+                 WHERE deleted = 0
+                   AND shell IS NOT NULL
+                   AND json_extract(shell, '$.archivedAt') IS NULL
+                   AND json_extract(shell, '$.lineage.rootThreadId') = ?1
+                 ORDER BY rowid",
+                [root],
+            )?,
             None => vec![],
         };
         Ok(json!({"snapshotSequence": self.high_water(), "threads": threads}))

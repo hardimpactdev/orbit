@@ -33,6 +33,8 @@ CREATE INDEX IF NOT EXISTS threads_usage_limited ON threads(id)
 WHERE deleted=0 AND json_extract(shell,'$.status')='failed' AND json_extract(shell,'$.lastErrorClass')='usage_limit';
 CREATE INDEX IF NOT EXISTS threads_active_shell ON threads(deleted)
 WHERE deleted = 0 AND shell IS NOT NULL AND json_extract(shell, '$.archivedAt') IS NULL;
+CREATE INDEX IF NOT EXISTS threads_by_root ON threads(json_extract(shell, '$.lineage.rootThreadId'))
+WHERE deleted = 0 AND shell IS NOT NULL AND json_extract(shell, '$.archivedAt') IS NULL;
 CREATE TABLE IF NOT EXISTS fork_history (
   fork_id TEXT PRIMARY KEY,
   run_ids TEXT NOT NULL
