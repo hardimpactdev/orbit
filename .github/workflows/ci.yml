@@ -12,7 +12,7 @@ name: CI
 # `build-commander`, gated on `ORBIT_NICK_CI_ENABLED`), enabled only on hardimpactdev/orbit for
 # trusted human same-repo PRs, same-repo PRs authored and triggered by the official
 # `orbit-nckrtl[bot]` GitHub App user ID 331678173, human pushes to main, or verified
-# `github-merge-queue[bot]` (user ID 118344674) pushes to main; hosted `xcode-27` otherwise. Only a
+# `github-merge-queue[bot]` (user ID 118344674) pushes to main (including reruns by owner `nckrtl`); hosted `xcode-27` otherwise. Only a
 # main push that changed an Orbit binary publishes, and only Orbit binaries, and only while the
 # reviewed switch tools/ci-plan/publishing.json turns `builds-main` on (on: Orbit's existing main
 # builds).
@@ -253,7 +253,8 @@ jobs:
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when enabled on
     # hardimpactdev/orbit for trusted human same-repo PRs, same-repo PRs authored and triggered
     # by the official `orbit-nckrtl[bot]` GitHub App (user ID 331678173, type Bot), human pushes
-    # to main, or verified `github-merge-queue[bot]` (user ID 118344674, type Bot) pushes to main;
+    # to main, or verified `github-merge-queue[bot]` (user ID 118344674, type Bot) pushes to main
+    # (including reruns triggered by owner `nckrtl`);
     # hosted xcode-27 for forks, untrusted users, all other bots, mismatched triggers, other
     # automated pushes, merge_group, dispatch, other events, missing metadata, or flag off.
     runs-on: >-
@@ -292,7 +293,8 @@ jobs:
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
-      && github.triggering_actor == 'github-merge-queue[bot]'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
@@ -318,7 +320,8 @@ jobs:
             && github.ref == 'refs/heads/main'
             && github.actor == 'github-merge-queue[bot]'
             && github.actor_id == '118344674'
-            && github.triggering_actor == 'github-merge-queue[bot]'
+            && (github.triggering_actor == 'github-merge-queue[bot]'
+            || github.triggering_actor == 'nckrtl')
             && github.event.sender.type == 'Bot'
             && github.event.sender.login == 'github-merge-queue[bot]'
             && github.event.sender.id == 118344674
@@ -811,7 +814,8 @@ jobs:
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
-      && github.triggering_actor == 'github-merge-queue[bot]'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
