@@ -9,8 +9,8 @@ name: Linux Station
 #   check uses (release_selection.station_linux). An uncertain selection counts as selected.
 # - Protected checks: before publication, github.py station-checks requires ci.yml's own run for
 #   this main push (latest run and attempt, waiting while it is pending) to have passed Required
-#   checks, and ci.yml's tree proof for this tree, base tree and plan to come from a protected pull
-#   request or merge group run whose Required checks and Linux Station check passed. No waiver.
+#   checks, and the canonical merge-group ci.yml run that tested exactly this commit (or exactly its
+#   tree) to have passed Required checks, Checks verdict and the Linux Station check. No waiver.
 # - Build: station-linux-build.yml, the same build and verification pull requests must pass, once.
 # - Publish: the only job with contents: write. It takes this run attempt's artifact only and
 #   uploads through github.py station-publish, which refuses before any write while builds-main is
@@ -45,9 +45,6 @@ jobs:
       contents: read
     outputs:
       selected: ${{ steps.select.outputs.selected }}
-      tree: ${{ steps.select.outputs.tree }}
-      base_tree: ${{ steps.select.outputs.base_tree }}
-      plan_digest: ${{ steps.select.outputs.plan_digest }}
       publish: ${{ steps.select.outputs.publish }}
       run_attempt: ${{ steps.select.outputs.run_attempt }}
     steps:
@@ -92,12 +89,10 @@ jobs:
     runs-on: ubuntu-24.04
     # Waits for ci.yml's main push run of this commit (github.py CHECKS_WAIT_SECONDS).
     timeout-minutes: 320
-    # Read only: runs, attempts, jobs and artifacts, the commits and trees a proof names, and the pull
-    # request a proof's run tested.
+    # Read only: ci.yml's runs, attempts and jobs, and the commits and trees they tested.
     permissions:
       contents: read
       actions: read
-      pull-requests: read
     outputs:
       run_attempt: ${{ steps.checks.outputs.run_attempt }}
     steps:
@@ -105,21 +100,18 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: tools/ci-plan
-      - name: Require ci.yml's protected results for this commit and tree
+      - name: Require ci.yml's protected results for this commit
         id: checks
         env:
           GH_TOKEN: ${{ github.token }}
-          TREE: ${{ needs.plan.outputs.tree }}
-          BASE_TREE: ${{ needs.plan.outputs.base_tree }}
-          PLAN_DIGEST: ${{ needs.plan.outputs.plan_digest }}
         run: |
           set -euo pipefail
-          python3 tools/ci-plan/github.py station-checks "$GITHUB_SHA" "$TREE" "$BASE_TREE" "$PLAN_DIGEST" | tee "$RUNNER_TEMP/checks"
+          python3 tools/ci-plan/github.py station-checks "$GITHUB_SHA" | tee "$RUNNER_TEMP/checks"
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           {
             echo "### Protected checks for \`$GITHUB_SHA\`"
             echo "ci.yml main push run $(sed -n 's/^main_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^main_attempt=//p' "$RUNNER_TEMP/checks"): Required checks passed"
-            echo "Linux Station validated by ci.yml run $(sed -n 's/^proof_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^proof_attempt=//p' "$RUNNER_TEMP/checks") for tree \`$TREE\`"
+            echo "Linux Station validated by ci.yml merge-group run $(sed -n 's/^merge_group_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^merge_group_attempt=//p' "$RUNNER_TEMP/checks") of \`$(sed -n 's/^merge_group_sha=//p' "$RUNNER_TEMP/checks")\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Report the failed stage
         if: failure()

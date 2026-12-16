@@ -776,21 +776,6 @@ class StationLinuxGraphTests(unittest.TestCase):
         alone, _ = self.agree((gone,))
         self.assertTrue(alone["selected"], alone)
 
-    def test_select_prints_the_proof_name_main_pushes_use(self):
-        """station.py select's tree, base tree and digest are the ones ci.yml's push plan names its
-        proof lookup with, so the Station binds to the same protected evidence."""
-        base = subprocess.run(["git", "rev-parse", "HEAD~1"], cwd=ROOT, capture_output=True, text=True,
-                              check=True).stdout.strip()
-        selected = subprocess.run(["python3", "tools/ci-plan/station.py", "select", base], cwd=ROOT,
-                                  capture_output=True, text=True, check=True).stdout
-        planned = subprocess.run(["python3", "tools/ci-plan/plan.py", base], cwd=ROOT,
-                                 capture_output=True, text=True, check=True).stdout
-        values = dict(line.split("=", 1) for line in selected.splitlines())
-        self.assertIn(f"plan_digest={values['plan_digest']}", planned.splitlines())
-        trees = [subprocess.run(["git", "rev-parse", f"{c}^{{tree}}"], cwd=ROOT, capture_output=True, text=True,
-                                check=True).stdout.strip() for c in ("HEAD", base)]
-        self.assertEqual([values["tree"], values["base_tree"]], trees)
-
     def test_the_station_plan_shares_one_graph_load(self):
         import station
         loads = []

@@ -1107,19 +1107,87 @@ class StationPublisherTests(unittest.TestCase):
         self.assertEqual(release.writes[0], ("lock", "900-1-prune"))
 
 
-MAIN_SHA = "7" * 40  # the final main commit: never the pull request head or the merge group's ref name
+MAIN_SHA = "7" * 40  # the final main commit
+GROUP_SHA = "6" * 40  # a merge group commit GitHub recorded under another SHA
+RELEASED_TREE = "a1" * 20
+REPO = "hardimpactdev/orbit"
+
+
+class FakeQueue:
+    """ci.yml's runs as GitHub's Actions API answers them for one released main commit: merge-group
+    runs (a busy queue's included), the commits and trees they tested, and the main push runs."""
+
+    def __init__(self, test):
+        self.test = test
+        self.commits = {MAIN_SHA: {"tree": {"sha": RELEASED_TREE}, "committer": {"date": "2026-12-16T20:00:00Z"}}}
+        self.groups = []  # (run, recorded attempt, jobs)
+        self.mains = []
+        self.listed = []
+
+    def commit(self, sha, tree):
+        self.commits[sha] = {"tree": {"sha": tree}, "committer": {"date": "2026-12-16T19:00:00Z"}}
+
+    def group(self, run_id, head, *, tree=RELEASED_TREE, jobs=None, calls=None, attempt=1, recorded=None, **change):
+        if head not in self.commits:
+            self.commit(head, tree)
+        run = {"id": run_id, "run_number": run_id, "run_attempt": attempt, "path": WORKFLOW, "event": "merge_group",
+               "head_sha": head, "head_branch": f"gh-readonly-queue/main/pr-{run_id}-{'0' * 40}",
+               "status": "completed", "conclusion": "success",
+               "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}, **change}
+        if calls is None:
+            calls = [{"path": f"{REPO}/{name}@{head}", "sha": head, "ref": run["head_branch"]}
+                     for name in (".github/workflows/station-linux-build.yml", ".github/workflows/conn-server-checks.yml")]
+        record = {"id": run_id, "run_attempt": attempt, "head_sha": head, "event": run["event"], "path": run["path"],
+                  "referenced_workflows": calls, **(recorded or {})}
+        self.groups.append((run, record, jobs if jobs is not None else StationProtectedChecksTests.passing()))
+        return run
+
+    def main(self, run_id=900, *, status="completed", conclusion="success", jobs=None, attempt=1, **change):
+        run = {"id": run_id, "run_number": run_id, "run_attempt": attempt, "path": WORKFLOW, "event": "push",
+               "head_sha": MAIN_SHA, "head_branch": "main", "status": status, "conclusion": conclusion,
+               "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}, **change}
+        rows = jobs if jobs is not None else [{"name": github.VERDICT, "conclusion": "success"},
+                                              {"name": github.CHECK, "conclusion": "success"}]
+        self.mains.append((run, rows))
+
+    def api(self, route, *args):
+        if route.startswith("git/commits/"):
+            return self.commits[route.removeprefix("git/commits/")]
+        for run, record, _ in self.groups:
+            if route == f"actions/runs/{run['id']}":
+                return run
+            if route == f"actions/runs/{run['id']}/attempts/{run['run_attempt']}":
+                return record
+        for run, _ in self.mains:
+            if route == f"actions/runs/{run['id']}":
+                return run
+        raise AssertionError(route)
+
+    def pages(self, route):
+        self.listed.append(route)
+        if route == f"actions/workflows/ci.yml/runs?head_sha={MAIN_SHA}&event=merge_group&per_page=100":
+            return [{"workflow_runs": [run for run, _, _ in self.groups if run["head_sha"] == MAIN_SHA]}]
+        if route == "actions/workflows/ci.yml/runs?event=merge_group&created=%3E%3D2026-12-09&per_page=100":
+            return [{"workflow_runs": [run for run, _, _ in self.groups]}]
+        if route == f"actions/workflows/ci.yml/runs?head_sha={MAIN_SHA}&event=push&per_page=100":
+            return [{"workflow_runs": [run for run, _ in self.mains]}]
+        for run, _, rows in self.groups:
+            if route == f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100":
+                return [{"jobs": rows}]
+        for run, rows in self.mains:
+            if route == f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100":
+                return [{"jobs": rows}]
+        raise AssertionError(route)
+
+
+WORKFLOW = github.WORKFLOW
 
 
 class StationProtectedChecksTests(unittest.TestCase):
-    """github.py station-checks: ci.yml's exact final-SHA push run, and ci.yml's own tree proof
-    whose protected run passed the selected Linux Station check. The proof's run is the real-shaped
-    fixture GitHubTests uses for ci.yml's proof reuse."""
+    """github.py station-checks: the canonical merge group that tested exactly the released commit
+    (or exactly its tree), and ci.yml's own run of the final main SHA. No base-tree proof, so the
+    PR that adds the Station's trusted build workflow, or edits ci.yml and tools/ci-plan, can publish."""
 
-    DIGEST = GitHubTests.DIGEST
-    trees_for = staticmethod(GitHubTests.trees_for)
-    fake_github = GitHubTests.fake_github
-
-    REPO = "example/orbit"
     ENV = {"GITHUB_REPOSITORY": REPO, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
            "GITHUB_SHA": MAIN_SHA, "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/station-linux.yml@refs/heads/main"}
 
@@ -1133,143 +1201,186 @@ class StationProtectedChecksTests(unittest.TestCase):
                 rows.append({"name": name, "conclusion": state})
         return rows
 
-    def main_run(self, *, status="completed", conclusion="success", jobs=None, run_id=77, attempt=1, **change):
-        run = {"id": run_id, "run_number": run_id, "run_attempt": attempt, "path": github.WORKFLOW,
-               "event": "push", "head_sha": MAIN_SHA, "head_branch": "main", "status": status,
-               "conclusion": conclusion, "repository": {"full_name": self.REPO},
-               "head_repository": {"full_name": self.REPO}, **change}
-        rows = jobs if jobs is not None else [{"name": github.VERDICT, "conclusion": "success"},
-                                              {"name": github.CHECK, "conclusion": "success"}]
-        return run, rows
+    def queue(self):
+        queue = FakeQueue(self)
+        queue.main()
+        return queue
 
-    def check(self, *, proof=None, mains=None, wait=0, clock=None):
-        """station_protected_checks against a fake GitHub: `proof` the fake_github options of the tree
-        proof's run, `mains` a list of successive answers (lists of (run, jobs)) for the main push run."""
-        tree, base_tree, proof_api, proof_pages = self.fake_github(**({"job_rows": self.passing()} | (proof or {})))
-        answers = list(mains if mains is not None else [[self.main_run()]])
-        current = {"runs": answers[0]}
+    def check(self, queue, *, wait=0, clock=None, answers=None):
         polls = []
-
-        def api(route, *args):
-            for run, _ in current["runs"]:
-                if route == f"actions/runs/{run['id']}":
-                    return run
-            return proof_api(route, *args)
-
-        def pages(route):
-            if route.startswith("actions/workflows/ci.yml/runs?"):
-                self.assertEqual(route, f"actions/workflows/ci.yml/runs?head_sha={MAIN_SHA}&event=push&per_page=100")
-                return [{"workflow_runs": [run for run, _ in current["runs"]]}]
-            for run, rows in current["runs"]:
-                if route == f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100":
-                    return [{"jobs": rows}]
-            return proof_pages(route)
 
         def sleep(seconds):
             polls.append(seconds)
-            if len(answers) > len(polls):
-                current["runs"] = answers[len(polls)]
+            if answers and len(answers) > len(polls):
+                queue.mains = answers[len(polls)]
             if clock is not None:
                 clock[0] += seconds
 
-        with (patch.dict(os.environ, self.ENV), patch.object(github, "STATION_REPOSITORY", self.REPO),
-              patch.object(github, "api", side_effect=api), patch.object(github, "pages", side_effect=pages)):
+        if answers:
+            queue.mains = answers[0]
+        with (patch.dict(os.environ, self.ENV), patch.object(github, "api", side_effect=queue.api),
+              patch.object(github, "pages", side_effect=queue.pages)):
             result = github.station_protected_checks(
-                MAIN_SHA, tree, base_tree, self.DIGEST, wait=wait, sleep=sleep,
-                now=(lambda: clock[0]) if clock is not None else (lambda: 0))
+                MAIN_SHA, wait=wait, sleep=sleep, now=(lambda: clock[0]) if clock is not None else (lambda: 0))
         return result, polls
 
-    def test_a_normal_pull_request_merge_binds_the_station_validation_to_the_released_tree(self):
-        # The pull request's head (HEAD), its tested merge (MERGE) and the final main commit all differ;
-        # the binding is the tree, its base tree and the plan, as ci.yml's own proof reuse binds them.
-        self.assertEqual(len({HEAD, MERGE, MAIN_SHA}), 3)
-        result, polls = self.check()
-        self.assertEqual(result, {"main": {"run_id": 77, "run_attempt": 1}, "proof": {"run_id": 42, "run_attempt": 2}})
+    def refuses(self, queue, pattern="", **options):
+        with self.assertRaisesRegex(github.StationError, pattern):
+            self.check(queue, **options)
+
+    # ---- the merge group --------------------------------------------------------------------------
+
+    def test_the_rollout_merge_group_that_adds_the_trusted_build_and_edits_ci_publishes(self):
+        """This PR adds station-linux-build.yml to TRUSTED (absent at the base) and edits ci.yml and
+        tools/ci-plan. Its merge group ran its own definition at its own commit: that is the binding,
+        with no base-tree comparison that such a change could never satisfy."""
+        self.assertIn(".github/workflows/station-linux-build.yml", github.TRUSTED)
+        queue = self.queue()
+        queue.group(501, MAIN_SHA, calls=[
+            {"path": f"{REPO}/{name}@{MAIN_SHA}", "sha": MAIN_SHA, "ref": "gh-readonly-queue/main/pr-147"}
+            for name in github.TRUSTED if name.startswith(".github/workflows/") and name != WORKFLOW])
+        result, polls = self.check(queue)
+        self.assertEqual(result, {"merge_group": {"run_id": 501, "run_attempt": 1, "head_sha": MAIN_SHA},
+                                  "main": {"run_id": 900, "run_attempt": 1}})
         self.assertEqual(polls, [])
+        # Exact-SHA groups need no scan of the queue.
+        self.assertFalse(any("created=" in route for route in queue.listed))
 
-    def test_a_merge_group_merge_binds_it_too(self):
-        group = {"event": "merge_group", "head": None, "head_is_tree": True,
-                 "head_branch": "gh-readonly-queue/main/pr-132-" + BASE}
-        result, _ = self.check(proof=group)
-        self.assertEqual(result["proof"], {"run_id": 42, "run_attempt": 2})
+    def test_a_station_workflow_only_change_publishes(self):
+        queue = self.queue()
+        queue.group(502, MAIN_SHA, calls=[{"path": f"{REPO}/.github/workflows/station-linux-build.yml@{MAIN_SHA}",
+                                           "sha": MAIN_SHA, "ref": "gh-readonly-queue/main/pr-148"}])
+        self.assertEqual(self.check(queue)[0]["merge_group"]["run_id"], 502)
 
-    def test_a_pending_main_push_run_is_waited_for_not_lost(self):
-        pending = [self.main_run(status="in_progress", conclusion=None)]
-        result, polls = self.check(mains=[[], pending, pending, [self.main_run()]], wait=3600, clock=[0])
-        self.assertEqual(result["main"], {"run_id": 77, "run_attempt": 1})
-        self.assertEqual(polls, [github.CHECKS_POLL_SECONDS] * 3)
-        # Still pending at the deadline: a visible failure that a full rerun recovers, never a pass.
-        with self.assertRaisesRegex(github.StationError, "has not completed"):
-            self.check(mains=[pending], wait=120, clock=[0])
+    def test_a_busy_batched_queue_binds_the_group_that_tested_the_released_bytes(self):
+        queue = self.queue()
+        # Other groups of a busy queue: other trees, one of them later and failed.
+        queue.group(601, "1" * 40, tree="b1" * 20)
+        queue.group(605, "2" * 40, tree="b2" * 20, conclusion="failure", jobs=self.passing(station="failure"))
+        # The batch head that main received under another SHA, with exactly the released tree.
+        queue.group(603, GROUP_SHA)
+        result, _ = self.check(queue)
+        self.assertEqual(result["merge_group"], {"run_id": 603, "run_attempt": 1, "head_sha": GROUP_SHA})
+        # A requeued group of the same tree that failed later decides: fail closed.
+        queue.group(607, "3" * 40, conclusion="failure", jobs=self.passing(required="failure"))
+        self.refuses(queue, "not completed/success")
 
-    def test_the_final_sha_run_must_be_a_complete_success(self):
-        cases = {
-            "failed run": [self.main_run(conclusion="failure")],
-            "cancelled run": [self.main_run(conclusion="cancelled")],
-            "required checks skipped": [self.main_run(jobs=[{"name": github.VERDICT, "conclusion": "success"},
-                                                             {"name": github.CHECK, "conclusion": "skipped"}])],
-            "required checks absent": [self.main_run(jobs=[{"name": github.VERDICT, "conclusion": "success"}])],
-            "verdict failed": [self.main_run(jobs=[{"name": github.VERDICT, "conclusion": "failure"},
-                                                   {"name": github.CHECK, "conclusion": "success"}])],
-            # The latest run decides: an older success never hides a newer failure.
-            "newer run failed": [self.main_run(), self.main_run(run_id=78, conclusion="failure")],
-            # The latest attempt decides: a rerun's failed Required checks replace attempt 1's pass.
-            "latest attempt failed": [self.main_run(attempt=2, jobs=[{"name": github.VERDICT, "conclusion": "success"},
-                                                                     {"name": github.CHECK, "conclusion": "failure"}])],
-        }
-        for label, runs in cases.items():
-            with self.subTest(label), self.assertRaises(github.StationError):
-                self.check(mains=[runs])
+    def test_an_exact_sha_run_wins_over_a_group_with_the_same_tree(self):
+        queue = self.queue()
+        queue.group(700, GROUP_SHA)  # passed
+        queue.group(650, MAIN_SHA, conclusion="failure", jobs=self.passing(station="failure"))
+        self.refuses(queue, "not completed/success")
 
-    def test_runs_of_another_source_never_stand_in_for_the_final_sha(self):
-        for change in ({"event": "merge_group"}, {"event": "pull_request"}, {"head_sha": "8" * 40},
-                       {"head_branch": "feature"}, {"path": ".github/workflows/station-linux.yml"},
+    def test_no_group_of_these_bytes_refuses_a_bypass_push(self):
+        queue = self.queue()
+        self.refuses(queue, "bypassed the merge queue")
+        queue.group(601, GROUP_SHA, tree="b1" * 20)  # another tree
+        self.refuses(queue, "bypassed the merge queue")
+
+    def test_runs_of_another_source_never_stand_in(self):
+        for change in ({"event": "pull_request"}, {"event": "push"}, {"path": ".github/workflows/station-linux.yml"},
+                       {"head_branch": "feature"}, {"head_branch": "gh-readonly-queue/release/pr-1"},
                        {"repository": {"full_name": "fork/orbit"}}, {"head_repository": {"full_name": "fork/orbit"}}):
-            with self.subTest(change), self.assertRaisesRegex(github.StationError, "has not completed"):
-                self.check(mains=[[self.main_run(**change)]], wait=60, clock=[0])
+            for head in (MAIN_SHA, GROUP_SHA):
+                with self.subTest(change=change, head=head):
+                    queue = self.queue()
+                    queue.group(800, head, **change)
+                    self.refuses(queue, "bypassed the merge queue")
 
-    def test_the_proof_run_must_have_passed_the_selected_station_check(self):
+    def test_the_group_must_pass_the_selected_station_check_in_its_latest_attempt(self):
         cases = {
-            "station check skipped": self.passing(station="skipped", graphs="skipped"),
-            "station check failed": self.passing(station="failure"),
-            "selection graphs failed": self.passing(graphs="failure"),
-            "station check cancelled": self.passing(station="cancelled"),
-            "station check absent": self.passing(station=None, graphs=None),
-            "required checks failed": self.passing(required="failure"),
-            "verdict skipped": self.passing(verdict="skipped"),
-        }
-        for label, rows in cases.items():
-            with self.subTest(label), self.assertRaisesRegex(github.StationError, "no protected"):
-                self.check(proof={"job_rows": rows})
-
-    def test_wrong_source_and_stale_proofs_are_refused(self):
-        cases = {
-            "another plan": {"artifact_digest": "fedcba9876543210"},
-            "expired proof": {"expired": True},
-            "fork head": {"head": "fork/orbit"},
-            "another workflow": {"path": ".github/workflows/station-linux.yml"},
-            "pull request retargeted": {"events": ("base_ref_changed",)},
-            "pull request into another base": {"base_ref": "release"},
-            "merge of another tree": {"landed_tree": "9" * 40},
-            "run changed the CI definition": {"head_changes": {github.WORKFLOW: "changed"},
-                                              "merge_changes": {github.WORKFLOW: "changed"}},
+            "station check skipped": dict(jobs=self.passing(station="skipped", graphs="skipped")),
+            "station check failed": dict(jobs=self.passing(station="failure")),
+            "selection graphs failed": dict(jobs=self.passing(graphs="failure")),
+            "station check cancelled": dict(jobs=self.passing(station="cancelled")),
+            "station check absent": dict(jobs=self.passing(station=None, graphs=None)),
+            "required checks failed": dict(jobs=self.passing(required="failure")),
+            "verdict skipped": dict(jobs=self.passing(verdict="skipped")),
+            "run failed": dict(conclusion="failure"),
+            "run still going": dict(status="in_progress", conclusion=None),
+            "latest attempt failed": dict(attempt=2, jobs=self.passing(station="failure")),
         }
         for label, options in cases.items():
-            with self.subTest(label), self.assertRaisesRegex(github.StationError, "no protected"):
-                self.check(proof=options)
+            for head in (MAIN_SHA, GROUP_SHA):
+                with self.subTest(label, head=head):
+                    queue = self.queue()
+                    queue.group(800, head, **options)
+                    self.refuses(queue)
 
-    def test_untrusted_runs_and_malformed_inputs_refuse_before_any_lookup(self):
-        for change in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_SHA": "8" * 40}, {"GITHUB_REF": "refs/heads/x"}):
+    def test_the_group_must_have_run_trusted_workflows_at_its_own_commit(self):
+        cases = {
+            "station build not called": [{"path": f"{REPO}/.github/workflows/conn-server-checks.yml@{MAIN_SHA}",
+                                          "sha": MAIN_SHA}],
+            "called at another commit": [{"path": f"{REPO}/.github/workflows/station-linux-build.yml@{'9' * 40}",
+                                          "sha": "9" * 40}],
+            "untrusted workflow": [{"path": f"{REPO}/.github/workflows/station-linux.yml@{MAIN_SHA}", "sha": MAIN_SHA}],
+            "another repository's workflow": [{"path": f"fork/orbit/.github/workflows/station-linux-build.yml@{MAIN_SHA}",
+                                               "sha": MAIN_SHA}],
+        }
+        for label, calls in cases.items():
+            with self.subTest(label):
+                queue = self.queue()
+                queue.group(800, MAIN_SHA, calls=calls)
+                self.refuses(queue)
+        queue = self.queue()
+        queue.group(800, MAIN_SHA, recorded={"head_sha": "9" * 40})
+        self.refuses(queue, "is not the merge group")
+
+    # ---- the exact main SHA -----------------------------------------------------------------------
+
+    def test_a_pending_main_push_run_is_waited_for_not_lost(self):
+        queue = FakeQueue(self)
+        queue.group(501, MAIN_SHA)
+        pending = FakeQueue(self)
+        pending.main(status="in_progress", conclusion=None)
+        done = FakeQueue(self)
+        done.main()
+        result, polls = self.check(queue, wait=3600, clock=[0], answers=[[], pending.mains, pending.mains, done.mains])
+        self.assertEqual(result["main"], {"run_id": 900, "run_attempt": 1})
+        self.assertEqual(polls, [github.CHECKS_POLL_SECONDS] * 3)
+        with self.assertRaisesRegex(github.StationError, "has not completed"):
+            self.check(queue, wait=120, clock=[0], answers=[pending.mains])
+
+    def test_the_final_sha_run_must_be_a_complete_success(self):
+        def mains(*runs):
+            fake = FakeQueue(self)
+            for options in runs:
+                fake.main(**options)
+            return fake.mains
+
+        cases = {
+            "failed run": mains({"conclusion": "failure"}),
+            "cancelled run": mains({"conclusion": "cancelled"}),
+            "required checks skipped": mains({"jobs": [{"name": github.VERDICT, "conclusion": "success"},
+                                                       {"name": github.CHECK, "conclusion": "skipped"}]}),
+            "verdict failed": mains({"jobs": [{"name": github.VERDICT, "conclusion": "failure"},
+                                              {"name": github.CHECK, "conclusion": "success"}]}),
+            "newer run failed": mains({}, {"run_id": 901, "conclusion": "failure"}),
+            "latest attempt failed": mains({"attempt": 2, "jobs": [{"name": github.VERDICT, "conclusion": "success"},
+                                                                   {"name": github.CHECK, "conclusion": "failure"}]}),
+        }
+        for label, runs in cases.items():
+            with self.subTest(label):
+                queue = FakeQueue(self)
+                queue.group(501, MAIN_SHA)
+                self.refuses(queue, answers=[runs])
+
+    def test_untrusted_runs_refuse_before_any_lookup(self):
+        for change in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_SHA": "8" * 40}, {"GITHUB_REF": "refs/heads/x"},
+                       {"GITHUB_REPOSITORY": "fork/orbit"}):
             with self.subTest(change), patch.dict(os.environ, self.ENV | change), \
-                    patch.object(github, "STATION_REPOSITORY", self.REPO), \
                     patch.object(github, "api", side_effect=AssertionError("looked up")), \
                     patch.object(github, "pages", side_effect=AssertionError("looked up")):
                 with self.assertRaises(github.StationError):
-                    github.station_protected_checks(MAIN_SHA, "1" * 40, "2" * 40, self.DIGEST, wait=0)
-        with patch.dict(os.environ, self.ENV), patch.object(github, "STATION_REPOSITORY", self.REPO):
-            for tree, base in ((None, "2" * 40), ("1" * 40, ""), ("x", "2" * 40)):
-                with self.assertRaises(github.StationError):
-                    github.station_protected_checks(MAIN_SHA, tree, base, self.DIGEST, wait=0)
+                    github.station_protected_checks(MAIN_SHA, wait=0)
+
+    def test_general_proof_reuse_is_unchanged(self):
+        # proved() still requires base-tree trust (TRUSTED at the base) for every proof it reuses.
+        import inspect
+        source = inspect.getsource(github.proof_runs)
+        self.assertIn("trusted = {path: object_at(base_tree, path, entries) for path in TRUSTED}", source)
+        self.assertIn("tested_for_main(run, tree, base_tree, repo, trusted)", source)
+        self.assertNotIn("station", inspect.getsource(github.proved).lower())
 
 
 if __name__ == "__main__":

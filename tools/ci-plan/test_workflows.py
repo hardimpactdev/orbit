@@ -3900,8 +3900,8 @@ class StationWorkflowTests(unittest.TestCase):
         for name, job in station["jobs"].items():
             permissions = job.get("permissions")
             self.assertIsInstance(permissions, dict, name)
-            if name == "checks":  # the protected-checks lookup reads runs, artifacts and pull requests only
-                self.assertEqual(permissions, {"contents": "read", "actions": "read", "pull-requests": "read"})
+            if name == "checks":  # the protected-checks lookup reads ci.yml's runs, commits and trees only
+                self.assertEqual(permissions, {"contents": "read", "actions": "read"})
             else:
                 self.assertLessEqual(set(permissions), {"contents"}, name)
         self.assertEqual(self.build()["permissions"], {"contents": "read"})
@@ -4202,32 +4202,30 @@ class StationWorkflowTests(unittest.TestCase):
             for step in job.get("steps") or []:
                 self.assertNotIn("continue-on-error", step, name)
 
-    def test_publication_waits_for_the_protected_checks_of_this_commit_and_tree(self):
+    def test_publication_waits_for_the_protected_checks_of_this_commit(self):
         jobs = self.station()["jobs"]
-        plan_job, checks = jobs["plan"], jobs["checks"]
-        for output in ("tree", "base_tree", "plan_digest"):
-            self.assertEqual(plan_job["outputs"][output], f"${{{{ steps.select.outputs.{output} }}}}")
-        step = self.steps(checks)["Require ci.yml's protected results for this commit and tree"]
-        self.assertIn('github.py station-checks "$GITHUB_SHA" "$TREE" "$BASE_TREE" "$PLAN_DIGEST"', step["run"])
-        self.assertEqual(step["env"]["TREE"], "${{ needs.plan.outputs.tree }}")
+        checks = jobs["checks"]
+        step = self.steps(checks)["Require ci.yml's protected results for this commit"]
+        self.assertIn('github.py station-checks "$GITHUB_SHA"', step["run"])
         self.assertIn("pipefail", step["run"])
+        self.assertEqual(checks["permissions"], {"contents": "read", "actions": "read"})
         # It waits up to github.CHECKS_WAIT_SECONDS for ci.yml's main push run, inside its own timeout.
         self.assertGreater(checks["timeout-minutes"] * 60, github.CHECKS_WAIT_SECONDS)
         self.assertNotIn("continue-on-error", str(checks))
         # Only the Station waits: no ci.yml job needs this workflow (test_no_orbit_job_depends_on_a_station_job).
         self.assertIn("checks", jobs["publish"]["needs"])
         self.assertNotIn("checks", as_list(jobs["build"]["needs"]))  # the read-only build runs meanwhile
-        # The proof it requires is the one ci.yml publishes from pull requests and merge groups.
-        record = self.steps(load("ci.yml")["jobs"]["required"])["Publish the tree proof"]
-        self.assertEqual(record["with"]["name"], "ci-tree-v2-${{ needs.plan.outputs.tree }}-"
-                         "${{ needs.plan.outputs.base_tree }}-${{ needs.plan.outputs.plan_digest }}")
-        # And the job names it requires are the names GitHub gives the Station check's jobs.
-        ci = load("ci.yml")["jobs"]["station-linux"]
+        # ci.yml runs for merge groups, and the job names the guard requires are the names GitHub gives
+        # the Station check's jobs there.
+        ci = load("ci.yml")
+        self.assertIn("merge_group", ci["on"])
         build = self.build()["jobs"]
+        station = ci["jobs"]["station-linux"]
         self.assertEqual(set(github.STATION_CHECKS),
-                         {f"{ci['name']} / {build['archive']['name']}", f"{ci['name']} / {build['graph']['name']}"})
-        self.assertEqual(load("ci.yml")["jobs"]["verdict"]["name"], github.VERDICT)
-        self.assertEqual(load("ci.yml")["jobs"]["required"]["name"], github.CHECK)
+                         {f"{station['name']} / {build['archive']['name']}", f"{station['name']} / {build['graph']['name']}"})
+        self.assertEqual(station["uses"], "./.github/workflows/station-linux-build.yml")
+        self.assertEqual(ci["jobs"]["verdict"]["name"], github.VERDICT)
+        self.assertEqual(ci["jobs"]["required"]["name"], github.CHECK)
 
     def test_selection_reads_the_shared_decision(self):
         plan_job = self.station()["jobs"]["plan"]
