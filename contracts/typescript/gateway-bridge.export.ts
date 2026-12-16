@@ -9,7 +9,7 @@ export const source = {
   "version": "0.1.0"
 } as const;
 
-/** Operations a panel may and may not call through the scoped `orbit.gateway` bridge. */
+/** Operations a panel may and may not call through the `api.send` bridge. */
 export const scope = {
   "origin": "https://gateway.orbit",
   "eligible": {

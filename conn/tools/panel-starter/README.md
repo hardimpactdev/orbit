@@ -89,8 +89,7 @@ registration synchronous and ahead of any slow startup work.
 `context`, `theme` and `bridge`. The sample keeps notes per `context.ownerKey`, so each thread has
 its own list. Outside Conn the owner key is `standalone`.
 
-Panels get `setBridge` credentials only when the manifest declares `capabilities`. The sample
-declares none and makes no network requests.
+Panels get `setBridge` credentials only when the registration declares recognized `capabilities` (such as `api.send` to relay HTTP requests to any URL through `POST /api/send`) and the page runs at an origin that registration names. The sample declares none and makes no network requests.
 
 ## Theme tokens
 

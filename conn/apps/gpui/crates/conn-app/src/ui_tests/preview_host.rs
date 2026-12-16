@@ -345,7 +345,7 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
             dev_url: None,
             settings: None,
             order: None,
-            capabilities: vec!["orbit.gateway".to_owned()],
+            capabilities: vec!["api.send".to_owned()],
             webmcp: false,
             tools: Vec::new(),
         },

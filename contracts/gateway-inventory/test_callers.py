@@ -179,11 +179,11 @@ class Mutations(unittest.TestCase):
 
     def test_a_new_panel_capability_grant(self):
         self.add("conn/apps/gpui/panels/notes/conn-panel.json",
-                 '{"id": "notes", "capabilities": ["orbit.gateway"]}\n')
-        self.edit(MANIFEST, '"capabilities": ["orbit.gateway"]',
-                  '"capabilities": ["orbit.gateway"], "also": ["orbit.gateway"]')
+                 '{"id": "notes", "capabilities": ["api.send"]}\n')
+        self.edit(MANIFEST, '"capabilities": ["api.send"]',
+                  '"capabilities": ["api.send"], "also": ["api.send"]')
         found = problems(self.tmp)
-        self.assertIn("undocumented Gateway call: * orbit.gateway at "
+        self.assertIn("undocumented Gateway call: * api.send at "
                       "conn/apps/gpui/panels/notes/conn-panel.json:1", found)
         self.assertTrue(any(f.startswith(f"{MANIFEST} has 2 capability sites") for f in found), found)
 

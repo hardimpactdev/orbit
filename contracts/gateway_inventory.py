@@ -589,7 +589,7 @@ def operation_use(entry: dict, open_admission: dict, bridge: bool) -> dict:
     if entry.get("tool") is True:
         outside.append("mcp: a tool on /mcp")
     if entry["class"] == "api" and bridge:
-        outside.append("panel: an orbit.gateway panel may forward it (inventory panel_bridge)")
+        outside.append("panel: an api.send panel may forward it (inventory panel_bridge)")
     return {
         "in_tree": in_tree,
         "products": sorted({c["product"] for c in shipped}),
@@ -697,7 +697,7 @@ def caller_lines(inventory: dict) -> list[str]:
         f"{k['allowlist_arms']}",
         f"   no in-tree client: {k['no_in_tree_client_ids']} served ids ({show_none(k['no_in_tree_client_mcp'])} of them "
         f"MCP tools, {k['no_in_tree_client_swamp']} exercised by Swamp proofs); operators' HTTP and MCP clients and "
-        f"orbit.gateway panels reach them outside this tree: use unknown, not disuse",
+        f"api.send panels reach them outside this tree: use unknown, not disuse",
         f"   calls to no served operation: retirement candidates {unserved['retirement-candidate']} "
         f"({k['unserved_historical_gap']} release 2214 GAP ids), deferred {unserved['deferred']}, repair "
         f"{unserved['repair']}, test-only {unserved['test-only']} (never shipped); classified non-calls "

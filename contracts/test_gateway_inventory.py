@@ -300,7 +300,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(health["outside_tree"], ["http without a peer: probe"])
         self.assertEqual(server["outside_tree"], ["http: a WireGuard peer the router admits (access gateway)",
                                                   "mcp: a tool on /mcp",
-                                                  "panel: an orbit.gateway panel may forward it (inventory panel_bridge)"])
+                                                  "panel: an api.send panel may forward it (inventory panel_bridge)"])
         self.assertIn("no live telemetry", server["runtime"])
         self.assertEqual(inventory["panel_bridge"], ["conn/bridge.rs:7"])
         # A historical GAP call keeps its owner, its caller file and operations.txt's reason.

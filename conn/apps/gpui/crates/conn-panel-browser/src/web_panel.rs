@@ -31,9 +31,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 
 use super::addons::{PanelAddon, PanelAddonTool};
-#[cfg(feature = "panel-api")]
-use super::web_bridge::CAPABILITY_API_SEND;
-use super::web_bridge::{CAPABILITY_ORBIT_GATEWAY, StaticAddonRoot, WebBridge, WebBridgeConfig};
+use super::web_bridge::{CAPABILITY_API_SEND, StaticAddonRoot, WebBridge, WebBridgeConfig};
 use crate::isolated_surface::{IsolatedSurface, SurfaceEvent};
 use crate::preview_host::{BrowserHandle, PageFacts};
 
@@ -83,6 +81,10 @@ pub struct WebPanelConfig {
     pub static_root: Option<StaticAddonRoot>,
     /// Bridge capabilities granted to this web panel (e.g. `["api.send"]`).
     pub capabilities: Vec<String>,
+    /// Origins named by this panel's registration (e.g. a profile row's `url`, `previewUrl`, and
+    /// `dev.url`). When empty, [`Self::effective_capabilities`] falls back to `external_url`'s
+    /// origin (or loopback when served from `static_root`).
+    pub registered_origins: HashSet<String>,
     /// The saved-requests file, for the trusted API Client only (never from a manifest).
     pub requests_store: Option<std::path::PathBuf>,
 }
@@ -105,38 +107,48 @@ impl WebPanelConfig {
             is_preview_route: addon.preview_url().is_some(),
             static_root,
             capabilities: addon.bridge_capabilities(),
+            registered_origins: addon.registered_origins(),
             requests_store: trusted_requests_store(addon),
+        }
+    }
+
+    fn origin_is_registered(&self, base_url: &str) -> bool {
+        if !super::addons::is_valid_panel_url(base_url) {
+            return false;
+        }
+        let Some(origin) = super::addons::origin_of_url(base_url) else {
+            return false;
+        };
+        if !self.registered_origins.is_empty() {
+            return self.registered_origins.contains(&origin);
+        }
+        match self.external_url.as_deref() {
+            None => super::addons::is_loopback_url(base_url),
+            Some(external) => {
+                super::addons::is_valid_panel_url(external)
+                    && super::addons::origin_of_url(external).as_deref() == Some(origin.as_str())
+            }
         }
     }
 
     /// Returns the subset of declared bridge capabilities permitted for `base_url`.
     ///
-    /// - Loopback URLs may use any declared capability (e.g. `api.send`, `orbit.gateway`).
-    /// - Orbit-hosted HTTPS URLs (`https://*.orbit`, `https://*.test`) may ONLY use the strictly
-    ///   scoped `orbit.gateway` capability (never arbitrary `api.send`).
-    /// - Arbitrary public HTTPS URLs receive zero bridge capabilities.
-    /// - `mcp.*` grants hold only for the bundled MCP Client panel (`grant_allowed`).
+    /// - A panel holds its declared capabilities when `base_url` is at a registered origin
+    ///   (any URL origin named in its profile row, its configured local URL origin, or the
+    ///   bridge's loopback origin for a static/bundled panel).
+    /// - `conn.*` and `mcp.*` grants hold only for their owning bundled panel served from
+    ///   `Contents/Resources/panels` (`grant_allowed`).
+    /// - Unknown capability strings (such as the retired `orbit.gateway`) are ignored.
     #[must_use]
     pub fn effective_capabilities(&self, base_url: &str) -> HashSet<String> {
-        if super::addons::is_loopback_url(base_url) {
-            return self
-                .capabilities
-                .iter()
-                .filter(|cap| self.grant_allowed(cap))
-                .cloned()
-                .collect();
+        if !self.origin_is_registered(base_url) {
+            return HashSet::new();
         }
-        if super::addons::is_orbit_hosted_panel_url(base_url)
-            && self
-                .capabilities
-                .iter()
-                .any(|cap| cap == CAPABILITY_ORBIT_GATEWAY)
-        {
-            let mut caps = HashSet::new();
-            caps.insert(CAPABILITY_ORBIT_GATEWAY.to_owned());
-            return caps;
-        }
-        HashSet::new()
+        self.capabilities
+            .iter()
+            .filter(|cap| self.grant_allowed(cap))
+            .cloned()
+            .collect()
     }
 
     /// A declared capability this panel may hold. `mcp.*` and `conn.*` grants reach local MCP
@@ -157,36 +169,37 @@ impl WebPanelConfig {
                 super::addons::bundled_panels_dir().as_deref(),
             );
         }
-        if !capability.starts_with("mcp.") {
-            return true;
+        if capability.starts_with("mcp.") {
+            #[cfg(feature = "panel-mcp")]
+            {
+                let served_root = self
+                    .static_root
+                    .as_ref()
+                    .filter(|_| self.external_url.is_none())
+                    .map(|root| root.root_dir.as_path());
+                return conn_mcp_client::bridge::mcp_capability_eligible(
+                    &self.id,
+                    served_root,
+                    super::addons::bundled_panels_dir().as_deref(),
+                );
+            }
+            #[cfg(not(feature = "panel-mcp"))]
+            {
+                return false;
+            }
         }
-        #[cfg(feature = "panel-mcp")]
-        {
-            let served_root = self
-                .static_root
-                .as_ref()
-                .filter(|_| self.external_url.is_none())
-                .map(|root| root.root_dir.as_path());
-            conn_mcp_client::bridge::mcp_capability_eligible(
-                &self.id,
-                served_root,
-                super::addons::bundled_panels_dir().as_deref(),
-            )
-        }
-        #[cfg(not(feature = "panel-mcp"))]
-        {
-            false
-        }
+        capability == CAPABILITY_API_SEND
     }
 
     /// True when this panel needs a local loopback [`WebBridge`] started (either to serve local
-    /// static `entry` files, expose declared capabilities to a loopback URL, or expose the
-    /// scoped `orbit.gateway` capability to an Orbit-hosted `https://*.orbit` / `https://*.test`
-    /// panel).
+    /// static `entry` files or to expose granted capabilities to a registered origin).
     #[must_use]
     pub fn needs_bridge(&self) -> bool {
         match &self.external_url {
-            None => self.static_root.is_some() || !self.capabilities.is_empty(),
+            None => {
+                self.static_root.is_some()
+                    || self.capabilities.iter().any(|cap| self.grant_allowed(cap))
+            }
             Some(external) => !self.effective_capabilities(external).is_empty(),
         }
     }
@@ -285,7 +298,7 @@ impl WebPanelConfig {
     /// Resolves the final navigation URL and whether bridge credentials are authorized for it.
     ///
     /// Loopback URLs receive `?bridge=...&token=...` in the initial URL as well as
-    /// `window.__connPanel.setBridge(...)`. Remote Orbit HTTPS URLs keep a clean navigation URL
+    /// `window.__connPanel.setBridge(...)`. Remote HTTPS URLs keep a clean navigation URL
     /// (so bearer tokens never hit HTTP logs or Service Worker cache keys) and receive credentials
     /// strictly in-memory via `window.__connPanel.setBridge(...)` on `PageLoaded`.
     #[must_use]
@@ -2726,19 +2739,28 @@ mc.registerTool({{
         assert!(!target_url.contains("token="));
         assert!(!target_url.contains("bridge="));
 
-        // Even if a remote HTTPS panel tried to declare local capabilities, never leak the token
-        // to a non-loopback origin.
-        let mut remote_with_caps = config;
-        remote_with_caps.capabilities = vec!["api.send".to_owned()];
-        assert!(!remote_with_caps.needs_bridge());
-        let (remote_url, remote_attach) = remote_with_caps
+        // Retired or bundled-only capabilities never grant bridge credentials to a remote panel.
+        let mut remote_with_retired_caps = config;
+        remote_with_retired_caps.capabilities = vec![
+            "orbit.gateway".to_owned(),
+            "conn.host.actions".to_owned(),
+            "mcp.call".to_owned(),
+        ];
+        assert!(
+            !remote_with_retired_caps.needs_bridge(),
+            "remote panel declaring only retired or bundled capabilities must not start a bridge"
+        );
+        let (remote_url, remote_attach) = remote_with_retired_caps
             .resolve_target_url(Some(("http://127.0.0.1:54321", "super-secret-token")));
         assert_eq!(remote_url, "https://orbit.test");
-        assert!(!remote_attach);
+        assert!(
+            !remote_attach,
+            "retired or bundled capabilities must never attach bridge credentials"
+        );
     }
 
     #[test]
-    fn orbit_hosted_panel_with_orbit_gateway_capability_uses_clean_url_and_scoped_bridge() {
+    fn registered_https_panel_with_api_send_uses_clean_url_and_origin_bound_bridge() {
         let orbit_addon = PanelAddon {
             manifest: super::super::addons::PanelAddonManifest {
                 id: "orbit".to_owned(),
@@ -2752,22 +2774,36 @@ mc.registerTool({{
                 dev_url: None,
                 settings: None,
                 order: None,
-                capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned(), "api.send".to_owned()],
+                capabilities: vec![
+                    CAPABILITY_API_SEND.to_owned(),
+                    "orbit.gateway".to_owned(),
+                    "conn.host.actions".to_owned(),
+                    "mcp.call".to_owned(),
+                ],
                 webmcp: false,
                 tools: Vec::new(),
             },
             root_dir: None,
             entry_rel_path: None,
-            synced: false,
+            synced: true,
             bundled: false,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
-        assert!(config.needs_bridge());
-        let caps = config.effective_capabilities("https://orbit-panel.test");
-        assert!(caps.contains(CAPABILITY_ORBIT_GATEWAY));
         assert!(
-            !caps.contains("api.send"),
-            "remote Orbit panel must never escalate to unrestricted api.send"
+            config.needs_bridge(),
+            "registered HTTPS panel declaring api.send needs a bridge"
+        );
+        let caps = config.effective_capabilities("https://orbit-panel.test");
+        assert_eq!(
+            caps,
+            HashSet::from([CAPABILITY_API_SEND.to_owned()]),
+            "registered HTTPS panel keeps only api.send and drops retired/bundled capabilities"
+        );
+        assert!(
+            config
+                .effective_capabilities("https://unregistered.example")
+                .is_empty(),
+            "origin not named by registration must get zero capabilities"
         );
         let (target_url, attach) =
             config.resolve_target_url(Some(("http://127.0.0.1:54321", "tok-orbit")));
@@ -2777,26 +2813,40 @@ mc.registerTool({{
             "navigation URL must stay clean without ?bridge= or ?token="
         );
 
-        // Public non-Orbit HTTPS origins never receive orbit.gateway even if declared.
+        // Any registered HTTPS origin (not limited to *.orbit / *.test) gets declared api.send
+        // at its own origin only.
         let public_cfg = WebPanelConfig {
             id: "public".to_owned(),
             label: "Public".to_owned(),
             external_url: Some("https://example.com".to_owned()),
             is_preview_route: false,
             static_root: None,
-            capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+            capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+            registered_origins: HashSet::from(["https://example.com".to_owned()]),
             requests_store: None,
         };
-        assert!(!public_cfg.needs_bridge());
+        assert!(
+            public_cfg.needs_bridge(),
+            "registered public HTTPS panel declaring api.send needs a bridge"
+        );
+        assert_eq!(
+            public_cfg.effective_capabilities("https://example.com"),
+            HashSet::from([CAPABILITY_API_SEND.to_owned()]),
+            "registered public HTTPS origin gets api.send"
+        );
         assert!(
             public_cfg
-                .effective_capabilities("https://example.com")
-                .is_empty()
+                .effective_capabilities("https://other.example.com")
+                .is_empty(),
+            "different origin gets zero capabilities"
         );
         let (public_url, public_attach) =
             public_cfg.resolve_target_url(Some(("http://127.0.0.1:54321", "tok-orbit")));
         assert_eq!(public_url, "https://example.com");
-        assert!(!public_attach);
+        assert!(
+            public_attach,
+            "registered public HTTPS origin authorizes in-memory setBridge"
+        );
     }
 
     #[test]
@@ -2811,7 +2861,8 @@ mc.registerTool({{
             external_url: external.map(str::to_owned),
             is_preview_route: false,
             static_root: Some(root.clone()),
-            capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+            capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+            registered_origins: HashSet::new(),
             requests_store: None,
         };
 
@@ -2855,6 +2906,7 @@ mc.registerTool({{
                 entry_rel_path: "dist/index.html".to_owned(),
             }),
             capabilities: vec!["mcp.call".to_owned(), "api.send".to_owned()],
+            registered_origins: HashSet::new(),
             requests_store: None,
         };
         let bundled = config("mcp-addon", &official, None);
@@ -2908,7 +2960,8 @@ mc.registerTool({{
                     external_url: url.map(str::to_owned),
                     is_preview_route: false,
                     static_root: None,
-                    capabilities: vec![CAPABILITY_ORBIT_GATEWAY.into()],
+                    capabilities: vec![CAPABILITY_API_SEND.into()],
+                    registered_origins: HashSet::new(),
                     requests_store: Some(store.clone()),
                 }
                 .bridge_config();
@@ -2977,7 +3030,8 @@ mc.registerTool({{
                 external_url: Some("http://127.0.0.1:5173".to_owned()),
                 is_preview_route: false,
                 static_root: None,
-                capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+                capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+                registered_origins: HashSet::new(),
                 requests_store: None,
             }
             .remote_bridge_origin(),
@@ -3033,6 +3087,7 @@ mc.registerTool({{
             is_preview_route: false,
             static_root: None,
             capabilities: vec!["api.send".to_owned()],
+            registered_origins: HashSet::new(),
             requests_store: None,
         };
         assert!(loopback_dev.needs_bridge());
@@ -3049,6 +3104,7 @@ mc.registerTool({{
             is_preview_route: false,
             static_root: None,
             capabilities: Vec::new(),
+            registered_origins: HashSet::new(),
             requests_store: None,
         };
         assert!(!loopback_no_caps.needs_bridge());
@@ -3067,6 +3123,7 @@ mc.registerTool({{
             is_preview_route: false,
             static_root: None,
             capabilities: vec!["api.send".to_owned()],
+            registered_origins: HashSet::new(),
             requests_store: Some(std::path::PathBuf::from("/tmp/api-requests.json")),
         };
         let origin = dev.credential_origin(Some("http://127.0.0.1:40000"));
@@ -3142,6 +3199,7 @@ mc.registerTool({{
                         is_preview_route: false,
                         static_root: None,
                         capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+                        registered_origins: HashSet::new(),
                         requests_store: Some(requests),
                     };
                     let ctx = WebPanelContext {
@@ -3258,6 +3316,7 @@ mc.registerTool({{
                 entry_rel_path: "dist/index.html".to_owned(),
             }),
             capabilities: vec![CAPABILITY_CONN_HOST_ACTIONS.to_owned()],
+            registered_origins: HashSet::new(),
             requests_store: None,
         };
         assert!(
@@ -3421,6 +3480,7 @@ mc.registerTool({{
                         is_preview_route: false,
                         static_root: None,
                         capabilities: Vec::new(),
+                        registered_origins: HashSet::new(),
                         requests_store: None,
                     };
                     let ctx = WebPanelContext {
