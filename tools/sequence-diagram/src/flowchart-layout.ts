@@ -146,10 +146,10 @@ function resolveEdgeTone(edge: FlowEdge, colorMode: NodeColorMode): OrbitTone | 
   if (edge.endHead === 'cross' || edge.startHead === 'cross') return 'red';
   if (!edge.label) return null;
   const lbl = edge.label.toLowerCase().trim();
-  if (/\b(fail|fails|failed|error|err|non-zero|timeout|cannot|invalid|reject|abort|false)\b/i.test(lbl)) {
+  if (/\b(fail|fails|failed|error|err|non-zero|timeout|cannot|invalid|reject|abort)\b/i.test(lbl)) {
     return 'red';
   }
-  if (/\b(ok|yes|pass|passed|exit 0|succeed|success|true|valid)\b/i.test(lbl)) {
+  if (/\b(ok|pass|passed|exit 0|succeed|success|valid)\b/i.test(lbl)) {
     return 'green';
   }
   return null;

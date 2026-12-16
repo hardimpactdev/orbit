@@ -27,6 +27,7 @@ export type DecisionNodeStyle = 'card' | 'diamond';
 export type NodeColorMode = 'role' | 'neutral' | 'classDef';
 export type CanvasStyle = 'grid' | 'transparent';
 export type NodeElevationStyle = 'elevated' | 'flat';
+export type OutcomeLabelStyle = 'solid' | 'outline';
 
 export interface FlowchartRenderOptions {
   edgeStyle?: EdgeRoutingStyle | undefined;
@@ -34,6 +35,7 @@ export interface FlowchartRenderOptions {
   colorMode?: NodeColorMode | undefined;
   canvasMode?: CanvasStyle | undefined;
   nodeStyle?: NodeElevationStyle | undefined;
+  outcomeLabelStyle?: OutcomeLabelStyle | undefined;
   maxBytes?: number | undefined;
   maxLines?: number | undefined;
   maxNodes?: number | undefined;

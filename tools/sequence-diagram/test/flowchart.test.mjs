@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parseFlowchart } from '../src/flowchart-parser.ts';
 import { layoutFlowchart } from '../src/flowchart-layout.ts';
@@ -436,6 +437,55 @@ test('handles unquoted quote-containing labels followed by quoted nodes, chained
   const { svg } = renderFlowchartSvg(src, { colorMode: 'classDef' });
   assert.doesNotMatch(svg, /<img\b|<[^>]*\bon\w+=/i);
   assert.match(svg, /"&gt;&lt;img src=x onerror=1&gt;/);
+});
+
+test('renders solid outcome edge labels for success and failure tones while keeping neutral labels outlined', () => {
+  const src = `flowchart TD
+    A[Run] -->|ok| B[Succeed]
+    A -->|fails| C[Operation fails]
+    A -->|yes| D[Branch yes]
+    A -->|no| E[Branch no]`;
+
+  // Default (solid outcome labels)
+  const { svg } = renderFlowchartSvg(src);
+  const groupFor = (idx) => {
+    const m = svg.match(new RegExp(`<g class="fc-elbl-group" data-edge="${idx}"[^>]*>[\\s\\S]*?<\\/g>`));
+    assert.ok(m, `Expected label group for edge ${idx}`);
+    return m[0];
+  };
+
+  // Edge 0 (ok -> green) and Edge 1 (fails -> red) get solid pill and solid text classes
+  const okGroup = groupFor(0);
+  assert.match(okGroup, /data-tone="green"/);
+  assert.match(okGroup, /class="fc-epill fc-epill-solid"/);
+  assert.match(okGroup, /class="fc-elbl fc-elbl-solid"/);
+  assert.match(okGroup, /fill:var\(--green\)/);
+
+  const failGroup = groupFor(1);
+  assert.match(failGroup, /data-tone="red"/);
+  assert.match(failGroup, /class="fc-epill fc-epill-solid"/);
+  assert.match(failGroup, /class="fc-elbl fc-elbl-solid"/);
+  assert.match(failGroup, /fill:var\(--red\)/);
+
+  // Edge 2 (yes) and Edge 3 (no) stay neutral outlined
+  for (const idx of [2, 3]) {
+    const g = groupFor(idx);
+    assert.doesNotMatch(g, /fc-epill-solid|fc-elbl-solid|data-tone=/);
+  }
+
+  // Outline mode disables solid classes even for ok/fails
+  const outlineSvg = renderFlowchartSvg(src, { outcomeLabelStyle: 'outline' }).svg;
+  assert.doesNotMatch(outlineSvg, /fc-epill-solid|fc-elbl-solid/);
+
+  // All-neutral colour mode never emits solid outcome labels
+  const neutralSvg = renderFlowchartSvg(src, { colorMode: 'neutral' }).svg;
+  assert.doesNotMatch(neutralSvg, /fc-epill-solid|fc-elbl-solid/);
+
+  // Stylesheet provides high-contrast solid ink for both light and dark themes
+  const css = readFileSync(new URL('../src/flowchart.css', import.meta.url), 'utf8');
+  assert.match(css, /\.flow \.fc-svg\s*\{[^}]*--fc-solid-ink:\s*#ffffff/s);
+  assert.match(css, /\.dark \.flow \.fc-svg\s*\{[^}]*--fc-solid-ink:\s*var\(--canvas\)/s);
+  assert.match(css, /\.flow \.fc-elbl\.fc-elbl-solid\s*\{[^}]*fill:\s*var\(--fc-solid-ink\)/s);
 });
 
 test('refuses unsupported or malformed syntax with line-numbered plain-English errors', () => {

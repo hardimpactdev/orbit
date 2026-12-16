@@ -8,6 +8,7 @@ const DEFAULTS = {
   colorMode: 'role',
   canvasMode: 'grid',
   nodeStyle: 'elevated',
+  outcomeLabelStyle: 'solid',
   compareDim: 'decisionStyle',
 };
 
@@ -24,6 +25,10 @@ const COMPARE_OPTIONS = {
     { value: 'role', title: 'Tone by shape role (Proposed default)', tag: 'Semantic status' },
     { value: 'neutral', title: 'All neutral', tag: 'Monochrome calm' },
     { value: 'classDef', title: 'From classDef / class', tag: 'Mapped to 8 Orbit tones' },
+  ],
+  outcomeLabelStyle: [
+    { value: 'solid', title: 'Solid outcome pills (Default)', tag: 'Full tone fill, high contrast' },
+    { value: 'outline', title: 'Outline outcome pills', tag: 'Previous tinted border look' },
   ],
   canvasMode: [
     { value: 'grid', title: 'Dot grid canvas (Proposed default)', tag: 'Matches sequence charts' },
@@ -69,6 +74,7 @@ function renderOptions(overrides = {}) {
     colorMode: state.colorMode,
     canvasMode: state.canvasMode,
     nodeStyle: state.nodeStyle,
+    outcomeLabelStyle: state.outcomeLabelStyle,
     ...overrides,
   };
 }

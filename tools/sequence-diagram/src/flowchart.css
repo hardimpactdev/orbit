@@ -1,9 +1,14 @@
 /* Flowchart renderer styles layered on top of flow.css tokens (.flow / .dark .flow). */
 .flow .fc-svg {
+  --fc-solid-ink: #ffffff;
   width: 100%;
   height: auto;
   display: block;
   font-family: var(--sans);
+}
+
+.dark .flow .fc-svg {
+  --fc-solid-ink: var(--canvas);
 }
 
 .flow .fc-sg {
@@ -104,7 +109,15 @@
   stroke-width: 1.1;
 }
 
+.flow .fc-epill.fc-epill-solid {
+  stroke-width: 1;
+}
+
 .flow .fc-elbl {
   font-size: 11px;
   font-weight: 600;
+}
+
+.flow .fc-elbl.fc-elbl-solid {
+  fill: var(--fc-solid-ink);
 }

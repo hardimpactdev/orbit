@@ -1,7 +1,7 @@
 import { decode, esc } from './renderer.ts';
 import { parseFlowchart } from './flowchart-parser.ts';
 import { layoutFlowchart } from './flowchart-layout.ts';
-import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OrbitTone, Point, RenderedFlowchart } from './flowchart-types.ts';
+import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OrbitTone, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
 
 let patternCounter = 0;
 
@@ -273,7 +273,8 @@ function renderEdgeHead(head: EdgeHead, tip: Point, from: Point, color: string):
 function renderEdge(
   re: LayoutEdge,
   edgeStyle: EdgeRoutingStyle,
-  canvasMode: CanvasStyle
+  canvasMode: CanvasStyle,
+  outcomeLabelStyle: OutcomeLabelStyle
 ): { pathSvg: string; labelSvg: string } {
   const { edge, points, tone } = re;
   if (edge.lineStyle === 'invisible' || points.length < 2) {
@@ -318,22 +319,27 @@ function renderEdge(
   let labelSvg = '';
   if (re.label) {
     const { x, y, width: lw, height: lh, lines } = re.label;
-    const pillBg = canvasMode === 'transparent' ? 'var(--card)' : 'var(--canvas)';
-    const borderCol = tone
-      ? `color-mix(in srgb,${toneVar(tone)} 52%,transparent)`
-      : 'color-mix(in srgb,var(--border) 82%,transparent)';
-    const textCol = tone ? toneVar(tone) : 'var(--muted)';
+    const isSolid = tone !== null && outcomeLabelStyle === 'solid';
+    const pillBg = isSolid ? toneVar(tone) : canvasMode === 'transparent' ? 'var(--card)' : 'var(--canvas)';
+    const borderCol = isSolid
+      ? toneVar(tone)
+      : tone
+        ? `color-mix(in srgb,${toneVar(tone)} 52%,transparent)`
+        : 'color-mix(in srgb,var(--border) 82%,transparent)';
+    const pillCls = isSolid ? 'fc-epill fc-epill-solid' : 'fc-epill';
+    const lblCls = isSolid ? 'fc-elbl fc-elbl-solid' : 'fc-elbl';
+    const lblStyle = isSolid ? '' : ` style="fill:${tone ? toneVar(tone) : 'var(--muted)'}"`;
     const lineH = 14.5;
     const textStartY = y - (lines.length * lineH) / 2 + 11;
     const rx = lines.length > 1 ? 8 : lh / 2;
 
     const lParts: string[] = [
-      `<g class="fc-elbl-group" data-edge="${edge.index}">`,
-      `<rect class="fc-epill" x="${fmt(x - lw / 2)}" y="${fmt(y - lh / 2)}" width="${fmt(lw)}" height="${fmt(lh)}" rx="${fmt(rx)}" style="fill:${pillBg};stroke:${borderCol}"/>`,
+      `<g class="fc-elbl-group" data-edge="${edge.index}"${tone ? ` data-tone="${tone}"` : ''}>`,
+      `<rect class="${pillCls}" x="${fmt(x - lw / 2)}" y="${fmt(y - lh / 2)}" width="${fmt(lw)}" height="${fmt(lh)}" rx="${fmt(rx)}" style="fill:${pillBg};stroke:${borderCol}"/>`,
     ];
     lines.forEach((line, idx) => {
       lParts.push(
-        `<text class="fc-elbl" x="${fmt(x)}" y="${fmt(textStartY + idx * lineH)}" text-anchor="middle" style="fill:${textCol}">${esc(decode(line))}</text>`
+        `<text class="${lblCls}" x="${fmt(x)}" y="${fmt(textStartY + idx * lineH)}" text-anchor="middle"${lblStyle}>${esc(decode(line))}</text>`
       );
     });
     lParts.push('</g>');
@@ -350,6 +356,7 @@ export function renderFlowchartSvg(
   const edgeStyle: EdgeRoutingStyle = options?.edgeStyle ?? 'orthogonal';
   const canvasMode: CanvasStyle = options?.canvasMode ?? 'grid';
   const nodeStyle: NodeElevationStyle = options?.nodeStyle ?? 'elevated';
+  const outcomeLabelStyle: OutcomeLabelStyle = options?.outcomeLabelStyle ?? 'solid';
 
   const limits: Partial<FlowchartLimits> = {};
   if (options?.maxBytes !== undefined) limits.maxBytes = options.maxBytes;
@@ -379,7 +386,7 @@ export function renderFlowchartSvg(
   // Layer 2: Edge paths & arrowheads (below nodes so arrowheads kiss node borders cleanly)
   const edgeLabels: string[] = [];
   for (const re of laid.edges) {
-    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode);
+    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode, outcomeLabelStyle);
     if (pathSvg) out.push(pathSvg);
     if (labelSvg) edgeLabels.push(labelSvg);
   }
