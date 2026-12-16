@@ -19,6 +19,9 @@ pub const NODE_SERVICE_DETACH: &str = "instance.node_service_detach";
 pub const GATEWAY_RELEASE: &str = "gateway.release";
 /// Bounded opt-in GitHub Actions Organization Scale Set single-job proof (`ci:scaleset:proof`).
 pub const CI_SCALESET_PROOF: &str = "ci.scaleset_proof";
+/// Guarded cleanup-only reconciliation for a terminal failed, quarantined private Sabre pre-JIT
+/// Scale Set proof (`ci:scaleset:proof:cleanup`).
+pub const CI_SCALESET_PROOF_CLEANUP: &str = "ci.scaleset_proof_cleanup";
 /// Hub-authorized macOS `.app` release signing on `mini`.
 pub const MACOS_APP_SIGN: &str = orbit_proto::action::MACOS_APP_SIGN;
 /// Hub-authorized Conn iOS Polar release (`prepare` / `deliver`) on physical macOS node `nick`.
