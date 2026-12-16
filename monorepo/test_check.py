@@ -425,12 +425,15 @@ class ApiDrift(unittest.TestCase):
             check.cmd_api_drift()
         self.assertIn("generated: 12; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
         self.assertIn("listed: 46", out.getvalue())
+        # Defined in contracts/gateway-operations; instance-resolve is called by Conn's web toolbar
+        # directly, not through conn-gateway-api, so operations.txt does not list it.
         self.assertEqual(check.shared_operation_ids(),
-                         {"conn-environment-session", "operation-show", "instance-wake", "conn-me"})
+                         {"conn-environment-session", "operation-show", "instance-wake", "conn-me",
+                          "instance-resolve"})
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
-        self.assertIn("inventory: 299 documented operations over 215 paths", out.getvalue())
+        self.assertIn("inventory: 300 documented operations over 216 paths", out.getvalue())
         self.assertIn("historical (release 2214, not coverage): 46 ids, 30 unsupported, 7 GAP", out.getvalue())
 
 
