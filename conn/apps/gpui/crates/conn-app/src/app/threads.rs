@@ -36,11 +36,14 @@ pub(crate) const READY_TURNS: usize = 10;
 const MAX_COLD_AGENT_PARENT_PROBES: usize = 8;
 
 /// Parents whose streams the sidebar needs: `active` parents stay subscribed while live;
-/// `cold_probes` are unsettled top-level parents checked once until `Synchronized`.
+/// `cold_probes` are unsettled top-level parents checked once until `Synchronized`;
+/// `already_settled` are cold inactive parents already subscribed and synchronized with no
+/// live subagents, which can be stamped immediately without consuming a cold probe slot.
 struct SidebarAgentParentsPlan {
     active: Vec<String>,
     cold_probes: Vec<String>,
     live_cold_keys: HashSet<(String, String)>,
+    already_settled: Vec<((String, String), String)>,
 }
 
 fn cold_parent_stamp(parent_updated: &str, child_count: usize, max_child_updated: &str) -> String {
@@ -361,12 +364,34 @@ impl ConnApp {
     }
 
     fn thread_is_synchronized(&self, id: &str) -> bool {
-        if let Some(thread) = self.thread(id) {
-            return thread.synchronized;
-        }
-        self.thread_env(id)
+        if let Some(slot) = self
+            .thread_env(id)
             .and_then(|env| self.threads.engines.get(env))
-            .is_some_and(|slot| slot.engine.is_synchronized(id))
+        {
+            return slot.engine.is_synchronized(id);
+        }
+        self.threads
+            .local
+            .get(id)
+            .is_some_and(|thread| thread.synchronized)
+    }
+
+    /// Whether `id` currently has an active stream subscription in `env` that has already
+    /// received `Synchronized`, so placing it into `cold_probes` would not trigger another
+    /// `Synchronized` item.
+    fn thread_subscribed_and_synchronized(&self, env: &str, id: &str) -> bool {
+        if let Some(slot) = self.threads.engines.get(env) {
+            slot.engine.is_subscribed(id) && slot.engine.is_synchronized(id)
+        } else {
+            self.threads
+                .open
+                .contains_key(&(env.to_owned(), id.to_owned()))
+                && self
+                    .threads
+                    .local
+                    .get(id)
+                    .is_some_and(|thread| thread.synchronized)
+        }
     }
 
     /// Computes the cold-parent stamp for `id` if it is an unsettled top-level parent of at least
@@ -739,6 +764,7 @@ impl ConnApp {
         let mut active = Vec::new();
         let mut cold_candidates: Vec<(&str, String)> = Vec::new();
         let mut live_cold_keys = HashSet::new();
+        let mut already_settled = Vec::new();
         for t in self.shell.every_thread() {
             if t.deleted_at.is_some() || t.archived_at.is_some() {
                 continue;
@@ -779,11 +805,15 @@ impl ConnApp {
             {
                 let key = (env.to_owned(), t.id.clone());
                 let stamp = cold_parent_stamp(&t.updated_at, child_count, max_child_updated);
-                live_cold_keys.insert(key.clone());
                 if self.threads.checked_agent_parents.get(&key) != Some(&stamp) {
-                    let sort_key = t.updated_at.as_str().max(max_child_updated);
-                    cold_candidates.push((sort_key, t.id.clone()));
+                    if self.thread_subscribed_and_synchronized(env, &t.id) {
+                        already_settled.push((key.clone(), stamp));
+                    } else {
+                        let sort_key = t.updated_at.as_str().max(max_child_updated);
+                        cold_candidates.push((sort_key, t.id.clone()));
+                    }
                 }
+                live_cold_keys.insert(key);
             }
         }
         cold_candidates.sort_by(|a, b| b.0.cmp(a.0).then_with(|| a.1.cmp(&b.1)));
@@ -793,6 +823,7 @@ impl ConnApp {
             active,
             cold_probes,
             live_cold_keys,
+            already_settled,
         }
     }
 
@@ -821,6 +852,9 @@ impl ConnApp {
         self.threads
             .checked_agent_parents
             .retain(|key, _| plan.live_cold_keys.contains(key));
+        self.threads
+            .checked_agent_parents
+            .extend(plan.already_settled);
         let mut watched_by_env: HashMap<String, HashSet<String>> = HashMap::new();
         let mut next_cold_plain_probes: HashSet<(String, String)> = HashSet::new();
         for (id, is_cold_probe) in plan

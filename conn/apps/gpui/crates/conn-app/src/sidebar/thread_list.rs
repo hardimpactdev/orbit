@@ -1540,22 +1540,6 @@ pub(crate) struct SidebarAgents<'a> {
 }
 
 impl<'a> SidebarAgents<'a> {
-    pub(crate) fn new<'p>(
-        shell: &'a ShellState,
-        projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
-        offline: Offline<'a>,
-    ) -> Self {
-        Self::from_subagents(
-            shell,
-            |id| {
-                projection(id)
-                    .map(|thread| thread.current_subagents().collect::<Vec<_>>())
-                    .unwrap_or_default()
-            },
-            offline,
-        )
-    }
-
     pub(crate) fn from_subagents<'p, I>(
         shell: &'a ShellState,
         subagents: impl Fn(&str) -> I,
