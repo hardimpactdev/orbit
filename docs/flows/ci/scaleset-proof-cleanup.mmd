@@ -45,7 +45,7 @@ sequenceDiagram
     alt absence positively proven
       G->>D: Conditionally release unchanged quarantined proof row (WHERE exact snapshot & phase=quarantined)
       %%> Conditional release & audit trail:
-      %%> - inside one transaction verifies original `ci.scaleset_proof` Operation is still terminal `failed` and executes a single strict `WHERE`-guarded `UPDATE ci_scaleset_proofs SET phase='cleaned', hub_cleanup_verified=1, quarantine_reason=NULL` requiring `rows_affected == 1` against every immutable field, NULL pre-JIT columns, `phase='quarantined'`, `hub_cleanup_verified=0`, `technician_cleanup_verified=1`, and unchanged `updated_at`
+      %%> - inside one transaction verifies original `ci.scaleset_proof` Operation is still unchanged and terminal `failed`, compares the full `ci_scaleset_proofs` record against the expected snapshot (including unchanged `created_at` and `updated_at`), and executes a single strict `WHERE`-guarded `UPDATE ci_scaleset_proofs SET phase='cleaned', hub_cleanup_verified=1, quarantine_reason=NULL` requiring `rows_affected == 1` against every immutable field, NULL pre-JIT columns, `phase='quarantined'`, `hub_cleanup_verified=0`, `technician_cleanup_verified=1`, and unchanged `quarantine_reason`
       %%> - records structured secret-free teardown evidence (`initial_lookup`, `session_delete_attempted`, `scale_set_delete_attempted`, `post_delete_lookup`, `quarantine_released: true`) on the `ci.scaleset_proof_cleanup` Operation; original failed Operation stays untouched
     else uncertainty, timeout, conflict, foreign resource, auth, or DB error
       Note over G: Preserve quarantine intact & fail ci.scaleset_proof_cleanup Operation
