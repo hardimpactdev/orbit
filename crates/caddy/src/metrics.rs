@@ -74,6 +74,8 @@ struct Seen {
     count: u64,
     /// When a read last saw the count grow, or the watch's start.
     last: i64,
+    /// When a read actually observed traffic grow after the initial baseline (`None` until observed).
+    observed: Option<i64>,
 }
 
 /// The agent's watch of each host's requests.
@@ -87,15 +89,18 @@ pub struct Activity {
 impl Activity {
     /// Records one read of Caddy's counters, taken at `now` (monotonic seconds).
     pub fn sample(&mut self, counts: &BTreeMap<String, u64>, now: i64) {
+        let initial = self.started.is_none();
         self.started.get_or_insert(now);
         for (host, &count) in counts {
             // A host no earlier read saw had a count of zero then: it was visited since, or the watch starts now.
-            let seen = self
-                .hosts
-                .entry(host.clone())
-                .or_insert(Seen { count, last: now });
+            let seen = self.hosts.entry(host.clone()).or_insert(Seen {
+                count,
+                last: now,
+                observed: (!initial && count > 0).then_some(now),
+            });
             if count > seen.count {
                 seen.last = now;
+                seen.observed = Some(now);
             }
             // A drop is Caddy's restart: the new count is the baseline. Visits since the restart are not provable.
             seen.count = count;
@@ -121,6 +126,22 @@ impl Activity {
             }
         }
         Some(last)
+    }
+
+    /// The last actually observed request growth for any of `hosts` after the initial baseline, or `None` if no
+    /// requests were observed since the watch started.
+    pub fn observed_visit<'a>(&self, hosts: impl IntoIterator<Item = &'a str>) -> Option<i64> {
+        let mut last: Option<i64> = None;
+        for wanted in hosts {
+            for (host, seen) in &self.hosts {
+                if covers(wanted, host)
+                    && let Some(at) = seen.observed
+                {
+                    last = Some(last.map_or(at, |prev| prev.max(at)));
+                }
+            }
+        }
+        last
     }
 }
 
@@ -211,5 +232,24 @@ caddy_http_requests_in_flight{handler="reverse_proxy",host="a.test",server="s"} 
         activity.sample(&counts(&[("x.old.test", 2), ("a.b.old.test", 2)]), 30);
         assert_eq!(activity.last_visit(["*.old.test"]), Some(30));
         assert_eq!(activity.last_visit(["old.test"]), Some(10));
+    }
+
+    #[test]
+    fn observed_visit_ignores_initial_baseline_and_tracks_real_growth() {
+        let mut activity = Activity::default();
+        assert_eq!(activity.observed_visit(["shop.orbit"]), None);
+        // Initial baseline with historical requests does not count as an observed new visit.
+        activity.sample(&counts(&[("shop.orbit", 42)]), 100);
+        assert_eq!(activity.last_visit(["shop.orbit"]), Some(100));
+        assert_eq!(activity.observed_visit(["shop.orbit"]), None);
+        // Unchanged counter still reports no observed visit.
+        activity.sample(&counts(&[("shop.orbit", 42)]), 200);
+        assert_eq!(activity.observed_visit(["shop.orbit"]), None);
+        // Real traffic growth records an observed visit.
+        activity.sample(&counts(&[("shop.orbit", 43)]), 300);
+        assert_eq!(activity.observed_visit(["shop.orbit"]), Some(300));
+        // A new host appearing after startup with requests counts as observed.
+        activity.sample(&counts(&[("shop.orbit", 43), ("new.orbit", 1)]), 400);
+        assert_eq!(activity.observed_visit(["new.orbit"]), Some(400));
     }
 }

@@ -18,15 +18,19 @@ use super::polar as polar_auto;
 use super::records::{self, Admission, Record, Trigger};
 use super::{Outcome, agent_assets, release_id};
 use crate::db::{self, Operation, Result, activities::NewActivity};
-use crate::github::release::{BRANCH, BUILDS_TAG, CHECK_TIMEOUT, Inspection};
+use crate::github::release::{BRANCH, BUILDS_TAG, CHECK_TIMEOUT, Inspection, SigningProduct};
 use crate::{
     AppState, access,
     api::{ApiResult, converge},
     github,
     locks::{Key, ResourceKind},
 };
-use orbit_gateway_core::macos_signing::SigningTimeouts;
-use orbit_proto::macos_signing::SIGNING_HOST;
+use orbit_gateway_core::{
+    api::constant_time_eq,
+    macos_signing::{SigningTimeouts, hub_caller, lookup_retained_darwin_technician},
+    release_assets::DARWIN_ASSET_NOT_READY,
+};
+use orbit_proto::macos_signing::{SIGNING_HOST, is_valid_source_commit};
 
 mod fleet;
 
@@ -390,6 +394,12 @@ enum Work {
     RetryPolar {
         deadline: Instant,
     },
+    WaitForMacosRollout {
+        nodes: Vec<String>,
+        presence: Vec<(String, fleet::NodePresenceSnapshot)>,
+        signing: Option<Box<Work>>,
+        deadline: Option<Instant>,
+    },
     Recheck,
 }
 
@@ -408,6 +418,43 @@ enum WaitFor {
         presence: macos_auto::MiniPresenceSnapshot,
     },
     PolarRetry(Instant),
+    MacosRollout {
+        nodes: Vec<String>,
+        presence: Vec<(String, fleet::NodePresenceSnapshot)>,
+        signing: Option<Box<WaitFor>>,
+        deadline: Option<Instant>,
+    },
+}
+
+fn work_to_wait_for(work: Work) -> Option<WaitFor> {
+    match work {
+        Work::WaitForFleet(id) => Some(WaitFor::Fleet(id)),
+        Work::Busy(nodes) => Some(WaitFor::Nodes(nodes)),
+        Work::BusyWithDeadline { nodes, deadline } => {
+            Some(WaitFor::NodesWithDeadline { nodes, deadline })
+        }
+        Work::WaitForMacosSigning => Some(WaitFor::MacosSigning),
+        Work::WaitForMacosSigningWithDeadline(deadline) => {
+            Some(WaitFor::MacosSigningWithDeadline(deadline))
+        }
+        Work::WaitForMiniPresence(presence) => Some(WaitFor::MiniPresence(presence)),
+        Work::RetryMacosSigning { deadline, presence } => {
+            Some(WaitFor::MacosSigningRetry { deadline, presence })
+        }
+        Work::RetryPolar { deadline } => Some(WaitFor::PolarRetry(deadline)),
+        Work::WaitForMacosRollout {
+            nodes,
+            presence,
+            signing,
+            deadline,
+        } => Some(WaitFor::MacosRollout {
+            nodes,
+            presence,
+            signing: signing.and_then(|inner| work_to_wait_for(*inner).map(Box::new)),
+            deadline,
+        }),
+        Work::Idle | Work::Recheck | Work::Gateway(_) | Work::Fleet(_) => None,
+    }
 }
 
 async fn wait_for_mini_presence_change(
@@ -485,6 +532,156 @@ impl WaitFor {
                 time::sleep_until(deadline).await;
                 Ok(())
             }
+            Self::MacosRollout {
+                nodes,
+                presence,
+                signing,
+                deadline,
+            } => {
+                let macos_fut = fleet::wait_until_macos_ready(gateway, &nodes, &presence);
+                match (signing, deadline) {
+                    (Some(signing), Some(deadline)) => {
+                        tokio::select! {
+                            res = macos_fut => res,
+                            res = Box::pin(signing.ready(gateway)) => res,
+                            () = time::sleep_until(deadline) => Ok(()),
+                        }
+                    }
+                    (Some(signing), None) => {
+                        tokio::select! {
+                            res = macos_fut => res,
+                            res = Box::pin(signing.ready(gateway)) => res,
+                        }
+                    }
+                    (None, Some(deadline)) => {
+                        tokio::select! {
+                            res = macos_fut => res,
+                            () = time::sleep_until(deadline) => Ok(()),
+                        }
+                    }
+                    (None, None) => macos_fut.await,
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a platform rollout pin, additionally cross-checking the verified retained signed
+/// executable digest for `Platform::DarwinArm64` so fleet rollout never confuses tarball and
+/// binary digests.
+async fn resolve_rollout_pin(
+    gateway: &AppState,
+    release: &super::Service,
+    commit: &str,
+    platform: github::release::Platform,
+) -> ApiResult<fleet::ResolvedPin> {
+    let pin =
+        agent_assets::rollout_pin(&release.source, &gateway.github_api, commit, platform).await?;
+    match platform {
+        github::release::Platform::LinuxX86_64 => Ok(fleet::ResolvedPin::linux(pin)),
+        github::release::Platform::DarwinArm64 => {
+            let not_ready = |reason: &'static str, retryable: bool, message: &'static str| {
+                crate::api::ApiError::conflict(DARWIN_ASSET_NOT_READY, message).with_details(
+                    json!({
+                        "platform": platform.as_str(),
+                        "reason": reason,
+                        "retryable": retryable,
+                    }),
+                )
+            };
+            let hub = hub_caller(gateway)
+                .await
+                .map_err(|_| not_ready("unconfigured", false, "Hub signing caller unavailable."))?;
+            let storage_root = macos_auto::retention_storage_root(release.settings.database_path())
+                .map_err(|_| {
+                    not_ready(
+                        "corrupt",
+                        false,
+                        "Retained signing storage root is invalid.",
+                    )
+                })?;
+            let retained = lookup_retained_darwin_technician(gateway, &hub, commit, &storage_root)
+                .await
+                .map_err(|err| match err {
+                    orbit_gateway_core::macos_signing::SignError::InProgress { .. } => not_ready(
+                        "in_progress",
+                        true,
+                        "A macOS agent signing operation for this commit is still in progress.",
+                    ),
+                    _ => not_ready(
+                        "corrupt",
+                        false,
+                        "The retained signed macOS agent build failed verification.",
+                    ),
+                })?
+                .ok_or_else(|| {
+                    not_ready(
+                        "missing",
+                        true,
+                        "No verified retained signed macOS agent build is ready for this commit.",
+                    )
+                })?;
+            if !constant_time_eq(
+                retained.archive_sha256().as_str().as_bytes(),
+                pin.sha256.as_bytes(),
+            ) || constant_time_eq(
+                retained.binary_sha256().as_str().as_bytes(),
+                pin.sha256.as_bytes(),
+            ) {
+                return Err(not_ready(
+                    "corrupt",
+                    false,
+                    "The retained signed macOS agent digests failed consistency verification.",
+                ));
+            }
+            Ok(fleet::ResolvedPin::darwin(
+                pin,
+                retained.binary_sha256().as_str().to_owned(),
+            ))
+        }
+    }
+}
+
+/// Verifies that `sha` equals [`macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT`] or is a proven
+/// descendant on protected `refs/heads/main` before any unmigrated macOS node performs its first
+/// signed install. Transient GitHub/source errors return [`fleet::MigrationEligibility::RetryableError`]
+/// so automation defers safely with retry rather than entering permanent `Idle`.
+async fn darwin_migration_commit_eligible(
+    gateway: &AppState,
+    release: &super::Service,
+    sha: &str,
+    retry: impl Fn(&github::GitHubError) -> bool + Copy,
+) -> Result<fleet::MigrationEligibility> {
+    if !is_valid_source_commit(sha) || sha == macos_auto::TRUSTED_BASELINE_SIGNER_COMMIT {
+        return Ok(fleet::MigrationEligibility::Ineligible);
+    }
+    let eligible = github::retry_webhook_read(
+        || async {
+            time::timeout(
+                CHECK_TIMEOUT,
+                release.source.is_same_or_descendant_on_main(
+                    &gateway.github_api,
+                    sha,
+                    macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT,
+                ),
+            )
+            .await
+            .unwrap_or(Err(github::GitHubError::Unavailable))
+        },
+        retry,
+    )
+    .await;
+    match eligible {
+        Ok(true) => Ok(fleet::MigrationEligibility::Eligible),
+        Ok(false) => Ok(fleet::MigrationEligibility::Ineligible),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                %sha,
+                required_base = macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT,
+                "could not verify Darwin migration commit ancestry on main; deferring with retry"
+            );
+            Ok(fleet::MigrationEligibility::RetryableError)
         }
     }
 }
@@ -544,15 +741,15 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 )
                 .await
             },
-            async |commit, platform| {
-                agent_assets::rollout_pin(&release.source, &gateway.github_api, &commit, platform)
-                    .await
+            async |commit, platform| resolve_rollout_pin(&gateway, &release, &commit, platform).await,
+            async |commit| {
+                darwin_migration_commit_eligible(&gateway, &release, &commit, retry).await
             },
             async |target_agent_sha, gate| {
                 let watermarks = macos_auto::settled_watermarks(&gateway)
                     .await
                     .unwrap_or_default();
-                let station_tech_outcome = match github::retry_webhook_read(
+                let signing_inspection = match github::retry_webhook_read(
                     || async {
                         time::timeout(
                             CHECK_TIMEOUT,
@@ -567,11 +764,23 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 )
                 .await
                 {
-                    Ok(inspection) => match macos_auto::reconcile(
+                    Ok(inspection) => Some(inspection),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not check CI signing inputs on main");
+                        None
+                    }
+                };
+
+                let station_tech_outcome = if let Some(inspection) = signing_inspection.as_ref() {
+                    match macos_auto::reconcile_products(
                         &gateway,
                         release.settings.database_path(),
                         target_agent_sha.as_deref(),
-                        &inspection,
+                        inspection,
+                        &[
+                            SigningProduct::AgentStation,
+                            SigningProduct::DarwinTechnician,
+                        ],
                         SigningTimeouts::default(),
                         || async {
                             let current = release
@@ -600,11 +809,9 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                             tracing::error!(%err, "automatic Station/Technician signing reconcile failed");
                             macos_auto::ReconcileOutcome::Idle
                         }
-                    },
-                    Err(error) => {
-                        tracing::warn!(%error, "could not check CI signing inputs on main");
-                        macos_auto::ReconcileOutcome::Idle
                     }
+                } else {
+                    macos_auto::ReconcileOutcome::Idle
                 };
 
                 // Reconcile pinned Chromium (CEF) runtime strictly after Station and Darwin
@@ -698,9 +905,52 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     }
                 };
 
+                // Reconcile Commander Desktop strictly after Chromium in its own error-isolated
+                // boundary reusing the single `signing_inspection` above (zero extra GitHub API
+                // calls and zero fresh CEF network calls).
+                let commander_outcome = if let Some(inspection) = signing_inspection.as_ref() {
+                    match macos_auto::reconcile_products(
+                        &gateway,
+                        release.settings.database_path(),
+                        target_agent_sha.as_deref(),
+                        inspection,
+                        &[SigningProduct::Commander],
+                        SigningTimeouts::default(),
+                        || async {
+                            let current = release
+                                .settings
+                                .current()
+                                .ok()
+                                .map(|version| version.commit);
+                            gate.open(current.as_deref()).await
+                        },
+                        |candidate, staging_dir| {
+                            let source = release.source.clone();
+                            let api = gateway.github_api.clone();
+                            let candidate = candidate.clone();
+                            let staging_dir = staging_dir.to_path_buf();
+                            async move {
+                                source
+                                    .download_signing_artifact_zip(&api, &candidate, &staging_dir)
+                                    .await
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            tracing::error!(%err, "automatic Commander signing reconcile failed");
+                            macos_auto::ReconcileOutcome::Idle
+                        }
+                    }
+                } else {
+                    macos_auto::ReconcileOutcome::Idle
+                };
+
                 Ok(merge_reconcile_outcomes(
-                    station_tech_outcome,
-                    chromium_outcome,
+                    merge_reconcile_outcomes(station_tech_outcome, chromium_outcome),
+                    commander_outcome,
                 ))
             },
             async |target_agent_sha, gate| {
@@ -752,22 +1002,9 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 admitted.start(&gateway);
                 Some(WaitFor::Fleet(id))
             }
-            Ok(Work::WaitForFleet(id)) => Some(WaitFor::Fleet(id)),
-            Ok(Work::Busy(nodes)) => Some(WaitFor::Nodes(nodes)),
-            Ok(Work::BusyWithDeadline { nodes, deadline }) => {
-                Some(WaitFor::NodesWithDeadline { nodes, deadline })
-            }
-            Ok(Work::WaitForMacosSigning) => Some(WaitFor::MacosSigning),
-            Ok(Work::WaitForMacosSigningWithDeadline(deadline)) => {
-                Some(WaitFor::MacosSigningWithDeadline(deadline))
-            }
-            Ok(Work::WaitForMiniPresence(presence)) => Some(WaitFor::MiniPresence(presence)),
-            Ok(Work::RetryMacosSigning { deadline, presence }) => {
-                Some(WaitFor::MacosSigningRetry { deadline, presence })
-            }
-            Ok(Work::RetryPolar { deadline }) => Some(WaitFor::PolarRetry(deadline)),
             Ok(Work::Recheck) => continue,
             Ok(Work::Idle) => None,
+            Ok(work) => work_to_wait_for(work),
             Err(err) => {
                 tracing::error!(%err, "check automatic Gateway releases");
                 None
@@ -839,7 +1076,7 @@ async fn tick<I, A, P>(
 where
     I: Future<Output = github::Result<Inspection>> + Send,
     A: Future<Output = github::Result<Option<String>>> + Send,
-    P: Future<Output = ApiResult<db::tools::Release>> + Send,
+    P: Future<Output = ApiResult<fleet::ResolvedPin>> + Send,
 {
     tick_with_signing(
         gateway,
@@ -847,6 +1084,7 @@ where
         inspect,
         newer_agent,
         resolve_pin,
+        async |_| Ok(fleet::MigrationEligibility::Eligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
         async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
     )
@@ -855,19 +1093,26 @@ where
 
 /// Read GitHub outside each transaction and fence admissions against concurrent control and release changes,
 /// then reconcile automatic macOS release signing and Polar delivery when enabled, adopted, unpaused, and idle.
-async fn tick_with_signing<I, A, P, S, R>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable GitHub, pin, migration, signing, and Polar hooks for deterministic tests"
+)]
+async fn tick_with_signing<I, A, P, M, MF, S, R>(
     gateway: &AppState,
     current: impl Fn() -> Option<String> + Send + Sync,
     inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
     newer_agent: impl FnOnce(Option<String>) -> A + Send,
     resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
+    darwin_migration_eligibility: M,
     reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
     reconcile_polar: impl FnOnce(Option<String>, SigningGate) -> R + Send,
 ) -> Result<Work>
 where
     I: Future<Output = github::Result<Inspection>> + Send,
     A: Future<Output = github::Result<Option<String>>> + Send,
-    P: Future<Output = ApiResult<db::tools::Release>> + Send,
+    P: Future<Output = ApiResult<fleet::ResolvedPin>> + Send,
+    M: FnMut(String) -> MF + Send,
+    MF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
     S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
     R: Future<Output = Result<polar_auto::PolarReconcileOutcome>> + Send,
 {
@@ -972,17 +1217,18 @@ where
             return Ok(Work::Idle);
         }
     };
-    let work = fleet::roll_out(
+    let rollout = fleet::roll_out(
         gateway,
         &before.fleet,
         sha,
         agent_sha.as_deref(),
         &gate,
         resolve_pin,
+        darwin_migration_eligibility,
     )
     .await?;
-    if !matches!(work, Work::Idle) {
-        return Ok(work);
+    if !matches!(rollout.work, Work::Idle) {
+        return Ok(rollout.work);
     }
     if !gate.open().await? {
         return Ok(Work::Idle);
@@ -1005,6 +1251,7 @@ where
     }
     let signing_work = match reconcile_signing(agent_sha, gate.signing()).await? {
         macos_auto::ReconcileOutcome::Idle => Work::Idle,
+        macos_auto::ReconcileOutcome::RecheckFleet => Work::Recheck,
         macos_auto::ReconcileOutcome::WaitForMiniNode => Work::Busy(vec![SIGNING_HOST.into()]),
         macos_auto::ReconcileOutcome::WaitForMiniSigning => Work::WaitForMacosSigning,
         macos_auto::ReconcileOutcome::WaitForMiniPresence(presence) => {
@@ -1014,7 +1261,11 @@ where
             Work::RetryMacosSigning { deadline, presence }
         }
     };
-    Ok(combine_walker_work(signing_work, polar_retry))
+    Ok(combine_walker_work(
+        signing_work,
+        polar_retry,
+        rollout.macos_wait,
+    ))
 }
 
 fn merge_reconcile_outcomes(
@@ -1023,6 +1274,9 @@ fn merge_reconcile_outcomes(
 ) -> macos_auto::ReconcileOutcome {
     use macos_auto::ReconcileOutcome;
     match (first, second) {
+        (ReconcileOutcome::RecheckFleet, _) | (_, ReconcileOutcome::RecheckFleet) => {
+            ReconcileOutcome::RecheckFleet
+        }
         (ReconcileOutcome::WaitForMiniSigning, _) | (_, ReconcileOutcome::WaitForMiniSigning) => {
             ReconcileOutcome::WaitForMiniSigning
         }
@@ -1049,28 +1303,65 @@ fn merge_reconcile_outcomes(
     }
 }
 
-fn combine_walker_work(signing_work: Work, polar_retry: Option<Instant>) -> Work {
-    let Some(polar_deadline) = polar_retry else {
-        return signing_work;
+fn combine_walker_work(
+    signing_work: Work,
+    polar_retry: Option<Instant>,
+    macos_wait: fleet::MacosWait,
+) -> Work {
+    if matches!(signing_work, Work::Recheck) {
+        return Work::Recheck;
+    }
+    let merged = match polar_retry {
+        None => signing_work,
+        Some(polar_deadline) => match signing_work {
+            Work::Idle => Work::RetryPolar {
+                deadline: polar_deadline,
+            },
+            Work::WaitForMiniPresence(presence) => Work::RetryMacosSigning {
+                deadline: polar_deadline,
+                presence,
+            },
+            Work::RetryMacosSigning { deadline, presence } => Work::RetryMacosSigning {
+                deadline: deadline.min(polar_deadline),
+                presence,
+            },
+            Work::Busy(nodes) => Work::BusyWithDeadline {
+                nodes,
+                deadline: polar_deadline,
+            },
+            Work::WaitForMacosSigning => Work::WaitForMacosSigningWithDeadline(polar_deadline),
+            other => other,
+        },
     };
-    match signing_work {
-        Work::Idle => Work::RetryPolar {
-            deadline: polar_deadline,
-        },
-        Work::WaitForMiniPresence(presence) => Work::RetryMacosSigning {
-            deadline: polar_deadline,
-            presence,
-        },
-        Work::RetryMacosSigning { deadline, presence } => Work::RetryMacosSigning {
-            deadline: deadline.min(polar_deadline),
-            presence,
-        },
-        Work::Busy(nodes) => Work::BusyWithDeadline {
+    match macos_wait {
+        fleet::MacosWait::Idle | fleet::MacosWait::DeferredRetryable => merged,
+        fleet::MacosWait::Wait {
             nodes,
-            deadline: polar_deadline,
+            presence,
+            deadline: macos_deadline,
+        } => match merged {
+            Work::Idle => Work::WaitForMacosRollout {
+                nodes,
+                presence,
+                signing: None,
+                deadline: macos_deadline,
+            },
+            Work::RetryPolar { deadline } => Work::WaitForMacosRollout {
+                nodes,
+                presence,
+                signing: None,
+                deadline: Some(match macos_deadline {
+                    Some(d) => d.min(deadline),
+                    None => deadline,
+                }),
+            },
+            other => Work::WaitForMacosRollout {
+                nodes,
+                presence,
+                signing: Some(Box::new(other)),
+                deadline: macos_deadline,
+            },
         },
-        Work::WaitForMacosSigning => Work::WaitForMacosSigningWithDeadline(polar_deadline),
-        other => other,
     }
 }
 
@@ -1093,7 +1384,7 @@ pub(super) async fn tick_for_signing_test<I, A, P, S>(
     current: impl Fn() -> Option<String> + Send + Sync,
     inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
     newer_agent: impl FnOnce(Option<String>) -> A + Send,
-    resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
+    mut resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
     reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
 ) -> Result<bool>
 where
@@ -1108,7 +1399,11 @@ where
             current,
             inspect,
             newer_agent,
-            resolve_pin,
+            move |commit, platform| {
+                let fut = resolve_pin(commit, platform);
+                async move { fut.await.map(fleet::ResolvedPin::linux) }
+            },
+            async |_| Ok(fleet::MigrationEligibility::Eligible),
             reconcile_signing,
             async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
         )
@@ -1298,6 +1593,7 @@ mod tests {
             },
             async |_| Ok(None),
             async |_, _| panic!("unexpected pin lookup"),
+            async |_| Ok(fleet::MigrationEligibility::Eligible),
             async move |_, _| {
                 sc.fetch_add(1, Ordering::SeqCst);
                 Ok(macos_auto::ReconcileOutcome::RetryAfter {
@@ -1334,6 +1630,7 @@ mod tests {
             },
             async |_| Ok(None),
             async |_, _| panic!("unexpected pin lookup"),
+            async |_| Ok(fleet::MigrationEligibility::Eligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::WaitForMiniSigning),
             async |_, _| Err(laravel::Error::msg("transient polar db hiccup")),
         )

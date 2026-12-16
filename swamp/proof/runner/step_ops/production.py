@@ -293,6 +293,15 @@ def prod_candidate_fixture(run, args):
     if not container:
         return [f'prod_candidate_fixture {slug}: default Instance has no container']
 
+    if inst.get('power') == 'asleep':
+        wake_req = {'method': 'POST', 'path': f"/api/v1/instances/{inst['id']}/wake",
+                    'follow': 'data.id', 'seconds': 180}
+        wake_reply = run.fleet.api(wake_req, timeout=30)
+        steps.record_evidence(run, 'prod-candidate-wake', wake_req, wake_reply)
+        wake_op = wake_reply.get('operation') or {}
+        if wake_reply['status'] != 202 or wake_op.get('status') != 'succeeded':
+            return [f"prod_candidate_fixture {slug}: wake failed ({wake_reply['status']} {wake_op.get('status')} {wake_op.get('error')})"]
+
     rev = run.fleet.sh(
         node,
         shlex.join(['incus', 'exec', '--project', INSTANCES_PROJECT, container, '--',

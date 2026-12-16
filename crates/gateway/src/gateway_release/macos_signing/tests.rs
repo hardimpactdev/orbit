@@ -126,6 +126,7 @@ fn signing_app_with_version(
                 bundle_id: order.expected_bundle_id,
                 team_id: TRUSTED_TEAM_ID.into(),
                 signed_helpers: order.helpers,
+                signed_cef_runtime: order.signed_cef_runtime,
                 sha256: sha256_hex(SIGNED_ZIP),
                 bytes: SIGNED_ZIP.len() as u64,
                 output: OutputObjectRef {
@@ -361,9 +362,12 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
     // Catalogue, OpenAPI, and MCP tools expose neither general signing nor the private proof route.
     assert!(
         !crate::api::catalogue().iter().any(|op| {
-            op.name.contains("macos")
+            op.name.contains("macos_sign")
+                || op.name.contains("macos-sign")
                 || op.name.contains("app_sign")
-                || op.path.contains("macos")
+                || op.name.contains("app-sign")
+                || op.path.contains("macos-sign")
+                || op.path.contains("/macos/sign")
                 || op.path.contains("/api/v1/internal/")
                 || op.path.contains("agent-station-0.7.7")
         }),
@@ -394,7 +398,10 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
     assert!(
         !tools.iter().any(|tool| {
             let name = tool["name"].as_str().unwrap_or_default();
-            name.contains("macos") || name.contains("app-sign") || name.contains("app_sign")
+            name.contains("macos-sign")
+                || name.contains("macos_sign")
+                || name.contains("app-sign")
+                || name.contains("app_sign")
         }),
         "macOS signing must not appear in MCP tools"
     );

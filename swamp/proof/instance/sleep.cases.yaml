@@ -78,3 +78,106 @@ cases:
             json:
               - {path: data.id, equals: "${inst.id}"}
               - {path: data.power, equals: asleep}
+
+  - id: default-auto-sleeps-and-clones-without-waking
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, default-auto-sleep, clone-from-sleeping-seed]
+    timeout: 1200
+    summary: >-
+      An authoritative development default automatically sleeps after create and after deploy with boot.autostart=false,
+      while feature copies clone its stateless seed directly when frozen or stopped without waking the default or
+      inheriting boot.autostart=false.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/pint.git", default_branch: main, root: "."}
+    act:
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: default}
+          operation_seconds: 600
+          save:
+            data.input.instance_id: default_id
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.power, equals: asleep}
+      - api:
+          method: GET
+          path: "instances/${default_id}"
+          save:
+            data.container: default_container
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.power, equals: asleep}
+      - node_sh:
+          on: app-dev
+          cmd: sh -es
+          stdin: |
+            test "$(incus config get --project orbit-instances "${default_container}" boot.autostart)" = "false"
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: feat-from-frozen}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: frozen_copy_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: "instances/${frozen_copy_id}"
+          save:
+            data.container: frozen_copy_container
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.power, equals: awake}
+      - node_sh:
+          on: app-dev
+          cmd: sh -es
+          stdin: |
+            status="$(incus info --project orbit-instances "${default_container}" | awk '/^Status:/ {print $2}')"
+            test "$status" = "FROZEN" -o "$status" = "STOPPED"
+            copy_autostart="$(incus config get --project orbit-instances "${frozen_copy_container}" boot.autostart)"
+            test -z "$copy_autostart"
+      - node_sh:
+          on: app-dev
+          cmd: incus stop --force --project orbit-instances "${default_container}"
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: feat-from-stopped}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - node_sh:
+          on: app-dev
+          cmd: sh -es
+          stdin: |
+            status="$(incus info --project orbit-instances "${default_container}" | awk '/^Status:/ {print $2}')"
+            test "$status" = "STOPPED"
+      - api:
+          method: POST
+          path: "instances/${default_id}/deploy"
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.power, equals: asleep}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${default_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.power, equals: asleep}

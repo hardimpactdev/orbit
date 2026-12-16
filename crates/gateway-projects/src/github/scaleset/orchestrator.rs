@@ -35,8 +35,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use orbit_gateway_core::AppState;
-use orbit_gateway_core::db::scaleset::{self as sdb, Phase};
-use orbit_gateway_core::operations::{self, JobError, cancel};
+use orbit_gateway_core::db::scaleset::Phase;
+use orbit_gateway_core::db::{self, scaleset as sdb};
+use orbit_gateway_core::operations::{self, JobError, cancel, kinds};
 use orbit_proto::action;
 use orbit_proto::scaleset::{
     APPROVED_INSTALLATION_ID, APPROVED_ORGANIZATION, APPROVED_REPOSITORY, APPROVED_REPOSITORY_ID,
@@ -53,8 +54,9 @@ use super::auth::{
     verify_repo_installation,
 };
 use super::client::{
-    DEFAULT_RUNNER_GROUP_ID, JobMessage, JobMessageBase, ScaleSetClient, ScaleSetSession,
-    parse_non_nil_queue_uuid, queue_job_id_category, runner_request_id_category,
+    DEFAULT_RUNNER_GROUP_ID, JobMessage, JobMessageBase, ScaleSetByIdLookup, ScaleSetClient,
+    ScaleSetLookupStage, ScaleSetSession, parse_non_nil_queue_uuid, queue_job_id_category,
+    runner_request_id_category,
 };
 use super::correlate::{
     ApprovedJob, CompletionIdentityMatch, QueueJobIdentity, classify_completion_identity,
@@ -62,8 +64,10 @@ use super::correlate::{
     verify_job_message, verify_job_started,
 };
 use super::{
-    PRIVATE_PROOF_NODE, PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_SCALE_SET_NAME, PrivateRepoTarget,
-    RedactedSecret, ScaleSetError, ScaleSetScope,
+    PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA, PRIVATE_PROOF_INSTALLATION_ID,
+    PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_NODE, PRIVATE_PROOF_ORGANIZATION,
+    PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME,
+    PRIVATE_PROOF_WORKFLOW_PATH, PrivateRepoTarget, RedactedSecret, ScaleSetError, ScaleSetScope,
 };
 use crate::github::Credentials;
 
@@ -104,7 +108,64 @@ pub struct ProofOutcome {
     pub teardown_verified: bool,
 }
 
+/// Verified outcome of a teardown Scale Set lookup (`initial` or `post-delete`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleSetLookupOutcome {
+    /// No persisted Scale Set existed or was created.
+    NotApplicable,
+    /// Scale Set was present and matched exact persisted `(id, name, runner_group_id)`.
+    PresentOwned,
+    /// `GET /_apis/runtime/runnerscalesets/{id}` returned `404 Not Found` (or `200 null` in public
+    /// organization scope).
+    AbsentNotFound,
+    /// `GET /_apis/runtime/runnerscalesets/{id}` returned `204 No Content` in pinned private
+    /// repository scope, and independent strict `200 OK` `ListRunnerScaleSets` and exact-name
+    /// `GetRunnerScaleSet` both agreed that neither persisted ID nor name exists in scope.
+    AbsentCrossCheckedAfter204,
+}
+
+/// Structured secret-free evidence produced by [`verified_hub_teardown`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HubTeardownReport {
+    pub initial_lookup: ScaleSetLookupOutcome,
+    pub session_delete_attempted: bool,
+    pub scale_set_delete_attempted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_delete_lookup: Option<ScaleSetLookupOutcome>,
+}
+
+/// Validated target details for guarded cleanup of a terminal failed, quarantined private Sabre
+/// pre-JIT Scale Set proof (`ci.scaleset_proof_cleanup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupTarget {
+    pub target: PrivateRepoTarget,
+    pub scale_set_id: i64,
+    pub session_id: String,
+}
+
+/// Secret-free auditable summary returned by `ci.scaleset_proof_cleanup` on success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProofCleanupOutcome {
+    pub target_operation_id: Uuid,
+    pub run_id: String,
+    pub node: String,
+    pub scale_set_id: i64,
+    pub scale_set_name: String,
+    pub runner_group_id: i64,
+    pub session_id: String,
+    pub initial_lookup: ScaleSetLookupOutcome,
+    pub session_delete_attempted: bool,
+    pub scale_set_delete_attempted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_delete_lookup: Option<ScaleSetLookupOutcome>,
+    pub hub_cleanup_verified: bool,
+    pub technician_cleanup_verified: bool,
+    pub quarantine_released: bool,
+}
+
 struct OwnedResources {
+    scope: ScaleSetScope,
     scale_set_name: String,
     runner_group_id: i64,
     create_scale_set_attempted: bool,
@@ -132,6 +193,7 @@ pub async fn run_proof(
 ) -> Result<ProofOutcome, JobError> {
     let api = state.github_api.as_ref();
     let mut owned = OwnedResources {
+        scope: cfg.approved_job.scope,
         scale_set_name: cfg.scale_set_name.clone(),
         runner_group_id: DEFAULT_RUNNER_GROUP_ID,
         create_scale_set_attempted: false,
@@ -195,7 +257,7 @@ pub async fn run_proof(
     .await;
 
     let hub_teardown = match teardown_res {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(_report)) => Ok(()),
         Ok(Err(err)) => Err(err),
         Err(_) => Err(ScaleSetError::Quarantined(
             "Scale Set session/set teardown timed out".into(),
@@ -338,7 +400,14 @@ pub async fn resume_interrupted_proof(
             };
             match client_res {
                 Ok(client) => {
+                    let scope = match &durable_target {
+                        DurableTarget::PublicOrganization { .. } => {
+                            ScaleSetScope::PublicOrganization
+                        }
+                        DurableTarget::PrivateRepository(_) => ScaleSetScope::PrivateRepository,
+                    };
                     let owned = OwnedResources {
+                        scope,
                         scale_set_name: record.scale_set_name.clone(),
                         runner_group_id: record.runner_group_id,
                         create_scale_set_attempted: record.phase.may_have_created_scale_set(),
@@ -357,7 +426,8 @@ pub async fn resume_interrupted_proof(
                     )
                     .await
                     {
-                        Ok(res) => res,
+                        Ok(Ok(_report)) => Ok(()),
+                        Ok(Err(err)) => Err(err),
                         Err(_) => Err(ScaleSetError::Quarantined(
                             "Hub restart recovery teardown timed out".into(),
                         )),
@@ -401,6 +471,332 @@ pub async fn resume_interrupted_proof(
             .map_err(db_job_err)?;
         Err(ScaleSetError::Quarantined(reason).into_job_error())
     }
+}
+
+/// Validates that `orig_op` and its durable `ci_scaleset_proofs` row represent an eligible
+/// terminal failed, quarantined private Sabre pre-JIT Scale Set proof.
+///
+/// Enforces every private Sabre pin across both the original Operation's stored input and durable
+/// proof record, matching `owner_name == orbit-gateway-<run_id>`, persisted positive
+/// `scale_set_id` and valid non-nil UUID `session_id`, zero acquisition/JIT/order intent,
+/// `technician_cleanup_verified == true`, `hub_cleanup_verified == false`, and non-empty
+/// `quarantine_reason`. Returns [`ScaleSetError::AlreadyCleaned`] when an otherwise-eligible
+/// failed private pre-JIT proof is already verified clean.
+pub fn validate_cleanup_target(
+    orig_op: &db::Operation,
+    record: &sdb::ProofRecord,
+) -> Result<CleanupTarget, ScaleSetError> {
+    if orig_op.kind != kinds::CI_SCALESET_PROOF {
+        return Err(ScaleSetError::CleanupIneligible(format!(
+            "operation {} has kind {:?}, expected {}",
+            orig_op.id,
+            orig_op.kind,
+            kinds::CI_SCALESET_PROOF
+        )));
+    }
+    if orig_op.status != db::Status::Failed || orig_op.finished_at.is_none() {
+        return Err(ScaleSetError::CleanupIneligible(format!(
+            "operation {} must be a terminal failed {} operation (status={})",
+            orig_op.id,
+            kinds::CI_SCALESET_PROOF,
+            orig_op.status.as_str()
+        )));
+    }
+    if orig_op.node != PRIVATE_PROOF_NODE {
+        return Err(ScaleSetError::CleanupIneligible(format!(
+            "operation {} node {:?} does not match pinned private proof node {PRIVATE_PROOF_NODE:?}",
+            orig_op.id, orig_op.node
+        )));
+    }
+    if record.operation_id != orig_op.id {
+        return Err(ScaleSetError::CleanupIneligible(
+            "durable proof record operation_id does not match selected operation".into(),
+        ));
+    }
+    if record.node != PRIVATE_PROOF_NODE {
+        return Err(ScaleSetError::CleanupIneligible(format!(
+            "durable proof node {:?} does not match pinned private proof node {PRIVATE_PROOF_NODE:?}",
+            record.node
+        )));
+    }
+    if record.scale_set_name != PRIVATE_PROOF_SCALE_SET_NAME {
+        return Err(ScaleSetError::CleanupIneligible(format!(
+            "durable scale_set_name {:?} does not match pinned {PRIVATE_PROOF_SCALE_SET_NAME:?}",
+            record.scale_set_name
+        )));
+    }
+    if record.runner_group_id != DEFAULT_RUNNER_GROUP_ID {
+        return Err(ScaleSetError::CleanupIneligible(format!(
+            "durable runner_group_id {} does not match pinned {DEFAULT_RUNNER_GROUP_ID}",
+            record.runner_group_id
+        )));
+    }
+    let target = PrivateRepoTarget::try_pinned(
+        &record.organization,
+        record.installation_id,
+        &record.repository,
+        record.repository_id,
+    )
+    .map_err(|err| {
+        ScaleSetError::CleanupIneligible(format!(
+            "durable proof target does not match pinned private Sabre repository: {err}"
+        ))
+    })?;
+
+    if record.run_id.is_empty() {
+        return Err(ScaleSetError::CleanupIneligible(
+            "durable proof run_id is empty".into(),
+        ));
+    }
+    let expected_owner = format!("orbit-gateway-{}", record.run_id);
+    if record.owner_name != expected_owner {
+        return Err(ScaleSetError::CleanupIneligible(
+            "durable proof owner_name does not match expected orbit-gateway-<run_id> identity"
+                .into(),
+        ));
+    }
+
+    // Cross-check the original failed Operation's stored non-secret input against all private
+    // Sabre pins and the durable record so no drifted or non-Sabre proof can be selected.
+    let input = &orig_op.input;
+    let input_pins_ok = input["run_id"].as_str() == Some(record.run_id.as_str())
+        && input["node"].as_str() == Some(PRIVATE_PROOF_NODE)
+        && input["scale_set_name"].as_str() == Some(PRIVATE_PROOF_SCALE_SET_NAME)
+        && input["organization"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case(PRIVATE_PROOF_ORGANIZATION))
+        && input["installation_id"].as_i64() == Some(PRIVATE_PROOF_INSTALLATION_ID)
+        && input["repository"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case(PRIVATE_PROOF_REPOSITORY))
+        && input["repository_id"].as_i64() == Some(target.repository_id)
+        && input["workflow_path"].as_str() == Some(PRIVATE_PROOF_WORKFLOW_PATH)
+        && input["git_ref"].as_str() == Some(PRIVATE_PROOF_GIT_REF)
+        && input["head_sha"].as_str() == Some(PRIVATE_PROOF_HEAD_SHA)
+        && input["run_attempt"].as_u64() == Some(u64::from(PRIVATE_PROOF_RUN_ATTEMPT))
+        && input["job_name"].as_str() == Some(PRIVATE_PROOF_JOB_NAME)
+        && input["workflow_run_id"].as_i64().is_some_and(|id| id > 0)
+        && input["job_id"].as_i64().is_some_and(|id| id > 0)
+        && input["image_alias"].as_str() == Some(record.image_alias.as_str())
+        && input["image_fingerprint"].as_str() == Some(record.image_fingerprint.as_str());
+    if !input_pins_ok {
+        return Err(ScaleSetError::CleanupIneligible(
+            "original operation input does not match pinned private Sabre proof tuple or durable record"
+                .into(),
+        ));
+    }
+
+    let Some(scale_set_id) = record.scale_set_id.filter(|&id| id > 0) else {
+        return Err(ScaleSetError::CleanupIneligible(
+            "durable proof does not have a persisted positive scale_set_id".into(),
+        ));
+    };
+    let Some(session_id) = record.session_id.as_deref() else {
+        return Err(ScaleSetError::CleanupIneligible(
+            "durable proof does not have a persisted session_id".into(),
+        ));
+    };
+    let valid_session_uuid = Uuid::parse_str(session_id)
+        .ok()
+        .is_some_and(|uuid| !uuid.is_nil());
+    if !valid_session_uuid {
+        return Err(ScaleSetError::CleanupIneligible(
+            "durable proof session_id is not a valid non-nil UUID".into(),
+        ));
+    }
+
+    // Strict pre-JIT boundary: zero acquisition, runner, container, JIT, or order intent.
+    if record.runner_request_id.is_some()
+        || record.runner_name.is_some()
+        || record.container_name.is_some()
+        || record.runner_id.is_some()
+        || record.order_id.is_some()
+    {
+        return Err(ScaleSetError::CleanupIneligible(
+            "guarded cleanup is restricted to pre-JIT failures with no runner, acquisition, or order intent"
+                .into(),
+        ));
+    }
+    if !record.technician_cleanup_verified {
+        return Err(ScaleSetError::CleanupIneligible(
+            "guarded cleanup requires technician_cleanup_verified=1".into(),
+        ));
+    }
+
+    if record.phase == Phase::Cleaned
+        && record.hub_cleanup_verified
+        && record.technician_cleanup_verified
+    {
+        return Err(ScaleSetError::AlreadyCleaned(format!(
+            "CI Scale Set proof {} ({}) is already verified clean",
+            record.run_id, orig_op.id
+        )));
+    }
+    if record.phase != Phase::Quarantined {
+        return Err(ScaleSetError::CleanupIneligible(format!(
+            "durable proof phase {:?} is not quarantined",
+            record.phase.as_str()
+        )));
+    }
+    if record.hub_cleanup_verified {
+        return Err(ScaleSetError::CleanupIneligible(
+            "durable proof already has hub_cleanup_verified=1 while quarantined".into(),
+        ));
+    }
+    if record
+        .quarantine_reason
+        .as_deref()
+        .is_none_or(|r| r.trim().is_empty())
+    {
+        return Err(ScaleSetError::CleanupIneligible(
+            "quarantined proof is missing a recorded quarantine_reason".into(),
+        ));
+    }
+
+    Ok(CleanupTarget {
+        target,
+        scale_set_id,
+        session_id: session_id.to_owned(),
+    })
+}
+
+/// Guarded cleanup-only reconciliation for a terminal failed, quarantined private Sabre pre-JIT
+/// `ci.scaleset_proof` Operation.
+///
+/// Never creates a Scale Set, session, or runner, never acquires or dispatches a job, never
+/// contacts the Technician, and never alters the original failed Operation. Removes ONLY the
+/// verified exact owned persisted session/Scale Set if still present, and conditionally releases
+/// the unchanged quarantined `ci_scaleset_proofs` row ONLY after positively proving absence.
+pub async fn run_proof_cleanup(
+    state: &AppState,
+    target_operation_id: Uuid,
+) -> Result<ProofCleanupOutcome, JobError> {
+    let orig_op = db::get_operation(target_operation_id)
+        .await
+        .map_err(db_job_err)?
+        .ok_or_else(|| {
+            ScaleSetError::CleanupIneligible(format!(
+                "original proof operation {target_operation_id} no longer exists"
+            ))
+            .into_job_error()
+        })?;
+    let record = sdb::get(target_operation_id)
+        .await
+        .map_err(db_job_err)?
+        .ok_or_else(|| {
+            ScaleSetError::CleanupIneligible(format!(
+                "durable proof record for {target_operation_id} no longer exists"
+            ))
+            .into_job_error()
+        })?;
+    if let Some(active) = sdb::active_or_quarantined().await.map_err(db_job_err)?
+        && active.operation_id != target_operation_id
+    {
+        return Err(ScaleSetError::CleanupIneligible(format!(
+            "another non-cleaned CI Scale Set proof ({}) occupies the single-proof slot",
+            active.operation_id
+        ))
+        .into_job_error());
+    }
+
+    let validated =
+        validate_cleanup_target(&orig_op, &record).map_err(ScaleSetError::into_job_error)?;
+
+    // Authenticate with repo-limited recovery auth and fresh live private repo visibility check.
+    let client = cancel::wait(async {
+        prepare_private_repo_admin_client(state.github_api.as_ref(), &validated.target)
+            .await
+            .map_err(ScaleSetError::into_job_error)
+    })
+    .await?;
+
+    let owned = OwnedResources {
+        scope: ScaleSetScope::PrivateRepository,
+        scale_set_name: record.scale_set_name.clone(),
+        runner_group_id: record.runner_group_id,
+        create_scale_set_attempted: true,
+        scale_set_id: Some(validated.scale_set_id),
+        session_id: Some(validated.session_id.clone()),
+        generate_jit_attempted: false,
+        runner_name: None,
+        runner_id: None,
+        order_dispatched: false,
+        technician_cleanup_verified: true,
+    };
+
+    // Run bounded ownership-verified Hub teardown inside `cancel::settling`. Any timeout,
+    // mismatch, foreign resource, incomplete scope, or lookup error returns `Err` and leaves
+    // `ci_scaleset_proofs` untouched in `quarantined` state.
+    let report = match cancel::settling(tokio::time::timeout(
+        RECOVERY_TEARDOWN_TIMEOUT,
+        verified_hub_teardown(&client, &owned),
+    ))
+    .await
+    {
+        Ok(Ok(report)) => report,
+        Ok(Err(err)) => return Err(err.into_job_error()),
+        Err(_) => {
+            return Err(ScaleSetError::Quarantined(
+                "Scale Set cleanup teardown timed out; quarantine preserved".into(),
+            )
+            .into_job_error());
+        }
+    };
+
+    // Conditionally release ONLY the exact unchanged quarantined proof row while verifying the
+    // original failed Operation is still unchanged and terminal `failed`.
+    let expected_op_id = orig_op.id;
+    let expected_finished_at = orig_op.finished_at;
+    let expected_error_code = orig_op.error_code.clone();
+    let expected_input = orig_op.input.clone();
+    let expected_record = record.clone();
+    let released = db::transaction(async |_| {
+        let Some(current_op) = db::get_operation(expected_op_id).await? else {
+            return Ok(false);
+        };
+        if current_op.kind != kinds::CI_SCALESET_PROOF
+            || current_op.status != db::Status::Failed
+            || current_op.finished_at != expected_finished_at
+            || current_op.error_code != expected_error_code
+            || current_op.input != expected_input
+        {
+            return Ok(false);
+        }
+        let Some(current_record) = sdb::get(expected_op_id).await? else {
+            return Ok(false);
+        };
+        if current_record != expected_record {
+            return Ok(false);
+        }
+        sdb::release_quarantined_pre_jit(&expected_record, Utc::now()).await
+    })
+    .await
+    .map_err(db_job_err)?;
+
+    if !released {
+        return Err(ScaleSetError::Quarantined(
+            "quarantined proof record or original operation changed before conditional release; preserving quarantine"
+                .into(),
+        )
+        .into_job_error());
+    }
+
+    Ok(ProofCleanupOutcome {
+        target_operation_id,
+        run_id: record.run_id,
+        node: record.node,
+        scale_set_id: validated.scale_set_id,
+        scale_set_name: record.scale_set_name,
+        runner_group_id: record.runner_group_id,
+        session_id: validated.session_id,
+        initial_lookup: report.initial_lookup,
+        session_delete_attempted: report.session_delete_attempted,
+        scale_set_delete_attempted: report.scale_set_delete_attempted,
+        post_delete_lookup: report.post_delete_lookup,
+        hub_cleanup_verified: true,
+        technician_cleanup_verified: true,
+        quarantine_released: true,
+    })
 }
 
 enum DurableTarget {
@@ -1291,18 +1687,28 @@ async fn observe_job_completion(
 async fn verified_hub_teardown(
     client: &ScaleSetClient,
     owned: &OwnedResources,
-) -> Result<(), ScaleSetError> {
+) -> Result<HubTeardownReport, ScaleSetError> {
     // Ambiguous create_scale_set (intent persisted before POST, no returned ID): verify absent;
     // NEVER delete a Scale Set whose ID we did not persist as ours.
     let Some(scale_set_id) = owned.scale_set_id else {
         if !owned.create_scale_set_attempted {
-            return Ok(());
+            return Ok(HubTeardownReport {
+                initial_lookup: ScaleSetLookupOutcome::NotApplicable,
+                session_delete_attempted: false,
+                scale_set_delete_attempted: false,
+                post_delete_lookup: None,
+            });
         }
         return match client
             .find_scale_set_by_name(owned.runner_group_id, &owned.scale_set_name)
             .await?
         {
-            None => Ok(()),
+            None => Ok(HubTeardownReport {
+                initial_lookup: ScaleSetLookupOutcome::NotApplicable,
+                session_delete_attempted: false,
+                scale_set_delete_attempted: false,
+                post_delete_lookup: None,
+            }),
             Some(found) => Err(ScaleSetError::Quarantined(format!(
                 "ambiguous Scale Set {} (id {}) exists after interrupted create without confirmed ownership; refusing to delete",
                 found.name, found.id
@@ -1314,37 +1720,27 @@ async fn verified_hub_teardown(
 
     // Verify the target Scale Set still matches our exact persisted name and runner group before
     // deleting session or Scale Set. If ownership cannot be verified, refuse to delete anything.
-    let scale_set_present = match client.get_scale_set_by_id(scale_set_id).await {
-        Ok(None) => false,
-        Ok(Some(ss)) => {
-            if ss.id != scale_set_id
-                || ss.name != owned.scale_set_name
-                || ss.runner_group_id != owned.runner_group_id
-            {
-                return Err(ScaleSetError::Quarantined(format!(
-                    "Scale Set id {scale_set_id} belongs to {:?} (group {}), expected {:?} (group {}); refusing to delete foreign resource",
-                    ss.name, ss.runner_group_id, owned.scale_set_name, owned.runner_group_id
-                )));
-            }
-            true
-        }
-        Err(err) => {
-            return Err(err);
-        }
-    };
+    let initial_lookup =
+        lookup_scale_set_for_teardown(client, owned, scale_set_id, ScaleSetLookupStage::Initial)
+            .await?;
+    let scale_set_present = initial_lookup == ScaleSetLookupOutcome::PresentOwned;
+
+    let mut session_delete_attempted = false;
+    let mut scale_set_delete_attempted = false;
+    let mut post_delete_lookup = None;
 
     // 1. Delete owned session if the owned Scale Set is present.
-    if scale_set_present
-        && let Some(session_id) = owned.session_id.as_deref()
-        && let Err(err) = client.delete_session(scale_set_id, session_id).await
-    {
-        tracing::warn!(
-            scale_set_id,
-            session_id,
-            code = err.code(),
-            "failed to delete Scale Set session"
-        );
-        first_error.get_or_insert(err);
+    if scale_set_present && let Some(session_id) = owned.session_id.as_deref() {
+        session_delete_attempted = true;
+        if let Err(err) = client.delete_session(scale_set_id, session_id).await {
+            tracing::warn!(
+                scale_set_id,
+                session_id,
+                code = err.code(),
+                "failed to delete Scale Set session"
+            );
+            first_error.get_or_insert(err);
+        }
     }
 
     // 2. Always verify owned ephemeral runner absence (including after job success), removing it
@@ -1389,6 +1785,7 @@ async fn verified_hub_teardown(
 
     // 3. Delete owned Scale Set and verify it reads back absent.
     if scale_set_present {
+        scale_set_delete_attempted = true;
         if let Err(err) = client.delete_scale_set(scale_set_id).await {
             tracing::warn!(
                 scale_set_id,
@@ -1397,14 +1794,16 @@ async fn verified_hub_teardown(
             );
             first_error.get_or_insert(err);
         } else {
-            match client.get_scale_set_by_id(scale_set_id).await {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    first_error.get_or_insert_with(|| {
-                        ScaleSetError::Quarantined(format!(
-                            "Scale Set {scale_set_id} still exists after deletion"
-                        ))
-                    });
+            match lookup_scale_set_for_teardown(
+                client,
+                owned,
+                scale_set_id,
+                ScaleSetLookupStage::PostDelete,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    post_delete_lookup = Some(outcome);
                 }
                 Err(err) => {
                     first_error.get_or_insert(err);
@@ -1415,11 +1814,150 @@ async fn verified_hub_teardown(
 
     match first_error {
         Some(err) => Err(err),
-        None => Ok(()),
+        None => Ok(HubTeardownReport {
+            initial_lookup,
+            session_delete_attempted,
+            scale_set_delete_attempted,
+            post_delete_lookup,
+        }),
     }
 }
 
-async fn verify_and_remove_runner_by_id(
+/// Resolves `GET /_apis/runtime/runnerscalesets/{scale_set_id}` for either the initial ownership
+/// check or post-delete read-back, preserving fail-closed public behavior while allowing pinned
+/// private repository proofs to positively prove absence after HTTP `204 No Content` ONLY via
+/// independent strict `200 OK` complete-scope discovery and exact-name lookup agreement.
+async fn lookup_scale_set_for_teardown(
+    client: &ScaleSetClient,
+    owned: &OwnedResources,
+    scale_set_id: i64,
+    stage: ScaleSetLookupStage,
+) -> Result<ScaleSetLookupOutcome, ScaleSetError> {
+    match client.get_scale_set_by_id(scale_set_id, stage).await? {
+        ScaleSetByIdLookup::NotFound => Ok(ScaleSetLookupOutcome::AbsentNotFound),
+        ScaleSetByIdLookup::NullBody => match owned.scope {
+            ScaleSetScope::PublicOrganization => Ok(ScaleSetLookupOutcome::AbsentNotFound),
+            ScaleSetScope::PrivateRepository => Err(ScaleSetError::UpstreamUnavailable(format!(
+                "{} get runner scale set {scale_set_id} returned null body",
+                stage.as_str()
+            ))),
+        },
+        ScaleSetByIdLookup::Found(ss) => match stage {
+            ScaleSetLookupStage::Initial => {
+                if ss.id != scale_set_id
+                    || ss.name != owned.scale_set_name
+                    || ss.runner_group_id != owned.runner_group_id
+                {
+                    return Err(ScaleSetError::Quarantined(format!(
+                        "initial get runner scale set {scale_set_id} belongs to {:?} (id {}, group {}), expected {:?} (id {scale_set_id}, group {}); refusing to delete foreign resource",
+                        ss.name,
+                        ss.id,
+                        ss.runner_group_id,
+                        owned.scale_set_name,
+                        owned.runner_group_id
+                    )));
+                }
+                Ok(ScaleSetLookupOutcome::PresentOwned)
+            }
+            ScaleSetLookupStage::PostDelete => Err(ScaleSetError::Quarantined(format!(
+                "post-delete get runner scale set {scale_set_id} still exists after deletion (id {}, name {:?}, group {})",
+                ss.id, ss.name, ss.runner_group_id
+            ))),
+        },
+        ScaleSetByIdLookup::NoContent => match owned.scope {
+            ScaleSetScope::PublicOrganization => Err(ScaleSetError::UpstreamUnavailable(format!(
+                "{} get runner scale set {scale_set_id} failed (HTTP 204)",
+                stage.as_str()
+            ))),
+            ScaleSetScope::PrivateRepository => {
+                verify_private_scale_set_absent_after_204(client, owned, scale_set_id, stage).await
+            }
+        },
+    }
+}
+
+/// Positively proves absence of a persisted private-repository Scale Set after `GET by ID`
+/// returned HTTP `204 No Content`.
+///
+/// Requires:
+/// 1. Complete repository scope is establishable (`PrivateRepository`, pinned `runnerGroupId == 1`,
+///    pinned `scale_set_name`).
+/// 2. Strict `200 OK` `ListRunnerScaleSets(runnerGroupId=1)` (group only, no name) with zero
+///    pagination/truncation, consistent counts, valid unique items, and NO entry matching either
+///    persisted `scale_set_id` (including moved/renamed) or `scale_set_name` (including same-name
+///    replacement), and NO out-of-group entry.
+/// 3. Independent strict `200 OK` `GetRunnerScaleSet(runnerGroupId=1, name=<pinned>)` returning
+///    an explicitly empty list (`count == 0`, `value == []`).
+///
+/// Never deletes on a name or `204` and preserves quarantine on any ambiguity or contradiction.
+async fn verify_private_scale_set_absent_after_204(
+    client: &ScaleSetClient,
+    owned: &OwnedResources,
+    scale_set_id: i64,
+    stage: ScaleSetLookupStage,
+) -> Result<ScaleSetLookupOutcome, ScaleSetError> {
+    let stage_label = stage.as_str();
+    if owned.scope != ScaleSetScope::PrivateRepository
+        || owned.runner_group_id != DEFAULT_RUNNER_GROUP_ID
+        || owned.scale_set_name != PRIVATE_PROOF_SCALE_SET_NAME
+    {
+        return Err(ScaleSetError::Quarantined(format!(
+            "{stage_label} get runner scale set {scale_set_id} returned HTTP 204 outside pinned repository scope (group {}); cannot establish complete scope",
+            owned.runner_group_id
+        )));
+    }
+
+    let all_in_group = client
+        .list_scale_sets_strict(owned.runner_group_id)
+        .await
+        .map_err(|err| {
+            ScaleSetError::Quarantined(format!(
+                "{stage_label} get runner scale set {scale_set_id} returned HTTP 204 and authoritative scope listing failed: {err}"
+            ))
+        })?;
+
+    for item in &all_in_group {
+        if item.id == scale_set_id {
+            return Err(ScaleSetError::Quarantined(format!(
+                "{stage_label} get runner scale set {scale_set_id} returned HTTP 204, but authoritative scope listing still contains scale set id {scale_set_id} (name {:?}, group {}); conflicting evidence, refusing to delete or release quarantine",
+                item.name, item.runner_group_id
+            )));
+        }
+        if item.name.eq_ignore_ascii_case(&owned.scale_set_name) {
+            return Err(ScaleSetError::Quarantined(format!(
+                "{stage_label} get runner scale set {scale_set_id} returned HTTP 204, but authoritative scope listing contains foreign same-name scale set id {} for {:?} (group {}); refusing to delete foreign resource or release quarantine",
+                item.id, owned.scale_set_name, item.runner_group_id
+            )));
+        }
+        if item.runner_group_id != owned.runner_group_id {
+            return Err(ScaleSetError::Quarantined(format!(
+                "{stage_label} get runner scale set {scale_set_id} returned HTTP 204 and authoritative scope listing contained out-of-group entry id {} (group {}, expected {}); cannot establish complete scope",
+                item.id, item.runner_group_id, owned.runner_group_id
+            )));
+        }
+    }
+
+    let by_name = client
+        .find_scale_sets_by_name_strict(owned.runner_group_id, &owned.scale_set_name)
+        .await
+        .map_err(|err| {
+            ScaleSetError::Quarantined(format!(
+                "{stage_label} get runner scale set {scale_set_id} returned HTTP 204 and exact-name lookup failed: {err}"
+            ))
+        })?;
+
+    if !by_name.is_empty() {
+        return Err(ScaleSetError::Quarantined(format!(
+            "{stage_label} get runner scale set {scale_set_id} returned HTTP 204, but exact-name lookup for {:?} returned {} scale set(s); conflicting evidence or foreign replacement, refusing to delete or release quarantine",
+            owned.scale_set_name,
+            by_name.len()
+        )));
+    }
+
+    Ok(ScaleSetLookupOutcome::AbsentCrossCheckedAfter204)
+}
+
+pub(super) async fn verify_and_remove_runner_by_id(
     client: &ScaleSetClient,
     scale_set_id: i64,
     runner_id: i64,
@@ -1452,7 +1990,7 @@ async fn verify_and_remove_runner_by_id(
     Ok(())
 }
 
-async fn verify_and_remove_runner_by_name(
+pub(super) async fn verify_and_remove_runner_by_name(
     client: &ScaleSetClient,
     scale_set_id: i64,
     runner_name: &str,

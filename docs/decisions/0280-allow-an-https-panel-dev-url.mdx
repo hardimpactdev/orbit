@@ -1,0 +1,46 @@
+---
+title: "ADR 0280: Allow an HTTPS panel dev.url"
+sidebarTitle: "0280 HTTPS panel dev.url"
+description: "Proposed (being built). A Conn profile's orbit panel row may name its live-edit copy at an HTTPS address without credentials, as well as at an HTTP loopback address with a port. The Gateway does not check that the address belongs to the row's Project; Conn Desktop will."
+---
+
+A panel row with `driver: "orbit"` in a Conn profile's `panels` section may give its live-edit copy (`dev.url`) as an HTTPS address without credentials, such as `https://tasks-status-icons.orbit.test/__orbit/vite/`, as well as an HTTP loopback address with an explicit port. Conn Desktop gives a panel its bridge only at the row's `url` and `dev.url`, so this lets the live-edit copy that runs in a development Instance get the bridge.
+
+## Status
+
+Proposed (being built).
+
+Principle: [Security fits the real threat model](/mission#principles) and [Lean](/mission#principles). The widened rule gives a profile writer no origin it could not already name, and ownership is checked once, by the client that grants the bridge.
+
+## Context
+
+- A live-edit copy of a registered panel runs in an Orbit feature Instance and answers only at that Instance's private HTTPS address under `/__orbit/vite/`.
+- The Gateway refused that address: `dev.url` had to be `http://localhost:<port>`, `http://127.0.0.1:<port>` or `http://[::1]:<port>`. The live-edit copy could not be registered, so it got no bridge.
+- Conn's shared decoder and Conn Desktop already accept an HTTPS `dev.url`.
+
+## Decision
+
+- [`conn:profile:settings:patch`](/api/conn/profile-settings-patch) accepts `dev.url` on an `orbit` panel row when it is either:
+  - an HTTP loopback address (`localhost`, `127.0.0.1` or `[::1]`) with an explicit port from 1 to 65535, as before; or
+  - an absolute HTTPS address with a valid host, an optional port from 1 to 65535, and no credentials, spaces, backslashes or control characters.
+- Everything else stays refused with `422 validation.failed`: non-loopback HTTP, credentials in the address, a malformed host, and an invalid port.
+- `dev.node` and `dev.path` stay required whenever `dev` is present. The rules for `url`, `previewUrl`, `orbitProject`, `tools` and the size limits do not change, so every stored profile still validates.
+
+## Trust boundary
+
+- A profile writer can use `dev.url` to add a second bridged HTTPS origin next to `url`.
+- The same writer can already name any HTTPS origin through `url`, so the widened rule gives no new reach.
+- The Gateway does not check that the `dev.url` address belongs to an Instance of the row's `orbitProject`. Conn Desktop will check that ownership before it gives the bridge, in a later change.
+
+## Consequences
+
+- A live-edit copy in a development Instance can be registered and receives the panel bridge.
+- Until Conn Desktop checks ownership, a `dev.url` may name an HTTPS origin outside the row's Project, as `url` already may.
+- No OpenAPI change: profile settings stay generic objects in `docs/openapi.json`.
+
+## Affects
+
+- **Components:** `crates/ext-conn`, `swamp/proof/conn`, `docs`
+- **Related decisions:** none.
+- **Chart:** `docs/flows/conn/profile.mmd` (not placed on a page yet).
+- **Owning documentation (on completion):** [`conn:profile:settings:patch`](/api/conn/profile-settings-patch) and [Architecture decisions](/decisions).

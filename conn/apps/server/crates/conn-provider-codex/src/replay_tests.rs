@@ -788,6 +788,210 @@ fn a_command_that_ends_after_its_turn_wakes_the_agent_once() {
     assert!(mapper.state_sizes().contains(&("settled", 0)));
 }
 
+/// The events among `outs`, as JSON.
+fn events(outs: &[Out]) -> Vec<Value> {
+    outs.iter()
+        .filter_map(|o| match o {
+            Out::Event(e) => Some(serde_json::to_value(e).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `pendingBackgroundTasks` of each `provider_thread.updated` among `outs`.
+fn rosters(outs: &[Out]) -> Vec<Value> {
+    events(outs)
+        .into_iter()
+        .filter(|e| e["type"] == "provider_thread.updated")
+        .map(|e| e["providerThread"]["pendingBackgroundTasks"].clone())
+        .collect()
+}
+
+/// `conn_background_wait` on Codex: a running command the agent waits on shows on the provider
+/// thread as an awaited command while its turn runs and after it completed. It leaves only
+/// after its end asked for the wake, so the engine queues the wake run first.
+#[test]
+fn an_awaited_command_stays_on_the_roster_until_its_wake_is_requested() {
+    let mut mapper = Mapper::new(FixedEnv::default());
+    turn_with_command(&mut mapper);
+    // By process id (Codex's `session ID`); an id that names nothing does not match.
+    let matched =
+        mapper.await_background_tasks("th", &["9".into(), "nope".into(), "9".into()], true);
+    assert_eq!(matched, ["9"]);
+    let mut outs = Vec::new();
+    mapper.publish_background(&mut outs);
+    let shown = rosters(&outs);
+    assert_eq!(shown.len(), 1, "{outs:?}");
+    let task = &shown[0][0];
+    assert_eq!(shown[0].as_array().unwrap().len(), 1);
+    assert_eq!(task["taskId"], "9");
+    assert_eq!(task["kind"], "command");
+    assert_eq!(task["awaited"], true);
+    assert_eq!(task["nativeItemId"], "c1");
+    assert_eq!(task["command"], "npm test");
+    assert!(mapper.has_awaited_background_work());
+    // Publishing again shows nothing new.
+    let mut again = Vec::new();
+    mapper.publish_background(&mut again);
+    assert!(again.is_empty());
+
+    let outs = feed(
+        &mut mapper,
+        &[
+            json!({"method": "turn/completed", "params": {"threadId": "th",
+            "turn": {"id": "tu", "status": "completed", "completedAt": 3}}}),
+        ],
+    );
+    assert!(
+        rosters(&outs).is_empty(),
+        "the command still runs: {outs:?}"
+    );
+    // The item id names it too, after its turn completed.
+    assert_eq!(
+        mapper.await_background_tasks("th", &["c1".into()], true),
+        ["c1"]
+    );
+
+    let outs = feed(
+        &mut mapper,
+        &[
+            json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "tu",
+            "item": {"type": "commandExecution", "id": "c1", "command": "npm test", "status": "completed",
+                "exitCode": 0, "aggregatedOutput": "ok\n"}}}),
+        ],
+    );
+    let kinds: Vec<Value> = events(&outs).iter().map(|e| e["type"].clone()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "node.updated",
+            "turn_item.updated",
+            "continuation.requested",
+            "provider_thread.updated"
+        ]
+    );
+    assert_eq!(rosters(&outs), [json!([])]);
+    // A command that already ended matches nothing.
+    assert!(
+        mapper
+            .await_background_tasks("th", &["9".into()], true)
+            .is_empty()
+    );
+    assert!(mapper.state_sizes().contains(&("awaited", 0)));
+}
+
+/// An unmarked command is a dev server as often as a wait: it never shows on the roster.
+/// Unmarking and a stopped turn take an awaited command off it, with no wake.
+#[test]
+fn only_a_marked_running_command_is_on_the_roster() {
+    let mut mapper = Mapper::new(FixedEnv::default());
+    turn_with_command(&mut mapper);
+    let outs = feed(
+        &mut mapper,
+        &[
+            json!({"method": "turn/completed", "params": {"threadId": "th",
+            "turn": {"id": "tu", "status": "completed", "completedAt": 3}}}),
+            json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "tu",
+            "item": {"type": "commandExecution", "id": "c1", "command": "npm test", "status": "completed", "exitCode": 0}}}),
+        ],
+    );
+    assert!(rosters(&outs).is_empty(), "{outs:?}");
+    assert_eq!(wakes(&outs).len(), 1);
+
+    let mut mapper = Mapper::new(FixedEnv::default());
+    turn_with_command(&mut mapper);
+    mapper.await_background_tasks("th", &["9".into()], true);
+    let mut outs = Vec::new();
+    mapper.publish_background(&mut outs);
+    assert_eq!(rosters(&outs).len(), 1);
+    assert_eq!(
+        mapper.await_background_tasks("th", &["9".into()], false),
+        ["9"]
+    );
+    let mut outs = Vec::new();
+    mapper.publish_background(&mut outs);
+    assert_eq!(rosters(&outs), [json!([])]);
+
+    let mut mapper = Mapper::new(FixedEnv::default());
+    turn_with_command(&mut mapper);
+    mapper.await_background_tasks("th", &["9".into()], true);
+    let _ = mapper.handle(Inbound::from_value(json!({"method": "turn/started",
+        "params": {"threadId": "th", "turn": {"id": "tu", "status": "inProgress"}}})));
+    let outs = feed(
+        &mut mapper,
+        &[
+            json!({"method": "turn/completed", "params": {"threadId": "th",
+            "turn": {"id": "tu", "status": "interrupted", "completedAt": 3}}}),
+        ],
+    );
+    assert!(wakes(&outs).is_empty());
+    assert_eq!(rosters(&outs), [json!([])]);
+    // Another thread's commands are not this one's.
+    let mut mapper = Mapper::new(FixedEnv::default());
+    turn_with_command(&mut mapper);
+    assert!(
+        mapper
+            .await_background_tasks("other", &["9".into()], true)
+            .is_empty()
+    );
+}
+
+/// Completes root turn `tu{n}` on `th` with command `c{n}` (process `p{n}`) left running.
+fn settle_turn_with_command(mapper: &mut Mapper<FixedEnv>, n: usize) {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
+    let turn = format!("tu{n}");
+    let _ = mapper.turn_start_result("th", &json!({"turn": {"id": turn, "startedAt": null}}));
+    let _ = feed(
+        mapper,
+        &[
+            json!({"method": "item/started", "params": {"threadId": "th", "turnId": turn,
+            "item": {"type": "commandExecution", "id": format!("c{n}"), "command": "npm run dev",
+                "processId": format!("p{n}"), "status": "inProgress"}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "th",
+            "turn": {"id": turn, "status": "completed", "completedAt": 3}}}),
+        ],
+    );
+}
+
+/// More completed turns with running commands than the mapper keeps: the oldest turns without
+/// an awaited command go first, so the awaited command still wakes the agent when it ends.
+#[test]
+fn an_awaited_command_outlives_the_settled_turn_limit() {
+    let mut mapper = Mapper::new(FixedEnv::default());
+    settle_turn_with_command(&mut mapper, 0);
+    assert_eq!(
+        mapper.await_background_tasks("th", &["p0".into()], true),
+        ["p0"]
+    );
+    assert!(mapper.has_awaited_background_work());
+    for n in 1..=20 {
+        settle_turn_with_command(&mut mapper, n);
+    }
+    assert!(mapper.state_sizes().contains(&("settled", 16)));
+    assert!(mapper.has_awaited_background_work());
+    let outs = feed(
+        &mut mapper,
+        &[
+            json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "tu0",
+            "item": {"type": "commandExecution", "id": "c0", "command": "npm test", "status": "completed", "exitCode": 0}}}),
+        ],
+    );
+    assert_eq!(wakes(&outs).len(), 1, "{outs:?}");
+    assert_eq!(rosters(&outs), [json!([])]);
+    assert!(!mapper.has_awaited_background_work());
+    // The oldest unawaited turn went: its command's end shows nothing.
+    let outs = feed(
+        &mut mapper,
+        &[
+            json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "tu1",
+            "item": {"type": "commandExecution", "id": "c1", "command": "npm run dev", "status": "completed", "exitCode": 0}}}),
+        ],
+    );
+    assert!(outs.is_empty(), "{outs:?}");
+}
+
 /// A stopped turn's commands end with it (`terminalizeRunningCommandItems`); no wake.
 #[test]
 fn a_stopped_turns_command_asks_for_no_wake() {
@@ -1664,40 +1868,59 @@ fn async_questions_stay_message_answerable_after_the_native_turn_ends() {
     );
 }
 
+/// A shell missing from the terminal list after its turn ends as cancelled and holds nothing,
+/// even when the agent waits on it: it leaves the roster at once, so no Stop target, mark or
+/// roster entry is left for an end Codex may never report. A late end still wakes the agent.
 #[test]
 fn terminal_inventory_settles_missing_shells_and_keeps_late_results() {
-    let mut mapper = Mapper::new(FixedEnv::default());
-    turn_with_command(&mut mapper);
-    feed(
-        &mut mapper,
-        &[
-            json!({"method":"turn/completed","params":{"threadId":"th","turn":{"id":"tu","status":"completed"}}}),
-        ],
-    );
-    assert!(
-        mapper
-            .reconcile_terminals("tu", &["9".to_owned()].into_iter().collect())
-            .is_empty()
-    );
-    let cancelled = mapper.reconcile_terminals("tu", &Default::default());
-    assert!(
-        json_events(&cancelled)
-            .iter()
-            .any(|e| e["turnItem"]["status"] == "cancelled")
-    );
-    let late = feed(
-        &mut mapper,
-        &[
-            json!({"method":"item/completed","params":{"threadId":"th","turnId":"tu","item":{
-        "type":"commandExecution","id":"c1","command":"npm test","processId":"9","status":"completed","exitCode":0}}}),
-        ],
-    );
-    assert_eq!(wakes(&late).len(), 1);
-    assert!(
-        json_events(&late)
-            .iter()
-            .any(|e| e["turnItem"]["status"] == "completed")
-    );
+    for awaited in [false, true] {
+        let mut mapper = Mapper::new(FixedEnv::default());
+        turn_with_command(&mut mapper);
+        if awaited {
+            assert_eq!(
+                mapper.await_background_tasks("th", &["9".into()], true),
+                ["9"]
+            );
+        }
+        let shown = feed(
+            &mut mapper,
+            &[
+                json!({"method":"turn/completed","params":{"threadId":"th","turn":{"id":"tu","status":"completed"}}}),
+            ],
+        );
+        assert_eq!(rosters(&shown).len(), usize::from(awaited), "{shown:?}");
+        assert!(
+            mapper
+                .reconcile_terminals("tu", &["9".to_owned()].into_iter().collect())
+                .is_empty()
+        );
+        assert_eq!(mapper.has_awaited_background_work(), awaited);
+        let cancelled = mapper.reconcile_terminals("tu", &Default::default());
+        assert!(
+            json_events(&cancelled)
+                .iter()
+                .any(|e| e["turnItem"]["status"] == "cancelled")
+        );
+        let cleared: &[Value] = if awaited { &[json!([])] } else { &[] };
+        assert_eq!(rosters(&cancelled), cleared, "{awaited}");
+        assert!(!mapper.has_awaited_background_work(), "{awaited}");
+        assert!(mapper.idle_targets("th").is_empty(), "{awaited}");
+        assert!(mapper.state_sizes().contains(&("awaited", 0)));
+        let late = feed(
+            &mut mapper,
+            &[
+                json!({"method":"item/completed","params":{"threadId":"th","turnId":"tu","item":{
+            "type":"commandExecution","id":"c1","command":"npm test","processId":"9","status":"completed","exitCode":0}}}),
+            ],
+        );
+        assert_eq!(wakes(&late).len(), 1);
+        assert!(rosters(&late).is_empty());
+        assert!(
+            json_events(&late)
+                .iter()
+                .any(|e| e["turnItem"]["status"] == "completed")
+        );
+    }
 }
 
 #[test]

@@ -3,7 +3,10 @@
 //!
 //! Only the Instance's own node may report it. A notice is safe to repeat and records a wake after Conn revocation.
 
-use orbit_proto::{IdleSleepReply, IdleSleepRequest, PowerNotice, PowerNoticeReply, subject};
+use orbit_proto::{
+    DefaultIdleSleepRequest, DefaultSleepPolicy, IdleSleepReply, IdleSleepRequest, PowerNotice,
+    PowerNoticeReply, subject,
+};
 
 use crate::{
     AppState,
@@ -47,6 +50,11 @@ async fn handle(state: &AppState, request: NodeRequest) -> anyhow::Result<()> {
             .reply
             .json(&idle_eligibility(&request.node, query).await)
             .await
+    } else if let Ok(query) = serde_json::from_slice::<DefaultIdleSleepRequest>(&request.payload) {
+        request
+            .reply
+            .json(&default_idle_eligibility(&request.node, query).await)
+            .await
     } else {
         request
             .reply
@@ -56,11 +64,50 @@ async fn handle(state: &AppState, request: NodeRequest) -> anyhow::Result<()> {
 }
 
 pub async fn idle_eligibility(node: &str, request: IdleSleepRequest) -> IdleSleepReply {
+    check_idle_eligibility(node, request.idle_instance_id, false).await
+}
+
+pub async fn default_idle_eligibility(
+    node: &str,
+    request: DefaultIdleSleepRequest,
+) -> IdleSleepReply {
+    check_idle_eligibility(node, request.idle_default_instance_id, true).await
+}
+
+async fn check_idle_eligibility(
+    node: &str,
+    instance_id: u64,
+    default_only: bool,
+) -> IdleSleepReply {
     use crate::{db, operations::instances};
-    let eligible = async {
-        let Ok(id) = i64::try_from(request.idle_instance_id) else {
-            return Ok(false);
+    let Ok(id) = i64::try_from(instance_id) else {
+        return IdleSleepReply {
+            eligible: false,
+            default_policy: default_only.then_some(DefaultSleepPolicy::Ineligible),
         };
+    };
+    if default_only {
+        if instances::busy(id, &instances::busy_kinds()).await {
+            return IdleSleepReply {
+                eligible: false,
+                default_policy: Some(DefaultSleepPolicy::Busy),
+            };
+        }
+        return match db::instances::default_auto_sleep_policy(id, node).await {
+            Ok(policy) => IdleSleepReply {
+                eligible: policy == DefaultSleepPolicy::Eligible,
+                default_policy: Some(policy),
+            },
+            Err(err) => {
+                tracing::warn!(instance_id, default_only, %err, "read default idle sleep policy");
+                IdleSleepReply {
+                    eligible: false,
+                    default_policy: None,
+                }
+            }
+        };
+    }
+    let eligible = async {
         if instances::busy(id, &instances::busy_kinds()).await {
             return Ok(false);
         }
@@ -69,9 +116,10 @@ pub async fn idle_eligibility(node: &str, request: IdleSleepRequest) -> IdleSlee
     .await;
     IdleSleepReply {
         eligible: eligible.unwrap_or_else(|err| {
-            tracing::warn!(instance_id = request.idle_instance_id, %err, "read idle sleep policy");
+            tracing::warn!(instance_id, default_only, %err, "read idle sleep policy");
             false
         }),
+        default_policy: None,
     }
 }
 
@@ -249,6 +297,194 @@ mod tests {
         assert_eq!(
             idb::get(i).await.unwrap().unwrap().power,
             idb::power::ASLEEP
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn default_idle_eligibility_only_approves_unexempt_active_linux_dev_defaults(
+        app: Application,
+    ) {
+        let _state = state(&app).await;
+        let now = Utc::now();
+        let project = idb::tests::project("shop").await;
+        let default_id = crate::db::schedules::tests::instance(project).await;
+        let host = idb::get(default_id).await.unwrap().unwrap().node;
+        idb::set_status(default_id, idb::status::ACTIVE, now)
+            .await
+            .unwrap();
+
+        // Active authoritative development default is eligible on its own node only.
+        let reply = default_idle_eligibility(
+            &host,
+            DefaultIdleSleepRequest {
+                idle_default_instance_id: default_id.unsigned_abs(),
+            },
+        )
+        .await;
+        assert!(reply.eligible);
+        assert_eq!(reply.default_policy, Some(DefaultSleepPolicy::Eligible));
+
+        let wrong_node = default_idle_eligibility(
+            "other-node",
+            DefaultIdleSleepRequest {
+                idle_default_instance_id: default_id.unsigned_abs(),
+            },
+        )
+        .await;
+        assert!(!wrong_node.eligible);
+        assert_eq!(
+            wrong_node.default_policy,
+            Some(DefaultSleepPolicy::Ineligible)
+        );
+
+        // Explicit never_sleep reports Exempt (not Eligible, Busy, or Ineligible).
+        idb::set_never_sleep(default_id, Some(true), now)
+            .await
+            .unwrap();
+        let exempt = default_idle_eligibility(
+            &host,
+            DefaultIdleSleepRequest {
+                idle_default_instance_id: default_id.unsigned_abs(),
+            },
+        )
+        .await;
+        assert!(!exempt.eligible);
+        assert_eq!(exempt.default_policy, Some(DefaultSleepPolicy::Exempt));
+
+        // Busy default reports Busy (never Exempt) while an Operation holds it.
+        let busy_op = crate::operations::record(
+            &host,
+            crate::operations::instances::DEPLOY,
+            serde_json::json!({"instance_id": default_id}),
+        )
+        .await
+        .unwrap();
+        let busy = default_idle_eligibility(
+            &host,
+            DefaultIdleSleepRequest {
+                idle_default_instance_id: default_id.unsigned_abs(),
+            },
+        )
+        .await;
+        assert!(!busy.eligible);
+        assert_eq!(busy.default_policy, Some(DefaultSleepPolicy::Busy));
+        let mut finished = busy_op;
+        finished.status = crate::db::Status::Succeeded;
+        finished.finished_at = Some(now);
+        crate::db::finish_operation(&finished).await.unwrap();
+
+        idb::set_never_sleep(default_id, None, now).await.unwrap();
+        let cleared = default_idle_eligibility(
+            &host,
+            DefaultIdleSleepRequest {
+                idle_default_instance_id: default_id.unsigned_abs(),
+            },
+        )
+        .await;
+        assert!(cleared.eligible);
+        assert_eq!(cleared.default_policy, Some(DefaultSleepPolicy::Eligible));
+
+        // Feature copy (name != default) is Ineligible (never Exempt) under DefaultIdleSleepRequest,
+        // even though global IdleSleepRequest would allow it.
+        let feature = idb::insert(
+            &idb::NewInstance {
+                project_id: project,
+                node: host.clone(),
+                worker_node: None,
+                name: "feat-work".into(),
+                branch: Some("feat".into()),
+                root: None,
+                domain: None,
+                source_instance_id: Some(default_id),
+                environment: Default::default(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        idb::set_status(feature.id, idb::status::ACTIVE, now)
+            .await
+            .unwrap();
+        assert!(
+            idle_eligibility(
+                &host,
+                IdleSleepRequest {
+                    idle_instance_id: feature.id.unsigned_abs(),
+                },
+            )
+            .await
+            .eligible
+        );
+        let feat_reply = default_idle_eligibility(
+            &host,
+            DefaultIdleSleepRequest {
+                idle_default_instance_id: feature.id.unsigned_abs(),
+            },
+        )
+        .await;
+        assert!(!feat_reply.eligible);
+        assert_eq!(
+            feat_reply.default_policy,
+            Some(DefaultSleepPolicy::Ineligible)
+        );
+
+        // Production Instance is Ineligible (never Exempt) under DefaultIdleSleepRequest.
+        let prod = idb::insert(
+            &idb::NewInstance {
+                project_id: project,
+                node: host.clone(),
+                worker_node: None,
+                name: "production".into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: Some("shop.example".into()),
+                source_instance_id: None,
+                environment: Default::default(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        idb::set_production(
+            prod.id,
+            default_id,
+            "main",
+            "1111111111111111111111111111111111111111",
+            now,
+        )
+        .await
+        .unwrap();
+        idb::set_status(prod.id, idb::status::ACTIVE, now)
+            .await
+            .unwrap();
+        let prod_reply = default_idle_eligibility(
+            &host,
+            DefaultIdleSleepRequest {
+                idle_default_instance_id: prod.id.unsigned_abs(),
+            },
+        )
+        .await;
+        assert!(!prod_reply.eligible);
+        assert_eq!(
+            prod_reply.default_policy,
+            Some(DefaultSleepPolicy::Ineligible)
+        );
+
+        // macOS VM Instance (in instance_vm_templates) is Ineligible (never Exempt).
+        idb::set_vm_template(default_id, "macos-base")
+            .await
+            .unwrap();
+        let vm_reply = default_idle_eligibility(
+            &host,
+            DefaultIdleSleepRequest {
+                idle_default_instance_id: default_id.unsigned_abs(),
+            },
+        )
+        .await;
+        assert!(!vm_reply.eligible);
+        assert_eq!(
+            vm_reply.default_policy,
+            Some(DefaultSleepPolicy::Ineligible)
         );
     }
 }

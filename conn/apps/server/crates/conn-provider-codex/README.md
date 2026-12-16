@@ -273,6 +273,35 @@ ordinary `turn/start`.
   outcome and exit code, with the command as `detail`). `thread/closed` ends a settled turn's
   commands as interrupted, with no wake. A root turn's command rows carry `completionWake:
   "always"`, as T3's; the replay compares it now.
+- **A background command the agent waits on** (`conn_background_wait`, 2026-12-16): Codex
+  has no background roster, so `Session::await_background_tasks` marks the running commands
+  of the thread's root turns, while their turn runs or after it completed. An id names a
+  command by its process id (the `session ID` Codex's tool output shows) or its item id;
+  the answer lists the ids that matched, as Claude's does. An id that names no running
+  command (one that already exited, another thread's, a subagent's) does not match. The
+  marked commands go on the provider thread's `pendingBackgroundTasks` as `{kind: "command",
+  awaited: true}` with a `provider_thread.updated`, so the thread's settled work
+  (`untilDelegatedWorkSettled`) waits for them, as for Claude's. The list goes out through
+  the session's inbox, in order with Codex's frames. A command leaves it in the same batch
+  as its wake, after `continuation.requested`, so the engine queues the wake run before the
+  thread can read settled. A command whose process is missing from the terminal list after
+  its turn ends as cancelled and leaves the list at once, awaited or not, so an end Codex
+  never reports holds nothing. If that end comes later, its wake still runs, and the thread
+  can read settled briefly before it starts. An interrupted or failed turn, `thread/closed`,
+  a Stop and the process's exit take their commands off it.
+  An unmarked command (a dev server) never goes on it, even with `completionWake: "always"`.
+  While an awaited command runs, `has_pending_background_work` is true, so the engine's idle
+  reaper keeps the session open for its end and wake (at most `idle_max_hold`). Past 16 kept
+  turns, the oldest turn without an awaited command is forgotten first; one with an awaited
+  command goes only past 64. Codex agents are told to call `conn_background_wait` with the
+  command's session ID (`conn_orchestration_02`). Proof: unit tests
+  `an_awaited_command_stays_on_the_roster_until_its_wake_is_requested`,
+  `only_a_marked_running_command_is_on_the_roster`,
+  `an_awaited_command_outlives_the_settled_turn_limit`,
+  `terminal_inventory_settles_missing_shells_and_keeps_late_results` and
+  `codex_agents_learn_to_wait_on_their_background_commands`, and through the engine and
+  `/mcp`, `conn-server/tests/codex_background_wait.rs` (with the idle reaper on a 300 ms
+  limit).
 
 The notice text is `conn_provider_support::notification`, shared with Claude. Proof:
 conformance scenarios `subagentWake` and `commandWake` (T3's recordings with the child or the

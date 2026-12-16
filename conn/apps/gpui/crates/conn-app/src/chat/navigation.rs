@@ -8,6 +8,9 @@ use super::{ChatEvent, ChatView, ThreadOutline, TocEntry};
 #[cfg(feature = "automation")]
 use super::{TimelineMetrics, toc};
 
+/// Loaded turns left above the reader when an older page is requested.
+const PREFETCH_TURNS: usize = 2;
+
 /// A virtual list index is only valid for a single layout. Keep the underlying item instead.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReadingPosition {
@@ -257,6 +260,8 @@ impl ChatView {
     }
 
     /// Only actual user scrolling requests pages. Layout, opening and a page arriving don't.
+    /// Older pages are requested while about [`PREFETCH_TURNS`] loaded turns remain above the
+    /// reader, so the next page normally lands before the top is reached.
     pub(super) fn timeline_scrolled(&mut self, cx: &mut Context<'_, Self>) {
         if !self.has_thread || self.draft.is_some() {
             return;
@@ -270,7 +275,10 @@ impl ChatView {
             == Some(false);
         let action = if idle && self.has_newer_history && near_end {
             HistoryAction::Newer
-        } else if idle && self.has_more_history && top <= 2 && !self.list_state.is_following_tail()
+        } else if idle
+            && self.has_more_history
+            && self.cache.turns_above(top) <= PREFETCH_TURNS
+            && !self.list_state.is_following_tail()
         {
             HistoryAction::Older
         } else {
@@ -321,6 +329,49 @@ impl ChatView {
             at_bottom: self.is_at_bottom(),
             toc_open: self.toc_hovered_slot.is_some() || self.toc_pinned_slot.is_some(),
         }
+    }
+
+    /// The list items painted from the top of the viewport down, with their window Y and the
+    /// start of their text, for the automation hook (`{"cmd":"painted"}`).
+    #[cfg(feature = "automation")]
+    pub(crate) fn painted_items(&self) -> serde_json::Value {
+        let top = self.list_state.logical_scroll_top();
+        let items = self.cache.items();
+        let rows = self.cache.rows();
+        let mut painted = Vec::new();
+        for ix in top.item_ix..items.len() {
+            let Some(bounds) = self.list_state.bounds_for_item(ix) else {
+                break;
+            };
+            let item = &items[ix];
+            let first = item.rows().and_then(|range| rows.get(range.start));
+            let text = first.map_or("", |row| match &row.entry {
+                conn_state::TimelineEntry::User { text, .. } => text.as_str(),
+                conn_state::TimelineEntry::Assistant { markdown, .. } => markdown.as_str(),
+                _ => "",
+            });
+            painted.push(serde_json::json!({
+                "ix": ix,
+                "key": item.stable_key(rows),
+                "row": first.map(|row| row.entry.id()),
+                "top": f32::from(bounds.top()),
+                "bottom": f32::from(bounds.bottom()),
+                "text": text.chars().take(80).collect::<String>(),
+            }));
+            if painted.len() >= 40 {
+                break;
+            }
+        }
+        let load_earlier_visible = top.item_ix == 0
+            && matches!(items.first(), Some(VirtualItem::LoadEarlier { .. }))
+            && !painted.is_empty();
+        serde_json::json!({
+            "topItem": top.item_ix,
+            "offsetInItem": f32::from(top.offset_in_item),
+            "loadEarlierVisible": load_earlier_visible,
+            "loadingEarlier": self.loading_earlier,
+            "rows": painted,
+        })
     }
 
     /// The composer's text, for the automation hook.

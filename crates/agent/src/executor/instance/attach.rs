@@ -47,6 +47,10 @@ struct Params {
     application: String,
     environment: Environment,
     access: Access,
+    /// When true on a running development container, clears `boot.autostart=false` so a default exempted by a
+    /// Node service attachment preserves normal startup semantics across host reboots.
+    #[serde(default)]
+    restore_autostart: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,6 +175,9 @@ pub fn connection_environment(
     }
 
     let reached = converge(s, p.instance_id, &project, &name, &p.access)?;
+    if p.restore_autostart && p.flavor.is_none() && container.status == "Running" {
+        let _ = incus::set_boot_autostart(&project, &name, None)?;
+    }
 
     if access_only {
         return Ok(json!({

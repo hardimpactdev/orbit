@@ -1,7 +1,8 @@
-// Typed calls to the Orbit Gateway through Conn's scoped Desktop bridge (`orbit.gateway`): a
-// panel posts `POST <bridge>/api/send` with its bearer, and the desktop forwards the request to
-// `https://gateway.orbit/api/v1/*` without redirects. Only operations in `scope.eligible` can be
-// called; a denied or unknown operation is refused here before any request is made.
+// Typed calls to the Orbit Gateway through Conn's Desktop bridge (`api.send`): a
+// panel posts `POST <bridge>/api/send` with its bearer, and the desktop relays the request to
+// `https://gateway.orbit/api/v1/*` (stripping routing headers for `gateway.orbit`). Only
+// operations in `scope.eligible` can be called; a denied or unknown operation is refused here
+// before any request is made.
 //
 // The bridge's own envelope (`ApiRequest`/`ApiResponse` in conn/crates/conn-api-client) is not in
 // the Gateway document. The two interfaces below name only the fields this module reads or sends.

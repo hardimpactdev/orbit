@@ -45,6 +45,14 @@ const SETTLE_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 /// The longest a stopped thread lingers while its stream is still catching up.
 const SETTLE_LINGER_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// With [`Settings::ready_turns`], the most older server pages one fill pass writes for one
+/// thread. Each page holds at most 75 rows or 1 MiB, so a pass stays bounded even when a few
+/// turns hold hundreds of activities; the next catch-up resumes where it stopped.
+const READY_PAGES_PER_PASS: usize = 12;
+
+/// With [`Settings::ready_turns`], how many threads of one environment fill at once.
+const READY_FILLS_AT_ONCE: usize = 2;
+
 /// Client-side retention and live-subscription limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -56,6 +64,10 @@ pub struct Settings {
     /// included, and applies [`Self::max_background_subscriptions`] to idle threads only. A
     /// thread that stops keeps its stream for [`SETTLE_LINGER`] so its last events land.
     pub cover_active: bool,
+    /// Turns each live thread keeps on the device before it is opened: once its stream caught
+    /// up, older server pages fill the device in bounded chunks until this many turns are
+    /// stored or the thread starts. `None` keeps what the stream's window holds.
+    pub ready_turns: Option<usize>,
 }
 
 impl Default for Settings {
@@ -64,6 +76,7 @@ impl Default for Settings {
             threads_in_memory: Some(3),
             max_background_subscriptions: Some(DEFAULT_MAX_BACKGROUND_SUBSCRIPTIONS),
             cover_active: false,
+            ready_turns: None,
         }
     }
 }
@@ -121,6 +134,19 @@ enum Job {
     },
     /// Resolves after all writes, reads, and shell saves queued before it complete.
     Flush(oneshot::Sender<()>),
+    /// How many turns the device holds, counted up to `want`, after the writes before it.
+    Depth {
+        thread: String,
+        want: usize,
+        reply: oneshot::Sender<Option<db::Depth>>,
+    },
+    /// An older page for beneath the tail, written only while the tail still ends at `older`.
+    Extend {
+        thread: String,
+        older: String,
+        write: ThreadWrite,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 struct Held {
@@ -239,6 +265,10 @@ pub struct Engine {
     next_generation: u64,
     runtime: tokio::runtime::Handle,
     perf: Perf,
+    /// With [`Settings::ready_turns`]: threads with a fill pass running, shared with the pass.
+    filling: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    /// With [`Settings::ready_turns`]: bounds the passes running at once.
+    fill_gate: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 /// Bookkeeping for the `sync.open_current` and `sync.kept_current` lines (`conn_client::perf`).
@@ -329,6 +359,8 @@ impl Engine {
             next_generation: 1,
             runtime: tokio::runtime::Handle::current(),
             perf: Perf::default(),
+            filling: std::sync::Arc::default(),
+            fill_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(READY_FILLS_AT_ONCE)),
         })
     }
 
@@ -535,6 +567,9 @@ impl Engine {
         }
         let synchronized = matches!(item, Item::Synchronized(_));
         let caught_up = synchronized && self.catching_up.remove(thread);
+        if synchronized {
+            self.fill(thread);
+        }
         if synchronized && conn_client::perf::enabled() {
             self.note_synchronized(thread, caught_up);
         }
@@ -600,6 +635,41 @@ impl Engine {
             perf.kept_logged = true;
             conn_client::perf::kept_current(self.subscribed.len());
         }
+    }
+
+    /// With [`Settings::ready_turns`]: once a live thread's stream caught up, writes older
+    /// server pages beneath its device rows until they hold the turns asked for, the thread
+    /// starts, or the pass spent [`READY_PAGES_PER_PASS`]. Pages go to the device only; the
+    /// thread in memory takes them as it pages back. A failed read ends the pass quietly, and
+    /// the next catch-up (a reconnect, a fresh window) tries again, so nothing loops offline.
+    fn fill(&mut self, thread: &str) {
+        let Some(want) = self.settings.ready_turns.filter(|want| *want > 0) else {
+            return;
+        };
+        if !self.subscribed.contains_key(thread)
+            || self.stale.contains(thread)
+            || self.resetting.contains(thread)
+        {
+            return;
+        }
+        {
+            let mut filling = self
+                .filling
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !filling.insert(thread.to_owned()) {
+                return;
+            }
+        }
+        let pass = Fill {
+            thread: thread.to_owned(),
+            want,
+            jobs: self.jobs.clone(),
+            connection: self.connection.clone(),
+            filling: self.filling.clone(),
+            gate: self.fill_gate.clone(),
+        };
+        self.runtime.spawn(pass.run());
     }
 
     /// After a rollback or a gap we cannot bridge, keep the cursor where it
@@ -1552,6 +1622,92 @@ fn history_page(
     Ok((from_json(Value::Object(page))?, controls))
 }
 
+/// One bounded fill pass of [`Engine::fill`], off the engine on its runtime.
+struct Fill {
+    thread: String,
+    want: usize,
+    jobs: mpsc::UnboundedSender<Job>,
+    connection: Connection,
+    filling: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Fill {
+    async fn run(self) {
+        if let Ok(_permit) = self.gate.clone().acquire_owned().await {
+            let started = std::time::Instant::now();
+            let (pages, turns) = self.pages().await;
+            if pages > 0 {
+                conn_client::perf_log!(
+                    "sync.ready thread={} pages={pages} turns={turns} +{:.1}ms",
+                    self.thread,
+                    conn_client::perf::ms_since(started)
+                );
+            }
+        }
+        self.filling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.thread);
+    }
+
+    /// Returns the pages written and the turns the device then held, as far as measured.
+    async fn pages(&self) -> (usize, usize) {
+        let mut written = 0;
+        let mut turns = 0;
+        let mut last: Option<String> = None;
+        for _ in 0..READY_PAGES_PER_PASS {
+            let (reply, rx) = oneshot::channel();
+            let job = Job::Depth {
+                thread: self.thread.clone(),
+                want: self.want,
+                reply,
+            };
+            if self.jobs.send(job).is_err() {
+                break;
+            }
+            let Some(depth) = rx.await.ok().flatten() else {
+                break;
+            };
+            turns = depth.turns;
+            // An empty tail has no place to attach a page, and a cursor that did not move
+            // means the last page could not attach: stop rather than fetch it again.
+            let Some(older) = depth
+                .older
+                .filter(|older| depth.turns < self.want && last.as_ref() != Some(older))
+                .filter(|_| depth.floor.is_some())
+            else {
+                break;
+            };
+            last = Some(older.clone());
+            let Ok(page) = self
+                .connection
+                .fetch_thread_history_page(&self.thread, &older)
+                .await
+            else {
+                break;
+            };
+            let Some(write) = page_write(&self.thread, &page, depth.floor) else {
+                break;
+            };
+            let (reply, rx) = oneshot::channel();
+            let job = Job::Extend {
+                thread: self.thread.clone(),
+                older,
+                write,
+                reply,
+            };
+            if self.jobs.send(job).is_err() {
+                break;
+            }
+            if rx.await.unwrap_or(false) {
+                written += 1;
+            }
+        }
+        (written, turns)
+    }
+}
+
 fn held_from(id: &str, window: Window) -> Held {
     let source = if window.timeline.is_empty() {
         "server"
@@ -1600,6 +1756,7 @@ async fn run(
     let mut batch: HashMap<String, ThreadWrite> = HashMap::new();
     let mut reads: Reads = vec![];
     let mut flushes: Flushes = vec![];
+    let mut fills: Fills = vec![];
     // Threads whose rows a failed write lost: their cursor stays until a fresh window, so a
     // later write cannot move it past the lost change.
     let mut frozen: HashSet<String> = HashSet::new();
@@ -1610,6 +1767,7 @@ async fn run(
     loop {
         if batch.is_empty()
             && reads.is_empty()
+            && fills.is_empty()
             && flushes.is_empty()
             && shell.is_none()
             && !vacuum_due
@@ -1618,7 +1776,14 @@ async fn run(
                 return;
             }
             match jobs.recv().await {
-                Some(job) => take(job, &mut batch, &mut reads, &mut shell, &mut flushes),
+                Some(job) => take(
+                    job,
+                    &mut batch,
+                    &mut reads,
+                    &mut shell,
+                    &mut flushes,
+                    &mut fills,
+                ),
                 None => return,
             }
         }
@@ -1627,10 +1792,18 @@ async fn run(
         let due = tokio::time::Instant::now() + WRITE_WINDOW;
         loop {
             while let Ok(job) = jobs.try_recv() {
-                take(job, &mut batch, &mut reads, &mut shell, &mut flushes);
+                take(
+                    job,
+                    &mut batch,
+                    &mut reads,
+                    &mut shell,
+                    &mut flushes,
+                    &mut fills,
+                );
             }
             if closed
                 || !reads.is_empty()
+                || !fills.is_empty()
                 || !flushes.is_empty()
                 || shell.is_some()
                 || batch.is_empty()
@@ -1638,7 +1811,14 @@ async fn run(
                 break;
             }
             match tokio::time::timeout_at(due, jobs.recv()).await {
-                Ok(Some(job)) => take(job, &mut batch, &mut reads, &mut shell, &mut flushes),
+                Ok(Some(job)) => take(
+                    job,
+                    &mut batch,
+                    &mut reads,
+                    &mut shell,
+                    &mut flushes,
+                    &mut fills,
+                ),
                 Ok(None) => {
                     closed = true;
                     break;
@@ -1686,6 +1866,36 @@ async fn run(
                 }
             }
         }
+        // Fill passes measure and extend after the writes before them, between reads.
+        for fill in fills.drain(..) {
+            match fill {
+                FillJob::Depth {
+                    thread,
+                    want,
+                    reply,
+                } => {
+                    let depth = if frozen.contains(&thread) {
+                        None
+                    } else {
+                        db::depth(&pool, &env, &thread, want).await.ok().flatten()
+                    };
+                    let _ = reply.send(depth);
+                }
+                FillJob::Extend {
+                    thread,
+                    older,
+                    write,
+                    reply,
+                } => {
+                    let written = !frozen.contains(&thread)
+                        && db::extend(&pool, &env, &thread, &older, write)
+                            .await
+                            .inspect_err(|e| eprintln!("conn-cache: fill failed: {e}"))
+                            .unwrap_or(false);
+                    let _ = reply.send(written);
+                }
+            }
+        }
         // Serve reads before shell saves so multi-MB shell JSON never blocks thread opens, but
         // only for a few turns in a row, so reads that keep coming cannot starve the rest.
         if !reads.is_empty() {
@@ -1704,7 +1914,14 @@ async fn run(
         // Flushes taken from here on may follow jobs this turn has not done yet.
         let answerable = flushes.len();
         while let Ok(job) = jobs.try_recv() {
-            take(job, &mut batch, &mut reads, &mut shell, &mut flushes);
+            take(
+                job,
+                &mut batch,
+                &mut reads,
+                &mut shell,
+                &mut flushes,
+                &mut fills,
+            );
         }
         if !reads.is_empty() && read_turns < MAX_READ_TURNS {
             continue;
@@ -1736,6 +1953,22 @@ async fn run(
 
 type Reads = Vec<(String, Read, oneshot::Sender<Option<Window>>)>;
 type Flushes = Vec<oneshot::Sender<()>>;
+type Fills = Vec<FillJob>;
+
+/// A [`Job::Depth`] or [`Job::Extend`] waiting for the database task.
+enum FillJob {
+    Depth {
+        thread: String,
+        want: usize,
+        reply: oneshot::Sender<Option<db::Depth>>,
+    },
+    Extend {
+        thread: String,
+        older: String,
+        write: ThreadWrite,
+        reply: oneshot::Sender<bool>,
+    },
+}
 
 fn take(
     job: Job,
@@ -1743,6 +1976,7 @@ fn take(
     reads: &mut Reads,
     shell: &mut Option<Box<ShellState>>,
     flushes: &mut Flushes,
+    fills: &mut Fills,
 ) {
     match job {
         Job::Write(thread, write) => match batch.get_mut(&thread) {
@@ -1758,6 +1992,26 @@ fn take(
         } => reads.push((thread, read, reply)),
         Job::Shell(list) => *shell = Some(list),
         Job::Flush(reply) => flushes.push(reply),
+        Job::Depth {
+            thread,
+            want,
+            reply,
+        } => fills.push(FillJob::Depth {
+            thread,
+            want,
+            reply,
+        }),
+        Job::Extend {
+            thread,
+            older,
+            write,
+            reply,
+        } => fills.push(FillJob::Extend {
+            thread,
+            older,
+            write,
+            reply,
+        }),
     }
 }
 
@@ -3066,6 +3320,7 @@ mod tests {
                 threads_in_memory: Some(0),
                 max_background_subscriptions: Some(2),
                 cover_active: false,
+                ready_turns: None,
             },
         )
         .await;
@@ -3177,6 +3432,7 @@ mod tests {
             threads_in_memory: Some(0),
             max_background_subscriptions: Some(cap),
             cover_active: true,
+            ready_turns: None,
         }
     }
 

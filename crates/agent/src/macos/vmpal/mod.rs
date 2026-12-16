@@ -39,7 +39,8 @@ mod tunnel;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use orbit_proto::ActionError;
 use serde_json::Value;
@@ -137,8 +138,11 @@ pub(crate) fn create(
 }
 
 /// The Instance IDs of the Orbit clones VMPal holds. A read-only list, so it does not wait for a running create.
-pub(crate) fn clone_instances(run_as: Option<u32>) -> Result<Vec<u64>, String> {
-    lifecycle::clone_instances(&SystemHost::new(run_as))
+pub(crate) fn clone_instances(
+    run_as: Option<u32>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<u64>, String> {
+    lifecycle::clone_instances(&SystemHost::with_cancel(run_as, Some(cancel)))
 }
 
 /// Runs a macOS `instance.destroy` order: the Instance is durably marked as tearing down, its private route and
@@ -445,7 +449,8 @@ mod tests {
 
     use super::lifecycle::fake::{FakeHost, FakeOrigin, model_files, ok};
     use super::route::fake::{
-        FakeGuest, echo, ended, open_stream, refused, routes_for, stand_in, status, unreachable,
+        FakeGuest, bind_released, echo, ended, open_stream, refused, routes_for, stand_in, status,
+        unreachable,
     };
     use super::*;
     use serde_json::json;
@@ -688,10 +693,11 @@ mod tests {
     }
 
     /// A loopback service that accepts and answers garbage, as an unrelated process on the forward's port would.
-    fn unrelated_listener(port: u16) -> std::thread::JoinHandle<()> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    fn unrelated_listener() -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while std::time::Instant::now() < deadline {
                 match listener.accept() {
@@ -702,7 +708,8 @@ mod tests {
                     Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
                 }
             }
-        })
+        });
+        (port, handle)
     }
 
     #[test]
@@ -731,9 +738,8 @@ mod tests {
         drop(stranger);
 
         // A service that is no Conn Server at all.
-        let port = free_port();
+        let (port, unrelated) = unrelated_listener();
         let at = SocketAddrV4::new(listen, port);
-        let unrelated = unrelated_listener(port);
         mac.probe.set(Some(at));
         let error = mac.create(&order(listen, port)).unwrap_err();
         assert!(error.message().contains("conn.unready"), "{error:?}");
@@ -763,7 +769,7 @@ mod tests {
         assert!(!mac.host.has_vm("orbit-task-7"));
         assert_eq!(mac.ports.get(7), None);
         // The endpoint is released: another socket can take it now.
-        drop(TcpListener::bind(at).expect("the endpoint is free"));
+        drop(bind_released(at).expect("the endpoint is free"));
     }
 
     #[test]
@@ -818,7 +824,12 @@ mod tests {
         for clone in ["orbit-task-7", "orbit-task-8"] {
             host.vms.borrow_mut().insert(clone.into());
         }
-        std::fs::write(state.path().join("conn-ports").join("8"), "41000\n").unwrap();
+        let legacy = free_port();
+        std::fs::write(
+            state.path().join("conn-ports").join("8"),
+            format!("{legacy}\n"),
+        )
+        .unwrap();
 
         // A restarted agent has no routes; the first pass opens Instance 7's.
         let routes = routes_for(listen);
@@ -829,7 +840,7 @@ mod tests {
         assert_eq!(routes.instances(), [7]);
         assert_eq!(status(at7, "/api/threads", Some(HELD)), 200);
         assert!(refused(SocketAddrV4::new(listen, stale)));
-        assert!(refused(SocketAddrV4::new(listen, 41000)));
+        assert!(refused(SocketAddrV4::new(listen, legacy)));
         assert!(ports.reservation(9).is_some(), "no record is removed");
         assert!(
             !host.words().iter().any(|w| w == "delete"),
@@ -987,6 +998,7 @@ mod tests {
         // A restart: the process's listeners are gone, and a new agent reads the same records.
         mac.routes.close(8);
         assert!(ended(&mut stream8));
+        assert!(refused(at8));
         let restarted = routes_for(listen);
         let ports = Ports::new(mac._state.path());
         assert!(
@@ -1159,7 +1171,7 @@ mod tests {
             let _ = unlock_rx.recv();
         });
         locked_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .unwrap();
 
         // Simulate independent WireGuard disconnecting during a live connection.

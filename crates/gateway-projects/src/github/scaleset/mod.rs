@@ -17,6 +17,7 @@
 pub mod auth;
 pub mod client;
 pub mod correlate;
+pub mod macos;
 pub mod orchestrator;
 
 use std::fmt;
@@ -26,7 +27,16 @@ use reqwest::Url;
 use zeroize::Zeroizing;
 
 pub use correlate::{ApprovedJob, QueueJobIdentity, VerifiedJob};
-pub use orchestrator::{ProofConfig, ProofOutcome, resume_interrupted_proof, run_proof};
+pub use macos::{
+    MacosApprovedJob, MacosAssignmentConfig, MacosAssignmentOutcome, MacosScaleSetHub,
+    reconcile_quarantined_macos_on_startup, reconcile_quarantined_macos_state,
+    resume_interrupted_macos_assignment, run_macos_assignment,
+};
+pub use orchestrator::{
+    CleanupTarget, HubTeardownReport, ProofCleanupOutcome, ProofConfig, ProofOutcome,
+    ScaleSetLookupOutcome, resume_interrupted_proof, run_proof, run_proof_cleanup,
+    validate_cleanup_target,
+};
 
 /// Execution scope of a bounded single-job Scale Set proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +229,10 @@ pub enum ScaleSetError {
     /// The proof entered quarantine because an outcome or cleanup verification was ambiguous or
     /// failed; single-proof admission stays blocked across restarts.
     Quarantined(String),
+    /// The selected Operation is not eligible for guarded pre-JIT private proof cleanup.
+    CleanupIneligible(String),
+    /// The selected eligible private proof was already verified clean.
+    AlreadyCleaned(String),
     /// The Operation was cancelled by the caller.
     Cancelled,
 }
@@ -239,6 +253,8 @@ impl ScaleSetError {
             Self::JobNotSucceeded(_) => "scaleset.job_not_succeeded",
             Self::UpstreamUnavailable(_) => "scaleset.upstream_unavailable",
             Self::Quarantined(_) => "scaleset.quarantined",
+            Self::CleanupIneligible(_) => "scaleset.cleanup_ineligible",
+            Self::AlreadyCleaned(_) => "scaleset.already_cleaned",
             Self::Cancelled => orbit_proto::rpc::CANCELLED,
         }
     }
@@ -262,7 +278,9 @@ impl fmt::Display for ScaleSetError {
             | Self::CompletionUnverified(msg)
             | Self::JobNotSucceeded(msg)
             | Self::UpstreamUnavailable(msg)
-            | Self::Quarantined(msg) => f.write_str(msg),
+            | Self::Quarantined(msg)
+            | Self::CleanupIneligible(msg)
+            | Self::AlreadyCleaned(msg) => f.write_str(msg),
             Self::WaitTimeout => {
                 f.write_str("timed out waiting for the approved synthetic job on the Scale Set")
             }

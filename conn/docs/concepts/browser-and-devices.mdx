@@ -49,6 +49,7 @@ Conn supports three extensibility paths for side panels:
    - `panel_list_tools` — inspects panel IDs, backing Orbit projects, active/default routes, and live JSON tool schemas without stealing focus.
    - `panel_call_tool` — focuses the panel and executes one of its declared tools live.
    - `panel_set_route` — switches an external add-on panel's URL to an Orbit feature instance (`https://feat-ui.orbit-panel.test`) or resets to its canonical default (`url: null`), syncing `previewUrl` back to the Orbit profile.
+   - **Bridge capability (`api.send`):** Panels that declare `api.send` in their registration (profile row or local/bundled manifest) relay web requests to any URL via `POST /api/send` on their loopback bridge whenever loaded at an origin named by that registration — for profile rows, only the origins of `url` and `dev.url` (routing elsewhere with `panel_set_route` gives that page no bridge; put a new preview origin in `dev.url` to grant it the bridge) (decision 2026-12-16; the former scoped `orbit.gateway` capability is removed). Panels holding any bridge capability run no agent scripts, and `conn.*` / `mcp.*` capabilities stay restricted to bundled panels.
 3. **Out-of-process declarative native panels (`crates/conn-panel-proto`):** A lightweight line-delimited JSON stdio protocol (`v1`) allowing external tools to render native GPUI panels without embedding a web view.
 
 ## Next steps

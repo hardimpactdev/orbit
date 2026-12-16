@@ -1,0 +1,115 @@
+# Guarded cleanup-only reconciliation for a terminal failed, quarantined private Sabre pre-JIT
+# GitHub Actions Scale Set proof (`POST /api/v1/ci/scaleset/proof/cleanup`,
+# Operation `ci.scaleset_proof_cleanup`).
+command: ci:scaleset:proof:cleanup
+chart: ci/scaleset-proof-cleanup
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refuses-invalid-input-unknown-fields-and-missing-app
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/ci/scaleset/proof/cleanup rejects missing or malformed operation_id and nil UUID with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/proof/cleanup rejects extra target, override, or secret fields with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/proof/cleanup returns 409 github.app_missing when no GitHub App is configured"
+    summary: Validate strict UUID-only request schema, unknown/secret field rejection, and missing GitHub App 409 with zero Operations or external GitHub calls.
+    act:
+      - api:
+          method: POST
+          path: ci/scaleset/proof/cleanup
+          body: {}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof/cleanup
+          body:
+            operation_id: "00000000-0000-0000-0000-000000000000"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof/cleanup
+          body:
+            operation_id: "1d8998a2-e691-4fe1-9aa9-b55af651ac21"
+            force: true
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof/cleanup
+          body:
+            operation_id: "1d8998a2-e691-4fe1-9aa9-b55af651ac21"
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof/cleanup
+          body:
+            operation_id: "1d8998a2-e691-4fe1-9aa9-b55af651ac21"
+            token: should-be-rejected
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof/cleanup
+          body:
+            operation_id: "1d8998a2-e691-4fe1-9aa9-b55af651ac21"
+          expect:
+            status: 409
+            code: github.app_missing
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: refuses-cleanup-without-gateway-grant
+    batch: no-grant
+    exclusive: true
+    covers:
+      - "POST /api/v1/ci/scaleset/proof/cleanup from a peer without Gateway authority returns 403 node_access.required with no Operation"
+    summary: An ungranted WireGuard peer (app-prod in no-grant) cannot invoke guarded Scale Set proof cleanup and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: ci/scaleset/proof/cleanup
+          as: app-prod
+          body:
+            operation_id: "1d8998a2-e691-4fe1-9aa9-b55af651ac21"
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: guarded-pre-jit-private-cleanup-and-204-cross-check-synthetic
+    batch: enrolled-nodes
+    exclusive: true
+    pending: >-
+      Synthetic guarded cleanup proof requires an isolated loopback synthetic GitHub and Actions
+      Service fixture (ORBIT_GITHUB_API_URL, never production or api.github.com), configured
+      synthetic GitHub App 5011494 credentials, and seeded terminal failed quarantined
+      ci.scaleset_proof records; never touch production or live GitHub in automatic Swamp runs.
+      Full offline synthetic coverage runs in crates/gateway/src/api/scaleset_tests.rs.
+    covers:
+      - "POST /api/v1/ci/scaleset/proof/cleanup validates stored App ID 5011494, failed original Operation, all private Sabre pins, persisted owner/session/set identity, zero JIT or order intent, and technician_cleanup_verified=1, returning 404/409 on missing, ineligible, or already-cleaned proofs"
+      - "POST /api/v1/ci/scaleset/proof/cleanup authenticates via repo-limited recovery auth with fresh live private visibility check, removes ONLY verified exact owned persisted session/set if present, never dispatches/creates/replays or alters the original failed Operation, and conditionally releases quarantine only on positively proven absence"
+      - "On by-ID HTTP 204 (initial or post-delete), pinned private repository teardown requires independent strict 200 ListRunnerScaleSets and exact-name GetRunnerScaleSet agreement, preserving quarantine on same-name replacement, moved/renamed ID, foreign/mismatched group or ID, contradictory counts, malformed empty lists, pagination/truncation, timeout, or DB drift"
+    summary: Prove guarded pre-JIT private Sabre cleanup, strict HTTP 204 cross-check, duplicate/idempotency handling, and fail-closed quarantine preservation against an isolated synthetic fixture.
+    act: []
+    expect: []

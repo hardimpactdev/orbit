@@ -92,6 +92,9 @@ pub enum SessionMsg {
     },
     /// The app-server exited; open turns end.
     Exited(String),
+    /// Marks of awaited background commands changed: publish the roster in order with the
+    /// frames ([`crate::mapper::Mapper::publish_background`]).
+    PublishBackground,
     /// The answer to a child thread's metadata read (`Value::Null` when none came).
     ChildMetadata {
         thread: String,

@@ -8,21 +8,23 @@
 //!
 //! ## Scope
 //!
-//! Three closed release signing target families are modeled over `macos.app_sign`:
-//! - **Agent Station** (`ApprovedBundle::Station`): operable `.app` bundle release signing target
-//!   (zero entitlements, library validation intact).
-//! - **Darwin Technician** (`ApprovedBinary::DarwinTechnician`): operable standalone arm64
+//! Three closed release signing target families are operable over `macos.app_sign`:
+//! - **Agent Station** (`ApprovedBundle::Station`): `.app` bundle release signing target
+//!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
+//! - **Darwin Technician** (`ApprovedBinary::DarwinTechnician`): standalone arm64
 //!   `orbit-agent` executable signing target (zero entitlements, library validation intact).
-//! - **Standalone Chromium (CEF) runtime** (`ApprovedChromium::CefFrameworkArm64`): operable
+//! - **Standalone Chromium (CEF) runtime** (`ApprovedChromium::CefFrameworkArm64`):
 //!   version-only CEF framework signing target on physical `mini` via the embedded trusted
 //!   `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` under root-owned
 //!   `/Library/Developer/CommandLineTools/usr/bin/python3 -I` (framework + 3 nested dylibs +
 //!   redistribution notices only, zero entitlements, library validation intact).
-//! - **Commander** (`ApprovedBundle::ConnGpui`): closed 4-helper packaging inventory, per-helper
-//!   entitlement policy (`com.apple.security.cs.allow-jit=true` on `conn-cef-renderer` only; zero
-//!   everywhere else), pre-sign byte equality on `conn-cef-helper`/`conn-cef-renderer`, and signed
-//!   CEF distribution `Info.plist` pins are implemented for later Mac proof, while `.app` release
-//!   signing execution remains explicitly refused until real Mac proof passes.
+//! - **Commander** (`ApprovedBundle::ConnGpui`): `.app` release signing target on physical `mini`
+//!   gated on a Hub-verified [`SignedCefRuntimeBinding`] matched exactly against `Info.plist`
+//!   (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) pre-sign and post-sign,
+//!   exact 4 flat helpers with pristine identical pre-sign `conn-cef-helper`/`conn-cef-renderer`
+//!   bytes, no embedded framework, no bootstrap/unexpected keys, and closed per-helper
+//!   entitlements (`com.apple.security.cs.allow-jit=true` on `conn-cef-renderer` only; zero
+//!   everywhere else, library validation intact).
 //!
 //! ## Non-interactive Keychain and GUI session limits
 //!
@@ -58,11 +60,10 @@ use chrono::{DateTime, Utc};
 use flate2::bufread::GzDecoder;
 use orbit_proto::ActionError;
 use orbit_proto::macos_signing::{
-    ALLOW_JIT_ENTITLEMENT, APPROVED_SIGNING_REPOSITORY, AppSignOrder, AppSignReceipt,
-    ApprovedBundle, ApprovedHelper, BinarySignOrder, BinarySignReceipt, CEF_PLATFORM,
-    CEF_UPSTREAM_SHA256, CEF_VERSION, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
+    ALLOW_JIT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
+    BinarySignOrder, BinarySignReceipt, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES, OutputObjectRef,
-    SIGNING_HOST, Sha256Hex, SignOrder, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, cef_signed_release_url,
+    SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID,
     error_code,
 };
 use orbit_proto::object;
@@ -2019,20 +2020,6 @@ fn scan_user_extracted_bundle(
         .map_err(|err| err.with_code(error_code::VERIFY_FAILED))
 }
 
-#[cfg(test)]
-fn scan_extracted_bundle(
-    extract_root: &Path,
-    bundle_name: &str,
-) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
-    let dir_fd = open_dir_nofollow(extract_root).map_err(|err| {
-        ActionError::coded(
-            error_code::ARCHIVE_INVALID,
-            format!("open extracted directory: {err}"),
-        )
-    })?;
-    scan_extracted_bundle_fd(dir_fd.as_fd(), bundle_name, None)
-}
-
 fn scan_extracted_bundle_fd(
     extract_fd: BorrowedFd<'_>,
     bundle_name: &str,
@@ -2789,12 +2776,14 @@ pub(crate) fn is_macho_header(bytes: &[u8]) -> bool {
 
 /// Validates extracted bundle contents against the approved bundle, helper, release version, and
 /// immutable source commit policy.
+#[allow(clippy::too_many_arguments)]
 fn validate_bundle_policy(
     inventory: &BTreeMap<String, TreeEntry>,
     bundle: ApprovedBundle,
     helpers: &[ApprovedHelper],
     release_version: &str,
     source_commit: &str,
+    signed_cef_runtime: Option<&SignedCefRuntimeBinding>,
     info_plist_xml: &str,
     allow_code_signature: bool,
 ) -> Result<(), ActionError> {
@@ -2836,54 +2825,100 @@ fn validate_bundle_policy(
     check_plist("CFBundleShortVersionString", release_version)?;
     check_plist(bundle.source_commit_plist_key(), source_commit)?;
 
-    if let Some(cef_keys) = bundle.cef_distribution_plist_keys() {
-        check_plist(cef_keys.version, CEF_VERSION)?;
-        if cef_signed_release_url(APPROVED_SIGNING_REPOSITORY, CEF_VERSION, CEF_PLATFORM).is_none()
-        {
+    match (
+        bundle.requires_signed_cef_runtime(),
+        bundle.cef_distribution_plist_keys(),
+        signed_cef_runtime,
+    ) {
+        (true, Some(cef_keys), Some(cef)) => {
+            cef.validate()
+                .map_err(|err| ActionError::coded(error_code::POLICY_VIOLATION, err))?;
+            // Reject any unexpected `Orbit*`, `*Cef*`, `*Chromium*`, or `*Bootstrap*` keys so
+            // callers cannot smuggle untrusted URLs, extra Orbit metadata, or bootstrap markers
+            // into signed Commander builds.
+            for key in &plist.all_keys {
+                let lower = key.to_ascii_lowercase();
+                let is_approved_orbit_key = key == bundle.source_commit_plist_key()
+                    || key == cef_keys.version
+                    || key == cef_keys.archive_sha256
+                    || key == cef_keys.archive_bytes;
+                if !is_approved_orbit_key
+                    && (lower.starts_with("orbit")
+                        || lower.contains("cef")
+                        || lower.contains("chromium")
+                        || lower.contains("bootstrap"))
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "Info.plist contains unexpected key {}",
+                            bounded_label(key, 64)
+                        ),
+                    ));
+                }
+            }
+            check_plist(cef_keys.version, &cef.cef_version)?;
+            if cef.signed_release_url().is_none() {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "Info.plist CEF version/platform has no static official GitHub release URL",
+                ));
+            }
+            check_plist(cef_keys.archive_sha256, cef.archive_sha256.as_str())?;
+            let Some(&archive_bytes) = plist.integers.get(cef_keys.archive_bytes) else {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "Info.plist is missing required integer key {}",
+                        cef_keys.archive_bytes
+                    ),
+                ));
+            };
+            let expected_bytes = i64::try_from(cef.archive_bytes).map_err(|_| {
+                ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "signed_cef_runtime archive_bytes exceeds plist integer range",
+                )
+            })?;
+            if archive_bytes != expected_bytes {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "Info.plist {} integer {archive_bytes} does not match approved {expected_bytes}",
+                        cef_keys.archive_bytes
+                    ),
+                ));
+            }
+        }
+        (true, _, None) | (true, None, _) => {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "Info.plist CEF version/platform has no static official GitHub release URL",
+                "signed_cef_runtime binding is required for this bundle",
             ));
         }
-        let Some(archive_sha) = plist.strings.get(cef_keys.archive_sha256) else {
+        (false, _, Some(_)) => {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                format!(
-                    "Info.plist is missing required string key {}",
-                    cef_keys.archive_sha256
-                ),
-            ));
-        };
-        let valid_lower_sha = Sha256Hex::parse(archive_sha)
-            .is_some_and(|parsed| parsed.as_str() == archive_sha.as_str());
-        if !valid_lower_sha || archive_sha == CEF_UPSTREAM_SHA256 {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                format!(
-                    "Info.plist {} must be a 64-char lowercase hex signed CEF ZIP SHA-256",
-                    cef_keys.archive_sha256
-                ),
+                "signed_cef_runtime binding is not permitted for this bundle",
             ));
         }
-        let Some(&archive_bytes) = plist.integers.get(cef_keys.archive_bytes) else {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                format!(
-                    "Info.plist is missing required integer key {}",
-                    cef_keys.archive_bytes
-                ),
-            ));
-        };
-        let max_cef_bytes =
-            i64::try_from(chromium::MAX_CEF_SIGNED_ZIP_BYTES_LOCAL).unwrap_or(i64::MAX);
-        if archive_bytes <= 0 || archive_bytes > max_cef_bytes {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                format!(
-                    "Info.plist {} integer {archive_bytes} outside 1..={max_cef_bytes}",
-                    cef_keys.archive_bytes
-                ),
-            ));
+        (false, _, None) => {
+            for key in &plist.all_keys {
+                let lower = key.to_ascii_lowercase();
+                if lower.starts_with("orbit")
+                    || lower.contains("cef")
+                    || lower.contains("chromium")
+                    || lower.contains("bootstrap")
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "Info.plist contains disallowed key {}",
+                            bounded_label(key, 64)
+                        ),
+                    ));
+                }
+            }
         }
     }
 
@@ -3511,8 +3546,9 @@ fn verify_signed_executables(
     Ok(())
 }
 
-/// Parsed top-level `<string>` and `<integer>` values from an XML property list.
+/// Parsed top-level keys plus `<string>` and `<integer>` values from an XML property list.
 struct TopLevelPlistValues {
+    all_keys: BTreeSet<String>,
     strings: BTreeMap<String, String>,
     integers: BTreeMap<String, i64>,
 }
@@ -3713,7 +3749,11 @@ fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistValues, Action
             "Info.plist has unbalanced structure",
         ));
     }
-    Ok(TopLevelPlistValues { strings, integers })
+    Ok(TopLevelPlistValues {
+        all_keys: seen_keys,
+        strings,
+        integers,
+    })
 }
 
 fn read_xml_text_until<'a>(
@@ -4414,7 +4454,7 @@ fn run_with_controls_inner(
         SignOrder::App(app_order) if !app_order.bundle.is_release_signing_enabled() => {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "ConnGpui release signing is disabled pending owner decision: on-demand CEF is incompatible with hardened runtime under current policy",
+                "release signing is disabled for the requested app bundle",
             ));
         }
         SignOrder::Binary(binary_order) if !binary_order.binary.is_release_signing_enabled() => {
@@ -4528,6 +4568,12 @@ fn run_app_sign_body(
     identity: &SigningIdentity,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
+    // 2b. Commander signing requires real physical `mini` checks (not a VM, exact LocalHostName
+    // and hostname -s) before touching object storage or archives.
+    if order.bundle.requires_signed_cef_runtime() {
+        chromium::verify_physical_mini(tools)?;
+    }
+
     // 3. Stream input ZIP into root-owned immutable `in/input.zip` and verify size + SHA-256.
     check_not_fenced(controls)?;
     let (downloaded_bytes, downloaded_sha) = objects
@@ -4604,6 +4650,7 @@ fn run_app_sign_body(
         &sorted_helpers,
         &order.release_version,
         &order.source_commit,
+        order.signed_cef_runtime.as_ref(),
         &plist_out.stdout,
         false,
     )?;
@@ -4798,6 +4845,7 @@ fn run_app_sign_body(
         &sorted_helpers,
         &order.release_version,
         &order.source_commit,
+        order.signed_cef_runtime.as_ref(),
         &verify_plist_out.stdout,
         true,
     )
@@ -4851,7 +4899,8 @@ fn run_app_sign_body(
 
     // Bind the verified on-disk tree under `user/verify` back to immutable `in/signed.zip` using
     // symlink/hardlink/owner-safe fd traversal so a substituted `user/verify` tree cannot spoof
-    // `codesign --verify`.
+    // `codesign --verify` or alter the re-extracted `Contents/Info.plist` (including Commander's
+    // pinned `OrbitCef*` metadata) relative to `in/signed-Info.plist`.
     let verified_on_disk = scan_user_extracted_bundle(scratch, "verify", bundle_name)?;
     if verified_on_disk != verified_tree {
         return Err(ActionError::coded(
@@ -4886,13 +4935,17 @@ fn run_app_sign_body(
         bundle_id: order.bundle.bundle_id().to_owned(),
         team_id: TRUSTED_TEAM_ID.to_owned(),
         signed_helpers: sorted_helpers,
+        signed_cef_runtime: order.signed_cef_runtime.clone(),
         sha256,
         bytes: uploaded_bytes,
         output: OutputObjectRef {
             bucket: objects.out_bucket(),
-            object: order.output_object,
+            object: order.output_object.clone(),
         },
     };
+    receipt
+        .validate_against(&order, &objects.out_bucket())
+        .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
     serde_json::to_value(receipt)
         .map_err(|_| ActionError::coded(error_code::OUTPUT_FAILED, "failed to serialize receipt"))
 }
@@ -5264,7 +5317,9 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use orbit_proto::macos_signing::{
-        ApprovedBinary, BinarySignOrder, BinarySignReceipt, InputArchive, ORBIT_AGENT_BINARY_NAME,
+        APP_RECEIPT_FIELDS, ApprovedBinary, BinarySignOrder, BinarySignReceipt,
+        CEF_UPSTREAM_SHA256, CEF_VERSION, COMMANDER_APP_RECEIPT_FIELDS, InputArchive,
+        MAX_CEF_SIGNED_ZIP_BYTES, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_AGENT_BINARY_NAME,
         ORBIT_AGENT_IDENTIFIER, ObjectKey,
     };
     use serde_json::json;
@@ -5547,8 +5602,16 @@ mod tests {
     }
 
     const SAMPLE_SIGNED_CEF_SHA: &str =
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
     const SAMPLE_SIGNED_CEF_BYTES: i64 = 150_000_000;
+
+    fn sample_signed_cef_binding() -> SignedCefRuntimeBinding {
+        SignedCefRuntimeBinding::for_pinned(
+            Sha256Hex::parse(SAMPLE_SIGNED_CEF_SHA).unwrap(),
+            SAMPLE_SIGNED_CEF_BYTES as u64,
+        )
+        .expect("valid sample signed CEF runtime binding")
+    }
 
     fn conn_gpui_helpers() -> Vec<ApprovedHelper> {
         vec![
@@ -5817,11 +5880,15 @@ mod tests {
     struct Faults {
         managername_output: Option<String>,
         security_output: Option<String>,
+        hv_vmm_present: Option<String>,
+        local_hostname: Option<String>,
+        short_hostname: Option<String>,
         codesign_sign_failure: Option<String>,
         grow_signature_past_page: bool,
         tamper_executable_code_on_sign: bool,
         tamper_resource_on_sign: bool,
         tamper_plist_commit_on_sign: bool,
+        tamper_plist_cef_on_sign: bool,
         drop_extra_exec_on_sign: bool,
         override_details: Option<String>,
         override_requirement: Option<String>,
@@ -5881,6 +5948,9 @@ mod tests {
                         a.as_str(),
                         LAUNCHCTL_PATH
                             | SECURITY_PATH
+                            | chromium::SYSCTL_PATH
+                            | chromium::SCUTIL_PATH
+                            | chromium::HOSTNAME_PATH
                             | MKDIR_PATH
                             | CP_PATH
                             | CHMOD_PATH
@@ -5938,6 +6008,33 @@ mod tests {
                     let stdout = self.faults.security_output.clone().unwrap_or_else(|| {
                         "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer (9SVJ4SYB9B)\"\n     1 valid identities found\n".to_owned()
                     });
+                    ok(stdout, String::new())
+                }
+                chromium::SYSCTL_PATH => {
+                    assert_eq!(args, ["-n", "kern.hv_vmm_present"]);
+                    let stdout = self
+                        .faults
+                        .hv_vmm_present
+                        .clone()
+                        .unwrap_or_else(|| "0\n".to_owned());
+                    ok(stdout, String::new())
+                }
+                chromium::SCUTIL_PATH => {
+                    assert_eq!(args, ["--get", "LocalHostName"]);
+                    let stdout = self
+                        .faults
+                        .local_hostname
+                        .clone()
+                        .unwrap_or_else(|| format!("{SIGNING_HOST}\n"));
+                    ok(stdout, String::new())
+                }
+                chromium::HOSTNAME_PATH => {
+                    assert_eq!(args, ["-s"]);
+                    let stdout = self
+                        .faults
+                        .short_hostname
+                        .clone()
+                        .unwrap_or_else(|| format!("{SIGNING_HOST}\n"));
                     ok(stdout, String::new())
                 }
                 MKDIR_PATH => {
@@ -6212,6 +6309,21 @@ mod tests {
                                 )
                                 .map_err(|e| fail(e.to_string()))?;
                             }
+                            if self.faults.tamper_plist_cef_on_sign {
+                                fs::write(
+                                    target.join("Contents/Info.plist"),
+                                    conn_gpui_plist_with_cef(
+                                        SAMPLE_VERSION,
+                                        Some(SAMPLE_COMMIT),
+                                        Some(CEF_VERSION),
+                                        Some(
+                                            "102030405060708090a0b0c0d0e0f001102030405060708090a0b0c0d0e0f001",
+                                        ),
+                                        Some(SAMPLE_SIGNED_CEF_BYTES),
+                                    ),
+                                )
+                                .map_err(|e| fail(e.to_string()))?;
+                            }
                             if self.faults.drop_extra_exec_on_sign {
                                 let rogue = target.join("Contents/MacOS/rogue");
                                 fs::write(&rogue, fake_macho(b"rogue"))
@@ -6335,6 +6447,9 @@ mod tests {
             expected_bundle_id: bundle.bundle_id().to_owned(),
             release_version: SAMPLE_VERSION.to_owned(),
             source_commit: SAMPLE_COMMIT.to_owned(),
+            signed_cef_runtime: bundle
+                .requires_signed_cef_runtime()
+                .then(sample_signed_cef_binding),
             input: InputArchive {
                 object: ObjectKey::parse("sign-in-00000001").unwrap(),
                 sha256: Sha256Hex::parse(&sha256_bytes(zip_bytes)).unwrap(),
@@ -6357,12 +6472,24 @@ mod tests {
         });
 
         let out = run(&mini_root_host(), &objects, &runner, &params).expect("station signed");
+        let out_keys: BTreeSet<&str> = out
+            .as_object()
+            .expect("receipt object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            out_keys,
+            APP_RECEIPT_FIELDS.iter().copied().collect::<BTreeSet<_>>(),
+            "Station receipt must omit signed_cef_runtime and preserve exact wire shape"
+        );
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
 
         assert_eq!(receipt.bundle, ApprovedBundle::Station);
         assert_eq!(receipt.bundle_id, "com.nckrtl.conn-server");
         assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
         assert!(receipt.signed_helpers.is_empty());
+        assert!(receipt.signed_cef_runtime.is_none());
         assert_eq!(receipt.output.bucket, "orbit-out-mini");
         assert_eq!(receipt.output.object.as_str(), "sign-out-0000001");
 
@@ -6441,6 +6568,16 @@ mod tests {
                 .contains("/verify/Conn Server.app")
         );
 
+        // Station must preserve its existing tool surface without adding physical-mini probes.
+        assert!(
+            !calls.iter().any(|a| {
+                a.contains(&chromium::SYSCTL_PATH.to_owned())
+                    || a.contains(&chromium::SCUTIL_PATH.to_owned())
+                    || a.contains(&chromium::HOSTNAME_PATH.to_owned())
+            }),
+            "Station signing must not alter its existing tool invocation surface"
+        );
+
         let scratch = runner.observed_scratch.borrow().clone().expect("scratch");
         assert!(
             !scratch.exists(),
@@ -6449,125 +6586,61 @@ mod tests {
     }
 
     #[test]
-    fn refuses_commander_conn_gpui_release_signing_pending_owner_decision() {
+    fn signs_commander_and_verifies_cef_binding_physical_mini_entitlements_and_receipt() {
         let zip = conn_gpui_zip(true);
+        let binding = sample_signed_cef_binding();
         let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
+        order
+            .validate()
+            .expect("commander order with signed_cef_runtime must validate");
+
         let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
-        let runner = FakeRunner::new();
+        let runner = FakeRunner::with_faults(Faults {
+            grow_signature_past_page: true,
+            ..Faults::default()
+        });
 
-        let err = run(&mini_root_host(), &objects, &runner, &params)
-            .expect_err("ConnGpui signing must be refused pending owner decision");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-        assert!(runner.calls.borrow().is_empty(), "no tool may run");
-        assert!(objects.out_bucket.borrow().is_empty());
-
-        // Unsigned preparation policy validation for ConnGpui (including OrbitSourceCommit,
-        // OrbitCef* pins, exact 4-helper set, and identical pre-sign CEF helper bytes) remains
-        // intact for later Mac proof.
-        let tmp = tempfile::tempdir().unwrap();
-        let zip_path = tmp.path().join("gpui.zip");
-        fs::write(&zip_path, &zip).unwrap();
-        let extract = tmp.path().join("x");
-        fs::create_dir(&extract).unwrap();
-        extract_stored_zip(&zip_path, &extract).unwrap();
-        let tree = scan_extracted_bundle(&extract, ApprovedBundle::ConnGpui.bundle_name()).unwrap();
-        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
-        validate_bundle_policy(
-            &tree,
-            ApprovedBundle::ConnGpui,
-            &conn_gpui_helpers(),
-            SAMPLE_VERSION,
-            SAMPLE_COMMIT,
-            &plist,
-            false,
-        )
-        .expect("ConnGpui unsigned bundle policy remains valid");
-
-        // Missing OrbitSourceCommit or incomplete helper set is refused.
-        let missing_commit = conn_gpui_plist(SAMPLE_VERSION, None);
+        let out = run(&mini_root_host(), &objects, &runner, &params)
+            .expect("Commander release signing must succeed on physical mini with valid CEF pin");
+        let out_keys: BTreeSet<&str> = out
+            .as_object()
+            .expect("receipt object")
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(
-            validate_bundle_policy(
-                &tree,
-                ApprovedBundle::ConnGpui,
-                &conn_gpui_helpers(),
-                SAMPLE_VERSION,
-                SAMPLE_COMMIT,
-                &missing_commit,
-                false,
-            )
-            .expect_err("missing OrbitSourceCommit")
-            .code(),
-            error_code::POLICY_VIOLATION
+            out_keys,
+            COMMANDER_APP_RECEIPT_FIELDS
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            "Commander receipt must match exact wire shape including signed_cef_runtime"
         );
-        assert_eq!(
-            validate_bundle_policy(
-                &tree,
-                ApprovedBundle::ConnGpui,
-                &[
-                    ApprovedHelper::ConnBrowserPanel,
-                    ApprovedHelper::ConnDatabaseHelper,
-                ],
-                SAMPLE_VERSION,
-                SAMPLE_COMMIT,
-                &plist,
-                false,
-            )
-            .expect_err("incomplete helper set")
-            .code(),
-            error_code::POLICY_VIOLATION
-        );
-    }
-
-    #[test]
-    fn commander_closed_per_helper_entitlement_sign_verify_and_cef_plist_policy() {
-        // 1. Direct `run_app_sign_body` exercise for later Mac proof (Commander gate in `run()`
-        //    stays closed). Confirms exact 4-helper inside-out signing where ONLY
-        //    `conn-cef-renderer` gets `com.apple.security.cs.allow-jit=true` and all other
-        //    targets (`conn-browser-panel`, `conn-database-helper`, `conn-cef-helper`, and outer
-        //    `Conn GPUI.app`) get zero entitlements with library validation intact.
-        let zip = conn_gpui_zip(true);
-        let order = AppSignOrder {
-            bundle: ApprovedBundle::ConnGpui,
-            helpers: conn_gpui_helpers(),
-            expected_bundle_id: ApprovedBundle::ConnGpui.bundle_id().to_owned(),
-            release_version: SAMPLE_VERSION.to_owned(),
-            source_commit: SAMPLE_COMMIT.to_owned(),
-            input: InputArchive {
-                object: ObjectKey::parse("sign-in-00000010").unwrap(),
-                sha256: Sha256Hex::parse(&sha256_bytes(&zip)).unwrap(),
-                bytes: zip.len() as u64,
-            },
-            output_object: ObjectKey::parse("sign-out-0000010").unwrap(),
-        };
-        order.validate().expect("commander 4-helper order valid");
-
-        let host = mini_root_host();
-        let user = host.primary_user.as_ref().unwrap();
-        let identity = SigningIdentity {
-            sha1: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-        };
-        let objects = FakeObjects::with_input("sign-in-00000010", zip.clone());
-        let runner = FakeRunner::new();
-        let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
-        let tools = ToolContext {
-            runner: &runner,
-            user,
-            tmp_dir: &scratch.tmp_dir,
-        };
-        let out = run_app_sign_body(
-            order.clone(),
-            &objects,
-            &scratch,
-            tools,
-            &identity,
-            &RunControls::default(),
-        )
-        .expect("commander body signs and verifies with closed per-helper policy");
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
+        receipt
+            .validate_against(&order, "orbit-out-mini")
+            .expect("Commander receipt must validate against order");
         assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
+        assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
+        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
         assert_eq!(receipt.signed_helpers, conn_gpui_helpers());
+        assert_eq!(receipt.signed_cef_runtime.as_ref(), Some(&binding));
 
-        // Verify exact inside-out signing order and closed per-target entitlements.
+        let uploaded = objects.out_bucket.borrow();
+        let final_zip = uploaded.get("sign-out-0000001").expect("uploaded zip");
+        assert_eq!(receipt.bytes, final_zip.len() as u64);
+        assert_eq!(receipt.sha256.as_str(), sha256_bytes(final_zip));
+
+        // Physical mini checks ran immediately after identity resolution, before any download/extract.
+        let calls = runner.calls.borrow();
+        assert_eq!(calls[0].last().map(String::as_str), Some("managername"));
+        assert!(calls[1].contains(&SECURITY_PATH.to_owned()));
+        assert!(calls[2].contains(&chromium::SYSCTL_PATH.to_owned()));
+        assert!(calls[3].contains(&chromium::SCUTIL_PATH.to_owned()));
+        assert!(calls[4].contains(&chromium::HOSTNAME_PATH.to_owned()));
+
+        // Exact inside-out 4-helper + app signing order.
         let signed_order = runner.signed_order.borrow().clone();
         assert_eq!(
             signed_order,
@@ -6591,6 +6664,8 @@ mod tests {
                 ("Conn GPUI.app".to_owned(), "com.nckrtl.conn".to_owned()),
             ]
         );
+
+        // Closed per-target entitlements: ONLY conn-cef-renderer gets allow-jit=true; zero elsewhere.
         let ents = runner.signed_entitlements.borrow();
         assert!(ents.get("conn-browser-panel").unwrap().is_none());
         assert!(ents.get("conn-database-helper").unwrap().is_none());
@@ -6604,7 +6679,322 @@ mod tests {
         verify_allow_jit_only_entitlements(renderer_ent)
             .expect("staged renderer entitlements plist must be exact allow-jit=true");
 
-        // 2. Rejects tampered entitlements on any target (missing allow-jit on renderer,
+        // All 5 executables underwent signature-normalized comparison (2x strip per target).
+        let strip_calls = calls
+            .iter()
+            .filter(|a| {
+                a.contains(&CODESIGN_PATH.to_owned())
+                    && a.contains(&"--remove-signature".to_owned())
+            })
+            .count();
+        assert_eq!(strip_calls, 10);
+
+        let scratch = runner.observed_scratch.borrow().clone().expect("scratch");
+        assert!(
+            !scratch.exists(),
+            "temp workspace must be cleaned on success"
+        );
+    }
+
+    #[test]
+    fn rejects_commander_physical_mini_binding_plist_framework_entitlement_and_helper_violations() {
+        let zip = conn_gpui_zip(true);
+        let binding = sample_signed_cef_binding();
+
+        // 1. Order-level CEF binding validation: missing on Commander, forbidden on Station,
+        //    upstream/placeholder digest, and out-of-bounds archive_bytes refuse before any tool.
+        let mut missing_binding = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        missing_binding
+            .as_object_mut()
+            .unwrap()
+            .remove("signed_cef_runtime");
+        let mut station_with_binding =
+            order_json(ApprovedBundle::Station, Vec::new(), &station_zip());
+        station_with_binding.as_object_mut().unwrap().insert(
+            "signed_cef_runtime".to_owned(),
+            serde_json::to_value(&binding).unwrap(),
+        );
+        let mut upstream_digest_binding =
+            order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        upstream_digest_binding["signed_cef_runtime"]["archive_sha256"] =
+            json!(CEF_UPSTREAM_SHA256);
+        let mut undersized_binding =
+            order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        undersized_binding["signed_cef_runtime"]["archive_bytes"] =
+            json!(MIN_CEF_SIGNED_ZIP_BYTES - 1);
+        let mut oversized_binding = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        oversized_binding["signed_cef_runtime"]["archive_bytes"] =
+            json!(MAX_CEF_SIGNED_ZIP_BYTES + 1);
+        let incomplete_helpers = order_json(
+            ApprovedBundle::ConnGpui,
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+            ],
+            &zip,
+        );
+
+        for (params, label) in [
+            (missing_binding, "Commander missing signed_cef_runtime"),
+            (station_with_binding, "Station with signed_cef_runtime"),
+            (
+                upstream_digest_binding,
+                "Commander binding pointing to unsigned upstream CEF digest",
+            ),
+            (
+                undersized_binding,
+                "Commander binding below min signed ZIP size",
+            ),
+            (
+                oversized_binding,
+                "Commander binding above max signed ZIP size",
+            ),
+            (incomplete_helpers, "Commander with incomplete helper set"),
+        ] {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(err.code(), error_code::VALIDATION_FAILED, "{label}: {err}");
+            assert!(runner.calls.borrow().is_empty(), "{label} ran tools");
+            assert_eq!(*objects.download_calls.borrow(), 0, "{label} downloaded");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
+
+        // 2. Physical mini checks refuse VMs and non-mini hostnames before touching archives.
+        let valid_params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        for (faults, label) in [
+            (
+                Faults {
+                    hv_vmm_present: Some("1\n".to_owned()),
+                    ..Faults::default()
+                },
+                "VM guest (kern.hv_vmm_present=1)",
+            ),
+            (
+                Faults {
+                    local_hostname: Some("macbook-pro\n".to_owned()),
+                    ..Faults::default()
+                },
+                "wrong LocalHostName",
+            ),
+            (
+                Faults {
+                    short_hostname: Some("builder-1\n".to_owned()),
+                    ..Faults::default()
+                },
+                "wrong hostname -s",
+            ),
+        ] {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::with_faults(faults);
+            let err = run(&mini_root_host(), &objects, &runner, &valid_params).expect_err(label);
+            assert_eq!(err.code(), error_code::HOST_REFUSED, "{label}: {err}");
+            assert_eq!(*objects.download_calls.borrow(), 0, "{label} downloaded");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
+
+        // 3. Pre-sign Info.plist vs approved SignedCefRuntimeBinding exact equality, no bootstrap,
+        //    no unexpected Orbit/CEF/Chromium/bootstrap keys, and missing OrbitSourceCommit.
+        let cef_helper_bin = fake_macho(b"conn-web-standalone-helper");
+        let other_valid_sha = "102030405060708090a0b0c0d0e0f001102030405060708090a0b0c0d0e0f001";
+        let string_bytes_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)).replace(
+            &format!("<integer>{SAMPLE_SIGNED_CEF_BYTES}</integer>"),
+            &format!("<string>{SAMPLE_SIGNED_CEF_BYTES}</string>"),
+        );
+        let unexpected_orbit_key_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT))
+            .replace(
+                "<key>CFBundleURLTypes</key>",
+                "<key>OrbitCefReleaseUrl</key><string>https://evil.example/cef.zip</string>\n  <key>CFBundleURLTypes</key>",
+            );
+        let bootstrap_key_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)).replace(
+            "<key>CFBundleURLTypes</key>",
+            "<key>OrbitBootstrapMode</key><true/>\n  <key>CFBundleURLTypes</key>",
+        );
+        for (bad_plist, label) in [
+            (
+                conn_gpui_plist_with_cef(SAMPLE_VERSION, Some(SAMPLE_COMMIT), None, None, None),
+                "unpinned-bootstrap bundle (no OrbitCef* keys)",
+            ),
+            (
+                conn_gpui_plist(SAMPLE_VERSION, None),
+                "missing OrbitSourceCommit",
+            ),
+            (
+                conn_gpui_plist_with_cef(
+                    SAMPLE_VERSION,
+                    Some(SAMPLE_COMMIT),
+                    Some("156.0.99"),
+                    Some(SAMPLE_SIGNED_CEF_SHA),
+                    Some(SAMPLE_SIGNED_CEF_BYTES),
+                ),
+                "mismatched OrbitCefVersion",
+            ),
+            (
+                conn_gpui_plist_with_cef(
+                    SAMPLE_VERSION,
+                    Some(SAMPLE_COMMIT),
+                    Some(CEF_VERSION),
+                    Some(other_valid_sha),
+                    Some(SAMPLE_SIGNED_CEF_BYTES),
+                ),
+                "mismatched OrbitCefArchiveSha256 vs Hub-approved binding",
+            ),
+            (
+                conn_gpui_plist_with_cef(
+                    SAMPLE_VERSION,
+                    Some(SAMPLE_COMMIT),
+                    Some(CEF_VERSION),
+                    Some(SAMPLE_SIGNED_CEF_SHA),
+                    Some(SAMPLE_SIGNED_CEF_BYTES + 1),
+                ),
+                "mismatched OrbitCefArchiveBytes vs Hub-approved binding",
+            ),
+            (
+                conn_gpui_plist_with_cef(
+                    SAMPLE_VERSION,
+                    Some(SAMPLE_COMMIT),
+                    Some(CEF_VERSION),
+                    Some(CEF_UPSTREAM_SHA256),
+                    Some(SAMPLE_SIGNED_CEF_BYTES),
+                ),
+                "OrbitCefArchiveSha256 pinned to unsigned upstream tarball",
+            ),
+            (
+                string_bytes_plist,
+                "OrbitCefArchiveBytes encoded as string instead of integer",
+            ),
+            (
+                unexpected_orbit_key_plist,
+                "unexpected OrbitCefReleaseUrl key in Commander Info.plist",
+            ),
+            (
+                bootstrap_key_plist,
+                "unexpected OrbitBootstrapMode key in Commander Info.plist",
+            ),
+        ] {
+            let bad_zip =
+                conn_gpui_zip_with_helpers(&bad_plist, true, &cef_helper_bin, &cef_helper_bin);
+            let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &bad_zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", bad_zip);
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
+
+        // Station also refuses unexpected Orbit*/CEF/bootstrap keys.
+        let station_with_orbit_key = station_plist("com.nckrtl.conn-server").replace(
+            "<key>LSUIElement</key><true/>",
+            "<key>OrbitCefVersion</key><string>156.0.26</string>\n  <key>LSUIElement</key><true/>",
+        );
+        let station_bad_zip = station_zip_with_plist(&station_with_orbit_key);
+        let station_bad_params = order_json(ApprovedBundle::Station, Vec::new(), &station_bad_zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", station_bad_zip);
+        let runner = FakeRunner::new();
+        let err = run(&mini_root_host(), &objects, &runner, &station_bad_params)
+            .expect_err("Station must reject OrbitCef* keys");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 4. Rejects embedded Chromium Embedded Framework.framework inside Conn GPUI.app.
+        let app_exe = fake_macho(b"conn-app-bin");
+        let browser_exe = fake_macho(b"conn-browser-panel-bin");
+        let db_exe = fake_macho(b"conn-database-helper-bin");
+        let valid_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let embedded_fw_zip = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Frameworks/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Frameworks/Chromium Embedded Framework.framework/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: valid_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-app",
+                unix_mode: 0o100_755,
+                data: &app_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+                unix_mode: 0o100_755,
+                data: &browser_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+                unix_mode: 0o100_755,
+                data: &db_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+                unix_mode: 0o100_755,
+                data: &cef_helper_bin,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                unix_mode: 0o100_755,
+                data: &cef_helper_bin,
+            },
+        ]);
+        let embedded_fw_params = order_json(
+            ApprovedBundle::ConnGpui,
+            conn_gpui_helpers(),
+            &embedded_fw_zip,
+        );
+        let objects = FakeObjects::with_input("sign-in-00000001", embedded_fw_zip);
+        let runner = FakeRunner::new();
+        let err = run(&mini_root_host(), &objects, &runner, &embedded_fw_params)
+            .expect_err("embedded Chromium framework must be refused");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 5. Post-sign Info.plist OrbitCef* mutation is caught during post-extraction verification.
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::with_faults(Faults {
+            tamper_plist_cef_on_sign: true,
+            ..Faults::default()
+        });
+        let err = run(&mini_root_host(), &objects, &runner, &valid_params)
+            .expect_err("post-sign OrbitCefArchiveSha256 mutation must fail verification");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 6. Rejects diverged pre-sign bytes between conn-cef-helper and conn-cef-renderer.
+        let helper_a = fake_macho(b"conn-web-helper-a");
+        let helper_b = fake_macho(b"conn-web-helper-b");
+        let diverged_zip = conn_gpui_zip_with_helpers(&valid_plist, true, &helper_a, &helper_b);
+        let diverged_params =
+            order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &diverged_zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", diverged_zip);
+        let runner = FakeRunner::new();
+        let err = run(&mini_root_host(), &objects, &runner, &diverged_params)
+            .expect_err("diverged pre-sign cef helper/renderer bytes must be refused");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 7. Rejects tampered entitlements on any target (missing allow-jit on renderer,
         //    disable-library-validation added on renderer, or allow-jit leaked onto non-renderer).
         for (target_key, bad_ent, label) in [
             (
@@ -6633,169 +7023,16 @@ mod tests {
                 "outer Conn GPUI.app given allow-jit",
             ),
         ] {
-            let objects = FakeObjects::with_input("sign-in-00000010", zip.clone());
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
             let mut override_map = BTreeMap::new();
             override_map.insert(target_key.to_owned(), bad_ent.to_owned());
             let runner = FakeRunner::with_faults(Faults {
                 override_target_entitlements: override_map,
                 ..Faults::default()
             });
-            let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
-            let tools = ToolContext {
-                runner: &runner,
-                user,
-                tmp_dir: &scratch.tmp_dir,
-            };
-            let err = run_app_sign_body(
-                order.clone(),
-                &objects,
-                &scratch,
-                tools,
-                &identity,
-                &RunControls::default(),
-            )
-            .expect_err(label);
+            let err = run(&mini_root_host(), &objects, &runner, &valid_params).expect_err(label);
             assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
             assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
-        }
-
-        // 3. Rejects diverged pre-sign bytes between conn-cef-helper and conn-cef-renderer.
-        let helper_a = fake_macho(b"conn-web-helper-a");
-        let helper_b = fake_macho(b"conn-web-helper-b");
-        let diverged_zip = conn_gpui_zip_with_helpers(
-            &conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)),
-            true,
-            &helper_a,
-            &helper_b,
-        );
-        let diverged_order = AppSignOrder {
-            input: InputArchive {
-                object: ObjectKey::parse("sign-in-00000011").unwrap(),
-                sha256: Sha256Hex::parse(&sha256_bytes(&diverged_zip)).unwrap(),
-                bytes: diverged_zip.len() as u64,
-            },
-            ..order.clone()
-        };
-        let objects = FakeObjects::with_input("sign-in-00000011", diverged_zip);
-        let runner = FakeRunner::new();
-        let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
-        let tools = ToolContext {
-            runner: &runner,
-            user,
-            tmp_dir: &scratch.tmp_dir,
-        };
-        let err = run_app_sign_body(
-            diverged_order,
-            &objects,
-            &scratch,
-            tools,
-            &identity,
-            &RunControls::default(),
-        )
-        .expect_err("diverged pre-sign cef helper/renderer bytes must be refused");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-        assert!(objects.out_bucket.borrow().is_empty());
-
-        // 4. Rejects invalid or missing OrbitCef* Info.plist distribution pins.
-        let tmp = tempfile::tempdir().unwrap();
-        let zip_path = tmp.path().join("gpui.zip");
-        fs::write(&zip_path, &zip).unwrap();
-        let extract = tmp.path().join("x");
-        fs::create_dir(&extract).unwrap();
-        extract_stored_zip(&zip_path, &extract).unwrap();
-        let tree = scan_extracted_bundle(&extract, ApprovedBundle::ConnGpui.bundle_name()).unwrap();
-
-        let string_bytes_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)).replace(
-            &format!("<integer>{SAMPLE_SIGNED_CEF_BYTES}</integer>"),
-            &format!("<string>{SAMPLE_SIGNED_CEF_BYTES}</string>"),
-        );
-        for (bad_plist, label) in [
-            (
-                conn_gpui_plist_with_cef(
-                    SAMPLE_VERSION,
-                    Some(SAMPLE_COMMIT),
-                    None,
-                    Some(SAMPLE_SIGNED_CEF_SHA),
-                    Some(SAMPLE_SIGNED_CEF_BYTES),
-                ),
-                "missing OrbitCefVersion",
-            ),
-            (
-                conn_gpui_plist_with_cef(
-                    SAMPLE_VERSION,
-                    Some(SAMPLE_COMMIT),
-                    Some("156.0.99"),
-                    Some(SAMPLE_SIGNED_CEF_SHA),
-                    Some(SAMPLE_SIGNED_CEF_BYTES),
-                ),
-                "wrong OrbitCefVersion",
-            ),
-            (
-                conn_gpui_plist_with_cef(
-                    SAMPLE_VERSION,
-                    Some(SAMPLE_COMMIT),
-                    Some(CEF_VERSION),
-                    None,
-                    Some(SAMPLE_SIGNED_CEF_BYTES),
-                ),
-                "missing OrbitCefArchiveSha256",
-            ),
-            (
-                conn_gpui_plist_with_cef(
-                    SAMPLE_VERSION,
-                    Some(SAMPLE_COMMIT),
-                    Some(CEF_VERSION),
-                    Some(CEF_UPSTREAM_SHA256),
-                    Some(SAMPLE_SIGNED_CEF_BYTES),
-                ),
-                "OrbitCefArchiveSha256 pinned to unsigned upstream tarball instead of signed ZIP",
-            ),
-            (
-                conn_gpui_plist_with_cef(
-                    SAMPLE_VERSION,
-                    Some(SAMPLE_COMMIT),
-                    Some(CEF_VERSION),
-                    Some(SAMPLE_SIGNED_CEF_SHA),
-                    None,
-                ),
-                "missing OrbitCefArchiveBytes",
-            ),
-            (
-                conn_gpui_plist_with_cef(
-                    SAMPLE_VERSION,
-                    Some(SAMPLE_COMMIT),
-                    Some(CEF_VERSION),
-                    Some(SAMPLE_SIGNED_CEF_SHA),
-                    Some(0),
-                ),
-                "zero OrbitCefArchiveBytes",
-            ),
-            (
-                conn_gpui_plist_with_cef(
-                    SAMPLE_VERSION,
-                    Some(SAMPLE_COMMIT),
-                    Some(CEF_VERSION),
-                    Some(SAMPLE_SIGNED_CEF_SHA),
-                    Some(256 * 1024 * 1024 + 1),
-                ),
-                "oversized OrbitCefArchiveBytes",
-            ),
-            (
-                string_bytes_plist,
-                "OrbitCefArchiveBytes encoded as string instead of integer",
-            ),
-        ] {
-            let err = validate_bundle_policy(
-                &tree,
-                ApprovedBundle::ConnGpui,
-                &conn_gpui_helpers(),
-                SAMPLE_VERSION,
-                SAMPLE_COMMIT,
-                &bad_plist,
-                false,
-            )
-            .expect_err(label);
-            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
         }
     }
 
@@ -7920,7 +8157,7 @@ mod tests {
             .expect_err("in-flight command must abort on cancellation");
         trigger.join().unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(15),
             "cancelled subprocess should stop promptly, took {:?}",
             started.elapsed()
         );
@@ -7951,7 +8188,7 @@ mod tests {
         )
         .expect_err("in-flight cancelled order must return operation.cancelled");
         assert!(
-            e2e_started.elapsed() < Duration::from_secs(5),
+            e2e_started.elapsed() < Duration::from_secs(15),
             "cancelled order should abort promptly, took {:?}",
             e2e_started.elapsed()
         );

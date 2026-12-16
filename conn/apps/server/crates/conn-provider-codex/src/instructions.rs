@@ -26,13 +26,15 @@ const SECRETS: &str = r#"- A login, token, PIN, pairing code or sudo password on
 const CHILD_SECRETS: &str = "- If only the user can supply a secret, ask your parent to handle that step securely. Never ask for secrets in chat.";
 const SCHEDULING: &str = r#"Asked only to schedule: `schedule_task` without running its prompt.
 - Conn tools may load late. Try the name once before you call it absent."#;
+/// Conn's `### Background work you wait on` (Claude's text), for Codex's background commands.
+const BACKGROUND_WAIT: &str = "- To wait for a background command you started (tests, a build), call `conn_background_wait` with its session ID before you end your turn. Do not mark work you leave running, or PRs.";
 
 pub(crate) fn thread_instructions(desktop: DesktopAccess) -> String {
     let secrets = match desktop {
         DesktopAccess::Unavailable => CHILD_SECRETS,
         _ => SECRETS,
     };
-    format!("{THREADS}\n{secrets} {SCHEDULING}")
+    format!("{THREADS}\n{secrets} {SCHEDULING}\n{BACKGROUND_WAIT}")
 }
 
 const VISUALS: &str = r#"### Visuals and preview

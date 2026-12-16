@@ -10,9 +10,13 @@ name: Conn Server Release
 #   where <version> is the crate's, publishes. Anything else that starts this workflow is a dry run (workflow_dispatch on any
 #   branch or tag) or is refused by the gate. It has no pull_request trigger, and the gate
 #   refuses every other event.
-# - Every build runs on GitHub-hosted runners: the Linux tarball on ubuntu-24.04, the complete
-#   unsigned Conn Server.app on an arm64 xcode-27 runner (macOS 27). No job runs on a self-hosted runner,
-#   and no job holds a signing identity.
+# - Every Linux job (gate, linux tarball, attest, draft, signed-intake, attest-release, publish)
+#   runs on GitHub-hosted ubuntu-24.04. The two read-only macOS jobs (`macos` unsigned build and
+#   `verify-signed` verification) run on GitHub-hosted `xcode-27` (macOS 27, arm64), or on the
+#   dedicated repo-level `orbit-nick` Mac runner pool when `vars.ORBIT_NICK_CI_ENABLED == 'true'`
+#   on `hardimpactdev/orbit` for runs triggered directly by the owner (`nckrtl`, actor id `18613261`)
+#   or the owner's official GitHub App (`orbit-nckrtl[bot]`, user id `331678173`) via
+#   `workflow_dispatch` or a `conn-server-v*` tag push. No workflow job holds a signing identity.
 # - Publishing waits for the release-only signer on the signing Mac (tools/release/sign-macos.sh,
 #   from a reviewed, root-owned install). It refuses to run until its prerequisites hold (no
 #   Actions runner as its user, root or an admin; no stored GitHub login; a fine-grained
@@ -23,10 +27,10 @@ name: Conn Server Release
 #   signs it with Developer ID under the release's designated requirement. The release
 #   maintainer uploads the signed zip to the draft. A person approves each write in the
 #   `conn-server-release` environment (one maintainer approves both jobs; a second reviewer is
-#   optional, README.md). The signed-intake job reads the actual draft by id. A hosted Mac
-#   verifies the signed app against the unsigned one. All four files are then attested together,
-#   the release is published, never as Latest, and the four public URLs are checked byte for
-#   byte against the verified files and their attestations (tools/release/verify-release.sh).
+#   optional, README.md). The signed-intake job reads the actual draft by id. A macOS runner
+#   verifies the signed app against the unsigned one. All four files are then attested together on
+#   GitHub-hosted Linux, the release is published, never as Latest, and the four public URLs are
+#   checked byte for byte against the verified files and their attestations (tools/release/verify-release.sh).
 # - Repository-wide immutable releases stay off: the rolling builds-main release in ci.yml and
 #   other publishers replace assets in place. The attestations make a later change to these four
 #   files detectable instead.
@@ -178,9 +182,37 @@ jobs:
           retention-days: 30
 
   macos:
-    name: Unsigned app (macos-arm64, GitHub-hosted)
+    name: Unsigned app (macos-arm64)
     needs: gate
-    runs-on: xcode-27
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted owner runs
+    # (`nckrtl`, immutable actor/sender id `18613261`) or the owner's official GitHub App
+    # (`orbit-nckrtl[bot]`, immutable user id `331678173`) via `workflow_dispatch` or a
+    # `conn-server-v*` tag push; GitHub-hosted `xcode-27` otherwise. No fork or other actor path.
+    runs-on: >-
+      ${{
+      vars.ORBIT_NICK_CI_ENABLED == 'true'
+      && github.repository == 'hardimpactdev/orbit'
+      && (github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && startsWith(github.ref, 'refs/tags/conn-server-v')))
+      && ((github.actor != ''
+      && !endsWith(github.actor, '[bot]')
+      && github.actor_id == '18613261'
+      && github.triggering_actor != ''
+      && !endsWith(github.triggering_actor, '[bot]')
+      && github.triggering_actor == github.actor
+      && github.event.sender.type == 'User'
+      && github.event.sender.id == 18613261)
+      || (github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173))
+      && 'orbit-nick' || 'xcode-27'
+      }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -192,13 +224,45 @@ jobs:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
+        env:
+          ROUTE_NICK_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
         run: |
+          set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+          echo "orbit-nick routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::conn-server-release macos requires macOS 27 with the macOS 27 SDK"; exit 1; }
+
+      - name: Reset self-hosted workspace
+        if: runner.environment != 'github-hosted'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          ws="${GITHUB_WORKSPACE:-}"
+          ws="${ws%/}"
+          [[ -n "$ws" && "$ws" == /* && "/$ws/" != *"/../"* && ! -L "$ws" && -d "$ws" && -O "$ws" ]] \
+            || { echo "::error::Refusing unsafe self-hosted workspace: ${GITHUB_WORKSPACE:-unset}" >&2; exit 1; }
+          ws_real="$(cd -P -- "$ws" && pwd -P)"
+          [[ "$ws_real" == */_work/*/* && "$ws_real" != */_work/_temp && "$ws_real" != */_work/_temp/* ]] \
+            || { echo "::error::Refusing self-hosted workspace outside runner _work: $ws_real" >&2; exit 1; }
+          if [[ -n "${RUNNER_WORKSPACE:-}" ]]; then
+            rw="${RUNNER_WORKSPACE%/}"
+            [[ -n "$rw" && "$rw" == /* && "/$rw/" != *"/../"* && ! -L "$rw" && -d "$rw" && -O "$rw" ]] \
+              || { echo "::error::Refusing unsafe RUNNER_WORKSPACE: $RUNNER_WORKSPACE" >&2; exit 1; }
+            rw_real="$(cd -P -- "$rw" && pwd -P)"
+            [[ "$ws_real" == "$rw_real"/* ]] \
+              || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
+          fi
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          [[ -z "$(ls -A "$ws_real")" ]] \
+            || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: true
           persist-credentials: false
           sparse-checkout: |
             /conn/apps/server/
@@ -207,11 +271,95 @@ jobs:
             /conn/apps/gpui/icons/Conn.icns
           sparse-checkout-cone-mode: false
 
+      - name: Isolate self-hosted work and temp directories
+        if: runner.environment != 'github-hosted'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          umask 077
+          work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+          work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
+          trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
+          chmod 700 "$work_root"
+          mkdir -m 700 "$work_root/target" "$work_root/tmp"
+          for bin_dir in /opt/homebrew/bin /usr/local/bin; do
+            if [[ -d "$bin_dir" ]]; then
+              echo "$bin_dir" >> "$GITHUB_PATH"
+            fi
+          done
+          {
+            echo "CARGO_TARGET_DIR=$work_root/target"
+            echo "TMPDIR=$work_root/tmp"
+            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
+          } >> "$GITHUB_ENV"
+          trap - EXIT
+
       - name: Setup Rust
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-apple-darwin
+
+      - name: Verify pinned Rust toolchain
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          expected="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          [[ -n "$expected" && "$expected" == "$RUST_TOOLCHAIN" ]] || { echo "::error::Expected rust-toolchain.toml channel ${RUST_TOOLCHAIN}, got: ${expected:-missing}"; exit 1; }
+          if [[ "$RUNNER_ENV" != "github-hosted" ]]; then
+            need_install=0
+            installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
+            installed_targets="$(rustup target list --toolchain "$expected" --installed 2>/dev/null || true)"
+            if ! grep -Eq '^rustc(-|$)' <<<"$installed_components" || ! grep -qx 'aarch64-apple-darwin' <<<"$installed_targets"; then
+              need_install=1
+            fi
+            if [[ "$need_install" == "1" ]]; then
+              lock_dir="${HOME:?}/.orbit-ci-rustup.lock"
+              acquired_lock=0
+              trap 'if [[ "$acquired_lock" == "1" ]]; then rm -f "$lock_dir/pid" 2>/dev/null || true; rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
+              for _ in $(seq 1 180); do
+                if mkdir "$lock_dir" 2>/dev/null; then
+                  acquired_lock=1
+                  printf '%s\n' "$$" > "$lock_dir/pid"
+                  break
+                fi
+                if [[ -d "$lock_dir" && ! -L "$lock_dir" && -O "$lock_dir" ]]; then
+                  lock_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+                  if { [[ "$lock_pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_pid" 2>/dev/null; } \
+                    || [[ -n "$(find "$lock_dir" -maxdepth 0 -mmin +15 2>/dev/null)" ]]; then
+                    rm -f "$lock_dir/pid" 2>/dev/null || true
+                    rmdir "$lock_dir" 2>/dev/null || true
+                    continue
+                  fi
+                fi
+                sleep 1
+              done
+              [[ "$acquired_lock" == "1" ]] || { echo "::error::Timed out waiting for rustup lock $lock_dir"; exit 1; }
+              installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
+              installed_targets="$(rustup target list --toolchain "$expected" --installed 2>/dev/null || true)"
+              if ! grep -Eq '^rustc(-|$)' <<<"$installed_components"; then
+                rustup toolchain install "$expected" --profile minimal --target aarch64-apple-darwin --no-self-update
+              elif ! grep -qx 'aarch64-apple-darwin' <<<"$installed_targets"; then
+                rustup target add --toolchain "$expected" aarch64-apple-darwin
+              fi
+              rm -f "$lock_dir/pid" 2>/dev/null || true
+              rmdir "$lock_dir" 2>/dev/null || true
+              acquired_lock=0
+            fi
+          fi
+          rustup show active-toolchain
+          actual="$(rustc --version)"
+          echo "$actual"
+          [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected} from conn/apps/server/rust-toolchain.toml, got: ${actual}"; exit 1; }
+          grep -qx 'aarch64-apple-darwin' <<<"$(rustup target list --installed)" || { echo "::error::Missing Rust target aarch64-apple-darwin for Rust ${expected}"; exit 1; }
 
       - name: Setup Node
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -235,15 +383,19 @@ jobs:
       - name: Smoke the app
         run: |
           app="dist/app/Conn Server.app"
-          reported="$(env -i HOME="$RUNNER_TEMP/smoke-home" PATH=/usr/bin:/bin "$app/Contents/MacOS/conn-server" --version)"
+          smoke_home="${TMPDIR:-$RUNNER_TEMP}/smoke-home"
+          rm -rf "$smoke_home"
+          mkdir -p "$smoke_home"
+          reported="$(env -i HOME="$smoke_home" PATH=/usr/bin:/bin "$app/Contents/MacOS/conn-server" --version)"
           [[ "$reported" == *" $VERSION"* ]] || { echo "::error::--version printed $reported"; exit 1; }
-          ready="$(printf '{"t":"shutdown"}\n' | env -i HOME="$RUNNER_TEMP/smoke-home" PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" node "$app/Contents/Resources/sdk-host/index.mjs")"
+          ready="$(printf '{"t":"shutdown"}\n' | env -i HOME="$smoke_home" PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" node "$app/Contents/Resources/sdk-host/index.mjs")"
           [[ "$ready" == *'"t":"ready"'* ]] || { echo "::error::the SDK host did not start: $ready"; exit 1; }
           echo "$reported; SDK host ready"
 
       - name: Zip, manifest and check
         run: |
           eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          rm -rf dist/unsigned
           mkdir -p dist/unsigned
           ditto -c -k --keepParent --norsrc --noextattr --noacl "dist/app/Conn Server.app" "dist/unsigned/$n_unsignedZip"
           node tools/release/release.mjs manifest --zip "dist/unsigned/$n_unsignedZip" --version "$VERSION" --tag "$TAG" \
@@ -255,12 +407,13 @@ jobs:
             --zip "dist/unsigned/$n_unsignedZip" --version "$VERSION" --tag "$TAG" --commit "$GITHUB_SHA" \
             --repository "$GITHUB_REPOSITORY"
 
-      # The dry run rehearses the signer and the publish check on this hosted Mac with an ad-hoc
-      # signature (no identity, no network): the same scripts, the same checks.
+      # The dry run rehearses the signer and the publish check on this Mac runner with an ad-hoc
+      # signature (no identity, no keychain, no network): the same scripts, the same checks.
       - name: Rehearse signing (dry run, ad-hoc)
         if: env.MODE == 'dry-run'
         run: |
           eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          rm -rf dist/rehearsal
           tools/release/sign-macos.sh --rehearse --zip "dist/unsigned/$n_unsignedZip" \
             --manifest "dist/unsigned/$n_unsignedManifest" --tag "" --commit "$GITHUB_SHA" \
             --version "$VERSION" --out dist/rehearsal
@@ -276,6 +429,25 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 30
+
+      - name: Clean up self-hosted work and temp directories
+        if: always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
+          if [[ -n "$work_root" ]]; then
+            work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+            [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+            if [[ -e "$work_root" ]]; then
+              [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+              rm -rf -- "$work_root"
+            fi
+          fi
+          if [[ -d conn/apps/server/dist && ! -L conn/apps/server/dist && -O conn/apps/server/dist ]]; then
+            rm -rf -- conn/apps/server/dist
+          fi
 
   # Provenance of the unsigned app, for the signer's `gh attestation verify`. Its own job: the
   # build never holds an id-token.
@@ -442,10 +614,38 @@ jobs:
           retention-days: 30
 
   verify-signed:
-    name: Verify the signed app (macos-arm64, GitHub-hosted)
+    name: Verify the signed app (macos-arm64)
     needs: [gate, macos, signed-intake]
     if: needs.gate.outputs.mode == 'publish'
-    runs-on: xcode-27
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted owner runs
+    # (`nckrtl`, immutable actor/sender id `18613261`) or the owner's official GitHub App
+    # (`orbit-nckrtl[bot]`, immutable user id `331678173`) via `workflow_dispatch` or a
+    # `conn-server-v*` tag push; GitHub-hosted `xcode-27` otherwise. No fork or other actor path.
+    runs-on: >-
+      ${{
+      vars.ORBIT_NICK_CI_ENABLED == 'true'
+      && github.repository == 'hardimpactdev/orbit'
+      && (github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && startsWith(github.ref, 'refs/tags/conn-server-v')))
+      && ((github.actor != ''
+      && !endsWith(github.actor, '[bot]')
+      && github.actor_id == '18613261'
+      && github.triggering_actor != ''
+      && !endsWith(github.triggering_actor, '[bot]')
+      && github.triggering_actor == github.actor
+      && github.event.sender.type == 'User'
+      && github.event.sender.id == 18613261)
+      || (github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173))
+      && 'orbit-nick' || 'xcode-27'
+      }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -456,17 +656,73 @@ jobs:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
+        env:
+          ROUTE_NICK_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
         run: |
+          set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+          echo "orbit-nick routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::conn-server-release verify-signed requires macOS 27 with the macOS 27 SDK"; exit 1; }
+
+      - name: Reset self-hosted workspace
+        if: runner.environment != 'github-hosted'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          ws="${GITHUB_WORKSPACE:-}"
+          ws="${ws%/}"
+          [[ -n "$ws" && "$ws" == /* && "/$ws/" != *"/../"* && ! -L "$ws" && -d "$ws" && -O "$ws" ]] \
+            || { echo "::error::Refusing unsafe self-hosted workspace: ${GITHUB_WORKSPACE:-unset}" >&2; exit 1; }
+          ws_real="$(cd -P -- "$ws" && pwd -P)"
+          [[ "$ws_real" == */_work/*/* && "$ws_real" != */_work/_temp && "$ws_real" != */_work/_temp/* ]] \
+            || { echo "::error::Refusing self-hosted workspace outside runner _work: $ws_real" >&2; exit 1; }
+          if [[ -n "${RUNNER_WORKSPACE:-}" ]]; then
+            rw="${RUNNER_WORKSPACE%/}"
+            [[ -n "$rw" && "$rw" == /* && "/$rw/" != *"/../"* && ! -L "$rw" && -d "$rw" && -O "$rw" ]] \
+              || { echo "::error::Refusing unsafe RUNNER_WORKSPACE: $RUNNER_WORKSPACE" >&2; exit 1; }
+            rw_real="$(cd -P -- "$rw" && pwd -P)"
+            [[ "$ws_real" == "$rw_real"/* ]] \
+              || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
+          fi
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          [[ -z "$(ls -A "$ws_real")" ]] \
+            || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
+
       - name: Checkout the release tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: true
           persist-credentials: false
           sparse-checkout: |
             /conn/apps/server/tools/release/
           sparse-checkout-cone-mode: false
+
+      - name: Isolate self-hosted work and temp directories
+        if: runner.environment != 'github-hosted'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          umask 077
+          work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+          work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
+          trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
+          chmod 700 "$work_root"
+          mkdir -m 700 "$work_root/tmp" "$work_root/unsigned" "$work_root/signed"
+          for bin_dir in /opt/homebrew/bin /usr/local/bin; do
+            if [[ -d "$bin_dir" ]]; then
+              echo "$bin_dir" >> "$GITHUB_PATH"
+            fi
+          done
+          {
+            echo "TMPDIR=$work_root/tmp"
+            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
+          } >> "$GITHUB_ENV"
+          trap - EXIT
 
       - name: Setup Node
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -477,18 +733,35 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: conn-server-${{ needs.gate.outputs.version }}-macos-arm64-unsigned
-          path: ${{ runner.temp }}/unsigned
+          path: ${{ env.ORBIT_RUNNER_WORK_DIR || runner.temp }}/unsigned
 
       - name: Download the signed app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: conn-server-${{ needs.gate.outputs.version }}-macos-arm64-signed
-          path: ${{ runner.temp }}/signed
+          path: ${{ env.ORBIT_RUNNER_WORK_DIR || runner.temp }}/signed
 
       - name: Verify
         run: |
-          tools/release/verify-signed.sh --unsigned-dir "$RUNNER_TEMP/unsigned" --signed-dir "$RUNNER_TEMP/signed" \
+          base="${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}"
+          tools/release/verify-signed.sh --unsigned-dir "$base/unsigned" --signed-dir "$base/signed" \
             --version "$VERSION" --tag "$TAG" --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --team "$SIGN_TEAM"
+
+      - name: Clean up self-hosted work and temp directories
+        if: always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
+          if [[ -n "$work_root" ]]; then
+            work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+            [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+            if [[ -e "$work_root" ]]; then
+              [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+              rm -rf -- "$work_root"
+            fi
+          fi
 
   # One signed attestation of all four release files, kept apart from the release: a file that
   # is replaced later no longer matches it (`gh attestation verify`, verify-release.sh). Its own
@@ -604,7 +877,7 @@ jobs:
             echo "- \`$linux\`: the Conn Server $VERSION for Orbit's agent folder, the x86_64-unknown-linux-musl binary and the SDK host. sha256 $(cut -d ' ' -f 1 "verified/$linux.sha256")."
             echo "- \`$app\`: \`Conn Server.app\` for Apple silicon Macs, signed with Developer ID (team $SIGN_TEAM), the hardened runtime and a secure timestamp, not notarized. sha256 $(cut -d ' ' -f 1 "verified/$app.sha256")."
             echo
-            echo "Built from $GITHUB_SHA by [run $GITHUB_RUN_ID]($run_url) on GitHub-hosted runners. Each of the four files has a build provenance attestation from this workflow; check a download with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/conn-server-release.yml --source-ref refs/tags/$TAG --source-digest $GITHUB_SHA --deny-self-hosted-runners\`, or all four with \`conn/apps/server/tools/release/verify-release.sh --tag $TAG --commit $GITHUB_SHA --out <new folder>\`."
+            echo "Built from $GITHUB_SHA by [run $GITHUB_RUN_ID]($run_url). Each of the four files has a build provenance attestation from this workflow (attested on GitHub-hosted runners); check a download with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/conn-server-release.yml --source-ref refs/tags/$TAG --source-digest $GITHUB_SHA --deny-self-hosted-runners\`, or all four with \`conn/apps/server/tools/release/verify-release.sh --tag $TAG --commit $GITHUB_SHA --out <new folder>\`."
           } > notes.md
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=false \
             -f name="conn-server $VERSION" -F body=@notes.md > /dev/null

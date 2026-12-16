@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Exports the Gateway operations a panel may call through Conn's scoped `orbit.gateway` Desktop
+// Exports the Gateway operations a panel may call through Conn's `api.send` Desktop
 // bridge from the published docs/openapi.json, with the document's sha256, as one TypeScript
 // module. The module is a slice of the document, not a translation: the operations' path items
 // and the components they reference, byte-for-byte as JSON values. TypeScript derives the types
@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..", "..");
 
-/** Operations a panel may call through `orbit.gateway`, by operationId. */
+/** Operations a panel may call through `api.send`, by operationId. */
 const ELIGIBLE = ["operation-show"];
 /** Operations the bridge contract refuses, by operationId, with the reason panels see. */
 const DENIED = {
@@ -143,7 +143,7 @@ const out = `// Exported from docs/openapi.json by contracts/typescript/export.m
 /** The exported document and its sha256, as on disk when this file was written. */
 export const source = ${json({ document: "docs/openapi.json", sha256, openapi: doc.openapi, version: doc.info?.version ?? null })} as const;
 
-/** Operations a panel may and may not call through the scoped \`orbit.gateway\` bridge. */
+/** Operations a panel may and may not call through the \`api.send\` bridge. */
 export const scope = ${json({ origin: "https://gateway.orbit", eligible, denied })} as const;
 
 /** The eligible operations' path items and the components they reference, as published. */

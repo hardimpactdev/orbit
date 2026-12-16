@@ -6,7 +6,7 @@
   "needsProject": false,
   "entry": "dist/index.html",
   "devUrl": "https://panel-dev.orbit-panel.test:5173",
-  "capabilities": ["orbit.gateway"],
+  "capabilities": ["api.send"],
   "tools": [
     {
       "name": "orbit_navigate",

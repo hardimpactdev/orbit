@@ -426,6 +426,7 @@ async fn rollout_one(
         set: values,
         forget: Vec::new(),
         access,
+        restore_autostart: false,
     };
     let summary = json!({"instance_id": id, "operation": "rotate"});
     crate::operations::attach::run(state, change, summary, || async { Ok(()) }).await

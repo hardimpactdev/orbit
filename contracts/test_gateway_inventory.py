@@ -300,7 +300,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(health["outside_tree"], ["http without a peer: probe"])
         self.assertEqual(server["outside_tree"], ["http: a WireGuard peer the router admits (access gateway)",
                                                   "mcp: a tool on /mcp",
-                                                  "panel: an orbit.gateway panel may forward it (inventory panel_bridge)"])
+                                                  "panel: an api.send panel may forward it (inventory panel_bridge)"])
         self.assertIn("no live telemetry", server["runtime"])
         self.assertEqual(inventory["panel_bridge"], ["conn/bridge.rs:7"])
         # A historical GAP call keeps its owner, its caller file and operations.txt's reason.
@@ -417,8 +417,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (296, 212, 79, 4, 46))
-        self.assertEqual(c["swamp_exercised"], 296)
+                         (299, 215, 80, 4, 46))
+        self.assertEqual(c["swamp_exercised"], 299)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         self.assertIn("conn-thread-record", gaps)
         self.assertIn("conn-pairing-show", gaps)
@@ -444,7 +444,7 @@ class RealTree(unittest.TestCase):
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])
-        self.assertEqual(k["no_in_tree_client_ids"], 264)
+        self.assertEqual(k["no_in_tree_client_ids"], 267)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

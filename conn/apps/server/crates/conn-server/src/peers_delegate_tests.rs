@@ -1,10 +1,15 @@
 //! `delegate_task` to another Conn server, over HTTP between two real servers: the child there
-//! keeps `delegatedFrom`, so its clients list it under the parent's subagents, for every way
-//! one server reaches another (a peer link, an Orbit held session for an Orbit instance or a
-//! task copy, and the one-time-token session Orbit pairs for another Node). A server from
-//! before the delegate launch refuses the task before it starts anything.
+//! keeps `delegatedFrom`, so its clients list it under the parent's subagents, for every
+//! session Orbit holds for this Node there (an Orbit held session for an Orbit instance or a
+//! task copy, the one-time-token session Orbit pairs for another Node, and an MCP client
+//! session). Orbit authorizes every call: a stored link never does, and neither does a session
+//! an earlier call read. A server from before the delegate launch refuses the task before it
+//! starts anything.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize},
+};
 
 use axum::{Router, response::IntoResponse, routing::any};
 use conn_engine::Engine;
@@ -23,6 +28,9 @@ const MODEL: &str = "claude-haiku-5-5";
 /// One Conn server on loopback with `/mcp`, peer links and Linked environments on, a project,
 /// and the fake `claudeAgent` provider.
 struct Server {
+    /// The state folder: a server opened on it again sees the same state.
+    dir: PathBuf,
+    http: tokio::task::JoinHandle<std::io::Result<()>>,
     url: String,
     environment: Arc<Environment>,
     engine: Arc<dyn Engine>,
@@ -41,6 +49,11 @@ impl Server {
             r#"{"linkedEnvironmentsEnabled":true}"#,
         )
         .unwrap();
+        Self::open(dir, label, orbit).await
+    }
+
+    /// A server on the state folder `dir`, with fresh peer links, as after a restart.
+    async fn open(dir: PathBuf, label: &str, orbit: Option<OrbitAccess>) -> Self {
         let environment = Arc::new(
             Environment::load(&dir, Some(label.into()), dir.clone(), Default::default()).unwrap(),
         );
@@ -74,8 +87,11 @@ impl Server {
             engine: None,
             deps,
         };
-        tokio::spawn(async move { axum::serve(listener, crate::http::router(state)).await });
+        let http =
+            tokio::spawn(async move { axum::serve(listener, crate::http::router(state)).await });
         Self {
+            dir,
+            http,
             url: format!("http://{addr}"),
             environment,
             engine,
@@ -87,6 +103,16 @@ impl Server {
 
     fn id(&self) -> String {
         self.environment.environment_id().to_owned()
+    }
+
+    /// Stops the server as it stops: remote task followers, then HTTP, then the engine. Its
+    /// state folder stays for [`Self::open`].
+    async fn stop(self) -> PathBuf {
+        self.mcp.stop_remote_tasks().await;
+        self.http.abort();
+        let _ = self.http.await;
+        self.engine.shutdown().await;
+        self.dir
     }
 
     fn auth(&self) -> &Arc<AuthStore> {
@@ -393,12 +419,7 @@ fn gateway(environment: String, url: String, token: String) -> OrbitAccess {
 
 /// Stores a full-access peer link to `there` whose token is `token`, as a link's pairing does.
 async fn store_link(peers: &Arc<PeerLinks>, there: &Server, token: &str) {
-    store_link_with(peers, there, token, "full-access").await;
-}
-
-/// [`store_link`] at `access`.
-async fn store_link_with(peers: &Arc<PeerLinks>, there: &Server, token: &str, access: &str) {
-    let (id, url, access) = (there.id(), there.url.clone(), access.to_owned());
+    let (id, url, access) = (there.id(), there.url.clone(), "full-access".to_owned());
     let now = now_ms();
     peers
         .change(move |rows| {
@@ -433,9 +454,10 @@ async fn assert_child_is_a_subagent(here: &Server, token: &str, parent: &str, th
     );
 }
 
-/// (a) A stored peer link: the session there is the link's MCP client session.
+/// (a) An MCP client session that Orbit holds for this Node there, as a link's pairing makes
+/// it: the session there is that MCP client session, read from Orbit for the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_peer_link_delegate_is_a_subagent_there() {
+async fn an_mcp_client_session_from_orbit_delegates_a_subagent() {
     let there = Server::start("link-there", "There", None).await;
     let link = there
         .auth()
@@ -447,16 +469,17 @@ async fn a_peer_link_delegate_is_a_subagent_there() {
             auth::MCP_CLIENT_SESSION_TTL_MS,
         )
         .unwrap();
-    let here = Server::start("link-here", "Here", None).await;
-    store_link(&here.peers, &there, &link.token).await;
+    let orbit = gateway(there.id(), there.url.clone(), link.token.clone());
+    let here = Server::start("link-here", "Here", Some(orbit)).await;
     let (parent, token) = here.running_thread().await;
     assert_child_is_a_subagent(&here, &token, &parent, &there).await;
 }
 
-/// A read-only peer link to a server that has the delegate launch: the task is refused for the
-/// link's access, never with the upgrade message, and nothing starts there.
+/// A read-only session there, from Orbit, on a server that has the delegate launch: the task
+/// is refused for the session's access, never with the upgrade message, and nothing starts
+/// there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_read_only_link_is_refused_for_access_not_version() {
+async fn a_read_only_session_is_refused_for_access_not_version() {
     let there = Server::start("ro-there", "There", None).await;
     let link = there
         .auth()
@@ -468,8 +491,8 @@ async fn a_read_only_link_is_refused_for_access_not_version() {
             auth::MCP_CLIENT_SESSION_TTL_MS,
         )
         .unwrap();
-    let here = Server::start("ro-here", "Here", None).await;
-    store_link_with(&here.peers, &there, &link.token, "read-only").await;
+    let orbit = gateway(there.id(), there.url.clone(), link.token.clone());
+    let here = Server::start("ro-here", "Here", Some(orbit)).await;
     let (_, token) = here.running_thread().await;
     let before = there.engine.shell_snapshot().await.unwrap()["threads"].clone();
     let (code, message) = refusal(&here.delegate(&token, &there).await);
@@ -495,7 +518,6 @@ async fn an_orbit_held_delegate_is_a_subagent_there() {
         let here = Server::start(&format!("held-{kind}-here"), "Here", Some(orbit)).await;
         let (parent, token) = here.running_thread().await;
         assert_child_is_a_subagent(&here, &token, &parent, &there).await;
-        assert!(here.peers.cached_held(&there.id()).is_some(), "{kind}");
     }
 }
 
@@ -535,25 +557,8 @@ async fn a_one_time_token_delegate_is_a_subagent_there() {
 async fn a_server_without_the_marker_refuses_before_any_thread() {
     let called: Arc<Mutex<Vec<String>>> = Arc::default();
     let old = old_server(called.clone()).await;
-    let here = Server::start("old-here", "Here", None).await;
-    let now = now_ms();
-    here.peers
-        .change(move |rows| {
-            rows.push(Row {
-                environment_id: OLD_ID.into(),
-                secret_name: "peer-link-old".into(),
-                label: "Old".into(),
-                urls: vec![old],
-                access: "full-access".into(),
-                linked_at_ms: now,
-                expires_at_ms: now + 60 * 60 * 1000,
-                last_reached_at_ms: None,
-                last_error: None,
-            })
-        })
-        .await
-        .unwrap();
-    conn_support::secret_store::write(&here.peers.secrets_dir, "peer-link-old", b"token").unwrap();
+    let orbit = gateway(OLD_ID.into(), old, "token".into());
+    let here = Server::start("old-here", "Here", Some(orbit)).await;
     let (parent, token) = here.running_thread().await;
     let reply = mcp_call(
         &here.url,
@@ -650,6 +655,8 @@ struct ScriptedGateway {
     url: String,
     asked: Arc<Mutex<Vec<(String, String)>>>,
     script: Arc<Mutex<Script>>,
+    /// The Node rows Orbit's directory lists (`GET /api/v1/nodes`).
+    nodes: Arc<Mutex<Vec<Value>>>,
 }
 
 impl ScriptedGateway {
@@ -662,17 +669,23 @@ impl ScriptedGateway {
                 Duration::ZERO,
             )
         })));
-        let (log, current) = (asked.clone(), script.clone());
+        let nodes: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let (log, current, listed) = (asked.clone(), script.clone(), nodes.clone());
         let router = Router::new().fallback(any(move |request: axum::extract::Request| {
-            let (log, current) = (log.clone(), current.clone());
+            let (log, current, listed) = (log.clone(), current.clone(), listed.clone());
             async move {
                 let path = request.uri().path().to_owned();
                 // The `/mcp` preflight lists Orbit's environments; that is not the session
-                // read under test, so it gets an empty page and is not counted.
+                // read under test, so it gets its page and is not counted.
                 if request.method() == axum::http::Method::GET
                     && matches!(path.as_str(), "/api/v1/nodes" | "/api/v1/instances")
                 {
-                    let page = json!({"data": [], "meta": {"next_cursor": null}});
+                    let rows = if path == "/api/v1/nodes" {
+                        listed.lock().unwrap().clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let page = json!({"data": rows, "meta": {"next_cursor": null}});
                     return axum::Json(page).into_response();
                 }
                 let n = {
@@ -701,7 +714,28 @@ impl ScriptedGateway {
             url: format!("http://{addr}"),
             asked,
             script,
+            nodes,
         }
+    }
+
+    /// Lists `servers` in Orbit's directory as host Nodes, as `GET /api/v1/nodes` shows them.
+    /// A directory row is not access.
+    fn list(&self, servers: &[&Server]) {
+        *self.nodes.lock().unwrap() = servers
+            .iter()
+            .map(|server| {
+                let label = server.environment.label();
+                json!({"name": label, "host": "10.44.0.9", "roles": [], "online": true,
+                    "conn": {"environment_id": server.id(), "label": label,
+                        "url": server.url, "is_primary_agent": false}})
+            })
+            .collect();
+    }
+
+    /// How many times the session on `environment` was read.
+    fn session_reads(&self, environment: &str) -> usize {
+        let path = session_path(environment);
+        self.asked().iter().filter(|(_, p)| *p == path).count()
     }
 
     /// This Gateway as the Server reaches it: the held-session transport, never a proxy.
@@ -795,8 +829,8 @@ async fn thread_ids(server: &Server) -> Value {
 
 /// A held session issued through a pending hold Operation, read over real HTTP: `409
 /// conn.session_pending`, then `202` with the Operation, followed by its UUID to success,
-/// then read again. The delegate goes through, the session is kept and reused without a
-/// Gateway read, and once the environment revokes it, one fresh read replaces it.
+/// then read again. The delegate goes through. The next delegate reads Orbit again and uses
+/// the session Orbit holds now, never the one revoked there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_held_session_is_followed_over_http_and_delegates() {
     let there = Server::start("hold-http-there", "There", None).await;
@@ -839,47 +873,45 @@ async fn a_pending_held_session_is_followed_over_http_and_delegates() {
     let started = std::time::Instant::now();
     assert_child_is_a_subagent(&here, &token, &parent, &there).await;
     let took = started.elapsed();
+    // The delegate's own reads come first; the task's follower reads Orbit for each of its
+    // calls after the delegate returned, so later requests are not counted.
     let paths: Vec<String> = gateway.asked().into_iter().map(|(_, p)| p).collect();
     assert_eq!(
-        paths,
-        [
-            session.clone(),
-            session.clone(),
-            hold.clone(),
-            hold.clone(),
-            session.clone()
-        ]
+        paths.get(..5),
+        Some(
+            &[
+                session.clone(),
+                session.clone(),
+                hold.clone(),
+                hold.clone(),
+                session.clone()
+            ][..]
+        ),
+        "{paths:?}"
     );
     // 2 s after the pending 409, then 1 s and 1 s of `poll_after_seconds`.
     assert!(took >= Duration::from_secs(4), "{took:?}");
     assert!(took < Duration::from_secs(30), "{took:?}");
     gateway.assert_only_held_reads(&id);
-    let cached = here.peers.cached_held(&id).expect("the session is kept");
-    assert_eq!(cached.token, Secret::new(first.clone()));
 
-    // Cached: the next delegate reads nothing from the Gateway.
-    let mark = gateway.asked().len();
-    let reply = here.delegate(&token, &there).await;
-    assert!(ok(&reply)["taskId"].is_string(), "{reply}");
-    assert_eq!(gateway.asked().len(), mark, "{:?}", gateway.asked());
-
-    // Revoked there: one fresh read, and the call goes through with the new session.
+    // Revoked there: the next delegate reads Orbit again, which now holds the second session.
     there
         .auth()
         .logout(&first)
         .unwrap()
         .expect("a live session");
+    let reads = |gateway: &ScriptedGateway| {
+        gateway
+            .asked()
+            .iter()
+            .filter(|(_, p)| *p == session)
+            .count()
+    };
+    let mark = reads(&gateway);
     let reply = here.delegate(&token, &there).await;
     assert!(ok(&reply)["taskId"].is_string(), "{reply}");
-    let paths: Vec<String> = gateway.asked()[mark..]
-        .iter()
-        .map(|(_, p)| p.clone())
-        .collect();
-    assert_eq!(paths, std::slice::from_ref(&session), "one fresh read");
-    assert_eq!(
-        here.peers.cached_held(&id).unwrap().token,
-        Secret::new(second)
-    );
+    assert!(reads(&gateway) > mark, "the delegate did not read Orbit");
+    gateway.assert_only_held_reads(&id);
     let text = reply.to_string();
     assert!(!text.contains(&first) && !text.contains(CANARY), "{text}");
 }
@@ -1090,7 +1122,6 @@ async fn held_session_refusals_end_the_delegate_over_http() {
             gateway.asked()
         );
         gateway.assert_only_held_reads(&id);
-        assert!(here.peers.cached_held(&id).is_none(), "{name}: kept");
         assert!(
             crate::lock(&here.peers.fetching).is_empty(),
             "{name}: slot left"
@@ -1254,4 +1285,306 @@ async fn held_session_deadlines_and_sharing_over_http() {
     );
     assert_eq!(gateway.asked().len(), 1);
     gateway.assert_only_held_reads(&id);
+}
+
+// ---- Orbit authorizes every outbound call (Phase 2B-4) ----
+
+/// A node-access refusal from Orbit, carrying the canary.
+fn node_access_refused() -> Answer {
+    (
+        403,
+        refused_json("node_access.required", "no node access"),
+        now(),
+    )
+}
+
+/// A forwarded call to `there` from the parent thread here, as a delegate's follower makes it.
+fn forwarded(
+    here: &Server,
+    parent: &str,
+    there: &Server,
+    tool: &str,
+    arguments: Value,
+) -> PeerCall {
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments are an object");
+    };
+    PeerCall {
+        environment_id: there.id(),
+        tool: tool.into(),
+        arguments,
+        limits: conn_mcp::PeerLimits {
+            runtime_mode: "full-access".into(),
+            interaction_mode: "default".into(),
+        },
+        sender: Some(conn_mcp::PeerSender {
+            environment_id: here.id(),
+            thread_id: parent.into(),
+            title: "Planner".into(),
+        }),
+    }
+}
+
+/// The parent's subagent rows here.
+async fn subagents(server: &Server, parent: &str) -> Value {
+    server
+        .engine
+        .get_thread_projection(conn_contract::ThreadId::from(parent))
+        .await
+        .unwrap()["subagents"]
+        .clone()
+}
+
+/// A saved full-access link to a live environment never authorizes work there: Orbit's held
+/// session is read for every call, and its refusal ends the call before anything reaches the
+/// target. A session an earlier call read does not outlive Orbit's grant either.
+///
+/// Both defects are checked on their own and reported together, so one cannot mask the other:
+/// - saved-link bypass: Orbit refuses node access, yet the delegate starts a real child there
+///   through the saved link, and Orbit's session is never read;
+/// - warm-session withdrawal: after one call through Orbit's held session, Orbit withdraws
+///   access while the target still takes that bearer, yet later calls go through without
+///   reading Orbit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_link_cannot_bypass_hub_denial() {
+    let mut defects: Vec<String> = Vec::new();
+    let there = Server::start("bypass-there", "There", None).await;
+    // A synthetic full-access credential, as a link's pairing saves it.
+    let saved = there
+        .auth()
+        .issue_mcp_client_session(
+            "Here",
+            "full-access",
+            true,
+            ClientInfo::default(),
+            auth::MCP_CLIENT_SESSION_TTL_MS,
+        )
+        .unwrap()
+        .token;
+    let warm = Server::start("bypass-warm", "Warm", None).await;
+    let held = warm.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let gateway = ScriptedGateway::start().await;
+    let withdrawn = Arc::new(AtomicBool::new(false));
+    {
+        let (denied, granted) = (session_path(&there.id()), session_path(&warm.id()));
+        let (warm_id, warm_url, held, withdrawn) =
+            (warm.id(), warm.url.clone(), held.clone(), withdrawn.clone());
+        gateway.script(move |path, _| {
+            if path == denied {
+                return node_access_refused();
+            }
+            assert_eq!(path, granted, "an unexpected Gateway request");
+            if withdrawn.load(std::sync::atomic::Ordering::SeqCst) {
+                return node_access_refused();
+            }
+            (
+                200,
+                held_session_json(&warm_id, &warm_url, &held, Value::Null),
+                now(),
+            )
+        });
+    }
+    // The directory lists both: a directory row is not access.
+    gateway.list(&[&there, &warm]);
+    let here = Server::start("bypass-here", "Here", Some(gateway.orbit())).await;
+    gateway.list(&[&there, &warm]);
+    store_link(&here.peers, &there, &saved).await;
+    let stored = std::fs::read_to_string(&here.peers.file).unwrap();
+    let (parent, token) = here.running_thread().await;
+
+    // ---- Cold: the saved link to a target Orbit refuses.
+    let before = thread_ids(&there).await;
+    let reply = here.delegate(&token, &there).await;
+    let reads = gateway.session_reads(&there.id());
+    let after = thread_ids(&there).await;
+    let refused = reply["result"]["isError"] == true;
+    if !refused || reads != 1 || after != before {
+        defects.push(format!(
+            "saved-link bypass: the delegate {}; Orbit's session on the target was read {reads} time(s), want 1; threads there before {before}, after {after}",
+            if refused {
+                "was refused"
+            } else {
+                "started a remote child through the saved link"
+            },
+        ));
+    } else {
+        let (code, message) = refusal(&reply);
+        if code != "capability_denied" || !message.contains("node access") {
+            defects.push(format!("saved-link refusal: {code}: {message}"));
+        }
+    }
+    let rows = subagents(&here, &parent).await;
+    if !rows.as_array().is_none_or(|rows| rows.is_empty()) {
+        defects.push(format!(
+            "saved-link bypass: the parent has subagents {rows}"
+        ));
+    }
+    if std::fs::read_to_string(&here.peers.file).unwrap() != stored {
+        defects.push("the saved link's row changed".into());
+    }
+    let secret =
+        conn_support::secret_store::read(&here.peers.secrets_dir, "peer-link-delegate").unwrap();
+    if secret.as_deref() != Some(saved.as_bytes()) {
+        defects.push("the saved link's secret changed".into());
+    }
+    let text = reply.to_string();
+    if text.contains(CANARY) || text.contains(&saved) {
+        defects.push(format!("the refusal leaked: {text}"));
+    }
+
+    // ---- Local work stays local: an untargeted tool, or one aimed at this environment, reads
+    // nothing from Orbit.
+    let mark = gateway.asked().len();
+    ok(&mcp_call(&here.url, &token, "conn_environment_read", json!({})).await);
+    ok(&mcp_call(
+        &here.url,
+        &token,
+        "conn_environment_read",
+        json!({"environmentId": here.id()}),
+    )
+    .await);
+    assert_eq!(gateway.asked().len(), mark, "local work asked Orbit");
+
+    // ---- Warm: one forwarded call through Orbit's held session, then Orbit withdraws access
+    // while the target still takes that bearer.
+    let read = |tool: &str| forwarded(&here, &parent, &warm, tool, json!({}));
+    here.peers
+        .call(read("conn_environment_read"))
+        .await
+        .expect("a call Orbit authorizes goes through");
+    assert_eq!(gateway.session_reads(&warm.id()), 1);
+    withdrawn.store(true, std::sync::atomic::Ordering::SeqCst);
+    ok(&mcp_call(&warm.url, &held, "conn_environment_read", json!({})).await);
+    let mut through = 0;
+    for _ in 0..3 {
+        match here.peers.call(read("conn_environment_read")).await {
+            Ok(_) => through += 1,
+            Err(failure) if failure.code == "capability_denied" => {
+                if failure.message.contains(CANARY) || failure.message.contains(&held) {
+                    defects.push(format!("the refusal leaked: {}", failure.message));
+                }
+            }
+            Err(failure) => defects.push(format!(
+                "warm-session withdrawal: refused as {}: {}",
+                failure.code, failure.message
+            )),
+        }
+    }
+    let reads = gateway.session_reads(&warm.id());
+    if through > 0 || reads != 4 {
+        defects.push(format!(
+            "warm-session withdrawal: {through} of 3 calls after withdrawal went through; Orbit's session was read {} time(s) after withdrawal, want 3",
+            reads.saturating_sub(1)
+        ));
+    }
+    // A delegate after withdrawal starts nothing there either.
+    let before = thread_ids(&warm).await;
+    let reply = here.delegate(&token, &warm).await;
+    let refused = reply["result"]["isError"] == true
+        && refusal(&reply).0 == "capability_denied"
+        && thread_ids(&warm).await == before;
+    if !refused {
+        defects.push(format!(
+            "warm-session withdrawal: a delegate after withdrawal was not refused: {reply}"
+        ));
+    }
+    let rows = subagents(&here, &parent).await;
+    if !rows.as_array().is_none_or(|rows| rows.is_empty()) {
+        defects.push(format!("the parent has subagents {rows}"));
+    }
+    let held_reads = [session_path(&there.id()), session_path(&warm.id())];
+    for (method, path) in gateway.asked() {
+        assert!(
+            method == "GET" && held_reads.contains(&path),
+            "an unexpected Gateway request: {method} {path}"
+        );
+    }
+    assert!(defects.is_empty(), "{}", defects.join("\n"));
+}
+
+/// Open remote work after a restart: the follower reads Orbit again with fresh peer links. A
+/// transient Orbit failure is retried; a node-access refusal fails the parent's task once,
+/// with its reason, starts nothing there and never interrupts the child, which keeps running.
+/// A later restart skips the settled task: it reads nothing from Orbit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_task_rechecks_orbit_after_a_restart() {
+    let there = Server::start("restart-there", "There", None).await;
+    let held = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let gateway = ScriptedGateway::start().await;
+    {
+        let (id, url, held) = (there.id(), there.url.clone(), held.clone());
+        gateway.script(move |_, _| (200, held_session_json(&id, &url, &held, Value::Null), now()));
+    }
+    let here = Server::start("restart-here", "Here", Some(gateway.orbit())).await;
+    let here_id = here.id();
+    let (parent, token) = here.running_thread().await;
+    assert_child_is_a_subagent(&here, &token, &parent, &there).await;
+    let child = here.remote_child(&parent).await;
+    let dir = here.stop().await;
+    let threads = thread_ids(&there).await;
+
+    // Withdrawn while this server was down; the first read after the restart fails on the
+    // way (502), the next is refused.
+    let reads = Arc::new(AtomicUsize::new(0));
+    {
+        let reads = reads.clone();
+        gateway.script(move |_, _| {
+            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                (502, refused_json("conn.session_failed", "upstream"), now())
+            } else {
+                node_access_refused()
+            }
+        });
+    }
+    let here = Server::open(dir, "Here", Some(gateway.orbit())).await;
+    assert_eq!(here.id(), here_id, "the same state");
+    here.mcp.start_remote_tasks();
+    let mut rows = Value::Null;
+    for _ in 0..300 {
+        rows = subagents(&here, &parent).await;
+        if rows[0]["result"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+    let row = &rows[0];
+    assert_eq!(row["status"], "failed", "{row}");
+    let result = row["result"].as_str().unwrap_or_default();
+    assert!(result.contains("node access"), "{row}");
+    assert!(!result.contains(CANARY) && !result.contains(&held), "{row}");
+    assert!(
+        gateway.session_reads(&there.id()) >= 2,
+        "{:?}",
+        gateway.asked()
+    );
+    gateway.assert_only_held_reads(&there.id());
+    // Nothing started there, and the child there was not interrupted: it still runs.
+    assert_eq!(thread_ids(&there).await, threads);
+    let projection = there
+        .engine
+        .get_thread_projection(conn_contract::ThreadId::from(child.as_str()))
+        .await
+        .unwrap();
+    assert!(
+        projection["providerTurns"]
+            .as_array()
+            .is_some_and(|turns| turns.iter().any(|t| t["status"] == "running")),
+        "the child there stopped: {}",
+        projection["providerTurns"]
+    );
+
+    // Another restart: the settled task is skipped and Orbit is not asked.
+    let dir = here.stop().await;
+    gateway.script(|_, _| node_access_refused());
+    let here = Server::open(dir, "Here", Some(gateway.orbit())).await;
+    here.mcp.start_remote_tasks();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        gateway.session_reads(&there.id()),
+        0,
+        "{:?}",
+        gateway.asked()
+    );
+    assert_eq!(subagents(&here, &parent).await, rows);
 }

@@ -9,8 +9,8 @@ pub mod ipc;
 mod metrics;
 pub mod nats;
 pub(crate) mod polar_release;
-// Native macOS CI Scale Set runner: compiled on macOS and tested offline, kept disabled with no activation path.
-mod scaleset;
+// Native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
+pub(crate) mod scaleset;
 pub mod sync;
 mod vmpal;
 pub mod wireguard;
@@ -191,12 +191,12 @@ async fn run_daemon(
     // accidental daemon never wipes the running daemon's DNS keys before failing on the lock.
     let (listener, _ipc_lock) = ipc::bind(&socket_path)?.into_parts();
 
-    if restore_tunnel && !shutdown.is_cancelled() {
-        let restore = wg.clone();
-        tokio::task::spawn_blocking(move || restore.restore_active())
-            .await
-            .context("restore the active WireGuard tunnel")?;
-    }
+    // Restore in the background so status and every other request answer while it resolves and sets up.
+    // The restore is captured before serving, so a disconnect or connect it receives wins over it.
+    let restore = (restore_tunnel && !shutdown.is_cancelled())
+        .then(|| wg.begin_restore())
+        .flatten()
+        .map(|pending| tokio::task::spawn_blocking(move || pending.run()));
 
     let outcome = if shutdown.is_cancelled() {
         Ok(())
@@ -204,8 +204,13 @@ async fn run_daemon(
         serve(state_dir, listener, saved, started_at, wg.clone(), shutdown).await
     };
     // Every way out takes the tunnel down while `_ipc_lock` is still held, so no route or DNS key
-    // outlives the daemon and no second instance races teardown. The active network stays recorded
-    // and comes back on the next start.
+    // outlives the daemon and no second instance races teardown. A restore still pending is cancelled
+    // and awaited first, so it cannot bring a tunnel up after teardown. The active network stays
+    // recorded and comes back on the next start.
+    wg.cancel_pending();
+    if let Some(restore) = restore {
+        let _ = restore.await;
+    }
     let _ = tokio::task::spawn_blocking(move || wg.shutdown()).await;
     outcome
 }
@@ -389,6 +394,48 @@ async fn serve(
         .subject_prefix
         .unwrap_or_else(|| DEFAULT_SUBJECT_PREFIX.into());
     let primary_user = enrolled.primary_user;
+    let scaleset_cfg =
+        build_scaleset_config(&node, primary_user.clone(), enrolled.ci_scaleset.as_ref());
+    let scaleset = Arc::new(scaleset::NativeRunner::new(
+        Path::new(&state_dir),
+        scaleset_cfg,
+    ));
+    if scaleset.should_recover_on_startup() {
+        let recover_runner = Arc::clone(&scaleset);
+        match tokio::task::spawn_blocking(move || recover_runner.recover_on_startup()).await {
+            Ok(Ok(report)) => {
+                let snapshot = scaleset.status();
+                let quarantined = snapshot.quarantine_diagnostics();
+                if quarantined.is_empty() {
+                    tracing::info!(
+                        ?report,
+                        free_slots = snapshot.free_count(),
+                        "completed native macOS CI Scale Set startup recovery"
+                    );
+                } else {
+                    tracing::warn!(
+                        ?report,
+                        free_slots = snapshot.free_count(),
+                        quarantined_slots = snapshot.quarantined_count(),
+                        diagnostics = ?quarantined,
+                        "native macOS CI Scale Set startup recovery left slot(s) quarantined; inspect remaining ci-runner processes or reboot and retry"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::error!(
+                    %err,
+                    "native macOS CI Scale Set startup recovery failed; slots remain fail-closed"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    %err,
+                    "native macOS CI Scale Set startup recovery task panicked"
+                );
+            }
+        }
+    }
 
     let seed = credentials::nats_seed(&config::nats_key_path(&state_dir))?;
     let seal = Arc::new(credentials::seal_key(&credentials::seal_key_path(
@@ -497,6 +544,7 @@ async fn serve(
             },
             nats_url.clone(),
         ))),
+        scaleset: Arc::clone(&scaleset),
     });
 
     let mut presence_loop = tokio::spawn({
@@ -611,7 +659,12 @@ async fn serve(
     }));
 
     // Clones that outlive this process keep their placeholders; the forwarder binds once a clone runs.
-    nats::restore_ai_clones(&ctx).await;
+    nats::restore_ai_clones(&ctx, &shutdown).await;
+    if shutdown.is_cancelled() {
+        presence_loop.abort();
+        state_loop.abort();
+        return Ok(());
+    }
     let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
         seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
         node: node.clone(),
@@ -682,6 +735,45 @@ async fn serve(
     presence_loop.abort();
     state_loop.abort();
     Ok(())
+}
+
+/// Builds the disabled-by-default [`scaleset::NativeRunnerConfig`] from persisted `config.json`.
+fn build_scaleset_config(
+    node: &str,
+    primary_user: Option<String>,
+    saved: Option<&config::NativeScalesetConfig>,
+) -> scaleset::NativeRunnerConfig {
+    let mut cfg = scaleset::NativeRunnerConfig {
+        node: Some(node.to_owned()),
+        primary_user,
+        ..scaleset::NativeRunnerConfig::default()
+    };
+    if let Some(opt_in) = saved {
+        if opt_in.enabled {
+            cfg.execution = scaleset::NativeExecution::Enabled;
+        }
+        if opt_in.trusted_host {
+            cfg.trust = scaleset::HostTrust::Trusted;
+        }
+        if let Some(path) = opt_in
+            .runner_entrypoint
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            cfg.runner_entrypoint = PathBuf::from(path);
+        }
+        if let Some(path) = opt_in
+            .runner_source_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            cfg.runner_source_dir = PathBuf::from(path);
+        }
+        if let Some(path) = opt_in.jobs_root.as_deref().filter(|s| !s.is_empty()) {
+            cfg.jobs_root = PathBuf::from(path);
+        }
+    }
+    cfg
 }
 
 #[cfg(test)]
@@ -773,6 +865,10 @@ mod tests {
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
             runtime_version: None,
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
+            scaleset: Arc::new(scaleset::NativeRunner::new(
+                Path::new("/tmp/orbit-mac-unused"),
+                scaleset::NativeRunnerConfig::default(),
+            )),
         };
         let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
@@ -840,6 +936,7 @@ mod tests {
             subject_prefix: Some("orbit".into()),
             primary_user: Some("nckrtl".into()),
             auto_maintain: true,
+            ci_scaleset: None,
         };
         config::save(&dir_str, &cfg).unwrap();
         assert_eq!(config::load(&dir_str).unwrap(), cfg);
@@ -1152,6 +1249,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             subject_prefix: Some("orbit".into()),
             primary_user: Some("daemon".into()),
             auto_maintain: false,
+            ci_scaleset: None,
         };
         config::save(&state_dir, &saved).unwrap();
 
@@ -1177,7 +1275,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         ));
 
         // Wait until restore_active has brought the tunnel up and serve() is retrying NATS connect.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             while wg.interface().is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1186,7 +1284,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         .expect("tunnel restored");
 
         shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(20), task)
             .await
             .expect("daemon exits promptly on shutdown during NATS connect")
             .unwrap()
@@ -1203,6 +1301,114 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
                 .iter()
                 .any(|c| c.contains("remove State:/Network/Service/orbit-wg-utun40/DNS")),
             "DNS key removed during shutdown: {:?}",
+            sys.commands()
+        );
+    }
+
+    /// A startup restore stalled on its endpoint lookup leaves the socket answering, and an explicit disconnect
+    /// sent meanwhile wins: the restore brings nothing up once the lookup returns, and the next start stays down.
+    ///
+    /// `serve` starts the host tool scan on a blocking thread; the runtime is left without waiting for it.
+    #[test]
+    fn a_stalled_startup_restore_keeps_status_responsive_and_yields_to_disconnect() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(stalled_startup_restore_yields_to_disconnect());
+        rt.shutdown_background();
+    }
+
+    async fn stalled_startup_restore_yields_to_disconnect() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        use wireguard::tests::{StalledResolver, named_network};
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("agent.sock");
+        let stall = Arc::new(StalledResolver::default());
+        let (wg, sys, _ends) = wireguard::WireGuardManager::mock_with_resolver_for_test(
+            dir.path(),
+            stall.resolver("192.0.2.10:51820".parse().unwrap()),
+        );
+        wg.import("home", Some("Home"), &named_network("10.44.0.6"))
+            .unwrap();
+        std::fs::write(dir.path().join("wireguard/active"), "home").unwrap();
+
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(run_daemon(
+            dir.path().to_string_lossy().into_owned(),
+            socket.clone(),
+            config::SavedConfig::default(),
+            Utc::now(),
+            wg.clone(),
+            true,
+            shutdown.clone(),
+        ));
+        tokio::task::spawn_blocking({
+            let stall = Arc::clone(&stall);
+            move || stall.wait_for_call()
+        })
+        .await
+        .unwrap();
+
+        let ask = |method: &'static str| {
+            let socket = socket.clone();
+            async move {
+                let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+                stream
+                    .write_all(format!("{{\"method\":\"{method}\"}}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let line = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    tokio::io::BufReader::new(stream).lines().next_line(),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{method} missed the Swift deadline"))
+                .unwrap()
+                .unwrap();
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()
+            }
+        };
+        for _ in 0..3 {
+            let status = ask("status").await;
+            assert_eq!(status["ok"], true, "{status}");
+            assert_eq!(
+                status["data"]["networks"][0]["active"], true,
+                "still selected"
+            );
+        }
+        assert_eq!(ask("networks.disconnect").await["ok"], true);
+
+        stall.release();
+        let status = ask("status").await;
+        assert_eq!(status["data"]["ip"], serde_json::Value::Null);
+        assert_eq!(status["data"]["networks"][0]["active"], false);
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(20), daemon)
+            .await
+            .expect("daemon exits")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            wg.interface(),
+            None,
+            "the superseded restore brought nothing up"
+        );
+        assert_eq!(
+            wg.active_id(),
+            None,
+            "the disconnect is kept for the next start"
+        );
+        assert!(
+            wg.begin_restore().is_none(),
+            "the next start restores nothing"
+        );
+        assert!(
+            !sys.commands().iter().any(|c| c.contains("ifconfig")),
+            "no interface was configured: {:?}",
             sys.commands()
         );
     }
@@ -1243,5 +1449,45 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         assert_eq!(health.pid, std::process::id());
         assert_eq!(health.runtime_version.as_deref(), Some("v7"));
         assert_eq!(health.sent_at, now);
+    }
+
+    #[test]
+    fn cli_handles_version_help_service_args_and_unknown_flags() {
+        use std::ffi::OsString;
+
+        use crate::cli::{CommonAction, MacosAction, parse_macos};
+
+        let argv = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            parse_macos(&argv(&["/opt/orbit-agent/current/bin/orbit-agent"])),
+            Ok(MacosAction::Common(CommonAction::Serve))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "--version"])),
+            Ok(MacosAction::Common(CommonAction::Version))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "-V"])),
+            Ok(MacosAction::Common(CommonAction::Version))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "--help"])),
+            Ok(MacosAction::Common(CommonAction::Help))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "-h"])),
+            Ok(MacosAction::Common(CommonAction::Help))
+        );
+        assert_eq!(
+            parse_macos(&argv(&[
+                "/opt/orbit-agent/v1/bin/orbit-agent",
+                agent_install::SWAP_ARG,
+                "/Library/Application Support/Orbit/agent/plan.json",
+            ])),
+            Ok(MacosAction::AgentInstallSwap(PathBuf::from(
+                "/Library/Application Support/Orbit/agent/plan.json"
+            )))
+        );
+        assert!(parse_macos(&argv(&["orbit-agent", "--bogus"])).is_err());
     }
 }

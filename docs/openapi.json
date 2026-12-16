@@ -19893,6 +19893,261 @@
         }
       }
     },
+    "/api/v1/ci/scaleset/proof/cleanup": {
+      "post": {
+        "operationId": "ci-scaleset-proof-cleanup",
+        "summary": "Clean up a quarantined private Sabre pre-JIT Scale Set proof",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Starts a guarded cleanup-only reconciliation Operation (`ci.scaleset_proof_cleanup`) for one terminal failed, quarantined private Sabre pre-JIT GitHub Actions Scale Set proof selected strictly by its original `ci.scaleset_proof` Operation UUID. Accepts no target pins, override flags, or credentials. Validates all private Sabre pins across the original Operation and durable `ci_scaleset_proofs` row, stored GitHub App ID `5011494`, persisted Scale Set and session identity, zero acquisition/JIT/order intent, and `technician_cleanup_verified = 1`. Uses repo-limited recovery authentication and a fresh live private repository visibility check, removes ONLY the verified exact owned persisted session and Scale Set if present (requiring strict `200 OK` `ListRunnerScaleSets` and exact-name `GetRunnerScaleSet` agreement on any by-ID HTTP `204`), never contacts the Technician or alters the original failed Operation, preserves quarantine on any uncertainty, foreign resource, timeout, or error, and conditionally releases the unchanged quarantined row only after positively proving absence.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "operation_id"
+                ],
+                "properties": {
+                  "operation_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "UUID of the terminal failed, quarantined private Sabre pre-JIT `ci.scaleset_proof` Operation to clean up."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The guarded Scale Set proof cleanup Operation was started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The selected Operation UUID was not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No GitHub App is configured (`github.app_missing`), the configured App does not match pinned App `5011494` (`scaleset.not_authorized`), another proof or cleanup holds the Max-1 slot (`ci.scaleset_busy`), the proof is already cleaned (`scaleset.already_cleaned`), or the selected Operation is ineligible for guarded pre-JIT cleanup (`scaleset.cleanup_ineligible`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The cleanup request failed JSON or UUID validation (including unknown fields or nil UUID).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ci/scaleset/macos-native": {
+      "post": {
+        "operationId": "ci-scaleset-macos-native",
+        "summary": "Run an opt-in private native macOS GitHub Actions Scale Set assignment",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Starts a bounded, explicitly opted-in private repository-scoped GitHub Actions Scale Set assignment targeting the sealed macos_native runner on nick. Enforces a host-wide hard cap of 2 concurrent slots across all allowlisted private repositories without VM or Incus dependencies; a third assignment waits reactively for a verified clean slot. Rejects public repositories, the Sabre Linux fixture, unknown fields, and Linux Incus metadata.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node",
+                  "opt_in",
+                  "scale_set_name",
+                  "organization",
+                  "installation_id",
+                  "repository",
+                  "repository_id",
+                  "workflow_path",
+                  "git_ref",
+                  "head_sha",
+                  "run_id",
+                  "run_attempt",
+                  "job_name",
+                  "job_id"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "Pinned native macOS Technician node (nick)."
+                  },
+                  "opt_in": {
+                    "type": "boolean",
+                    "description": "Explicit per-request opt-in for native macOS bare-host execution (must be true)."
+                  },
+                  "scale_set_name": {
+                    "type": "string",
+                    "description": "Allowlisted unique Scale Set name and sole runner label starting with orbit-ci-nick-."
+                  },
+                  "organization": {
+                    "type": "string",
+                    "description": "Allowlisted GitHub organization login."
+                  },
+                  "installation_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Allowlisted GitHub App installation ID."
+                  },
+                  "repository": {
+                    "type": "string",
+                    "description": "Allowlisted private repository slug (owner/name)."
+                  },
+                  "repository_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Allowlisted immutable positive numeric GitHub repository ID."
+                  },
+                  "workflow_path": {
+                    "type": "string",
+                    "description": "Allowlisted workflow file under .github/workflows/."
+                  },
+                  "git_ref": {
+                    "type": "string",
+                    "description": "Allowlisted full git ref (refs/heads/... or refs/tags/...)."
+                  },
+                  "head_sha": {
+                    "type": "string",
+                    "description": "Allowlisted 40-character lowercase hex commit SHA."
+                  },
+                  "run_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "GitHub Actions workflow run ID."
+                  },
+                  "run_attempt": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Workflow run attempt number."
+                  },
+                  "job_name": {
+                    "type": "string",
+                    "description": "Allowlisted workflow job display name."
+                  },
+                  "job_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Exact positive numeric GitHub Actions workflow job ID."
+                  },
+                  "wait_timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "maximum": 300
+                  },
+                  "job_timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 5,
+                    "maximum": 900
+                  },
+                  "teardown_timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 10,
+                    "maximum": 120
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The private native macOS Scale Set assignment Operation was started (or queued for the next verified available slot).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The pinned macOS node was not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Native macOS Scale Set execution is disabled, the node is unavailable, the GitHub App is missing or unauthorized, the job is already active, or both host slots or the target Scale Set are quarantined pending verified cleanup.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The assignment request failed explicit opt-in, allowlist, or field validation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/task-insights": {
       "get": {
         "operationId": "task-insights",
@@ -21044,6 +21299,106 @@
           },
           "422": {
             "description": "Invalid task ID (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/request-changes": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-request-changes",
+        "summary": "Request changes on a held, approved task",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Sends an approved automated task that is held for review before publication (`waiting_for_review` under `review_before_pr`, no pull request, no release started) back for one correction round on its own copy and branch. Bind the request to the approval `task:show` names in `hub.review_approval_id`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, the Project check requires a changed commit, and a fresh independent reviewer reviews the whole combined candidate. The new approval is held again, even if the Project switched to `pr_when_done`, with a new `review_approval_id`. Nothing is pushed, published, merged or removed. Repeat a `request_id` with the same `feedback` and `review_approval_id` to get the original Operation back after a lost response, a restart or later rounds.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "review_approval_id",
+                  "feedback",
+                  "request_id"
+                ],
+                "properties": {
+                  "review_approval_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "The approval to correct, as `hub.review_approval_id` on `task:show` names it. Only the current approval is accepted."
+                  },
+                  "feedback": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16000,
+                    "description": "The correction to make. The implementer and the reviewer receive it exactly as sent."
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "The caller's non-nil UUID for this request. Repeat it to retry safely."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `tasks.request_changes` Operation. Its result names `task_id`, `request_id`, `round`, the revoked `review_approval_id`, `prior_candidate_commit`, `feedback_sha256` and `replayed`, never a receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is interactive or not waiting for review with an approved candidate (`tasks.not_correctable`), publication started or may have started (`tasks.publication_started`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), `review_approval_id` is not the current approval (`tasks.approval_stale`), or `request_id` was used with a different `feedback` or `review_approval_id` (`tasks.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID, `review_approval_id`, `feedback` or `request_id` (`validation_failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -29737,13 +30092,21 @@
             ],
             "description": "Durable interactive state for interactive tasks; null for automated tasks."
           },
+          "corrections": {
+            "type": "array",
+            "description": "Each `task:request-changes` round, oldest first: its request, the approval it revoked, the exact feedback, the prior and new candidate and its outcome. Empty when the task has none.",
+            "items": {
+              "$ref": "#/components/schemas/TaskCorrection"
+            }
+          },
           "hub": {
             "type": "object",
             "required": [
               "power",
               "setup",
               "station",
-              "available_actions"
+              "available_actions",
+              "review_approval_id"
             ],
             "properties": {
               "power": {
@@ -29782,14 +30145,100 @@
                     "move_to_todo",
                     "start",
                     "complete",
-                    "cancel"
+                    "cancel",
+                    "request_changes"
                   ],
                   "description": "Transitions offered by the task read."
                 }
+              },
+              "review_approval_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The current verified approval while `request_changes` is offered, otherwise null. Opaque and unique to each approval, never derived from its commit: a new approval of the same commit has a new identifier."
               }
             },
             "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
             "title": "HubTaskState"
+          }
+        }
+      },
+      "TaskCorrection": {
+        "type": "object",
+        "required": [
+          "round",
+          "request_id",
+          "review_approval_id",
+          "feedback",
+          "feedback_sha256",
+          "prior_candidate_commit",
+          "candidate_commit",
+          "prior_reviewer",
+          "outcome",
+          "created_at",
+          "approved_at"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The correction round, from 1."
+          },
+          "request_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The caller's request identity."
+          },
+          "review_approval_id": {
+            "type": "string",
+            "description": "The approval this request revoked."
+          },
+          "feedback": {
+            "type": "string",
+            "description": "The feedback exactly as requested."
+          },
+          "feedback_sha256": {
+            "type": "string",
+            "description": "The SHA-256 of `feedback`, as hex."
+          },
+          "prior_candidate_commit": {
+            "type": "string",
+            "description": "The approved candidate the round corrects."
+          },
+          "candidate_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The round's new approved candidate, once approved."
+          },
+          "prior_reviewer": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The reviewer agent that approved the prior candidate, as `task:agent:list` showed it before the round's fresh reviewer replaced its conversation."
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "in_progress",
+              "approved",
+              "ended"
+            ],
+            "description": "`in_progress` while the round runs, `approved` once its new candidate is held, `ended` when the task ended first."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "When the request was admitted."
+          },
+          "approved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the round's new candidate was approved."
           }
         }
       },

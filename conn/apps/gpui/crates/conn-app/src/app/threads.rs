@@ -28,6 +28,10 @@ pub(super) type RemoteChildrenQuery = std::pin::Pin<
 /// How long shell changes settle before the kept sets are brought in line.
 const KEPT_DELAY: Duration = Duration::from_millis(300);
 
+/// Turns every live thread keeps on the device before it is opened (Desktop only; iOS keeps
+/// the stream's window).
+pub(crate) const READY_TURNS: usize = 10;
+
 struct Slot {
     engine: Engine,
     /// Tells a reply for a replaced engine from one for this engine.
@@ -132,9 +136,11 @@ async fn open_engine(path: PathBuf, env: String, connection: Connection) -> Opti
         return None;
     }
     // Every working thread and every question stays current on the device, whether or not
-    // the user opened it; only idle threads share the background cap.
+    // the user opened it; only idle threads share the background cap. Each live thread keeps
+    // its latest turns on the device before it is opened, so switching draws them at once.
     let settings = Settings {
         cover_active: true,
+        ready_turns: Some(READY_TURNS),
         ..Settings::default()
     };
     Engine::open(&path, &env, connection, settings)

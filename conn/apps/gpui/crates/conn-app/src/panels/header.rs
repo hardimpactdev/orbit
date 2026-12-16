@@ -1271,6 +1271,7 @@ mod tests {
                 preview_url: None,
                 orbit_project: None,
                 dev_url: None,
+                profile_origins: None,
                 settings: None,
                 order: None,
                 capabilities: Vec::new(),

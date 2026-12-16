@@ -6,6 +6,7 @@
 //! stay camelCase.
 
 use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde_json::{Map, Value, json};
 
@@ -698,7 +699,7 @@ fn orbit_panel(v: &mut Validator, path: &str, item: &Map<String, Value>) {
         {
             v.fail(
                 format!("{dp}.url"),
-                "Use an HTTP loopback URL with an explicit port and no credentials.",
+                "Use an HTTP loopback URL with an explicit port or an HTTPS URL, with no credentials.",
             );
         }
     }
@@ -811,8 +812,53 @@ fn is_web_url(url: &str) -> bool {
         })
 }
 
-/// An HTTP loopback URL (`localhost`, `127.0.0.1` or `[::1]`) with an explicit port from 1 to 65535 and no credentials.
+/// A live-edit address: an HTTP loopback URL or an HTTPS URL, with no credentials.
 fn is_dev_url(url: &str) -> bool {
+    is_loopback_dev_url(url) || is_https_dev_url(url)
+}
+
+/// An HTTPS URL that passes [`is_web_url`] and whose host is a well-formed DNS name, IPv4 address or bracketed IPv6
+/// address.
+fn is_https_dev_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("https://") else {
+        return false;
+    };
+    if !is_web_url(url) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6
+            .split_once(']')
+            .is_some_and(|(host, _)| host.parse::<Ipv6Addr>().is_ok());
+    }
+    let host = authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host);
+    is_dns_host(host)
+}
+
+/// A host name of dot-separated labels, each 1 to 63 bytes of letters, digits, `-` or `_` that neither starts nor
+/// ends with `-`. A host of digits and dots only must be a valid IPv4 address.
+fn is_dns_host(host: &str) -> bool {
+    if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return host.parse::<Ipv4Addr>().is_ok();
+    }
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        })
+}
+
+/// An HTTP loopback URL (`localhost`, `127.0.0.1` or `[::1]`) with an explicit port from 1 to 65535 and no credentials.
+fn is_loopback_dev_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let Some(rest) = lower.strip_prefix("http://") else {
         return false;

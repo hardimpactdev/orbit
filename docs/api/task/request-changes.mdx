@@ -1,0 +1,98 @@
+---
+title: "task:request-changes"
+sidebarTitle: "task:request-changes"
+description: "Send an approved task that is held before publication back for one correction round on the same copy and branch."
+---
+
+Request a specific correction on an approved task that is still held for review before publication. The Gateway revokes the approval at once, keeps the task, its Instance, branch and history, and runs one correction round with the usual Project check and a fresh independent reviewer. The new approved candidate is held again for a separate decision: [`task:complete`](/api/task/complete), [`task:cancel`](/api/task/cancel) or another `task:request-changes`.
+
+<Note>This endpoint is being built.</Note>
+
+`task:request-changes` works with the Project's `review_before_pr` publish mode, the default today, in which an approved task waits in `waiting_for_review` without a pull request until `task:complete` publishes it. When every approval publishes at once (see [task lifecycle](/concepts/tasks#task-lifecycle)), no task is held unpublished, so reads never offer `request_changes`, and this command goes away with `pr_mode`.
+
+Read the task first. When the correction is possible, [`task:show`](/api/task/show) lists `request_changes` in `hub.available_actions` and names the current approval in `hub.review_approval_id`:
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks/1/request-changes" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "review_approval_id": "<hub.review_approval_id from task:show>",
+    "feedback": "Return 404, not 500, when the Project is missing.",
+    "request_id": "0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10"
+  }'
+```
+
+## Request
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `review_approval_id` | string | The approval to correct, as `hub.review_approval_id` shows it. The request acts only while this approval is current. |
+| `feedback` | string | The correction to make, 1 to 16,000 characters. The implementer and the reviewer receive it exactly as sent. |
+| `request_id` | UUID | Your identifier for this request. Repeat it to retry safely. |
+
+The MCP tool `task-request-changes` takes the same fields with `task`.
+
+## Who can request changes
+
+The caller needs Gateway access, as for the other task lifecycle commands (see [Authentication](/api/overview#authentication)). An orchestrator with that access can use it. A restricted guest, such as a task's own copy, and an MCP caller without task access are refused with `403` and never see the action on a read. This is a task-level action for a task that has no pull request yet; review feedback on a published pull request goes through GitHub (see [While the pull request is open](/concepts/tasks#while-the-pull-request-is-open)).
+
+## Which tasks qualify
+
+The Gateway checks every condition again under the task lock, so a concurrent command cannot slip in between the read and the request:
+
+- The record is a top-level task with `mode: automated`. A task with subtasks qualifies as a whole, after all its subtasks completed.
+- The task is `waiting_for_review` with an approved candidate commit.
+- The approval is held for review before publication: no pull request, no published branch, no recorded merge, and no publication that is still pending or ended without a known outcome.
+- The task's Instance is its own active restricted copy in the task's Project.
+- `review_approval_id` is the current approval. Each approval gets a new identifier, even when a later review approves the same commit, so an older identifier never matches.
+
+## What stays and what changes
+
+The request revokes the approval in the same step that records it. From then on [`task:complete`](/api/task/complete) refuses the task and nothing can publish the revoked candidate. The task moves to `running`.
+
+Everything private stays private and in place. The task keeps its Instance, branch, agents, receipts, completed subtasks and earlier correction rounds, and nothing is pushed, published, merged or removed. Completed subtasks are not reopened or run again.
+
+## The correction round
+
+The round runs on the parent task over the whole combined candidate:
+
+1. The implementer receives the exact feedback once, with the prior candidate commit, on the same copy and branch.
+2. The Project check runs on the new delivery. A commit equal to the prior candidate fails the check and goes back to the implementer.
+3. A fresh independent reviewer, not the implementer and not an earlier reviewer, reviews the new candidate against the feedback and the prior candidate.
+4. When the reviewer requests changes, the implementer reworks in the same round. When the reviewer approves, the task returns to `waiting_for_review` with a new `review_approval_id`.
+
+The new approval is held even if the Project switched to `pr_when_done` during the round, and waits for a separate explicit decision: `task:complete`, which publishes a held approval, `task:cancel`, or another `task:request-changes`. A second `task:request-changes` with the new identifier starts round two on the same copy and branch.
+
+## Retries and recovery
+
+`request_id` makes the request safe to repeat. The same `request_id` with the same `feedback` and `review_approval_id` returns the original Operation and result, after a lost response, a Gateway restart or even a later round, and sends nothing again. The same `request_id` with a different `feedback` or `review_approval_id` returns `409 tasks.idempotency_conflict`.
+
+When the implementer turn cannot be delivered, the check fails three times in a row, or a turn fails, the task keeps its correction and is flagged `needs_attention`. [`task:start`](/api/task/start) resumes the same round with the same feedback and prior candidate. After a Gateway restart the round resumes from its recorded step. Recovery never approves, publishes or completes the task. [`task:cancel`](/api/task/cancel) still ends the task at any point.
+
+## Behavior
+
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Competing commands**: `task:request-changes`, `task:complete`, `task:cancel` and publication steps take the same task lock. Only the first acts; the other answers `409 extension.busy` or, once the approval is revoked or published, its own refusal.
+- **Asynchronous**: Returns HTTP `202 Accepted` with a `tasks.request_changes` Operation. Its result names `task_id`, `request_id`, `round`, the revoked `review_approval_id`, `prior_candidate_commit`, `feedback_sha256` and `replayed`. It never includes a raw receipt.
+- **History**: [`task:show`](/api/task/show) lists each correction round with its request, revoked approval, prior and new candidate, and outcome.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-request-changes` when `tasks` is enabled.
+
+## Flow
+
+<div className="flow-at" data-chart="task/request-changes"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `extension.busy` | Another start, cancel, complete, finish, publication, merge step or correction request holds the task. |
+| `409` | `tasks.subtask_lifecycle` | The record is a subtask; request changes on its top-level task. |
+| `409` | `tasks.not_correctable` | The task is interactive, or not `waiting_for_review` with an approved candidate. |
+| `409` | `tasks.publication_started` | The task has a pull request, a published branch, a recorded merge, or a publication that is pending or has no known outcome. |
+| `409` | `tasks.instance_unavailable` | The task has no active restricted copy of its own. |
+| `409` | `tasks.approval_stale` | `review_approval_id` is not the task's current approval. |
+| `409` | `tasks.idempotency_conflict` | `request_id` was already used with a different `feedback` or `review_approval_id`. |
+| `422` | `validation_failed` | Invalid task ID, `feedback`, `review_approval_id` or `request_id`. |

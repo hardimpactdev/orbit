@@ -104,20 +104,32 @@ pub async fn wait<T>(future: impl Future<Output = Result<T, JobError>>) -> Resul
     }
 }
 
-pub(super) async fn send(
+/// Outcome of sending an order with cancellation coordination, distinguishing a Technician-proven
+/// pre-start fence (`CancelOrderReply::Fenced`) from a delivered receipt.
+#[derive(Debug, Clone)]
+pub enum OrderReceiptOutcome {
+    /// The Technician executed or recalled the order and returned this authoritative receipt.
+    Receipt(ActionResult),
+    /// Cancellation was requested before the order started and the Technician replied
+    /// `CancelOrderReply::Fenced`, proving no worker was created and journaling a permanent fence
+    /// against future delivery.
+    FencedPreStart,
+}
+
+pub(super) async fn send_outcome(
     bus: &Bus,
     node: &str,
     recipient: &str,
     order: &Order,
     timeout: Duration,
-) -> Result<ActionResult, JobError> {
+) -> Result<OrderReceiptOutcome, JobError> {
     let send = bus.send(node, order, timeout);
     let Ok(run) = STEPS.try_with(|s| Arc::clone(&s.run)) else {
-        return send.await;
+        return send.await.map(OrderReceiptOutcome::Receipt);
     };
     // Let the job's existing failure path finish its cleanup after it observes cancellation.
     if is_settling() || run.stopped.load(Ordering::Acquire) {
-        return send.await;
+        return send.await.map(OrderReceiptOutcome::Receipt);
     }
     tokio::pin!(send);
     let result = tokio::select! {
@@ -127,7 +139,7 @@ pub(super) async fn send(
             match bus.call(node, recipient, &call, Duration::from_secs(5)).await {
                 Ok(rpc::CancelOrderReply::Fenced) => {
                     run.stopped.store(true, Ordering::Release);
-                    return Err(rpc::cancelled());
+                    return Ok(OrderReceiptOutcome::FencedPreStart);
                 }
                 Ok(rpc::CancelOrderReply::Signaled | rpc::CancelOrderReply::Finished | rpc::CancelOrderReply::Recovering) => {}
                 Err(error) => {
@@ -142,7 +154,7 @@ pub(super) async fn send(
     if result.error_code.as_deref() == Some(rpc::CANCELLED) {
         run.stopped.store(true, Ordering::Release);
     }
-    Ok(result)
+    Ok(OrderReceiptOutcome::Receipt(result))
 }
 
 #[cfg(test)]

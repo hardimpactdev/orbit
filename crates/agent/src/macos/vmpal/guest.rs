@@ -187,6 +187,38 @@ fn read_receipt(host: &dyn Host, instance: u64, run_id: &str) -> ReceiptFile {
     }
 }
 
+/// The run IDs of the receipt files in the clone's checkout.
+fn receipt_names(host: &dyn Host, instance: u64) -> Result<Vec<String>, String> {
+    let command = VmpalCommand::Exec {
+        name: clone_name(instance),
+        cwd: None,
+        timeout: SCRIPT_TIMEOUT,
+        command: vec![
+            "/bin/ls".into(),
+            "-1".into(),
+            "--".into(),
+            format!("{GUEST_WORKSPACE}/.git/orbit/receipts"),
+        ],
+    };
+    let output = host
+        .run(&command)
+        .map_err(|_| "conn.receipts_unreadable: VMPal could not list the receipts")?;
+    if !output.success {
+        return if output.stderr.contains("No such file") {
+            Ok(Vec::new())
+        } else {
+            Err("conn.receipts_unreadable: the receipts folder could not be listed".into())
+        };
+    }
+    Ok(output
+        .stdout
+        .lines()
+        .filter_map(|file| file.strip_suffix(".json"))
+        .filter(|run| file_id(run))
+        .map(str::to_owned)
+        .collect())
+}
+
 impl<S: HostSource> Guest for VmGuest<S> {
     fn origin(&self, instance: u64) -> Result<String, String> {
         Ok(format!("http://{}", self.forward(instance)?))
@@ -201,6 +233,10 @@ impl<S: HostSource> Guest for VmGuest<S> {
             Ok(host) => read_receipt(host.as_ref(), instance, run_id),
             Err(_) => ReceiptFile::Unreadable,
         }
+    }
+
+    fn receipt_names(&self, instance: u64) -> Result<Vec<String>, String> {
+        receipt_names(self.source.host()?.as_ref(), instance)
     }
 }
 

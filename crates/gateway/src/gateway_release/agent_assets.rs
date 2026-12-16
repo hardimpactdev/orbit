@@ -14,9 +14,18 @@ use axum::{
 };
 use laravel::{container::Inject, http::Request};
 use orbit_gateway_core::{
+    api::constant_time_eq,
     bootstrap::{Agent, ResolvedAgent},
+    db::{
+        self,
+        tools::{AGENT_MANAGER, AGENT_PACKAGE, Release},
+    },
     locks::{Key, ResourceKind},
-    release_assets::{AssetOrigin, Grant},
+    macos_signing::{
+        RetainedDarwinTechnician, SignError, error_code, hub_caller,
+        lookup_retained_darwin_technician,
+    },
+    release_assets::{AssetOrigin, DARWIN_ASSET_NOT_READY, Grant, VerifiedDarwinPin},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -209,6 +218,140 @@ fn unavailable() -> ApiError {
     )
 }
 
+fn forbidden() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "gateway.agent_asset_forbidden",
+        "An active WireGuard peer and a valid download grant are required.",
+    )
+}
+
+fn invalid_darwin_pin(message: &'static str) -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "tool.release_invalid",
+        message,
+    )
+}
+
+fn darwin_not_ready(reason: &'static str, retryable: bool, message: &'static str) -> ApiError {
+    ApiError::conflict(DARWIN_ASSET_NOT_READY, message).with_details(serde_json::json!({
+        "platform": Platform::DarwinArm64.as_str(),
+        "reason": reason,
+        "retryable": retryable,
+    }))
+}
+
+fn darwin_lookup_error(error: SignError) -> ApiError {
+    match error {
+        SignError::InProgress { .. } => darwin_not_ready(
+            "in_progress",
+            true,
+            "A macOS agent signing operation for this commit is still in progress.",
+        ),
+        SignError::BinaryArtifactNotRetained { .. }
+        | SignError::ArtifactNotRetained { .. }
+        | SignError::ChromiumArtifactNotRetained { .. } => darwin_not_ready(
+            "not_retained",
+            false,
+            "The signed macOS agent build for this commit was not retained.",
+        ),
+        SignError::TransferFailed {
+            code:
+                error_code::OUTPUT_UNAVAILABLE | error_code::OUTPUT_MISMATCH | error_code::BAD_RECEIPT,
+            ..
+        }
+        | SignError::IdempotencyConflict(_)
+        | SignError::ArchiveInvalid(_) => darwin_not_ready(
+            "corrupt",
+            false,
+            "The retained signed macOS agent build for this commit failed verification.",
+        ),
+        SignError::ValidationFailed(_) => missing(),
+        SignError::Forbidden { .. }
+        | SignError::PolicyViolation(_)
+        | SignError::NodeUnavailable { .. }
+        | SignError::Busy(_)
+        | SignError::InputDigestMismatch { .. }
+        | SignError::TimedOut(_)
+        | SignError::TransferFailed { .. }
+        | SignError::OperationFailed { .. }
+        | SignError::Internal(_) => unavailable(),
+    }
+}
+
+async fn load_verified_darwin_technician(
+    state: &AppState,
+    database_path: &FsPath,
+    commit: &str,
+) -> ApiResult<RetainedDarwinTechnician> {
+    let caller = hub_caller(state).await.map_err(darwin_lookup_error)?;
+    let storage_root = super::macos_signing::auto::retention_storage_root(database_path)
+        .map_err(darwin_lookup_error)?;
+    lookup_retained_darwin_technician(state, &caller, commit, &storage_root)
+        .await
+        .map_err(darwin_lookup_error)?
+        .ok_or_else(|| {
+            darwin_not_ready(
+                "missing",
+                true,
+                "No verified retained signed macOS agent build is ready for this commit.",
+            )
+        })
+}
+
+async fn resolve_darwin_pin(
+    state: &AppState,
+    database_path: &FsPath,
+    commit: &str,
+    origin: &AssetOrigin,
+) -> ApiResult<VerifiedDarwinPin> {
+    let retained = load_verified_darwin_technician(state, database_path, commit).await?;
+    let release = origin.pin(
+        commit,
+        Platform::DarwinArm64,
+        retained.archive_sha256().as_str().to_owned(),
+    );
+    Ok(VerifiedDarwinPin {
+        commit: commit.to_owned(),
+        release,
+        archive_bytes: retained.archive_bytes(),
+        binary_sha256: retained.binary_sha256().as_str().to_owned(),
+        binary_bytes: retained.binary_bytes(),
+    })
+}
+
+/// Validates a macOS `agent` Tool pin strictly against a verified, durably retained signed Darwin
+/// Technician archive.
+pub(crate) async fn verify_darwin_pin(
+    state: &AppState,
+    desired_version: &str,
+    release: &Release,
+) -> ApiResult<VerifiedDarwinPin> {
+    let origin = release_origin()?;
+    let service = super::service().await?;
+    let verified = resolve_darwin_pin(
+        state,
+        service.settings.database_path(),
+        desired_version,
+        &origin,
+    )
+    .await?;
+    if release.url != verified.release.url
+        || release.source != verified.release.source
+        || release.unit != verified.release.unit
+        || !constant_time_eq(
+            release.sha256.as_bytes(),
+            verified.release.sha256.as_bytes(),
+        )
+    {
+        return Err(invalid_darwin_pin(
+            "macOS agent pin does not match the verified retained signed archive",
+        ));
+    }
+    Ok(verified)
+}
+
 #[derive(Serialize)]
 struct Pin {
     desired_version: String,
@@ -249,14 +392,24 @@ pub(crate) async fn pin(
     }
     let origin = release_origin()?;
     let service = super::service().await?;
-    let digest = service
-        .source
-        .checksum(&state.github_api, Binary::Agent(platform), &commit)
-        .await
-        .map_err(|_| unavailable())?
-        .ok_or_else(missing)?;
+    let release = match platform {
+        Platform::LinuxX86_64 => {
+            let digest = service
+                .source
+                .checksum(&state.github_api, Binary::Agent(platform), &commit)
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or_else(missing)?;
+            origin.pin(&commit, platform, digest)
+        }
+        Platform::DarwinArm64 => {
+            resolve_darwin_pin(&state, service.settings.database_path(), &commit, &origin)
+                .await?
+                .release
+        }
+    };
     Ok(data(Pin {
-        release: origin.pin(&commit, platform, digest),
+        release,
         desired_version: commit,
     }))
 }
@@ -272,7 +425,8 @@ fn release_origin() -> ApiResult<AssetOrigin> {
 }
 
 /// Verifies the published tarball before an automated rollout writes any Tool pins.
-/// `gateway.agent_asset_missing` means the commit has no build for this platform.
+/// `gateway.agent_asset_missing` means the commit has no Linux build;
+/// `gateway.agent_asset_not_ready` means no verified retained signed Darwin build is ready.
 pub(super) async fn rollout_pin(
     source: &crate::github::release::Settings,
     api: &str,
@@ -280,12 +434,28 @@ pub(super) async fn rollout_pin(
     platform: Platform,
 ) -> ApiResult<crate::db::tools::Release> {
     let origin = release_origin()?;
-    let asset = source
-        .download(api, Binary::Agent(platform), commit, &std::env::temp_dir())
-        .await
-        .map_err(|_| unavailable())?
-        .ok_or_else(missing)?;
-    Ok(origin.pin(commit, platform, asset.sha256))
+    match platform {
+        Platform::LinuxX86_64 => {
+            let asset = source
+                .download(api, Binary::Agent(platform), commit, &std::env::temp_dir())
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or_else(missing)?;
+            Ok(origin.pin(commit, platform, asset.sha256))
+        }
+        Platform::DarwinArm64 => {
+            if !super::is_hex(commit, 40) {
+                return Err(missing());
+            }
+            let state = laravel::container::resolve::<AppState>().await?;
+            let service = super::service().await?;
+            Ok(
+                resolve_darwin_pin(&state, service.settings.database_path(), commit, &origin)
+                    .await?
+                    .release,
+            )
+        }
+    }
 }
 
 pub(crate) async fn download(
@@ -296,45 +466,86 @@ pub(crate) async fn download(
     request: Request,
 ) -> ApiResult<Response> {
     platform(&query)?;
-    if request.extension::<Caller>().is_none()
-        || !grant
-            .as_ref()
-            .is_ok_and(|Query(grant)| grant.valid(&commit))
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "gateway.agent_asset_forbidden",
-            "An active WireGuard peer and a valid download grant are required.",
-        ));
+    let Some(caller) = request.extension::<Caller>() else {
+        return Err(forbidden());
+    };
+    let Ok(Query(grant)) = grant else {
+        return Err(forbidden());
+    };
+    if !grant.valid_for_caller(&commit, &caller.node) {
+        return Err(forbidden());
     }
-    let Query(grant) = grant.map_err(|_| unavailable())?;
     let service = super::service().await?;
-    let download = service
-        .source
-        .download(
-            &state.github_api,
-            Binary::Agent(grant.platform),
-            &commit,
-            &std::env::temp_dir(),
-        )
-        .await
-        .map_err(|_| unavailable())?
-        .ok_or_else(missing)?;
-    if download.sha256 != grant.sha256 {
-        return Err(unavailable());
+    match grant.platform {
+        Platform::LinuxX86_64 => {
+            let download = service
+                .source
+                .download(
+                    &state.github_api,
+                    Binary::Agent(grant.platform),
+                    &commit,
+                    &std::env::temp_dir(),
+                )
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or_else(missing)?;
+            if download.sha256 != grant.sha256 {
+                return Err(unavailable());
+            }
+            let file = download.file.into_file();
+            let size = file.metadata().map_err(|_| unavailable())?.len();
+            let file = tokio::fs::File::from_std(file);
+            Ok((
+                [
+                    (header::CONTENT_TYPE, "application/gzip".to_owned()),
+                    (header::CONTENT_LENGTH, size.to_string()),
+                    (header::CACHE_CONTROL, "private, no-store".to_owned()),
+                ],
+                Body::from_stream(ReaderStream::new(file)),
+            )
+                .into_response())
+        }
+        Platform::DarwinArm64 => {
+            let node = db::get_node(&caller.node).await?.ok_or_else(forbidden)?;
+            if !node.agent || node.platform != "macos" {
+                return Err(forbidden());
+            }
+            let origin = release_origin()?;
+            let expected_pin = origin.pin(&commit, Platform::DarwinArm64, grant.sha256.clone());
+            let tool = db::tools::find(&caller.node, AGENT_MANAGER, AGENT_PACKAGE)
+                .await?
+                .ok_or_else(forbidden)?;
+            if tool.desired_version.as_deref() != Some(commit.as_str())
+                || tool.release.as_ref() != Some(&expected_pin)
+            {
+                return Err(forbidden());
+            }
+            let retained =
+                load_verified_darwin_technician(&state, service.settings.database_path(), &commit)
+                    .await?;
+            if !constant_time_eq(
+                retained.archive_sha256().as_str().as_bytes(),
+                grant.sha256.as_bytes(),
+            ) {
+                return Err(darwin_not_ready(
+                    "digest_mismatch",
+                    false,
+                    "The download grant digest does not match the verified retained signed macOS agent archive.",
+                ));
+            }
+            let size = retained.archive_bytes();
+            let bytes = retained.into_archive();
+            Ok((
+                [
+                    (header::CONTENT_TYPE, "application/gzip".to_owned()),
+                    (header::CONTENT_LENGTH, size.to_string()),
+                    (header::CACHE_CONTROL, "private, no-store".to_owned()),
+                ],
+                Body::from(bytes),
+            )
+                .into_response())
+        }
     }
-    let file = download.file.into_file();
-    let size = file.metadata().map_err(|_| unavailable())?.len();
-    let file = tokio::fs::File::from_std(file);
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/gzip".to_owned()),
-            (header::CONTENT_LENGTH, size.to_string()),
-            (header::CACHE_CONTROL, "private, no-store".to_owned()),
-        ],
-        Body::from_stream(ReaderStream::new(file)),
-    )
-        .into_response())
 }
 
 #[cfg(test)]
@@ -342,6 +553,7 @@ mod tests {
     use super::*;
     use crate::api::tests::{GatewayRequests as _, SERVING_IP, record_serving};
     use laravel::Application;
+    use orbit_gateway_core::macos_signing::APPROVED_REPOSITORY;
 
     fn tarball(entries: &[(&str, tar::EntryType)]) -> Download {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -418,7 +630,7 @@ mod tests {
         record_serving().await;
         let origin = AssetOrigin::configured().unwrap();
         let pin = origin.pin(&"a".repeat(40), Platform::LinuxX86_64, "b".repeat(64));
-        let signed = orbit_gateway_core::release_assets::for_order(&pin).unwrap();
+        let signed = orbit_gateway_core::release_assets::for_order(&pin, "prod1").unwrap();
         let path = |url: &str| {
             url.strip_prefix("https://gateway.orbit")
                 .unwrap()
@@ -463,69 +675,955 @@ mod tests {
 
         let linux = origin.pin(&commit, Platform::LinuxX86_64, "b".repeat(64));
         assert_eq!(linux.url, base);
-        let signed = orbit_gateway_core::release_assets::for_order(&linux).unwrap();
+        let signed = orbit_gateway_core::release_assets::for_order(&linux, "prod1").unwrap();
         assert!(!signed.url.contains("platform="));
+        assert!(!signed.url.contains("node="));
         let linux_grant = grant(&signed.url);
         assert_eq!(linux_grant.platform, Platform::LinuxX86_64);
-        assert!(linux_grant.valid(&commit));
+        assert_eq!(linux_grant.node, None);
+        assert!(linux_grant.valid_for_caller(&commit, "prod1"));
 
         let darwin = origin.pin(&commit, Platform::DarwinArm64, "b".repeat(64));
         assert_eq!(darwin.url, format!("{base}?platform=darwin-arm64"));
-        // Renewing a stored macOS pin twice still signs for the macOS build.
+        // Renewing a stored macOS pin twice still signs for the macOS build and binds the node.
         for _ in 0..2 {
-            let signed = orbit_gateway_core::release_assets::for_order(&darwin).unwrap();
+            let signed = orbit_gateway_core::release_assets::for_order(&darwin, "nick").unwrap();
             assert!(
                 signed
                     .url
-                    .starts_with(&format!("{base}?platform=darwin-arm64&"))
+                    .starts_with(&format!("{base}?platform=darwin-arm64&node=nick&"))
             );
             let grant = grant(&signed.url);
             assert_eq!(grant.platform, Platform::DarwinArm64);
-            assert!(grant.valid(&commit));
+            assert_eq!(grant.node.as_deref(), Some("nick"));
+            assert!(grant.valid_for_caller(&commit, "nick"));
+            assert!(!grant.valid_for_caller(&commit, "mini"));
         }
     }
 
     #[laravel::test(app = testing)]
-    async fn download_refuses_a_grant_for_another_platform_or_digest(app: Application) {
+    async fn download_refuses_a_grant_for_another_platform_node_or_digest(app: Application) {
         record_serving().await;
+        let nick_ip: [u8; 4] = [10, 44, 0, 31];
+        let mini_ip: [u8; 4] = [10, 44, 0, 20];
+        db::access::insert_operator_node("nick", "10.44.0.31", "macos", chrono::Utc::now())
+            .await
+            .unwrap();
+        db::enable_node_agent("nick", "UNICKKEY").await.unwrap();
+        db::access::insert_operator_node("mini", "10.44.0.20", "macos", chrono::Utc::now())
+            .await
+            .unwrap();
+        db::enable_node_agent("mini", "UMINIKEY").await.unwrap();
+
         let origin = AssetOrigin::configured().unwrap();
         let commit = "a".repeat(40);
+        let pin = origin.pin(&commit, Platform::DarwinArm64, "b".repeat(64));
+        let tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+            .await
+            .unwrap()
+            .unwrap();
+        db::tools::set_intent(
+            tool.id,
+            Some(&commit),
+            None,
+            Some(&pin),
+            "updating",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+
         let path = |url: &str| {
             url.strip_prefix("https://gateway.orbit")
                 .unwrap()
                 .to_owned()
         };
-        let darwin = orbit_gateway_core::release_assets::for_order(&origin.pin(
-            &commit,
-            Platform::DarwinArm64,
-            "b".repeat(64),
-        ))
-        .unwrap();
-        let linux = orbit_gateway_core::release_assets::for_order(&origin.pin(
-            &commit,
-            Platform::LinuxX86_64,
-            "b".repeat(64),
-        ))
+        let darwin = orbit_gateway_core::release_assets::for_order(&pin, "nick").unwrap();
+        let linux = orbit_gateway_core::release_assets::for_order(
+            &origin.pin(&commit, Platform::LinuxX86_64, "b".repeat(64)),
+            "prod1",
+        )
         .unwrap();
         let forged = [
             darwin.url.replace("platform=darwin-arm64&", ""),
             darwin
                 .url
                 .replace("platform=darwin-arm64", "platform=linux-x86_64"),
+            darwin.url.replace("node=nick&", ""),
+            darwin.url.replace("node=nick", "node=mini"),
             linux.url.replace("?", "?platform=darwin-arm64&"),
             darwin.url.replace(&"b".repeat(64), &"c".repeat(64)),
+            darwin.url.replace(&commit, &"d".repeat(40)),
         ];
         for url in forged {
             app.get(path(&url))
-                .with_ip(SERVING_IP)
+                .with_ip(nick_ip)
                 .await
                 .assert_status(StatusCode::FORBIDDEN);
         }
-        // A valid macOS grant reaches release retrieval.
+        // Another WireGuard peer cannot use nick's node-bound grant.
+        for wrong_peer in [mini_ip, [10, 44, 0, 1]] {
+            app.get(path(&darwin.url))
+                .with_ip(wrong_peer)
+                .await
+                .assert_status(StatusCode::FORBIDDEN);
+        }
+        // A valid node-bound macOS grant reaches retained signed lookup and fails closed when missing.
         app.get(path(&darwin.url))
+            .with_ip(nick_ip)
+            .await
+            .assert_status(StatusCode::CONFLICT)
+            .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+            .assert_json_path("error.details.reason", "missing")
+            .assert_json_path("error.details.retryable", true);
+    }
+
+    const COMMIT_SIGNED: &str = "1111111111111111111111111111111111111111";
+    const COMMIT_UNSIGNED: &str = "2222222222222222222222222222222222222222";
+    const COMMIT_EPHEMERAL: &str = "3333333333333333333333333333333333333333";
+    const NICK_IP: [u8; 4] = [10, 44, 0, 31];
+    const MINI_IP: [u8; 4] = [10, 44, 0, 20];
+
+    fn gzip_tar(entry_name: &str, contents: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let gzip = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::fast());
+            let mut archive = tar::Builder::new(gzip);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o755);
+            header.set_size(contents.len() as u64);
+            archive
+                .append_data(&mut header, entry_name, contents)
+                .unwrap();
+            archive.into_inner().unwrap().finish().unwrap();
+        }
+        buf
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> orbit_proto::macos_signing::Sha256Hex {
+        orbit_proto::macos_signing::Sha256Hex::parse(&format!("{:x}", Sha256::digest(bytes)))
+            .expect("valid sha256")
+    }
+
+    fn testing_with_retained_store() -> Application {
+        use std::sync::Arc;
+
+        #[expect(
+            dead_code,
+            reason = "owns the per-test temporary directory until the Application drops"
+        )]
+        #[derive(Clone)]
+        struct TempRootGuard(Arc<tempfile::TempDir>);
+
+        let temp = Arc::new(tempfile::tempdir().expect("tempdir for retained signing store"));
+        let db_path = temp.path().join("orbit.db");
+        let db_str = db_path.to_string_lossy().into_owned();
+        let guard = TempRootGuard(Arc::clone(&temp));
+
+        crate::app::testing_builder(|_| {})
+            .with_config(move |config, _| {
+                config.set(AssetOrigin::parse("https://gateway.orbit").unwrap());
+                config.set(guard.clone());
+            })
+            .with_services(move |services| {
+                let db_str = db_str.clone();
+                services.singleton(move |_| {
+                    let db_str = db_str.clone();
+                    async move {
+                        Ok(crate::gateway_release::Service {
+                            settings: crate::gateway_release::Settings::from_config(
+                                &db_str,
+                                "127.0.0.1:8080",
+                                3,
+                            )
+                            .expect("valid test release settings"),
+                            source: crate::github::release::Settings::new(
+                                crate::github::release::DEFAULT_REPOSITORY,
+                                crate::github::release::DEFAULT_CHECK.into(),
+                            )
+                            .expect("valid test release source"),
+                            wake: Default::default(),
+                        })
+                    }
+                });
+            })
+            .create()
+    }
+
+    async fn setup_signing_and_macos_nodes(
+        app: &Application,
+        signed_tar: Vec<u8>,
+        signed_bin: Vec<u8>,
+    ) -> (AppState, std::path::PathBuf) {
+        use std::sync::{Arc, Mutex};
+
+        use crate::bus::{Bus, fake::Agent};
+        use orbit_proto::macos_signing::{
+            BinarySignOrder, BinarySignReceipt, OutputObjectRef, SIGNING_HOST, TRUSTED_TEAM_ID,
+        };
+        use orbit_proto::{action, object};
+
+        let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&slot);
+        let agent = Agent::new_with_node(move |node, kind, params| {
+            assert_eq!(kind, action::MACOS_APP_SIGN);
+            assert_eq!(node, SIGNING_HOST);
+            let order: BinarySignOrder =
+                serde_json::from_value(params.clone()).expect("valid BinarySignOrder");
+            order.validate().expect("order validates");
+            let agent = slot_cb.lock().unwrap().clone().unwrap();
+            let out_bucket = object::out_bucket(orbit_proto::DEFAULT_SUBJECT_PREFIX, node);
+            agent.put_object(
+                &out_bucket,
+                order.output_object.as_str(),
+                signed_tar.clone(),
+            );
+            let receipt = BinarySignReceipt {
+                binary: order.binary,
+                binary_name: order.binary.binary_name().into(),
+                identifier: order.expected_identifier,
+                team_id: TRUSTED_TEAM_ID.into(),
+                source_commit: order.source_commit,
+                sha256: sha256_hex(&signed_tar),
+                bytes: signed_tar.len() as u64,
+                binary_sha256: sha256_hex(&signed_bin),
+                binary_bytes: signed_bin.len() as u64,
+                output: OutputObjectRef {
+                    bucket: out_bucket,
+                    object: order.output_object,
+                },
+            };
+            Ok(serde_json::to_value(receipt).unwrap())
+        });
+        *slot.lock().unwrap() = Some(Arc::clone(&agent));
+
+        record_serving().await;
+        db::access::insert_operator_node("nick", "10.44.0.31", "macos", chrono::Utc::now())
+            .await
+            .unwrap();
+        db::enable_node_agent("nick", "UNICKKEY").await.unwrap();
+        db::access::insert_operator_node(SIGNING_HOST, "10.44.0.20", "macos", chrono::Utc::now())
+            .await
+            .unwrap();
+        db::enable_node_agent(SIGNING_HOST, "UMINIKEY")
+            .await
+            .unwrap();
+        db::record_seal_key(SIGNING_HOST, &agent.seal_key(SIGNING_HOST))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat(SIGNING_HOST, chrono::Utc::now())
+            .await
+            .unwrap();
+
+        let state = (*crate::api::tests::state(app).await).clone();
+        let mut signing_state = state;
+        signing_state.bus = Arc::new(
+            Bus::new(signing_state.nats.clone(), &signing_state.subject_prefix).with_agent(agent),
+        );
+        let service = crate::gateway_release::service().await.unwrap();
+        let store = crate::gateway_release::macos_signing::auto::retention_storage_root(
+            service.settings.database_path(),
+        )
+        .unwrap();
+        (signing_state, store)
+    }
+
+    async fn sign_retained_technician(
+        signing_state: &AppState,
+        commit: &str,
+        unsigned_tar: &[u8],
+        store: &FsPath,
+        key: &str,
+    ) -> orbit_gateway_core::macos_signing::RetainedSignedArtifact {
+        use orbit_gateway_core::macos_signing::{
+            ApprovedArtifact, ApprovedBinaryRelease, BinaryTarget, SignArtifactRequest,
+            sign_artifact_retained_bytes,
+        };
+
+        let caller = hub_caller(signing_state).await.unwrap();
+        let req = SignArtifactRequest::new(
+            ApprovedArtifact::Binary(
+                ApprovedBinaryRelease::new(
+                    BinaryTarget::DarwinTechnician,
+                    APPROVED_REPOSITORY,
+                    commit,
+                    sha256_hex(unsigned_tar),
+                )
+                .unwrap(),
+            ),
+            key,
+        )
+        .unwrap();
+        sign_artifact_retained_bytes(signing_state, &caller, req, unsigned_tar, store)
+            .await
+            .unwrap()
+    }
+
+    async fn start_fake_github(linux_tar: Vec<u8>, unsigned_darwin_tar: Vec<u8>) -> String {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use orbit_gateway_test_support::github::{TEST_KEY, store_app};
+        use serde_json::json;
+
+        store_app(TEST_KEY).await;
+        let linux_sha = format!("{:x}", Sha256::digest(&linux_tar));
+        let darwin_sha = format!("{:x}", Sha256::digest(&unsigned_darwin_tar));
+        let linux_len = linux_tar.len();
+        let darwin_len = unsigned_darwin_tar.len();
+
+        let routes = Router::new()
+            .route(
+                "/repos/hardimpactdev/orbit/installation",
+                get(async || Json(json!({"id": 5}))),
+            )
+            .route(
+                "/app/installations/5/access_tokens",
+                post(async || {
+                    Json(json!({
+                        "token": "fixture",
+                        "permissions": {"contents": "read"},
+                        "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339()
+                    }))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/tags/builds-main",
+                get(async || Json(json!({"id": 1}))),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/1/assets",
+                get(move || async move {
+                    let linux_name = format!("orbit-agent-{COMMIT_SIGNED}-linux-x86_64.tar.gz");
+                    let darwin_signed_commit =
+                        format!("orbit-agent-{COMMIT_SIGNED}-darwin-arm64.tar.gz");
+                    let darwin_unsigned_commit =
+                        format!("orbit-agent-{COMMIT_UNSIGNED}-darwin-arm64.tar.gz");
+                    Json(vec![
+                        json!({"id": 1, "name": linux_name, "size": linux_len, "state": "uploaded"}),
+                        json!({"id": 2, "name": format!("{linux_name}.sha256"), "size": 140, "state": "uploaded"}),
+                        json!({"id": 3, "name": darwin_signed_commit, "size": darwin_len, "state": "uploaded"}),
+                        json!({"id": 4, "name": format!("{darwin_signed_commit}.sha256"), "size": 140, "state": "uploaded"}),
+                        json!({"id": 5, "name": darwin_unsigned_commit, "size": darwin_len, "state": "uploaded"}),
+                        json!({"id": 6, "name": format!("{darwin_unsigned_commit}.sha256"), "size": 140, "state": "uploaded"}),
+                    ])
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/1",
+                get({
+                    let linux_tar = linux_tar.clone();
+                    move || {
+                        let bytes = linux_tar.clone();
+                        async move { bytes }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/2",
+                get({
+                    let linux_sha = linux_sha.clone();
+                    move || {
+                        let line = format!(
+                            "{linux_sha}  orbit-agent-{COMMIT_SIGNED}-linux-x86_64.tar.gz\n"
+                        );
+                        async move { line }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/3",
+                get({
+                    let unsigned_darwin_tar = unsigned_darwin_tar.clone();
+                    move || {
+                        let bytes = unsigned_darwin_tar.clone();
+                        async move { bytes }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/4",
+                get({
+                    let darwin_sha = darwin_sha.clone();
+                    move || {
+                        let line = format!(
+                            "{darwin_sha}  orbit-agent-{COMMIT_SIGNED}-darwin-arm64.tar.gz\n"
+                        );
+                        async move { line }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/5",
+                get(move || {
+                    let bytes = unsigned_darwin_tar.clone();
+                    async move { bytes }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/6",
+                get(move || {
+                    let line = format!(
+                        "{darwin_sha}  orbit-agent-{COMMIT_UNSIGNED}-darwin-arm64.tar.gz\n"
+                    );
+                    async move { line }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[laravel::test(app = testing_with_retained_store)]
+    async fn darwin_pin_rollout_and_node_bound_download_serve_only_verified_retained_signed_bytes(
+        app: Application,
+    ) {
+        let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
+        let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
+        let signed_tar = gzip_tar("orbit-agent", &signed_bin);
+        let linux_tar = gzip_tar("orbit-agent", b"linux-agent-binary");
+        let signed_archive_sha = format!("{:x}", Sha256::digest(&signed_tar));
+        let signed_bin_sha = format!("{:x}", Sha256::digest(&signed_bin));
+        let unsigned_darwin_sha = format!("{:x}", Sha256::digest(&unsigned_darwin_tar));
+        let linux_sha = format!("{:x}", Sha256::digest(&linux_tar));
+        assert_ne!(signed_archive_sha, signed_bin_sha);
+        assert_ne!(signed_archive_sha, unsigned_darwin_sha);
+
+        let (signing_state, store) =
+            setup_signing_and_macos_nodes(&app, signed_tar.clone(), signed_bin).await;
+        sign_retained_technician(
+            &signing_state,
+            COMMIT_SIGNED,
+            &unsigned_darwin_tar,
+            &store,
+            "retain-signed-commit",
+        )
+        .await;
+        // Take mini offline so every read proves zero re-signing.
+        signing_state
+            .presence
+            .forget(orbit_proto::macos_signing::SIGNING_HOST);
+
+        let github_api = start_fake_github(linux_tar.clone(), unsigned_darwin_tar).await;
+        let service = crate::gateway_release::service().await.unwrap();
+        let origin = AssetOrigin::configured().unwrap();
+
+        // 1. Darwin pin route returns strictly the retained signed archive (not unsigned GitHub).
+        let pin_resp = app
+            .get(format!(
+                "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+            ))
+            .with_ip(SERVING_IP)
+            .await;
+        pin_resp
+            .assert_ok()
+            .assert_json_path("data.desired_version", COMMIT_SIGNED)
+            .assert_json_path(
+                "data.release.url",
+                format!(
+                    "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_SIGNED}/download?platform=darwin-arm64"
+                ),
+            )
+            .assert_json_path("data.release.sha256", signed_archive_sha.as_str())
+            .assert_json_path("data.release.source", "orbit-agent");
+
+        // 2. rollout_pin for Darwin returns the exact same verified signed Release.
+        let rolled = rollout_pin(
+            &service.source,
+            &github_api,
+            COMMIT_SIGNED,
+            Platform::DarwinArm64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rolled,
+            origin.pin(
+                COMMIT_SIGNED,
+                Platform::DarwinArm64,
+                signed_archive_sha.clone()
+            )
+        );
+
+        // 3. Admit the signed pin via tool:update on nick, mint node-bound order URL, and download.
+        let nick_tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+            .await
+            .unwrap()
+            .unwrap();
+        app.post(format!("/api/v1/tools/{}/update", nick_tool.id))
+            .with_ip(SERVING_IP)
+            .json(serde_json::json!({
+                "desired_version": COMMIT_SIGNED,
+                "release": rolled,
+            }))
+            .await
+            .assert_status(StatusCode::ACCEPTED);
+
+        let updated_tool = db::tools::get(nick_tool.id).await.unwrap().unwrap();
+        let order_input = crate::operations::tools::input(&updated_tool, false)
+            .await
+            .unwrap();
+        let download_url = order_input["release"]["url"].as_str().unwrap();
+        assert!(download_url.contains("platform=darwin-arm64"));
+        assert!(download_url.contains("node=nick"));
+        let download_path = download_url
+            .strip_prefix("https://gateway.orbit")
+            .unwrap()
+            .to_owned();
+
+        async fn get_raw(
+            app: &Application,
+            uri: &str,
+            ip: [u8; 4],
+        ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+            use axum::extract::ConnectInfo;
+            use std::net::{IpAddr, SocketAddr};
+            use tower::ServiceExt as _;
+
+            let mut req = axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri(uri)
+                .header(header::HOST, "gateway.orbit")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(IpAddr::from(ip), 44321)));
+            let resp = app.clone().into_router().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, headers, body)
+        }
+
+        let (dl_status, dl_headers, dl_body) = get_raw(&app, &download_path, NICK_IP).await;
+        assert_eq!(dl_status, StatusCode::OK);
+        assert_eq!(
+            dl_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/gzip")
+        );
+        assert_eq!(
+            dl_headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(signed_tar.len().to_string().as_str())
+        );
+        assert_eq!(
+            dl_headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(dl_body, signed_tar);
+
+        // 4. Wrong node (mini, serving), wrong commit, and wrong digest are all refused.
+        app.get(&download_path)
+            .with_ip(MINI_IP)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        app.get(&download_path)
             .with_ip(SERVING_IP)
             .await
-            .assert_status(StatusCode::BAD_GATEWAY);
+            .assert_status(StatusCode::FORBIDDEN);
+        app.get(download_path.replace(COMMIT_SIGNED, COMMIT_UNSIGNED))
+            .with_ip(NICK_IP)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        app.get(download_path.replace(&signed_archive_sha, &unsigned_darwin_sha))
+            .with_ip(NICK_IP)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+
+        // 5. Clearing or changing nick's stored pin causes the previously minted grant to be refused.
+        db::tools::set_intent(
+            nick_tool.id,
+            Some(COMMIT_UNSIGNED),
+            None,
+            Some(&origin.pin(
+                COMMIT_UNSIGNED,
+                Platform::DarwinArm64,
+                signed_archive_sha.clone(),
+            )),
+            "installed",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        app.get(&download_path)
+            .with_ip(NICK_IP)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+
+        // 6. Existing Linux rollout_pin and GitHub-backed download stay unchanged.
+        let linux_pin = rollout_pin(
+            &service.source,
+            &github_api,
+            COMMIT_SIGNED,
+            Platform::LinuxX86_64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            linux_pin,
+            origin.pin(COMMIT_SIGNED, Platform::LinuxX86_64, linux_sha)
+        );
+    }
+
+    #[laravel::test(app = testing_with_retained_store)]
+    async fn darwin_missing_unsigned_not_retained_and_corrupt_fail_closed_with_not_ready_status(
+        app: Application,
+    ) {
+        use orbit_gateway_core::macos_signing::{
+            ApprovedArtifact, ApprovedBinaryRelease, BinaryTarget, SignArtifactRequest,
+            sign_artifact_bytes,
+        };
+
+        let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
+        let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
+        let signed_tar = gzip_tar("orbit-agent", &signed_bin);
+        let linux_tar = gzip_tar("orbit-agent", b"linux-agent-binary");
+        let signed_archive_sha = format!("{:x}", Sha256::digest(&signed_tar));
+        let signed_bin_sha = format!("{:x}", Sha256::digest(&signed_bin));
+
+        let (signing_state, store) =
+            setup_signing_and_macos_nodes(&app, signed_tar.clone(), signed_bin).await;
+        let retained = sign_retained_technician(
+            &signing_state,
+            COMMIT_SIGNED,
+            &unsigned_darwin_tar,
+            &store,
+            "retain-for-corruption-test",
+        )
+        .await;
+
+        // Also run an ephemeral (non-retained) signing operation for COMMIT_EPHEMERAL.
+        let caller = hub_caller(&signing_state).await.unwrap();
+        let eph_req = SignArtifactRequest::new(
+            ApprovedArtifact::Binary(
+                ApprovedBinaryRelease::new(
+                    BinaryTarget::DarwinTechnician,
+                    APPROVED_REPOSITORY,
+                    COMMIT_EPHEMERAL,
+                    sha256_hex(&unsigned_darwin_tar),
+                )
+                .unwrap(),
+            ),
+            "ephemeral-non-retained-commit",
+        )
+        .unwrap();
+        sign_artifact_bytes(&signing_state, &caller, eph_req, &unsigned_darwin_tar)
+            .await
+            .unwrap();
+
+        let github_api = start_fake_github(linux_tar, unsigned_darwin_tar).await;
+        let service = crate::gateway_release::service().await.unwrap();
+        let origin = AssetOrigin::configured().unwrap();
+        let nick_tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. Missing (even though GitHub has an unsigned Darwin build for COMMIT_UNSIGNED).
+        app.get(format!(
+            "/api/v1/gateway/agent-assets/{COMMIT_UNSIGNED}?platform=darwin-arm64"
+        ))
+        .with_ip(SERVING_IP)
+        .await
+        .assert_status(StatusCode::CONFLICT)
+        .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+        .assert_json_path("error.details.reason", "missing")
+        .assert_json_path("error.details.retryable", true);
+        let err = rollout_pin(
+            &service.source,
+            &github_api,
+            COMMIT_UNSIGNED,
+            Platform::DarwinArm64,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        assert_eq!(err.code, DARWIN_ASSET_NOT_READY);
+
+        // 2. Non-authoritative failed sibling alongside COMMIT_SIGNED still resolves 200 OK,
+        //    whereas an active `running` sibling returns retryable `in_progress`.
+        let failed_sibling = uuid::Uuid::new_v4();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'failed', ?5, 'codesign failed', ?6)",
+        )
+        .unwrap()
+        .bind(failed_sibling.to_string())
+        .bind(orbit_proto::macos_signing::SIGNING_HOST)
+        .bind(orbit_proto::action::MACOS_APP_SIGN)
+        .bind(retained.signed.operation.input.to_string())
+        .bind(error_code::SIGN_FAILED)
+        .bind(db::ts(chrono::Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+        app.get(format!(
+            "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+        ))
+        .with_ip(SERVING_IP)
+        .await
+        .assert_ok()
+        .assert_json_path("data.release.sha256", signed_archive_sha.as_str());
+        db::sql("DELETE FROM operations WHERE id = ?1")
+            .unwrap()
+            .bind(failed_sibling.to_string())
+            .update()
+            .await
+            .unwrap();
+
+        let running_sibling = uuid::Uuid::new_v4();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+        )
+        .unwrap()
+        .bind(running_sibling.to_string())
+        .bind(orbit_proto::macos_signing::SIGNING_HOST)
+        .bind(orbit_proto::action::MACOS_APP_SIGN)
+        .bind(retained.signed.operation.input.to_string())
+        .bind(db::ts(chrono::Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+        app.get(format!(
+            "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+        ))
+        .with_ip(SERVING_IP)
+        .await
+        .assert_status(StatusCode::CONFLICT)
+        .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+        .assert_json_path("error.details.reason", "in_progress")
+        .assert_json_path("error.details.retryable", true);
+        db::sql("DELETE FROM operations WHERE id = ?1")
+            .unwrap()
+            .bind(running_sibling.to_string())
+            .update()
+            .await
+            .unwrap();
+
+        // 3. Ephemeral non-retained signing fails closed with not_retained.
+        app.get(format!(
+            "/api/v1/gateway/agent-assets/{COMMIT_EPHEMERAL}?platform=darwin-arm64"
+        ))
+        .with_ip(SERVING_IP)
+        .await
+        .assert_status(StatusCode::CONFLICT)
+        .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+        .assert_json_path("error.details.reason", "not_retained")
+        .assert_json_path("error.details.retryable", false);
+
+        // 3. Validly signed grant whose digest does not match retained signed archive (e.g. binary_sha256)
+        //    fails closed at download.
+        let wrong_digest_pin =
+            origin.pin(COMMIT_SIGNED, Platform::DarwinArm64, signed_bin_sha.clone());
+        db::tools::set_intent(
+            nick_tool.id,
+            Some(COMMIT_SIGNED),
+            None,
+            Some(&wrong_digest_pin),
+            "updating",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let wrong_digest_signed =
+            orbit_gateway_core::release_assets::for_order(&wrong_digest_pin, "nick").unwrap();
+        app.get(
+            wrong_digest_signed
+                .url
+                .strip_prefix("https://gateway.orbit")
+                .unwrap(),
+        )
+        .with_ip(NICK_IP)
+        .await
+        .assert_status(StatusCode::CONFLICT)
+        .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+        .assert_json_path("error.details.reason", "digest_mismatch");
+
+        // 4. Mint a valid grant for COMMIT_SIGNED, then corrupt the retained file on disk:
+        //    pin, rollout_pin, tool:update, tool:converge, and download all fail closed as corrupt.
+        let valid_pin = origin.pin(
+            COMMIT_SIGNED,
+            Platform::DarwinArm64,
+            signed_archive_sha.clone(),
+        );
+        db::tools::set_intent(
+            nick_tool.id,
+            Some(COMMIT_SIGNED),
+            None,
+            Some(&valid_pin),
+            "installed",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let valid_signed =
+            orbit_gateway_core::release_assets::for_order(&valid_pin, "nick").unwrap();
+        let download_path = valid_signed
+            .url
+            .strip_prefix("https://gateway.orbit")
+            .unwrap()
+            .to_owned();
+
+        // Corrupt the retained signed archive bytes on disk.
+        let mut tampered = fs::read(&retained.retained.artifact).unwrap();
+        *tampered.last_mut().unwrap() ^= 0xff;
+        fs::write(&retained.retained.artifact, &tampered).unwrap();
+
+        app.get(format!(
+            "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+        ))
+        .with_ip(SERVING_IP)
+        .await
+        .assert_status(StatusCode::CONFLICT)
+        .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+        .assert_json_path("error.details.reason", "corrupt")
+        .assert_json_path("error.details.retryable", false);
+
+        app.get(&download_path)
+            .with_ip(NICK_IP)
+            .await
+            .assert_status(StatusCode::CONFLICT)
+            .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+            .assert_json_path("error.details.reason", "corrupt")
+            .assert_json_path("error.details.retryable", false);
+
+        app.post(format!("/api/v1/tools/{}/update", nick_tool.id))
+            .with_ip(SERVING_IP)
+            .json(serde_json::json!({
+                "desired_version": COMMIT_SIGNED,
+                "release": valid_pin,
+            }))
+            .await
+            .assert_status(StatusCode::CONFLICT)
+            .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+            .assert_json_path("error.details.reason", "corrupt");
+
+        app.post("/api/v1/nodes/nick/tools/converge")
+            .with_ip(SERVING_IP)
+            .json(serde_json::json!({"tool_ids": [nick_tool.id]}))
+            .await
+            .assert_status(StatusCode::CONFLICT)
+            .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+            .assert_json_path("error.details.reason", "corrupt");
+    }
+
+    #[laravel::test(app = testing_with_retained_store)]
+    async fn darwin_manual_apply_and_converge_reject_unsupported_pins_while_preserving_reads(
+        app: Application,
+    ) {
+        let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
+        let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
+        let signed_tar = gzip_tar("orbit-agent", &signed_bin);
+        let signed_archive_sha = format!("{:x}", Sha256::digest(&signed_tar));
+        let signed_bin_sha = format!("{:x}", Sha256::digest(&signed_bin));
+        let unsigned_darwin_sha = format!("{:x}", Sha256::digest(&unsigned_darwin_tar));
+
+        let (signing_state, store) =
+            setup_signing_and_macos_nodes(&app, signed_tar, signed_bin).await;
+        sign_retained_technician(
+            &signing_state,
+            COMMIT_SIGNED,
+            &unsigned_darwin_tar,
+            &store,
+            "retain-for-manual-apply",
+        )
+        .await;
+
+        let origin = AssetOrigin::configured().unwrap();
+        let nick_tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+            .await
+            .unwrap()
+            .unwrap();
+        let update_uri = format!("/api/v1/tools/{}/update", nick_tool.id);
+
+        // Unsupported direct pins fail with 422 tool.release_invalid: arbitrary URL, Linux URL,
+        // non-40-char version, unsigned digest, binary digest instead of archive digest.
+        for payload in [
+            serde_json::json!({
+                "desired_version": COMMIT_SIGNED,
+                "release": {
+                    "url": "https://evil.example/orbit-agent-darwin.tar.gz",
+                    "sha256": signed_archive_sha,
+                    "source": "orbit-agent",
+                }
+            }),
+            serde_json::json!({
+                "desired_version": COMMIT_SIGNED,
+                "release": origin.pin(COMMIT_SIGNED, Platform::LinuxX86_64, signed_archive_sha.clone()),
+            }),
+            serde_json::json!({
+                "desired_version": "v2",
+                "release": origin.pin(COMMIT_SIGNED, Platform::DarwinArm64, signed_archive_sha.clone()),
+            }),
+            serde_json::json!({
+                "desired_version": COMMIT_SIGNED,
+                "release": origin.pin(COMMIT_SIGNED, Platform::DarwinArm64, unsigned_darwin_sha),
+            }),
+            serde_json::json!({
+                "desired_version": COMMIT_SIGNED,
+                "release": origin.pin(COMMIT_SIGNED, Platform::DarwinArm64, signed_bin_sha),
+            }),
+        ] {
+            app.post(&update_uri)
+                .with_ip(SERVING_IP)
+                .json(payload)
+                .await
+                .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
+                .assert_json_path("error.code", "tool.release_invalid");
+        }
+
+        // A pre-existing arbitrary stored pin cannot bypass empty update or converge, while
+        // read-only tool inspection and non-agent macOS tools remain operable.
+        let legacy = Release {
+            url: "https://evil.example/legacy-unsigned.tar.gz".into(),
+            sha256: signed_archive_sha,
+            source: "orbit-agent".into(),
+            unit: None,
+        };
+        db::tools::set_intent(
+            nick_tool.id,
+            Some(COMMIT_SIGNED),
+            None,
+            Some(&legacy),
+            "installed",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+
+        app.get("/api/v1/tools?node=nick")
+            .with_ip(SERVING_IP)
+            .await
+            .assert_ok();
+        app.get(format!("/api/v1/tools/{}", nick_tool.id))
+            .with_ip(SERVING_IP)
+            .await
+            .assert_ok();
+        app.post(&update_uri)
+            .with_ip(SERVING_IP)
+            .json(serde_json::json!({}))
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
+            .assert_json_path("error.code", "tool.release_invalid");
+        app.post("/api/v1/nodes/nick/tools/converge")
+            .with_ip(SERVING_IP)
+            .json(serde_json::json!({}))
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
+            .assert_json_path("error.code", "tool.release_invalid");
     }
 
     #[laravel::test(app = testing)]

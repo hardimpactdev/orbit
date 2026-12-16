@@ -168,6 +168,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "status": status,
         "mode": r.mode,
         "interactive": interactive,
+        "corrections": crate::correction::history(r).await?,
         "issue": r.issue,
         "pr_mode": publish::mode(r).await?,
         "runner": runner::view(runner.as_ref()),
@@ -285,6 +286,10 @@ async fn hub_state(
     }
     if End::Cancel.check(task).is_ok() {
         hub.available_actions.push(TaskAction::Cancel);
+    }
+    if let Some(approval) = crate::correction::offer(host, task).await {
+        hub.available_actions.push(TaskAction::RequestChanges);
+        hub.review_approval_id = Some(approval);
     }
     hub
 }

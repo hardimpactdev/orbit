@@ -1,11 +1,13 @@
 //! Typed HTTP client implementing official `actions/scaleset` v0.5.0 protocol endpoints
 //! (`api-version=6.0-preview`, commit `af394d86c0d5024225238b0209043c70193bcfe6`).
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use laravel::http::client::{self, PendingRequest, reqwest::Method};
 use orbit_proto::scaleset::JitConfig;
 use reqwest::Url;
+use reqwest::header::HeaderMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -162,6 +164,45 @@ pub struct RunnerInfo {
     pub name: String,
     #[serde(default)]
     pub runner_scale_set_id: Option<i64>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub busy: Option<bool>,
+    #[serde(default)]
+    pub assigned_request: Option<Value>,
+}
+
+impl RunnerInfo {
+    /// Returns whether GitHub currently reports this runner as busy or online.
+    #[must_use]
+    pub fn is_busy_or_online(&self) -> bool {
+        self.busy == Some(true)
+            || self.assigned_request.is_some()
+            || self
+                .status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("online"))
+    }
+}
+
+/// Classification of a Scale Set queue poll error distinguishing genuinely transient upstream
+/// failures (HTTP 429, 5xx, or transport failures) from fatal protocol/auth/4xx errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollMessageError {
+    /// HTTP 429, 5xx, or network/transport failure safe to retry boundedly without advancing the
+    /// message cursor.
+    Transient(ScaleSetError),
+    /// Malformed payload, protocol error, untrusted URL, or non-retryable 4xx failure.
+    Fatal(ScaleSetError),
+}
+
+impl PollMessageError {
+    #[must_use]
+    pub fn into_scale_set_error(self) -> ScaleSetError {
+        match self {
+            Self::Transient(err) | Self::Fatal(err) => err,
+        }
+    }
 }
 
 /// Result of `generatejitconfig`: runner metadata plus redacted one-use [`JitConfig`].
@@ -205,6 +246,40 @@ struct RawJitConfig {
     runner: RunnerInfo,
     #[serde(rename = "encodedJITConfig")]
     encoded_jit_config: String,
+}
+
+/// Result of `GET /_apis/runtime/runnerscalesets/{id}?api-version=6.0-preview`
+/// (`actions/scaleset` v0.5.0 `client.go:495-517`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScaleSetByIdLookup {
+    /// HTTP `200 OK` returning a Runner Scale Set object.
+    Found(RunnerScaleSet),
+    /// HTTP `404 Not Found`.
+    NotFound,
+    /// HTTP `200 OK` returning JSON `null`.
+    NullBody,
+    /// HTTP `204 No Content` with an empty body (never proof of absence on its own).
+    NoContent,
+}
+
+/// Which teardown lookup stage invoked `GET /_apis/runtime/runnerscalesets/{id}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleSetLookupStage {
+    /// Initial ownership lookup before deleting a persisted session or Scale Set.
+    Initial,
+    /// Post-delete read-back confirming absence after `DELETE`.
+    PostDelete,
+}
+
+impl ScaleSetLookupStage {
+    /// Stable human-readable label included in teardown diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::PostDelete => "post-delete",
+        }
+    }
 }
 
 /// Hardened HTTP client for the Actions Service Scale Set API.
@@ -268,6 +343,11 @@ impl ScaleSetClient {
             serde_json::from_slice(trim_bom(&body)).map_err(|_| {
                 ScaleSetError::UpstreamUnavailable("malformed runner scale set list".into())
             })?;
+        if listed.count.is_some_and(|c| c != listed.value.len()) {
+            return Err(ScaleSetError::UpstreamUnavailable(
+                "runner scale set list count did not match value length".into(),
+            ));
+        }
         let count = listed.count.unwrap_or(listed.value.len());
         match count {
             0 => Ok(None),
@@ -290,33 +370,99 @@ impl ScaleSetClient {
         }
     }
 
+    /// Strict `ListRunnerScaleSets` lookup by runner group only (no `name` filter)
+    /// (`GET /_apis/runtime/runnerscalesets?runnerGroupId={id}&api-version=6.0-preview`,
+    /// `actions/scaleset` v0.5.0 `client.go:466-493`).
+    ///
+    /// Requires strict HTTP `200 OK`, zero pagination/truncation headers or JSON fields, explicit
+    /// non-null `count` and `value` array matching in length, valid positive `id`/`runnerGroupId`,
+    /// non-empty `name`, and zero duplicate IDs or names.
+    pub async fn list_scale_sets_strict(
+        &self,
+        runner_group_id: i64,
+    ) -> Result<Vec<RunnerScaleSet>, ScaleSetError> {
+        let mut url = self.endpoint("/_apis/runtime/runnerscalesets")?;
+        url.query_pairs_mut()
+            .append_pair("runnerGroupId", &runner_group_id.to_string())
+            .append_pair("api-version", API_VERSION);
+        let (status, headers, body) = send_bounded_with_headers(
+            self.admin_request(Method::GET, url, READ_TIMEOUT),
+            "list runner scale sets",
+        )
+        .await?;
+        parse_strict_scale_set_list(status, &headers, &body, "list runner scale sets")
+    }
+
+    /// Strict `GetRunnerScaleSet` lookup by runner group and exact name
+    /// (`GET /_apis/runtime/runnerscalesets?runnerGroupId={id}&name={name}&api-version=6.0-preview`,
+    /// `actions/scaleset` v0.5.0 `client.go:431-464`).
+    ///
+    /// Applies the exact same strict `200 OK`, anti-pagination, count/value consistency, item
+    /// validity, and duplicate checks as [`Self::list_scale_sets_strict`].
+    pub async fn find_scale_sets_by_name_strict(
+        &self,
+        runner_group_id: i64,
+        name: &str,
+    ) -> Result<Vec<RunnerScaleSet>, ScaleSetError> {
+        let mut url = self.endpoint("/_apis/runtime/runnerscalesets")?;
+        url.query_pairs_mut()
+            .append_pair("runnerGroupId", &runner_group_id.to_string())
+            .append_pair("name", name)
+            .append_pair("api-version", API_VERSION);
+        let (status, headers, body) = send_bounded_with_headers(
+            self.admin_request(Method::GET, url, READ_TIMEOUT),
+            "get runner scale set by name",
+        )
+        .await?;
+        parse_strict_scale_set_list(status, &headers, &body, "get runner scale set by name")
+    }
+
     /// Fetches one Runner Scale Set by exact ID (`GET /_apis/runtime/runnerscalesets/{id}`,
-    /// `actions/scaleset` v0.5.0 `client.go:495-517`). Returns `Ok(None)` on `404` or JSON `null`.
+    /// `actions/scaleset` v0.5.0 `client.go:495-517`), preserving HTTP `404` vs `200 null` vs
+    /// `204 No Content` and distinguishing initial vs post-delete lookup diagnostics.
     pub async fn get_scale_set_by_id(
         &self,
         scale_set_id: i64,
-    ) -> Result<Option<RunnerScaleSet>, ScaleSetError> {
+        stage: ScaleSetLookupStage,
+    ) -> Result<ScaleSetByIdLookup, ScaleSetError> {
         let mut url = self.endpoint(&format!("/_apis/runtime/runnerscalesets/{scale_set_id}"))?;
         url.query_pairs_mut()
             .append_pair("api-version", API_VERSION);
+        let op_label = format!("{} get runner scale set by id", stage.as_str());
         let (status, body) = send_bounded(
             self.admin_request(Method::GET, url, READ_TIMEOUT),
-            "get runner scale set by id",
+            &op_label,
         )
         .await?;
         if status == 404 {
-            return Ok(None);
+            return Ok(ScaleSetByIdLookup::NotFound);
+        }
+        if status == 204 {
+            if !trim_bom(&body).is_empty() {
+                return Err(ScaleSetError::UpstreamUnavailable(format!(
+                    "{} get runner scale set {scale_set_id} returned HTTP 204 with unexpected body",
+                    stage.as_str()
+                )));
+            }
+            return Ok(ScaleSetByIdLookup::NoContent);
         }
         if status != 200 {
             return Err(ScaleSetError::UpstreamUnavailable(format!(
-                "get runner scale set {scale_set_id} failed (HTTP {status})"
+                "{} get runner scale set {scale_set_id} failed (HTTP {status})",
+                stage.as_str()
             )));
         }
         let found: Option<RunnerScaleSet> =
             serde_json::from_slice(trim_bom(&body)).map_err(|_| {
-                ScaleSetError::UpstreamUnavailable("malformed runner scale set response".into())
+                ScaleSetError::UpstreamUnavailable(format!(
+                    "{} get runner scale set {scale_set_id} returned malformed response",
+                    stage.as_str()
+                ))
             })?;
-        Ok(found)
+        Ok(match found {
+            Some(ss) => ScaleSetByIdLookup::Found(ss),
+            None => ScaleSetByIdLookup::NullBody,
+        })
     }
 
     /// Creates one unique Runner Scale Set with `RunnerSetting.disableUpdate = true` and its
@@ -420,22 +566,37 @@ impl ScaleSetClient {
         session_id: &str,
         owner_name: &str,
     ) -> Result<ScaleSetSession, ScaleSetError> {
-        let mut url = self.endpoint(&format!(
-            "/_apis/runtime/runnerscalesets/{scale_set_id}/sessions/{session_id}"
-        ))?;
+        self.refresh_session_classified(scale_set_id, session_id, owner_name)
+            .await
+            .map_err(PollMessageError::into_scale_set_error)
+    }
+
+    async fn refresh_session_classified(
+        &self,
+        scale_set_id: i64,
+        session_id: &str,
+        owner_name: &str,
+    ) -> Result<ScaleSetSession, PollMessageError> {
+        let mut url = self
+            .endpoint(&format!(
+                "/_apis/runtime/runnerscalesets/{scale_set_id}/sessions/{session_id}"
+            ))
+            .map_err(PollMessageError::Fatal)?;
         url.query_pairs_mut()
             .append_pair("api-version", API_VERSION);
-        let (status, body) = send_bounded_secret(
+        let (status, body) = send_bounded_secret_classified(
             self.admin_request(Method::PATCH, url, READ_TIMEOUT),
             "refresh scale set session",
         )
         .await?;
         if status != 200 {
-            return Err(ScaleSetError::UpstreamUnavailable(format!(
+            let err = ScaleSetError::UpstreamUnavailable(format!(
                 "refresh scale set session failed (HTTP {status})"
-            )));
+            ));
+            return Err(classify_http_status_error(status, err));
         }
         self.parse_session(&body, owner_name)
+            .map_err(PollMessageError::Fatal)
     }
 
     fn parse_session(
@@ -511,20 +672,46 @@ impl ScaleSetClient {
         max_capacity: u32,
         timeout: Duration,
     ) -> Result<Option<ScaleSetMessage>, ScaleSetError> {
+        self.get_message_classified(
+            scale_set_id,
+            session,
+            last_message_id,
+            max_capacity,
+            timeout,
+        )
+        .await
+        .map_err(PollMessageError::into_scale_set_error)
+    }
+
+    /// Like [`Self::get_message`], preserving whether an upstream failure is genuinely transient
+    /// (HTTP 429, 5xx, or transport error) vs fatal (malformed payload, protocol violation, or
+    /// non-retryable 4xx).
+    pub async fn get_message_classified(
+        &self,
+        scale_set_id: i64,
+        session: &mut ScaleSetSession,
+        last_message_id: i64,
+        max_capacity: u32,
+        timeout: Duration,
+    ) -> Result<Option<ScaleSetMessage>, PollMessageError> {
         match self
             .get_message_once(session, last_message_id, max_capacity, timeout)
             .await
         {
             Ok(msg) => Ok(msg),
-            Err(SessionCallError::TokenExpired) => {
+            Err(PollSessionError::TokenExpired) => {
                 *session = self
-                    .refresh_session(scale_set_id, &session.session_id, &session.owner_name)
+                    .refresh_session_classified(
+                        scale_set_id,
+                        &session.session_id,
+                        &session.owner_name,
+                    )
                     .await?;
                 self.get_message_once(session, last_message_id, max_capacity, timeout)
                     .await
-                    .map_err(SessionCallError::into_scale_set_error)
+                    .map_err(PollSessionError::into_poll_error)
             }
-            Err(other) => Err(other.into_scale_set_error()),
+            Err(other) => Err(other.into_poll_error()),
         }
     }
 
@@ -534,7 +721,7 @@ impl ScaleSetClient {
         last_message_id: i64,
         max_capacity: u32,
         timeout: Duration,
-    ) -> Result<Option<ScaleSetMessage>, SessionCallError> {
+    ) -> Result<Option<ScaleSetMessage>, PollSessionError> {
         let mut url = session.message_queue_url.clone();
         if last_message_id > 0 {
             let existing: Vec<(String, String)> = url
@@ -557,31 +744,35 @@ impl ScaleSetClient {
             .header("Accept", ACCEPT_SCALESET)
             .header(HEADER_SCALESET_MAX_CAPACITY, max_capacity.to_string())
             .user_agent(USER_AGENT);
-        let (status, body) = match send_bounded_allow_timeout(req, "get scale set message")
-            .await
-            .map_err(SessionCallError::Other)?
-        {
-            Some(pair) => pair,
-            None => return Ok(None),
-        };
+        let (status, body) =
+            match send_bounded_allow_timeout_classified(req, "get scale set message")
+                .await
+                .map_err(PollSessionError::Poll)?
+            {
+                Some(pair) => pair,
+                None => return Ok(None),
+            };
         if status == 202 {
             return Ok(None);
         }
         if status == 401 {
-            return Err(SessionCallError::TokenExpired);
+            return Err(PollSessionError::TokenExpired);
         }
         if status != 200 {
-            return Err(SessionCallError::Other(ScaleSetError::UpstreamUnavailable(
-                format!("get scale set message failed (HTTP {status})"),
+            let err = ScaleSetError::UpstreamUnavailable(format!(
+                "get scale set message failed (HTTP {status})"
+            ));
+            return Err(PollSessionError::Poll(classify_http_status_error(
+                status, err,
             )));
         }
         let raw: RawMessage = serde_json::from_slice(trim_bom(&body)).map_err(|_| {
-            SessionCallError::Other(ScaleSetError::UpstreamUnavailable(
+            PollSessionError::Poll(PollMessageError::Fatal(ScaleSetError::UpstreamUnavailable(
                 "malformed scale set message".into(),
-            ))
+            )))
         })?;
-        let jobs =
-            parse_job_messages(&raw.message_type, &raw.body).map_err(SessionCallError::Other)?;
+        let jobs = parse_job_messages(&raw.message_type, &raw.body)
+            .map_err(|err| PollSessionError::Poll(PollMessageError::Fatal(err)))?;
         Ok(Some(ScaleSetMessage {
             message_id: raw.message_id,
             message_type: raw.message_type,
@@ -887,6 +1078,30 @@ impl SessionCallError {
     }
 }
 
+enum PollSessionError {
+    TokenExpired,
+    Poll(PollMessageError),
+}
+
+impl PollSessionError {
+    fn into_poll_error(self) -> PollMessageError {
+        match self {
+            Self::TokenExpired => PollMessageError::Fatal(ScaleSetError::UpstreamUnavailable(
+                "scale set session message queue token expired".into(),
+            )),
+            Self::Poll(err) => err,
+        }
+    }
+}
+
+fn classify_http_status_error(status: u16, err: ScaleSetError) -> PollMessageError {
+    if status == 429 || (500..600).contains(&status) {
+        PollMessageError::Transient(err)
+    } else {
+        PollMessageError::Fatal(err)
+    }
+}
+
 /// Safe static category for an inner Scale Set job `messageType` (never echoes untrusted input).
 #[must_use]
 pub(crate) fn message_type_category(raw: &str) -> &'static str {
@@ -1023,24 +1238,281 @@ pub(crate) async fn send_bounded_secret(
     Ok((status, Zeroizing::new(body)))
 }
 
-async fn send_bounded(req: PendingRequest, label: &str) -> Result<(u16, Vec<u8>), ScaleSetError> {
-    send_bounded_inner(req, label, false)
+fn parse_strict_scale_set_list(
+    status: u16,
+    headers: &HeaderMap,
+    body: &[u8],
+    label: &str,
+) -> Result<Vec<RunnerScaleSet>, ScaleSetError> {
+    if status != 200 {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "{label} failed (HTTP {status})"
+        )));
+    }
+
+    let mut header_total_count: Option<usize> = None;
+    for (name, value) in headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        match lower.as_str() {
+            "x-ms-continuationtoken"
+            | "continuationtoken"
+            | "continuation-token"
+            | "x-continuation-token"
+            | "link"
+            | "x-next-page"
+            | "next-page"
+            | "x-next-cursor" => {
+                let Ok(raw) = value.to_str() else {
+                    return Err(ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} returned non-UTF-8 pagination header {lower}"
+                    )));
+                };
+                if !raw.trim().is_empty() {
+                    return Err(ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} indicated pagination via header {lower}"
+                    )));
+                }
+            }
+            "x-truncated" => {
+                let Ok(raw) = value.to_str() else {
+                    return Err(ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} returned non-UTF-8 truncation header {lower}"
+                    )));
+                };
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("false") {
+                    return Err(ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} indicated truncation via header {lower}"
+                    )));
+                }
+            }
+            "x-total-count" => {
+                let Ok(raw) = value.to_str() else {
+                    return Err(ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} returned non-UTF-8 header {lower}"
+                    )));
+                };
+                let parsed: usize = raw.trim().parse().map_err(|_| {
+                    ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} returned invalid numeric header {lower}"
+                    ))
+                })?;
+                if let Some(prev) = header_total_count
+                    && prev != parsed
+                {
+                    return Err(ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} returned conflicting {lower} headers"
+                    )));
+                }
+                header_total_count = Some(parsed);
+            }
+            _ => {}
+        }
+    }
+
+    let trimmed = trim_bom(body);
+    if trimmed.is_empty() {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "{label} returned empty body"
+        )));
+    }
+    let root: Value = serde_json::from_slice(trimmed).map_err(|_| {
+        ScaleSetError::UpstreamUnavailable(format!("{label} returned malformed JSON"))
+    })?;
+    let Some(obj) = root.as_object() else {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "{label} returned non-object JSON payload"
+        )));
+    };
+
+    let mut body_total_count: Option<usize> = None;
+    for (key, val) in obj {
+        let lower = key.to_ascii_lowercase();
+        match lower.as_str() {
+            "continuationtoken" | "continuation_token" | "nextlink" | "next_link"
+            | "@odata.nextlink" | "odata.nextlink" | "nextpage" | "next_page" | "nextcursor"
+            | "next_cursor" => {
+                let empty_or_null =
+                    val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty());
+                if !empty_or_null {
+                    return Err(ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} indicated pagination via field {lower}"
+                    )));
+                }
+            }
+            "hasmore" | "has_more" | "truncated" | "istruncated" | "is_truncated"
+            | "incomplete_results" | "incompleteresults" => {
+                if !val.is_null() && val.as_bool() != Some(false) {
+                    return Err(ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} indicated truncated results via field {lower}"
+                    )));
+                }
+            }
+            "totalcount" | "total_count" if !val.is_null() => {
+                let parsed = val
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        ScaleSetError::UpstreamUnavailable(format!(
+                            "{label} returned invalid {lower} field"
+                        ))
+                    })?;
+                if let Some(prev) = body_total_count
+                    && prev != parsed
+                {
+                    return Err(ScaleSetError::UpstreamUnavailable(format!(
+                        "{label} returned conflicting {lower} fields"
+                    )));
+                }
+                body_total_count = Some(parsed);
+            }
+            _ => {}
+        }
+    }
+
+    let count = obj
+        .get("count")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| {
+            ScaleSetError::UpstreamUnavailable(format!(
+                "{label} missing or invalid integer count field"
+            ))
+        })?;
+    let raw_items = obj.get("value").and_then(Value::as_array).ok_or_else(|| {
+        ScaleSetError::UpstreamUnavailable(format!("{label} missing or non-array value field"))
+    })?;
+
+    if count != raw_items.len() {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "{label} returned contradictory count ({count}) vs value length ({})",
+            raw_items.len()
+        )));
+    }
+    if let Some(total) = header_total_count
+        && total != raw_items.len()
+    {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "{label} returned contradictory x-total-count ({total}) vs value length ({})",
+            raw_items.len()
+        )));
+    }
+    if let Some(total) = body_total_count
+        && total != raw_items.len()
+    {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "{label} returned contradictory totalCount ({total}) vs value length ({})",
+            raw_items.len()
+        )));
+    }
+
+    let mut sets = Vec::with_capacity(raw_items.len());
+    let mut seen_ids = HashSet::with_capacity(raw_items.len());
+    let mut seen_names = HashSet::with_capacity(raw_items.len());
+
+    for item in raw_items {
+        let Some(item_obj) = item.as_object() else {
+            return Err(ScaleSetError::UpstreamUnavailable(format!(
+                "{label} returned non-object scale set entry"
+            )));
+        };
+        let id = item_obj
+            .get("id")
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| {
+                ScaleSetError::UpstreamUnavailable(format!(
+                    "{label} returned scale set entry with missing or non-positive id"
+                ))
+            })?;
+        let name = item_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.trim() == *s)
+            .ok_or_else(|| {
+                ScaleSetError::UpstreamUnavailable(format!(
+                    "{label} returned scale set entry with missing or invalid name"
+                ))
+            })?;
+        let runner_group_id = item_obj
+            .get("runnerGroupId")
+            .and_then(Value::as_i64)
+            .filter(|&gid| gid > 0)
+            .ok_or_else(|| {
+                ScaleSetError::UpstreamUnavailable(format!(
+                    "{label} returned scale set entry with missing or non-positive runnerGroupId"
+                ))
+            })?;
+        let ss: RunnerScaleSet = serde_json::from_value(item.clone()).map_err(|_| {
+            ScaleSetError::UpstreamUnavailable(format!(
+                "{label} returned malformed scale set entry"
+            ))
+        })?;
+        if ss.id != id || ss.name != name || ss.runner_group_id != runner_group_id {
+            return Err(ScaleSetError::UpstreamUnavailable(format!(
+                "{label} returned inconsistent scale set entry fields"
+            )));
+        }
+        if !seen_ids.insert(ss.id) {
+            return Err(ScaleSetError::UpstreamUnavailable(format!(
+                "{label} returned duplicate scale set id {}",
+                ss.id
+            )));
+        }
+        if !seen_names.insert(ss.name.to_ascii_lowercase()) {
+            return Err(ScaleSetError::UpstreamUnavailable(format!(
+                "{label} returned duplicate scale set name"
+            )));
+        }
+        sets.push(ss);
+    }
+
+    Ok(sets)
+}
+
+async fn send_bounded_secret_classified(
+    req: PendingRequest,
+    label: &str,
+) -> Result<(u16, Zeroizing<Vec<u8>>), PollMessageError> {
+    let (status, _headers, body) = send_bounded_inner_classified(req, label, false)
         .await?
+        .ok_or_else(|| {
+            PollMessageError::Transient(ScaleSetError::UpstreamUnavailable(format!(
+                "{label}: request timed out"
+            )))
+        })?;
+    Ok((status, Zeroizing::new(body)))
+}
+
+async fn send_bounded_with_headers(
+    req: PendingRequest,
+    label: &str,
+) -> Result<(u16, HeaderMap, Vec<u8>), ScaleSetError> {
+    send_bounded_inner_classified(req, label, false)
+        .await
+        .map_err(PollMessageError::into_scale_set_error)?
         .ok_or_else(|| ScaleSetError::UpstreamUnavailable(format!("{label}: request timed out")))
 }
 
-async fn send_bounded_allow_timeout(
-    req: PendingRequest,
-    label: &str,
-) -> Result<Option<(u16, Vec<u8>)>, ScaleSetError> {
-    send_bounded_inner(req, label, true).await
+async fn send_bounded(req: PendingRequest, label: &str) -> Result<(u16, Vec<u8>), ScaleSetError> {
+    let (status, _headers, body) = send_bounded_with_headers(req, label).await?;
+    Ok((status, body))
 }
 
-async fn send_bounded_inner(
+async fn send_bounded_allow_timeout_classified(
+    req: PendingRequest,
+    label: &str,
+) -> Result<Option<(u16, Vec<u8>)>, PollMessageError> {
+    Ok(send_bounded_inner_classified(req, label, true)
+        .await?
+        .map(|(status, _headers, body)| (status, body)))
+}
+
+async fn send_bounded_inner_classified(
     req: PendingRequest,
     label: &str,
     allow_timeout: bool,
-) -> Result<Option<(u16, Vec<u8>)>, ScaleSetError> {
+) -> Result<Option<(u16, HeaderMap, Vec<u8>)>, PollMessageError> {
     let response = match req.stream().await {
         Ok(res) => res,
         Err(err) if allow_timeout && err.is_timeout() => return Ok(None),
@@ -1050,17 +1522,22 @@ async fn send_bounded_inner(
                 op = label,
                 "Scale Set request failed"
             );
-            return Err(ScaleSetError::UpstreamUnavailable(format!(
-                "{label}: request failed"
-            )));
+            return Err(PollMessageError::Transient(
+                ScaleSetError::UpstreamUnavailable(format!("{label}: request failed")),
+            ));
         }
     };
     let status = response.status().as_u16();
+    let headers = response.headers().clone();
     let length = response
         .header("content-length")
         .and_then(|v| v.parse().ok());
     let body = orbit_http::read_bounded_stream(length, response.chunks(), BODY_LIMIT)
         .await
-        .map_err(|_| ScaleSetError::UpstreamUnavailable(format!("{label}: body exceeded limit")))?;
-    Ok(Some((status, body)))
+        .map_err(|_| {
+            PollMessageError::Fatal(ScaleSetError::UpstreamUnavailable(format!(
+                "{label}: body exceeded limit"
+            )))
+        })?;
+    Ok(Some((status, headers, body)))
 }

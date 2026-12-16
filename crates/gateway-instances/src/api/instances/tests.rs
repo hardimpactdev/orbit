@@ -1699,7 +1699,8 @@ fn deploying_app() -> Application {
                     "conn": {"environment_id": "env-1"},
                     "seed": {"snapshot": "seed-0123456"},
                     "started": [],
-                    "timings": {}
+                    "timings": {},
+                    "automatic_sleep": true,
                 }),
                 orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT => {
                     json!({"environment": {"status": "changed"}, "access": {"changed": true}})
@@ -1709,7 +1710,11 @@ fn deploying_app() -> Application {
                     "commit": "89abcdef0123456789abcdef0123456789abcdef",
                     "seed": {"snapshot": "seed-89abcdef"},
                     "started": [],
+                    "automatic_sleep": true,
                 }),
+                orbit_proto::action::INSTANCE_WAKE => {
+                    json!({"wake": "resumed", "automatic_sleep": true})
+                }
                 _ => json!({}),
             })
         });
@@ -1784,6 +1789,12 @@ async fn a_deploy_after_database_add_seeds_without_the_credentials(app: Applicat
             .params
     };
     assert!(deploy().await["attachments"].is_null());
+
+    // Default sleeps automatically after deploy; wake before attaching a database.
+    let (st, res) = call(&s, Method::POST, &format!("{I}/{id}/wake"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
 
     let (st, res) = call(
         &s,

@@ -5,9 +5,10 @@
 //! live here. Offline tests inject a test [`Host`] that reuses these exact Unix primitives without
 //! requiring macOS hardware or root privileges.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -16,24 +17,208 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::host::{
     Host, HostLock, ProcessGroupState, ProcessSignal, RunnerProcessesState, SignalOutcome,
     SpawnSpec, SpawnedProcess,
 };
-use super::policy::{HostArch, HostOs, HostProfile, RunnerAccount, SessionMode};
-use super::types::{JobDirs, RUNNER_UID, SlotId};
+use super::policy::{
+    HostArch, HostOs, HostProfile, RunnerAccount, RunnerSessionState, SessionMode,
+};
+use super::types::{JobDirs, MACOS_BOOTSTRAP_CONTRACT, RUNNER_UID, RUNNER_USER, SlotId};
 
-/// Standard non-secret `PATH` for native macOS CI runner execution.
-pub const RUNNER_PATH: &str =
-    "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+/// Dedicated root-owned controller root directory on macOS (`/opt` is `0755 root:wheel`, with zero
+/// symlinks from `/` and outside `/private/var/run` which is group-writable `0775 root:daemon`).
+pub const CONTROLLER_ROOT: &str = "/opt/orbit-ci";
 
-/// Canonical root-owned host-wide exclusive lock file on macOS (resolved through real `/private/var/run`
-/// with zero symlinks), independent of any controller's `state_dir`.
-pub const CANONICAL_HOST_LOCK_PATH: &str = "/private/var/run/orbit-ci-scaleset.lock";
+/// Standard non-secret `PATH` for native macOS CI runner execution (prepends `/opt/orbit-ci/tools/bin`
+/// for independent root-owned CI tools; never includes any personal `/Users/...` directory).
+pub const RUNNER_PATH: &str = "/opt/orbit-ci/tools/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Dedicated root-owned directory for independent CI tool binaries (optional, never personal paths).
+pub const DEFAULT_TOOLS_BIN_DIR: &str = "/opt/orbit-ci/tools/bin";
+
+/// Canonical root-owned host-wide exclusive lock file inside a root-only (`0700`) controller lock
+/// directory on macOS, independent of any controller's `state_dir`.
+pub const CANONICAL_HOST_LOCK_PATH: &str = "/opt/orbit-ci/lock/scaleset.lock";
+
+/// Default root-owned bootstrap entrypoint path on macOS.
+pub const DEFAULT_RUNNER_ENTRYPOINT: &str = "/opt/orbit-ci/libexec/orbit-ci-macos-bootstrap";
+
+/// Default pinned pristine root-owned runner bundle directory on macOS.
+pub const DEFAULT_RUNNER_SOURCE_DIR: &str = "/opt/orbit-ci/runner/2.339.0";
+
+/// Default root-owned jobs root directory on macOS (`0711 root:wheel` parent for `0700` job dirs).
+pub const DEFAULT_JOBS_ROOT: &str = "/opt/orbit-ci/jobs";
+
+/// Pinned official GitHub Actions runner version for native macOS ARM64 execution.
+pub const PINNED_RUNNER_VERSION: &str = orbit_proto::scaleset::RUNNER_VERSION;
+
+/// Pinned GitHub Actions runner platform identifier.
+pub const PINNED_RUNNER_PLATFORM: &str = "osx-arm64";
+
+/// Pinned official GitHub Actions runner release tarball filename.
+pub const PINNED_RUNNER_TARBALL: &str = "actions-runner-osx-arm64-2.339.0.tar.gz";
+
+/// Pinned official GitHub Actions runner release tarball download URL.
+pub const PINNED_RUNNER_URL: &str = "https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-osx-arm64-2.339.0.tar.gz";
+
+/// Verified official SHA-256 digest of `actions-runner-osx-arm64-2.339.0.tar.gz`.
+pub const PINNED_RUNNER_SHA256: &str =
+    "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0";
+
+/// Verified canonical tree SHA-256 digest of the pristine extracted `actions-runner-osx-arm64-2.339.0.tar.gz`.
+pub const PINNED_RUNNER_TREE_SHA256: &str =
+    "8952b4b96344afb20314c52cd9ce0f07b1a559cfb73606142165ae9927874fc1";
+
+/// Verified SHA-256 digests of the critical runner entrypoint and listener/worker binaries inside
+/// `actions-runner-osx-arm64-2.339.0.tar.gz`.
+pub const PINNED_RUNNER_KEY_FILES: &[(&str, &str)] = &[
+    (
+        "run.sh",
+        "b39d7e0ca921a3189f7fe4e0a2f686b46719d4ccc2647f156f14407ec4517e8f",
+    ),
+    (
+        "run-helper.sh.template",
+        "8f77c9f7648a6ef472d3e5d8ab769e688032ceb75c2f5a0c6e00982b5b58dac3",
+    ),
+    (
+        "bin/Runner.Listener",
+        "8a4bcfbff12327b99e5c059e436869b524582613936e20667a349186eb2d4bea",
+    ),
+    (
+        "bin/Runner.Listener.dll",
+        "862a0a792ee52b980ad4d393a1f0ac305a1a38b407a0bad44f083e0ce90a4fcf",
+    ),
+    (
+        "bin/Runner.Worker",
+        "b720dd2be267e1eb6bcfede9e2f8364b11c1e4b27ef4c22740b91871e96d898b",
+    ),
+    (
+        "bin/Runner.Worker.dll",
+        "7879e6d86243bb6c70bc697bdbdb6d1dd02ab5fd2f214e425e0d50f41b669735",
+    ),
+];
+
+/// Current manifest schema version for `<runner_source_dir>.manifest.json`.
+pub const RUNNER_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Non-pristine runner registration, credential, or runtime files that must never exist inside the
+/// shared pinned runner source directory.
+const FORBIDDEN_TOP_LEVEL_ENTRIES: &[&str] = &[
+    ".runner",
+    ".credentials",
+    ".credentials_rsaparams",
+    ".service",
+    ".env",
+    ".path",
+    ".options",
+    "run-helper.sh",
+    "_diag",
+    "_work",
+    "svc.sh",
+    ".DS_Store",
+];
+
+/// Sensitive registration/credential filenames refused anywhere inside the runner source tree.
+const FORBIDDEN_ANYWHERE_ENTRIES: &[&str] = &[
+    ".runner",
+    ".credentials",
+    ".credentials_rsaparams",
+    ".DS_Store",
+];
+
+/// Maximum bytes read from a bootstrap script or integrity manifest file (64 KiB).
+const MAX_CONTROL_FILE_BYTES: usize = 64 * 1024;
 
 /// Maximum directory nesting depth permitted during runner bundle verification, staging, and cleanup.
 const MAX_TREE_DEPTH: usize = 32;
+
+/// Root-owned integrity manifest stored alongside the pinned pristine runner bundle
+/// (`<runner_source_dir>.manifest.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerInstallManifest {
+    pub schema_version: u32,
+    pub runner_version: String,
+    pub platform: String,
+    pub tarball_name: String,
+    pub tarball_sha256: String,
+    pub tree_sha256: String,
+    pub bootstrap_sha256: String,
+    pub key_files: BTreeMap<String, String>,
+}
+
+/// Pinned expectations verified against the installed bootstrap script, manifest, and pristine
+/// runner bundle directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapPins {
+    pub runner_version: String,
+    pub platform: String,
+    pub tarball_name: String,
+    pub tarball_sha256: String,
+    pub tree_sha256: String,
+    pub bootstrap_contract: String,
+    pub key_files: BTreeMap<String, String>,
+}
+
+impl BootstrapPins {
+    /// Production pins for official GitHub Actions Runner `2.339.0` (`osx-arm64`) and
+    /// [`MACOS_BOOTSTRAP_CONTRACT`].
+    #[must_use]
+    pub fn production_2_339_0() -> Self {
+        Self {
+            runner_version: PINNED_RUNNER_VERSION.to_owned(),
+            platform: PINNED_RUNNER_PLATFORM.to_owned(),
+            tarball_name: PINNED_RUNNER_TARBALL.to_owned(),
+            tarball_sha256: PINNED_RUNNER_SHA256.to_owned(),
+            tree_sha256: PINNED_RUNNER_TREE_SHA256.to_owned(),
+            bootstrap_contract: MACOS_BOOTSTRAP_CONTRACT.to_owned(),
+            key_files: PINNED_RUNNER_KEY_FILES
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+}
+
+/// Returns the sibling manifest path for `source_dir` (`<parent>/<name>.manifest.json`).
+pub fn manifest_path_for(source_dir: &Path) -> Result<PathBuf, String> {
+    let parent = source_dir.parent().ok_or_else(|| {
+        format!(
+            "runner source {} has no parent directory",
+            source_dir.display()
+        )
+    })?;
+    let name = source_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "runner source {} has invalid directory name",
+                source_dir.display()
+            )
+        })?;
+    Ok(parent.join(format!("{name}.manifest.json")))
+}
+
+/// Computes lowercase hexadecimal SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
 
 /// Production [`Host`] backed by real macOS/Unix syscalls.
 #[derive(Debug, Clone, Copy, Default)]
@@ -58,11 +243,23 @@ impl Host for SystemHost {
         acquire_local_host_lock(Path::new(CANONICAL_HOST_LOCK_PATH), true)
     }
 
-    fn verify_production_bootstrap(&self) -> Result<(), String> {
-        Err(
-            "official GitHub Actions Runner 2.339.0 macOS arm64 bootstrap is unverified on real macOS hardware and remains fail-closed"
-                .into(),
-        )
+    fn verify_production_bootstrap(
+        &self,
+        entrypoint: &Path,
+        source_dir: &Path,
+    ) -> Result<(), String> {
+        if effective_uid() != 0 {
+            return Err(
+                "root controller required to verify production macOS runner bootstrap".into(),
+            );
+        }
+        verify_local_production_bootstrap(
+            entrypoint,
+            source_dir,
+            &BootstrapPins::production_2_339_0(),
+            true,
+        )?;
+        Ok(())
     }
 
     fn probe_host(&self) -> Result<HostProfile, String> {
@@ -77,12 +274,14 @@ impl Host for SystemHost {
             HostArch::Other(std::env::consts::ARCH.to_owned())
         };
         let session = probe_console_session();
+        let runner_session = probe_runner_session(&session);
         let effective_uid = effective_uid();
         let boot_id = current_boot_id()?;
         Ok(HostProfile {
             os,
             arch,
             session,
+            runner_session,
             effective_uid,
             boot_id,
         })
@@ -90,6 +289,30 @@ impl Host for SystemHost {
 
     fn probe_runner_account(&self, username: &str) -> Result<Option<RunnerAccount>, String> {
         resolve_runner_account(username)
+    }
+
+    fn probe_primary_user(&self, username: &str) -> Result<Option<RunnerAccount>, String> {
+        resolve_runner_account(username)
+    }
+
+    fn verify_personal_home_isolation(
+        &self,
+        runner: &RunnerAccount,
+        primary_user: Option<&RunnerAccount>,
+    ) -> Result<(), String> {
+        if effective_uid() != 0 {
+            return Err(
+                "root controller required to verify personal home isolation under reduced ci-runner identity"
+                    .into(),
+            );
+        }
+        if runner.uid != RUNNER_UID {
+            return Err(format!(
+                "refusing personal home isolation probe for uid {} (expected {RUNNER_UID})",
+                runner.uid
+            ));
+        }
+        verify_local_personal_home_isolation(runner, primary_user, Path::new("/Users"), true)
     }
 
     fn verify_runner_entrypoint(&self, path: &Path) -> Result<PathBuf, String> {
@@ -235,6 +458,18 @@ pub(crate) fn acquire_local_host_lock(
     let file_cstr = os_str_to_cstring(file_name)?;
 
     let parent_fd = open_verified_dir_chain(parent, require_root_owned, true)?;
+    if require_root_owned {
+        let parent_st = fstat_fd(parent_fd.as_raw_fd())
+            .map_err(|err| format!("fstat host lock parent {}: {err}", parent.display()))?;
+        let parent_mode = mode_bits(parent_st.st_mode);
+        if parent_mode & 0o077 != 0 {
+            return Err(format!(
+                "host lock directory {} must be locked root-only (mode 0700, found {:04o})",
+                parent.display(),
+                parent_mode
+            ));
+        }
+    }
     let flags = libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `parent_fd` is a valid open directory fd, `file_cstr` is NUL-terminated, and mode
     // is passed as `c_uint` per C variadic promotion rules on both Linux and Darwin.
@@ -302,7 +537,8 @@ pub(crate) fn acquire_local_host_lock(
     Ok(lock)
 }
 
-/// Probes whether `/dev/console` indicates a headless macOS host (owned by root, UID 0).
+/// Probes whether `/dev/console` indicates a headless loginwindow (root UID 0) or an interactive
+/// console user.
 fn probe_console_session() -> SessionMode {
     if !cfg!(target_os = "macos") {
         return SessionMode::Unknown("non-macOS host".into());
@@ -314,6 +550,549 @@ fn probe_console_session() -> SessionMode {
         },
         Err(err) => SessionMode::Unknown(format!("cannot stat /dev/console: {err}")),
     }
+}
+
+/// Probes whether `ci-runner` (UID 503) is strictly headless (no console login and no active
+/// launchd `gui/503` Aqua / Fast User Switching domain).
+fn probe_runner_session(console: &SessionMode) -> RunnerSessionState {
+    if !cfg!(target_os = "macos") {
+        return RunnerSessionState::Unknown("non-macOS host".into());
+    }
+    if matches!(console, SessionMode::Interactive { console_uid } if *console_uid == RUNNER_UID) {
+        return RunnerSessionState::GuiActive(format!(
+            "/dev/console is owned by ci-runner uid {RUNNER_UID}"
+        ));
+    }
+    let target = format!("gui/{RUNNER_UID}");
+    let output = match Command::new("/bin/launchctl")
+        .args(["print", &target])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => {
+            return RunnerSessionState::Unknown(format!("launchctl print {target} failed: {err}"));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    classify_launchctl_gui_print(RUNNER_UID, output.status.code(), &stdout, &stderr)
+}
+
+/// Conservatively classifies the output of `/bin/launchctl print gui/<uid>`.
+///
+/// On macOS, a missing `gui/<uid>` domain exits with code `112` and stderr
+/// `Could not find domain for user gui: <uid>` (some older macOS versions use `113`).
+/// Only returns [`RunnerSessionState::Headless`] when:
+/// - the exit code is `112` or `113`, AND
+/// - `stdout` is empty, AND
+/// - `stderr` explicitly states `"could not find domain for"` naming the exact target UID/domain.
+///
+/// All other exit codes, empty stderr, mismatched UIDs, or non-empty stdout fail closed as
+/// [`RunnerSessionState::Unknown`].
+pub(crate) fn classify_launchctl_gui_print(
+    uid: u32,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> RunnerSessionState {
+    let target = format!("gui/{uid}");
+    if exit_code == Some(0) {
+        return RunnerSessionState::GuiActive(format!("launchd domain {target} is active"));
+    }
+    let stderr_trimmed = stderr.trim();
+    let stderr_lower = stderr_trimmed.to_ascii_lowercase();
+    let user_gui_token = format!("user gui: {uid}");
+    let slash_gui_token = format!("gui/{uid}");
+    let is_missing_domain_code = matches!(exit_code, Some(112 | 113));
+    let matches_missing_domain_msg = stderr_lower.contains("could not find domain for")
+        && (contains_exact_token(&stderr_lower, &user_gui_token)
+            || contains_exact_token(&stderr_lower, &slash_gui_token));
+    if is_missing_domain_code && stdout.trim().is_empty() && matches_missing_domain_msg {
+        return RunnerSessionState::Headless;
+    }
+    RunnerSessionState::Unknown(format!(
+        "launchctl print {target} exited with {:?}: {}",
+        exit_code,
+        if stderr_trimmed.is_empty() {
+            "<empty stderr>"
+        } else {
+            stderr_trimmed
+        }
+    ))
+}
+
+fn contains_exact_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0_usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs_start = start + pos;
+        let abs_end = abs_start + needle.len();
+        let before_ok = abs_start == 0 || !bytes[abs_start - 1].is_ascii_alphanumeric();
+        let after_ok = abs_end == bytes.len() || !bytes[abs_end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs_end;
+    }
+    false
+}
+
+/// Exit codes returned by the forked reduced-identity personal-home isolation probe child.
+const PROBE_EXIT_ISOLATED: libc::c_int = 0;
+const PROBE_EXIT_CHDIR_ROOT_FAILED: libc::c_int = 14;
+const PROBE_EXIT_SETGROUPS_FAILED: libc::c_int = 15;
+const PROBE_EXIT_SETGID_FAILED: libc::c_int = 16;
+const PROBE_EXIT_SETUID_FAILED: libc::c_int = 17;
+const PROBE_EXIT_ID_MISMATCH: libc::c_int = 18;
+const PROBE_EXIT_GETGROUPS_FAILED: libc::c_int = 19;
+const PROBE_EXIT_GROUP_MISMATCH: libc::c_int = 20;
+const PROBE_EXIT_LIST_ALLOWED: libc::c_int = 21;
+const PROBE_EXIT_LIST_AMBIGUOUS: libc::c_int = 22;
+const PROBE_EXIT_TRAVERSE_ALLOWED: libc::c_int = 23;
+const PROBE_EXIT_TRAVERSE_AMBIGUOUS: libc::c_int = 24;
+const PROBE_EXIT_CHDIR_ALLOWED: libc::c_int = 25;
+const PROBE_EXIT_CHDIR_AMBIGUOUS: libc::c_int = 26;
+const PROBE_EXIT_ACCESS_READ_ALLOWED: libc::c_int = 27;
+const PROBE_EXIT_ACCESS_EXEC_ALLOWED: libc::c_int = 28;
+const PROBE_EXIT_ACCESS_WRITE_ALLOWED: libc::c_int = 29;
+const PROBE_EXIT_ACCESS_AMBIGUOUS: libc::c_int = 30;
+
+/// Maximum time waited for the short-lived forked isolation probe child to finish.
+const ISOLATION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Async-signal-safe raw `errno` reader for use inside a `fork()` child before `_exit()`.
+#[cfg(target_os = "macos")]
+unsafe fn raw_errno() -> libc::c_int {
+    // SAFETY: `__error()` returns a valid thread-local `errno` pointer on Darwin.
+    unsafe { *libc::__error() }
+}
+
+/// Async-signal-safe raw `errno` reader for use inside a `fork()` child before `_exit()`.
+#[cfg(target_os = "linux")]
+unsafe fn raw_errno() -> libc::c_int {
+    // SAFETY: `__errno_location()` returns a valid thread-local `errno` pointer on Linux.
+    unsafe { *libc::__errno_location() }
+}
+
+/// Async-signal-safe raw `errno` reader fallback for other Unix platforms.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+unsafe fn raw_errno() -> libc::c_int {
+    0
+}
+
+/// Walks every component of `path` from `/` with `O_NOFOLLOW | O_DIRECTORY`, returning `Ok(None)`
+/// only when a component does not exist. Refuses any symlink or non-directory component.
+fn open_non_symlink_dir_chain_opt(path: &Path) -> Result<Option<(OwnedFd, libc::stat)>, String> {
+    let segs = path_segments(path)?;
+    let mut cur = open_root_dir()?;
+    let mut built = PathBuf::from("/");
+    let mut last_st = fstat_fd(cur.as_raw_fd()).map_err(|err| format!("fstat /: {err}"))?;
+
+    for seg in &segs {
+        built.push(OsStr::from_bytes(seg.as_bytes()));
+        let next = match open_dir_at_nofollow(cur.as_raw_fd(), seg) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                return Err(format!(
+                    "refusing symlink or non-directory component {}",
+                    built.display()
+                ));
+            }
+            Err(err) => return Err(format!("open directory {}: {err}", built.display())),
+        };
+        let st = fstat_fd(next.as_raw_fd())
+            .map_err(|err| format!("fstat {}: {err}", built.display()))?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(format!("{} is not a directory", built.display()));
+        }
+        cur = next;
+        last_st = st;
+    }
+    Ok(Some((cur, last_st)))
+}
+
+/// Verifies that `dir` is an existing real non-symlink directory (with zero symlink ancestors)
+/// using `fstatat(AT_SYMLINK_NOFOLLOW)` on the leaf so the parent never needs read permission on
+/// `dir` itself (and never opens `dir` in the parent), and optionally verifies its owner UID.
+fn verify_non_symlink_dir_chain(dir: &Path, expected_uid: Option<u32>) -> Result<(), String> {
+    let segs = path_segments(dir)?;
+    let Some((leaf, ancestors)) = segs.split_last() else {
+        let root_fd = open_root_dir()?;
+        let st = fstat_fd(root_fd.as_raw_fd()).map_err(|err| format!("fstat /: {err}"))?;
+        if let Some(uid) = expected_uid
+            && st.st_uid != uid
+        {
+            return Err(format!(
+                "directory / is owned by uid {}, expected uid {uid}",
+                st.st_uid
+            ));
+        }
+        return Ok(());
+    };
+    let mut cur = open_root_dir()?;
+    let mut built = PathBuf::from("/");
+    for seg in ancestors {
+        built.push(OsStr::from_bytes(seg.as_bytes()));
+        let next = match open_dir_at_nofollow(cur.as_raw_fd(), seg) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(format!("directory {} does not exist", built.display()));
+            }
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                return Err(format!(
+                    "refusing symlink or non-directory component {}",
+                    built.display()
+                ));
+            }
+            Err(err) => return Err(format!("open directory {}: {err}", built.display())),
+        };
+        let st = fstat_fd(next.as_raw_fd())
+            .map_err(|err| format!("fstat {}: {err}", built.display()))?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(format!("{} is not a directory", built.display()));
+        }
+        cur = next;
+    }
+    let st = match fstatat_nofollow(cur.as_raw_fd(), leaf) {
+        Ok(st) => st,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(format!("directory {} does not exist", dir.display()));
+        }
+        Err(err) => return Err(format!("fstatat {}: {err}", dir.display())),
+    };
+    let ftype = st.st_mode & libc::S_IFMT;
+    if ftype == libc::S_IFLNK {
+        return Err(format!("refusing symlink component {}", dir.display()));
+    }
+    if ftype != libc::S_IFDIR {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    if let Some(uid) = expected_uid
+        && st.st_uid != uid
+    {
+        return Err(format!(
+            "directory {} is owned by uid {}, expected uid {uid}",
+            dir.display(),
+            st.st_uid
+        ));
+    }
+    Ok(())
+}
+
+/// Forks a short-lived child process, optionally drops privileges in the exact same
+/// `setgroups([gid]) -> setgid(gid) -> setuid(uid)` order as [`spawn_local_unix_runner`], and
+/// verifies via real kernel syscalls (`open(O_RDONLY|O_DIRECTORY|O_NOFOLLOW)`, `lstat` on a
+/// non-existent probe child to test traversal/search, `chdir`, and `access(R_OK|X_OK|W_OK)`) that
+/// `dir` cannot be listed, traversed, entered, or written without relying on POSIX mode bits alone
+/// and without modifying any file inside `dir`.
+///
+/// Fails closed on any allowed check, unexpected errno, symlink, privilege-drop error, or timeout.
+pub(crate) fn probe_dir_isolated_local(
+    dir: &Path,
+    drop_to: Option<(u32, u32)>,
+) -> Result<(), String> {
+    verify_non_symlink_dir_chain(dir, None)?;
+    let dir_cstr = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| format!("path {} contains NUL byte", dir.display()))?;
+    let probe_child = dir.join(".orbit-ci-isolation-probe-nonexistent");
+    let probe_child_cstr = CString::new(probe_child.as_os_str().as_bytes())
+        .map_err(|_| format!("probe path {} contains NUL byte", probe_child.display()))?;
+
+    // SAFETY: `fork()` creates a short-lived child that calls strictly async-signal-safe POSIX/BSD
+    // syscalls (`setgroups`, `setgid`, `setuid`, `getuid`, `geteuid`, `getgid`, `getegid`,
+    // `getgroups`, `open`, `close`, `lstat`, `chdir`, `access`, `_exit`) using pre-allocated
+    // `CString` buffers from before `fork()`, without allocating, locking, or unwinding.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(format!(
+            "fork personal home isolation probe for {}: {}",
+            dir.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    if pid == 0 {
+        // SAFETY: Child process runs only async-signal-safe syscalls and exits via `_exit`.
+        unsafe {
+            if let Some((uid, gid)) = drop_to {
+                if libc::chdir(c"/".as_ptr()) != 0 {
+                    libc::_exit(PROBE_EXIT_CHDIR_ROOT_FAILED);
+                }
+                if set_single_group(gid).is_err() {
+                    libc::_exit(PROBE_EXIT_SETGROUPS_FAILED);
+                }
+                if libc::setgid(gid as libc::gid_t) != 0 {
+                    libc::_exit(PROBE_EXIT_SETGID_FAILED);
+                }
+                if libc::setuid(uid as libc::uid_t) != 0 {
+                    libc::_exit(PROBE_EXIT_SETUID_FAILED);
+                }
+                if libc::geteuid() != uid as libc::uid_t
+                    || libc::getuid() != uid as libc::uid_t
+                    || libc::getegid() != gid as libc::gid_t
+                    || libc::getgid() != gid as libc::gid_t
+                {
+                    libc::_exit(PROBE_EXIT_ID_MISMATCH);
+                }
+                let mut groups = [0 as libc::gid_t; 16];
+                let ngroups = libc::getgroups(16, groups.as_mut_ptr());
+                if ngroups < 0 {
+                    libc::_exit(PROBE_EXIT_GETGROUPS_FAILED);
+                }
+                if ngroups > 1 || (ngroups == 1 && groups[0] != gid as libc::gid_t) {
+                    libc::_exit(PROBE_EXIT_GROUP_MISMATCH);
+                }
+            }
+
+            // 1. Directory listing (`list` / read).
+            let fd = libc::open(
+                dir_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                libc::close(fd);
+                libc::_exit(PROBE_EXIT_LIST_ALLOWED);
+            }
+            let open_err = raw_errno();
+            if open_err != libc::EACCES && open_err != libc::EPERM {
+                libc::_exit(PROBE_EXIT_LIST_AMBIGUOUS);
+            }
+
+            // 2. Directory traversal (`search`) without reading or mutating any private file:
+            //    if search is denied, the kernel returns EACCES before looking up the child name;
+            //    ENOENT or 0 proves traversal succeeded.
+            let mut child_st = MaybeUninit::<libc::stat>::uninit();
+            let lstat_rc = libc::lstat(probe_child_cstr.as_ptr(), child_st.as_mut_ptr());
+            if lstat_rc == 0 {
+                libc::_exit(PROBE_EXIT_TRAVERSE_ALLOWED);
+            }
+            let lstat_err = raw_errno();
+            if lstat_err == libc::ENOENT {
+                libc::_exit(PROBE_EXIT_TRAVERSE_ALLOWED);
+            }
+            if lstat_err != libc::EACCES && lstat_err != libc::EPERM {
+                libc::_exit(PROBE_EXIT_TRAVERSE_AMBIGUOUS);
+            }
+
+            // 3. Direct directory enter (`chdir` -> `search`).
+            if libc::chdir(dir_cstr.as_ptr()) == 0 {
+                libc::_exit(PROBE_EXIT_CHDIR_ALLOWED);
+            }
+            let chdir_err = raw_errno();
+            if chdir_err != libc::EACCES && chdir_err != libc::EPERM {
+                libc::_exit(PROBE_EXIT_CHDIR_AMBIGUOUS);
+            }
+
+            // 4. Effective `access(2)` checks for read, execute/search, and write.
+            for (amode, allowed_code) in [
+                (libc::R_OK, PROBE_EXIT_ACCESS_READ_ALLOWED),
+                (libc::X_OK, PROBE_EXIT_ACCESS_EXEC_ALLOWED),
+                (libc::W_OK, PROBE_EXIT_ACCESS_WRITE_ALLOWED),
+            ] {
+                if libc::access(dir_cstr.as_ptr(), amode) == 0 {
+                    libc::_exit(allowed_code);
+                }
+                let acc_err = raw_errno();
+                if acc_err != libc::EACCES && acc_err != libc::EPERM {
+                    libc::_exit(PROBE_EXIT_ACCESS_AMBIGUOUS);
+                }
+            }
+
+            libc::_exit(PROBE_EXIT_ISOLATED);
+        }
+    }
+
+    let deadline = Instant::now() + ISOLATION_PROBE_TIMEOUT;
+    let status = loop {
+        let mut raw_status: libc::c_int = 0;
+        // SAFETY: `pid` is our direct child and `raw_status` is writable.
+        let waited = unsafe { libc::waitpid(pid, &raw mut raw_status, libc::WNOHANG) };
+        if waited == pid {
+            break Ok(raw_status);
+        }
+        if waited < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break Err(format!(
+                "waitpid on personal home isolation probe failed: {err}"
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            // SAFETY: `pid` is our unreaped child; send SIGKILL and reap bounded.
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+                let _ = libc::waitpid(pid, &raw mut raw_status, 0);
+            }
+            break Err(format!(
+                "personal home isolation probe for {} timed out",
+                dir.display()
+            ));
+        }
+        let step = Duration::from_millis(5).min(deadline.saturating_duration_since(now));
+        if !step.is_zero() {
+            thread::sleep(step);
+        }
+    }?;
+
+    if !libc::WIFEXITED(status) {
+        return Err(format!(
+            "personal home isolation probe for {} terminated abnormally (raw status {status})",
+            dir.display()
+        ));
+    }
+    let identity_error = |detail: &str| {
+        Err(format!(
+            "cannot verify reduced runner identity before probing {}: {detail}",
+            dir.display()
+        ))
+    };
+    // Only confirmed list/search access warrants the corresponding ACL remedy.
+    let access_error = |detail: &str| {
+        Err(format!(
+            "reduced runner identity {detail} on {home}. Inspect existing ACLs first. \
+             If absent, sudo chmod +a# 0 \"user:{RUNNER_USER} deny list,search\" {home} \
+             (rollback: sudo chmod -a \"user:{RUNNER_USER} deny list,search\" {home})",
+            home = dir.display(),
+        ))
+    };
+    match libc::WEXITSTATUS(status) {
+        PROBE_EXIT_ISOLATED => Ok(()),
+        PROBE_EXIT_CHDIR_ROOT_FAILED => identity_error("chdir(/) failed"),
+        PROBE_EXIT_SETGROUPS_FAILED => identity_error("setgroups failed"),
+        PROBE_EXIT_SETGID_FAILED => identity_error("setgid failed"),
+        PROBE_EXIT_SETUID_FAILED => identity_error("setuid failed"),
+        PROBE_EXIT_ID_MISMATCH => identity_error("real or effective uid/gid mismatch"),
+        PROBE_EXIT_GETGROUPS_FAILED => identity_error("getgroups failed"),
+        PROBE_EXIT_GROUP_MISMATCH => identity_error("unexpected process groups"),
+        PROBE_EXIT_LIST_ALLOWED => {
+            access_error("can list directory (open O_RDONLY|O_DIRECTORY succeeded)")
+        }
+        PROBE_EXIT_LIST_AMBIGUOUS => Err(format!(
+            "ambiguous errno while probing directory listing of {}",
+            dir.display()
+        )),
+        PROBE_EXIT_TRAVERSE_ALLOWED => {
+            access_error("can traverse directory (lstat lookup penetrated directory)")
+        }
+        PROBE_EXIT_TRAVERSE_AMBIGUOUS => Err(format!(
+            "ambiguous errno while probing directory traversal of {}",
+            dir.display()
+        )),
+        PROBE_EXIT_CHDIR_ALLOWED => access_error("can enter directory (chdir succeeded)"),
+        PROBE_EXIT_CHDIR_AMBIGUOUS => Err(format!(
+            "ambiguous errno while probing chdir into {}",
+            dir.display()
+        )),
+        PROBE_EXIT_ACCESS_READ_ALLOWED => {
+            access_error("has effective read access (access R_OK succeeded)")
+        }
+        PROBE_EXIT_ACCESS_EXEC_ALLOWED => {
+            access_error("has effective search/execute access (access X_OK succeeded)")
+        }
+        PROBE_EXIT_ACCESS_WRITE_ALLOWED => Err(format!(
+            "reduced runner identity has effective write access to {} (access W_OK succeeded)",
+            dir.display()
+        )),
+        PROBE_EXIT_ACCESS_AMBIGUOUS => Err(format!(
+            "ambiguous errno while probing access(2) on {}",
+            dir.display()
+        )),
+        code => Err(format!(
+            "personal home isolation probe for {} exited with unexpected code {code}",
+            dir.display()
+        )),
+    }
+}
+
+/// Collects and verifies effective isolation for all personal home directories (`primary_user.home`
+/// and any non-root, non-runner real directories under `users_root`) under `runner`'s reduced
+/// execution identity.
+pub(crate) fn verify_local_personal_home_isolation(
+    runner: &RunnerAccount,
+    primary_user: Option<&RunnerAccount>,
+    users_root: &Path,
+    drop_privileges: bool,
+) -> Result<(), String> {
+    let mut targets = BTreeSet::new();
+
+    if let Some(primary) = primary_user {
+        if primary.home == runner.home {
+            return Err(format!(
+                "primary_user '{}' home {} must not equal runner home {}",
+                primary.username,
+                primary.home.display(),
+                runner.home.display()
+            ));
+        }
+        verify_non_symlink_dir_chain(&primary.home, Some(primary.uid)).map_err(|err| {
+            format!(
+                "cannot verify primary_user '{}' home {}: {err}",
+                primary.username,
+                primary.home.display()
+            )
+        })?;
+        targets.insert(primary.home.clone());
+    }
+
+    match open_non_symlink_dir_chain_opt(users_root) {
+        Ok(Some((users_fd, _))) => {
+            let entries = read_dir_entry_names(users_fd.as_raw_fd()).map_err(|err| {
+                format!(
+                    "cannot enumerate personal homes under {}: {err}",
+                    users_root.display()
+                )
+            })?;
+            for name in entries {
+                let Some(name_str) = name.to_str().ok() else {
+                    continue;
+                };
+                let st = fstatat_nofollow(users_fd.as_raw_fd(), &name)
+                    .map_err(|err| format!("fstatat {}/{name_str}: {err}", users_root.display()))?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                    continue;
+                }
+                if st.st_uid == 0 || st.st_uid == runner.uid {
+                    continue;
+                }
+                let candidate = users_root.join(name_str);
+                if candidate == runner.home {
+                    continue;
+                }
+                targets.insert(candidate);
+            }
+        }
+        Ok(None) => {
+            if cfg!(target_os = "macos") && users_root == Path::new("/Users") {
+                return Err(
+                    "/Users directory does not exist; personal home isolation ambiguous".into(),
+                );
+            }
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot verify personal homes directory {}: {err}",
+                users_root.display()
+            ));
+        }
+    }
+
+    let drop_to = drop_privileges.then_some((runner.uid, runner.gid));
+    for home in targets {
+        if let Err(detail) = probe_dir_isolated_local(&home, drop_to) {
+            return Err(format!(
+                "personal home {} isolation check failed for {} (uid {}, gid {}): {detail}",
+                home.display(),
+                runner.username,
+                runner.uid,
+                runner.gid,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Returns a stable per-boot identifier for the local machine.
@@ -844,19 +1623,20 @@ pub(crate) fn verify_local_entrypoint(
     Ok(path.to_path_buf())
 }
 
-fn verify_executable_file_stat(
+fn verify_regular_file_stat(
     st: &libc::stat,
     display_path: &Path,
     require_root_owner: bool,
+    require_executable: bool,
 ) -> Result<(), String> {
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(format!(
-            "runner executable {} must be a regular file",
+            "file {} must be a regular file",
             display_path.display()
         ));
     }
     let mode = mode_bits(st.st_mode);
-    if mode & 0o111 == 0 {
+    if require_executable && mode & 0o111 == 0 {
         return Err(format!(
             "runner executable {} is not executable",
             display_path.display()
@@ -864,21 +1644,21 @@ fn verify_executable_file_stat(
     }
     if mode & 0o022 != 0 {
         return Err(format!(
-            "runner executable {} must not be group- or world-writable (mode {:04o})",
+            "file {} must not be group- or world-writable (mode {:04o})",
             display_path.display(),
             mode
         ));
     }
     if mode & 0o6000 != 0 {
         return Err(format!(
-            "runner executable {} must not have setuid/setgid bits (mode {:04o})",
+            "file {} must not have setuid/setgid bits (mode {:04o})",
             display_path.display(),
             mode
         ));
     }
     if require_root_owner && st.st_uid != 0 {
         return Err(format!(
-            "runner executable {} must be owned by root (found uid {})",
+            "file {} must be owned by root (found uid {})",
             display_path.display(),
             st.st_uid
         ));
@@ -886,29 +1666,363 @@ fn verify_executable_file_stat(
     Ok(())
 }
 
-/// Verifies via descriptor-relative `O_NOFOLLOW` traversal that `jobs_root` and every existing
-/// ancestor from `/` are real non-symlink directories with safe ownership and permissions.
-pub(crate) fn verify_local_jobs_root(
-    jobs_root: &Path,
-    require_root_owned: bool,
+fn verify_executable_file_stat(
+    st: &libc::stat,
+    display_path: &Path,
+    require_root_owner: bool,
 ) -> Result<(), String> {
-    let _ = open_verified_dir_chain_opt(jobs_root, require_root_owned, true)?;
-    Ok(())
+    verify_regular_file_stat(st, display_path, require_root_owner, true)
 }
 
-/// Verifies via descriptor-relative `O_NOFOLLOW` traversal that `source_dir` is a pinned,
-/// non-symlink, non-group/world-writable runner bundle directory containing a valid executable
-/// `run.sh` and containing no symlinks, special files, or group/world-writable entries.
-pub(crate) fn verify_local_runner_source(
+fn open_verified_regular_file_nofollow(
+    path: &Path,
+    require_root_owner: bool,
+    require_executable: bool,
+) -> Result<File, String> {
+    if !path.is_absolute() {
+        return Err(format!("path {} must be absolute", path.display()));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("path {} has no parent directory", path.display()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("path {} has no file name", path.display()))?;
+    let file_cstr = os_str_to_cstring(file_name)?;
+    let parent_fd = open_verified_dir_chain(parent, require_root_owner, true)?;
+    // SAFETY: `parent_fd` is a valid directory fd and `file_cstr` is NUL-terminated.
+    let raw_fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            file_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!("{} must not be a symlink", path.display()));
+        }
+        return Err(format!("open {}: {err}", path.display()));
+    }
+    // SAFETY: `raw_fd >= 0` was just opened by `openat`.
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+    let st =
+        fstat_fd(file.as_raw_fd()).map_err(|err| format!("fstat {}: {err}", path.display()))?;
+    verify_regular_file_stat(&st, path, require_root_owner, require_executable)?;
+    Ok(file)
+}
+
+fn read_bounded_file(
+    mut file: File,
+    display_path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    (&mut file)
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("read {}: {err}", display_path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum size of {max_bytes} bytes",
+            display_path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn readlink_at(dir_fd: RawFd, name: &CStr) -> io::Result<String> {
+    let mut buf = vec![0_u8; 4096];
+    // SAFETY: `dir_fd` is a valid open directory fd, `name` is NUL-terminated, and `buf` is writable.
+    let len = unsafe {
+        libc::readlinkat(
+            dir_fd,
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = usize::try_from(len).unwrap_or(0);
+    if len >= buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "symlink target exceeds 4096 bytes",
+        ));
+    }
+    std::str::from_utf8(&buf[..len])
+        .map(str::to_owned)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "symlink target is not valid UTF-8",
+            )
+        })
+}
+
+/// Normalizes a strictly relative symlink target from `rel_dir` inside `runner_source_dir`,
+/// refusing empty targets, absolute paths, and any `..` traversal escaping the bundle root.
+fn resolve_in_tree_relative_symlink(rel_dir: &str, target: &str) -> Result<String, String> {
+    if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+        return Err(format!(
+            "symlink target '{target}' must be a non-empty relative path inside the runner bundle"
+        ));
+    }
+    let mut parts: Vec<&str> = if rel_dir.is_empty() {
+        Vec::new()
+    } else {
+        rel_dir.split('/').collect()
+    };
+    for comp in target.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!(
+                        "symlink target '{target}' escapes runner source bundle root"
+                    ));
+                }
+            }
+            seg => parts.push(seg),
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!(
+            "symlink target '{target}' resolves to bundle root directory"
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+fn hash_file_fd(file: &mut File, display_path: &Path) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 65_536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| format!("read {}: {err}", display_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct SourceTreeAudit {
+    entries: Vec<(char, String, String)>,
+    regular_files: HashSet<String>,
+    file_hashes: BTreeMap<String, String>,
+    symlinks: Vec<(String, String)>,
+}
+
+impl SourceTreeAudit {
+    fn canonical_tree_sha256(&mut self) -> String {
+        self.entries
+            .sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut hasher = Sha256::new();
+        for (kind, rel, val) in &self.entries {
+            match kind {
+                'D' => {
+                    hasher.update(b"D\t");
+                    hasher.update(rel.as_bytes());
+                    hasher.update(b"\n");
+                }
+                'L' => {
+                    hasher.update(b"L\t");
+                    hasher.update(rel.as_bytes());
+                    hasher.update(b"\t");
+                    hasher.update(val.as_bytes());
+                    hasher.update(b"\n");
+                }
+                _ => {
+                    hasher.update(b"F\t");
+                    hasher.update(rel.as_bytes());
+                    hasher.update(b"\t");
+                    hasher.update(val.as_bytes());
+                    hasher.update(b"\n");
+                }
+            }
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+/// Computes the canonical tree SHA-256 and per-file digests for a pristine runner source directory
+/// using descriptor-relative `O_NOFOLLOW` traversal.
+#[cfg(test)]
+pub(crate) fn compute_runner_tree_sha256(
     source_dir: &Path,
     require_root_owner: bool,
-) -> Result<PathBuf, String> {
+) -> Result<(String, BTreeMap<String, String>), String> {
     let dir_fd = open_verified_dir_chain(source_dir, require_root_owner, true)?;
+    let mut audit = SourceTreeAudit::default();
+    audit_source_tree_nofollow(
+        dir_fd.as_raw_fd(),
+        source_dir,
+        "",
+        require_root_owner,
+        true,
+        0,
+        &mut audit,
+    )?;
+    validate_audited_symlinks(&audit, source_dir)?;
+    let tree_sha256 = audit.canonical_tree_sha256();
+    Ok((tree_sha256, audit.file_hashes))
+}
+
+/// Verifies the installed bootstrap entrypoint, sibling integrity manifest, and pristine runner
+/// bundle directory against `pins` using descriptor-relative `O_NOFOLLOW` operations.
+pub(crate) fn verify_local_production_bootstrap(
+    entrypoint: &Path,
+    source_dir: &Path,
+    pins: &BootstrapPins,
+    require_root_owner: bool,
+) -> Result<RunnerInstallManifest, String> {
+    // 1. Verify bootstrap entrypoint metadata and exact contract contents.
+    let entry_file = open_verified_regular_file_nofollow(entrypoint, require_root_owner, true)?;
+    let entry_bytes = read_bounded_file(entry_file, entrypoint, MAX_CONTROL_FILE_BYTES)?;
+    let expected_bootstrap_sha = sha256_hex(pins.bootstrap_contract.as_bytes());
+    let actual_bootstrap_sha = sha256_hex(&entry_bytes);
+    if entry_bytes != pins.bootstrap_contract.as_bytes()
+        || actual_bootstrap_sha != expected_bootstrap_sha
+    {
+        return Err(format!(
+            "bootstrap entrypoint {} does not match pinned contract (expected sha256 {expected_bootstrap_sha}, found {actual_bootstrap_sha})",
+            entrypoint.display()
+        ));
+    }
+
+    // 2. Verify sibling integrity manifest (`<source_dir>.manifest.json`).
+    let manifest_path = manifest_path_for(source_dir)?;
+    let manifest_file =
+        open_verified_regular_file_nofollow(&manifest_path, require_root_owner, false)?;
+    let manifest_bytes = read_bounded_file(manifest_file, &manifest_path, MAX_CONTROL_FILE_BYTES)?;
+    let manifest: RunnerInstallManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|err| {
+            format!(
+                "invalid runner integrity manifest {}: {err}",
+                manifest_path.display()
+            )
+        })?;
+    if manifest.schema_version != RUNNER_MANIFEST_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported runner manifest schema_version {} (expected {RUNNER_MANIFEST_SCHEMA_VERSION})",
+            manifest.schema_version
+        ));
+    }
+    if manifest.runner_version != pins.runner_version {
+        return Err(format!(
+            "runner manifest version '{}' does not match pinned '{}'",
+            manifest.runner_version, pins.runner_version
+        ));
+    }
+    if manifest.platform != pins.platform {
+        return Err(format!(
+            "runner manifest platform '{}' does not match pinned '{}'",
+            manifest.platform, pins.platform
+        ));
+    }
+    if manifest.tarball_name != pins.tarball_name {
+        return Err(format!(
+            "runner manifest tarball '{}' does not match pinned '{}'",
+            manifest.tarball_name, pins.tarball_name
+        ));
+    }
+    if manifest.tarball_sha256 != pins.tarball_sha256 {
+        return Err(format!(
+            "runner manifest tarball_sha256 '{}' does not match pinned '{}'",
+            manifest.tarball_sha256, pins.tarball_sha256
+        ));
+    }
+    if manifest.bootstrap_sha256 != expected_bootstrap_sha {
+        return Err(format!(
+            "runner manifest bootstrap_sha256 '{}' does not match pinned '{expected_bootstrap_sha}'",
+            manifest.bootstrap_sha256
+        ));
+    }
+    if manifest.tree_sha256 != pins.tree_sha256 {
+        return Err(format!(
+            "runner manifest tree_sha256 '{}' does not match pinned '{}'",
+            manifest.tree_sha256, pins.tree_sha256
+        ));
+    }
+    if manifest.key_files != pins.key_files {
+        return Err(format!(
+            "runner manifest key_files in {} do not match pinned digests",
+            manifest_path.display()
+        ));
+    }
+
+    // 3. Audit and cryptographically hash the pristine runner source directory.
+    let dir_fd = open_verified_dir_chain(source_dir, require_root_owner, true)?;
+    verify_run_sh_in_dir(dir_fd.as_raw_fd(), source_dir, require_root_owner)?;
+
+    let mut audit = SourceTreeAudit::default();
+    audit_source_tree_nofollow(
+        dir_fd.as_raw_fd(),
+        source_dir,
+        "",
+        require_root_owner,
+        true,
+        0,
+        &mut audit,
+    )?;
+    validate_audited_symlinks(&audit, source_dir)?;
+
+    for (rel, expected_sha) in &pins.key_files {
+        let Some(actual_sha) = audit.file_hashes.get(rel) else {
+            return Err(format!(
+                "pristine runner source {} is missing required file '{rel}'",
+                source_dir.display()
+            ));
+        };
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "runner source file '{rel}' digest mismatch (expected {expected_sha}, found {actual_sha})"
+            ));
+        }
+    }
+
+    let computed_tree_sha = audit.canonical_tree_sha256();
+    if computed_tree_sha != pins.tree_sha256 {
+        return Err(format!(
+            "runner source {} tree_sha256 mismatch (expected {}, found {computed_tree_sha})",
+            source_dir.display(),
+            pins.tree_sha256
+        ));
+    }
+
+    Ok(manifest)
+}
+
+fn verify_run_sh_in_dir(
+    dir_fd: RawFd,
+    source_dir: &Path,
+    require_root_owner: bool,
+) -> Result<(), String> {
     let run_sh = source_dir.join("run.sh");
     // SAFETY: `dir_fd` is a valid open directory fd and `c"run.sh"` is NUL-terminated.
     let raw_run = unsafe {
         libc::openat(
-            dir_fd.as_raw_fd(),
+            dir_fd,
             c"run.sh".as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
@@ -927,17 +2041,67 @@ pub(crate) fn verify_local_runner_source(
     let run_fd = unsafe { OwnedFd::from_raw_fd(raw_run) };
     let run_st =
         fstat_fd(run_fd.as_raw_fd()).map_err(|err| format!("fstat {}: {err}", run_sh.display()))?;
-    verify_executable_file_stat(&run_st, &run_sh, require_root_owner)?;
+    verify_executable_file_stat(&run_st, &run_sh, require_root_owner)
+}
 
-    audit_source_tree_nofollow(dir_fd.as_raw_fd(), source_dir, require_root_owner, 0)?;
+fn validate_audited_symlinks(audit: &SourceTreeAudit, source_dir: &Path) -> Result<(), String> {
+    for (rel_link, resolved_target) in &audit.symlinks {
+        if !audit.regular_files.contains(resolved_target) {
+            return Err(format!(
+                "runner source symlink {} -> '{}' does not resolve to a verified regular file inside {}",
+                source_dir.join(rel_link).display(),
+                resolved_target,
+                source_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies via descriptor-relative `O_NOFOLLOW` traversal that `jobs_root` and every existing
+/// ancestor from `/` are real non-symlink directories with safe ownership and permissions.
+pub(crate) fn verify_local_jobs_root(
+    jobs_root: &Path,
+    require_root_owned: bool,
+) -> Result<(), String> {
+    let _ = open_verified_dir_chain_opt(jobs_root, require_root_owned, true)?;
+    Ok(())
+}
+
+/// Verifies via descriptor-relative `O_NOFOLLOW` traversal that `source_dir` is a pristine,
+/// non-symlink, non-group/world-writable runner bundle directory containing a valid executable
+/// `run.sh`, containing no registration/credential residue, special files, group/world-writable
+/// entries, or unsafe symlinks (only strictly relative in-tree symlinks resolving to regular
+/// files inside `source_dir` are permitted).
+pub(crate) fn verify_local_runner_source(
+    source_dir: &Path,
+    require_root_owner: bool,
+) -> Result<PathBuf, String> {
+    let dir_fd = open_verified_dir_chain(source_dir, require_root_owner, true)?;
+    verify_run_sh_in_dir(dir_fd.as_raw_fd(), source_dir, require_root_owner)?;
+
+    let mut audit = SourceTreeAudit::default();
+    audit_source_tree_nofollow(
+        dir_fd.as_raw_fd(),
+        source_dir,
+        "",
+        require_root_owner,
+        false,
+        0,
+        &mut audit,
+    )?;
+    validate_audited_symlinks(&audit, source_dir)?;
     Ok(source_dir.to_path_buf())
 }
 
 fn audit_source_tree_nofollow(
     dir_fd: RawFd,
     display_dir: &Path,
+    rel_dir: &str,
     require_root_owner: bool,
+    hash_files: bool,
     depth: usize,
+    audit: &mut SourceTreeAudit,
 ) -> Result<(), String> {
     if depth > MAX_TREE_DEPTH {
         return Err(format!(
@@ -948,25 +2112,30 @@ fn audit_source_tree_nofollow(
     let names = read_dir_entry_names(dir_fd)
         .map_err(|err| format!("read runner source {}: {err}", display_dir.display()))?;
     for name in names {
-        let child_display = display_dir.join(OsStr::from_bytes(name.as_bytes()));
+        let name_str = name.to_str().map_err(|_| {
+            format!(
+                "runner source {} contains non-UTF-8 entry",
+                display_dir.display()
+            )
+        })?;
+        if (depth == 0 && FORBIDDEN_TOP_LEVEL_ENTRIES.contains(&name_str))
+            || FORBIDDEN_ANYWHERE_ENTRIES.contains(&name_str)
+        {
+            return Err(format!(
+                "runner source {} is not pristine: forbidden entry '{name_str}' present",
+                display_dir.display()
+            ));
+        }
+        let child_display = display_dir.join(name_str);
+        let child_rel = if rel_dir.is_empty() {
+            name_str.to_owned()
+        } else {
+            format!("{rel_dir}/{name_str}")
+        };
         let st = fstatat_nofollow(dir_fd, &name)
             .map_err(|err| format!("fstatat {}: {err}", child_display.display()))?;
         let ftype = st.st_mode & libc::S_IFMT;
         let mode = mode_bits(st.st_mode);
-        if mode & 0o022 != 0 {
-            return Err(format!(
-                "runner source entry {} must not be group- or world-writable (mode {:04o})",
-                child_display.display(),
-                mode
-            ));
-        }
-        if mode & 0o6000 != 0 {
-            return Err(format!(
-                "runner source entry {} must not have setuid/setgid bits (mode {:04o})",
-                child_display.display(),
-                mode
-            ));
-        }
         if require_root_owner && st.st_uid != 0 {
             return Err(format!(
                 "runner source entry {} must be owned by root (found uid {})",
@@ -975,22 +2144,110 @@ fn audit_source_tree_nofollow(
             ));
         }
         match ftype {
-            libc::S_IFREG => {}
+            libc::S_IFREG => {
+                if mode & 0o022 != 0 {
+                    return Err(format!(
+                        "runner source entry {} must not be group- or world-writable (mode {:04o})",
+                        child_display.display(),
+                        mode
+                    ));
+                }
+                if mode & 0o6000 != 0 {
+                    return Err(format!(
+                        "runner source entry {} must not have setuid/setgid bits (mode {:04o})",
+                        child_display.display(),
+                        mode
+                    ));
+                }
+                audit.regular_files.insert(child_rel.clone());
+                if hash_files {
+                    // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
+                    let raw_in = unsafe {
+                        libc::openat(
+                            dir_fd,
+                            name.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if raw_in < 0 {
+                        return Err(format!(
+                            "open runner source file {}: {}",
+                            child_display.display(),
+                            io::Error::last_os_error()
+                        ));
+                    }
+                    // SAFETY: `raw_in >= 0` was just returned by `openat`.
+                    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(raw_in) });
+                    let in_st = fstat_fd(file.as_raw_fd())
+                        .map_err(|err| format!("fstat {}: {err}", child_display.display()))?;
+                    if (in_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                        return Err(format!(
+                            "runner source {} changed type during audit",
+                            child_display.display()
+                        ));
+                    }
+                    let exe = if (mode_bits(in_st.st_mode) & 0o111) != 0 {
+                        '1'
+                    } else {
+                        '0'
+                    };
+                    let sha = hash_file_fd(&mut file, &child_display)?;
+                    audit
+                        .entries
+                        .push(('F', child_rel.clone(), format!("{exe}:{sha}")));
+                    audit.file_hashes.insert(child_rel, sha);
+                }
+            }
             libc::S_IFDIR => {
+                if mode & 0o022 != 0 {
+                    return Err(format!(
+                        "runner source entry {} must not be group- or world-writable (mode {:04o})",
+                        child_display.display(),
+                        mode
+                    ));
+                }
+                if mode & 0o6000 != 0 {
+                    return Err(format!(
+                        "runner source entry {} must not have setuid/setgid bits (mode {:04o})",
+                        child_display.display(),
+                        mode
+                    ));
+                }
+                if hash_files {
+                    audit.entries.push(('D', child_rel.clone(), String::new()));
+                }
                 let sub_fd = open_dir_at_nofollow(dir_fd, &name)
                     .map_err(|err| format!("open {}: {err}", child_display.display()))?;
                 audit_source_tree_nofollow(
                     sub_fd.as_raw_fd(),
                     &child_display,
+                    &child_rel,
                     require_root_owner,
+                    hash_files,
                     depth + 1,
+                    audit,
                 )?;
             }
             libc::S_IFLNK => {
-                return Err(format!(
-                    "runner source {} must not contain symlinks",
-                    child_display.display()
-                ));
+                if child_rel == "run.sh" {
+                    return Err(format!(
+                        "runner source {} must not be a symlink",
+                        child_display.display()
+                    ));
+                }
+                let target = readlink_at(dir_fd, &name)
+                    .map_err(|err| format!("readlink {}: {err}", child_display.display()))?;
+                let resolved =
+                    resolve_in_tree_relative_symlink(rel_dir, &target).map_err(|err| {
+                        format!(
+                            "runner source symlink {} refused: {err}",
+                            child_display.display()
+                        )
+                    })?;
+                if hash_files {
+                    audit.entries.push(('L', child_rel.clone(), target));
+                }
+                audit.symlinks.push((child_rel, resolved));
             }
             _ => {
                 return Err(format!(
@@ -1059,6 +2316,13 @@ pub(crate) fn prepare_local_job_dirs(
 
         let work_fd = create_private_subdir_at(root_fd.as_raw_fd(), c"work", &root.join("work"))?;
         let home_fd = create_private_subdir_at(root_fd.as_raw_fd(), c"home", &root.join("home"))?;
+        let home_library_fd =
+            create_private_subdir_at(home_fd.as_raw_fd(), c"Library", &root.join("home/Library"))?;
+        let home_library_caches_fd = create_private_subdir_at(
+            home_library_fd.as_raw_fd(),
+            c"Caches",
+            &root.join("home/Library/Caches"),
+        )?;
         let tmp_fd = create_private_subdir_at(root_fd.as_raw_fd(), c"tmp", &root.join("tmp"))?;
         let cache_fd =
             create_private_subdir_at(root_fd.as_raw_fd(), c"cache", &root.join("cache"))?;
@@ -1068,18 +2332,30 @@ pub(crate) fn prepare_local_job_dirs(
         // Stage a private per-job copy of the pinned runner bundle while `root_fd` is still owned
         // by the controller (`0700`), before handing ownership to `ci-runner`.
         let src_fd = open_verified_dir_chain(runner_source_dir, require_root_owned, true)?;
+        let mut staged = StagedTreeAudit::default();
         stage_runner_tree_nofollow(
             src_fd.as_raw_fd(),
             runner_fd.as_raw_fd(),
             runner_source_dir,
+            "",
             chown_to,
             require_root_owned,
             0,
+            &mut staged,
         )?;
+        for (rel_link, resolved_target) in &staged.symlinks {
+            if !staged.regular_files.contains(resolved_target) {
+                return Err(format!(
+                    "staged runner symlink '{rel_link}' -> '{resolved_target}' does not resolve to a regular file inside the runner bundle"
+                ));
+            }
+        }
 
         if let Some((uid, gid)) = chown_to {
             for (fd, label) in [
                 (&work_fd, "work"),
+                (&home_library_caches_fd, "home/Library/Caches"),
+                (&home_library_fd, "home/Library"),
                 (&home_fd, "home"),
                 (&tmp_fd, "tmp"),
                 (&cache_fd, "cache"),
@@ -1165,13 +2441,25 @@ fn create_private_subdir_at(
     Ok(fd)
 }
 
+#[derive(Default)]
+struct StagedTreeAudit {
+    regular_files: HashSet<String>,
+    symlinks: Vec<(String, String)>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive descriptor-relative staging tracks relative paths and symlink audit state"
+)]
 fn stage_runner_tree_nofollow(
     src_dir_fd: RawFd,
     dst_dir_fd: RawFd,
     display_src: &Path,
+    rel_dir: &str,
     chown_to: Option<(u32, u32)>,
     require_root_owned: bool,
     depth: usize,
+    staged: &mut StagedTreeAudit,
 ) -> Result<(), String> {
     if depth > MAX_TREE_DEPTH {
         return Err(format!(
@@ -1182,18 +2470,30 @@ fn stage_runner_tree_nofollow(
     let names = read_dir_entry_names(src_dir_fd)
         .map_err(|err| format!("read runner source {}: {err}", display_src.display()))?;
     for name in names {
-        let child_src = display_src.join(OsStr::from_bytes(name.as_bytes()));
+        let name_str = name.to_str().map_err(|_| {
+            format!(
+                "runner source {} contains non-UTF-8 entry",
+                display_src.display()
+            )
+        })?;
+        if (depth == 0 && FORBIDDEN_TOP_LEVEL_ENTRIES.contains(&name_str))
+            || FORBIDDEN_ANYWHERE_ENTRIES.contains(&name_str)
+        {
+            return Err(format!(
+                "refusing non-pristine runner source entry '{name_str}' in {}",
+                display_src.display()
+            ));
+        }
+        let child_src = display_src.join(name_str);
+        let child_rel = if rel_dir.is_empty() {
+            name_str.to_owned()
+        } else {
+            format!("{rel_dir}/{name_str}")
+        };
         let st = fstatat_nofollow(src_dir_fd, &name)
             .map_err(|err| format!("fstatat {}: {err}", child_src.display()))?;
         let ftype = st.st_mode & libc::S_IFMT;
         let mode = mode_bits(st.st_mode);
-        if mode & 0o022 != 0 || mode & 0o6000 != 0 {
-            return Err(format!(
-                "refusing unsafe runner source entry {} (mode {:04o})",
-                child_src.display(),
-                mode
-            ));
-        }
         if require_root_owned && st.st_uid != 0 {
             return Err(format!(
                 "runner source entry {} must be owned by root (found uid {})",
@@ -1204,6 +2504,13 @@ fn stage_runner_tree_nofollow(
 
         match ftype {
             libc::S_IFREG => {
+                if mode & 0o022 != 0 || mode & 0o6000 != 0 {
+                    return Err(format!(
+                        "refusing unsafe runner source entry {} (mode {:04o})",
+                        child_src.display(),
+                        mode
+                    ));
+                }
                 // SAFETY: `src_dir_fd` is a valid directory fd and `name` is NUL-terminated.
                 let raw_in = unsafe {
                     libc::openat(
@@ -1267,8 +2574,16 @@ fn stage_runner_tree_nofollow(
                         format!("fchown staged file {}: {err}", child_src.display())
                     })?;
                 }
+                staged.regular_files.insert(child_rel);
             }
             libc::S_IFDIR => {
+                if mode & 0o022 != 0 || mode & 0o6000 != 0 {
+                    return Err(format!(
+                        "refusing unsafe runner source entry {} (mode {:04o})",
+                        child_src.display(),
+                        mode
+                    ));
+                }
                 let sub_src = open_dir_at_nofollow(src_dir_fd, &name)
                     .map_err(|err| format!("open source dir {}: {err}", child_src.display()))?;
                 let sub_dst = create_private_subdir_at(dst_dir_fd, &name, &child_src)?;
@@ -1276,9 +2591,11 @@ fn stage_runner_tree_nofollow(
                     sub_src.as_raw_fd(),
                     sub_dst.as_raw_fd(),
                     &child_src,
+                    &child_rel,
                     chown_to,
                     require_root_owned,
                     depth + 1,
+                    staged,
                 )?;
                 if let Some((uid, gid)) = chown_to {
                     fchown_fd(sub_dst.as_raw_fd(), uid, gid).map_err(|err| {
@@ -1287,10 +2604,54 @@ fn stage_runner_tree_nofollow(
                 }
             }
             libc::S_IFLNK => {
-                return Err(format!(
-                    "refusing symlink {} inside runner source bundle",
-                    child_src.display()
-                ));
+                if child_rel == "run.sh" {
+                    return Err(format!(
+                        "refusing symlink {} inside runner source bundle",
+                        child_src.display()
+                    ));
+                }
+                let target = readlink_at(src_dir_fd, &name)
+                    .map_err(|err| format!("readlink {}: {err}", child_src.display()))?;
+                let resolved =
+                    resolve_in_tree_relative_symlink(rel_dir, &target).map_err(|err| {
+                        format!(
+                            "refusing symlink {} inside runner source bundle: {err}",
+                            child_src.display()
+                        )
+                    })?;
+                let target_cstr = CString::new(target.as_bytes())
+                    .map_err(|_| "symlink target contains NUL byte".to_owned())?;
+                // SAFETY: `target_cstr` and `name` are NUL-terminated and `dst_dir_fd` is a valid directory fd.
+                let rc =
+                    unsafe { libc::symlinkat(target_cstr.as_ptr(), dst_dir_fd, name.as_ptr()) };
+                if rc != 0 {
+                    return Err(format!(
+                        "create staged runner symlink {}: {}",
+                        child_src.display(),
+                        io::Error::last_os_error()
+                    ));
+                }
+                if let Some((uid, gid)) = chown_to {
+                    // SAFETY: `dst_dir_fd` is valid, `name` is NUL-terminated, and `AT_SYMLINK_NOFOLLOW`
+                    // updates only the symlink entry itself.
+                    let chown_rc = unsafe {
+                        libc::fchownat(
+                            dst_dir_fd,
+                            name.as_ptr(),
+                            uid as libc::uid_t,
+                            gid as libc::gid_t,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    };
+                    if chown_rc != 0 {
+                        return Err(format!(
+                            "fchownat staged symlink {}: {}",
+                            child_src.display(),
+                            io::Error::last_os_error()
+                        ));
+                    }
+                }
+                staged.symlinks.push((child_rel, resolved));
             }
             _ => {
                 return Err(format!(

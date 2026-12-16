@@ -13,6 +13,7 @@
 
 #[cfg(target_os = "linux")]
 mod ai_forwarder;
+mod cli;
 #[cfg(unix)]
 mod credentials;
 #[cfg(target_os = "linux")]
@@ -68,7 +69,6 @@ use orbit_proto::{
     is_subject_token, subject,
 };
 
-#[cfg(target_os = "linux")]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(target_os = "linux")]
@@ -181,47 +181,92 @@ impl Config {
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<std::process::ExitCode> {
-    use tracing_subscriber::prelude::*;
     let args: Vec<_> = std::env::args_os().collect();
-    if let Some(
-        mode @ (executor::processes::egress::HOOK | executor::processes::egress::CLASSIFY),
-    ) = args.get(1).and_then(|arg| arg.to_str())
-    {
-        executor::processes::egress::run(mode)?;
-        return Ok(std::process::ExitCode::SUCCESS);
-    }
-    if args.get(1).and_then(|arg| arg.to_str()) == Some(executor::roles::instances::pkg_cache::MODE)
-    {
-        return Ok(executor::roles::instances::pkg_cache::run());
-    }
-    // Short host commands that systemd units run: WireGuard and the host zram swap.
-    let host_command = args.get(1).and_then(|mode| mode.to_str()).filter(|mode| {
-        matches!(
-            *mode,
-            "wireguard-bootstrap"
-                | "wireguard-up"
-                | "wireguard-down"
-                | executor::roles::zram_swap::ARG
-        )
-    });
-    if let Some(mode) = host_command {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "info".into()),
-            )
-            .with_writer(std::io::stderr)
-            .init();
-        match mode {
-            "wireguard-up" => executor::vpn::wireguard_up_command(&args[2..]),
-            "wireguard-down" => executor::vpn::wireguard_down_command(&args[2..]),
-            executor::roles::zram_swap::ARG => executor::roles::zram_swap::main(&args[2..]),
-            _ => executor::vpn::wireguard_bootstrap(&args[2..]),
+    let action = match cli::parse_linux(&args) {
+        Ok(action) => action,
+        Err(err) => {
+            eprint!("{}", cli::format_usage_error(&err));
+            return Ok(std::process::ExitCode::from(cli::USAGE_EXIT_CODE));
         }
-        .map_err(anyhow::Error::msg)?;
-        return Ok(std::process::ExitCode::SUCCESS);
+    };
+    match action {
+        cli::LinuxAction::Common(cli::CommonAction::Version) => {
+            print!("{}", cli::version_text());
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        cli::LinuxAction::Common(cli::CommonAction::Help) => {
+            print!("{}", cli::help_text());
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        cli::LinuxAction::Egress(mode) => {
+            executor::processes::egress::run(mode)?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        cli::LinuxAction::PkgCachePrepare => Ok(executor::roles::instances::pkg_cache::run()),
+        // Short host commands that systemd units run: WireGuard and the host zram swap.
+        cli::LinuxAction::WireguardBootstrap(tail) => {
+            init_host_command_tracing();
+            executor::vpn::wireguard_bootstrap(&tail).map_err(anyhow::Error::msg)?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        cli::LinuxAction::WireguardUp(tail) => {
+            init_host_command_tracing();
+            executor::vpn::wireguard_up_command(&tail).map_err(anyhow::Error::msg)?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        cli::LinuxAction::WireguardDown(tail) => {
+            init_host_command_tracing();
+            executor::vpn::wireguard_down_command(&tail).map_err(anyhow::Error::msg)?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        cli::LinuxAction::ZramSwap(tail) => {
+            init_host_command_tracing();
+            executor::roles::zram_swap::main(&tail).map_err(anyhow::Error::msg)?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        // Standalone egress proxy mode (`orbit-agent proxy --listen <bridge-gw>:3128 ...`),
+        // run in its own `<prefix>-proxy.service` unit for process isolation across agent upgrades.
+        cli::LinuxAction::Proxy(tail) => {
+            init_service_tracing();
+            let config = proxy_cli::parse(&tail)?;
+            tokio::runtime::Runtime::new()?.block_on(orbit_proxy::serve(config))?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        cli::LinuxAction::AiForwarder => {
+            init_service_tracing();
+            tokio::runtime::Runtime::new()?.block_on(ai_forwarder::serve())?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        // The agent Tool's swap and node.remove finish run this binary in their own transient units.
+        cli::LinuxAction::AgentInstallSwap(plan) => {
+            init_service_tracing();
+            Ok(orbit_agent_tools::agent_install::swap::main(&plan))
+        }
+        cli::LinuxAction::NodeRemoveFinish(plan) => {
+            init_service_tracing();
+            Ok(executor::node_remove::finish_main(&plan))
+        }
+        cli::LinuxAction::Common(cli::CommonAction::Serve) => {
+            init_service_tracing();
+            tokio::runtime::Runtime::new()?.block_on(serve())?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
     }
+}
 
+#[cfg(target_os = "linux")]
+fn init_host_command_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+#[cfg(target_os = "linux")]
+fn init_service_tracing() {
+    use tracing_subscriber::prelude::*;
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     // Bollard can log full container configuration and response bodies at trace level.
@@ -233,33 +278,6 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                 .with_filter(safe),
         )
         .init();
-
-    // Standalone egress proxy mode (`orbit-agent proxy --listen <bridge-gw>:3128 ...`),
-    // run in its own `<prefix>-proxy.service` unit for process isolation across agent upgrades.
-    if args.get(1).is_some_and(|mode| mode == "proxy") {
-        let config = proxy_cli::parse(&args[2..])?;
-        tokio::runtime::Runtime::new()?.block_on(orbit_proxy::serve(config))?;
-        return Ok(std::process::ExitCode::SUCCESS);
-    }
-    if args.get(1).is_some_and(|mode| mode == "ai-forwarder") {
-        tokio::runtime::Runtime::new()?.block_on(ai_forwarder::serve())?;
-        return Ok(std::process::ExitCode::SUCCESS);
-    }
-    // The agent Tool's swap and node.remove finish run this binary in their own transient units.
-    if let [_, mode, plan] = args.as_slice() {
-        if mode == orbit_agent_tools::agent_install::SWAP_ARG {
-            return Ok(orbit_agent_tools::agent_install::swap::main(
-                std::path::Path::new(plan),
-            ));
-        }
-        if mode == executor::node_remove::FINISH_ARG {
-            return Ok(executor::node_remove::finish_main(std::path::Path::new(
-                plan,
-            )));
-        }
-    }
-    tokio::runtime::Runtime::new()?.block_on(serve())?;
-    Ok(std::process::ExitCode::SUCCESS)
 }
 
 #[cfg(target_os = "linux")]
@@ -447,6 +465,8 @@ async fn serve() -> anyhow::Result<()> {
         logs,
         dns,
         running: running.clone(),
+        hibernation: config.hibernation.clone(),
+        recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
     };
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;
@@ -647,26 +667,56 @@ mod tests {
 
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<std::process::ExitCode> {
-    // The agent Tool's swap runs this binary as its own one-shot LaunchDaemon.
     let args: Vec<_> = std::env::args_os().collect();
-    if let [_, mode, plan] = args.as_slice()
-        && mode == orbit_agent_tools::agent_install::SWAP_ARG
-    {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "info".into()),
-            )
-            .init();
-        return Ok(orbit_agent_tools::agent_install::swap::main(
-            std::path::Path::new(plan),
-        ));
+    let action = match cli::parse_macos(&args) {
+        Ok(action) => action,
+        Err(err) => {
+            eprint!("{}", cli::format_usage_error(&err));
+            return Ok(std::process::ExitCode::from(cli::USAGE_EXIT_CODE));
+        }
+    };
+    match action {
+        cli::MacosAction::Common(cli::CommonAction::Version) => {
+            print!("{}", cli::version_text());
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        cli::MacosAction::Common(cli::CommonAction::Help) => {
+            print!("{}", cli::help_text());
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        // The agent Tool's swap runs this binary as its own one-shot LaunchDaemon.
+        cli::MacosAction::AgentInstallSwap(plan) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "info".into()),
+                )
+                .init();
+            Ok(orbit_agent_tools::agent_install::swap::main(&plan))
+        }
+        cli::MacosAction::Common(cli::CommonAction::Serve) => macos::main(),
     }
-    macos::main()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("orbit-agent requires Linux or macOS");
-    std::process::ExitCode::FAILURE
+    let args: Vec<_> = std::env::args_os().collect();
+    match cli::parse_other(&args) {
+        Ok(cli::CommonAction::Version) => {
+            print!("{}", cli::version_text());
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(cli::CommonAction::Help) => {
+            print!("{}", cli::help_text());
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(cli::CommonAction::Serve) => {
+            eprintln!("orbit-agent requires Linux or macOS");
+            std::process::ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprint!("{}", cli::format_usage_error(&err));
+            std::process::ExitCode::from(cli::USAGE_EXIT_CODE)
+        }
+    }
 }

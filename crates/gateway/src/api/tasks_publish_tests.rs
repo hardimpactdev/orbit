@@ -444,24 +444,24 @@ async fn observe(s: &TestState, instance: u64, role: &str, event: &str, receipt:
         .into_iter()
         .rfind(|run| run.kind == rpc::kind::TASK_TURN && run.params["instance_id"] == instance)
         .unwrap();
-    crate::conn_relay::observed(
+    let run = turn.params["request_id"].as_str().unwrap();
+    let envelope = Observation {
+        instance_id: instance,
+        thread_id: format!("{role}-{instance}"),
+        event_id: format!("{instance}-{event}"),
+        project_id: "fixture".into(),
+        delegated: false,
+        initial: false,
+        occurred_at: chrono::Utc::now(),
+        event: Event::TurnFinished { run_id: run.into() },
+    };
+    crate::api::tests::finish_run(
         NODE,
-        &Observation {
-            instance_id: instance,
-            thread_id: format!("{role}-{instance}"),
-            event_id: format!("{instance}-{event}"),
-            project_id: "fixture".into(),
-            delegated: false,
-            initial: false,
-            occurred_at: chrono::Utc::now(),
-            event: Event::TurnFinished {
-                run_id: turn.params["request_id"].as_str().unwrap().into(),
-                receipt: ReceiptFile::Present(receipt.to_string()),
-            },
-        },
+        &envelope,
+        run,
+        ReceiptFile::Present(receipt.to_string()),
     )
-    .await
-    .unwrap();
+    .await;
 }
 
 fn review(commit: &str, title: &str, body: &str) -> Value {

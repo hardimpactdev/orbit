@@ -12,7 +12,7 @@ use orbit_extension::{
     task_merge::{FeedbackAdmission, GitHubFeedback},
 };
 use orbit_proto::{
-    conn::{Event, LineDiff, Observation, Usage},
+    conn::{Event, LineDiff, Observation, ReceiptFile, Usage},
     instance_check::{Checked, Commit, MergeRound},
     rpc::{ModelOption, TaskTurnModel, TaskTurnTarget},
 };
@@ -249,7 +249,25 @@ struct Workflow {
     publish_operation: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interactive: Option<InteractiveWorkflow>,
+    /// The opaque identifier of the verified approval that `Step::Approved` holds, minted with each approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_approval_id: Option<String>,
+    /// The `task:request-changes` round this work belongs to. It pins the hold before publication for its round, and
+    /// stays after the round's approval until the task ends or another round replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    correction: Option<CorrectionRound>,
     step: Step,
+}
+
+/// The correction round a workflow runs, as recorded at admission. The feedback stays in `task_corrections`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CorrectionRound {
+    pub(crate) round: u32,
+    pub(crate) request_id: Uuid,
+    pub(crate) prior_candidate: Commit,
+    /// Whether this round's fresh reviewer conversation was already started.
+    #[serde(default)]
+    pub(crate) reviewer_started: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -275,6 +293,29 @@ struct ActiveAgent {
     candidate: Option<Commit>,
     nudged: bool,
     turn: Turn,
+    /// Conn's result runs this agent's receipt was already decided on, newest last: a repeated
+    /// settle of one of them (a replay, a reconnect, a relay restart) decides nothing again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settled: Vec<String>,
+    /// The runs Orbit dispatched to this agent since its latest work prompt (the role prompt,
+    /// a retry or recovery start, a correction), with the nudges after it, oldest first. A
+    /// valid receipt named after any of them hands off; an older run's does not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<String>,
+}
+
+/// Result runs, dispatched runs and later ended runs remembered per agent turn.
+const SETTLED_RUNS: usize = 16;
+
+/// Keeps the newest [`SETTLED_RUNS`] entries.
+fn remember(list: &mut Vec<String>, run: &str) {
+    if list.iter().any(|known| known == run) {
+        return;
+    }
+    if list.len() == SETTLED_RUNS {
+        list.remove(0);
+    }
+    list.push(run.to_owned());
 }
 
 const MAX_BUFFERED_OBSERVATIONS: usize = 64;
@@ -334,7 +375,9 @@ fn push_buffered(buffered: &mut Vec<BufferedObservation>, observation: &Observat
             .position(|item| {
                 !matches!(
                     item.event,
-                    Event::TurnFinished { .. } | Event::TurnFailed { .. }
+                    Event::TurnFinished { .. }
+                        | Event::TurnFailed { .. }
+                        | Event::WorkSettled { .. }
                 )
             })
             .unwrap_or(0);
@@ -360,6 +403,13 @@ enum Turn {
         run_id: String,
         requests: Vec<Request>,
         terminal: bool,
+        /// Conn reported `turn_finished` for `run_id`. The receipt decision waits for the
+        /// thread's next settle.
+        #[serde(default)]
+        ended: bool,
+        /// Runs of the thread that ended after `run_id` did (the wakes it started).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        later: Vec<String>,
     },
 }
 
@@ -380,10 +430,15 @@ enum Transition {
     Ignore,
     Attention(AttentionReason),
     Resume,
+    /// The accepted run ended; the agent may still be at work.
+    Ended,
+    /// Conn refused to report when the work settles; its text.
+    Refused(String),
     Nudge,
-    Deliver(Delivery),
-    InteractiveEnded(Option<Delivery>),
-    Review(Review),
+    /// A valid receipt, with the dispatched run it is named after.
+    Deliver(String, Delivery),
+    InteractiveEnded(Option<(String, Delivery)>),
+    Review(String, Review),
 }
 
 impl ActiveAgent {
@@ -402,6 +457,8 @@ impl ActiveAgent {
             run_id,
             requests,
             terminal,
+            ended,
+            later,
         } = &mut self.turn
         else {
             return Transition::Ignore;
@@ -446,23 +503,56 @@ impl ActiveAgent {
                 *terminal = true;
                 Transition::Attention(AttentionReason::TurnFailed)
             }
-            Event::TurnFinished {
-                run_id: observed,
-                receipt: file,
-            } if observed == run_id => {
+            Event::TurnFinished { run_id: observed } if observed == run_id => {
+                if *ended {
+                    return Transition::Ignore;
+                }
+                *ended = true;
+                Transition::Ended
+            }
+            // A wake of the accepted run ended: a refused wait after it belongs to this turn.
+            Event::TurnFinished { run_id: observed }
+            | Event::TurnFailed {
+                run_id: observed, ..
+            } if *ended && observed != run_id && !later.contains(observed) => {
+                remember(later, observed);
+                Transition::Ended
+            }
+            // The receipt is read when Conn says the agent's work is settled, never at a run's
+            // end: a background command or subagent can outlive the run, and a later run writes
+            // it. Only a settle after the accepted run ended counts, once per result run, and
+            // the receipt is one named after a run Orbit dispatched to this agent in this step:
+            // the accepted run first, then the earlier ones, newest first.
+            Event::WorkSettled {
+                run_id: result,
+                receipts,
+            } if *ended && !self.settled.contains(result) => {
+                remember(&mut self.settled, result);
+                let dispatched = std::iter::once(&*run_id)
+                    .chain(self.runs.iter().rev().filter(|run| *run != run_id));
+                let files: Vec<(&String, &ReceiptFile)> = dispatched
+                    .filter_map(|run| {
+                        receipts
+                            .iter()
+                            .find(|receipt| receipt.run_id == *run)
+                            .map(|receipt| (run, &receipt.receipt))
+                    })
+                    .collect();
                 if mode == ObserveMode::InteractiveEditing {
                     if *terminal {
                         return Transition::Ignore;
                     }
                     *terminal = true;
-                    return Transition::InteractiveEnded(receipt::read::<Delivery>(file));
+                    return Transition::InteractiveEnded(files.iter().find_map(|(run, file)| {
+                        receipt::read::<Delivery>(file).map(|delivery| ((*run).clone(), delivery))
+                    }));
                 }
-                let valid = match &self.candidate {
-                    None => receipt::read(file).map(Transition::Deliver),
+                let valid = files.iter().find_map(|(run, file)| match &self.candidate {
+                    None => receipt::read(file).map(|d| Transition::Deliver((*run).clone(), d)),
                     Some(expected) => receipt::read::<Review>(file)
                         .filter(|review| &review.commit == expected)
-                        .map(Transition::Review),
-                };
+                        .map(|r| Transition::Review((*run).clone(), r)),
+                });
                 if let Some(valid) = valid {
                     return valid;
                 }
@@ -476,6 +566,15 @@ impl ActiveAgent {
                     self.nudged = true;
                     Transition::Nudge
                 }
+            }
+            // Without Conn's answer the turn would wait silently: show the refusal, but only
+            // one that belongs to this turn's end (its accepted run, or a wake after it).
+            Event::WaitRefused {
+                run_id: refused,
+                message,
+            } if !*terminal && *ended && (refused == run_id || later.contains(refused)) => {
+                *terminal = true;
+                Transition::Refused(message.clone())
             }
             _ => Transition::Ignore,
         }
@@ -588,6 +687,8 @@ async fn queue(
         id,
         candidate,
         nudged: false,
+        settled: Vec::new(),
+        runs: Vec::new(),
         turn: Turn::Pending {
             request_id: Uuid::new_v4(),
             prompt: Some(prompt),
@@ -609,6 +710,8 @@ async fn queue(
         feedback_base: None,
         publish_operation: None,
         interactive: None,
+        review_approval_id: None,
+        correction: None,
         step,
     })
 }
@@ -710,7 +813,16 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                         None => format!("{previous} and implement the requested work."),
                     }
                 };
+                let instruction = match &workflow.correction {
+                    Some(round) => format!(
+                        "{instruction}\n\n{}",
+                        crate::correction::context(task, round).await?
+                    ),
+                    None => instruction,
+                };
                 active.nudged = false;
+                // A new work prompt: only receipts of runs dispatched from here on count.
+                active.runs.clear();
                 active.turn = Turn::Pending {
                     request_id: Uuid::new_v4(),
                     prompt: Some(prompt(
@@ -893,7 +1005,7 @@ async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
     Ok(())
 }
 
-async fn dispatch_with_host(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+pub(crate) async fn dispatch_with_host(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     let _ = dispatch_inner(&**host, Some(host), task, None).await?;
     Ok(())
 }
@@ -983,7 +1095,10 @@ fn dispatch_inner<'a>(
                                     run_id: accepted.run_id.clone(),
                                     requests: Vec::new(),
                                     terminal: false,
+                                    ended: false,
+                                    later: Vec::new(),
                                 };
+                                remember(&mut active.runs, &accepted.run_id);
                                 taken
                             }
                             Turn::Accepted { .. } => Vec::new(),
@@ -1015,12 +1130,12 @@ fn dispatch_inner<'a>(
                         let Some(turn) = prepare(task, &obs).await? else {
                             continue;
                         };
-                        if matches!(obs.event, Event::TurnFinished { .. }) {
+                        if matches!(obs.event, Event::TurnFinished { .. } | Event::WorkSettled { .. }) {
                             let work = turn.workflow.work;
                             let approved_subtask = work != task
                                 && matches!(
                                     &turn.transition,
-                                    Transition::Review(review)
+                                    Transition::Review(_, review)
                                         if matches!(review.verdict, Verdict::Approved { .. })
                                 );
                             replayed_finish = Some((obs.instance_id, work, approved_subtask));
@@ -1122,7 +1237,9 @@ async fn buffer_pending_observation(task: i64, observation: &Observation) -> Hos
     if let Some(prior) = prior_run_id.as_deref()
         && matches!(
             &observation.event,
-            Event::TurnFinished { run_id, .. } | Event::TurnFailed { run_id, .. }
+            Event::TurnFinished { run_id, .. }
+                | Event::TurnFailed { run_id, .. }
+                | Event::WorkSettled { run_id, .. }
                 if run_id == prior
         )
     {
@@ -1158,10 +1275,14 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
         return Ok(());
     }
     let advanced = if let Some(turn) = prepare(task, observation).await? {
-        if matches!(observation.event, Event::TurnFinished { .. }) {
+        // The accepted run ended, or the work after it settled: refresh what the agent used.
+        if matches!(
+            observation.event,
+            Event::TurnFinished { .. } | Event::WorkSettled { .. }
+        ) {
             let work = turn.workflow.work;
             if work != task
-                && matches!(&turn.transition, Transition::Review(review) if matches!(review.verdict, Verdict::Approved { .. }))
+                && matches!(&turn.transition, Transition::Review(_, review) if matches!(review.verdict, Verdict::Approved { .. }))
             {
                 let agents = store::agents(task, Some(work)).await?;
                 metrics::refresh(&*host, observation.instance_id, &agents, Pull::Checkpoint)
@@ -1258,6 +1379,18 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             tasks_store::clear(task, Utc::now()).await?;
             store::state(active.id, AgentState::Working).await?;
         }
+        // Saved below: a later settle decides on the receipt.
+        Transition::Ended => {}
+        Transition::Refused(message) => {
+            store::state(active.id, AgentState::Failed).await?;
+            tasks_store::flag(
+                task,
+                AttentionReason::TurnFailed,
+                Some(&message),
+                Utc::now(),
+            )
+            .await?;
+        }
         Transition::Nudge => {
             let required = match agent.role {
                 Role::Implementer => "delivery",
@@ -1270,10 +1403,9 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 "Your turn ended without a valid {required} receipt.{commit} Follow ~/.orbit/receipt/SKILL.md and write the receipt for this turn with ~/.orbit/orbit-receipt."
             ));
         }
-        Transition::Deliver(receipt) => {
-            let Event::TurnFinished { run_id, .. } = &observation.event else {
-                return Ok(());
-            };
+        Transition::Deliver(run_id, receipt) => {
+            // The handoff names the dispatched run the receipt is named after.
+            let run_id = &run_id;
             let handoff = store::handoff(
                 task,
                 workflow.work,
@@ -1290,16 +1422,18 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             };
         }
         Transition::InteractiveEnded(delivery) => {
-            let Event::TurnFinished { run_id, .. } = &observation.event else {
+            // The turn's run; the handoff names the run its receipt is named after.
+            let Turn::Accepted { run_id, .. } = &active.turn else {
                 return Ok(());
             };
+            let run_id = &run_id.clone();
             let agent_id = active.id;
-            let candidate = if let Some(receipt) = delivery {
+            let candidate = if let Some((receipt_run, receipt)) = delivery {
                 let handoff = store::handoff(
                     task,
                     workflow.work,
                     agent_id,
-                    run_id,
+                    &receipt_run,
                     Receipt::Delivery(&receipt),
                 )
                 .await?;
@@ -1326,10 +1460,9 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 candidate,
             };
         }
-        Transition::Review(receipt) => {
-            let Event::TurnFinished { run_id, .. } = &observation.event else {
-                return Ok(());
-            };
+        Transition::Review(run_id, receipt) => {
+            // The handoff names the dispatched run the receipt is named after.
+            let run_id = &run_id;
             store::handoff(
                 task,
                 workflow.work,
@@ -1416,6 +1549,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             next.merge_round = workflow.merge_round.take();
             next.feedback_base = workflow.feedback_base.take();
             next.interactive = workflow.interactive.take();
+            next.correction = workflow.correction.take();
             *workflow = next;
         }
         Verdict::Approved { .. } => {
@@ -1440,9 +1574,16 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 };
                 next.merge_round = workflow.merge_round.take();
                 next.interactive = workflow.interactive.take();
+                next.correction = workflow.correction.take();
                 *workflow = next;
             } else {
                 store::progress(task, task, TaskStatus::WaitingForReview).await?;
+                // Every verified approval gets its own identifier, even when it approves a commit approved before.
+                let approval = Uuid::new_v4().simple().to_string();
+                if let Some(round) = &workflow.correction {
+                    crate::correction::approved(task, round, &receipt.commit, &approval).await?;
+                }
+                workflow.review_approval_id = Some(approval);
                 workflow.step = Step::Approved(receipt.commit);
             }
         }
@@ -1459,6 +1600,8 @@ impl Workflow {
 
     fn publication_candidate(&self) -> Option<&Commit> {
         match &self.step {
+            // A correction pins the hold: its approval waits for an explicit task:complete.
+            Step::Approved(_) if self.correction.is_some() => None,
             Step::Approved(commit)
                 if self.merge_round.is_some()
                     || self.feedback_base.is_some()
@@ -1509,12 +1652,71 @@ pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPull
     }
 }
 
+/// The approval a top-level task's workflow holds, as `task:request-changes` and its read see it.
+#[derive(Debug)]
+pub(crate) struct HeldApproval {
+    pub commit: Commit,
+    /// Null only on an approval recorded before approvals had identifiers and not yet migrated.
+    pub approval_id: Option<String>,
+    /// Nothing publishes the approval on its own: no merge round, no GitHub feedback, no automatic publication and no
+    /// release in progress.
+    pub held: bool,
+    pub orchestration: TaskOrchestration,
+}
+
+/// The approval the task's workflow holds, or `None` when its step is not `Approved`.
+pub(crate) async fn held_approval(task: i64) -> HostResult<Option<HeldApproval>> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(None);
+    };
+    let Step::Approved(commit) = &workflow.step else {
+        return Ok(None);
+    };
+    let held = workflow.publication_candidate().is_none()
+        && workflow.publish_operation.is_none()
+        && workflow.merge_round.is_none()
+        && workflow.feedback_base.is_none()
+        && workflow.interactive.is_none();
+    Ok(Some(HeldApproval {
+        commit: commit.clone(),
+        approval_id: workflow.review_approval_id.clone(),
+        held,
+        orchestration: workflow.orchestration,
+    }))
+}
+
+/// Revokes the held approval and queues the parent correction turn on the task's own branch, under the task lock and
+/// inside the caller's transaction. The turn is recorded with its client request ID before it reaches Conn.
+pub(crate) async fn begin_correction(
+    task: i64,
+    orchestration: TaskOrchestration,
+    round: CorrectionRound,
+    instruction: &str,
+) -> HostResult<()> {
+    let group = tasks::find(task).await?;
+    let mut next = queue(
+        &group,
+        &group,
+        orchestration,
+        Role::Implementer,
+        None,
+        instruction,
+    )
+    .await?;
+    next.correction = Some(round);
+    tasks_store::clear(task, Utc::now()).await?;
+    store::save(task, &next).await?;
+    changed(task).await
+}
+
 pub(crate) struct PendingCheck {
     pub handoff_id: i64,
     pub commit: Commit,
     pub operation: Option<Uuid>,
     pub merge_round: Option<MergeRound>,
     pub feedback_base: Option<Commit>,
+    /// The prior approved candidate a correction round must change.
+    pub correction_base: Option<Commit>,
 }
 
 pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>> {
@@ -1528,6 +1730,7 @@ pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>>
                 },
             merge_round,
             feedback_base,
+            correction,
             ..
         }) => Some(PendingCheck {
             handoff_id: handoff,
@@ -1535,6 +1738,7 @@ pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>>
             operation,
             merge_round,
             feedback_base,
+            correction_base: correction.map(|round| round.prior_candidate),
         }),
         _ => None,
     })
@@ -1564,6 +1768,8 @@ enum Recovery {
     None,
     /// A prompt was saved but Conn never acknowledged it. Its request ID makes a resend idempotent.
     Dispatch,
+    /// A correction's delivery was checked into `Step::Checking` but its check Operation never started: start it once.
+    Check,
     /// Work stopped without a result. Flag it unless the Operation still runs.
     Flag {
         operation: Option<Uuid>,
@@ -1591,6 +1797,11 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
             AttentionReason::TurnFailed,
             "The interactive follow-up prompt was not acknowledged by Conn. Replay task:turn with the same request_id and prompt to reconcile it.",
         ),
+        Step::Checking {
+            operation: None, ..
+        } if workflow.correction.is_some() && attention != Some(AttentionReason::CheckFailed) => {
+            return Ok(Recovery::Check);
+        }
         Step::Checking { operation, .. } => (
             *operation,
             AttentionReason::CheckFailed,
@@ -1598,10 +1809,11 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
         ),
         Step::Approved(commit)
             if (workflow.publish_operation.is_some()
-                || workflow.merge_round.is_some()
-                || workflow.feedback_base.is_some()
-                || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
-                    && publish::mode(group).await? == publish::Mode::PrWhenDone))
+                || (workflow.correction.is_none()
+                    && (workflow.merge_round.is_some()
+                        || workflow.feedback_base.is_some()
+                        || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
+                            && publish::mode(group).await? == publish::Mode::PrWhenDone))))
                 && !publish::already_published(task, commit).await? =>
         {
             (
@@ -1639,6 +1851,12 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             Recovery::Dispatch => {
                 tracing::info!(task, "Resending an unacknowledged task agent prompt");
                 dispatch_with_host(host, task).await?;
+            }
+            Recovery::Check => {
+                if let Some(pending) = pending_check(task).await? {
+                    tracing::info!(task, "Starting the check of a correction delivery");
+                    check::start(host, task, pending).await?;
+                }
             }
             Recovery::Flag {
                 operation,
@@ -1700,6 +1918,7 @@ pub(crate) async fn check_finished(
                     next.merge_round = workflow.merge_round;
                     next.feedback_base = workflow.feedback_base;
                     next.interactive = workflow.interactive;
+                    next.correction = workflow.correction;
                     store::save(task, &next).await?;
                 } else {
                     check_attention(task, &message).await?;
@@ -1746,10 +1965,33 @@ async fn checking(task: i64, handoff: i64, commit: &Commit) -> HostResult<Workfl
 async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> HostResult<()> {
     let group = tasks::find(task).await?;
     let work = tasks::find(workflow.work).await?;
-    let instruction = format!(
+    let mut instruction = format!(
         "Independently review checked commit {}. Use the review receipt to record your verdict.",
         commit.as_str()
     );
+    let mut correction = workflow.correction;
+    if let Some(round) = &mut correction {
+        let _ = write!(
+            instruction,
+            "\n\nThis is correction round {} of an approved task. Review the whole combined candidate on this branch, not only the latest change, against the requested correction and the prior approved candidate.\n\n{}",
+            round.round,
+            crate::correction::context(task, round).await?,
+        );
+        if !round.reviewer_started {
+            // A fresh, independent reviewer: a new conversation, never the one that approved the prior candidate.
+            let reviewer = store::agent_for(
+                group.id,
+                work.id,
+                Role::Reviewer,
+                Role::Reviewer.scope(workflow.orchestration),
+            )
+            .await?;
+            let prior = store::agent(reviewer).await?;
+            crate::correction::record_prior_reviewer(task, round, &prior.view(group.id)).await?;
+            store::new_conversation(reviewer).await?;
+            round.reviewer_started = true;
+        }
+    }
     let mut next = queue(
         &group,
         &work,
@@ -1759,10 +2001,16 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
         &instruction,
     )
     .await?;
-    next.checked_mode = Some(publish::mode(&group).await?);
+    // A correction's approval stays held even if the Project or the task now publishes when done.
+    next.checked_mode = if correction.is_some() {
+        Some(publish::Mode::ReviewBeforePr)
+    } else {
+        Some(publish::mode(&group).await?)
+    };
     next.merge_round = workflow.merge_round;
     next.feedback_base = workflow.feedback_base;
     next.interactive = workflow.interactive;
+    next.correction = correction;
     store::save(task, &next).await
 }
 
@@ -2149,6 +2397,8 @@ pub(crate) async fn interactive_turn(
                     id: agent_id,
                     candidate: None,
                     nudged: false,
+                    settled: Vec::new(),
+                    runs: Vec::new(),
                     turn: Turn::Pending {
                         request_id,
                         // Never store caller follow-up prompt text in the database; keep only its hash in last_request.

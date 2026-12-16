@@ -4,13 +4,18 @@
 //! - Static files for registered add-on directories are served under `GET /panels/<id>/<rel_path>`
 //!   (and `GET /panels/<id>/` -> `entry`), with strict canonical path containment inside the
 //!   add-on's root directory.
-//! - Bridge API endpoints (`/health`, `/api/send`) require a per-session 256-bit hex bearer token
-//!   (`Authorization: Bearer <token>`) and enforce the panel's declared capabilities (e.g.
-//!   `"api.send"`).
+//! - Bridge API endpoints (`/health`, `/api/send`, `/api/requests`, `/conn/*`, `/mcp`, the Nodes
+//!   relay) require a per-session 256-bit hex bearer token (`Authorization: Bearer <token>`) and
+//!   enforce the panel's declared capabilities (e.g. `"api.send"`).
+//! - Every bridge endpoint applies one origin rule: a request is served when it carries no
+//!   `Origin` (native callers and agent tools) or when its `Origin` is the panel's mounted origin,
+//!   the registered address the page runs at (the bridge's own origin for bundled files). Any
+//!   other origin is refused, even with a valid token. The Nodes relay additionally requires the
+//!   mounted origin explicitly.
 //! - `GET`/`POST /api/requests` read and write the saved requests of the host's current project,
 //!   only for a bridge the host gave a requests store (the bundled API Client).
-//! - CORS headers allow `http://localhost:*` and `http://127.0.0.1:*` so Vite HMR and standalone
-//!   browser tabs can talk to the bridge seamlessly while blocking arbitrary web origins.
+//! - CORS preflights admit `http://localhost:*`, `http://127.0.0.1:*` and the mounted origin while
+//!   blocking arbitrary web origins; the origin rule above decides the actual request.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -34,12 +39,8 @@ const MAX_STATIC_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Timeout for reading headers or body bytes from a local panel client.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Capability required to call `POST /api/send` for arbitrary URLs (loopback panels only).
+/// Single generic bridge capability allowing a panel to relay HTTP requests via `POST /api/send`.
 pub const CAPABILITY_API_SEND: &str = "api.send";
-
-/// Scoped capability allowing trusted Orbit-hosted panels (`https://*.orbit` / `https://*.test`)
-/// to call `POST /api/send` strictly for `https://gateway.orbit/api/v1/*` requests.
-pub const CAPABILITY_ORBIT_GATEWAY: &str = "orbit.gateway";
 
 /// Static directory registration for one web-panel add-on.
 #[derive(Clone, Debug)]
@@ -58,8 +59,9 @@ pub struct WebBridgeConfig {
     pub static_roots: HashMap<String, StaticAddonRoot>,
     /// Capabilities granted to callers holding this bridge's bearer token.
     pub capabilities: HashSet<String>,
-    /// Additional exact `Origin` values (e.g. `https://orbit-panel.test`) allowed by CORS
-    /// alongside loopback origins for this panel's isolated bridge.
+    /// The registered origin the panel is mounted at (e.g. `https://orbit-panel.test`), when it
+    /// is not the bridge's own loopback origin. It is the only `Origin` the bridge serves; CORS
+    /// also admits it. Empty means the bridge's own origin; more than one entry serves no origin.
     pub allowed_origins: HashSet<String>,
     /// The saved-requests file this bridge may read and write. Set by the host for the bundled
     /// API Client only, never from a manifest.
@@ -116,6 +118,8 @@ struct BridgeState {
     static_roots: HashMap<String, StaticAddonRoot>,
     capabilities: HashSet<String>,
     allowed_origins: HashSet<String>,
+    /// The one `Origin` this bridge serves; see [`mounted_origin`].
+    mounted_origin: Option<String>,
     #[cfg_attr(
         not(feature = "panel-api"),
         expect(dead_code, reason = "Saved-request routes require panel-api")
@@ -194,12 +198,13 @@ impl WebBridge {
         #[cfg(feature = "panel-mcp")]
         let mcp_for_drop = mcp.clone();
         #[cfg(feature = "panel-api")]
-        let nodes = (config.orbit_panel && config.capabilities.contains(CAPABILITY_ORBIT_GATEWAY))
+        let nodes = (config.orbit_panel && config.capabilities.contains(CAPABILITY_API_SEND))
             .then(super::nodes_relay::Relay::default);
         let own_origin = format!("http://127.0.0.1:{port}");
+        let mounted_origin = mounted_origin(&config.allowed_origins, &own_origin);
         let host = config
             .host_runtime
-            .map(|rt| super::web_host_bridge::HostBridgeState::new(own_origin.clone(), rt));
+            .map(|rt| super::web_host_bridge::HostBridgeState::new(mounted_origin.clone(), rt));
         let requests = config.requests_store.map(|path| RequestsAccess {
             #[cfg(feature = "panel-api")]
             preceding_closes: CLOSING_REQUESTS
@@ -226,6 +231,7 @@ impl WebBridge {
             static_roots: config.static_roots,
             capabilities: config.capabilities,
             allowed_origins: config.allowed_origins,
+            mounted_origin,
             requests,
             #[cfg(feature = "panel-api")]
             api_response_tx: config.api_response_tx,
@@ -437,70 +443,44 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Returns `true` only when `raw` targets the Orbit Gateway API (`https://gateway.orbit/api/v1/...`)
-/// with no embedded credentials or non-default port.
-#[cfg(any(test, feature = "test-support", feature = "panel-api"))]
-pub fn is_allowed_orbit_gateway_url(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw.trim()) else {
-        return false;
-    };
-    if parsed.scheme() != "https" {
-        return false;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
-        return false;
-    }
-    if !parsed
-        .host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case("gateway.orbit"))
-    {
-        return false;
-    }
-    // The parser already resolves some dot segments, so check the path as written too.
-    let after_scheme = raw.trim().split_once("://").map_or("", |(_, rest)| rest);
-    let raw_path = after_scheme
-        .find(['/', '\\'])
-        .map_or("", |start| &after_scheme[start..]);
-    let raw_path = raw_path.split(['?', '#']).next().unwrap_or("");
-    parsed.path().starts_with("/api/v1/")
-        && !has_unsafe_path_segment(parsed.path())
-        && !has_unsafe_path_segment(raw_path)
-}
-
-/// True when a path segment percent-decodes to `.` or `..`, holds `/` or `\`, or fails to
-/// decode. Orbit's Caddy decodes and resolves these before routing. Mirrors
-/// `conn_orbit::gateway::has_unsafe_segment`, which conn-app does not depend on.
-#[cfg(any(test, feature = "test-support", feature = "panel-api"))]
-fn has_unsafe_path_segment(path: &str) -> bool {
-    path.split('/')
-        .any(|segment| match percent_decode_segment(segment) {
-            None => true,
-            Some(decoded) => {
-                decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\')
-            }
+/// Returns `true` when `raw` targets the Orbit Gateway host (`gateway.orbit`).
+#[cfg(feature = "panel-api")]
+fn targets_orbit_gateway_host(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).ok().is_some_and(|parsed| {
+        parsed.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case("gateway.orbit")
         })
+    })
 }
 
-#[cfg(any(test, feature = "test-support", feature = "panel-api"))]
-fn percent_decode_segment(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
+/// Redirect policy for a relayed `POST /api/send` request.
+#[cfg(feature = "panel-api")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApiSendRedirectPolicy {
+    Follow,
+    NoFollow,
+}
+
+/// Prepares a relayed `POST /api/send` request for execution and selects its redirect policy.
+///
+/// Requests targeting `gateway.orbit` strip caller routing headers and never follow redirects so
+/// callers (such as Tasks) observe Gateway `3xx` responses directly. All other targets keep
+/// following redirects.
+#[cfg(feature = "panel-api")]
+fn prepare_api_send_request(
+    api_request: &mut conn_api_client::ApiRequest,
+) -> ApiSendRedirectPolicy {
+    if targets_orbit_gateway_host(&api_request.url) {
+        strip_orbit_gateway_routing_headers(&mut api_request.headers);
+        ApiSendRedirectPolicy::NoFollow
+    } else {
+        ApiSendRedirectPolicy::Follow
     }
-    String::from_utf8(out).ok()
 }
 
-/// Drops caller headers that could change where a scoped `orbit.gateway` request is routed or
-/// what it claims to come from, so `Host` always comes from the validated URL.
+/// Drops caller headers that could change where a relayed `gateway.orbit` request is routed or
+/// what it claims to come from, so `Host` always comes from the request URL.
 #[cfg(feature = "panel-api")]
 fn strip_orbit_gateway_routing_headers(headers: &mut Vec<conn_api_client::ApiHeader>) {
     headers.retain(|header| {
@@ -510,6 +490,24 @@ fn strip_orbit_gateway_routing_headers(headers: &mut Vec<conn_api_client::ApiHea
             "host" | ":authority" | "origin" | "referer" | "forwarded"
         ) && !name.starts_with("x-forwarded-")
     });
+}
+
+/// The one page origin a bridge serves: the registered origin the panel is mounted at, or the
+/// bridge's own loopback origin when the panel's files come from the bridge. A configuration naming
+/// several origins is ambiguous, so it serves none.
+fn mounted_origin(allowed_origins: &HashSet<String>, own_origin: &str) -> Option<String> {
+    let mut origins = allowed_origins.iter();
+    match (origins.next(), origins.next()) {
+        (None, _) => Some(own_origin.to_owned()),
+        (Some(origin), None) => Some(origin.clone()),
+        (Some(_), Some(_)) => None,
+    }
+}
+
+/// The bridge's origin rule: no `Origin` (a native caller or agent tool holding the token), or
+/// exactly the mounted origin. `Origin: null`, other ports and other hosts are refused.
+fn origin_served(origin: Option<&str>, mounted_origin: Option<&str>) -> bool {
+    origin.is_none_or(|origin| mounted_origin == Some(origin))
 }
 
 /// Returns `true` for `http://localhost[:port]`, `http://127.0.0.1[:port]`, `http://[::1][:port]`,
@@ -1026,6 +1024,21 @@ async fn handle_connection(
         return;
     }
 
+    // One origin rule for every bridge endpoint: a page elsewhere gets nothing, even holding
+    // a leaked token.
+    if !origin_served(origin_ref, state.mounted_origin.as_deref()) {
+        let response = build_http_response(
+            403,
+            "Forbidden",
+            Some("application/json; charset=utf-8"),
+            &cors,
+            &json_error_body("Origin not allowed"),
+        );
+        let _ = stream.write_all(&response).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
     if head.method == "GET" && head.path == "/conn/events" {
         if let Some(host) = state.host.as_ref() {
             super::web_host_bridge::handle_conn_events_sse(
@@ -1122,10 +1135,9 @@ async fn handle_connection(
                     .nodes
                     .as_ref()
                     .ok_or((403, "Orbit Panel capability required"))?;
-                if !origin_ref.is_some_and(|o| {
-                    state.allowed_origins.contains(o)
-                        || (state.allowed_origins.is_empty() && o == local)
-                }) {
+                // Stricter than the bridge-wide rule: the Nodes relay acts for the mounted Orbit
+                // Panel page only, so it also refuses a request that sends no `Origin`.
+                if !origin_ref.is_some_and(|o| state.mounted_origin.as_deref() == Some(o)) {
                     return Err((403, "Mounted Orbit Panel origin required"));
                 }
                 match (method, path) {
@@ -1175,9 +1187,7 @@ async fn handle_connection(
             )
         }
         ("POST", "/api/send") => {
-            let has_api_send = state.capabilities.contains(CAPABILITY_API_SEND);
-            let has_orbit_gateway = state.capabilities.contains(CAPABILITY_ORBIT_GATEWAY);
-            if !has_api_send && !has_orbit_gateway {
+            if !state.capabilities.contains(CAPABILITY_API_SEND) {
                 build_http_response(
                     403,
                     "Forbidden",
@@ -1215,63 +1225,39 @@ async fn handle_connection(
                                     &json_error_body(&format!("Invalid request payload: {err}")),
                                 ),
                                 Ok(mut api_request) => {
-                                    if !has_api_send && has_orbit_gateway {
-                                        if !is_allowed_orbit_gateway_url(&api_request.url) {
-                                            build_http_response(
-                                                403,
-                                                "Forbidden",
-                                                Some("application/json; charset=utf-8"),
-                                                &cors,
-                                                &json_error_body(
-                                                    "Target URL is outside the orbit.gateway capability (only https://gateway.orbit/api/v1/* is permitted)",
-                                                ),
-                                            )
-                                        } else {
-                                            strip_orbit_gateway_routing_headers(
-                                                &mut api_request.headers,
-                                            );
-                                            let api_response =
+                                    let api_response =
+                                        match prepare_api_send_request(&mut api_request) {
+                                            ApiSendRedirectPolicy::NoFollow => {
                                                 conn_api_client::send_without_redirects(
                                                     &api_request,
                                                 )
-                                                .await;
-                                            let body = serde_json::to_vec(&api_response)
-                                                .unwrap_or_else(|_| {
-                                                    json_error_body("Failed to serialize response")
-                                                });
-                                            build_http_response(
-                                                200,
-                                                "OK",
-                                                Some("application/json; charset=utf-8"),
-                                                &cors,
-                                                &body,
-                                            )
-                                        }
-                                    } else {
-                                        let api_response =
-                                            conn_api_client::send(&api_request).await;
-                                        if let Some(access) = &state.requests
-                                            && origin_ref.is_none_or(|o| o == access.origin)
-                                            && let Some(tx) = &state.api_response_tx
-                                        {
-                                            let _ = tx.try_send((
-                                                api_request.method.clone(),
-                                                api_request.url.clone(),
-                                                api_response.clone(),
-                                            ));
-                                        }
-                                        let body = serde_json::to_vec(&api_response)
-                                            .unwrap_or_else(|_| {
-                                                json_error_body("Failed to serialize response")
-                                            });
-                                        build_http_response(
-                                            200,
-                                            "OK",
-                                            Some("application/json; charset=utf-8"),
-                                            &cors,
-                                            &body,
-                                        )
+                                                .await
+                                            }
+                                            ApiSendRedirectPolicy::Follow => {
+                                                conn_api_client::send(&api_request).await
+                                            }
+                                        };
+                                    if let Some(access) = &state.requests
+                                        && origin_ref.is_none_or(|o| o == access.origin)
+                                        && let Some(tx) = &state.api_response_tx
+                                    {
+                                        let _ = tx.try_send((
+                                            api_request.method.clone(),
+                                            api_request.url.clone(),
+                                            api_response.clone(),
+                                        ));
                                     }
+                                    let body =
+                                        serde_json::to_vec(&api_response).unwrap_or_else(|_| {
+                                            json_error_body("Failed to serialize response")
+                                        });
+                                    build_http_response(
+                                        200,
+                                        "OK",
+                                        Some("application/json; charset=utf-8"),
+                                        &cors,
+                                        &body,
+                                    )
                                 }
                             }
                         }
@@ -1510,6 +1496,7 @@ mod tests {
             mcp: Some(mcp.clone()),
             static_roots: HashMap::new(),
             allowed_origins: HashSet::new(),
+            mounted_origin: None,
             capabilities: HashSet::new(),
             requests: None,
             #[cfg(feature = "panel-api")]
@@ -1534,6 +1521,7 @@ mod tests {
                         static_roots: state.static_roots.clone(),
                         capabilities: state.capabilities.clone(),
                         allowed_origins: state.allowed_origins.clone(),
+                        mounted_origin: state.mounted_origin.clone(),
                         requests: None,
                         #[cfg(feature = "panel-api")]
                         api_response_tx: None,
@@ -1702,57 +1690,98 @@ mod tests {
         assert_eq!(names, ["Accept", "X-Request-Id"]);
     }
 
+    #[cfg(feature = "panel-api")]
     #[test]
-    fn orbit_gateway_url_policy_allows_only_gateway_api_v1() {
-        assert!(is_allowed_orbit_gateway_url(
-            "https://gateway.orbit/api/v1/nodes"
-        ));
-        assert!(is_allowed_orbit_gateway_url(
-            "https://gateway.orbit/api/v1/processes/12/logs?lines=100"
-        ));
-        assert!(is_allowed_orbit_gateway_url(
-            "https://GATEWAY.ORBIT/api/v1/broadcasting/auth"
-        ));
-        assert!(is_allowed_orbit_gateway_url(
-            "https://gateway.orbit/api/v1/nodes?x=1"
-        ));
-        for bypass in [
-            "https://gateway.orbit/api/v1/..%2f..%2fadmin",
-            "https://gateway.orbit/api/v1/..%2F..%2Fadmin",
-            "https://gateway.orbit/api/v1/%2e%2e/x",
-            "https://gateway.orbit/api/v1/%2E%2e/x",
-            "https://gateway.orbit/api/v1/.%2e/x",
-            "https://gateway.orbit/api/v1/%2e/x",
-            "https://gateway.orbit/api/v1/..%5c",
-            "https://gateway.orbit/api/v1/..%5Cadmin",
-            "https://gateway.orbit/api/v1/nodes%2f..%2f..%2fadmin",
-            "https://gateway.orbit/api/v1/bad%zz",
+    fn targets_orbit_gateway_host_matches_only_gateway_orbit() {
+        assert!(
+            targets_orbit_gateway_host("https://gateway.orbit/api/v1/nodes"),
+            "canonical gateway.orbit host matches"
+        );
+        assert!(
+            targets_orbit_gateway_host("https://GATEWAY.ORBIT/api/v1/tasks"),
+            "uppercase gateway.orbit host matches"
+        );
+        assert!(
+            targets_orbit_gateway_host("https://gateway.orbit./api/v1/nodes"),
+            "trailing-dot gateway.orbit FQDN matches"
+        );
+        assert!(
+            !targets_orbit_gateway_host("https://metrics.orbit/api/datasources"),
+            "other .orbit services do not match"
+        );
+        assert!(
+            !targets_orbit_gateway_host("https://evil.gateway.orbit/api/v1/nodes"),
+            "subdomains of gateway.orbit do not match"
+        );
+        assert!(
+            !targets_orbit_gateway_host("https://example.com/api/v1/nodes"),
+            "external hosts do not match"
+        );
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn prepare_api_send_request_disables_redirects_and_strips_headers_only_for_gateway() {
+        use conn_api_client::{ApiHeader, ApiRequest};
+
+        let sample_headers = || {
+            vec![
+                ApiHeader::new("Accept", "application/json"),
+                ApiHeader::new("Host", "evil.example"),
+                ApiHeader::new("Origin", "https://orbit-panel.test"),
+                ApiHeader::new("X-Forwarded-For", "10.0.0.1"),
+            ]
+        };
+
+        for url in [
+            "https://gateway.orbit/api/v1/tasks",
+            "https://GATEWAY.ORBIT/api/v1/nodes",
+            "https://gateway.orbit./api/v1/nodes",
         ] {
-            assert!(!is_allowed_orbit_gateway_url(bypass), "{bypass}");
+            let mut req = ApiRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: sample_headers(),
+                body: None,
+                timeout_ms: None,
+            };
+            assert_eq!(
+                prepare_api_send_request(&mut req),
+                ApiSendRedirectPolicy::NoFollow,
+                "{url}: gateway.orbit requests must not follow redirects"
+            );
+            let names: Vec<&str> = req.headers.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["Accept"],
+                "{url}: gateway.orbit requests must strip routing headers"
+            );
         }
 
-        assert!(!is_allowed_orbit_gateway_url(
-            "http://gateway.orbit/api/v1/nodes"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://gateway.orbit:8443/api/v1/nodes"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://user:pass@gateway.orbit/api/v1/nodes"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://gateway.orbit/api/v1/../admin"
-        ));
-        assert!(!is_allowed_orbit_gateway_url("https://gateway.orbit/"));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://evil.orbit/api/v1/nodes"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "http://127.0.0.1:3773/health"
-        ));
-        assert!(!is_allowed_orbit_gateway_url(
-            "https://example.com/api/v1/nodes"
-        ));
+        for url in [
+            "https://metrics.orbit/api/datasources",
+            "https://example.com/redirect",
+            "http://127.0.0.1:5181/ping",
+        ] {
+            let mut req = ApiRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: sample_headers(),
+                body: None,
+                timeout_ms: None,
+            };
+            assert_eq!(
+                prepare_api_send_request(&mut req),
+                ApiSendRedirectPolicy::Follow,
+                "{url}: non-gateway targets keep following redirects"
+            );
+            let names: Vec<&str> = req.headers.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["Accept", "Host", "Origin", "X-Forwarded-For"],
+                "{url}: non-gateway targets keep caller headers untouched"
+            );
+        }
     }
 
     #[test]
@@ -2045,10 +2074,11 @@ mod tests {
                 }
             });
 
+            // The bridge serves its own page origin; another loopback port is refused.
             let send_res = client
                 .post(&send_url)
                 .header("Authorization", format!("Bearer {}", bridge.token()))
-                .header("Origin", "http://localhost:5181")
+                .header("Origin", bridge.url())
                 .json(&serde_json::json!({
                     "method": "GET",
                     "url": format!("http://127.0.0.1:{target_port}/ping"),
@@ -2099,7 +2129,7 @@ mod tests {
             let bridge = WebBridge::start_with_config(WebBridgeConfig {
                 orbit_panel: is_orbit,
                 capabilities: if has_grant {
-                    HashSet::from([CAPABILITY_ORBIT_GATEWAY.to_owned()])
+                    HashSet::from([CAPABILITY_API_SEND.to_owned()])
                 } else {
                     HashSet::new()
                 },
@@ -2205,37 +2235,95 @@ mod tests {
 
     #[cfg(feature = "panel-api")]
     #[test]
-    fn orbit_gateway_capability_restricts_targets_and_allows_panel_cors_origin() {
-        let mut capabilities = HashSet::new();
-        capabilities.insert(CAPABILITY_ORBIT_GATEWAY.to_owned());
-        let mut allowed_origins = HashSet::new();
-        allowed_origins.insert("https://orbit-panel.test".to_owned());
+    fn profile_panel_api_send_relays_any_url_from_registered_https_origin() {
+        use crate::addons::{
+            MANIFEST_FILENAME, addon_from_orbit_panel, load_addons, set_test_bundled_panels_dir,
+            set_test_panels_dir,
+        };
+        use crate::web_panel::WebPanelConfig;
+        use conn_desktop::orbit::OrbitPanelDescriptor;
 
-        let bridge = WebBridge::start_with_config(WebBridgeConfig {
-            capabilities,
-            allowed_origins,
-            ..WebBridgeConfig::default()
-        })
-        .expect("start scoped orbit.gateway bridge");
+        let descriptor = OrbitPanelDescriptor {
+            id: "orbit".to_owned(),
+            name: "Orbit".to_owned(),
+            icon: Some("orbit".to_owned()),
+            url: "https://orbit-panel.test".to_owned(),
+            preview_url: None,
+            orbit_project: Some("orbit-panel".to_owned()),
+            needs_project: false,
+            platforms: Vec::new(),
+            // During rollout, rows may declare both `api.send` and the retired `orbit.gateway`.
+            capabilities: vec![CAPABILITY_API_SEND.to_owned(), "orbit.gateway".to_owned()],
+            tools: Vec::new(),
+        };
+        let addon = addon_from_orbit_panel(&descriptor).expect("orbit profile panel");
+        let panel_cfg = WebPanelConfig::for_addon(&addon);
+        let bridge_cfg = panel_cfg.bridge_config();
+        assert_eq!(
+            bridge_cfg.capabilities,
+            HashSet::from([CAPABILITY_API_SEND.to_owned()]),
+            "profile panel keeps api.send and ignores retired orbit.gateway"
+        );
+        assert!(
+            bridge_cfg
+                .allowed_origins
+                .contains("https://orbit-panel.test"),
+            "registered HTTPS origin must be allowed by CORS"
+        );
+        let bridge =
+            WebBridge::start_with_config(bridge_cfg).expect("start profile api.send bridge");
+
+        // Set up bundled Tasks panel synchronously on the test thread so thread-local dir guards
+        // never cross async boundaries.
+        let tasks_temp = TempDir::new().expect("tempdir");
+        let tasks_bridge = {
+            let bundled_dir = tasks_temp.path().join("Conn.app/Contents/Resources/panels");
+            let tasks_dir = bundled_dir.join("tasks-addon");
+            fs::create_dir_all(tasks_dir.join("dist")).expect("tasks dist");
+            fs::write(
+                tasks_dir.join(MANIFEST_FILENAME),
+                include_str!("../../../panels/tasks/conn-panel.json"),
+            )
+            .expect("tasks manifest");
+            fs::write(tasks_dir.join("dist/index.html"), "<!doctype html>").expect("tasks entry");
+            let _bundled_guard = set_test_bundled_panels_dir(Some(bundled_dir));
+            let _user_guard = set_test_panels_dir(tasks_temp.path().join("empty-user"));
+            let addons = load_addons();
+            let tasks_addon = addons
+                .iter()
+                .find(|a| a.manifest.id == "tasks-addon")
+                .expect("bundled tasks addon");
+            let tasks_bridge_cfg = WebPanelConfig::for_addon(tasks_addon).bridge_config();
+            assert!(
+                tasks_bridge_cfg.capabilities.contains(CAPABILITY_API_SEND),
+                "bundled tasks panel must hold api.send"
+            );
+            WebBridge::start_with_config(tasks_bridge_cfg).expect("start tasks bridge")
+        };
 
         let result: Result<(), String> = conn_ui::RT.block_on(async {
             let client = reqwest::Client::new();
             let send_url = format!("{}/api/send", bridge.url());
 
-            // 1. CORS preflight accepts the panel's exact Orbit origin and rejects others.
+            // 1. CORS preflight accepts the panel's registered HTTPS origin and rejects others.
             let ok_preflight = client
                 .request(reqwest::Method::OPTIONS, &send_url)
                 .header("Origin", "https://orbit-panel.test")
                 .send()
                 .await
                 .map_err(|e| format!("ok preflight failed: {e}"))?;
-            assert_eq!(ok_preflight.status().as_u16(), 204);
+            assert_eq!(
+                ok_preflight.status().as_u16(),
+                204,
+                "registered HTTPS origin preflight must succeed"
+            );
             assert_eq!(
                 ok_preflight
                     .headers()
                     .get("access-control-allow-origin")
                     .and_then(|v| v.to_str().ok()),
-                Some("https://orbit-panel.test")
+                Some("https://orbit-panel.test"),
+                "registered HTTPS origin must receive ACAO header"
             );
 
             let bad_preflight = client
@@ -2244,13 +2332,16 @@ mod tests {
                 .send()
                 .await
                 .map_err(|e| format!("bad preflight failed: {e}"))?;
-            assert_eq!(bad_preflight.status().as_u16(), 403);
+            assert_eq!(
+                bad_preflight.status().as_u16(),
+                403,
+                "unregistered origin preflight must be rejected"
+            );
 
-            // 2. Non-gateway target URLs are refused with 403 even with a valid bearer token.
-            for forbidden_url in [
-                "http://127.0.0.1:3773/health",
-                "https://example.com/api/v1/nodes",
-                "https://gateway.orbit/api/v1/../admin",
+            // 2. Relaying to both metrics.orbit and gateway.orbit is permitted (never 403).
+            for target_url in [
+                "https://metrics.orbit/api/datasources",
+                "https://gateway.orbit/api/v1/nodes",
             ] {
                 let res = client
                     .post(&send_url)
@@ -2258,25 +2349,103 @@ mod tests {
                     .header("Origin", "https://orbit-panel.test")
                     .json(&serde_json::json!({
                         "method": "GET",
-                        "url": forbidden_url,
+                        "url": target_url,
                         "headers": [],
-                        "body": null
+                        "body": null,
+                        "timeoutMs": 500
                     }))
                     .send()
                     .await
-                    .map_err(|e| format!("forbidden send failed: {e}"))?;
+                    .map_err(|e| format!("send to {target_url} failed: {e}"))?;
                 assert_eq!(
                     res.status().as_u16(),
+                    200,
+                    "api.send must relay {target_url} without 403"
+                );
+                assert_eq!(
+                    res.headers()
+                        .get("access-control-allow-origin")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("https://orbit-panel.test"),
+                    "relayed response must carry CORS header for registered HTTPS origin"
+                );
+                let _parsed: conn_api_client::ApiResponse = res
+                    .json()
+                    .await
+                    .map_err(|e| format!("decode ApiResponse for {target_url}: {e}"))?;
+            }
+
+            // 3. A profile row declaring nothing or only the retired `orbit.gateway` gets 403.
+            for (label, caps) in [
+                ("empty", Vec::new()),
+                ("retired-only", vec!["orbit.gateway".to_owned()]),
+            ] {
+                let mut denied_desc = descriptor.clone();
+                denied_desc.capabilities = caps.clone();
+                let denied_addon =
+                    addon_from_orbit_panel(&denied_desc).expect("denied profile panel");
+                let denied_cfg = WebPanelConfig::for_addon(&denied_addon);
+                assert!(
+                    !denied_cfg.needs_bridge(),
+                    "{label}: panel without api.send must not need a bridge"
+                );
+                assert!(
+                    denied_cfg.bridge_config().capabilities.is_empty(),
+                    "{label}: panel without api.send must hold zero capabilities"
+                );
+                let denied_bridge = WebBridge::start_with_config(WebBridgeConfig {
+                    capabilities: caps.into_iter().collect(),
+                    allowed_origins: HashSet::from(["https://orbit-panel.test".to_owned()]),
+                    ..WebBridgeConfig::default()
+                })
+                .expect("start denied bridge");
+                let denied_res = client
+                    .post(format!("{}/api/send", denied_bridge.url()))
+                    .header("Authorization", format!("Bearer {}", denied_bridge.token()))
+                    .header("Origin", "https://orbit-panel.test")
+                    .json(&serde_json::json!({
+                        "method": "GET",
+                        "url": "https://gateway.orbit/api/v1/nodes",
+                        "headers": [],
+                        "body": null,
+                        "timeoutMs": 500
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("{label} send failed: {e}"))?;
+                assert_eq!(
+                    denied_res.status().as_u16(),
                     403,
-                    "orbit.gateway must reject {forbidden_url}"
+                    "{label}: /api/send must return 403 without api.send"
                 );
             }
+
+            // 4. Bundled Tasks panel declares `api.send` and still reaches Gateway through /api/send.
+            let tasks_res = client
+                .post(format!("{}/api/send", tasks_bridge.url()))
+                .header("Authorization", format!("Bearer {}", tasks_bridge.token()))
+                .json(&serde_json::json!({
+                    "method": "GET",
+                    "url": "https://gateway.orbit/api/v1/tasks",
+                    "headers": [],
+                    "body": null,
+                    "timeoutMs": 500
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("tasks gateway send failed: {e}"))?;
+            assert_eq!(
+                tasks_res.status().as_u16(),
+                200,
+                "bundled tasks panel must reach https://gateway.orbit/api/v1/tasks without 403"
+            );
+
             Ok(())
         });
 
         assert!(
             result.is_ok(),
-            "orbit.gateway bridge test failed: {result:?}"
+            "profile api.send bridge test failed: {result:?}"
         );
     }
 
@@ -2572,5 +2741,288 @@ mod tests {
             result.is_ok(),
             "api_send toolbar trust test failed: {result:?}"
         );
+    }
+
+    /// Sends one request and returns its status code, reading only the status line so an
+    /// event stream need not end.
+    #[cfg(feature = "panel-api")]
+    async fn raw_status(
+        port: u16,
+        (method, path, body): (&str, &str, Option<&str>),
+        token: Option<&str>,
+        origin: Option<&str>,
+    ) -> u16 {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect bridge");
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        if let Some(token) = token {
+            req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        if let Some(origin) = origin {
+            req.push_str(&format!("Origin: {origin}\r\n"));
+        }
+        let body = body.unwrap_or("");
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write request");
+        let mut head = Vec::new();
+        let mut chunk = [0_u8; 512];
+        while !head.windows(2).any(|w| w == b"\r\n") {
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("bridge answers in time")
+                .expect("read response");
+            assert!(read > 0, "bridge closed before a status line");
+            head.extend_from_slice(&chunk[..read]);
+        }
+        let line = String::from_utf8_lossy(&head);
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("no status in {line}"))
+    }
+
+    /// Every bridge endpoint follows one origin rule on the actual request: no `Origin` with a
+    /// valid token, or the registered HTTPS origin the panel is mounted at. The bridge holds every
+    /// grant, so only the origin decides.
+    #[cfg(all(feature = "panel-api", feature = "panel-mcp"))]
+    #[test]
+    fn every_bridge_endpoint_serves_only_the_mounted_registered_origin_or_no_origin() {
+        use crate::web_host_bridge::{
+            CAPABILITY_CONN_EVENTS_PULL_REQUESTS, CAPABILITY_CONN_HOST_ACTIONS,
+            CAPABILITY_CONN_RPC_LINKED_ITEMS, CAPABILITY_CONN_RPC_PULL_REQUESTS, HostBridgeRuntime,
+            HostBridgeState,
+        };
+        use conn_mcp_client::{
+            McpSessions,
+            bridge::{CAPABILITY_MCP_SERVERS, McpBridge},
+            store::McpServerStore,
+        };
+
+        const MOUNTED: &str = "https://panel.orbit.test";
+        let dir = tempfile::tempdir().expect("isolated stores");
+        let mcp_path = dir.path().join("mcp.json");
+        let (sessions, _events) = McpSessions::new();
+        let mcp = McpBridge::new(
+            sessions,
+            Arc::new(move || McpServerStore::load_from_file(&mcp_path).unwrap_or_default()),
+        );
+        let (_conn_tx, conn_rx) = watch::channel(None);
+        let (action_tx, _action_rx) = tokio::sync::mpsc::channel(32);
+        let token = random_token_hex().expect("test token");
+        let capabilities: HashSet<String> = [
+            CAPABILITY_API_SEND,
+            CAPABILITY_CONN_RPC_LINKED_ITEMS,
+            CAPABILITY_CONN_RPC_PULL_REQUESTS,
+            CAPABILITY_CONN_EVENTS_PULL_REQUESTS,
+            CAPABILITY_CONN_HOST_ACTIONS,
+            CAPABILITY_MCP_SERVERS,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let allowed_origins = HashSet::from([MOUNTED.to_owned()]);
+
+        conn_ui::RT.block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bridge listener");
+            let port = listener.local_addr().expect("bridge address").port();
+            let own_origin = format!("http://127.0.0.1:{port}");
+            let mounted = mounted_origin(&allowed_origins, &own_origin);
+            assert_eq!(mounted.as_deref(), Some(MOUNTED));
+            let state = Arc::new(BridgeState {
+                nodes: Some((super::super::nodes_relay::Relay::default(), own_origin)),
+                expected_token: Arc::from(token.as_str()),
+                mcp: Some(mcp),
+                static_roots: HashMap::new(),
+                capabilities,
+                allowed_origins: allowed_origins.clone(),
+                mounted_origin: mounted.clone(),
+                requests: Some(RequestsAccess {
+                    preceding_closes: Vec::new(),
+                    path: dir.path().join("api-requests.json"),
+                    origin: MOUNTED.to_owned(),
+                    scope: Arc::new(Mutex::new(RequestsScope::default())),
+                }),
+                api_response_tx: None,
+                host: Some(HostBridgeState::new(
+                    mounted,
+                    HostBridgeRuntime {
+                        connection: Some(conn_rx),
+                        orbit_tasks: None,
+                        host_action_tx: Some(action_tx),
+                    },
+                )),
+            });
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_connection(
+                        stream,
+                        Arc::clone(&state),
+                        shutdown_rx.clone(),
+                    ));
+                }
+            });
+
+            let diff = r#"{"projectId":"p1","host":"github.com","repository":"nckrtl/conn","number":715,"page":0,"pageSize":25}"#;
+            // (request, status when served). Every endpoint serves a token holder that sends no
+            // Origin, except the Nodes relay, which requires the mounted origin explicitly.
+            let endpoints = [
+                (("GET", "/health", None), 200),
+                (("POST", "/api/send", Some("{")), 400),
+                (("GET", "/api/requests", None), 200),
+                (
+                    (
+                        "POST",
+                        "/conn/rpc",
+                        Some(r#"{"method":"server.getConfig","payload":{}}"#),
+                    ),
+                    503,
+                ),
+                (("POST", "/conn/pull-requests/diff", Some(diff)), 503),
+                (
+                    (
+                        "POST",
+                        "/conn/host-action",
+                        Some(r#"{"action":"openExternal","url":"https://github.com/nckrtl/conn/pull/1"}"#),
+                    ),
+                    200,
+                ),
+                (("GET", "/conn/events", None), 200),
+                (("POST", "/mcp", Some(r#"{"action":"servers"}"#)), 200),
+                (("GET", "/api/desktop-nodes/status", None), 200),
+            ];
+            let other_loopback = format!("http://127.0.0.1:{}", port.wrapping_add(1).max(1));
+            for (request, served) in endpoints {
+                let endpoint = request.1;
+                let no_origin = if endpoint.starts_with("/api/desktop-nodes/") {
+                    403
+                } else {
+                    served
+                };
+                for (label, token, origin, expected) in [
+                    ("mounted registered origin", Some(token.as_str()), Some(MOUNTED), served),
+                    ("no Origin, valid token", Some(token.as_str()), None, no_origin),
+                    (
+                        "different HTTPS origin",
+                        Some(token.as_str()),
+                        Some("https://other.orbit.test"),
+                        403,
+                    ),
+                    (
+                        "loopback on another port",
+                        Some(token.as_str()),
+                        Some(other_loopback.as_str()),
+                        403,
+                    ),
+                    ("Origin: null", Some(token.as_str()), Some("null"), 403),
+                    ("no Origin, missing token", None, None, 401),
+                    ("no Origin, wrong token", Some("0".repeat(64).as_str()), None, 401),
+                ] {
+                    assert_eq!(
+                        raw_status(port, request, token, origin).await,
+                        expected,
+                        "{endpoint}: {label}"
+                    );
+                }
+            }
+            server.abort();
+        });
+    }
+
+    /// A profile row registers both its `url` and its `dev.url`, but a mounted panel's bridge
+    /// serves only the one it is mounted at: a page at the other origin is refused.
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn a_panel_mounted_at_one_registered_origin_refuses_the_other() {
+        use crate::addons::{
+            load_profile_addons, set_test_bundled_panels_dir, set_test_panels_dir,
+        };
+        use crate::web_panel::WebPanelConfig;
+
+        const URL: &str = "https://panel.orbit.test";
+        const DEV: &str = "http://localhost:5173";
+        let temp = TempDir::new().expect("tempdir");
+        let _bundled = set_test_bundled_panels_dir(None);
+        let _user = set_test_panels_dir(temp.path().to_owned());
+        let row = |preview: Option<&str>| {
+            let mut row = serde_json::json!({
+                "id": "panel", "driver": "orbit", "url": URL,
+                "dev": { "url": DEV }, "capabilities": [CAPABILITY_API_SEND]
+            });
+            if let Some(preview) = preview {
+                row["previewUrl"] = preview.into();
+            }
+            let section = conn_desktop::orbit::parse_profile_panels(
+                &serde_json::json!({"schema":2,"items":[row]}),
+            )
+            .expect("profile panels");
+            load_profile_addons(Some(&section), &section.orbit_descriptors())
+                .into_iter()
+                .find(|addon| addon.manifest.id == "panel")
+                .expect("profile panel")
+        };
+        for (preview, mounted, other) in [(None, URL, DEV), (Some(DEV), DEV, URL)] {
+            let addon = row(preview);
+            assert_eq!(
+                addon.registered_origins(),
+                HashSet::from([URL.to_owned(), DEV.to_owned()])
+            );
+            let config = WebPanelConfig::for_addon(&addon);
+            assert_eq!(config.credential_origin(None).as_deref(), Some(mounted));
+            let bridge =
+                WebBridge::start_with_config(config.bridge_config()).expect("start bridge");
+            conn_ui::RT.block_on(async {
+                let send = ("POST", "/api/send", Some("{"));
+                let token = Some(bridge.token());
+                assert_eq!(
+                    raw_status(bridge.port(), send, token, Some(mounted)).await,
+                    400
+                );
+                assert_eq!(raw_status(bridge.port(), send, token, None).await, 400);
+                assert_eq!(
+                    raw_status(bridge.port(), send, token, Some(other)).await,
+                    403,
+                    "mounted at {mounted}, a page at {other} is refused"
+                );
+                assert_eq!(
+                    raw_status(bridge.port(), send, token, Some(&bridge.url())).await,
+                    403,
+                    "the bridge's own origin is not this panel's"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn mounted_origin_is_the_single_registered_origin_or_the_bridge_itself() {
+        let own = "http://127.0.0.1:4000";
+        assert_eq!(mounted_origin(&HashSet::new(), own).as_deref(), Some(own));
+        let one = HashSet::from(["https://panel.orbit.test".to_owned()]);
+        assert_eq!(
+            mounted_origin(&one, own).as_deref(),
+            Some("https://panel.orbit.test")
+        );
+        let two = HashSet::from(["https://a.test".to_owned(), "https://b.test".to_owned()]);
+        assert_eq!(mounted_origin(&two, own), None);
+        assert!(origin_served(None, None));
+        assert!(origin_served(Some(own), Some(own)));
+        for refused in [
+            "null",
+            "",
+            "http://127.0.0.1:4001",
+            "https://127.0.0.1:4000",
+        ] {
+            assert!(!origin_served(Some(refused), Some(own)), "{refused}");
+        }
+        assert!(!origin_served(Some(own), None));
     }
 }

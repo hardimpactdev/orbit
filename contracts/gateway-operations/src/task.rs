@@ -15,6 +15,9 @@ pub struct HubTaskState {
     pub station: TaskStation,
     /// Admitted transitions. An empty list grants nothing.
     pub available_actions: Vec<TaskAction>,
+    /// The current verified approval while `request_changes` is offered, otherwise null. Opaque and unique to each
+    /// approval, never derived from its commit: a new approval of the same commit has a new identifier.
+    pub review_approval_id: Option<String>,
 }
 
 /// Power of the reserved Instance.
@@ -72,4 +75,6 @@ pub enum TaskAction {
     Complete,
     /// Cancel the task.
     Cancel,
+    /// Send an approved task held before publication back for one correction round with task:request-changes.
+    RequestChanges,
 }

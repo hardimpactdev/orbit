@@ -63,7 +63,7 @@ GAP_STATUSES = {"retirement-candidate", "deferred", "repair", "test-only"}
 CALL_STATUSES = {"supported"} | GAP_STATUSES
 SCOPES = {"hub", "local"}
 SUFFIXES = {".rs", ".swift", ".ts", ".tsx", ".mjs", ".js", ".sh", ".py", ".json", ""}
-CAPABILITY = re.compile(r'CAPABILITY_ORBIT_GATEWAY|"orbit\.gateway"')
+CAPABILITY = re.compile(r'CAPABILITY_API_SEND|"api\.send"')
 SKIP_DIRS = {"node_modules", "target", "dist", ".git", "Generated", "build", ".build"}
 
 
@@ -329,7 +329,7 @@ def scan_text(text: str, rel: str, extractors: list[dict], methods: list[dict] |
             add(index, "gateway-request", call.group(1).upper(),
                 prefix + (path if path is not None else "/{dynamic}"))
         for _ in CAPABILITY.finditer(code):
-            add(index, "capability", "*", "orbit.gateway")
+            add(index, "capability", "*", "api.send")
         for call in CONTRACT_REQUEST.finditer(code):
             add(index, "contract-request", "*", f"contract:{call.group(1) or call.group(2)}")
         for extractor in extractors:

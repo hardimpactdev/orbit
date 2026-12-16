@@ -663,7 +663,11 @@ async fn logs_check_lines_and_need_the_node(app: Application) {
 fn sleeping_lifecycle_app() -> Application {
     crate::app::testing_with(|s| {
         let agent = Agent::new(|kind, params| match kind {
-            action::INSTANCE_WAKE => Ok(json!({"wake": "resumed", "restore": "complete"})),
+            action::INSTANCE_WAKE => Ok(json!({
+                "wake": "resumed",
+                "restore": "complete",
+                "automatic_sleep": true,
+            })),
             action::INSTANCE_DEPLOY => Ok(json!({
                 "deployed": true,
                 "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -672,6 +676,7 @@ fn sleeping_lifecycle_app() -> Application {
                 "started": [],
                 "cleaned": false,
                 "phases": {},
+                "automatic_sleep": true,
             })),
             action::INSTANCE_SETUP => Ok(json!({"steps": [], "seconds": 0.1})),
             action::INSTANCE_SOURCE_READ => Ok(json!({
@@ -797,7 +802,7 @@ async fn sleeping_dev_instance_wakes_through_power_for_deploy_setup_rename_clone
     .await
     .unwrap();
 
-    // 1. instance:deploy on sleeping default wakes first and updates power to awake.
+    // 1. instance:deploy on sleeping default wakes first, refreshes, and returns to sleep.
     idb::set_power(id, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
@@ -807,7 +812,7 @@ async fn sleeping_dev_instance_wakes_through_power_for_deploy_setup_rename_clone
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(
         idb::get(id).await.unwrap().unwrap().power,
-        idb::power::AWAKE
+        idb::power::ASLEEP
     );
     let sent = agent.runs();
     let wake_at = sent
@@ -816,13 +821,24 @@ async fn sleeping_dev_instance_wakes_through_power_for_deploy_setup_rename_clone
             r.kind == action::INSTANCE_WAKE
                 && r.params["instance_id"] == id
                 && r.params["web"] == false
+                && r.params["internal"] == true
         })
         .expect("deploy must wake sleeping instance first");
     let deploy_at = sent
         .iter()
         .position(|r| r.kind == action::INSTANCE_DEPLOY)
         .unwrap();
-    assert!(wake_at < deploy_at);
+    let sleep_at = sent
+        .iter()
+        .position(|r| {
+            r.kind == action::INSTANCE_SLEEP
+                && r.params["instance_id"] == id
+                && r.params["automatic"] == true
+                && r.params["disable_autostart"] == true
+                && r.params["respect_recent_activity"] == false
+        })
+        .expect("deploy must return sleeping default to sleep");
+    assert!(wake_at < deploy_at && deploy_at < sleep_at);
 
     // 2. instance:setup on sleeping dev Instance wakes first and updates power to awake.
     let before = agent.runs().len();
@@ -1063,12 +1079,28 @@ async fn sleep_and_wake_carry_the_recorded_address(_app: Application) {
     let inst = idb::get(id).await.unwrap().unwrap();
     assert_eq!(
         operations::power::sleep_params(&inst),
-        json!({"instance_id": id, "address": "10.253.0.30"})
+        json!({"instance_id": id, "address": "10.253.0.30", "disable_autostart": true})
     );
     let wake = operations::power::wake_params(&inst, "orbit", 30, inst.address.as_deref())
         .await
         .unwrap();
     assert_eq!(wake["address"], "10.253.0.30");
+    assert!(wake.get("restore_autostart").is_none());
+
+    // Exempting the default via never_sleep drops disable_autostart on sleep and asks wake to restore autostart.
+    idb::set_never_sleep(id, Some(true), Utc::now())
+        .await
+        .unwrap();
+    let exempt = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(
+        operations::power::sleep_params(&exempt),
+        json!({"instance_id": id, "address": "10.253.0.30"})
+    );
+    let exempt_wake =
+        operations::power::wake_params(&exempt, "orbit", 30, exempt.address.as_deref())
+            .await
+            .unwrap();
+    assert_eq!(exempt_wake["restore_autostart"], true);
 }
 
 /// A running clone holds its candidate: destroy answers Orbit's `instance.clone_in_progress`, and sleep, wake,
@@ -1427,4 +1459,534 @@ async fn a_nested_destroy_carries_the_fleet_for_a_cold_detach(app: Application) 
             assert!(sent.params["fleet"].is_null(), "{}", sent.params);
         }
     }
+}
+
+fn default_auto_sleep_app() -> Application {
+    crate::app::testing_with(|s| {
+        let seq = std::sync::atomic::AtomicUsize::new(0);
+        let agent = crate::bus::fake::Agent::new(move |kind, params| match kind {
+            action::INSTANCE_CREATE => {
+                let id = params["instance_id"].as_i64().unwrap_or(1);
+                let is_seed = params["seed"].as_bool() == Some(true);
+                let commit = "1111111111111111111111111111111111111111";
+                Ok(json!({
+                    "container": format!("instance-{id}"),
+                    "address": format!("10.253.0.{}", 20 + id),
+                    "branch": params["branch"].as_str().unwrap_or("main"),
+                    "commit": commit,
+                    "container_from": if is_seed { "image" } else { "seed" },
+                    "seed": if is_seed { json!({"snapshot": format!("seed-{commit}")}) } else { Value::Null },
+                    "steps": [],
+                    "units": [],
+                    "started": [],
+                    "conn": {"environment_id": format!("env-{id}")},
+                    "mail": {},
+                    "phases": {},
+                    "automatic_sleep": true,
+                }))
+            }
+            action::INSTANCE_DEPLOY => {
+                let n = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if params["commit"].as_str() == Some("ffffffffffffffffffffffffffffffffffffffff") {
+                    return Err(orbit_proto::ActionError::coded(
+                        "deployment.step_failed",
+                        "deploy step exited 1",
+                    ));
+                }
+                let unchanged =
+                    params["commit"].as_str() == Some("1111111111111111111111111111111111111111");
+                let commit = if unchanged {
+                    "1111111111111111111111111111111111111111".to_owned()
+                } else {
+                    format!("{:040x}", n + 2)
+                };
+                Ok(json!({
+                    "deployed": !unchanged,
+                    "commit": commit,
+                    "seed": {"snapshot": format!("seed-{commit}")},
+                    "started": [],
+                    "steps": [],
+                    "phases": {},
+                    "automatic_sleep": true,
+                }))
+            }
+            action::INSTANCE_SLEEP => {
+                if params["address"].as_str() == Some("10.253.0.250") {
+                    return Ok(json!({"skipped": true, "reason": "active_use"}));
+                }
+                if params["address"].as_str() == Some("10.253.0.251") {
+                    return Err(orbit_proto::ActionError::coded(
+                        "instance.container_sleep_incomplete",
+                        "freeze incomplete",
+                    ));
+                }
+                if params["address"].as_str() == Some("10.253.0.252") {
+                    return Err(orbit_proto::ActionError::from("incus stop error"));
+                }
+                Ok(json!({"sleep": "frozen", "plan": "ready"}))
+            }
+            action::INSTANCE_WAKE => Ok(json!({"wake": "resumed", "automatic_sleep": true})),
+            action::ROUTE_CADDY_CONVERGE | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
+                Ok(json!({"installed": []}))
+            }
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// Creating a routed or headless authoritative development default automatically puts it to sleep once seeded and
+/// active; cloning a feature copy from that sleeping default never wakes the default and keeps the copy awake.
+#[laravel::test(app = default_auto_sleep_app)]
+async fn default_create_sleeps_routed_and_headless_and_copy_does_not_wake_default(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+
+    // 1. Headless default (no domain/route, like Orbit #106) sleeps automatically after initial preparation.
+    let (status, res) = post(
+        &s,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "headless-app",
+            "type": "laravel-package",
+            "repository_url": "https://github.com/acme/headless-app.git",
+            "default_branch": "main",
+            "root": "."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+    let (status, res) = post(
+        &s,
+        "/api/v1/instances",
+        Some(json!({"project": "headless-app", "node": "dev", "name": "default"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["power"], "asleep", "{done}");
+    let default_id = done["result"]["instance_id"].as_i64().unwrap();
+    let default_inst = idb::get(default_id).await.unwrap().unwrap();
+    assert_eq!(default_inst.power, idb::power::ASLEEP);
+    assert!(default_inst.seed_snapshot.is_some());
+
+    // 2. Creating a feature copy from the sleeping default clones its stateless seed WITHOUT waking the default
+    // and leaves the feature copy awake.
+    let before_copy = agent.runs().len();
+    let (status, res) = post(
+        &s,
+        "/api/v1/instances",
+        Some(json!({"project": "headless-app", "node": "dev", "name": "feat-no-wake"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let copy_id = done["result"]["instance_id"].as_i64().unwrap();
+    assert_eq!(
+        idb::get(copy_id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+    assert_eq!(
+        idb::get(default_id).await.unwrap().unwrap().power,
+        idb::power::ASLEEP
+    );
+    let runs = agent.runs();
+    let copy_runs = &runs[before_copy..];
+    assert!(
+        copy_runs.iter().all(|r| r.kind != action::INSTANCE_WAKE),
+        "copy must not wake sleeping default: {copy_runs:?}"
+    );
+    assert!(
+        copy_runs.iter().all(|r| r.kind != action::INSTANCE_SLEEP),
+        "feature copy must not auto-sleep: {copy_runs:?}"
+    );
+}
+
+/// Covers refresh -> sleep -> refresh for succeeded (`deployed: true`), unchanged (`deployed: false`), and failed
+/// deploys (preserving previous usable seed and never masking the deploy error even when sleep fails), plus
+/// `never_sleep`, active-use skip, and `instance.container_sleep_incomplete` rollback wake.
+#[laravel::test(app = default_auto_sleep_app)]
+async fn default_deploy_auto_sleep_covers_succeeded_unchanged_failed_exempt_and_rollback(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+
+    let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
+    let initial_commit = "1111111111111111111111111111111111111111";
+    let initial_seed = format!("seed-{initial_commit}");
+    idb::set_seed(id, &initial_seed, initial_commit, Utc::now())
+        .await
+        .unwrap();
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+
+    // 1. Unchanged refresh (`deployed: false`) from asleep -> wakes, refreshes, returns to sleep.
+    let before = agent.runs().len();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": initial_commit})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["deployed"], false);
+    assert_eq!(done["result"]["power"], "asleep");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::ASLEEP
+    );
+    {
+        let runs = agent.runs();
+        let sent = &runs[before..];
+        let deploy = sent
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_DEPLOY)
+            .unwrap();
+        assert_eq!(deploy.params["boot_autostart"], "disable");
+        let sleep = sent
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_SLEEP)
+            .unwrap();
+        assert_eq!(sleep.params["automatic"], true);
+        assert_eq!(sleep.params["respect_recent_activity"], false);
+    }
+
+    // 2. Succeeded refresh (`deployed: true`) from asleep -> wakes, updates seed, returns to sleep.
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/deploy"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["deployed"], true);
+    assert_eq!(done["result"]["power"], "asleep");
+    let updated_seed = idb::get(id).await.unwrap().unwrap().seed_snapshot.unwrap();
+    assert_ne!(updated_seed, initial_seed);
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::ASLEEP
+    );
+
+    // 3. Failed refresh from asleep -> keeps previous usable seed, returns to sleep, and preserves deploy error.
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": "ffffffffffffffffffffffffffffffffffffffff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        done["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("deploy step exited 1"),
+        "{done}"
+    );
+    let inst = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(inst.seed_snapshot.as_deref(), Some(updated_seed.as_str()));
+    assert_eq!(inst.power, idb::power::ASLEEP);
+
+    // 4. Failed refresh when post-failure sleep ALSO fails -> original deploy error is NEVER masked.
+    idb::set_container(
+        id,
+        "instance-1",
+        "10.253.0.252",
+        "main",
+        initial_commit,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": "ffffffffffffffffffffffffffffffffffffffff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        done["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("deploy step exited 1"),
+        "sleep failure must not mask deploy error: {done}"
+    );
+    assert_eq!(
+        idb::get(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .seed_snapshot
+            .as_deref(),
+        Some(updated_seed.as_str())
+    );
+
+    // 5. Already-awake default sends respect_recent_activity=true; node skip (`active_use`) leaves it awake.
+    idb::set_container(
+        id,
+        "instance-1",
+        "10.253.0.250",
+        "main",
+        initial_commit,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    idb::set_power(id, idb::power::AWAKE, Utc::now())
+        .await
+        .unwrap();
+    let before = agent.runs().len();
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/deploy"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["power"], "awake");
+    assert_eq!(done["result"]["sleep"]["skipped"], true);
+    assert_eq!(done["result"]["sleep"]["reason"], "active_use");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+    {
+        let runs = agent.runs();
+        let sleep = runs[before..]
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_SLEEP)
+            .unwrap();
+        assert_eq!(sleep.params["respect_recent_activity"], true);
+    }
+
+    // 6. Incomplete auto-sleep triggers rollback INSTANCE_WAKE and preserves committed seed & succeeded deploy.
+    idb::set_container(
+        id,
+        "instance-1",
+        "10.253.0.251",
+        "main",
+        initial_commit,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let before = agent.runs().len();
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/deploy"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["power"], "awake");
+    assert_eq!(done["result"]["sleep"]["rolled_back"], true);
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+    {
+        let runs = agent.runs();
+        assert!(
+            runs[before..]
+                .iter()
+                .any(|r| r.kind == action::INSTANCE_WAKE),
+            "incomplete sleep must roll back with INSTANCE_WAKE"
+        );
+    }
+
+    // 7. Explicit never_sleep=true exempts default from auto-sleep and sends boot_autostart="default".
+    idb::set_never_sleep(id, Some(true), Utc::now())
+        .await
+        .unwrap();
+    let before = agent.runs().len();
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/deploy"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["power"], "awake");
+    assert_eq!(done["result"]["sleep"]["reason"], "never_sleep");
+    {
+        let runs = agent.runs();
+        let deploy = runs[before..]
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_DEPLOY)
+            .unwrap();
+        assert_eq!(deploy.params["boot_autostart"], "default");
+        assert!(
+            runs[before..]
+                .iter()
+                .all(|r| r.kind != action::INSTANCE_SLEEP),
+            "never_sleep default must not receive INSTANCE_SLEEP"
+        );
+    }
+}
+
+fn legacy_agent_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+            action::INSTANCE_CREATE => {
+                let id = params["instance_id"].as_i64().unwrap_or(1);
+                let commit = "1111111111111111111111111111111111111111";
+                Ok(json!({
+                    "container": format!("instance-{id}"),
+                    "address": format!("10.253.0.{}", 20 + id),
+                    "branch": params["branch"].as_str().unwrap_or("main"),
+                    "commit": commit,
+                    "container_from": "image",
+                    "seed": {"snapshot": format!("seed-{commit}")},
+                    "steps": [],
+                    "units": [],
+                    "started": [],
+                    "conn": {"environment_id": format!("env-{id}")},
+                    "mail": {},
+                    "phases": {},
+                }))
+            }
+            action::INSTANCE_DEPLOY => {
+                if params["commit"].as_str() == Some("ffffffffffffffffffffffffffffffffffffffff") {
+                    return Err(orbit_proto::ActionError::coded(
+                        "deployment.step_failed",
+                        "legacy agent deploy failed",
+                    ));
+                }
+                let commit = params["commit"]
+                    .as_str()
+                    .unwrap_or("2222222222222222222222222222222222222222");
+                Ok(json!({
+                    "deployed": commit != "1111111111111111111111111111111111111111",
+                    "commit": commit,
+                    "seed": {"snapshot": format!("seed-{commit}")},
+                    "started": [],
+                    "steps": [],
+                    "phases": {},
+                }))
+            }
+            action::INSTANCE_WAKE => Ok(json!({"wake": "resumed"})),
+            action::INSTANCE_SLEEP => panic!(
+                "mixed-version safety: Gateway must never send automatic INSTANCE_SLEEP to an older agent without automatic_sleep: true"
+            ),
+            action::ROUTE_CADDY_CONVERGE | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
+                Ok(json!({"installed": []}))
+            }
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// Fleet upgrades Gateway first: an older agent that omits `automatic_sleep: true` in its create, deploy, and wake
+/// receipts must never receive automatic `instance.sleep` (preventing it from ignoring `respect_recent_activity` or
+/// `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` and freezing an actively used default).
+#[laravel::test(app = legacy_agent_app)]
+async fn mixed_version_old_agent_without_automatic_sleep_indicator_never_receives_auto_sleep(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+
+    let (status, res) = post(
+        &s,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "legacy-shop",
+            "type": "laravel-package",
+            "repository_url": "https://github.com/acme/legacy-shop.git",
+            "default_branch": "main",
+            "root": "."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+
+    // 1. Create on older agent stays awake and sends no INSTANCE_SLEEP.
+    let (status, res) = post(
+        &s,
+        "/api/v1/instances",
+        Some(json!({"project": "legacy-shop", "node": "dev", "name": "default"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let id = done["result"]["instance_id"].as_i64().unwrap();
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+
+    // 2. Succeeded deploy on older agent stays awake and sends no INSTANCE_SLEEP.
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/deploy"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+
+    // 3. Unchanged deploy on older agent stays awake and sends no INSTANCE_SLEEP.
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": "1111111111111111111111111111111111111111"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+
+    // 4. Failed deploy after waking an asleep default on older agent sends no INSTANCE_SLEEP and preserves error.
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": "ffffffffffffffffffffffffffffffffffffffff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        done["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("legacy agent deploy failed"),
+        "{done}"
+    );
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .all(|r| r.kind != action::INSTANCE_SLEEP),
+        "older agent must never receive automatic INSTANCE_SLEEP"
+    );
 }

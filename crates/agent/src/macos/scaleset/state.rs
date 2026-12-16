@@ -95,6 +95,8 @@ pub(crate) enum LedgerRecord {
     Started {
         order_id: String,
         run_id: String,
+        #[serde(default)]
+        runner_name: String,
         slot: u8,
         started_at: DateTime<Utc>,
     },
@@ -103,6 +105,8 @@ pub(crate) enum LedgerRecord {
         order_id: String,
         run_id: String,
         slot: u8,
+        #[serde(default)]
+        runner_name: String,
         exit_code: Option<i64>,
         cleanup_verified: bool,
         finished_at: DateTime<Utc>,
@@ -196,8 +200,14 @@ impl DurableStore {
 
     /// Loads a durable order ledger entry, if present.
     pub(crate) fn load_order(&self, order_id: &str) -> Result<Option<LedgerRecord>, String> {
-        let path = self.order_path(order_id);
-        let bytes = match fs::read(&path) {
+        if !orbit_proto::is_order_id(order_id) {
+            return Err("invalid order ledger id".into());
+        }
+        Self::read_ledger(&self.order_path(order_id))
+    }
+
+    fn read_ledger(path: &Path) -> Result<Option<LedgerRecord>, String> {
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(format!("read {}: {err}", path.display())),
@@ -205,6 +215,70 @@ impl DurableStore {
         let record = serde_json::from_slice::<LedgerRecord>(&bytes)
             .map_err(|err| format!("decode {}: {err}", path.display()))?;
         Ok(Some(record))
+    }
+
+    /// The no-replace run fence independently binds the order to this particular use of a slot.
+    pub(crate) fn matches_run(
+        &self,
+        order: &str,
+        run: &str,
+        runner: &str,
+        index: u8,
+    ) -> Result<bool, String> {
+        Ok(usize::from(index) < SlotId::ALL.len()
+            && super::types::valid_run_id(run)
+            && matches!(Self::read_ledger(&self.run_path(run))?,
+                Some(LedgerRecord::Started { order_id, run_id, runner_name, slot, .. })
+                    if order_id == order && run_id == run && runner_name == runner && slot == index))
+    }
+
+    /// Commit proof before unlinking the slot, so a crash can only leave more cleanup to verify.
+    /// A slot alone (including one recovered from corrupt state) cannot certify a Hub order.
+    pub(crate) fn record_recovery(
+        &self,
+        slot: SlotId,
+        order: &str,
+        run: &str,
+        runner: &str,
+    ) -> Result<(), String> {
+        let index = u8::try_from(slot.index()).map_err(|err| err.to_string())?;
+        let exit_code = match self.load_order(order)? {
+            Some(LedgerRecord::Started {
+                order_id,
+                run_id,
+                runner_name,
+                slot,
+                ..
+            }) if order_id == order && run_id == run && runner_name == runner && slot == index => {
+                None
+            }
+            Some(LedgerRecord::Finished {
+                order_id,
+                run_id,
+                slot,
+                runner_name,
+                exit_code,
+                ..
+            }) if order_id == order && run_id == run && slot == index && runner_name == runner => {
+                exit_code
+            }
+            _ => return Err("slot does not match the order ledger".into()),
+        };
+        if !self.matches_run(order, run, runner, index)? {
+            return Err("slot does not match the run ledger".into());
+        }
+        self.save_order(
+            order,
+            &LedgerRecord::Finished {
+                order_id: order.to_owned(),
+                run_id: run.to_owned(),
+                slot: index,
+                runner_name: runner.to_owned(),
+                exit_code,
+                cleanup_verified: true,
+                finished_at: Utc::now(),
+            },
+        )
     }
 
     /// Persists an order ledger entry atomically.
@@ -226,11 +300,12 @@ impl DurableStore {
         }
     }
 
-    /// Atomically records `run_id` as started (`no_replace`: fails if `run_id` already exists).
+    /// Create the immutable run fence first, then persist the same identity under the order.
     pub(crate) fn record_run_started(
         &self,
         run_id: &str,
         order_id: &str,
+        runner_name: &str,
         slot: SlotId,
         started_at: DateTime<Utc>,
     ) -> Result<(), RunRecordError> {
@@ -238,6 +313,7 @@ impl DurableStore {
         let record = LedgerRecord::Started {
             order_id: order_id.to_owned(),
             run_id: run_id.to_owned(),
+            runner_name: runner_name.to_owned(),
             slot: u8::try_from(slot.index()).unwrap_or(0),
             started_at,
         };
@@ -248,7 +324,9 @@ impl DurableStore {
             .no_replace()
             .write(&path, &bytes)
         {
-            Ok(()) => Ok(()),
+            Ok(()) => self
+                .save_order(order_id, &record)
+                .map_err(RunRecordError::Io),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 Err(RunRecordError::AlreadyRecorded)
             }

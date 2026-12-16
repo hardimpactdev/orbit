@@ -186,8 +186,8 @@ fn is_arm64_macho_dylib(bytes: &[u8]) -> bool {
 }
 
 /// Proves execution runs on physical `mini` (never a VM, never another hostname) before touching
-/// the upstream archive or embedded signing script.
-fn verify_physical_mini(tools: ToolContext<'_>) -> Result<(), ActionError> {
+/// archives or signing tools.
+pub(super) fn verify_physical_mini(tools: ToolContext<'_>) -> Result<(), ActionError> {
     let hv = tools.run(
         SYSCTL_PATH,
         &["-n", "kern.hv_vmm_present"],
@@ -198,7 +198,7 @@ fn verify_physical_mini(tools: ToolContext<'_>) -> Result<(), ActionError> {
     if hv.stdout.trim() != "0" {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
-            "macos.app_sign refuses to execute Chromium signing inside a virtual machine",
+            "macos.app_sign refuses to execute inside a virtual machine",
         ));
     }
 

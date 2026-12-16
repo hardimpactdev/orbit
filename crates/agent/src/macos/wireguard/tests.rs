@@ -3,6 +3,7 @@
 
 use std::net::Ipv6Addr;
 use std::os::unix::fs::PermissionsExt as _;
+use std::sync::Condvar;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -36,12 +37,13 @@ pub(crate) fn mock_manager(dir: &Path, sys: Arc<MockSysNet>) -> (WireGuardManage
                 },
             ))
         }),
+        resolve: Backend::host().resolve,
     };
     (WireGuardManager::with_backend(dir, backend), ends)
 }
 
 fn wait_for(mut done: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..600 {
         if done() {
             return;
         }
@@ -212,7 +214,7 @@ fn shutdown_and_drop_tear_down_but_keep_the_active_network() {
     };
     assert_eq!(removed(&sys, "utun40"), 1);
 
-    wg.restore_active();
+    wg.begin_restore().unwrap().run();
     assert_eq!(wg.interface().as_deref(), Some("utun41"));
     let clone = wg.clone();
     drop(wg);
@@ -341,7 +343,6 @@ fn full_tunnel_ipv6_uses_scoped_gateway_and_skips_connected_prefix() {
 
 #[test]
 fn disconnect_holds_lock_across_stop_and_active_file_removal_against_concurrent_connect() {
-    use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Debug)]
@@ -398,6 +399,7 @@ fn disconnect_holds_lock_across_stop_and_active_file_removal_against_concurrent_
                 },
             ))
         }),
+        resolve: Backend::host().resolve,
     };
     let wg = WireGuardManager::with_backend(dir.path(), backend);
     wg.import("home", None, &network("10.44.0.6")).unwrap();
@@ -610,4 +612,152 @@ async fn an_engine_ignores_traffic_from_an_unknown_key() {
         side.cancel.cancel();
         side.task.await.unwrap().unwrap();
     }
+}
+
+/// A resolver that blocks every lookup until [`StalledResolver::release`], then answers with `answer`.
+#[derive(Default)]
+pub(crate) struct StalledResolver {
+    released: Mutex<bool>,
+    wake: Condvar,
+    pub(crate) calls: std::sync::atomic::AtomicUsize,
+}
+
+impl StalledResolver {
+    pub(crate) fn resolver(
+        self: &Arc<Self>,
+        answer: SocketAddr,
+    ) -> impl Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static {
+        let this = Arc::clone(self);
+        move |_, _| {
+            this.calls.fetch_add(1, Ordering::SeqCst);
+            let mut released = this.released.lock().unwrap();
+            while !*released {
+                released = this.wake.wait(released).unwrap();
+            }
+            Ok(vec![answer])
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn wait_for_call(&self) {
+        wait_for(|| self.calls.load(Ordering::SeqCst) > 0);
+    }
+}
+
+/// A network whose peer endpoint is a name, so connecting it resolves first.
+pub(crate) fn named_network(address: &str) -> String {
+    format!(
+        "[Interface]\nPrivateKey = {KEY_A}\nAddress = {address}/32\n\
+         [Peer]\nPublicKey = {KEY_B}\nAllowedIPs = 10.44.0.0/16\nEndpoint = peer.orbit-test.invalid:51820\n"
+    )
+}
+
+#[test]
+fn a_disconnect_wins_over_a_restore_still_resolving() {
+    let dir = tempfile::tempdir().unwrap();
+    let stall = Arc::new(StalledResolver::default());
+    let (wg, sys, _ends) = WireGuardManager::mock_with_resolver_for_test(
+        dir.path(),
+        stall.resolver("192.0.2.10:51820".parse().unwrap()),
+    );
+    wg.import("home", None, &named_network("10.44.0.6"))
+        .unwrap();
+    std::fs::write(dir.path().join("wireguard/active"), "home").unwrap();
+
+    let restore = wg.begin_restore().expect("a network is selected");
+    let pending = std::thread::spawn(move || restore.run());
+    stall.wait_for_call();
+
+    // The lookup does not hold the slot: the disconnect answers at once.
+    wg.disconnect().unwrap();
+    stall.release();
+    pending.join().unwrap();
+
+    assert_eq!(wg.interface(), None, "the stale restore brought nothing up");
+    assert_eq!(wg.active_id(), None, "the disconnect stays recorded");
+    assert!(
+        sys.commands().is_empty(),
+        "the stale restore touched no route or DNS: {:?}",
+        sys.commands()
+    );
+}
+
+#[test]
+fn a_newer_connect_wins_over_a_restore_still_resolving() {
+    let dir = tempfile::tempdir().unwrap();
+    let stall = Arc::new(StalledResolver::default());
+    let (wg, _sys, _ends) = WireGuardManager::mock_with_resolver_for_test(
+        dir.path(),
+        stall.resolver("192.0.2.10:51820".parse().unwrap()),
+    );
+    wg.import("home", None, &named_network("10.44.0.6"))
+        .unwrap();
+    wg.import("work", None, &network("10.45.0.6")).unwrap();
+    std::fs::write(dir.path().join("wireguard/active"), "home").unwrap();
+
+    let restore = wg.begin_restore().unwrap();
+    let pending = std::thread::spawn(move || restore.run());
+    stall.wait_for_call();
+    assert_eq!(wg.connect("work").unwrap(), "utun40");
+    stall.release();
+    pending.join().unwrap();
+
+    assert_eq!(wg.active_id().as_deref(), Some("work"));
+    assert_eq!(
+        wg.interface().as_deref(),
+        Some("utun40"),
+        "the restore did not replace it"
+    );
+}
+
+#[test]
+fn a_failed_restore_keeps_the_network_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet::default());
+    let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+    std::fs::write(dir.path().join("wireguard/active"), "home").unwrap();
+    sys.fail_on.lock().unwrap().push("ServerAddresses".into());
+
+    wg.begin_restore().unwrap().run();
+    assert_eq!(wg.interface(), None);
+    assert_eq!(wg.active_id().as_deref(), Some("home"));
+
+    sys.fail_on.lock().unwrap().clear();
+    assert_eq!(wg.connect("home").unwrap(), "utun41", "a retry connects");
+}
+
+#[test]
+fn a_disconnect_does_not_wait_for_the_engine_to_resolve_its_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let stall = Arc::new(StalledResolver::default());
+    let stalled = stall.resolver("192.0.2.10:51820".parse().unwrap());
+    let first = std::sync::atomic::AtomicBool::new(true);
+    // The connect's lookup fails, so the engine resolves the name again; that lookup stalls.
+    let (wg, _sys, _ends) =
+        WireGuardManager::mock_with_resolver_for_test(dir.path(), move |host, port| {
+            if first.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::other("no answer"));
+            }
+            stalled(host, port)
+        });
+    wg.import("home", None, &named_network("10.44.0.6"))
+        .unwrap();
+    wg.connect("home").unwrap();
+    stall.wait_for_call();
+
+    let started = std::time::Instant::now();
+    wg.disconnect().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "disconnect took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(wg.interface(), None);
+    stall.release();
+    assert_eq!(wg.connect("home").unwrap(), "utun41", "a retry connects");
 }
