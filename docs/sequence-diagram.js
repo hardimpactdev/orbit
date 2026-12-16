@@ -6145,6 +6145,24 @@ const DEFAULT_ARROWHEAD_RADIUS = 1.5;
 
 const ARROWHEAD_SQRT3 = Math.sqrt(3);
 
+// Keep in sync with tools/sequence-diagram/src/flowchart.css (all stroked shapes use stroke-linejoin: round).
+const SHAPE_STROKE_WIDTH = 1;
+const FLAT_SHAPE_STROKE_WIDTH = 1.25;
+const SUBGRAPH_STROKE_WIDTH = 1;
+const BRACE_STROKE_WIDTH = 1.5;
+const CIRCLE_HEAD_RADIUS = 4;
+const CIRCLE_HEAD_STROKE_WIDTH = 1.6;
+const CIRCLE_HEAD_OUTER_RADIUS = CIRCLE_HEAD_RADIUS + CIRCLE_HEAD_STROKE_WIDTH / 2;
+const CROSS_HEAD_HALF = 4.5;
+const CROSS_HEAD_STROKE_WIDTH = 1.8;
+
+
+
+
+
+
+
+
 function fmtArrow(n        )         {
   const rounded = Math.round(n * 10000) / 10000;
   return Object.is(rounded, -0) ? '0' : String(rounded);
@@ -6228,59 +6246,458 @@ function buildRoundedArrowheadPath(
   );
 }
 
-function renderEdgeHead(head          , tip       , from       , color        , arrowheadRadius        )         {
-  if (head === 'none') return '';
-  const dx = tip.x - from.x;
-  const dy = tip.y - from.y;
+function unitDirection(from       , to       )        {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
   const len = Math.hypot(dx, dy);
-  const ux = len > 1e-4 ? dx / len : 0;
-  const uy = len > 1e-4 ? dy / len : 1;
+  return len > 1e-4 ? { x: dx / len, y: dy / len } : { x: 0, y: 1 };
+}
+
+function nodeEdgeTarget(ln            )                 {
+  return {
+    box: { x: ln.x, y: ln.y, width: ln.width, height: ln.height },
+    shape: ln.decisionKind === 'card' ? 'rect' : ln.decisionKind === 'diamond' ? 'diamond' : ln.node.shape,
+    linesCount: ln.lines.length,
+  };
+}
+
+function subgraphEdgeTarget(ls                )                 {
+  return {
+    box: { x: ls.x, y: ls.y, width: ls.width, height: ls.height },
+    shape: 'subgraph',
+    collapsed: ls.collapsed,
+  };
+}
+
+/** Stroke width (in SVG user units) of the target border actually painted at `tip`. */
+function targetBorderStrokeWidth(
+  target                ,
+  tip       ,
+  nodeStyle                     = 'elevated'
+)         {
+  const shapeStroke = nodeStyle === 'flat' ? FLAT_SHAPE_STROKE_WIDTH : SHAPE_STROKE_WIDTH;
+  if (target.shape === 'subgraph') {
+    return target.collapsed ? shapeStroke : SUBGRAPH_STROKE_WIDTH;
+  }
+  if (target.shape === 'text') return 0;
+  const { x, y, width: w, height: h } = target.box;
+  const onLeft = Math.abs(tip.x - x) <= 0.5 && tip.y >= y - 0.5 && tip.y <= y + h + 0.5;
+  const onRight = Math.abs(tip.x - (x + w)) <= 0.5 && tip.y >= y - 0.5 && tip.y <= y + h + 0.5;
+  if (target.shape === 'brace') return onLeft ? BRACE_STROKE_WIDTH : 0;
+  if (target.shape === 'brace-r') return onRight ? BRACE_STROKE_WIDTH : 0;
+  if (target.shape === 'braces') return onLeft || onRight ? BRACE_STROKE_WIDTH : 0;
+  if (target.shape === 'datastore' && onRight && tip.y > y + shapeStroke / 2 && tip.y < y + h - shapeStroke / 2) {
+    return 0;
+  }
+  return shapeStroke;
+}
+
+function shapeBoundaryPolygon(box         , shape           )                 {
+  const { x, y, width: w, height: h } = box;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const sk = Math.min(15, w * 0.16);
+  switch (shape) {
+    case 'diamond':
+      return [
+        { x: cx, y },
+        { x: x + w, y: cy },
+        { x: cx, y: y + h },
+        { x, y: cy },
+      ];
+    case 'tri':
+      return [
+        { x: cx, y },
+        { x: x + w, y: y + h },
+        { x, y: y + h },
+      ];
+    case 'flip-tri':
+      return [
+        { x, y },
+        { x: x + w, y },
+        { x: cx, y: y + h },
+      ];
+    case 'hexagon': {
+      const cut = Math.min(16, h * 0.36);
+      return [
+        { x: x + cut, y },
+        { x: x + w - cut, y },
+        { x: x + w, y: cy },
+        { x: x + w - cut, y: y + h },
+        { x: x + cut, y: y + h },
+        { x, y: cy },
+      ];
+    }
+    case 'parallelogram':
+      return [
+        { x: x + sk, y },
+        { x: x + w, y },
+        { x: x + w - sk, y: y + h },
+        { x, y: y + h },
+      ];
+    case 'parallelogram-alt':
+      return [
+        { x, y },
+        { x: x + w - sk, y },
+        { x: x + w, y: y + h },
+        { x: x + sk, y: y + h },
+      ];
+    case 'trapezoid':
+      return [
+        { x: x + sk, y },
+        { x: x + w - sk, y },
+        { x: x + w, y: y + h },
+        { x, y: y + h },
+      ];
+    case 'trapezoid-alt':
+      return [
+        { x, y },
+        { x: x + w, y },
+        { x: x + w - sk, y: y + h },
+        { x: x + sk, y: y + h },
+      ];
+    case 'asymmetric': {
+      const notch = Math.min(14, w * 0.16);
+      return [
+        { x, y },
+        { x: x + w, y },
+        { x: x + w, y: y + h },
+        { x, y: y + h },
+        { x: x + notch, y: cy },
+      ];
+    }
+    default:
+      return null;
+  }
+}
+
+function distToPolygon(p       , poly         )         {
+  let best = Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i] ;
+    const b = poly[(i + 1) % poly.length] ;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const l2 = dx * dx + dy * dy;
+    const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0;
+    const d = Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function raySlabInterval(o        , d        , lo        , hi        )                          {
+  if (Math.abs(d) < 1e-12) {
+    return o >= lo && o <= hi ? [-Infinity, Infinity] : null;
+  }
+  const t1 = (lo - o) / d;
+  const t2 = (hi - o) / d;
+  return t1 <= t2 ? [t1, t2] : [t2, t1];
+}
+
+function rayDiskInterval(origin       , v       , center       , r        )                          {
+  const ox = origin.x - center.x;
+  const oy = origin.y - center.y;
+  const b = ox * v.x + oy * v.y;
+  const disc = b * b - (ox * ox + oy * oy - r * r);
+  if (disc < 0) return null;
+  const s = Math.sqrt(disc);
+  return [-b - s, -b + s];
+}
+
+function rayPolygonStrokeExit(origin       , v       , poly         , half        )         {
+  // Stroked shapes use stroke-linejoin: round, so the painted border is the union of
+  // radius-`half` capsules along each edge (a circular arc of radius `half` at every vertex).
+  const intervals                     = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i] ;
+    const b = poly[(i + 1) % poly.length] ;
+    const disk = rayDiskInterval(origin, v, a, half);
+    if (disk && disk[1] >= 0) intervals.push(disk);
+    const ex = b.x - a.x;
+    const ey = b.y - a.y;
+    const len = Math.hypot(ex, ey);
+    if (len < 1e-9) continue;
+    const tx = ex / len;
+    const ty = ey / len;
+    const nx = -ty;
+    const ny = tx;
+    const ox = origin.x - a.x;
+    const oy = origin.y - a.y;
+    const sInt = raySlabInterval(ox * tx + oy * ty, v.x * tx + v.y * ty, 0, len);
+    if (!sInt) continue;
+    const nInt = raySlabInterval(ox * nx + oy * ny, v.x * nx + v.y * ny, -half, half);
+    if (!nInt) continue;
+    const lo = Math.max(sInt[0], nInt[0]);
+    const hi = Math.min(sInt[1], nInt[1]);
+    if (lo <= hi && hi >= 0) intervals.push([lo, hi]);
+  }
+  intervals.sort((p, q) => p[0] - q[0]);
+  let exit = 0;
+  for (const [lo, hi] of intervals) {
+    if (lo <= exit + 1e-6) {
+      if (hi > exit) exit = hi;
+    } else {
+      break;
+    }
+  }
+  return Math.min(exit, half * 16);
+}
+
+function rayCircleStrokeExit(origin       , v       , cx        , cy        , r        , half        )         {
+  const ox = origin.x - cx;
+  const oy = origin.y - cy;
+  const b = ox * v.x + oy * v.y;
+  const c0 = ox * ox + oy * oy;
+  if (b >= -1e-6) {
+    const outer = r + half;
+    return Math.min(half * 16, Math.max(0, -b + Math.sqrt(Math.max(0, b * b - (c0 - outer * outer)))));
+  }
+  const inner = Math.max(0, r - half);
+  const disc = b * b - (c0 - inner * inner);
+  return disc >= 0 ? Math.min(half * 16, Math.max(0, -b - Math.sqrt(disc))) : 0;
+}
+
+function distToEllipse(px        , py        , rx        , ry        )         {
+  const ax = Math.abs(px);
+  const ay = Math.abs(py);
+  if (rx <= 1e-6 || ry <= 1e-6) return Math.hypot(Math.max(0, ax - rx), Math.max(0, ay - ry));
+  let tx = Math.SQRT1_2;
+  let ty = Math.SQRT1_2;
+  for (let i = 0; i < 8; i++) {
+    const x = rx * tx;
+    const y = ry * ty;
+    const ex = ((rx * rx - ry * ry) * tx * tx * tx) / rx;
+    const ey = ((ry * ry - rx * rx) * ty * ty * ty) / ry;
+    const qx = ax - ex;
+    const qy = ay - ey;
+    const r = Math.hypot(y - ey, x - ex);
+    const q = Math.hypot(qy, qx);
+    if (q <= 1e-12) break;
+    tx = Math.max(0, Math.min(1, ((qx * r) / q + ex) / rx));
+    ty = Math.max(0, Math.min(1, ((qy * r) / q + ey) / ry));
+    const t = Math.hypot(tx, ty);
+    if (t <= 1e-12) break;
+    tx /= t;
+    ty /= t;
+  }
+  return Math.hypot(ax - rx * tx, ay - ry * ty);
+}
+
+function rayEllipseStrokeExit(origin       , v       , cx        , cy        , rx        , ry        , half        )         {
+  const ox = origin.x - cx;
+  const oy = origin.y - cy;
+  const maxT = half * 16;
+  let hi = half;
+  while (hi < maxT && distToEllipse(ox + hi * v.x, oy + hi * v.y, rx, ry) < half) {
+    hi = Math.min(maxT, hi * 2);
+  }
+  if (distToEllipse(ox + hi * v.x, oy + hi * v.y, rx, ry) < half) return hi;
+  let lo = 0;
+  for (let i = 0; i < 24; i++) {
+    const mid = (lo + hi) / 2;
+    if (distToEllipse(ox + mid * v.x, oy + mid * v.y, rx, ry) < half) lo = mid;
+    else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
+/**
+ * Distance to pull an edge head back from its geometric boundary point `tip` (along `-dir`,
+ * opposite the arrow direction pointing into `target`) so it lands on the outer painted edge
+ * of `target`'s border stroke.
+ */
+function edgeTargetOutwardOffset(
+  target                ,
+  tip       ,
+  dir       ,
+  nodeStyle                     = 'elevated'
+)         {
+  const half = targetBorderStrokeWidth(target, tip, nodeStyle) / 2;
+  if (half <= 0) return 0;
+  const len = Math.hypot(dir.x, dir.y);
+  const ux = len > 1e-6 ? dir.x / len : 0;
+  const uy = len > 1e-6 ? dir.y / len : 1;
+  const v = { x: -ux, y: -uy };
+  const { box, shape } = target;
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+
+  if (shape === 'circle' || shape === 'double-circle') {
+    const r = box.width / 2;
+    if (Math.abs(Math.hypot(tip.x - cx, tip.y - cy) - r) <= 0.5) {
+      return rayCircleStrokeExit(tip, v, cx, cy, r, half);
+    }
+  } else if (shape === 'f-circ' || shape === 'sm-circ' || shape === 'fr-circ' || shape === 'cross-circ') {
+    const r = shape === 'f-circ' || shape === 'sm-circ' ? 13 : 14;
+    const symCy = (target.linesCount ?? 0) === 0 ? cy : box.y + 8 + 15;
+    if (Math.abs(Math.hypot(tip.x - cx, tip.y - symCy) - r) <= 0.5) {
+      return rayCircleStrokeExit(tip, v, cx, symCy, r, half);
+    }
+    if (Math.abs(box.width - box.height) < 1) {
+      const br = box.width / 2;
+      if (Math.abs(Math.hypot(tip.x - cx, tip.y - cy) - br) <= 0.5) {
+        return rayCircleStrokeExit(tip, v, cx, cy, br, half);
+      }
+    }
+  } else if (shape === 'ellipse') {
+    const rx = box.width / 2;
+    const ry = box.height / 2;
+    if (rx > 1e-4 && ry > 1e-4 && Math.abs(Math.hypot((tip.x - cx) / rx, (tip.y - cy) / ry) - 1) <= 0.05) {
+      return rayEllipseStrokeExit(tip, v, cx, cy, rx, ry, half);
+    }
+  } else if (shape !== 'subgraph') {
+    const poly = shapeBoundaryPolygon(box, shape);
+    if (poly && distToPolygon(tip, poly) <= 0.5) {
+      return rayPolygonStrokeExit(tip, v, poly, half);
+    }
+  }
+
+  const rectPoly          = [
+    { x: box.x, y: box.y },
+    { x: box.x + box.width, y: box.y },
+    { x: box.x + box.width, y: box.y + box.height },
+    { x: box.x, y: box.y + box.height },
+  ];
+  if (distToPolygon(tip, rectPoly) <= 0.5) {
+    return rayPolygonStrokeExit(tip, v, rectPoly, half);
+  }
+  return half;
+}
+
+function crossHeadBack(ux        , uy        )         {
+  return CROSS_HEAD_HALF * (Math.abs(ux) + Math.abs(uy)) + CROSS_HEAD_STROKE_WIDTH / 2;
+}
+
+/** Pull-back from the head's placed outer tip to where the edge stroke should terminate. */
+function edgeHeadTrim(head          , dir       , arrowheadRadius        )         {
+  if (head === 'arrow') return arrowheadTrim(DEFAULT_ARROWHEAD_SIDE, arrowheadRadius);
+  if (head === 'circle') return 8;
+  if (head === 'cross') {
+    const len = Math.hypot(dir.x, dir.y);
+    const ux = len > 1e-4 ? dir.x / len : 0;
+    const uy = len > 1e-4 ? dir.y / len : 1;
+    return crossHeadBack(ux, uy);
+  }
+  return 0;
+}
+
+function trimEdgePoints(points         , startTrim        , endTrim        )          {
+  const drawPts = points.map((p) => ({ ...p }));
+  while (drawPts.length > 2 && Math.hypot(drawPts[1] .x - drawPts[0] .x, drawPts[1] .y - drawPts[0] .y) <= 1e-4) {
+    drawPts.shift();
+  }
+  while (
+    drawPts.length > 2 &&
+    Math.hypot(
+      drawPts[drawPts.length - 1] .x - drawPts[drawPts.length - 2] .x,
+      drawPts[drawPts.length - 1] .y - drawPts[drawPts.length - 2] .y
+    ) <= 1e-4
+  ) {
+    drawPts.pop();
+  }
+  if (drawPts.length < 2) return drawPts;
+  if (drawPts.length === 2 && startTrim > 0 && endTrim > 0) {
+    const p0 = drawPts[0] ;
+    const p1 = drawPts[1] ;
+    const dx = p1.x - p0.x;
+    const dy = p1.y - p0.y;
+    const len = Math.hypot(dx, dy);
+    if (len <= 1e-4) return drawPts;
+    if (startTrim + endTrim >= len) {
+      const t = startTrim / (startTrim + endTrim);
+      const mid = { x: p0.x + dx * t, y: p0.y + dy * t };
+      drawPts[0] = mid;
+      drawPts[1] = { ...mid };
+      return drawPts;
+    }
+    drawPts[0] = { x: p0.x + (dx / len) * startTrim, y: p0.y + (dy / len) * startTrim };
+    drawPts[1] = { x: p1.x - (dx / len) * endTrim, y: p1.y - (dy / len) * endTrim };
+    return drawPts;
+  }
+  if (startTrim > 0) {
+    drawPts[0] = trimEndpoint(drawPts[1] , drawPts[0] , startTrim);
+  }
+  if (endTrim > 0) {
+    const lastIdx = drawPts.length - 1;
+    drawPts[lastIdx] = trimEndpoint(drawPts[lastIdx - 1] , drawPts[lastIdx] , endTrim);
+  }
+  return drawPts;
+}
+
+function renderEdgeHead(
+  head          ,
+  tip       ,
+  from       ,
+  color        ,
+  arrowheadRadius        ,
+  end
+)         {
+  if (head === 'none') return '';
+  const { x: ux, y: uy } = unitDirection(from, tip);
+  const endAttr = end ? ` data-end="${end}"` : '';
 
   if (head === 'arrow') {
     const d = buildRoundedArrowheadPath(tip, { x: ux, y: uy }, DEFAULT_ARROWHEAD_SIDE, arrowheadRadius);
-    return `<path class="fc-head-arrow" d="${d}" style="fill:${color}"/>`;
+    return `<path class="fc-head-arrow"${endAttr} d="${d}" style="fill:${color}"/>`;
   }
 
   if (head === 'circle') {
-    const cx = tip.x - ux * 4.5;
-    const cy = tip.y - uy * 4.5;
-    return `<circle class="fc-head-circle" cx="${fmt(cx)}" cy="${fmt(cy)}" r="4" style="stroke:${color}"/>`;
+    const cx = tip.x - ux * CIRCLE_HEAD_OUTER_RADIUS;
+    const cy = tip.y - uy * CIRCLE_HEAD_OUTER_RADIUS;
+    return `<circle class="fc-head-circle"${endAttr} cx="${fmtArrow(cx)}" cy="${fmtArrow(cy)}" r="${CIRCLE_HEAD_RADIUS}" style="stroke:${color}"/>`;
   }
 
-  // cross (9x9 matching sequence diagram's failed arrow)
-  const cx = tip.x - ux * 6.5;
-  const cy = tip.y - uy * 6.5;
-  const r = 4.5;
-  return `<path class="fc-head-cross" d="M${fmt(cx - r)},${fmt(cy - r)} L${fmt(cx + r)},${fmt(cy + r)} M${fmt(cx + r)},${fmt(cy - r)} L${fmt(cx - r)},${fmt(cy + r)}" style="stroke:${color}"/>`;
+  // cross (9x9 matching sequence diagram's failed arrow, with round caps flush against `tip`)
+  const back = crossHeadBack(ux, uy);
+  const cx = tip.x - ux * back;
+  const cy = tip.y - uy * back;
+  const r = CROSS_HEAD_HALF;
+  return `<path class="fc-head-cross"${endAttr} d="M${fmtArrow(cx - r)},${fmtArrow(cy - r)} L${fmtArrow(cx + r)},${fmtArrow(cy + r)} M${fmtArrow(cx + r)},${fmtArrow(cy - r)} L${fmtArrow(cx - r)},${fmtArrow(cy + r)}" style="stroke:${color}"/>`;
 }
 
 function renderEdge(
   re            ,
   edgeStyle                  ,
   canvasMode             ,
+  nodeStyle                    ,
   outcomeLabelStyle                   ,
-  arrowheadRadius
-)                                        {
+  arrowheadRadius        ,
+  startTarget                            ,
+  endTarget
+)                                                          {
   const { edge, points, tone } = re;
   if (edge.lineStyle === 'invisible' || points.length < 2) {
-    return { pathSvg: '', labelSvg: '' };
+    return { pathSvg: '', headsSvg: '', labelSvg: '' };
   }
 
   const strokeColor = tone ? toneVar(tone) : 'var(--muted)';
-  const arrowTrim = arrowheadTrim(DEFAULT_ARROWHEAD_SIDE, arrowheadRadius);
-  const headTrim = (h          )         => (h === 'arrow' ? arrowTrim : h === 'circle' ? 8 : h === 'cross' ? 6 : 0);
+  const headParts           = [];
 
-  const drawPts = points.map((p) => ({ ...p }));
-  const startTrim = headTrim(edge.startHead);
-  const endTrim = headTrim(edge.endHead);
-  if (startTrim > 0 && drawPts.length >= 2) {
-    drawPts[0] = trimEndpoint(drawPts[1] , drawPts[0] , startTrim);
-  }
-  if (endTrim > 0 && drawPts.length >= 2) {
-    const lastIdx = drawPts.length - 1;
-    drawPts[lastIdx] = trimEndpoint(drawPts[lastIdx - 1] , drawPts[lastIdx] , endTrim);
+  let startTrim = 0;
+  if (edge.startHead !== 'none') {
+    const rawTip = points[0] ;
+    const from = arrowOriginPoint(points, 0, 1);
+    const dir = unitDirection(from, rawTip);
+    const offset = startTarget ? edgeTargetOutwardOffset(startTarget, rawTip, dir, nodeStyle) : 0;
+    const tip = { x: rawTip.x - dir.x * offset, y: rawTip.y - dir.y * offset };
+    startTrim = offset + edgeHeadTrim(edge.startHead, dir, arrowheadRadius);
+    headParts.push(renderEdgeHead(edge.startHead, tip, { x: tip.x - dir.x, y: tip.y - dir.y }, strokeColor, arrowheadRadius, 'start'));
   }
 
+  let endTrim = 0;
+  if (edge.endHead !== 'none') {
+    const lastIdx = points.length - 1;
+    const rawTip = points[lastIdx] ;
+    const from = arrowOriginPoint(points, lastIdx, -1);
+    const dir = unitDirection(from, rawTip);
+    const offset = endTarget ? edgeTargetOutwardOffset(endTarget, rawTip, dir, nodeStyle) : 0;
+    const tip = { x: rawTip.x - dir.x * offset, y: rawTip.y - dir.y * offset };
+    endTrim = offset + edgeHeadTrim(edge.endHead, dir, arrowheadRadius);
+    headParts.push(renderEdgeHead(edge.endHead, tip, { x: tip.x - dir.x, y: tip.y - dir.y }, strokeColor, arrowheadRadius, 'end'));
+  }
+
+  const drawPts = trimEdgePoints(points, startTrim, endTrim);
   const effectiveRouting                   = re.routing ?? edgeStyle;
   const d = effectiveRouting === 'curved' ? buildCurvedPath(drawPts) : buildOrthogonalPath(drawPts);
   const cls =
@@ -6289,21 +6706,10 @@ function renderEdge(
     (edge.lineStyle === 'thick' ? ' fc-thick' : '');
   const idAttr = edge.id ? ` data-edge-id="${escAttr(edge.id)}"` : '';
 
-  const pathParts           = [
-    `<g class="fc-edge-group" data-edge="${edge.index}"${idAttr} data-routing="${effectiveRouting}">`,
-    `<path class="${cls}" d="${d}" style="stroke:${strokeColor}"/>`,
-  ];
-
-  if (edge.startHead !== 'none') {
-    pathParts.push(renderEdgeHead(edge.startHead, points[0] , arrowOriginPoint(points, 0, 1), strokeColor, arrowheadRadius));
-  }
-  if (edge.endHead !== 'none') {
-    const lastIdx = points.length - 1;
-    pathParts.push(
-      renderEdgeHead(edge.endHead, points[lastIdx] , arrowOriginPoint(points, lastIdx, -1), strokeColor, arrowheadRadius)
-    );
-  }
-  pathParts.push('</g>');
+  const pathSvg =
+    `<g class="fc-edge-group" data-edge="${edge.index}"${idAttr} data-routing="${effectiveRouting}">` +
+    `<path class="${cls}" d="${d}" style="stroke:${strokeColor}"/></g>`;
+  const headsSvg = headParts.length > 0 ? `<g class="fc-head-group" data-edge="${edge.index}"${idAttr}>${headParts.join('')}</g>` : '';
 
   let labelSvg = '';
   if (re.label) {
@@ -6357,7 +6763,7 @@ function renderEdge(
     labelSvg = lParts.join('');
   }
 
-  return { pathSvg: pathParts.join(''), labelSvg };
+  return { pathSvg, headsSvg, labelSvg };
 }
 
 function renderFlowchartSvg(
@@ -6400,16 +6806,32 @@ function renderFlowchartSvg(
     out.push(`<g class="fc-title-group">${titleParts.join('')}</g>`);
   }
 
+  const nodeTargets = new Map                        (laid.nodes.map((ln) => [ln.node.id, nodeEdgeTarget(ln)]));
+  const sgTargets = new Map                        (laid.subgraphs.map((ls) => [ls.subgraph.id, subgraphEdgeTarget(ls)]));
+
   // Layer 1: Open subgraph frames
   for (const ls of laid.subgraphs) {
     if (!ls.collapsed) out.push(renderSubgraph(ls));
   }
 
-  // Layer 2: Edge paths & arrowheads (below nodes so arrowheads kiss node borders cleanly)
+  // Layer 2: Edge paths (heads are emitted after nodes so nothing paints over them)
+  const edgeHeads           = [];
   const edgeLabels           = [];
   for (const re of laid.edges) {
-    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode, outcomeLabelStyle, arrowheadRadius);
+    const startTarget = re.edge.fromIsSubgraph ? sgTargets.get(re.edge.from) : nodeTargets.get(re.edge.from);
+    const endTarget = re.edge.toIsSubgraph ? sgTargets.get(re.edge.to) : nodeTargets.get(re.edge.to);
+    const { pathSvg, headsSvg, labelSvg } = renderEdge(
+      re,
+      edgeStyle,
+      canvasMode,
+      nodeStyle,
+      outcomeLabelStyle,
+      arrowheadRadius,
+      startTarget,
+      endTarget
+    );
     if (pathSvg) out.push(pathSvg);
+    if (headsSvg) edgeHeads.push(headsSvg);
     if (labelSvg) edgeLabels.push(labelSvg);
   }
 
@@ -6423,7 +6845,12 @@ function renderFlowchartSvg(
     );
   }
 
-  // Layer 4: Edge label pills on top of edges
+  // Layer 4: Edge heads above nodes, collapsed subgraphs, and frames
+  for (const head of edgeHeads) {
+    out.push(head);
+  }
+
+  // Layer 5: Edge label pills on top of edges
   for (const lbl of edgeLabels) {
     out.push(lbl);
   }

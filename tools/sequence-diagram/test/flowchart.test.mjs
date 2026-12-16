@@ -15,7 +15,9 @@ import {
   DEFAULT_ARROWHEAD_RADIUS,
   DEFAULT_ARROWHEAD_SIDE,
   buildRoundedArrowheadPath,
+  edgeTargetOutwardOffset,
   renderFlowchartSvg,
+  targetBorderStrokeWidth,
 } from '../src/flowchart-renderer.ts';
 import { assertRenderedArrowheads, parseRoundedArrowhead } from './arrowhead-check.mjs';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
@@ -1541,19 +1543,69 @@ test('buildRoundedArrowheadPath builds an exact equilateral triangle with equal 
   }
 });
 
-test('flowchart arrowheads meet target borders without overlap across all directions, two-headed edges, and self-loops', () => {
+test('flowchart heads touch outer border stroke within 0.1 and render above nodes across Nick chart and all gallery samples', () => {
+  const allSamples = [
+    ...SAMPLES,
+    ...NAMED_SHAPES_SAMPLES,
+    ...ICONS_IMAGES_ANIMATION_SAMPLES,
+  ].filter((s) => !s.expectError);
+
+  const sampleSources = allSamples.flatMap((s) =>
+    s.multiDirection
+      ? s.multiDirection.map((m, i) => ({ id: `${s.id}[${i}]`, source: m.source, fixedDir: true }))
+      : [{ id: s.id, source: s.source, fixedDir: false }]
+  );
+
   for (const dir of ALL_DIRECTIONS) {
     const src = NICKS_CHART.replace(/^flowchart\s+\S+/m, `flowchart ${dir}`);
-    const laid = layoutFlowchart(parseFlowchart(src));
-    for (const radius of [1, 1.5, 2]) {
-      const rendered = renderFlowchartSvg(src, { arrowheadRadius: radius });
-      assert.equal(rendered.width, laid.width);
-      assert.equal(rendered.height, laid.height);
-      assertRenderedArrowheads(rendered.svg, laid, radius, `NICKS_CHART (${dir}, r=${radius})`);
+    for (const decisionStyle of ['card', 'diamond']) {
+      const laid = layoutFlowchart(parseFlowchart(src), { decisionStyle });
+      for (const edgeStyle of ['orthogonal', 'curved']) {
+        for (const nodeStyle of ['elevated', 'flat']) {
+          for (const radius of [1, 1.5, 2]) {
+            const rendered = renderFlowchartSvg(src, { decisionStyle, edgeStyle, nodeStyle, arrowheadRadius: radius });
+            assert.equal(rendered.width, laid.width);
+            assert.equal(rendered.height, laid.height);
+            assertRenderedArrowheads(
+              rendered.svg,
+              laid,
+              radius,
+              `NICKS_CHART (${dir}, ${decisionStyle}, ${edgeStyle}, ${nodeStyle}, r=${radius})`,
+              undefined,
+              nodeStyle
+            );
+          }
+        }
+      }
     }
   }
 
-  // Two-headed, self-loop, curved, thick, dotted, and non-arrow heads (--o, --x, ---).
+  for (const sample of sampleSources) {
+    const dirs = sample.fixedDir ? [null] : ALL_DIRECTIONS;
+    for (const dir of dirs) {
+      const src = dir ? sample.source.replace(/^(\s*(?:flowchart|graph)\s+)\S+/m, `$1${dir}`) : sample.source;
+      for (const decisionStyle of ['card', 'diamond']) {
+        const laid = layoutFlowchart(parseFlowchart(src), { decisionStyle });
+        for (const edgeStyle of ['orthogonal', 'curved']) {
+          for (const nodeStyle of ['elevated', 'flat']) {
+            const rendered = renderFlowchartSvg(src, { decisionStyle, edgeStyle, nodeStyle });
+            assert.equal(rendered.width, laid.width);
+            assert.equal(rendered.height, laid.height);
+            assertRenderedArrowheads(
+              rendered.svg,
+              laid,
+              DEFAULT_ARROWHEAD_RADIUS,
+              `${sample.id} (${dir ?? 'fixed'}, ${decisionStyle}, ${edgeStyle}, ${nodeStyle})`,
+              undefined,
+              nodeStyle
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Two-headed (arrow, circle, cross), self-loop, curved, thick, dotted, and open edges.
   const mixed = [
     'flowchart LR',
     '  A[Alpha] <--> B[Beta]',
@@ -1562,15 +1614,114 @@ test('flowchart arrowheads meet target borders without overlap across all direct
     '  B -.-> D[Dotted]',
     '  A --o E[Circle]',
     '  A --x F[Cross]',
+    '  A o--o H[TwoCirc]',
+    '  A x--x I[TwoCross]',
     '  A --- G[Open]',
   ].join('\n');
-  const laidMixed = layoutFlowchart(parseFlowchart(mixed));
-  for (const edgeStyle of ['orthogonal', 'curved']) {
-    for (const radius of [1, 1.5, 2]) {
-      const { svg } = renderFlowchartSvg(mixed, { edgeStyle, arrowheadRadius: radius });
-      assertRenderedArrowheads(svg, laidMixed, radius, `mixed (${edgeStyle}, r=${radius})`);
-      assert.ok(svg.includes('<circle class="fc-head-circle"'), 'circle head kept');
-      assert.ok(svg.includes('<path class="fc-head-cross"'), 'cross head kept');
+  for (const dir of ALL_DIRECTIONS) {
+    const src = mixed.replace('flowchart LR', `flowchart ${dir}`);
+    const laidMixed = layoutFlowchart(parseFlowchart(src));
+    for (const edgeStyle of ['orthogonal', 'curved']) {
+      for (const nodeStyle of ['elevated', 'flat']) {
+        for (const radius of [1, 1.5, 2]) {
+          const { svg } = renderFlowchartSvg(src, { edgeStyle, nodeStyle, arrowheadRadius: radius });
+          assertRenderedArrowheads(svg, laidMixed, radius, `mixed (${dir}, ${edgeStyle}, ${nodeStyle}, r=${radius})`, undefined, nodeStyle);
+          assert.ok(svg.includes('<circle class="fc-head-circle"'), 'circle head kept');
+          assert.ok(svg.includes('<path class="fc-head-cross"'), 'cross head kept');
+        }
+      }
     }
   }
+});
+
+test('flowchart outward offset covers every target kind, diamond vertices, diagonal circle entry, and matches CSS', () => {
+  const css = readFileSync(new URL('../src/flowchart.css', import.meta.url), 'utf8');
+  assert.match(css, /\.flow \.fc-shape\s*\{[^}]*stroke-width:\s*1\s*;[^}]*stroke-linejoin:\s*round\s*;/s);
+  assert.match(css, /\.flow \.fc-svg\.fc-flat \.fc-shape\s*\{[^}]*stroke-width:\s*1\.25\s*;/s);
+  assert.match(css, /\.flow \.fc-sg\s*\{[^}]*stroke-width:\s*1\s*;/s);
+  assert.match(css, /\.flow \.fc-brace\s*\{[^}]*stroke-width:\s*1\.5\s*;/s);
+  assert.match(css, /\.flow \.fc-head-circle\s*\{[^}]*stroke-width:\s*1\.6\s*;/s);
+  assert.match(css, /\.flow \.fc-head-cross\s*\{[^}]*stroke-width:\s*1\.8\s*;\s*stroke-linecap:\s*round\s*;/s);
+
+  // Neutral, toned, decision card, diamond, circles, fork/join, named shapes, collapsed & open subgraphs.
+  const kinds = [
+    'flowchart TD',
+    '  classDef hi fill:#e0f2fe,stroke:#0284c7',
+    '  N[Neutral] --> T[Toned]:::hi',
+    '  T --> DC{Decision?}',
+    '  DC -->|yes| C((Circle))',
+    '  DC -->|no| ST@{ shape: f-circ, label: "" }',
+    '  T --> EN@{ shape: fr-circ, label: "" }',
+    '  T --> FK@{ shape: fork, label: "" }',
+    '  C --> HX{{Hex}}',
+    '  C --> EL(-Ellipse-)',
+    '  C --> CY[(Cyl)]',
+    '  C --> TR@{ shape: tri, label: "Tri" }',
+    '  C --> AS@{ shape: asymmetric, label: "Flag" }',
+    '  C --> DS@{ shape: datastore, label: "Store" }',
+    '  DS <--> N',
+    '  C --> BR@{ shape: braces, label: "Note" }',
+    '  C --> TX@{ shape: text, label: "Plain" }',
+    '  N <--> sgOpen',
+    '  subgraph sgOpen ["Open Frame"]',
+    '    O1[Inside]',
+    '  end',
+    '  N <--> sgCol',
+    '  subgraph sgCol ["Collapsed Frame"]',
+    '    K1[Hidden]',
+    '  end',
+    '  sgCol@{ view: collapsed }',
+  ].join('\n');
+  for (const decisionStyle of ['card', 'diamond']) {
+    for (const dir of ALL_DIRECTIONS) {
+      const src = kinds.replace('flowchart TD', `flowchart ${dir}`);
+      const laid = layoutFlowchart(parseFlowchart(src), { decisionStyle });
+      for (const nodeStyle of ['elevated', 'flat']) {
+        const { svg } = renderFlowchartSvg(src, { decisionStyle, nodeStyle });
+        assertRenderedArrowheads(svg, laid, DEFAULT_ARROWHEAD_RADIUS, `kinds (${dir}, ${decisionStyle}, ${nodeStyle})`, undefined, nodeStyle);
+      }
+    }
+  }
+
+  // Open subgraph stays 1px in flat mode; collapsed subgraph scales to 1.25px in flat mode.
+  const openSg = { box: { x: 0, y: 0, width: 100, height: 80 }, shape: 'subgraph', collapsed: false };
+  const colSg = { box: { x: 0, y: 0, width: 100, height: 48 }, shape: 'subgraph', collapsed: true };
+  assert.equal(targetBorderStrokeWidth(openSg, { x: 0, y: 40 }, 'flat'), 1);
+  assert.equal(targetBorderStrokeWidth(colSg, { x: 0, y: 24 }, 'elevated'), 1);
+  assert.equal(targetBorderStrokeWidth(colSg, { x: 0, y: 24 }, 'flat'), 1.25);
+
+  // Diamond vertex (stroke-linejoin: round -> circular join of radius halfStroke) vs sloped edge (halfStroke / cos(45°)).
+  const diamond = { box: { x: 0, y: 0, width: 34, height: 34 }, shape: 'diamond', linesCount: 0 };
+  assert.ok(Math.abs(edgeTargetOutwardOffset(diamond, { x: 17, y: 0 }, { x: 0, y: 1 }, 'elevated') - 0.5) < 1e-6);
+  assert.ok(Math.abs(edgeTargetOutwardOffset(diamond, { x: 17, y: 0 }, { x: 0, y: 1 }, 'flat') - 0.625) < 1e-6);
+  assert.ok(Math.abs(edgeTargetOutwardOffset(diamond, { x: 7, y: 10 }, { x: 0, y: 1 }, 'elevated') - 0.5 * Math.SQRT2) < 1e-6);
+  assert.ok(Math.abs(edgeTargetOutwardOffset(diamond, { x: 7, y: 10 }, { x: 0, y: 1 }, 'flat') - 0.625 * Math.SQRT2) < 1e-6);
+  // Near-vertex point transitions smoothly onto the round join arc centered at (17, 0).
+  const nearOff = edgeTargetOutwardOffset(diamond, { x: 16.9, y: 0.1 }, { x: 0, y: 1 }, 'elevated');
+  assert.ok(Math.abs(Math.hypot(16.9 - 17, 0.1 - nearOff - 0) - 0.5) < 1e-6);
+
+  // Diagonal entry into a circle (30° off normal and 45° arrow direction).
+  const circle = { box: { x: 0, y: 0, width: 28, height: 28 }, shape: 'fr-circ', linesCount: 0 };
+  const cTip = { x: 14 - 7, y: 14 - Math.sqrt(14 * 14 - 49) };
+  for (const [dir, nodeStyle, expectedR] of [
+    [{ x: 0, y: 1 }, 'elevated', 14.5],
+    [{ x: 0, y: 1 }, 'flat', 14.625],
+    [{ x: 1, y: 1 }, 'elevated', 14.5],
+    [{ x: -0.5, y: 1 }, 'elevated', 14.5],
+  ]) {
+    const off = edgeTargetOutwardOffset(circle, cTip, dir, nodeStyle);
+    const len = Math.hypot(dir.x, dir.y);
+    const placed = { x: cTip.x - (dir.x / len) * off, y: cTip.y - (dir.y / len) * off };
+    assert.ok(Math.abs(Math.hypot(placed.x - 14, placed.y - 14) - expectedR) < 1e-6, `circle ${nodeStyle} diag r mismatch`);
+  }
+
+  // Two-headed diagonal entry into a large circle + open datastore right side + brace/text.
+  const ds = { box: { x: 10, y: 20, width: 100, height: 40 }, shape: 'datastore', linesCount: 1 };
+  assert.equal(targetBorderStrokeWidth(ds, { x: 10, y: 40 }, 'elevated'), 1);
+  assert.equal(targetBorderStrokeWidth(ds, { x: 110, y: 40 }, 'elevated'), 0);
+  const br = { box: { x: 10, y: 20, width: 100, height: 40 }, shape: 'brace', linesCount: 1 };
+  assert.equal(targetBorderStrokeWidth(br, { x: 10, y: 40 }, 'elevated'), 1.5);
+  assert.equal(targetBorderStrokeWidth(br, { x: 110, y: 40 }, 'elevated'), 0);
+  const tx = { box: { x: 10, y: 20, width: 100, height: 40 }, shape: 'text', linesCount: 1 };
+  assert.equal(targetBorderStrokeWidth(tx, { x: 10, y: 40 }, 'flat'), 0);
 });

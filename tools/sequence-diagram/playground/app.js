@@ -4,8 +4,10 @@ import {
   DEFAULT_ARROWHEAD_SIDE,
   arrowheadTrim,
   buildRoundedArrowheadPath,
+  edgeTargetOutwardOffset,
   renderFlowchartSvg,
 } from './src/flowchart-renderer.ts';
+import { nodeFillStyle } from './src/flowchart-shapes.ts';
 import { renderStateDiagramSvg } from './src/state-renderer.ts';
 import { ICONS_IMAGES_ANIMATION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from './samples.js';
 import { STATE_EXAMPLE, STATE_EXAMPLE_LR, STATE_GALLERY, detectDiagramType } from './state-samples.js';
@@ -382,19 +384,50 @@ async function loadInstallSequence() {
   renderFamilySection();
 }
 
-function buildArrowheadPreviewSvg(spec, isNew, radius, flat) {
+function buildArrowheadPreviewTarget(spec) {
+  const { kind = 'node', node } = spec;
+  if (kind === 'diamond') {
+    const box = { x: -5, y: 15, width: 34, height: 34 };
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    const pts = `${cx},${box.y} ${box.x + box.width},${cy} ${cx},${box.y + box.height} ${box.x},${cy}`;
+    return {
+      target: { box, shape: 'diamond', linesCount: 0 },
+      shapeSvg: `<polygon class="fc-shape fc-toned" points="${pts}"${nodeFillStyle('amber')}/>`,
+    };
+  }
+  if (kind === 'composite') {
+    const box = { x: 16, y: -10, width: 32, height: 42 };
+    // Offset the 5 4 dash pattern so a 5px dash is centered right at (16, 11).
+    return {
+      target: { box, shape: 'subgraph', collapsed: false },
+      shapeSvg: `<rect class="fc-sg" x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}" rx="10" style="stroke-dashoffset:2.62"/>`,
+    };
+  }
+  const box = { x: node.x, y: node.y, width: node.w, height: node.h };
+  const isToned = kind === 'toned';
+  const cls = isToned ? 'fc-shape fc-toned' : 'fc-shape';
+  const style = isToned ? nodeFillStyle('blue') : '';
+  return {
+    target: { box, shape: 'rect', linesCount: 1 },
+    shapeSvg: `<rect class="${cls}" x="${node.x}" y="${node.y}" width="${node.w}" height="${node.h}" rx="10"${style}/>`,
+  };
+}
+
+function buildArrowheadPreviewSvg(spec, mode, radius, flat) {
   const vw = 24;
   const vh = 22;
   const zoom = 6;
-  const { tip, dir, start, node } = spec;
-  const trim = isNew ? arrowheadTrim(DEFAULT_ARROWHEAD_SIDE, radius) : 7;
+  const { dir, start } = spec;
+  const { target, shapeSvg } = buildArrowheadPreviewTarget(spec);
+  const offset =
+    mode === 'fixed' ? edgeTargetOutwardOffset(target, spec.tip, dir, flat ? 'flat' : 'elevated') : 0;
+  const tip = { x: spec.tip.x - dir.x * offset, y: spec.tip.y - dir.y * offset };
+  const trim = mode === 'old' ? 7 : arrowheadTrim(DEFAULT_ARROWHEAD_SIDE, radius);
   const endX = tip.x - dir.x * trim;
   const endY = tip.y - dir.y * trim;
   let headSvg;
-  if (isNew) {
-    const d = buildRoundedArrowheadPath(tip, dir, DEFAULT_ARROWHEAD_SIDE, radius);
-    headSvg = `<path class="fc-head-arrow" d="${d}" style="fill:var(--muted)"/>`;
-  } else {
+  if (mode === 'old') {
     const px = -dir.y;
     const py = dir.x;
     const p1x = tip.x - dir.x * 9 + px * 5;
@@ -402,16 +435,20 @@ function buildArrowheadPreviewSvg(spec, isNew, radius, flat) {
     const p2x = tip.x - dir.x * 9 - px * 5;
     const p2y = tip.y - dir.y * 9 - py * 5;
     headSvg = `<polygon class="fc-head-arrow" points="${tip.x},${tip.y} ${p1x},${p1y} ${p2x},${p2y}" style="fill:var(--muted)"/>`;
+  } else {
+    const d = buildRoundedArrowheadPath(tip, dir, DEFAULT_ARROWHEAD_SIDE, radius);
+    headSvg = `<path class="fc-head-arrow" d="${d}" style="fill:var(--muted)"/>`;
   }
   const cls = `fc-svg ah-preview-svg${flat ? ' fc-flat' : ''}`;
-  const label = `${isNew ? `New rounded r=${radius}` : 'Old sharp 9×10'} arrowhead pointing ${spec.name}`;
+  const modeLabel = mode === 'old' ? 'Old sharp 9×10' : mode === 'before' ? `Before r=${radius}` : `Fixed r=${radius}`;
+  const label = `${modeLabel} arrowhead (${spec.name})`;
+  const edgeSvg = `<path class="fc-edge" d="M${start.x},${start.y} L${endX},${endY}" style="stroke:var(--muted)"/>`;
+  const layers = mode === 'fixed' ? edgeSvg + shapeSvg + headSvg : edgeSvg + headSvg + shapeSvg;
   return (
     `<svg class="${cls}" viewBox="0 0 ${vw} ${vh}" width="${vw * zoom}" height="${vh * zoom}" ` +
     `style="width:${vw * zoom}px;height:${vh * zoom}px;max-width:none;" role="img" aria-label="${label}">` +
     `<rect class="canvas" width="${vw}" height="${vh}"/>` +
-    `<path class="fc-edge" d="M${start.x},${start.y} L${endX},${endY}" style="stroke:var(--muted)"/>` +
-    headSvg +
-    `<rect class="fc-shape" x="${node.x}" y="${node.y}" width="${node.w}" height="${node.h}" rx="10"/>` +
+    layers +
     `</svg>`
   );
 }
@@ -422,13 +459,34 @@ function renderArrowheadShowcase(opts) {
   if (!body) return;
   const radius = opts.arrowheadRadius;
   const flat = opts.nodeStyle === 'flat';
-  if (meta) meta.textContent = `6× zoom · r=${radius}`;
+  const nodeStrokeLabel = flat ? '1.25px flat' : '1px';
+  if (meta) meta.textContent = `6× zoom · r=${radius} · ${nodeStrokeLabel}`;
 
-  const dirs = [
-    { name: 'right', label: 'Right →', tip: { x: 16, y: 11 }, dir: { x: 1, y: 0 }, start: { x: 2, y: 11 }, node: { x: 16, y: -6, w: 14, h: 34 } },
-    { name: 'left', label: 'Left ←', tip: { x: 8, y: 11 }, dir: { x: -1, y: 0 }, start: { x: 22, y: 11 }, node: { x: -6, y: -6, w: 14, h: 34 } },
-    { name: 'down', label: 'Down ↓', tip: { x: 12, y: 15 }, dir: { x: 0, y: 1 }, start: { x: 12, y: 2 }, node: { x: -6, y: 15, w: 36, h: 14 } },
-    { name: 'up', label: 'Up ↑', tip: { x: 12, y: 7 }, dir: { x: 0, y: -1 }, start: { x: 12, y: 20 }, node: { x: -6, y: -7, w: 36, h: 14 } },
+  const rightNode = { x: 16, y: -6, w: 14, h: 34 };
+  const groups = [
+    {
+      title: 'By target',
+      specs: [
+        { name: 'node border', kind: 'node', label: `Node (${nodeStrokeLabel} border) →`, tip: { x: 16, y: 11 }, dir: { x: 1, y: 0 }, start: { x: 2, y: 11 }, node: rightNode },
+        { name: 'toned node', kind: 'toned', label: `Toned node (${nodeStrokeLabel}) →`, tip: { x: 16, y: 11 }, dir: { x: 1, y: 0 }, start: { x: 2, y: 11 }, node: rightNode },
+        { name: 'choice diamond vertex', kind: 'diamond', label: `Choice diamond vertex (${nodeStrokeLabel}) ↓`, tip: { x: 12, y: 15 }, dir: { x: 0, y: 1 }, start: { x: 12, y: 2 } },
+        { name: 'dashed composite frame', kind: 'composite', label: 'Dashed composite frame (1px) →', tip: { x: 16, y: 11 }, dir: { x: 1, y: 0 }, start: { x: 2, y: 11 } },
+      ],
+    },
+    {
+      title: 'By direction',
+      specs: [
+        { name: 'right', kind: 'node', label: 'Right →', tip: { x: 16, y: 11 }, dir: { x: 1, y: 0 }, start: { x: 2, y: 11 }, node: rightNode },
+        { name: 'left', kind: 'node', label: 'Left ←', tip: { x: 8, y: 11 }, dir: { x: -1, y: 0 }, start: { x: 22, y: 11 }, node: { x: -6, y: -6, w: 14, h: 34 } },
+        { name: 'down', kind: 'node', label: 'Down ↓', tip: { x: 12, y: 15 }, dir: { x: 0, y: 1 }, start: { x: 12, y: 2 }, node: { x: -6, y: 15, w: 36, h: 14 } },
+        { name: 'up', kind: 'node', label: 'Up ↑', tip: { x: 12, y: 7 }, dir: { x: 0, y: -1 }, start: { x: 12, y: 20 }, node: { x: -6, y: -7, w: 36, h: 14 } },
+      ],
+    },
+  ];
+  const variants = [
+    { mode: 'old', caption: 'Old 9×10' },
+    { mode: 'before', caption: `Before r=${radius}` },
+    { mode: 'fixed', caption: `Fixed r=${radius}` },
   ];
   const themes = [
     { label: 'Light', cls: 'ah-band ah-light' },
@@ -443,39 +501,44 @@ function renderArrowheadShowcase(opts) {
     const title = document.createElement('div');
     title.className = 'ah-band-title';
     title.textContent = theme.label;
-    const grid = document.createElement('div');
-    grid.className = 'ah-dir-grid';
+    band.append(title);
 
-    for (const spec of dirs) {
-      const cell = document.createElement('div');
-      cell.className = 'ah-dir-cell';
-      const lbl = document.createElement('div');
-      lbl.className = 'ah-dir-label';
-      lbl.textContent = spec.label;
-      const pair = document.createElement('div');
-      pair.className = 'ah-pair';
+    for (const group of groups) {
+      const sub = document.createElement('div');
+      sub.className = 'ah-sub-title';
+      sub.textContent = group.title;
+      const grid = document.createElement('div');
+      grid.className = 'ah-dir-grid';
 
-      for (const variant of [
-        { isNew: false, caption: 'Old 9×10' },
-        { isNew: true, caption: `New r=${radius}` },
-      ]) {
-        const item = document.createElement('div');
-        item.className = 'ah-item';
-        const svgHost = document.createElement('div');
-        svgHost.className = 'flow ah-preview-wrap';
-        svgHost.innerHTML = buildArrowheadPreviewSvg(spec, variant.isNew, radius, flat);
-        const cap = document.createElement('span');
-        cap.className = 'ah-item-label';
-        cap.textContent = variant.caption;
-        item.append(svgHost, cap);
-        pair.append(item);
+      for (const spec of group.specs) {
+        const cell = document.createElement('div');
+        cell.className = 'ah-dir-cell';
+        const lbl = document.createElement('div');
+        lbl.className = 'ah-dir-label';
+        lbl.textContent = spec.label;
+        const pair = document.createElement('div');
+        pair.className = 'ah-pair';
+
+        for (const variant of variants) {
+          const item = document.createElement('div');
+          item.className = 'ah-item';
+          const svgHost = document.createElement('div');
+          svgHost.className = 'flow ah-preview-wrap';
+          svgHost.innerHTML = buildArrowheadPreviewSvg(spec, variant.mode, radius, flat);
+          const cap = document.createElement('span');
+          cap.className = 'ah-item-label';
+          cap.textContent = variant.caption;
+          item.append(svgHost, cap);
+          pair.append(item);
+        }
+
+        cell.append(lbl, pair);
+        grid.append(cell);
       }
 
-      cell.append(lbl, pair);
-      grid.append(cell);
+      band.append(sub, grid);
     }
 
-    band.append(title, grid);
     wrap.append(band);
   }
   body.replaceChildren(wrap);

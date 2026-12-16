@@ -1,23 +1,16 @@
 import { decode, esc } from './renderer.ts';
-import { DEFAULT_ARROWHEAD_RADIUS, DEFAULT_ARROWHEAD_SIDE, arrowOriginPoint, arrowheadTrim, buildRoundedArrowheadPath } from './flowchart-renderer.ts';
+import { DEFAULT_ARROWHEAD_RADIUS, arrowOriginPoint, edgeHeadTrim, edgeTargetOutwardOffset, renderEdgeHead, subgraphEdgeTarget, trimEdgePoints } from './flowchart-renderer.ts';
 import { fmt, renderNodeShape, toneVar } from './flowchart-shapes.ts';
 import { parseStateDiagram } from './state-parser.ts';
 import { layoutStateDiagram } from './state-layout.ts';
-import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OutcomeLabelStyle, Point } from './flowchart-types.ts';
+import type { EdgeHeadTarget } from './flowchart-renderer.ts';
+import type { CanvasStyle, EdgeRoutingStyle, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, NodeShape, OutcomeLabelStyle, Point } from './flowchart-types.ts';
 import type { LaidOutStateDiagram, LayoutStateNote, RenderedStateDiagram, StateLimits, StateNodeMeta, StateRenderOptions } from './state-types.ts';
 
 let statePatternCounter = 0;
 
 function stateEscAttr(s: string): string {
   return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
-
-function stateTrimEndpoint(a: Point, b: Point, trim: number): Point {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const len = Math.hypot(dx, dy);
-  if (len <= trim + 1) return a;
-  return { x: b.x - (dx / len) * trim, y: b.y - (dy / len) * trim };
 }
 
 function stateBuildOrthogonalPath(pts: Point[]): string {
@@ -77,14 +70,23 @@ function stateBuildCurvedPath(pts: Point[]): string {
   return parts.join(' ');
 }
 
-function renderArrowHead(tip: Point, from: Point, color: string, arrowheadRadius: number): string {
-  const d = buildRoundedArrowheadPath(
-    tip,
-    { x: tip.x - from.x, y: tip.y - from.y },
-    DEFAULT_ARROWHEAD_SIDE,
-    arrowheadRadius
-  );
-  return `<path class="fc-head-arrow" d="${d}" style="fill:${color}"/>`;
+function stateNodeTarget(ln: LayoutNode, meta: StateNodeMeta | undefined): EdgeHeadTarget {
+  const kind = meta?.kind ?? 'state';
+  const shape: NodeShape =
+    kind === 'start'
+      ? 'f-circ'
+      : kind === 'end'
+        ? 'fr-circ'
+        : kind === 'choice'
+          ? 'diamond'
+          : kind === 'fork' || kind === 'join'
+            ? 'fork'
+            : 'rect';
+  return {
+    box: { x: ln.x, y: ln.y, width: ln.width, height: ln.height },
+    shape,
+    linesCount: kind === 'state' ? ln.lines.length : 0,
+  };
 }
 
 function renderCompositeFrame(ls: LayoutSubgraph, visualDepth: number): string {
@@ -171,37 +173,45 @@ function renderTransition(
   re: LayoutEdge,
   edgeStyle: EdgeRoutingStyle,
   canvasMode: CanvasStyle,
+  nodeStyle: NodeElevationStyle,
   outcomeLabelStyle: OutcomeLabelStyle,
-  arrowheadRadius: number
-): { pathSvg: string; labelSvg: string } {
+  arrowheadRadius: number,
+  startTarget: EdgeHeadTarget | undefined,
+  endTarget: EdgeHeadTarget | undefined
+): { pathSvg: string; headsSvg: string; labelSvg: string } {
   const { edge, points, tone } = re;
   if (edge.lineStyle === 'invisible' || points.length < 2) {
-    return { pathSvg: '', labelSvg: '' };
+    return { pathSvg: '', headsSvg: '', labelSvg: '' };
   }
 
   const strokeColor = tone ? toneVar(tone) : 'var(--muted)';
-  const arrowTrim = arrowheadTrim(DEFAULT_ARROWHEAD_SIDE, arrowheadRadius);
-  const headTrim = (h: EdgeHead): number => (h === 'arrow' ? arrowTrim : 0);
-  const drawPts = points.map((p) => ({ ...p }));
-  const endTrim = headTrim(edge.endHead);
-  if (endTrim > 0 && drawPts.length >= 2) {
-    const lastIdx = drawPts.length - 1;
-    drawPts[lastIdx] = stateTrimEndpoint(drawPts[lastIdx - 1]!, drawPts[lastIdx]!, endTrim);
-  }
+  const headParts: string[] = [];
+
+  const placeEnd = (head: LayoutEdge['edge']['endHead'], tipIdx: number, step: 1 | -1, target: EdgeHeadTarget | undefined, which: 'start' | 'end'): number => {
+    if (head === 'none') return 0;
+    const rawTip = points[tipIdx]!;
+    const from = arrowOriginPoint(points, tipIdx, step);
+    const dx = rawTip.x - from.x;
+    const dy = rawTip.y - from.y;
+    const len = Math.hypot(dx, dy);
+    const ux = len > 1e-4 ? dx / len : 0;
+    const uy = len > 1e-4 ? dy / len : 1;
+    const offset = target ? edgeTargetOutwardOffset(target, rawTip, { x: ux, y: uy }, nodeStyle) : 0;
+    const tip = { x: rawTip.x - ux * offset, y: rawTip.y - uy * offset };
+    headParts.push(renderEdgeHead(head, tip, { x: tip.x - ux, y: tip.y - uy }, strokeColor, arrowheadRadius, which));
+    return offset + edgeHeadTrim(head, { x: ux, y: uy }, arrowheadRadius);
+  };
+
+  const startTrim = placeEnd(edge.startHead, 0, 1, startTarget, 'start');
+  const endTrim = placeEnd(edge.endHead, points.length - 1, -1, endTarget, 'end');
+  const drawPts = trimEdgePoints(points, startTrim, endTrim);
 
   const effectiveRouting: EdgeRoutingStyle = re.routing ?? edgeStyle;
   const d = effectiveRouting === 'curved' ? stateBuildCurvedPath(drawPts) : stateBuildOrthogonalPath(drawPts);
-  const pathParts: string[] = [
-    `<g class="fc-edge-group st-transition" data-edge="${edge.index}" data-routing="${effectiveRouting}">`,
-    `<path class="fc-edge" d="${d}" style="stroke:${strokeColor}"/>`,
-  ];
-  if (edge.endHead === 'arrow') {
-    const lastIdx = points.length - 1;
-    pathParts.push(
-      renderArrowHead(points[lastIdx]!, arrowOriginPoint(points, lastIdx, -1), strokeColor, arrowheadRadius)
-    );
-  }
-  pathParts.push('</g>');
+  const pathSvg =
+    `<g class="fc-edge-group st-transition" data-edge="${edge.index}" data-routing="${effectiveRouting}">` +
+    `<path class="fc-edge" d="${d}" style="stroke:${strokeColor}"/></g>`;
+  const headsSvg = headParts.length > 0 ? `<g class="fc-head-group" data-edge="${edge.index}">${headParts.join('')}</g>` : '';
 
   let labelSvg = '';
   if (re.label) {
@@ -233,7 +243,7 @@ function renderTransition(
     labelSvg = lParts.join('');
   }
 
-  return { pathSvg: pathParts.join(''), labelSvg };
+  return { pathSvg, headsSvg, labelSvg };
 }
 
 function renderNoteCard(ln: LayoutStateNote): string {
@@ -317,10 +327,30 @@ export function renderLaidOutStateDiagram(
     }
   }
 
+  const nodeTargets = new Map<string, EdgeHeadTarget>(
+    laid.nodes.map((ln) => [ln.node.id, stateNodeTarget(ln, nodeMeta.get(ln.node.id))])
+  );
+  const sgTargets = new Map<string, EdgeHeadTarget>(
+    laid.subgraphs.map((ls) => [ls.subgraph.id, subgraphEdgeTarget(ls)])
+  );
+
+  const edgeHeads: string[] = [];
   const edgeLabels: string[] = [];
   for (const re of laid.edges) {
-    const { pathSvg, labelSvg } = renderTransition(re, edgeStyle, canvasMode, outcomeLabelStyle, arrowheadRadius);
+    const startTarget = re.edge.fromIsSubgraph ? sgTargets.get(re.edge.from) : nodeTargets.get(re.edge.from);
+    const endTarget = re.edge.toIsSubgraph ? sgTargets.get(re.edge.to) : nodeTargets.get(re.edge.to);
+    const { pathSvg, headsSvg, labelSvg } = renderTransition(
+      re,
+      edgeStyle,
+      canvasMode,
+      nodeStyle,
+      outcomeLabelStyle,
+      arrowheadRadius,
+      startTarget,
+      endTarget
+    );
     if (pathSvg) out.push(pathSvg);
+    if (headsSvg) edgeHeads.push(headsSvg);
     if (labelSvg) edgeLabels.push(labelSvg);
   }
 
@@ -334,7 +364,12 @@ export function renderLaidOutStateDiagram(
     out.push(renderNoteCard(n));
   }
 
-  // Layer 5: Transition label pills on top of edges
+  // Layer 5: Transition heads above frames, nodes, and note cards
+  for (const head of edgeHeads) {
+    out.push(head);
+  }
+
+  // Layer 6: Transition label pills on top of edges
   for (const lbl of edgeLabels) {
     out.push(lbl);
   }

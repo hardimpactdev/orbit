@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { DEFAULT_STATE_LIMITS, parseStateDiagram } from '../src/state-parser.ts';
 import { layoutStateDiagram } from '../src/state-layout.ts';
-import { renderStateDiagramSvg } from '../src/state-renderer.ts';
+import { renderLaidOutStateDiagram, renderStateDiagramSvg } from '../src/state-renderer.ts';
 import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
 import { STATE_EXAMPLE, STATE_EXAMPLE_LR, STATE_GALLERY, detectDiagramType } from '../playground/state-samples.js';
@@ -642,22 +642,90 @@ test('playground header detector selects state, flowchart, and sequence renderer
   assert.ok(renderSequenceDiagramSvg('sequenceDiagram\n  participant A\n  participant B\n  A->>B: hi').svg.startsWith('<svg'));
 });
 
-test('task lifecycle state diagram arrowheads touch target borders and enclose edge ends in all five directions', () => {
+test('task lifecycle and all state gallery samples place heads on outer border stroke within 0.1 and above nodes/frames', () => {
+  const shapeFor = (laidState) => (ln) => {
+    const kind = laidState.nodeMeta.get(ln.node.id)?.kind;
+    if (kind === 'start') return 'f-circ';
+    if (kind === 'end') return 'fr-circ';
+    if (kind === 'choice') return 'diamond';
+    if (kind === 'fork' || kind === 'join') return 'fork';
+    return 'rect';
+  };
+
   for (const dir of ALL_DIRECTIONS) {
     const src = withTopDirection(STATE_EXAMPLE, dir);
     const laidState = layoutStateDiagram(parseStateDiagram(src));
-    const getShape = (ln) => {
-      const kind = laidState.nodeMeta.get(ln.node.id)?.kind;
-      if (kind === 'start') return 'f-circ';
-      if (kind === 'end') return 'fr-circ';
-      if (kind === 'choice') return 'diamond';
-      return 'rect';
-    };
-    for (const radius of [1, 1.5, 2]) {
-      const rendered = renderStateDiagramSvg(src, { arrowheadRadius: radius });
-      assert.equal(rendered.width, laidState.width);
-      assert.equal(rendered.height, laidState.height);
-      assertRenderedArrowheads(rendered.svg, laidState.flowchart, radius, `STATE_EXAMPLE (${dir}, r=${radius})`, getShape);
+    const getShape = shapeFor(laidState);
+    for (const edgeStyle of ['orthogonal', 'curved']) {
+      for (const nodeStyle of ['elevated', 'flat']) {
+        for (const radius of [1, 1.5, 2]) {
+          const rendered = renderStateDiagramSvg(src, { edgeStyle, nodeStyle, arrowheadRadius: radius });
+          assert.equal(rendered.width, laidState.width);
+          assert.equal(rendered.height, laidState.height);
+          assertRenderedArrowheads(
+            rendered.svg,
+            laidState.flowchart,
+            radius,
+            `STATE_EXAMPLE (${dir}, ${edgeStyle}, ${nodeStyle}, r=${radius})`,
+            getShape,
+            nodeStyle
+          );
+        }
+      }
     }
+  }
+
+  const gallerySources = STATE_GALLERY.filter((s) => !s.expectError).flatMap((s) =>
+    s.multiDirection
+      ? s.multiDirection.map((m, i) => ({ id: `${s.id}[${i}]`, source: m.source, fixedDir: false }))
+      : [{ id: s.id, source: s.source, fixedDir: false }]
+  );
+  for (const sample of gallerySources) {
+    for (const dir of ALL_DIRECTIONS) {
+      const src = withTopDirection(sample.source, dir);
+      const laidState = layoutStateDiagram(parseStateDiagram(src));
+      const getShape = shapeFor(laidState);
+      for (const edgeStyle of ['orthogonal', 'curved']) {
+        for (const nodeStyle of ['elevated', 'flat']) {
+          const rendered = renderStateDiagramSvg(src, { edgeStyle, nodeStyle });
+          assert.equal(rendered.width, laidState.width);
+          assert.equal(rendered.height, laidState.height);
+          assertRenderedArrowheads(
+            rendered.svg,
+            laidState.flowchart,
+            1.5,
+            `${sample.id} (${dir}, ${edgeStyle}, ${nodeStyle})`,
+            getShape,
+            nodeStyle
+          );
+        }
+      }
+    }
+  }
+
+  // Choice diamond with multiple incoming edges (off-vertex sloped entry), fork/join (TB & LR), and start/end/composite.
+  const multiChoice = `stateDiagram-v2
+    state gate <<choice>>
+    A --> gate
+    B --> gate
+    C --> gate
+    gate --> [*]`;
+  for (const dir of ALL_DIRECTIONS) {
+    const src = withTopDirection(multiChoice, dir);
+    const laidState = layoutStateDiagram(parseStateDiagram(src));
+    for (const nodeStyle of ['elevated', 'flat']) {
+      const { svg } = renderStateDiagramSvg(src, { nodeStyle });
+      assertRenderedArrowheads(svg, laidState.flowchart, 1.5, `multiChoice (${dir}, ${nodeStyle})`, shapeFor(laidState), nodeStyle);
+    }
+  }
+
+  // Start circle targeted directly (two-headed transition rendered via renderLaidOutStateDiagram).
+  const startTarget = layoutStateDiagram(parseStateDiagram('stateDiagram-v2\n  [*] --> Active\n  Active --> [*]'));
+  for (const re of startTarget.flowchart.edges) {
+    re.edge.startHead = 'arrow';
+  }
+  for (const nodeStyle of ['elevated', 'flat']) {
+    const { svg } = renderLaidOutStateDiagram(startTarget, { nodeStyle });
+    assertRenderedArrowheads(svg, startTarget.flowchart, 1.5, `twoHeadedStart (${nodeStyle})`, shapeFor(startTarget), nodeStyle);
   }
 });

@@ -825,6 +825,14 @@
       --text: #1f2328;
       --muted: #3d444d;
       --faint: #59636e;
+      --gray: #4b535d;
+      --blue: #0969da;
+      --green: #1a7f37;
+      --amber: #9a6700;
+      --purple: #8250df;
+      --indigo: #4f46e5;
+      --teal: #0f766e;
+      --red: #cf222e;
     }
 
     .ah-dark {
@@ -844,9 +852,20 @@
       margin-bottom: 8px;
     }
 
+    .ah-sub-title {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ah-muted);
+      margin: 0 0 6px;
+    }
+
+    .ah-dir-grid + .ah-sub-title {
+      margin-top: 12px;
+    }
+
     .ah-dir-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(308px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(468px, 100%), 1fr));
       gap: 10px;
     }
 
@@ -984,7 +1003,7 @@
         <div class="card-header">
           <div>
             <h3>Arrowheads</h3>
-            <p class="desc">Old sharp 9×10 vs. new rounded equilateral (side 10) at 6× zoom, on a 1.6px edge entering a node border, in light and dark.</p>
+            <p class="desc">Old sharp 9×10, previous rounded (tip under the border), and fixed rounded (outer stroke edge, above the border) at 6× zoom, in light and dark.</p>
           </div>
           <span class="card-tag" id="arrowhead-compare-meta">6× zoom · r=1.5</span>
         </div>
