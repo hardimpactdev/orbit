@@ -1900,41 +1900,68 @@ pub(crate) async fn check_finished(
         ));
     }
     let failure = tasks::transaction(async {
-        let workflow = checking(task, handoff, &commit).await?;
-        let failure = match result {
-            Ok(Checked { exit_code: 0, .. }) => {
-                checked_delivery(task, workflow, commit).await?;
-                None
-            }
-            Ok(checked) => {
-                let message = format!("The Project check on {} exited with code {}.", commit.as_str(), checked.exit_code);
-                // ADR 0223 gives the implementer three consecutive repair attempts per subtask.
-                if workflow.check_failures < 3 {
-                    let group = tasks::find(task).await?;
-                    let work = tasks::find(workflow.work).await?;
-                    let prompt = format!("{message}\n\nCheck output (tail):\n{}\n\nFix the failure and send a new delivery receipt.", checked.output);
-                    let mut next = queue(&group, &work, workflow.orchestration, Role::Implementer, None, &prompt).await?;
-                    next.check_failures = workflow.check_failures + 1;
-                    next.merge_round = workflow.merge_round;
-                    next.feedback_base = workflow.feedback_base;
-                    next.interactive = workflow.interactive;
-                    next.correction = workflow.correction;
-                    store::save(task, &next).await?;
-                } else {
-                    check_attention(task, &message).await?;
-                }
-                Some(Refusal::conflict("tasks.check_failed", message))
-            }
-            Err(error) => {
-                check_attention(task, &error.message).await?;
-                Some(error)
-            }
-        };
-        changed(task).await
-            .map(|()| failure)
-    }).await?;
+        let failure = settle_check(task, handoff, commit, result).await?;
+        changed(task).await.map(|()| failure)
+    })
+    .await?;
     dispatch_with_host(host, task).await?;
     failure.map_or(Ok(()), Err)
+}
+
+/// Records the check's result on the task, with the task lock and inside the caller's transaction: the reviewer's
+/// turn, a repair turn, or `check_failed`. Returns the check's failure.
+async fn settle_check(
+    task: i64,
+    handoff: i64,
+    commit: Commit,
+    result: HostResult<Checked>,
+) -> HostResult<Option<Refusal>> {
+    let workflow = checking(task, handoff, &commit).await?;
+    let failure = match result {
+        Ok(Checked { exit_code: 0, .. }) => {
+            checked_delivery(task, workflow, commit).await?;
+            None
+        }
+        Ok(checked) => {
+            let message = format!(
+                "The Project check on {} exited with code {}.",
+                commit.as_str(),
+                checked.exit_code
+            );
+            // ADR 0223 gives the implementer three consecutive repair attempts per subtask.
+            if workflow.check_failures < 3 {
+                let group = tasks::find(task).await?;
+                let work = tasks::find(workflow.work).await?;
+                let prompt = format!(
+                    "{message}\n\nCheck output (tail):\n{}\n\nFix the failure and send a new delivery receipt.",
+                    checked.output
+                );
+                let mut next = queue(
+                    &group,
+                    &work,
+                    workflow.orchestration,
+                    Role::Implementer,
+                    None,
+                    &prompt,
+                )
+                .await?;
+                next.check_failures = workflow.check_failures + 1;
+                next.merge_round = workflow.merge_round;
+                next.feedback_base = workflow.feedback_base;
+                next.interactive = workflow.interactive;
+                next.correction = workflow.correction;
+                store::save(task, &next).await?;
+            } else {
+                check_attention(task, &message).await?;
+            }
+            Some(Refusal::conflict("tasks.check_failed", message))
+        }
+        Err(error) => {
+            check_attention(task, &error.message).await?;
+            Some(error)
+        }
+    };
+    Ok(failure)
 }
 
 async fn check_attention(task: i64, message: &str) -> HostResult<()> {

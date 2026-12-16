@@ -86,27 +86,13 @@ pub(crate) fn start(
             })?;
         let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
         let worker = Arc::clone(host);
+        let unchanged = refusal(task, &pending).await?;
         let PendingCheck {
             handoff_id,
             commit,
             merge_round,
-            feedback_base,
-            correction_base,
             ..
         } = pending;
-        let unchanged = if let Some(base) = feedback_base {
-            (commit == base
-                || publish::pull_request(task)
-                    .await?
-                    .is_some_and(|pr| pr.commit == commit))
-            .then_some("The fix-up must deliver a new commit. The submitted commit was already reviewed or published.")
-        } else if correction_base.as_ref() == Some(&commit) {
-            Some(
-                "The correction must deliver a new commit. The submitted commit is the prior approved candidate.",
-            )
-        } else {
-            None
-        };
         let op = host
             .start_internal_operation(
                 "tasks.check",
@@ -130,6 +116,24 @@ pub(crate) fn start(
             )
             .await?;
         workflow::record_check(task, op.id).await
+    })
+}
+
+/// Why the delivery is refused without running the check: it names a commit that cannot have changed.
+pub(crate) async fn refusal(task: i64, pending: &PendingCheck) -> HostResult<Option<&'static str>> {
+    let commit = &pending.commit;
+    Ok(if let Some(base) = &pending.feedback_base {
+        (commit == base
+            || publish::pull_request(task)
+                .await?
+                .is_some_and(|pr| pr.commit == *commit))
+        .then_some("The fix-up must deliver a new commit. The submitted commit was already reviewed or published.")
+    } else if pending.correction_base.as_ref() == Some(commit) {
+        Some(
+            "The correction must deliver a new commit. The submitted commit is the prior approved candidate.",
+        )
+    } else {
+        None
     })
 }
 
