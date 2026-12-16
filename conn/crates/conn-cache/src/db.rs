@@ -443,25 +443,52 @@ async fn convert_rows_to_rowid_tx(tx: &mut sqlx::SqliteConnection) -> Result<boo
 /// Converts a legacy `WITHOUT ROWID` `rows` table to a standard `ROWID` table and rebuilds its
 /// secondary indexes inside one transaction so a failure (such as `SQLITE_FULL` on low disk) rolls
 /// back cleanly and preserves the legacy table and indexes. Returns `Ok(true)` if converted.
+///
+/// Runs on an explicitly acquired pooled connection and marks it `close_on_drop()` on any error
+/// (including `BEGIN`, `ROLLBACK`, or `COMMIT` failure) after the transaction ends: SQLite may
+/// already have aborted the transaction on disk full, in which case SQLx 0.9.0 does not decrement
+/// its tracked transaction depth when `ROLLBACK` fails and would otherwise poison the writer pool
+/// with `InvalidSavePointStatement`.
 async fn convert_rows_to_rowid(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
+    convert_rows_to_rowid_with(pool, |tx| Box::pin(convert_rows_to_rowid_tx(tx))).await
+}
+
+async fn convert_rows_to_rowid_with<F>(pool: &SqlitePool, work: F) -> Result<bool, sqlx::Error>
+where
+    F: for<'c> FnOnce(
+        &'c mut sqlx::SqliteConnection,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, sqlx::Error>> + Send + 'c>,
+    >,
+{
+    use sqlx::Connection as _;
+
     if !rows_is_without_rowid(pool).await? {
         return Ok(false);
     }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    match convert_rows_to_rowid_tx(&mut tx).await {
-        Ok(true) => {
-            tx.commit().await?;
-            Ok(true)
-        }
-        Ok(false) => {
-            tx.rollback().await?;
-            Ok(false)
-        }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            Err(err)
+    let mut conn = pool.acquire().await?;
+    let result: Result<bool, sqlx::Error> = async {
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        match work(&mut tx).await {
+            Ok(true) => {
+                tx.commit().await?;
+                Ok(true)
+            }
+            Ok(false) => {
+                tx.rollback().await?;
+                Ok(false)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
         }
     }
+    .await;
+    if result.is_err() {
+        conn.close_on_drop();
+    }
+    result
 }
 
 async fn migrate_file(pool: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -1682,6 +1709,173 @@ mod tests {
             !reopened_window.timeline.is_empty(),
             "window reads must succeed after conversion"
         );
+        reopened.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rowid_conversion_recovers_writer_pool_after_sqlite_transaction_rollback() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("rollback-recovery.sqlite3");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .auto_vacuum(SqliteAutoVacuum::Incremental),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        pool.execute(SCHEMA_V3_FOR_TEST)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        pool.execute(
+            "INSERT INTO threads (env, thread, cursor, record) VALUES ('env', 't1', 7, '{\"id\":\"t1\"}');
+             INSERT INTO rows (env, thread, kind, id, ord, body)
+               VALUES ('env', 't1', 'turnItems', 'i1', 1.0, '{\"id\":\"i1\",\"type\":\"assistant_message\",\"text\":\"one\"}'),
+                      ('env', 't1', 'turnItems', 'i2', 2.0, '{\"id\":\"i2\",\"type\":\"assistant_message\",\"text\":\"two\"}');
+             PRAGMA user_version = 6;",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+        // Force SQLite to roll back the entire transaction mid-copy via `RAISE(ROLLBACK, ...)`,
+        // mirroring transaction loss on `SQLITE_FULL` where SQLx's explicit `ROLLBACK` fails and
+        // leaves its tracked transaction depth at 1.
+        let copy_err = convert_rows_to_rowid_with(&pool, |tx| {
+            Box::pin(async move {
+                sqlx::query("DROP TABLE IF EXISTS rows_v6")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "CREATE TABLE rows_v6 (
+                       env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+                       ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+                       body TEXT NOT NULL,
+                       UNIQUE (env, thread, kind, id))",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "CREATE TEMP TRIGGER fail_rows_v6_with_rollback
+                     BEFORE INSERT ON rows_v6
+                     BEGIN
+                       SELECT RAISE(ROLLBACK, 'simulated transaction rollback');
+                     END",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO rows_v6 (env, thread, kind, id, ord, run, live, seq, body)
+                     SELECT env, thread, kind, id, ord, run, live, seq, body FROM rows",
+                )
+                .execute(&mut *tx)
+                .await?;
+                Ok(true)
+            })
+        })
+        .await;
+        assert!(
+            copy_err.is_err(),
+            "RAISE(ROLLBACK) must fail the conversion attempt"
+        );
+
+        let write_row = |pool: SqlitePool, id: &'static str, ord: f64| async move {
+            let mut tx = pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("BEGIN IMMEDIATE must succeed after discarding poisoned connection: {e}")
+                });
+            sqlx::query(
+                "INSERT INTO rows (env, thread, kind, id, ord, body)
+                 VALUES ('env', 't1', 'turnItems', ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(ord)
+            .bind(format!(
+                r#"{{"id":"{id}","type":"assistant_message","text":"{id}"}}"#
+            ))
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("write after recovery must succeed: {e}"));
+            tx.commit()
+                .await
+                .unwrap_or_else(|e| panic!("commit after recovery must succeed: {e}"));
+        };
+
+        write_row(pool.clone(), "i3", 3.0).await;
+
+        // Also cover `COMMIT` and `Ok(false)` `ROLLBACK` failures after SQLite already ended the
+        // transaction underneath SQLx.
+        let commit_err = convert_rows_to_rowid_with(&pool, |tx| {
+            Box::pin(async move {
+                sqlx::query("ROLLBACK").execute(&mut *tx).await?;
+                Ok(true)
+            })
+        })
+        .await;
+        assert!(
+            commit_err.is_err(),
+            "COMMIT after raw ROLLBACK must fail the conversion attempt"
+        );
+        write_row(pool.clone(), "i4", 4.0).await;
+
+        let rollback_err = convert_rows_to_rowid_with(&pool, |tx| {
+            Box::pin(async move {
+                sqlx::query("ROLLBACK").execute(&mut *tx).await?;
+                Ok(false)
+            })
+        })
+        .await;
+        assert!(
+            rollback_err.is_err(),
+            "Ok(false) ROLLBACK after raw ROLLBACK must fail the conversion attempt"
+        );
+        write_row(pool.clone(), "i5", 5.0).await;
+
+        assert!(
+            rows_is_without_rowid(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            "rows should stay WITHOUT ROWID after failed conversions"
+        );
+        let leftover: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'rows_v6'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(leftover.is_none(), "temporary rows_v6 must not remain");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rows")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(count, 5, "legacy and newly committed rows must be retained");
+        pool.close().await;
+
+        // Reopening still retries the v6 conversion from actual schema and keeps all 5 rows.
+        let reopened = open(&path).await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            !rows_is_without_rowid(&reopened)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            "reopen should convert deferred WITHOUT ROWID table after earlier rollback loss"
+        );
+        let reopened_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rows")
+            .fetch_one(&reopened)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(reopened_count, 5, "all 5 rows preserved after reopen retry");
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND tbl_name = 'rows' AND sql IS NOT NULL",
+        )
+        .fetch_one(&reopened)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(indexes, 6, "all six secondary indexes rebuilt on retry");
         reopened.close().await;
     }
 }
