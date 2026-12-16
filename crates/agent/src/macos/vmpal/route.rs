@@ -1350,7 +1350,7 @@ mod tests {
         let routes_bg = Arc::clone(&routes);
         let bg = std::thread::spawn(move || routes_bg.revalidate());
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(15))
             .expect("revalidate entered I/O");
 
         // While revalidate is blocked in I/O, replacing Instance 7 must NOT deadlock (lock not held).

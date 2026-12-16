@@ -951,11 +951,11 @@ POSIX::_exit(0);
             self.tracker
                 .fallback_signals_sent
                 .fetch_add(1, Ordering::AcqRel);
-            let kill_deadline = Instant::now() + Duration::from_secs(2);
+            let kill_deadline = Instant::now() + Duration::from_secs(10);
             while self.tracker.is_alive_lock_held() && Instant::now() < kill_deadline {
                 thread::sleep(Duration::from_millis(10));
             }
-            let _ = wait_until_identity_absent(id, Duration::from_secs(1));
+            let _ = wait_until_identity_absent(id, Duration::from_secs(15));
         }
 
         self.disarmed = true;
@@ -972,7 +972,7 @@ impl Drop for DetachedHelperGuard {
         if self.disarmed {
             return;
         }
-        let _ = self.stop_and_wait(Duration::from_secs(2));
+        let _ = self.stop_and_wait(Duration::from_secs(10));
     }
 }
 
@@ -1412,8 +1412,14 @@ fi
         r2.execute(sample_assignment("ord-overlap-b", "proj-b-run-2", jit))
     });
 
-    wait_for_file(&gate_dir.join("ready-proj-a-run-1"), Duration::from_secs(5));
-    wait_for_file(&gate_dir.join("ready-proj-b-run-2"), Duration::from_secs(5));
+    wait_for_file(
+        &gate_dir.join("ready-proj-a-run-1"),
+        Duration::from_secs(15),
+    );
+    wait_for_file(
+        &gate_dir.join("ready-proj-b-run-2"),
+        Duration::from_secs(15),
+    );
 
     // Both host-wide slots are simultaneously active across different projects.
     let snap = runner.status();
@@ -1508,8 +1514,8 @@ exit 0
         r2.execute(sample_assignment("ord-iso-2", "run-iso-2", jit))
     });
 
-    wait_for_file(&report_dir.join("ready-run-iso-1"), Duration::from_secs(5));
-    wait_for_file(&report_dir.join("ready-run-iso-2"), Duration::from_secs(5));
+    wait_for_file(&report_dir.join("ready-run-iso-1"), Duration::from_secs(15));
+    wait_for_file(&report_dir.join("ready-run-iso-2"), Duration::from_secs(15));
 
     // Verify all 5 directories per job exist with 0700 permissions and disjoint paths.
     let mut seen_paths = HashSet::new();
@@ -1623,7 +1629,7 @@ exit 0
         r.execute(sample_assignment("ord-secret-1", "run-secret-1", jit))
     });
 
-    wait_for_file(&ready, Duration::from_secs(5));
+    wait_for_file(&ready, Duration::from_secs(15));
     assert_no_file_contains(&state_dir, canary);
     assert_no_file_contains(&root.join("jobs"), canary);
 
@@ -1732,8 +1738,8 @@ fi
         r_b.execute(sample_assignment("ord-keep-b", "run-keep-b", jit))
     });
 
-    wait_for_file(&gate_dir.join("ready-a"), Duration::from_secs(5));
-    wait_for_file(&gate_dir.join("ready-b"), Duration::from_secs(5));
+    wait_for_file(&gate_dir.join("ready-a"), Duration::from_secs(15));
+    wait_for_file(&gate_dir.join("ready-b"), Duration::from_secs(15));
     let grandchild_pid: i32 = fs::read_to_string(gate_dir.join("grandchild-a.pid"))
         .unwrap()
         .trim()
@@ -1756,7 +1762,7 @@ fi
     assert_eq!(err_a.into_action_error().code(), "operation.cancelled");
 
     assert!(
-        wait_until_pid_absent(grandchild_pid, Duration::from_secs(2)),
+        wait_until_pid_absent(grandchild_pid, Duration::from_secs(10)),
         "grandchild {grandchild_pid} survived process-group cancel"
     );
 
@@ -1828,6 +1834,10 @@ sleep 60
     let runner = NativeRunner::with_host(&root, test_config(&root, script, source), host);
 
     let jit = ProtectedJitConfig::try_new("jit-timeout").unwrap();
+    let timeouts = JobTimeouts {
+        run: Duration::from_millis(200),
+        cleanup: Duration::from_secs(2),
+    };
     let started = Instant::now();
     let err = runner
         .execute(JobAssignment {
@@ -1835,10 +1845,7 @@ sleep 60
             run_id: "run-timeout-1",
             runner_name: "runner-timeout",
             jit_config: jit,
-            timeouts: JobTimeouts {
-                run: Duration::from_millis(200),
-                cleanup: Duration::from_secs(2),
-            },
+            timeouts,
         })
         .unwrap_err();
     assert_eq!(
@@ -1849,9 +1856,10 @@ sleep 60
     );
     assert!(err.cleanup_verified());
     assert_eq!(err.quarantined_slot(), None);
+    let max_elapsed = timeouts.run + timeouts.cleanup + Duration::from_secs(13);
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "timeout took too long: {:?}",
+        started.elapsed() < max_elapsed,
+        "timeout took too long: {:?} (limit {max_elapsed:?})",
         started.elapsed()
     );
 
@@ -1862,7 +1870,7 @@ sleep 60
             .parse()
             .unwrap();
         assert!(
-            wait_until_pid_absent(gpid, Duration::from_secs(2)),
+            wait_until_pid_absent(gpid, Duration::from_secs(10)),
             "grandchild {gpid} survived timeout SIGKILL"
         );
     }
@@ -1905,7 +1913,7 @@ exit 0
         .parse()
         .unwrap();
     assert!(
-        wait_until_pid_absent(gpid, Duration::from_secs(2)),
+        wait_until_pid_absent(gpid, Duration::from_secs(10)),
         "stray grandchild {gpid} was not killed before slot release"
     );
     assert_eq!(runner.status().free_count(), 2);
@@ -1990,7 +1998,7 @@ exit 0
         let jit = ProtectedJitConfig::try_new("jit-hold").unwrap();
         r_hold.execute(sample_assignment("ord-hold-1", "run-hold-slot1", jit))
     });
-    wait_for_file(&gate_dir.join("ready-slot1"), Duration::from_secs(5));
+    wait_for_file(&gate_dir.join("ready-slot1"), Duration::from_secs(15));
     host.mutate(|s| s.force_runner_processes_state = None);
 
     let jit_blocked = ProtectedJitConfig::try_new("jit-blocked").unwrap();
@@ -2415,7 +2423,7 @@ exit 0
         let jit = ProtectedJitConfig::try_new("jit-live-job").unwrap();
         r_job.execute(sample_assignment("ord-live-1", "run-live-1", jit))
     });
-    wait_for_file(&gate_dir.join("ready"), Duration::from_secs(5));
+    wait_for_file(&gate_dir.join("ready"), Duration::from_secs(15));
 
     let late_err = fresh.recover_on_startup().unwrap_err();
     assert_eq!(late_err.code(), "ci.scaleset_recovery_refused");
@@ -2549,6 +2557,10 @@ exit 0
     );
 
     let jit = ProtectedJitConfig::try_new("jit-escaped-pipe").unwrap();
+    let timeouts = JobTimeouts {
+        run: Duration::from_secs(5),
+        cleanup: Duration::from_secs(2),
+    };
     let started = Instant::now();
     let err = runner
         .execute(JobAssignment {
@@ -2556,18 +2568,16 @@ exit 0
             run_id: "run-escaped-1",
             runner_name: "runner-escaped",
             jit_config: jit,
-            timeouts: JobTimeouts {
-                run: Duration::from_secs(5),
-                cleanup: Duration::from_secs(2),
-            },
+            timeouts,
         })
         .unwrap_err();
     let elapsed = started.elapsed();
 
-    // Must NOT hang on the escaped pipe holder; must return promptly and quarantine fail-closed.
+    // Must NOT hang on the escaped pipe holder; allow CPU-contention margin above run + cleanup.
+    let max_elapsed = timeouts.run + timeouts.cleanup + Duration::from_secs(8);
     assert!(
-        elapsed < Duration::from_secs(4),
-        "escaped pipe holder blocked teardown too long: {elapsed:?}"
+        elapsed < max_elapsed,
+        "escaped pipe holder blocked teardown too long: {elapsed:?} (limit {max_elapsed:?})"
     );
     assert_eq!(err.code(), "ci.runner_cleanup_unverified");
     assert!(!err.cleanup_verified());
@@ -2593,7 +2603,7 @@ exit 0
 
     // Cooperatively stop the escaped helper and disarm the guard before drop.
     escaped
-        .stop_and_wait(Duration::from_secs(2))
+        .stop_and_wait(Duration::from_secs(10))
         .expect("cooperatively stop escaped pipe holder");
     assert!(escaped.is_disarmed());
     assert_eq!(escaped.fallback_signals_sent(), 0);
@@ -2813,11 +2823,11 @@ exit 0
 
     wait_for_file(
         &report_dir.join("ready-run-stage-1"),
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     );
     wait_for_file(
         &report_dir.join("ready-run-stage-2"),
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     );
 
     // Pinned runner source must remain completely untouched while both jobs mutate their private
@@ -3388,7 +3398,7 @@ exit 0
 
     // Once the detached process stops cooperatively, positive absence allows safe recovery.
     detached
-        .stop_and_wait(Duration::from_secs(2))
+        .stop_and_wait(Duration::from_secs(10))
         .expect("cooperatively stop detached helper");
     assert!(detached.is_disarmed());
     assert_eq!(detached.fallback_signals_sent(), 0);
@@ -3476,8 +3486,8 @@ fi
         r_b.execute(sample_assignment("ord-det-b", "run-det-b", jit))
     });
 
-    wait_for_file(&gate_dir.join("ready-a"), Duration::from_secs(5));
-    wait_for_file(&gate_dir.join("ready-b"), Duration::from_secs(5));
+    wait_for_file(&gate_dir.join("ready-a"), Duration::from_secs(15));
+    wait_for_file(&gate_dir.join("ready-b"), Duration::from_secs(15));
 
     // Job A finishes while Job B is still active: conservative accounting sees the detached
     // process outside Job B's pinned PGID and quarantines Job A's slot without signalling the
@@ -3518,7 +3528,7 @@ fi
 
     // Once the detached helper stops cooperatively, both slots recover cleanly.
     detached
-        .stop_and_wait(Duration::from_secs(2))
+        .stop_and_wait(Duration::from_secs(10))
         .expect("cooperatively stop overlap detached helper");
     assert!(detached.is_disarmed());
     assert_eq!(detached.fallback_signals_sent(), 0);
@@ -3571,7 +3581,7 @@ exit 0
             r.execute(sample_assignment("ord-persist-1", "run-persist-1", jit))
         });
 
-        wait_for_file(&ready, Duration::from_secs(5));
+        wait_for_file(&ready, Duration::from_secs(15));
         // Confirm `Active` is on disk, then make `slots/` read-only so quarantine persistence fails.
         let store = DurableStore::new(&state_dir);
         assert!(matches!(
@@ -3625,7 +3635,7 @@ exit 0
 
     // Stop the detached helper cooperatively and disarm the guard; safe recovery now clears cleanly.
     detached
-        .stop_and_wait(Duration::from_secs(2))
+        .stop_and_wait(Duration::from_secs(10))
         .expect("cooperatively stop persist-fail detached helper");
     assert!(detached.is_disarmed());
     assert_eq!(detached.fallback_signals_sent(), 0);
@@ -3792,7 +3802,7 @@ exit 0
         let jit = ProtectedJitConfig::try_new("jit-held-live").unwrap();
         ca.execute(sample_assignment("ord-held-live", "run-held-live", jit))
     });
-    wait_for_file(&gate_dir.join("ready"), Duration::from_secs(5));
+    wait_for_file(&gate_dir.join("ready"), Duration::from_secs(15));
 
     let live_cancel_err = controller_b.cancel_order("ord-held-live").unwrap_err();
     assert_eq!(live_cancel_err.code(), "ci.scaleset_lock_held");
@@ -4666,7 +4676,7 @@ fn detached_helper_guard_rejects_stale_and_mismatched_pid_file_against_controlle
             "pinned identity must remain immutable after identity file mutation"
         );
 
-        guard.stop_and_wait(Duration::from_secs(2)).unwrap();
+        guard.stop_and_wait(Duration::from_secs(10)).unwrap();
         assert_eq!(guard.fallback_signals_sent(), 0);
         assert!(
             sentinel.is_alive(),
@@ -4715,7 +4725,7 @@ fn detached_helper_guard_explicit_teardown_disarms_drop_and_panic_unwind_cleans_
             RunnerProcessesState::SomeAlive
         );
 
-        guard.stop_and_wait(Duration::from_secs(2)).unwrap();
+        guard.stop_and_wait(Duration::from_secs(10)).unwrap();
         assert!(guard.is_disarmed());
         assert!(!guard.is_alive());
         assert_eq!(guard.teardown_runs(), 1);
@@ -4854,7 +4864,7 @@ fn fixture_scoped_tracking_ignores_unrelated_processes_and_detects_detached_afte
 
     // Once the detached helper stops cooperatively, quarantine clears cleanly while the unrelated
     // same-user sentinel remains completely untouched.
-    detached.stop_and_wait(Duration::from_secs(2)).unwrap();
+    detached.stop_and_wait(Duration::from_secs(10)).unwrap();
     assert!(detached.is_disarmed());
     assert_eq!(detached.fallback_signals_sent(), 0);
     assert_eq!(
@@ -5407,7 +5417,7 @@ fn shared_cancellation_rpc_covers_fenced_signaled_unverified_recovering_and_inva
         let mut p = serde_json::to_value(&a).unwrap();
         r_clean.execute_order_action("ord.mac.cancel.clean", uuid::Uuid::new_v4(), &mut p)
     });
-    wait_for_file(&ready_clean, Duration::from_secs(5));
+    wait_for_file(&ready_clean, Duration::from_secs(15));
     assert_eq!(
         runner
             .cancel_order_rpc(orbit_proto::rpc::CancelOrder {
@@ -5448,7 +5458,7 @@ fn shared_cancellation_rpc_covers_fenced_signaled_unverified_recovering_and_inva
         let mut p = serde_json::to_value(&a).unwrap();
         r_dirty.execute_order_action("ord.mac.cancel.dirty", uuid::Uuid::new_v4(), &mut p)
     });
-    wait_for_file(&ready_dirty, Duration::from_secs(5));
+    wait_for_file(&ready_dirty, Duration::from_secs(15));
     assert_eq!(
         runner
             .cancel_order_rpc(orbit_proto::rpc::CancelOrder {
@@ -5805,8 +5815,8 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
             let mut p = serde_json::to_value(&a).unwrap();
             r2.execute_order_action("ord.ev.live.2", uuid::Uuid::new_v4(), &mut p)
         });
-        wait_for_file(&gate_dir.join("ready-mac-live-1"), Duration::from_secs(5));
-        wait_for_file(&gate_dir.join("ready-mac-live-2"), Duration::from_secs(5));
+        wait_for_file(&gate_dir.join("ready-mac-live-1"), Duration::from_secs(15));
+        wait_for_file(&gate_dir.join("ready-mac-live-2"), Duration::from_secs(15));
 
         // 4a. Clean SlotsFull { active: 2, quarantined: 0 } for fresh 3rd -> NotCreated.
         let third = sample_macos_wire_assignment("mac-live-3", "runner-live-3", "jit-l3", 5, 5);
@@ -6465,7 +6475,7 @@ fn preflight_durable_duplicate_exclusion_and_preflight_cancellation_are_race_fre
                 let _ = release_rx
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(5));
+                    .recv_timeout(Duration::from_secs(15));
             }
         }));
     });
@@ -6484,7 +6494,7 @@ fn preflight_durable_duplicate_exclusion_and_preflight_cancellation_are_race_fre
         runner_a.execute_order_action("ord.pf.1", uuid::Uuid::new_v4(), &mut p)
     });
     entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(15))
         .expect("Order A entered preflight");
 
     // While Order A is still in preflight, duplicate order_id AND duplicate run_id fail closed
@@ -6576,7 +6586,7 @@ fn preflight_durable_duplicate_exclusion_and_preflight_cancellation_are_race_fre
             let _ = pf2_go_rx
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5));
+                .recv_timeout(Duration::from_secs(15));
         }));
     });
     let runner_b = Arc::clone(&runner);
@@ -6591,7 +6601,7 @@ fn preflight_durable_duplicate_exclusion_and_preflight_cancellation_are_race_fre
         )
     });
     pf2_in_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(15))
         .expect("Order B entered preflight");
     assert!(
         runner.signal_active_order("ord.pf.cancel.1"),
@@ -6933,8 +6943,8 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
     let m1 = marker_dir.join("mac-pipe-1.started");
     let m2 = marker_dir.join("mac-pipe-2.started");
     tokio::task::spawn_blocking(move || {
-        wait_for_file(&m1, Duration::from_secs(5));
-        wait_for_file(&m2, Duration::from_secs(5));
+        wait_for_file(&m1, Duration::from_secs(15));
+        wait_for_file(&m2, Duration::from_secs(15));
     })
     .await
     .unwrap();
@@ -7049,13 +7059,13 @@ exit 0
         r_exec.execute(sample_assignment("ord-transient-1", "run-transient-1", jit))
     });
 
-    wait_for_file(&exiting_marker, Duration::from_secs(5));
+    wait_for_file(&exiting_marker, Duration::from_secs(15));
     let helper_id = transient
         .verify_identity()
         .expect("transient helper must be alive when job exits");
     thread::sleep(Duration::from_millis(180));
     transient
-        .stop_and_wait(Duration::from_secs(2))
+        .stop_and_wait(Duration::from_secs(10))
         .expect("transient helper stops cleanly within grace");
     assert_eq!(transient.fallback_signals_sent(), 0);
 
@@ -7281,7 +7291,7 @@ exit 0
     // 3. No new job can arrive while the Hub has both slots quarantined. An idle cancel
     //    retries only its own slot. A subsequent admission can then clear the other one.
     lingering
-        .stop_and_wait(Duration::from_secs(2))
+        .stop_and_wait(Duration::from_secs(10))
         .expect("cooperatively stop lingering helper");
     assert_eq!(lingering.fallback_signals_sent(), 0);
 

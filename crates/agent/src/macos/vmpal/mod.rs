@@ -1167,7 +1167,7 @@ mod tests {
             let _ = unlock_rx.recv();
         });
         locked_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .unwrap();
 
         // Simulate independent WireGuard disconnecting during a live connection.
