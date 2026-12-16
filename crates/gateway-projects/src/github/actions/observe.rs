@@ -211,7 +211,7 @@ impl ActionsObserver {
                 () = tokio::time::sleep_until(wake_at) => {}
             }
             if Instant::now() >= tick {
-                deferred = self.reconcile(api).await;
+                deferred = self.tick(api).await;
                 tick = Instant::now() + PERIOD;
             } else {
                 deferred = self.serve_requests(api).await;
@@ -231,6 +231,19 @@ impl ActionsObserver {
             let mut wanted = self.take(source.repository_id);
             wanted.full = true;
             deferred = earliest(deferred, self.pass(api, *source, wanted).await);
+        }
+        deferred
+    }
+
+    /// The periodic pass: [`Self::reconcile`], then removal of attempts GitHub reported `completed` over
+    /// [`store::RETENTION`] ago, with their jobs. Active attempts are always kept. A failed removal is logged and
+    /// retried on the next tick. Returns as [`Self::reconcile`].
+    pub async fn tick(&self, api: &str) -> Option<DateTime<Utc>> {
+        let deferred = self.reconcile(api).await;
+        match store::sweep((self.clock)()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "Actions observer: removed expired attempts"),
+            Err(error) => tracing::warn!(%error, "Actions observer: remove expired attempts"),
         }
         deferred
     }

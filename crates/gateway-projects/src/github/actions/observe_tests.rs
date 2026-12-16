@@ -275,6 +275,10 @@ impl Harness {
         self.observer.reconcile(&self.api).await
     }
 
+    async fn tick(&self) -> Option<DateTime<Utc>> {
+        self.observer.tick(&self.api).await
+    }
+
     /// The requests sent so far, as `METHOD path?query` without the base.
     fn sent(&self) -> Vec<String> {
         self.http
@@ -1314,4 +1318,43 @@ async fn a_run_deleted_on_github_is_removed_while_the_source_stays_readable() {
     h.reconcile().await;
     assert_eq!(store::attempt(REPOSITORY, 100, 1).await.unwrap(), None);
     assert_eq!(h.source().await.state, SourceState::Current);
+}
+
+#[laravel::test(app = testing)]
+async fn a_scheduled_pass_removes_attempts_finished_over_thirty_days_ago_and_keeps_active_ones() {
+    let h = Harness::new(Limits::default()).await;
+    h.world().put(
+        101,
+        1,
+        finished(vec![completed_job(1010, "success")], "success"),
+    );
+    h.world()
+        .put(102, 1, attempt("queued", vec![job(1020, "queued")]));
+    h.tick().await;
+    assert_eq!(stored_attempts().await, 2);
+
+    // Thirty days after GitHub reported run 101 completed; it has left GitHub's 24-hour listing.
+    h.world().runs.remove(&101);
+    h.advance_to(time(UPDATED) + store::RETENTION);
+    let late = h.now();
+
+    // Startup passes and requested refreshes never remove anything.
+    h.reconcile().await;
+    h.observer.refresh(REPOSITORY, Some(SHA));
+    h.observer.serve_requests(&h.api).await;
+    assert!(store::attempt(REPOSITORY, 101, 1).await.unwrap().is_some());
+
+    // The scheduled pass does, with the jobs, and keeps the active attempt however old.
+    h.tick().await;
+    assert_eq!(store::attempt(REPOSITORY, 101, 1).await.unwrap(), None);
+    assert!(store::jobs(REPOSITORY, 101, 1).await.unwrap().is_empty());
+    assert_eq!(
+        store::attempt(REPOSITORY, 102, 1).await.unwrap(),
+        Some(stored_attempt(102, 1, store::Status::Queued, late))
+    );
+    assert_eq!(
+        store::jobs(REPOSITORY, 102, 1).await.unwrap(),
+        vec![stored_job(1020, store::Status::Queued, None, None, late)]
+    );
+    assert_eq!(h.source().await.last_reconciled_at, Some(late));
 }
