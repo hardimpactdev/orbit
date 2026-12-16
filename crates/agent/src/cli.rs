@@ -1,0 +1,411 @@
+//! Command-line argument parsing for `orbit-agent`, run before any daemon startup.
+
+use std::ffi::OsString;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
+
+/// Exit status for invalid command-line arguments.
+pub(crate) const USAGE_EXIT_CODE: u8 = 2;
+
+/// Formatted `--version` / `-V` output for stdout.
+pub(crate) fn version_text() -> String {
+    format!("orbit-agent {}\n", crate::VERSION)
+}
+
+/// Formatted `--help` / `-h` output for stdout.
+pub(crate) fn help_text() -> String {
+    format!(
+        "orbit-agent {}\n\
+         Orbit node agent daemon.\n\
+         \n\
+         Usage:\n\
+           orbit-agent [OPTIONS]\n\
+         \n\
+         Options:\n\
+           -V, --version    Print version and exit\n\
+           -h, --help       Print help and exit\n",
+        crate::VERSION
+    )
+}
+
+/// Formats a usage error for stderr.
+pub(crate) fn format_usage_error(message: &str) -> String {
+    format!("orbit-agent: {message}\nTry 'orbit-agent --help' for more information.\n")
+}
+
+/// Cross-platform actions handled before any platform-specific subcommand or daemon startup.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommonAction {
+    Version,
+    Help,
+    Serve,
+}
+
+/// Parses common flags (`--version`/`-V`, `--help`/`-h`) and the no-argument daemon invocation.
+///
+/// Returns `None` when a subcommand or unknown argument is present for the platform parser to
+/// classify.
+pub(crate) fn parse_common(args: &[OsString]) -> Option<Result<CommonAction, String>> {
+    let rest = args.get(1..).unwrap_or_default();
+    let Some(first) = rest.first() else {
+        return Some(Ok(CommonAction::Serve));
+    };
+    let flag = first.to_str()?;
+    match flag {
+        "--version" | "-V" => Some(if rest.len() == 1 {
+            Ok(CommonAction::Version)
+        } else {
+            Err(unexpected_arg(&rest[1]))
+        }),
+        "--help" | "-h" => Some(if rest.len() == 1 {
+            Ok(CommonAction::Help)
+        } else {
+            Err(unexpected_arg(&rest[1]))
+        }),
+        _ => None,
+    }
+}
+
+fn unexpected_arg(arg: &OsString) -> String {
+    format!("unexpected argument: {}", arg.to_string_lossy())
+}
+
+/// Parsed command-line action on Linux.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LinuxAction {
+    Common(CommonAction),
+    Egress(&'static str),
+    PkgCachePrepare,
+    WireguardBootstrap(Vec<OsString>),
+    WireguardUp(Vec<OsString>),
+    WireguardDown(Vec<OsString>),
+    ZramSwap(Vec<OsString>),
+    Proxy(Vec<OsString>),
+    AiForwarder,
+    AgentInstallSwap(PathBuf),
+    NodeRemoveFinish(PathBuf),
+}
+
+/// Parses `orbit-agent` arguments on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_linux(args: &[OsString]) -> Result<LinuxAction, String> {
+    if let Some(common) = parse_common(args) {
+        return common.map(LinuxAction::Common);
+    }
+    let rest = args.get(1..).unwrap_or_default();
+    let mode = rest[0].to_str().ok_or_else(|| unexpected_arg(&rest[0]))?;
+    let tail = &rest[1..];
+    match mode {
+        crate::executor::processes::egress::HOOK => Ok(LinuxAction::Egress(
+            crate::executor::processes::egress::HOOK,
+        )),
+        crate::executor::processes::egress::CLASSIFY => Ok(LinuxAction::Egress(
+            crate::executor::processes::egress::CLASSIFY,
+        )),
+        crate::executor::roles::instances::pkg_cache::MODE => {
+            if tail.is_empty() {
+                Ok(LinuxAction::PkgCachePrepare)
+            } else {
+                Err(unexpected_arg(&tail[0]))
+            }
+        }
+        "wireguard-bootstrap" => Ok(LinuxAction::WireguardBootstrap(tail.to_vec())),
+        "wireguard-up" => Ok(LinuxAction::WireguardUp(tail.to_vec())),
+        "wireguard-down" => Ok(LinuxAction::WireguardDown(tail.to_vec())),
+        crate::executor::roles::zram_swap::ARG => Ok(LinuxAction::ZramSwap(tail.to_vec())),
+        "proxy" => Ok(LinuxAction::Proxy(tail.to_vec())),
+        "ai-forwarder" => {
+            if tail.is_empty() {
+                Ok(LinuxAction::AiForwarder)
+            } else {
+                Err(unexpected_arg(&tail[0]))
+            }
+        }
+        orbit_agent_tools::agent_install::SWAP_ARG => match tail {
+            [plan] => Ok(LinuxAction::AgentInstallSwap(PathBuf::from(plan))),
+            _ => Err(format!(
+                "usage: orbit-agent {} <plan>",
+                orbit_agent_tools::agent_install::SWAP_ARG
+            )),
+        },
+        crate::executor::node_remove::FINISH_ARG => match tail {
+            [plan] => Ok(LinuxAction::NodeRemoveFinish(PathBuf::from(plan))),
+            _ => Err(format!(
+                "usage: orbit-agent {} <plan>",
+                crate::executor::node_remove::FINISH_ARG
+            )),
+        },
+        _ => Err(unexpected_arg(&rest[0])),
+    }
+}
+
+/// Parsed command-line action on macOS.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MacosAction {
+    Common(CommonAction),
+    AgentInstallSwap(PathBuf),
+}
+
+/// Parses `orbit-agent` arguments on macOS.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+pub(crate) fn parse_macos(args: &[OsString]) -> Result<MacosAction, String> {
+    if let Some(common) = parse_common(args) {
+        return common.map(MacosAction::Common);
+    }
+    let rest = args.get(1..).unwrap_or_default();
+    let mode = rest[0].to_str().ok_or_else(|| unexpected_arg(&rest[0]))?;
+    let tail = &rest[1..];
+    if mode == orbit_agent_tools::agent_install::SWAP_ARG {
+        return match tail {
+            [plan] => Ok(MacosAction::AgentInstallSwap(PathBuf::from(plan))),
+            _ => Err(format!(
+                "usage: orbit-agent {} <plan>",
+                orbit_agent_tools::agent_install::SWAP_ARG
+            )),
+        };
+    }
+    Err(unexpected_arg(&rest[0]))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn parse_other(args: &[OsString]) -> Result<CommonAction, String> {
+    if let Some(common) = parse_common(args) {
+        return common;
+    }
+    let rest = args.get(1..).unwrap_or_default();
+    Err(unexpected_arg(&rest[0]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
+
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn macos_parses_version_help_service_args_and_rejects_unknown() {
+        // Real LaunchDaemon invocation (`dev.hardimpact.orbit-agent.plist`): no arguments.
+        assert_eq!(
+            parse_macos(&argv(&["/opt/orbit-agent/current/bin/orbit-agent"])),
+            Ok(MacosAction::Common(CommonAction::Serve))
+        );
+        // One-shot LaunchDaemon swap invocation (`dev.hardimpact.orbit-agent-install.plist`).
+        assert_eq!(
+            parse_macos(&argv(&[
+                "/opt/orbit-agent/v1/bin/orbit-agent",
+                orbit_agent_tools::agent_install::SWAP_ARG,
+                "/Library/Application Support/Orbit/agent/swap-plan.json",
+            ])),
+            Ok(MacosAction::AgentInstallSwap(PathBuf::from(
+                "/Library/Application Support/Orbit/agent/swap-plan.json"
+            )))
+        );
+
+        for flag in ["--version", "-V"] {
+            assert_eq!(
+                parse_macos(&argv(&["orbit-agent", flag])),
+                Ok(MacosAction::Common(CommonAction::Version)),
+                "flag {flag}"
+            );
+        }
+        for flag in ["--help", "-h"] {
+            assert_eq!(
+                parse_macos(&argv(&["orbit-agent", flag])),
+                Ok(MacosAction::Common(CommonAction::Help)),
+                "flag {flag}"
+            );
+        }
+
+        // Unknown flags, extra trailing arguments, and malformed swap invocations must fail
+        // instead of starting a second daemon.
+        for bad in [
+            argv(&["orbit-agent", "--unknown"]),
+            argv(&["orbit-agent", "-x"]),
+            argv(&["orbit-agent", "bogus"]),
+            argv(&["orbit-agent", "--version", "extra"]),
+            argv(&["orbit-agent", "--help", "extra"]),
+            argv(&["orbit-agent", orbit_agent_tools::agent_install::SWAP_ARG]),
+            argv(&[
+                "orbit-agent",
+                orbit_agent_tools::agent_install::SWAP_ARG,
+                "/tmp/plan.json",
+                "extra",
+            ]),
+        ] {
+            assert!(
+                parse_macos(&bad).is_err(),
+                "macOS parser must reject {bad:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let non_utf8 = vec![
+                OsString::from("orbit-agent"),
+                OsString::from_vec(vec![0xff]),
+            ];
+            assert!(parse_macos(&non_utf8).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_parses_version_help_service_args_and_rejects_unknown() {
+        // Real systemd service invocation (`orbit-agent.service`): no arguments.
+        assert_eq!(
+            parse_linux(&argv(&["/opt/orbit-agent/current/bin/orbit-agent"])),
+            Ok(LinuxAction::Common(CommonAction::Serve))
+        );
+
+        for flag in ["--version", "-V"] {
+            assert_eq!(
+                parse_linux(&argv(&["orbit-agent", flag])),
+                Ok(LinuxAction::Common(CommonAction::Version)),
+                "flag {flag}"
+            );
+        }
+        for flag in ["--help", "-h"] {
+            assert_eq!(
+                parse_linux(&argv(&["orbit-agent", flag])),
+                Ok(LinuxAction::Common(CommonAction::Help)),
+                "flag {flag}"
+            );
+        }
+
+        // Real Linux helper units and transient units.
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                "proxy",
+                "--listen",
+                "10.253.2.1:3128",
+                "--cidr",
+                "10.253.2.0/24",
+            ])),
+            Ok(LinuxAction::Proxy(argv(&[
+                "--listen",
+                "10.253.2.1:3128",
+                "--cidr",
+                "10.253.2.0/24",
+            ])))
+        );
+        assert_eq!(
+            parse_linux(&argv(&["orbit-agent", "ai-forwarder"])),
+            Ok(LinuxAction::AiForwarder)
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                "wireguard-up",
+                "--interface",
+                "orbit"
+            ])),
+            Ok(LinuxAction::WireguardUp(argv(&["--interface", "orbit"])))
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                "wireguard-down",
+                "--interface",
+                "orbit"
+            ])),
+            Ok(LinuxAction::WireguardDown(argv(&["--interface", "orbit"])))
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                "wireguard-bootstrap",
+                "--interface",
+                "orbit"
+            ])),
+            Ok(LinuxAction::WireguardBootstrap(argv(&[
+                "--interface",
+                "orbit"
+            ])))
+        );
+        assert_eq!(
+            parse_linux(&argv(&["orbit-agent", "zram-swap", "start", "1048576"])),
+            Ok(LinuxAction::ZramSwap(argv(&["start", "1048576"])))
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                crate::executor::roles::instances::pkg_cache::MODE
+            ])),
+            Ok(LinuxAction::PkgCachePrepare)
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                crate::executor::processes::egress::HOOK
+            ])),
+            Ok(LinuxAction::Egress(
+                crate::executor::processes::egress::HOOK
+            ))
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                crate::executor::processes::egress::CLASSIFY,
+                "[]"
+            ])),
+            Ok(LinuxAction::Egress(
+                crate::executor::processes::egress::CLASSIFY
+            ))
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                orbit_agent_tools::agent_install::SWAP_ARG,
+                "/var/lib/orbit/agent/plan.json"
+            ])),
+            Ok(LinuxAction::AgentInstallSwap(PathBuf::from(
+                "/var/lib/orbit/agent/plan.json"
+            )))
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                crate::executor::node_remove::FINISH_ARG,
+                "/var/lib/orbit/agent/remove.json"
+            ])),
+            Ok(LinuxAction::NodeRemoveFinish(PathBuf::from(
+                "/var/lib/orbit/agent/remove.json"
+            )))
+        );
+
+        for bad in [
+            argv(&["orbit-agent", "--unknown"]),
+            argv(&["orbit-agent", "bogus"]),
+            argv(&["orbit-agent", "--version", "extra"]),
+            argv(&["orbit-agent", "--help", "extra"]),
+            argv(&["orbit-agent", "ai-forwarder", "extra"]),
+            argv(&["orbit-agent", orbit_agent_tools::agent_install::SWAP_ARG]),
+            argv(&["orbit-agent", crate::executor::node_remove::FINISH_ARG]),
+        ] {
+            assert!(
+                parse_linux(&bad).is_err(),
+                "Linux parser must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_and_help_text_include_binary_name_and_version() {
+        assert_eq!(version_text(), format!("orbit-agent {}\n", crate::VERSION));
+        let help = help_text();
+        assert!(help.contains("orbit-agent"));
+        assert!(help.contains("--version"));
+        assert!(help.contains("-V"));
+        assert!(help.contains("--help"));
+        assert!(help.contains("-h"));
+    }
+}

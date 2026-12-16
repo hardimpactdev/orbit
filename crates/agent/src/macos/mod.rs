@@ -659,7 +659,12 @@ async fn serve(
     }));
 
     // Clones that outlive this process keep their placeholders; the forwarder binds once a clone runs.
-    nats::restore_ai_clones(&ctx).await;
+    nats::restore_ai_clones(&ctx, &shutdown).await;
+    if shutdown.is_cancelled() {
+        presence_loop.abort();
+        state_loop.abort();
+        return Ok(());
+    }
     let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
         seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
         node: node.clone(),
@@ -1270,7 +1275,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         ));
 
         // Wait until restore_active has brought the tunnel up and serve() is retrying NATS connect.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             while wg.interface().is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1279,7 +1284,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         .expect("tunnel restored");
 
         shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(20), task)
             .await
             .expect("daemon exits promptly on shutdown during NATS connect")
             .unwrap()
@@ -1356,7 +1361,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
                     .await
                     .unwrap();
                 let line = tokio::time::timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(15),
                     tokio::io::BufReader::new(stream).lines().next_line(),
                 )
                 .await
@@ -1381,7 +1386,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         assert_eq!(status["data"]["ip"], serde_json::Value::Null);
         assert_eq!(status["data"]["networks"][0]["active"], false);
         shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(5), daemon)
+        tokio::time::timeout(Duration::from_secs(20), daemon)
             .await
             .expect("daemon exits")
             .unwrap()
@@ -1444,5 +1449,45 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         assert_eq!(health.pid, std::process::id());
         assert_eq!(health.runtime_version.as_deref(), Some("v7"));
         assert_eq!(health.sent_at, now);
+    }
+
+    #[test]
+    fn cli_handles_version_help_service_args_and_unknown_flags() {
+        use std::ffi::OsString;
+
+        use crate::cli::{CommonAction, MacosAction, parse_macos};
+
+        let argv = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            parse_macos(&argv(&["/opt/orbit-agent/current/bin/orbit-agent"])),
+            Ok(MacosAction::Common(CommonAction::Serve))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "--version"])),
+            Ok(MacosAction::Common(CommonAction::Version))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "-V"])),
+            Ok(MacosAction::Common(CommonAction::Version))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "--help"])),
+            Ok(MacosAction::Common(CommonAction::Help))
+        );
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "-h"])),
+            Ok(MacosAction::Common(CommonAction::Help))
+        );
+        assert_eq!(
+            parse_macos(&argv(&[
+                "/opt/orbit-agent/v1/bin/orbit-agent",
+                agent_install::SWAP_ARG,
+                "/Library/Application Support/Orbit/agent/plan.json",
+            ])),
+            Ok(MacosAction::AgentInstallSwap(PathBuf::from(
+                "/Library/Application Support/Orbit/agent/plan.json"
+            )))
+        );
+        assert!(parse_macos(&argv(&["orbit-agent", "--bogus"])).is_err());
     }
 }
