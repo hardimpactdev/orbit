@@ -216,6 +216,7 @@ pub struct Engine {
     jobs: mpsc::UnboundedSender<Job>,
     pool: SqlitePool,
     read_pool: SqlitePool,
+    outbox_pool: SqlitePool,
     settings: Settings,
     index: HashMap<String, ThreadIndex>,
     held: HashMap<String, Held>,
@@ -321,6 +322,9 @@ impl Engine {
     ) -> Result<Self, sqlx::Error> {
         let pool = db::open(path).await?;
         let read_pool = db::open_read(path, &pool).await?;
+        let outbox_file = crate::outbox::outbox_path(path);
+        let legacy = (path != Path::new(db::IN_MEMORY)).then_some(path);
+        let outbox_pool = crate::outbox::open_dedicated_pool(&outbox_file, legacy).await?;
         let index = db::read_index(&read_pool, env).await?;
         let live_subagents = db::read_live_subagents(&read_pool, env).await?;
         let saved_shell = db::read_shell(&read_pool, env)
@@ -348,6 +352,7 @@ impl Engine {
             jobs,
             pool,
             read_pool,
+            outbox_pool,
             settings,
             index,
             saved_shell,
@@ -406,11 +411,12 @@ impl Engine {
         async move { db::active_remote_children(&pool).await }
     }
 
-    /// The device outbox of `account` on this environment, in the same database.
+    /// The device outbox of `account` on this environment, stored in its own dedicated
+    /// `outbox.sqlite3` database so message sends never contend with thread cache I/O.
     #[must_use]
     pub fn outbox(&self, account: &str) -> crate::Outbox {
-        crate::Outbox::with_pool(
-            self.pool.clone(),
+        crate::Outbox::with_dedicated_pool(
+            self.outbox_pool.clone(),
             crate::OutboxScope::new(account, self.env.clone()),
         )
     }
@@ -1248,6 +1254,16 @@ impl Engine {
                 self.held.remove(&id);
                 if !self.is_kept(&id) && !self.subscribed.contains_key(&id) {
                     self.forget(&id, false);
+                } else if self.index.contains_key(&id) {
+                    // Drop any disconnected scroll-back history ranges for closed threads while
+                    // preserving their continuous live tail and `older` cursor.
+                    self.write(
+                        &id,
+                        ThreadWrite {
+                            trim_disconnected: true,
+                            ..Default::default()
+                        },
+                    );
                 }
             }
         }
@@ -2362,8 +2378,13 @@ async fn run(
                 if write.reset || write.forget {
                     had_deletions = true;
                     frozen.remove(thread);
-                } else if frozen.contains(thread) {
-                    write.seq = None;
+                } else {
+                    if write.trim_disconnected {
+                        had_deletions = true;
+                    }
+                    if frozen.contains(thread) {
+                        write.seq = None;
+                    }
                 }
             }
             let threads: Vec<String> = writes.keys().cloned().collect();

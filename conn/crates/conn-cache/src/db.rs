@@ -16,14 +16,14 @@ use crate::rows::{self, Row};
 
 /// Bumped when the tables change; an older file is dropped and refetched (`open`), except a
 /// version [`open_file`] upgrades in place.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS rows (
   env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
   ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
   body TEXT NOT NULL,
-  PRIMARY KEY (env, thread, kind, id)) WITHOUT ROWID;
+  UNIQUE (env, thread, kind, id));
 CREATE INDEX IF NOT EXISTS rows_timeline ON rows(env, thread, ord) WHERE ord IS NOT NULL;
 CREATE INDEX IF NOT EXISTS rows_by_run ON rows(env, thread, kind, run);
 CREATE INDEX IF NOT EXISTS rows_control_run ON rows(env, thread, run) WHERE ord IS NULL;
@@ -49,9 +49,33 @@ CREATE TABLE IF NOT EXISTS attachment_images (
   version TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(environment,thread,version));
 ";
 
-/// The tables of version 3, before the outbox, to build an old file in tests.
+/// The tables of version 3 (before the outbox and `ROWID` migration), to build an old file in tests.
 #[cfg(test)]
-pub(crate) const SCHEMA_V3_FOR_TEST: &str = SCHEMA;
+pub(crate) const SCHEMA_V3_FOR_TEST: &str = "
+CREATE TABLE IF NOT EXISTS rows (
+  env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+  ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+  body TEXT NOT NULL,
+  PRIMARY KEY (env, thread, kind, id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rows_timeline ON rows(env, thread, ord) WHERE ord IS NOT NULL;
+CREATE INDEX IF NOT EXISTS rows_by_run ON rows(env, thread, kind, run);
+CREATE INDEX IF NOT EXISTS rows_control_run ON rows(env, thread, run) WHERE ord IS NULL;
+CREATE INDEX IF NOT EXISTS rows_control_live ON rows(env, thread) WHERE ord IS NULL AND live = 1;
+CREATE TABLE IF NOT EXISTS history_ranges (
+  env TEXT NOT NULL, thread TEXT NOT NULL, lo REAL NOT NULL, hi REAL NOT NULL, older TEXT,
+  PRIMARY KEY (env, thread, lo)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rows_visible_id ON rows(env, thread, json_extract(body, '$.item.id')) WHERE kind = 'visible';
+CREATE TABLE IF NOT EXISTS threads (
+  env TEXT NOT NULL, thread TEXT NOT NULL,
+  cursor INTEGER, older TEXT, record TEXT,
+  opened_at INTEGER NOT NULL DEFAULT 0, active_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (env, thread)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shells (
+  env TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS attachment_images (
+  position INTEGER PRIMARY KEY, environment TEXT NOT NULL, thread TEXT NOT NULL,
+  version TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(environment,thread,version));
+";
 
 /// Window bounds: whole turns, until 5 user turns or 40 rows, never past 75 rows or 1 MiB.
 const MIN_ROWS: usize = 40;
@@ -128,6 +152,9 @@ pub(crate) struct ThreadWrite {
     pub edits: HashMap<String, Row>,
     /// Drop the thread from the device.
     pub forget: bool,
+    /// Drop disconnected scroll-back `history_ranges` (and their rows) for a closed thread while
+    /// preserving its continuous live tail and `older` cursor.
+    pub trim_disconnected: bool,
     pub rows: HashMap<(String, String), Option<Row>>,
     pub record: Option<Value>,
     pub record_fields: Option<Value>,
@@ -151,6 +178,11 @@ impl ThreadWrite {
                 ..later
             };
             return;
+        }
+        if !later.spans.is_empty() {
+            self.trim_disconnected = false;
+        } else {
+            self.trim_disconnected |= later.trim_disconnected;
         }
         self.edits.extend(later.edits);
         self.spans.extend(later.spans);
@@ -352,15 +384,49 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .fetch_one(&pool)
         .await?;
     if version != SCHEMA_VERSION {
-        // Versions 2 through 5 only add indexes and tables. Keep existing rows; the outbox (4)
-        // holds unsent messages and is never dropped.
-        if !matches!(version, 1..=4) {
+        // Versions 1 through 5 upgrade in place. Keep existing rows and convert `rows` from
+        // `WITHOUT ROWID` to a standard `ROWID` table so the six secondary indexes store 8-byte
+        // rowids instead of duplicating the composite text key and cramming large JSON bodies
+        // into the primary key B-tree.
+        if !matches!(version, 1..=5) {
             pool.execute(
                 "DROP TABLE IF EXISTS history_ranges; DROP TABLE IF EXISTS rows; DROP TABLE IF EXISTS threads;
              DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS thread_views;
              DROP TABLE IF EXISTS thread_task_links; DROP TABLE IF EXISTS thread_outlines;",
             )
             .await?;
+        } else {
+            let rows_sql: Option<String> = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rows'",
+            )
+            .fetch_optional(&pool)
+            .await?;
+            if rows_sql
+                .as_deref()
+                .is_some_and(|sql| sql.to_ascii_uppercase().contains("WITHOUT ROWID"))
+            {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                sqlx::query(
+                    "CREATE TABLE rows_v6 (
+                       env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+                       ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+                       body TEXT NOT NULL,
+                       UNIQUE (env, thread, kind, id))",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO rows_v6 (env, thread, kind, id, ord, run, live, seq, body)
+                     SELECT env, thread, kind, id, ord, run, live, seq, body FROM rows",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("DROP TABLE rows").execute(&mut *tx).await?;
+                sqlx::query("ALTER TABLE rows_v6 RENAME TO rows")
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
         }
         pool.execute(SCHEMA).await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -368,6 +434,7 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         )))
         .execute(&pool)
         .await?;
+        let _ = incremental_vacuum(&pool).await;
     }
     // Every version keeps the outbox: an older file gains it here, untouched rows and all.
     pool.execute(crate::outbox::SCHEMA).await?;
@@ -663,6 +730,26 @@ pub(crate) async fn commit(
                 .await?;
             continue;
         }
+        if write.trim_disconnected {
+            let ranges: Vec<(f64, f64)> = sqlx::query_as(
+                "DELETE FROM history_ranges WHERE env = ? AND thread = ? RETURNING lo, hi",
+            )
+            .bind(env)
+            .bind(&thread)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (lo, hi) in ranges {
+                sqlx::query(
+                    "DELETE FROM rows WHERE env = ? AND thread = ? AND ord IS NOT NULL AND ord >= ? AND ord <= ?",
+                )
+                .bind(env)
+                .bind(&thread)
+                .bind(lo)
+                .bind(hi)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         for mut span in write.spans {
             let rows = std::mem::take(&mut span.rows);
             if let Some(cursor) = merge_span(&mut tx, env, &thread, span).await? {
@@ -681,20 +768,26 @@ pub(crate) async fn commit(
             match row {
                 Some(row) => {
                     sqlx::query(
-                        "INSERT OR REPLACE INTO rows (env, thread, kind, id, ord, run, live, seq, body)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO rows (env, thread, kind, id, ord, run, live, seq, body)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT (env, thread, kind, id) DO UPDATE SET
+                           ord = excluded.ord,
+                           run = excluded.run,
+                           live = excluded.live,
+                           seq = excluded.seq,
+                           body = excluded.body",
                     )
-                        .bind(env)
-                        .bind(&thread)
-                        .bind(kind)
-                        .bind(id)
-                        .bind(row.ord)
-                        .bind(&row.run)
-                        .bind(row.live)
-                        .bind(seq)
-                        .bind(row.body.to_string())
-                        .execute(&mut *tx)
-                        .await?;
+                    .bind(env)
+                    .bind(&thread)
+                    .bind(kind)
+                    .bind(id)
+                    .bind(row.ord)
+                    .bind(&row.run)
+                    .bind(row.live)
+                    .bind(seq)
+                    .bind(row.body.to_string())
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 None => {
                     sqlx::query(
