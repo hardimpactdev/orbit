@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import '../../tools/sequence-diagram/test/renderer.test.mjs';
 import '../../tools/sequence-diagram/test/flowchart.test.mjs';
+import '../../tools/sequence-diagram/test/flowchart-adversarial.test.mjs';
 
 const BUNDLE = readFileSync(new URL('../sequence-diagram.js', import.meta.url), 'utf8');
 const ADAPTER = readFileSync(new URL('../flow.js', import.meta.url), 'utf8');
