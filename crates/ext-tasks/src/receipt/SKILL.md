@@ -5,13 +5,14 @@ description: Leave the delivery or review receipt for the current Orbit task tur
 
 # Orbit task receipts
 
-From the task checkout, pass the Conn `runId` for your role prompt to
-`~/.orbit/orbit-receipt <turn-id>` and send one JSON object on standard input.
-Read the prompt's `runId` in the Conn thread named in the prompt.
-Write the receipt before you finish. You may write it in a later run of the
-same thread, for example after a background build or subagent you waited on
-ends: name it after the role prompt's `runId` all the same. The helper resolves the Git
-directory and writes to `orbit/receipts/<turn-id>.json` inside it.
+From the task checkout, pass the Conn `runId` of the latest prompt Orbit sent
+you to `~/.orbit/orbit-receipt <turn-id>` and send one JSON object on standard
+input. Every Orbit prompt (the role prompt, or a later one such as a receipt
+reminder) names its Conn thread; read that prompt's `runId` there. Use that
+`runId` even when you write the receipt in a later run of the same thread, for
+example after a background build or subagent you waited on ends. The helper
+resolves the Git directory and writes to `orbit/receipts/<turn-id>.json`
+inside it.
 
 Implementers include `candidate_commit` with the full commit SHA,
 `check_results` as a list of objects with `command` and `status`

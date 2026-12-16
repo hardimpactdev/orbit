@@ -50,6 +50,10 @@ impl Instances for MockGuest {
         assert_eq!(run, RUN);
         ReceiptFile::Present(RECEIPT.into())
     }
+
+    async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
+        Ok(vec![RUN.into()])
+    }
 }
 
 struct Calls(Arc<Relay<MockGuest>>);

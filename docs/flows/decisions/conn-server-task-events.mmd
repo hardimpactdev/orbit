@@ -46,7 +46,7 @@ sequenceDiagram
   %%> - settled means no active or queued run, no pending request, no working or owing subagent, and no awaited background command or monitor
   Conn-->>Agent: Work settled<br/>result run
   %%> Result:
-  %%> - `orbit-agent` reads `.git/orbit/receipts/<run>.json` for each run that ended on the thread since the last settle
+  %%> - `orbit-agent` reads the receipt files in `.git/orbit/receipts/` as they are then (this thread's newest first, bounded), with no memory of its own
   %%> - a permanent refusal is relayed instead, and the Gateway flags `turn_failed` with Conn's text
   Agent->>NATS: Publish settled observation<br/>result run + receipts
   NATS->>GW: Consume observation<br/>Gateway task driver

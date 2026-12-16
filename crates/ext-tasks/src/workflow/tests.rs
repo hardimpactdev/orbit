@@ -63,6 +63,18 @@ fn end(agent: &mut ActiveAgent, run: &str, file: ReceiptFile) -> Transition {
     agent.observe(&settled(&result, &[(run, file)]), ObserveMode::Automated)
 }
 
+/// Orbit's next prompt to `agent` (a nudge or a retry) was accepted as `run`.
+fn dispatch(agent: &mut ActiveAgent, run: &str) {
+    agent.turn = Turn::Accepted {
+        run_id: run.into(),
+        requests: Vec::new(),
+        terminal: false,
+        ended: false,
+        later: Vec::new(),
+    };
+    remember(&mut agent.runs, run);
+}
+
 fn present(value: &Value) -> ReceiptFile {
     ReceiptFile::Present(value.to_string())
 }
@@ -73,11 +85,13 @@ fn active(candidate: Option<Commit>) -> ActiveAgent {
         candidate,
         nudged: false,
         settled: Vec::new(),
+        runs: vec!["run-1".into()],
         turn: Turn::Accepted {
             run_id: "run-1".into(),
             requests: Vec::new(),
             terminal: false,
             ended: false,
+            later: Vec::new(),
         },
     }
 }
@@ -86,7 +100,7 @@ fn active(candidate: Option<Commit>) -> ActiveAgent {
 fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
     assert!(matches!(
         end(&mut active(None), "run-1", present(&delivery())),
-        Transition::Deliver(_)
+        Transition::Deliver(..)
     ));
     for field in ["candidate_commit", "check_results", "verification_summary"] {
         let mut incomplete = delivery();
@@ -110,7 +124,7 @@ fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
     ));
     assert!(matches!(
         end(&mut reviewer, "run-1", present(&approved(HEAD))),
-        Transition::Review(_)
+        Transition::Review(..)
     ));
     for field in ["title", "body", "blocking_findings"] {
         let mut incomplete = approved(HEAD);
@@ -186,12 +200,7 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
         end(&mut implementer, "run-1", ReceiptFile::Missing),
         Transition::Ignore
     ));
-    implementer.turn = Turn::Accepted {
-        run_id: "run-2".into(),
-        requests: Vec::new(),
-        terminal: false,
-        ended: false,
-    };
+    dispatch(&mut implementer, "run-2");
     assert!(matches!(
         end(&mut implementer, "run-1", ReceiptFile::Missing),
         Transition::Ignore
@@ -210,7 +219,7 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
     ));
     assert!(matches!(
         end(&mut implementer, "run-2", present(&delivery())),
-        Transition::Deliver(_)
+        Transition::Deliver(..)
     ));
 
     let mut failed = active(None);
@@ -243,11 +252,12 @@ fn a_receipt_written_after_the_run_ended_waits_for_work_settled() {
         implementer.observe(&finished("run-1"), ObserveMode::Automated),
         Transition::Ignore
     ));
-    // The wake's run ends; the receipt is in place now.
+    // The wake's run ends (recorded as part of this turn); the receipt is in place now.
     assert!(matches!(
         implementer.observe(&finished("wake-1"), ObserveMode::Automated),
-        Transition::Ignore
+        Transition::Ended
     ));
+    assert!(!implementer.nudged);
     let done = settled(
         "wake-1",
         &[
@@ -257,7 +267,7 @@ fn a_receipt_written_after_the_run_ended_waits_for_work_settled() {
     );
     assert!(matches!(
         implementer.observe(&done, ObserveMode::Automated),
-        Transition::Deliver(_)
+        Transition::Deliver(..)
     ));
     assert!(!implementer.nudged);
 
@@ -298,7 +308,7 @@ fn work_settled_before_the_accepted_run_ended_changes_nothing() {
     assert!(!implementer.nudged);
     assert!(matches!(
         end(&mut implementer, "run-1", present(&delivery())),
-        Transition::Deliver(_)
+        Transition::Deliver(..)
     ));
 }
 
@@ -315,12 +325,7 @@ fn settled_without_a_receipt_nudges_once_then_flags_missing_receipt() {
         Transition::Nudge
     ));
     implementer.nudge("write the receipt".into());
-    implementer.turn = Turn::Accepted {
-        run_id: "run-2".into(),
-        requests: Vec::new(),
-        terminal: false,
-        ended: false,
-    };
+    dispatch(&mut implementer, "run-2");
     assert!(matches!(
         end(&mut implementer, "run-2", ReceiptFile::Invalid),
         Transition::Attention(AttentionReason::MissingReceipt)
@@ -349,12 +354,7 @@ fn a_repeated_settle_for_the_same_result_run_decides_once() {
         implementer.observe(&first, ObserveMode::Automated),
         Transition::Ignore
     ));
-    implementer.turn = Turn::Accepted {
-        run_id: "run-2".into(),
-        requests: Vec::new(),
-        terminal: false,
-        ended: false,
-    };
+    dispatch(&mut implementer, "run-2");
     implementer.observe(&finished("run-2"), ObserveMode::Automated);
     assert!(matches!(
         implementer.observe(&first, ObserveMode::Automated),
@@ -365,24 +365,118 @@ fn a_repeated_settle_for_the_same_result_run_decides_once() {
             &settled("run-2", &[("run-2", present(&delivery()))]),
             ObserveMode::Automated
         ),
-        Transition::Deliver(_)
+        Transition::Deliver(..)
     ));
 }
 
-/// Conn refused to report when the work settles: the turn shows it, once.
+/// Conn refused to report when the work settles: the turn end it belongs to shows it, once.
+/// A refusal left over from an earlier end changes nothing on a later turn, also while that
+/// turn still runs; one after a wake of the accepted run counts.
 #[test]
-fn a_refused_wait_is_shown_on_the_task() {
-    let mut implementer = active(None);
-    let refused = Event::WaitRefused {
+fn a_refused_wait_applies_only_to_its_own_turn_end() {
+    let refusal = |run: &str| Event::WaitRefused {
+        run_id: run.into(),
         message: "Conn Server refused to report when the agent's work settles: unknown tool".into(),
     };
+    let mut implementer = active(None);
     assert!(matches!(
-        implementer.observe(&refused, ObserveMode::Automated),
+        implementer.observe(&refusal("run-1"), ObserveMode::Automated),
+        Transition::Ignore
+    ));
+    implementer.observe(&finished("run-1"), ObserveMode::Automated);
+    assert!(matches!(
+        implementer.observe(&refusal("run-1"), ObserveMode::Automated),
         Transition::Refused(message) if message.ends_with("unknown tool")
     ));
     assert!(matches!(
-        implementer.observe(&refused, ObserveMode::Automated),
+        implementer.observe(&refusal("run-1"), ObserveMode::Automated),
         Transition::Ignore
+    ));
+
+    // The nudge's turn: run-1's leftover refusal arrives while run-2 runs, and after it ended.
+    let mut nudged = active(None);
+    nudged.observe(&finished("run-1"), ObserveMode::Automated);
+    nudged.nudge("write the receipt".into());
+    dispatch(&mut nudged, "run-2");
+    assert!(matches!(
+        nudged.observe(&refusal("run-1"), ObserveMode::Automated),
+        Transition::Ignore
+    ));
+    nudged.observe(&finished("run-2"), ObserveMode::Automated);
+    assert!(matches!(
+        nudged.observe(&refusal("run-1"), ObserveMode::Automated),
+        Transition::Ignore
+    ));
+    // A wake of run-2 ends; the wait after it is refused: that is this turn's.
+    assert!(matches!(
+        nudged.observe(&finished("wake-2"), ObserveMode::Automated),
+        Transition::Ended
+    ));
+    assert!(matches!(
+        nudged.observe(&refusal("wake-2"), ObserveMode::Automated),
+        Transition::Refused(_)
+    ));
+}
+
+/// After a nudge, a valid receipt named after any run Orbit dispatched to the agent in this
+/// step hands off, the role prompt's or the nudge's, and the handoff names that run. One
+/// named after an earlier step's run or a run Orbit did not dispatch is refused.
+#[test]
+fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
+    let nudged = || {
+        let mut agent = active(None);
+        assert!(matches!(
+            end(&mut agent, "run-1", ReceiptFile::Missing),
+            Transition::Nudge
+        ));
+        agent.nudge("write the receipt".into());
+        dispatch(&mut agent, "run-2");
+        agent.observe(&finished("run-2"), ObserveMode::Automated);
+        agent
+    };
+    for named in ["run-1", "run-2"] {
+        let mut agent = nudged();
+        let done = settled("wake-9", &[(named, present(&delivery()))]);
+        assert!(
+            matches!(
+                agent.observe(&done, ObserveMode::Automated),
+                Transition::Deliver(run, _) if run == named
+            ),
+            "{named}"
+        );
+    }
+    // The accepted run's receipt wins over an older one.
+    let mut agent = nudged();
+    let both = settled(
+        "wake-9",
+        &[
+            ("run-1", present(&delivery())),
+            ("run-2", present(&delivery())),
+        ],
+    );
+    assert!(matches!(
+        agent.observe(&both, ObserveMode::Automated),
+        Transition::Deliver(run, _) if run == "run-2"
+    ));
+    // An earlier step's run (another ActiveAgent's) and an undispatched run: refused.
+    for foreign in ["run-0-previous-step", "run:thread:7"] {
+        let mut agent = nudged();
+        let done = settled("wake-9", &[(foreign, present(&delivery()))]);
+        assert!(
+            matches!(
+                agent.observe(&done, ObserveMode::Automated),
+                Transition::Attention(AttentionReason::MissingReceipt)
+            ),
+            "{foreign}"
+        );
+    }
+    // A review still has to name the candidate, whichever dispatched run it is named after.
+    let mut reviewer = active(Commit::parse(HEAD));
+    reviewer.observe(&finished("run-1"), ObserveMode::Automated);
+    let wrong = settled("wake-1", &[("run-1", present(&approved(OTHER)))]);
+    assert!(matches!(
+        reviewer.observe(&wrong, ObserveMode::Automated),
+        Transition::Nudge
     ));
 }
 
@@ -444,7 +538,9 @@ async fn accept(task: i64, run: &str, role: Role, expected_prompt: &str) -> (i64
         requests: Vec::new(),
         terminal: false,
         ended: false,
+        later: Vec::new(),
     };
+    remember(&mut active.runs, run);
     store::save(task, &workflow).await.unwrap();
     (id, conversation)
 }
@@ -468,9 +564,11 @@ async fn apply(task: i64, observation: &Observation) -> bool {
     let Some(turn) = prepare(task, observation).await.unwrap() else {
         return false;
     };
-    tasks::transaction(async { advance(task, observation, turn).await })
-        .await
-        .unwrap();
+    Box::pin(tasks::transaction(async {
+        advance(task, observation, turn).await
+    }))
+    .await
+    .unwrap();
     true
 }
 
@@ -817,8 +915,10 @@ async fn a_receipt_from_a_later_run_hands_off_once_when_the_work_settles(_app: A
     ];
     let foreign = observation("agent-other", "settled-other", settled("wake-1", &receipts));
     assert!(!apply(group.id, &foreign).await);
+    // The wake's end is recorded for the turn, and decides nothing.
     let wake = observation(&thread, "finished-wake-1", finished("wake-1"));
-    assert!(!apply(group.id, &wake).await);
+    assert!(apply(group.id, &wake).await);
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
 
     let done = observation(&thread, "settled-wake-1", settled("wake-1", &receipts));
     assert!(apply(group.id, &done).await);
@@ -876,6 +976,7 @@ async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application)
         &thread,
         "refused-delivery-1",
         Event::WaitRefused {
+            run_id: "delivery-1".into(),
             message: text.into(),
         },
     );
@@ -886,6 +987,7 @@ async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application)
                 "agent-other",
                 "refused-other",
                 Event::WaitRefused {
+                    run_id: "delivery-1".into(),
                     message: text.into()
                 }
             )
@@ -1277,6 +1379,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
             candidate: None,
             nudged: false,
             settled: Vec::new(),
+            runs: Vec::new(),
             turn: Turn::Pending {
                 request_id: req_id,
                 prompt: None,

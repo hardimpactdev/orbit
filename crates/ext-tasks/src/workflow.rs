@@ -297,10 +297,25 @@ struct ActiveAgent {
     /// settle of one of them (a replay, a reconnect, a relay restart) decides nothing again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     settled: Vec<String>,
+    /// The runs Orbit dispatched to this agent in this step (its role prompt, nudges and
+    /// retries), oldest first. A valid receipt named after any of them hands off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<String>,
 }
 
-/// Result runs remembered per agent.
+/// Result runs, dispatched runs and later ended runs remembered per agent turn.
 const SETTLED_RUNS: usize = 16;
+
+/// Keeps the newest [`SETTLED_RUNS`] entries.
+fn remember(list: &mut Vec<String>, run: &str) {
+    if list.iter().any(|known| known == run) {
+        return;
+    }
+    if list.len() == SETTLED_RUNS {
+        list.remove(0);
+    }
+    list.push(run.to_owned());
+}
 
 const MAX_BUFFERED_OBSERVATIONS: usize = 64;
 
@@ -388,9 +403,12 @@ enum Turn {
         requests: Vec<Request>,
         terminal: bool,
         /// Conn reported `turn_finished` for `run_id`. The receipt decision waits for the
-        /// thread's next `work_settled`.
+        /// thread's next settle.
         #[serde(default)]
         ended: bool,
+        /// Runs of the thread that ended after `run_id` did (the wakes it started).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        later: Vec<String>,
     },
 }
 
@@ -416,9 +434,10 @@ enum Transition {
     /// Conn refused to report when the work settles; its text.
     Refused(String),
     Nudge,
-    Deliver(Delivery),
-    InteractiveEnded(Option<Delivery>),
-    Review(Review),
+    /// A valid receipt, with the dispatched run it is named after.
+    Deliver(String, Delivery),
+    InteractiveEnded(Option<(String, Delivery)>),
+    Review(String, Review),
 }
 
 impl ActiveAgent {
@@ -438,6 +457,7 @@ impl ActiveAgent {
             requests,
             terminal,
             ended,
+            later,
         } = &mut self.turn
         else {
             return Transition::Ignore;
@@ -489,35 +509,49 @@ impl ActiveAgent {
                 *ended = true;
                 Transition::Ended
             }
+            // A wake of the accepted run ended: a refused wait after it belongs to this turn.
+            Event::TurnFinished { run_id: observed }
+            | Event::TurnFailed {
+                run_id: observed, ..
+            } if *ended && observed != run_id && !later.contains(observed) => {
+                remember(later, observed);
+                Transition::Ended
+            }
             // The receipt is read when Conn says the agent's work is settled, never at a run's
             // end: a background command or subagent can outlive the run, and a later run writes
             // it. Only a settle after the accepted run ended counts, once per result run, and
-            // the receipt is still the accepted run's.
+            // the receipt is one named after a run Orbit dispatched to this agent in this step:
+            // the accepted run first, then the earlier ones, newest first.
             Event::WorkSettled {
                 run_id: result,
                 receipts,
             } if *ended && !self.settled.contains(result) => {
-                if self.settled.len() == SETTLED_RUNS {
-                    self.settled.remove(0);
-                }
-                self.settled.push(result.clone());
-                let file = receipts
-                    .iter()
-                    .find(|receipt| receipt.run_id == *run_id)
-                    .map_or(&ReceiptFile::Missing, |receipt| &receipt.receipt);
+                remember(&mut self.settled, result);
+                let dispatched = std::iter::once(&*run_id)
+                    .chain(self.runs.iter().rev().filter(|run| *run != run_id));
+                let files: Vec<(&String, &ReceiptFile)> = dispatched
+                    .filter_map(|run| {
+                        receipts
+                            .iter()
+                            .find(|receipt| receipt.run_id == *run)
+                            .map(|receipt| (run, &receipt.receipt))
+                    })
+                    .collect();
                 if mode == ObserveMode::InteractiveEditing {
                     if *terminal {
                         return Transition::Ignore;
                     }
                     *terminal = true;
-                    return Transition::InteractiveEnded(receipt::read::<Delivery>(file));
+                    return Transition::InteractiveEnded(files.iter().find_map(|(run, file)| {
+                        receipt::read::<Delivery>(file).map(|delivery| ((*run).clone(), delivery))
+                    }));
                 }
-                let valid = match &self.candidate {
-                    None => receipt::read(file).map(Transition::Deliver),
+                let valid = files.iter().find_map(|(run, file)| match &self.candidate {
+                    None => receipt::read(file).map(|d| Transition::Deliver((*run).clone(), d)),
                     Some(expected) => receipt::read::<Review>(file)
                         .filter(|review| &review.commit == expected)
-                        .map(Transition::Review),
-                };
+                        .map(|r| Transition::Review((*run).clone(), r)),
+                });
                 if let Some(valid) = valid {
                     return valid;
                 }
@@ -532,8 +566,12 @@ impl ActiveAgent {
                     Transition::Nudge
                 }
             }
-            // Without Conn's answer the turn would wait silently: show the refusal.
-            Event::WaitRefused { message } if !*terminal => {
+            // Without Conn's answer the turn would wait silently: show the refusal, but only
+            // one that belongs to this turn's end (its accepted run, or a wake after it).
+            Event::WaitRefused {
+                run_id: refused,
+                message,
+            } if !*terminal && *ended && (refused == run_id || later.contains(refused)) => {
                 *terminal = true;
                 Transition::Refused(message.clone())
             }
@@ -649,6 +687,7 @@ async fn queue(
         candidate,
         nudged: false,
         settled: Vec::new(),
+        runs: Vec::new(),
         turn: Turn::Pending {
             request_id: Uuid::new_v4(),
             prompt: Some(prompt),
@@ -1054,7 +1093,9 @@ fn dispatch_inner<'a>(
                                     requests: Vec::new(),
                                     terminal: false,
                                     ended: false,
+                                    later: Vec::new(),
                                 };
+                                remember(&mut active.runs, &accepted.run_id);
                                 taken
                             }
                             Turn::Accepted { .. } => Vec::new(),
@@ -1091,7 +1132,7 @@ fn dispatch_inner<'a>(
                             let approved_subtask = work != task
                                 && matches!(
                                     &turn.transition,
-                                    Transition::Review(review)
+                                    Transition::Review(_, review)
                                         if matches!(review.verdict, Verdict::Approved { .. })
                                 );
                             replayed_finish = Some((obs.instance_id, work, approved_subtask));
@@ -1238,7 +1279,7 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
         ) {
             let work = turn.workflow.work;
             if work != task
-                && matches!(&turn.transition, Transition::Review(review) if matches!(review.verdict, Verdict::Approved { .. }))
+                && matches!(&turn.transition, Transition::Review(_, review) if matches!(review.verdict, Verdict::Approved { .. }))
             {
                 let agents = store::agents(task, Some(work)).await?;
                 metrics::refresh(&*host, observation.instance_id, &agents, Pull::Checkpoint)
@@ -1359,12 +1400,9 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 "Your turn ended without a valid {required} receipt.{commit} Follow ~/.orbit/receipt/SKILL.md and write the receipt for this turn with ~/.orbit/orbit-receipt."
             ));
         }
-        Transition::Deliver(receipt) => {
-            // The receipt and its handoff belong to the accepted run, whichever run settled.
-            let Turn::Accepted { run_id, .. } = &active.turn else {
-                return Ok(());
-            };
-            let run_id = &run_id.clone();
+        Transition::Deliver(run_id, receipt) => {
+            // The handoff names the dispatched run the receipt is named after.
+            let run_id = &run_id;
             let handoff = store::handoff(
                 task,
                 workflow.work,
@@ -1381,18 +1419,18 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             };
         }
         Transition::InteractiveEnded(delivery) => {
-            // The receipt and its handoff belong to the accepted run, whichever run settled.
+            // The turn's run; the handoff names the run its receipt is named after.
             let Turn::Accepted { run_id, .. } = &active.turn else {
                 return Ok(());
             };
             let run_id = &run_id.clone();
             let agent_id = active.id;
-            let candidate = if let Some(receipt) = delivery {
+            let candidate = if let Some((receipt_run, receipt)) = delivery {
                 let handoff = store::handoff(
                     task,
                     workflow.work,
                     agent_id,
-                    run_id,
+                    &receipt_run,
                     Receipt::Delivery(&receipt),
                 )
                 .await?;
@@ -1419,12 +1457,9 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 candidate,
             };
         }
-        Transition::Review(receipt) => {
-            // The receipt and its handoff belong to the accepted run, whichever run settled.
-            let Turn::Accepted { run_id, .. } = &active.turn else {
-                return Ok(());
-            };
-            let run_id = &run_id.clone();
+        Transition::Review(run_id, receipt) => {
+            // The handoff names the dispatched run the receipt is named after.
+            let run_id = &run_id;
             store::handoff(
                 task,
                 workflow.work,
@@ -2360,6 +2395,7 @@ pub(crate) async fn interactive_turn(
                     candidate: None,
                     nudged: false,
                     settled: Vec::new(),
+                    runs: Vec::new(),
                     turn: Turn::Pending {
                         request_id,
                         // Never store caller follow-up prompt text in the database; keep only its hash in last_request.

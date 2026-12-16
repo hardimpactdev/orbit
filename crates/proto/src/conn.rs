@@ -50,13 +50,16 @@ pub enum Event {
     /// background command or monitor runs. `run_id` is the run Conn names as the result.
     WorkSettled {
         run_id: String,
-        /// The receipt file of each run whose `turn_finished` the node relayed for this thread
-        /// since its previous settle, and of `run_id`, read when the work settled.
+        /// The receipt files in the task instance's receipts folder when the work settled, read
+        /// then: this thread's newest runs first, bounded in count and size. The Tasks
+        /// extension picks the one it can use.
         receipts: Vec<RunReceipt>,
     },
-    /// Conn Server refused, for good, to report when this thread's work settles (the session
-    /// or the tool was refused). `message` is Conn's refusal, without secrets.
+    /// Conn Server refused, for good, to report when this thread's work settles after the run
+    /// `run_id` ended (the session or the tool was refused). `message` is Conn's refusal,
+    /// without secrets.
     WaitRefused {
+        run_id: String,
         message: String,
     },
     TurnFailed {

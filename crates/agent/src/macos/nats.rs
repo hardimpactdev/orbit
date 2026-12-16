@@ -1688,6 +1688,10 @@ mod tests {
         async fn receipt(&self, _: u64, _: &str) -> orbit_proto::conn::ReceiptFile {
             orbit_proto::conn::ReceiptFile::Missing
         }
+
+        async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
     }
 
     #[tokio::test]

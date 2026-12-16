@@ -121,13 +121,18 @@ impl Session {
                 "clientInfo": {"name": "orbit-agent", "version": env!("CARGO_PKG_VERSION")}
             }
         })))
-        .await?;
+        .await
+        .map_err(|end| match end {
+            WaitEnd::Evicted => WaitEnd::Refused(refusal("its MCP endpoint answered HTTP 404.")),
+            end => end,
+        })?;
         let id = response
             .headers()
             .get("mcp-session-id")
             .cloned()
             .ok_or_else(|| WaitEnd::Refused("Conn Server opened no MCP session.".into()))?;
         let mcp = WaitMcp {
+            http: http.clone(),
             origin: self.origin.clone(),
             token: self.token.clone(),
             id,
@@ -181,8 +186,10 @@ impl Session {
     }
 }
 
-/// An MCP session that asks Conn Server whether a thread's work is settled.
+/// An MCP session that asks Conn Server whether a thread's work is settled. Dropping it ends
+/// the session in Conn, also when its wait is abandoned with the stream.
 pub(super) struct WaitMcp {
+    http: Client,
     origin: String,
     token: Zeroizing<String>,
     id: reqwest::header::HeaderValue,
@@ -195,6 +202,8 @@ pub(super) enum WaitEnd {
     Refused(String),
     /// Conn refused the session (HTTP 401 or 403); a new session may be accepted.
     Auth,
+    /// Conn no longer knows the MCP session (HTTP 404): it evicts old ones. Open a new one.
+    Evicted,
     /// The connection dropped or Conn answered with a server error: ask again with the stream.
     Dropped,
 }
@@ -245,15 +254,21 @@ impl WaitMcp {
         };
         settled(&reply).ok_or_else(unreadable)?
     }
+}
 
+impl Drop for WaitMcp {
     /// Ends the MCP session; Conn keeps transport sessions in memory.
-    pub(super) fn close(self, http: &Client) {
-        let close = http
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let close = self
+            .http
             .delete(format!("{}/mcp", self.origin))
             .bearer_auth(self.token.as_str())
-            .header("mcp-session-id", self.id)
+            .header("mcp-session-id", self.id.clone())
             .timeout(Duration::from_secs(2));
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             let _ = close.send().await;
         });
     }
@@ -304,8 +319,9 @@ async fn wait_send(request: RequestBuilder) -> Result<Response, WaitEnd> {
     match response.status() {
         status if status.is_success() => Ok(response),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(WaitEnd::Auth),
-        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Err(WaitEnd::Refused(refusal(
-            &format!("its MCP endpoint answered HTTP {}.", response.status()),
+        StatusCode::NOT_FOUND => Err(WaitEnd::Evicted),
+        StatusCode::METHOD_NOT_ALLOWED => Err(WaitEnd::Refused(refusal(
+            "its MCP endpoint answered HTTP 405.",
         ))),
         _ => Err(WaitEnd::Dropped),
     }
