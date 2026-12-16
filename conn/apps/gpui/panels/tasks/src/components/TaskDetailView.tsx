@@ -8,24 +8,22 @@ import remarkGfm from "remark-gfm";
 import { type TasksError, tasksErrorNotice } from "@/lib/board";
 import {
   type AgentRow,
-  type StatusTone,
   type SubtaskLead,
   agentRowText,
   agentStateText,
-  agentStateTone,
   agentsFor,
   subtaskLead,
   subtaskMetaText,
   subtaskRowMeta,
   subtaskStatusText,
   taskEnvironment,
-  taskStatusText,
   taskUsage,
 } from "@/lib/detail";
 import { DASH, formatDiffCount } from "@/lib/format";
 import type { Subtask, TaskAgent, TaskDetail, TaskMetrics, TasksDetailTab, TasksLiveStatus } from "@/types";
 import { liveStatusLabel, pullRequestPresentation } from "@/lib/presentation";
-import { LoadingState, Tooltip } from "./chrome";
+import { type DisplayStatus, agentDisplayStatus, taskDisplayStatus } from "@/lib/status";
+import { LoadingState, StatusIndicator, Tooltip } from "./chrome";
 import { Icon, type IconName, ProviderMark } from "./Icon";
 
 const DETAIL_PAD_X_PX = 18;
@@ -78,21 +76,6 @@ function parseHttpUrl(href: string | undefined): string | null {
 /** A brief as text: the decoder already defaults it, and the view never trusts that blindly. */
 function briefText(value: unknown): string {
   return typeof value === "string" ? value : "";
-}
-
-function toneColor(tone: StatusTone): string {
-  switch (tone) {
-    case "success":
-      return "var(--success)";
-    case "info":
-      return "var(--info)";
-    case "warning":
-      return "var(--warning)";
-    case "destructive":
-      return "var(--destructive)";
-    case "muted":
-      return "color-mix(in srgb, var(--muted-foreground) 45%, transparent)";
-  }
 }
 
 function MarkdownBrief({ source, onOpenLink }: { source: string; onOpenLink: (url: string) => void }) {
@@ -275,6 +258,7 @@ function DiffStat({ added, deleted }: { added: number; deleted: number }) {
 function KeyValues({ task, onOpenPullRequest }: { task: TaskDetail; onOpenPullRequest: (url: string) => void }) {
   const environment = taskEnvironment(task);
   const usage = taskUsage(task.metrics);
+  const status = taskDisplayStatus(task);
   const envState: [string, boolean] | null =
     environment === "disposed"
       ? ["removed", true]
@@ -291,7 +275,8 @@ function KeyValues({ task, onOpenPullRequest }: { task: TaskDetail; onOpenPullRe
   return (
     <div className="flex w-full flex-col gap-1.5">
       <MetaRow icon="circle" label="Status">
-        <span className="truncate">{taskStatusText(task.status)}</span>
+        <StatusIndicator status={status} size={14} />
+        <span className="truncate">{status.label}</span>
       </MetaRow>
       <MetaRow icon="server" label="Workspace">
         {workspace ? (
@@ -468,41 +453,19 @@ function SubtaskSummary({ task, subtask }: { task: TaskDetail; subtask: Subtask 
   );
 }
 
-function AgentIcon({ agent, tone }: { agent: TaskAgent; tone: StatusTone }) {
+/** An agent's provider mark with its status as the thread-list badge. */
+function AgentIcon({ agent, status }: { agent: TaskAgent; status: DisplayStatus }) {
   return (
-    <span className="relative flex size-4 shrink-0 items-center justify-center">
-      <ProviderMark provider={agent.provider} size={14} color="var(--muted-foreground)" />
-      <span
-        aria-hidden
-        className="absolute size-2 rounded-full"
-        style={{ right: -3, bottom: -3, background: toneColor(tone), border: "1.5px solid var(--background)" }}
-      />
+    <span className="flex size-4 shrink-0 items-center justify-center">
+      <StatusIndicator status={status} ring="var(--background)">
+        <ProviderMark provider={agent.provider} size={14} color="var(--muted-foreground)" />
+      </StatusIndicator>
     </span>
   );
 }
 
 function LeadIcon({ lead }: { lead: SubtaskLead }) {
-  switch (lead.kind) {
-    case "agent":
-      return <AgentIcon agent={lead.agent} tone={lead.tone} />;
-    case "done":
-      return <Icon name="check" size={16} className="text-muted-foreground" />;
-    case "not_started":
-      return <Icon name="circle" size={16} style={{ color: "color-mix(in srgb, var(--muted-foreground) 40%, transparent)" }} />;
-    case "state":
-      switch (lead.tone) {
-        case "success":
-          return <Icon name="check" size={16} className="text-muted-foreground" />;
-        case "info":
-          return <Icon name="circle-dashed" size={16} className="text-info-foreground" />;
-        case "warning":
-          return <Icon name="error-circle" size={16} className="text-warning-foreground" />;
-        case "destructive":
-          return <Icon name="close" size={16} className="text-destructive-foreground" />;
-        case "muted":
-          return <Icon name="circle" size={16} className="text-muted-foreground" />;
-      }
-  }
+  return lead.kind === "agent" ? <AgentIcon agent={lead.agent} status={lead.status} /> : <StatusIndicator status={lead.status} />;
 }
 
 function SubtasksList(props: TaskDetailViewProps & { task: TaskDetail }) {
@@ -586,18 +549,19 @@ function SubtasksList(props: TaskDetailViewProps & { task: TaskDetail }) {
 }
 
 function AgentState({ agent }: { agent: TaskAgent }) {
-  if (agent.needs_input === true || agent.state === "asking_for_input") {
+  const status = agentDisplayStatus(agent);
+  if (status.state === "question") {
     return (
       <span className="flex shrink-0 items-center gap-1 text-ui font-medium text-warning-foreground">
-        <Icon name="question" size={14} />
+        <StatusIndicator status={status} size={14} />
         Input
       </span>
     );
   }
-  if (agent.state === "working") {
+  if (status.state === "working") {
     return (
-      <span aria-label="Working" className="flex shrink-0 items-center text-info-foreground">
-        <Icon name="circle-dashed" size={14} />
+      <span className="flex shrink-0 items-center">
+        <StatusIndicator status={status} size={14} />
       </span>
     );
   }
@@ -626,7 +590,7 @@ function AgentRowView({
   const content = (
     <>
       <span className="mt-0.5">
-        <AgentIcon agent={row.agent} tone={agentStateTone(row.agent)} />
+        <AgentIcon agent={row.agent} status={agentDisplayStatus(row.agent)} />
       </span>
       <span className="flex min-w-0 flex-1 flex-col text-left">
         <span className="text-sm leading-[21px] font-medium text-foreground [overflow-wrap:anywhere]">{title}</span>

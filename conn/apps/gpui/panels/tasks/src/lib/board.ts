@@ -1,4 +1,4 @@
-// The Tasks board: lanes, search, card text, status dots, project monograms and board settings.
+// The Tasks board: lanes, search, card text, project monograms and board settings.
 // Port of the native `conn-orbit/src/{board,tasks}.rs` and `panels/tasks/format.rs`.
 
 import type {
@@ -7,12 +7,12 @@ import type {
   TaskLane,
   TaskStatus,
   TaskSummary,
-  TaskAttention,
   TaskProject,
 } from "@/types";
 import { formatDuration, formatRelativeTimeLabel, parseDateMs } from "./format";
 import { INSIGHTS, isInsightsPeriod } from "./insights";
 import { decodeTasksPage } from "./omega";
+import { taskDisplayStatus } from "./status";
 
 /** Every lane in board order, with its label (native `TaskLane::ALL`). */
 export const ALL_LANES: readonly { id: TaskLane; label: string }[] = [
@@ -51,24 +51,6 @@ export function laneOf(status: TaskStatus): TaskLane {
 
 export function laneForTask(task: TaskSummary): TaskLane {
   return laneOf(task.status);
-}
-
-export type TaskLabelTone = "info" | "warning" | "destructive" | "muted";
-
-export interface TaskLabel {
-  label: string;
-  tone: TaskLabelTone;
-}
-
-/** The finer state a card names inside its lane, or `null` when the lane says enough. */
-export function taskLabel(status: TaskStatus, attention: TaskAttention | null | undefined): TaskLabel | null {
-  if (attention?.kind === "question") return { label: "Needs answer", tone: "warning" };
-  if (status === "failed") return { label: "Failed", tone: "destructive" };
-  if (status === "cancelled") return { label: "Cancelled", tone: "muted" };
-  if (attention && attention.kind !== "observation") return { label: "Blocked", tone: "destructive" };
-  if (status === "reviewing" || status === "waiting_for_review") return { label: "In review", tone: "info" };
-  if (status === "running" || status === "settling") return { label: "Working", tone: "info" };
-  return null;
 }
 
 /** Search matches the title, the project, the task number (with or without "#") and the machine. */
@@ -130,23 +112,12 @@ export function taskCardDetail(task: TaskSummary): string {
   return parts.join(" · ");
 }
 
-export type StatusDot = "working" | "waiting" | "done" | "failed";
-
-/** The dot on the card's leading icon. Cancelled and unstarted tasks have none. */
-export function taskStatusDot(task: TaskSummary): StatusDot | null {
-  if (task.attention?.kind === "question") return "waiting";
-  if (taskLabel(task.status, task.attention)?.tone === "destructive") return "failed";
-  if (task.status === "cancelled") return null;
-  if (task.status === "completed") return "done";
-  return laneForTask(task) === "in_progress" ? "working" : null;
-}
-
 /**
  * Time text at a card's top right. Working cards show the elapsed duration since `created_at`;
  * all others show the relative last activity.
  */
 export function taskCardTimeLabel(task: TaskSummary, nowMs: number): string {
-  if (taskStatusDot(task) === "working") {
+  if (taskDisplayStatus(task).state === "working") {
     const created = parseDateMs(task.created_at);
     return formatDuration(created === null ? 0 : Math.max(0, nowMs - created));
   }
