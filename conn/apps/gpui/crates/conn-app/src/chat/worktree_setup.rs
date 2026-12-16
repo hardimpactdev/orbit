@@ -261,6 +261,7 @@ impl ChatView {
 
     /// Applies the list changes of a card that came, went or changed.
     fn resync_timeline(&mut self) {
+        let position = self.reading_position();
         let stats = self.cache.resync(
             &self.entry_timings,
             &self.turn_checkpoints,
@@ -279,6 +280,9 @@ impl ChatView {
                 stats.splice_start..stats.splice_old_end,
                 stats.splice_new_end - stats.splice_start,
             );
+            if let Some(position) = position {
+                self.restore_position(&position);
+            }
         }
     }
 

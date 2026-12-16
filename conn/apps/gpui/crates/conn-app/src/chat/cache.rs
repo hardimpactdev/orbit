@@ -360,6 +360,17 @@ fn single_line_preview(text: &str) -> String {
     out
 }
 
+fn approx_text_lines(text: &str, chars_per_line: usize) -> f32 {
+    let mut lines = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            lines = lines.saturating_add(trimmed.len().div_ceil(chars_per_line).max(1));
+        }
+    }
+    lines.max(1) as f32
+}
+
 fn assistant_excerpt(markdown: &str) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
@@ -475,6 +486,43 @@ impl RowCache {
     pub(super) fn turns_above(&self, top_item_index: usize) -> usize {
         self.toc
             .partition_point(|entry| entry.item_index < top_item_index)
+    }
+
+    /// Conservative vertical height estimate (in px) of virtual items above `top_item_index`,
+    /// stopping once `limit_px` is exceeded. Synthetic `LoadEarlier` rows contribute zero so
+    /// the pagination control never counts as readable runway.
+    pub(super) fn estimated_height_above(&self, top_item_index: usize, limit_px: f32) -> f32 {
+        let mut height = 0.0f32;
+        let end = top_item_index.min(self.items.len());
+        for item in &self.items[..end] {
+            height += self.estimated_item_height(item);
+            if height > limit_px {
+                return height;
+            }
+        }
+        height
+    }
+
+    fn estimated_item_height(&self, item: &VirtualItem) -> f32 {
+        match item {
+            VirtualItem::LoadEarlier { .. } | VirtualItem::Approval { .. } => 0.0,
+            VirtualItem::User { row_idx, .. } => match &self.rows[*row_idx].entry {
+                TimelineEntry::User { text, .. } => 40.0 + approx_text_lines(text, 72) * 20.0,
+                _ => 60.0,
+            },
+            VirtualItem::Assistant { row_idx, .. } => match &self.rows[*row_idx].entry {
+                TimelineEntry::Assistant { markdown, .. } => {
+                    28.0 + approx_text_lines(markdown, 80) * 20.0
+                }
+                _ => 48.0,
+            },
+            VirtualItem::WorkGroup { .. } => 32.0,
+            VirtualItem::Card { .. }
+            | VirtualItem::Notice { .. }
+            | VirtualItem::ChangedFiles { .. }
+            | VirtualItem::WorktreeSetup { .. }
+            | VirtualItem::Working => 48.0,
+        }
     }
 
     pub(super) fn prompt_at(&self, index: usize) -> Option<&str> {
@@ -1675,5 +1723,74 @@ mod tests {
         assert!(matches!(items[2], VirtualItem::WorkGroup { .. }));
         assert!(matches!(items[3], VirtualItem::Card { row_idx: 3 }));
         assert!(matches!(items[4], VirtualItem::WorkGroup { .. }));
+    }
+
+    #[test]
+    fn estimated_height_above_excludes_load_earlier_and_tracks_short_typical_and_partial_turns() {
+        let mut cache = RowCache::default();
+        let make_user = |n: usize, text: &str| TimelineEntry::User {
+            id: format!("u-{n}"),
+            text: text.to_owned(),
+            created_by_agent: false,
+            sender: None,
+            created_at: None,
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some(format!("run-{n}")),
+        };
+        let make_assistant = |n: usize, md: &str| TimelineEntry::Assistant {
+            id: format!("a-{n}"),
+            markdown: md.to_owned(),
+            streaming: false,
+            created_at: None,
+            run_id: Some(format!("run-{n}")),
+            status: ItemStatus::Completed,
+        };
+
+        // Oversized partial turn (no user prompt loaded yet) with LoadEarlier at ix 0.
+        let partial = vec![make_assistant(1, "Part of a long turn")];
+        cache.sync(
+            &partial,
+            &empty_timings(),
+            &empty_checkpoints(),
+            false,
+            true,
+            false,
+        );
+        assert_eq!(cache.turns_above(1), 0, "no prompt above partial turn");
+        assert!(
+            cache.estimated_height_above(1, 3_200.0).abs() < f32::EPSILON,
+            "LoadEarlier at ix 0 must contribute 0px to readable runway"
+        );
+
+        // Short 1-line turns: 10 turns stays well under a 3200px delayed-page runway,
+        // while 40 short turns exceeds the limit and short-circuits.
+        let short_entries: Vec<TimelineEntry> = (0..40)
+            .flat_map(|n| [make_user(n, "ok"), make_assistant(n, "done")])
+            .collect();
+        cache.sync(
+            &short_entries,
+            &empty_timings(),
+            &empty_checkpoints(),
+            false,
+            true,
+            false,
+        );
+        let ten_turns_top = 1 + 10 * 2;
+        assert_eq!(
+            cache.turns_above(ten_turns_top),
+            10,
+            "ten short turns above"
+        );
+        assert!(
+            cache.estimated_height_above(ten_turns_top, 3_200.0) < 3_200.0,
+            "ten short turns should still qualify for vertical-runway prefetch"
+        );
+        let forty_turns_top = 1 + 40 * 2;
+        assert!(
+            cache.estimated_height_above(forty_turns_top, 3_200.0) > 3_200.0,
+            "forty short turns should exceed the prefetch runway"
+        );
     }
 }

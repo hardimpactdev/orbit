@@ -438,6 +438,12 @@ pub(crate) struct ChatView {
     composer_height_applied: f32,
     /// Last measured bounds of the chat timeline container, used for drag-selection edge auto-scroll.
     timeline_bounds: Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
+    /// Negative-offset reading position waiting for the next prepaint to measure newly spliced
+    /// items above the anchored row (e.g. while paused on `LoadEarlier`).
+    pending_anchor: std::cell::RefCell<Option<ReadingPosition>>,
+    /// Entry id where the newest retained page starts when prepending an older page would evict
+    /// it (`ThreadState::older_prepend_evict_start`).
+    older_evict_entry_id: Option<String>,
     /// True while a left-button drag started inside the chat timeline is in progress.
     selection_drag_active: bool,
     /// Set while the selection auto-scroll dispatches its own pointer move, so that move
@@ -733,6 +739,8 @@ impl ChatView {
             model_label: "Default model".to_owned(),
             workspace_root: None,
             list_state,
+            pending_anchor: std::cell::RefCell::new(None),
+            older_evict_entry_id: None,
             whole_outline: None,
             anchored_prompt: None,
             has_newer_history: false,
