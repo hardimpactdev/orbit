@@ -233,8 +233,8 @@ pub struct Engine {
     /// The threads the last [`Self::update_kept`] keeps on the device apart from being open;
     /// `None` before the first.
     kept: Option<HashSet<String>>,
-    /// The capped subset of [`Self::kept`] that stays live-subscribed in the background; `None`
-    /// before the first [`Self::update_kept`].
+    /// The capped subset of [`Self::kept`] that stays live-subscribed in the background
+    /// (excluding watch-only sidebar probes); `None` before the first [`Self::update_kept`].
     live_kept: Option<HashSet<String>>,
     /// With [`Settings::cover_active`]: the threads the last [`Self::update_kept`] found working
     /// or waiting on the user.
@@ -265,8 +265,9 @@ pub struct Engine {
     next_generation: u64,
     runtime: tokio::runtime::Handle,
     perf: Perf,
-    /// With [`Settings::ready_turns`]: threads with a fill pass running, shared with the pass.
-    filling: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    /// With [`Settings::ready_turns`]: active fill passes by thread, shared with each pass so
+    /// revocation can cancel stale work without blocking re-eligibility or reset.
+    filling: std::sync::Arc<std::sync::Mutex<FillState>>,
     /// With [`Settings::ready_turns`]: bounds the passes running at once.
     fill_gate: std::sync::Arc<tokio::sync::Semaphore>,
     /// Currently live subagent records per thread in this environment, seeded from SQLite at
@@ -423,7 +424,21 @@ impl Engine {
     }
 
     pub fn set_settings(&mut self, settings: Settings) {
+        let previous_want = self.settings.ready_turns.filter(|want| *want > 0);
         self.settings = settings;
+        let next_want = self.settings.ready_turns.filter(|want| *want > 0);
+        if next_want.is_none() {
+            self.revoke_all_fills();
+        } else if previous_want != next_want {
+            self.revoke_all_fills();
+            for id in self.subscribed.keys() {
+                if self.is_synchronized(id) && self.is_fill_eligible(id) {
+                    self.fill(id);
+                }
+            }
+        } else {
+            self.revoke_ineligible_fills();
+        }
         self.evict();
     }
 
@@ -550,6 +565,7 @@ impl Engine {
                     .as_ref()
                     .is_none_or(|live| live.contains(&id))
             {
+                self.revoke_fill_if_ineligible(&id);
                 continue;
             }
             if self.is_kept(&id) || self.held.contains_key(&id) {
@@ -603,6 +619,7 @@ impl Engine {
         if !self.is_current_generation(thread, generation) {
             return (false, false);
         }
+        let was_fill_eligible = self.is_fill_eligible(thread);
         let mut live_subagents_changed = self.update_live_subagents(thread, &item);
         let mut write = ThreadWrite::default();
         let mut forget = false;
@@ -666,6 +683,7 @@ impl Engine {
             // A fresh window replaces everything: nothing hidden or unread is left.
             self.resetting.remove(thread);
             self.stale.remove(thread);
+            self.revoke_fill(thread);
         }
         if forget {
             live_subagents_changed |= self.live_subagents.remove(thread).is_some();
@@ -695,6 +713,13 @@ impl Engine {
         let caught_up = synchronized && self.catching_up.remove(thread);
         if synchronized {
             self.fill(thread);
+        } else if live_subagents_changed {
+            let now_fill_eligible = self.is_fill_eligible(thread);
+            if !was_fill_eligible && now_fill_eligible {
+                self.fill(thread);
+            } else if was_fill_eligible && !now_fill_eligible {
+                self.revoke_fill(thread);
+            }
         }
         if synchronized && conn_client::perf::enabled() {
             self.note_synchronized(thread, caught_up);
@@ -860,37 +885,98 @@ impl Engine {
         }
     }
 
+    /// Whether `thread` is eligible for automatic [`Settings::ready_turns`] history backfill.
+    /// Open threads, threads with live subagents, and threads in the ordinary background live
+    /// set (`live_kept`: working/attention, finishing linger, and the capped idle set) are
+    /// eligible. Watch-only sidebar probes (`watched_parents` alone) are not.
+    fn is_fill_eligible(&self, thread: &str) -> bool {
+        self.open.iter().any(|open| open == thread)
+            || self.live_subagents.contains_key(thread)
+            || self
+                .live_kept
+                .as_ref()
+                .is_some_and(|live| live.contains(thread))
+    }
+
+    fn revoke_fill(&self, thread: &str) {
+        self.filling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .revoke(thread);
+    }
+
+    fn revoke_all_fills(&self) {
+        self.filling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .revoke_all();
+    }
+
+    fn revoke_fill_if_ineligible(&self, thread: &str) {
+        if !self.is_synchronized(thread)
+            || !self.is_fill_eligible(thread)
+            || self.stale.contains(thread)
+            || self.resetting.contains(thread)
+        {
+            self.revoke_fill(thread);
+        }
+    }
+
+    fn revoke_ineligible_fills(&self) {
+        self.filling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain_eligible(|id| {
+                self.is_synchronized(id)
+                    && self.is_fill_eligible(id)
+                    && !self.stale.contains(id)
+                    && !self.resetting.contains(id)
+            });
+    }
+
     /// With [`Settings::ready_turns`]: once a live thread's stream caught up, writes older
     /// server pages beneath its device rows until they hold the turns asked for, the thread
     /// starts, or the pass spent [`READY_PAGES_PER_PASS`]. Pages go to the device only; the
     /// thread in memory takes them as it pages back. A failed read ends the pass quietly, and
     /// the next catch-up (a reconnect, a fresh window) tries again, so nothing loops offline.
-    fn fill(&mut self, thread: &str) {
+    fn fill(&self, thread: &str) {
         let Some(want) = self.settings.ready_turns.filter(|want| *want > 0) else {
             return;
         };
-        if !self.subscribed.contains_key(thread)
+        if !self.is_synchronized(thread)
+            || !self.is_fill_eligible(thread)
             || self.stale.contains(thread)
             || self.resetting.contains(thread)
         {
             return;
         }
-        {
+        let (cancel, cancelled) = oneshot::channel();
+        let token = {
             let mut filling = self
                 .filling
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !filling.insert(thread.to_owned()) {
+            if filling.active.contains_key(thread) {
                 return;
             }
-        }
+            filling.next_token = filling.next_token.wrapping_add(1).max(1);
+            let token = filling.next_token;
+            filling
+                .active
+                .insert(thread.to_owned(), FillEntry { token, cancel });
+            token
+        };
         let pass = Fill {
-            thread: thread.to_owned(),
+            guard: FillGuard {
+                thread: thread.to_owned(),
+                token,
+                filling: self.filling.clone(),
+            },
             want,
             jobs: self.jobs.clone(),
             connection: self.connection.clone(),
-            filling: self.filling.clone(),
             gate: self.fill_gate.clone(),
+            cancelled,
         };
         self.runtime.spawn(pass.run());
     }
@@ -899,6 +985,7 @@ impl Engine {
     /// is and request a fresh window from the subscription.
     fn reset(&mut self, thread: &str) {
         self.cancel_page(thread);
+        self.revoke_fill(thread);
         self.stale.insert(thread.to_owned());
         if !self.resetting.insert(thread.to_owned()) {
             return;
@@ -918,6 +1005,7 @@ impl Engine {
         let Some(rank) = self.subscribed.get(id).copied() else {
             return false;
         };
+        self.revoke_fill(id);
         let after = if self.resetting.contains(id) {
             None
         } else {
@@ -939,12 +1027,14 @@ impl Engine {
     pub fn mark_stale_for(&mut self, thread: &str, generation: Option<u64>) {
         if self.is_current_generation(thread, generation) {
             self.stale.insert(thread.to_owned());
+            self.revoke_fill(thread);
         }
     }
 
     /// Opens a thread. `None` when it is in memory already; otherwise its window is on its
     /// way from the device: pass it to [`Self::finish_open`].
     pub fn open_thread(&mut self, id: &str) -> Option<Pending> {
+        let was_fill_eligible = self.is_fill_eligible(id);
         self.missing.remove(id);
         if !self.open.iter().any(|open| open == id) {
             self.open.push(id.to_owned());
@@ -979,6 +1069,9 @@ impl Engine {
             self.connection
                 .subscribe_thread_from(id, after, 0, generation);
             self.subscribed.insert(id.to_owned(), 0);
+        }
+        if !was_fill_eligible && self.is_synchronized(id) {
+            self.fill(id);
         }
         // A thread already current opens current: the line goes out once it is in memory.
         let current = conn_client::perf::enabled()
@@ -1101,10 +1194,13 @@ impl Engine {
             if !self.is_kept(id) && !self.held.contains_key(id) {
                 self.forget(id, false);
             }
-        } else if let Some(rank) = self.subscribed.get_mut(id) {
-            // The driver learns it too, so after a reconnect the open thread catches up first.
-            *rank = rank.saturating_add(1);
-            self.connection.rank_thread(id, *rank);
+        } else {
+            if let Some(rank) = self.subscribed.get_mut(id) {
+                // The driver learns it too, so after a reconnect the open thread catches up first.
+                *rank = rank.saturating_add(1);
+                self.connection.rank_thread(id, *rank);
+            }
+            self.revoke_fill_if_ineligible(id);
         }
         if self.held.contains_key(id) {
             self.recent.retain(|recent| recent != id);
@@ -1115,6 +1211,7 @@ impl Engine {
     }
 
     fn unsubscribe_only(&mut self, id: &str) {
+        self.revoke_fill(id);
         if self.subscribed.remove(id).is_some() {
             self.sub_generation.remove(id);
             self.catching_up.remove(id);
@@ -1416,6 +1513,12 @@ impl Engine {
     /// [`Self::update_kept`] on the threads of `shell` that `own` accepts: a merged list judged
     /// for one environment without copying it.
     pub fn update_kept_where(&mut self, shell: &ShellState, own: impl Fn(&str) -> bool) {
+        let previously_eligible: HashSet<String> = self
+            .subscribed
+            .keys()
+            .filter(|id| self.is_fill_eligible(id))
+            .cloned()
+            .collect();
         let mut want: HashMap<String, (u8, i64)> = HashMap::new();
         for thread in shell.top_level_active_threads().filter(|t| own(&t.id)) {
             if self.missing.contains(&thread.id) {
@@ -1450,11 +1553,7 @@ impl Engine {
         if self.settings.cover_active {
             self.want_active(shell, &own, &mut want);
         }
-        for id in self
-            .watched_parents
-            .iter()
-            .chain(self.live_subagents.keys())
-        {
+        for id in self.live_subagents.keys() {
             if self.missing.contains(id) {
                 continue;
             }
@@ -1504,13 +1603,41 @@ impl Engine {
             background.truncate(cap);
         }
         let live_bg: HashSet<String> = background.iter().map(|(_, _, id)| id.clone()).collect();
+        let mut subscribe_bg = background;
+        let mut watched_priority = HashSet::new();
+        for id in &self.watched_parents {
+            if self.missing.contains(id) || open_set.contains(id.as_str()) {
+                continue;
+            }
+            let Some(thread) = shell
+                .find_thread(id)
+                .filter(|t| t.deleted_at.is_none() && own(&t.id))
+            else {
+                continue;
+            };
+            if live_bg.contains(id) {
+                watched_priority.insert(id.as_str());
+            } else {
+                let updated = parse_iso8601_epoch_ms(&thread.updated_at).unwrap_or(0);
+                subscribe_bg.push((2, std::cmp::Reverse(updated), id.clone()));
+            }
+        }
+        if !watched_priority.is_empty() || subscribe_bg.len() != live_bg.len() {
+            for (tier, _, id) in &mut subscribe_bg {
+                if watched_priority.contains(id.as_str()) {
+                    *tier = (*tier).min(2);
+                }
+            }
+            subscribe_bg.sort();
+        }
         self.live_kept = Some(live_bg);
 
-        let mut ranked: Vec<(String, u32)> = Vec::with_capacity(open_live.len() + background.len());
+        let mut ranked: Vec<(String, u32)> =
+            Vec::with_capacity(open_live.len() + subscribe_bg.len());
         for id in &open_live {
             ranked.push((id.clone(), 0));
         }
-        for (idx, (_, _, id)) in background
+        for (idx, (_, _, id)) in subscribe_bg
             .into_iter()
             .filter(|(_, _, id)| !open_set.contains(id.as_str()))
             .enumerate()
@@ -1555,11 +1682,15 @@ impl Engine {
                 self.forget(&id, false);
             }
         }
-        // Forget threads that left the kept set (and are neither open nor held in memory).
+        // Forget threads that left the kept set (and are neither open, live-subscribed, nor held).
         let leaving_disk: Vec<String> = self
             .index
             .keys()
-            .filter(|id| !kept_disk.contains(*id) && !open_set.contains(id.as_str()))
+            .filter(|id| {
+                !kept_disk.contains(*id)
+                    && !open_set.contains(id.as_str())
+                    && !live_subscribe.contains(*id)
+            })
             .cloned()
             .collect();
         for id in leaving_disk {
@@ -1567,6 +1698,18 @@ impl Engine {
                 self.forget(&id, false);
             }
         }
+        // Reconcile automatic fills: schedule already-synchronized threads that just gained
+        // eligibility without waiting for another `Synchronized`, and revoke any that lost it.
+        for id in self.subscribed.keys() {
+            if self.is_fill_eligible(id) {
+                if !previously_eligible.contains(id) && self.is_synchronized(id) {
+                    self.fill(id);
+                }
+            } else {
+                self.revoke_fill(id);
+            }
+        }
+        self.revoke_ineligible_fills();
         // A missing thread is never open: `open_thread` clears it and `forget_missing` closes it.
         self.missing.retain(|id| shell.find_thread(id).is_some());
         if conn_client::perf::enabled() {
@@ -1679,6 +1822,7 @@ impl Engine {
         if !self.is_current_generation(id, generation) {
             return false;
         }
+        self.revoke_fill(id);
         self.missing.insert(id.to_owned());
         self.open.retain(|open| open != id);
         self.subscribed.remove(id);
@@ -1719,6 +1863,7 @@ impl Engine {
     /// Drops a thread from the device. A deleted thread also leaves memory; a settled one may
     /// stay among the recently closed until the memory limit drops it.
     fn forget(&mut self, id: &str, deleted: bool) {
+        self.revoke_fill(id);
         if self.subscribed.remove(id).is_some() && !self.open.iter().any(|open| open == id) {
             self.connection.unsubscribe_thread(id);
         }
@@ -1749,6 +1894,12 @@ impl Engine {
             self.held.remove(id);
             self.recent.retain(|recent| recent != id);
         }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.revoke_all_fills();
     }
 }
 
@@ -1890,52 +2041,133 @@ fn history_page(
     Ok((from_json(Value::Object(page))?, controls))
 }
 
+#[derive(Default)]
+struct FillState {
+    next_token: u64,
+    active: HashMap<String, FillEntry>,
+}
+
+struct FillEntry {
+    token: u64,
+    cancel: oneshot::Sender<()>,
+}
+
+impl FillState {
+    fn revoke(&mut self, thread: &str) {
+        if let Some(entry) = self.active.remove(thread) {
+            let _ = entry.cancel.send(());
+        }
+    }
+
+    fn revoke_all(&mut self) {
+        for (_, entry) in self.active.drain() {
+            let _ = entry.cancel.send(());
+        }
+    }
+
+    fn retain_eligible(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        let drop_ids: Vec<String> = self.active.keys().filter(|id| !keep(id)).cloned().collect();
+        for id in drop_ids {
+            self.revoke(&id);
+        }
+    }
+}
+
+struct FillGuard {
+    thread: String,
+    token: u64,
+    filling: std::sync::Arc<std::sync::Mutex<FillState>>,
+}
+
+impl Drop for FillGuard {
+    fn drop(&mut self) {
+        let mut filling = self
+            .filling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if filling
+            .active
+            .get(&self.thread)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            filling.active.remove(&self.thread);
+        }
+    }
+}
+
 /// One bounded fill pass of [`Engine::fill`], off the engine on its runtime.
 struct Fill {
-    thread: String,
+    guard: FillGuard,
     want: usize,
     jobs: mpsc::UnboundedSender<Job>,
     connection: Connection,
-    filling: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
     gate: std::sync::Arc<tokio::sync::Semaphore>,
+    cancelled: oneshot::Receiver<()>,
 }
 
 impl Fill {
-    async fn run(self) {
-        if let Ok(_permit) = self.gate.clone().acquire_owned().await {
-            let started = std::time::Instant::now();
-            let (pages, turns) = self.pages().await;
-            if pages > 0 {
-                conn_client::perf_log!(
-                    "sync.ready thread={} pages={pages} turns={turns} +{:.1}ms",
-                    self.thread,
-                    conn_client::perf::ms_since(started)
-                );
-            }
-        }
-        self.filling
+    fn is_active(&self) -> bool {
+        self.guard
+            .filling
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.thread);
+            .active
+            .get(&self.guard.thread)
+            .is_some_and(|entry| entry.token == self.guard.token)
+    }
+
+    async fn run(mut self) {
+        if !self.is_active() {
+            return;
+        }
+        let gate = std::sync::Arc::clone(&self.gate);
+        let _permit = tokio::select! {
+            biased;
+            _ = &mut self.cancelled => return,
+            permit = gate.acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return,
+            }
+        };
+        if !self.is_active() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let (pages, turns) = self.pages().await;
+        if pages > 0 {
+            conn_client::perf_log!(
+                "sync.ready thread={} pages={pages} turns={turns} +{:.1}ms",
+                self.guard.thread,
+                conn_client::perf::ms_since(started)
+            );
+        }
     }
 
     /// Returns the pages written and the turns the device then held, as far as measured.
-    async fn pages(&self) -> (usize, usize) {
+    async fn pages(&mut self) -> (usize, usize) {
         let mut written = 0;
         let mut turns = 0;
         let mut last: Option<String> = None;
         for _ in 0..READY_PAGES_PER_PASS {
+            if !self.is_active() {
+                break;
+            }
             let (reply, rx) = oneshot::channel();
             let job = Job::Depth {
-                thread: self.thread.clone(),
+                thread: self.guard.thread.clone(),
                 want: self.want,
                 reply,
             };
             if self.jobs.send(job).is_err() {
                 break;
             }
-            let Some(depth) = rx.await.ok().flatten() else {
-                break;
+            let depth = tokio::select! {
+                biased;
+                _ = &mut self.cancelled => break,
+                depth = rx => match depth.ok().flatten() {
+                    Some(depth) => depth,
+                    None => break,
+                }
             };
             turns = depth.turns;
             // An empty tail has no place to attach a page, and a cursor that did not move
@@ -1947,20 +2179,27 @@ impl Fill {
             else {
                 break;
             };
-            last = Some(older.clone());
-            let Ok(page) = self
-                .connection
-                .fetch_thread_history_page(&self.thread, &older)
-                .await
-            else {
+            if !self.is_active() {
                 break;
+            }
+            last = Some(older.clone());
+            let page = tokio::select! {
+                biased;
+                _ = &mut self.cancelled => break,
+                page = self.connection.fetch_thread_history_page(&self.guard.thread, &older) => match page {
+                    Ok(page) => page,
+                    Err(_) => break,
+                }
             };
-            let Some(write) = page_write(&self.thread, &page, depth.floor) else {
+            if !self.is_active() {
+                break;
+            }
+            let Some(write) = page_write(&self.guard.thread, &page, depth.floor) else {
                 break;
             };
             let (reply, rx) = oneshot::channel();
             let job = Job::Extend {
-                thread: self.thread.clone(),
+                thread: self.guard.thread.clone(),
                 older,
                 write,
                 reply,
@@ -1968,7 +2207,12 @@ impl Fill {
             if self.jobs.send(job).is_err() {
                 break;
             }
-            if rx.await.unwrap_or(false) {
+            let extended = tokio::select! {
+                biased;
+                _ = &mut self.cancelled => break,
+                extended = rx => extended.unwrap_or(false),
+            };
+            if extended {
                 written += 1;
             }
         }
