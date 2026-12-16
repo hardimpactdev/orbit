@@ -22,13 +22,36 @@ sequenceDiagram
     G->>D: Read stored App or registration<br/>github_app · github_app_registration
     %%> What it does:
     %%> - returns `status: "registered"` with public identity, `settings_url`, `webhook_configured`, `installations`, `installations_status` (`unknown`, `current` for 5 minutes, then `stale`), and `observed_at`
-    %%> - returns `status: "pending"` with null identity fields when only a pending registration exists
-    %%> - returns `404 github.app_missing` when neither exists
     %%> - never returns the private key, webhook secret, or a token
     %%> Not included:
     %%> - no GitHub API call, no node contact, no Operation, no NATS order
-    %% deviation: returns { "data": ... } without meta wrapper and 404 github.app_missing when unconfigured — standard single-record API envelope
-    G-->>C: 200 App or 404 missing<br/>registered · pending · app_missing
+    alt registered App, events observed
+      Note over G: Compare observed events<br/>with six required events
+      %%> Required events:
+      %%> - `push`, `check_suite`, `check_run`, `status`, `release`, `pull_request`
+      %%> - `pull_request` lets Orbit record that a task's pull request merged
+      %%> Readiness:
+      %%> - `missing_events` lists each required event absent from the observed `events`
+      %%> - `webhook_events_ok` is `true` only when `missing_events` is empty
+      %%> - automatic deployment and automatic releases keep their own event requirements
+      %% deviation: returns { "data": ... } without meta wrapper — standard single-record API envelope
+      G-->>C: 200 registered App<br/>events · webhook_events_ok · missing_events
+    else registered App, events not yet observed
+      Note over G: No observation yet<br/>all six required events missing
+      %%> Readiness:
+      %%> - `events: null`, `webhook_events_ok: false`
+      %%> - `missing_events` lists all six required events
+      G-->>C: 200 registered App<br/>events null · webhook_events_ok false
+    else pending registration only
+      Note over G: Pending registration<br/>all six required events missing
+      %%> What it does:
+      %%> - returns `status: "pending"` with null identity fields, `webhook_configured: false`, `installations: []`, `installations_status: "unknown"`, and `observed_at: null`
+      %%> - `events: null`, `webhook_events_ok: false`, and `missing_events` lists all six required events
+      G-->>C: 200 pending<br/>events null · webhook_events_ok false
+    else neither exists
+      %% deviation: 404 github.app_missing when unconfigured — standard single-record API envelope
+      G--xC: Error reply<br/>404 github.app_missing
+    end
   else peer refused
     G--xC: Error reply<br/>403 peer.identity_unknown · node_access.required
   end

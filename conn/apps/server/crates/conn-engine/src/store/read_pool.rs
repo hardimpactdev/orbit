@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use super::{STMT_CACHE_CAPACITY, StoreRead, StoreResult, err, stored_high};
 
 /// Number of read-only WAL reader connections in [`ReadPool`].
-const READER_POOL_SIZE: usize = 4;
+const READER_POOL_SIZE: usize = 12;
 /// Busy timeout for read-only WAL connections.
 const READER_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -30,7 +30,7 @@ impl ReadPool {
         conn.busy_timeout(READER_BUSY_TIMEOUT).map_err(err)?;
         conn.execute_batch(
             "PRAGMA query_only=ON;
-             PRAGMA cache_size=-2048;
+             PRAGMA cache_size=-8192;
              PRAGMA mmap_size=0;",
         )
         .map_err(err)?;

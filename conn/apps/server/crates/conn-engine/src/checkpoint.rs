@@ -273,14 +273,20 @@ impl Inner {
             return;
         }
         let path = PathBuf::from(cwd);
-        if probe(&path).await != Probe::Repository {
-            return;
-        }
         let reference = git::checkpoint_ref(scope_id, run_ordinal.saturating_sub(1));
+        // Fast path for turns 2..N: if the previous turn's checkpoint ref already exists, we
+        // know `cwd` is a git repo and skip spawning a separate `is_repository` subprocess.
         match git::has_ref(&path, &reference).await {
             Ok(true) => return,
-            Ok(false) => {}
+            Ok(false) => {
+                if probe(&path).await != Probe::Repository {
+                    return;
+                }
+            }
             Err(e) => {
+                if probe(&path).await != Probe::Repository {
+                    return;
+                }
                 eprintln!("conn-engine: checkpoint baseline lookup failed: {e}");
                 return;
             }

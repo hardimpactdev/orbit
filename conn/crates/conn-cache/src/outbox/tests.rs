@@ -641,7 +641,7 @@ async fn a_populated_version_3_cache_upgrades_in_place() {
     let version: i64 = ok(sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&outbox.pool)
         .await);
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     for (table, count) in [
         ("threads", 1),
         ("rows", 1),
