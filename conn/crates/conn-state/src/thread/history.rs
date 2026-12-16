@@ -53,6 +53,15 @@ impl ThreadState {
             .or_else(|| self.entries.first().map(TimelineEntry::id))
     }
 
+    /// First entry id of the newest loaded page that prepending an older page would evict,
+    /// or `None` while fewer than [`PAGES`] pages are retained in memory.
+    #[must_use]
+    pub fn older_prepend_evict_start(&self) -> Option<&str> {
+        (self.history.starts.len() >= PAGES)
+            .then(|| self.history.starts.last().map(|start| start.first.as_str()))
+            .flatten()
+    }
+
     /// The exclusive newer boundary, excluding synthetic queued messages.
     #[must_use]
     pub fn newer_item_id(&self) -> Option<&str> {

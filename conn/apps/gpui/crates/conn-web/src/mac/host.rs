@@ -27,6 +27,10 @@ static INITIALIZE_CALLED: AtomicBool = AtomicBool::new(false);
 static PROFILE_LOCK: Mutex<Option<std::fs::File>> = Mutex::new(None);
 /// The last start found another process holding the browser profile.
 static PROFILE_BUSY: AtomicBool = AtomicBool::new(false);
+/// [`shutdown`] asked Chromium to close for good once its message loop returns.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Chromium closed for good: its profiles are on disk and it cannot start again here.
+static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static PENDING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -423,6 +427,8 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
     }
     drop(held);
     PROFILE_BUSY.store(false, Ordering::Release);
+    // Panel profiles live beneath this root, as CEF requires of a request context's cache folder.
+    super::profile::set_root(profile_dir.clone());
 
     if let Err(err) = timed("start: framework mapped?", || {
         load_framework_binary(&targets.framework_binary)
@@ -512,6 +518,12 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
                 return;
             }
             run_message_loop();
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                // Writes every profile's cookies and storage to disk.
+                cef::shutdown();
+                set_state(WebRuntimeState::Failed("Chromium was shut down".into()));
+                SHUT_DOWN.store(true, Ordering::Release);
+            }
         }));
     });
 
@@ -526,9 +538,27 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
 
 /// Exits Chromium's nested message loop if running.
 pub(crate) fn quit() {
+    super::profile::forget_panel_contexts();
     if state() == WebRuntimeState::Running {
         quit_message_loop();
     }
+}
+
+/// Exits Chromium's message loop and then shuts CEF down for good. Every view must be closed
+/// first. Returns `false` when Chromium is not running.
+pub(crate) fn shutdown() -> bool {
+    if state() != WebRuntimeState::Running {
+        return false;
+    }
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    super::profile::forget_panel_contexts();
+    quit_message_loop();
+    true
+}
+
+/// Whether [`shutdown`] finished.
+pub(crate) fn is_shut_down() -> bool {
+    SHUT_DOWN.load(Ordering::Acquire)
 }
 
 /// Callback invoked by `native/appkit_hooks.m` from its main `CFRunLoopTimer`.

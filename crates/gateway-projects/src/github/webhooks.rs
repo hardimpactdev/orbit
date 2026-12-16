@@ -52,6 +52,12 @@ pub struct Delivery {
     pub redelivery: bool,
     pub status_code: u16,
     pub event: String,
+    /// The installation the delivery was for; GitHub leaves it out for App-level events.
+    #[serde(default)]
+    pub installation_id: Option<i64>,
+    /// The repository the delivery was for; GitHub leaves it out for events without one.
+    #[serde(default)]
+    pub repository_id: Option<i64>,
 }
 
 /// A page of attempts in GitHub's newest-first order.
@@ -97,6 +103,45 @@ pub async fn list_hook_deliveries(
         deliveries,
         next_cursor,
     })
+}
+
+/// One delivery as `GET /app/hook/deliveries/{delivery_id}` reports it, cut down to the allowlisted facts: which
+/// delivery, for which installation and repository, the event name, when GitHub delivered it and its status. The
+/// request and response (headers, signature and payload) are never decoded.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeliveryDetail {
+    pub id: u64,
+    pub guid: String,
+    pub event: String,
+    pub delivered_at: DateTime<Utc>,
+    pub status: String,
+    #[serde(default)]
+    pub installation_id: Option<i64>,
+    #[serde(default)]
+    pub repository_id: Option<i64>,
+}
+
+/// Reads one delivery's detail with the App JWT. Only [`DeliveryDetail`]'s fields are kept.
+pub async fn hook_delivery(
+    api: &str,
+    credentials: &Credentials,
+    delivery_id: u64,
+) -> Result<DeliveryDetail> {
+    let response = send(app_request(
+        api,
+        credentials,
+        Method::GET,
+        &format!("/app/hook/deliveries/{delivery_id}"),
+    )?)
+    .await?;
+    if !response.successful() {
+        return Err(GitHubError::Unavailable);
+    }
+    let detail: DeliveryDetail = response.json().map_err(|_| GitHubError::Unavailable)?;
+    if detail.id != delivery_id {
+        return Err(GitHubError::Unavailable);
+    }
+    Ok(detail)
 }
 
 /// Queues a redelivery of an existing attempt. GitHub sends the webhook asynchronously.

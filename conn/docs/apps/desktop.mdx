@@ -62,6 +62,22 @@ Alongside native GPUI panels, Conn Desktop supports two kinds of web-panel add-o
 1. **Bundled Bun panels:** Listed in `apps/gpui/panels/bundled-panels.txt` (`apps/gpui/panels/api`, `apps/gpui/panels/mcp`, `apps/gpui/panels/linked-items`, `apps/gpui/panels/tasks`, `apps/gpui/panels/pull-request`). Each pins its Bun version in `package.json`, declares a `conn-panel.json` manifest, and is staged by `apps/gpui/scripts/stage-panels.sh` into `Conn GPUI.app/Contents/Resources/panels/<manifest id>`.
 2. **Orbit profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 descriptors). Agents can inspect their schemas with `panel_list_tools`, call them live with `panel_call_tool`, or temporarily point an Orbit-backed panel to a feature instance URL with `panel_set_route`.
 
+### A registration takes over a packaged panel
+
+A profile row whose `id` is a packaged panel's id (`tasks-addon`, `pull-request-addon`, `linked-items-addon`, `api-addon`, `mcp-addon`) decides what serves that place (decision 2026-12-16). Nothing falls back to the packaged copy.
+
+| Profile row for the id | What the panel's place shows |
+| --- | --- |
+| None, and the profile is known (live or cached) | The packaged copy |
+| `driver: "orbit"` with a usable `url` (`https://`, or loopback `http://`) | The registered address: menu row, shortcut, the Tasks and Pull request tabs, chat task cards, linked pull requests and agent tools, including `mcp_connect` and `mcp_call` |
+| `driver: "orbit"` without a usable address, or a driver Conn cannot load | A configuration error, also returned to agents |
+| `enabled: false`, or `platforms` without `desktop` | Hidden: no menu row, no shortcut, not in `panel_list_tools` |
+| `driver: "builtin"` | The packaged copy, customized by the row (name, order, settings) |
+
+Before Conn has read or cached any profile, a packaged panel's place says the profile has not loaded yet. A cached profile decides at once. A registered address that fails to load shows the panel's load error. When a profile update changes what serves an id, every open, parked or hidden page for it is replaced, and its tools and bridge session stop. A local panel folder never shadows an id the app bundle or a profile row names.
+
+A registration with `webmcp: true` is found and called like a packaged panel: listing its tools starts it hidden, a cold call may name a tool the page registers at run time, and the tool hints the page reports reach agents. On the Tasks tab and both Pull request tabs, a registered panel shows the route controls (served panel or a live-edit instance, reset) and Reload. Saved API requests and the Laravel toolbar still work only in the packaged API Client.
+
 ### Panel bridge capabilities
 
 A panel's bridge has one switch, **`api.send`** (decision 2026-12-16). A registration that declares it, packaged or not, gets the whole bridge at the address it is mounted at:

@@ -1123,3 +1123,904 @@ fn verify_remote_child_wait(cx: &mut TestAppContext, active: bool) {
         assert!(!rows.iter().any(|id| id == "grandchild"));
     }
 }
+
+fn background_subagent_event(
+    seq: i64,
+    parent: &str,
+    task_id: &str,
+    child: Option<&str>,
+    remote: Option<(&str, &str)>,
+    status: &str,
+) -> conn_state::ThreadStreamItem {
+    let remote_child = remote
+        .map(|(env, tid)| json!({ "environmentId": env, "threadId": tid, "label": "remote" }))
+        .unwrap_or(serde_json::Value::Null);
+    from_json(json!({
+        "kind": "event",
+        "sequence": seq,
+        "event": {
+            "type": "subagent.updated",
+            "id": format!("event-{parent}-{seq}"),
+            "threadId": parent,
+            "occurredAt": "2026-12-16T12:00:00Z",
+            "payload": {
+                "id": task_id,
+                "threadId": parent,
+                "runId": "run-1",
+                "parentNodeId": "node-1",
+                "origin": "provider_native",
+                "createdBy": "agent",
+                "driver": "codex",
+                "providerInstanceId": "codex",
+                "childThreadId": child,
+                "remoteChild": remote_child,
+                "prompt": task_id,
+                "status": status,
+                "updatedAt": "2026-12-16T12:00:00Z"
+            }
+        }
+    }))
+    .unwrap_or_else(|e| panic!("subagent.updated item: {e}"))
+}
+
+fn empty_thread_snapshot_item(id: &str, seq: i64) -> conn_state::ThreadStreamItem {
+    use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&synthetic_thread_snapshot_json(SyntheticThread {
+            turns: 1,
+            commands_per_turn: 0,
+            command_output_bytes: 0,
+            assistant_bytes: 32,
+        }))
+        .unwrap_or_else(|e| panic!("synthetic snapshot: {e}"));
+    snapshot["snapshotSequence"] = json!(seq);
+    snapshot["projection"]["thread"]["id"] = json!(id);
+    from_json(snapshot).unwrap_or_else(|e| panic!("thread snapshot item: {e}"))
+}
+
+fn shell_thread_updated_event(
+    seq: i64,
+    thread: &conn_state::ThreadShell,
+) -> conn_client::ClientEvent {
+    let thread_json =
+        serde_json::to_value(thread).unwrap_or_else(|e| panic!("thread shell json: {e}"));
+    let item: conn_state::ShellStreamItem = from_json(json!({
+        "kind": "thread.updated",
+        "sequence": seq,
+        "location": "active",
+        "thread": thread_json,
+    }))
+    .unwrap_or_else(|e| panic!("thread.updated item: {e}"));
+    conn_client::ClientEvent::Shell(item)
+}
+
+fn shell_snapshot_event(seq: i64, shell: &ShellState) -> conn_client::ClientEvent {
+    let projects =
+        serde_json::to_value(&shell.projects).unwrap_or_else(|e| panic!("projects json: {e}"));
+    let threads =
+        serde_json::to_value(&shell.threads).unwrap_or_else(|e| panic!("threads json: {e}"));
+    let archived = serde_json::to_value(&shell.archived_threads)
+        .unwrap_or_else(|e| panic!("archived json: {e}"));
+    let item: conn_state::ShellStreamItem = from_json(json!({
+        "kind": "snapshot",
+        "snapshot": {
+            "schemaVersion": 1,
+            "snapshotSequence": seq,
+            "projects": projects,
+            "threads": threads,
+            "archivedThreads": archived,
+        }
+    }))
+    .unwrap_or_else(|e| panic!("shell snapshot item: {e}"));
+    conn_client::ClientEvent::Shell(item)
+}
+
+fn minimal_native_sidebar_shell(include_bench: bool, parent_running: bool) -> ShellState {
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+
+    let mut shell = agent_sidebar_shell();
+    shell.threads.retain(|t| {
+        matches!(t.id.as_str(), "idle" | "cache") || (include_bench && t.id == "bench")
+    });
+    for thread in &mut shell.threads {
+        match thread.id.as_str() {
+            "cache" => {
+                thread.status = if parent_running {
+                    Status::Running
+                } else {
+                    Status::Completed
+                };
+                thread.active_run_id = parent_running.then(|| "run-parent".into());
+                thread.subagent_count = None;
+                thread.pending_background_tasks = None;
+            }
+            "bench" => {
+                thread.provider_instance_id = "codex".into();
+                thread.status = Status::Idle;
+                thread.active_run_id = None;
+                thread.latest_run_id = None;
+            }
+            _ => {}
+        }
+    }
+    shell
+}
+
+#[gpui_kit::test]
+fn background_cold_parent_idle_before_child_arrives_updates_visible_sidebar_and_cleans_up(
+    cx: &mut TestAppContext,
+) {
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    // Start with cold idle parent `cache` and historical cold parent `ios-cache`, before `bench` arrives.
+    let mut shell = minimal_native_sidebar_shell(false, false);
+    let mut extra = agent_sidebar_shell();
+    extra
+        .threads
+        .retain(|t| matches!(t.id.as_str(), "ios-cache" | "sync"));
+    for thread in &mut extra.threads {
+        thread.status = Status::Idle;
+        thread.active_run_id = None;
+        if thread.id == "sync" {
+            thread.provider_instance_id = "codex".into();
+            thread.latest_run_id = None;
+        }
+    }
+    shell.threads.extend(extra.threads);
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("threads.sqlite3"), cx);
+            app.set_shell(shell, cx);
+            app.select_thread("idle", cx);
+        });
+    });
+    render_twice(cx, window);
+
+    // Event order 2 (Mac proof failure 1): native Codex child arrives while parent is already idle.
+    let bench = minimal_native_sidebar_shell(true, false)
+        .threads
+        .into_iter()
+        .find(|t| t.id == "bench")
+        .unwrap_or_else(|| panic!("bench thread"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(vec![shell_thread_updated_event(2, &bench)], cx);
+            assert!(
+                app.thread_subscribed_for_test("cache"),
+                "cold unsettled parent with an idle native child must be probed"
+            );
+            assert!(
+                app.thread("cache").is_none(),
+                "background probe must not hold the parent transcript in memory"
+            );
+            assert!(
+                app.thread_subscribed_for_test("ios-cache"),
+                "historical cold parent is initially probed once"
+            );
+        });
+    });
+
+    // Authoritative subagent.updated(running) arrives for background parent `cache` while `idle` stays selected.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        1,
+                        "cache",
+                        "task-bench",
+                        Some("bench"),
+                        None,
+                        "running",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread must stay selected"
+    );
+    assert!(
+        labelled(cx, window, "Working: Benchmark cold start"),
+        "visible sidebar must show native child without focusing parent"
+    );
+    assert!(
+        labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "visible sidebar must mark idle parent waiting on live child"
+    );
+    assert!(
+        cx.read(|cx| app.read(cx).thread("cache").is_none()),
+        "parent transcript stays unheld in memory"
+    );
+
+    // Historical cold parent `ios-cache` synchronizes with zero live subagents: no invented status, no retained transcript.
+    let sync_item: conn_state::ThreadStreamItem =
+        from_json(json!({ "kind": "synchronized" })).unwrap_or_else(|e| panic!("sync item: {e}"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "ios-cache".into(),
+                        generation: None,
+                        item: empty_thread_snapshot_item("ios-cache", 1),
+                    },
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "ios-cache".into(),
+                        generation: None,
+                        item: sync_item.clone(),
+                    },
+                ],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "sync"),
+        "historical idle child must stay hidden without invented status"
+    );
+    assert!(
+        cx.read(|cx| app.read(cx).thread("ios-cache").is_none()),
+        "historical cold parent must not retain a full transcript"
+    );
+
+    // Terminal cleanup removes child and parent waiting badge while keeping `idle` selected.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "cache".into(),
+                        generation: None,
+                        item: background_subagent_event(
+                            2,
+                            "cache",
+                            "task-bench",
+                            Some("bench"),
+                            None,
+                            "completed",
+                        ),
+                    },
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "cache".into(),
+                        generation: None,
+                        item: sync_item,
+                    },
+                ],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread remains selected after terminal cleanup"
+    );
+    assert!(
+        !labelled(cx, window, "Working: Benchmark cold start"),
+        "completed child must leave visible sidebar"
+    );
+    assert!(
+        !labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "parent waiting badge must clear after terminal cleanup"
+    );
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "bench"),
+        "completed child row must be removed"
+    );
+}
+
+#[gpui_kit::test]
+fn background_parent_busy_to_idle_before_child_shell_arrives_updates_visible_sidebar(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    // Event order 1 + busy->idle (Mac proof failure 2):
+    // 1. Parent is working, child shell has NOT arrived yet.
+    let working_without_child = minimal_native_sidebar_shell(false, true);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("threads.sqlite3"), cx);
+            app.set_shell(working_without_child, cx);
+            app.select_thread("idle", cx);
+        });
+    });
+
+    // 2. Running subagent event arrives on the background parent before the parent goes idle.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        1,
+                        "cache",
+                        "task-bench",
+                        Some("bench"),
+                        None,
+                        "running",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+
+    // 3. Parent goes idle BEFORE the child shell arrives.
+    let idle_cache = minimal_native_sidebar_shell(false, false)
+        .threads
+        .into_iter()
+        .find(|t| t.id == "cache")
+        .unwrap_or_else(|| panic!("idle cache thread"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(vec![shell_thread_updated_event(2, &idle_cache)], cx);
+            assert!(
+                app.thread_subscribed_for_test("cache"),
+                "idle parent with a running background subagent must remain subscribed before child shell arrives"
+            );
+            assert!(
+                app.thread("cache").is_none(),
+                "parent transcript stays unheld in memory"
+            );
+        });
+    });
+
+    // 4. Native Codex child shell arrives AFTER parent is already idle.
+    let bench = minimal_native_sidebar_shell(true, false)
+        .threads
+        .into_iter()
+        .find(|t| t.id == "bench")
+        .unwrap_or_else(|| panic!("bench thread"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(vec![shell_thread_updated_event(3, &bench)], cx);
+        });
+    });
+    render_twice(cx, window);
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread must stay selected"
+    );
+    assert!(
+        labelled(cx, window, "Working: Benchmark cold start"),
+        "late-arriving idle child shell must immediately show Working from parent live_subagents"
+    );
+    assert!(
+        labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "idle parent must show Waiting once its live subagent child appears"
+    );
+
+    // 5. Terminal subagent event clears the visible sidebar.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        2,
+                        "cache",
+                        "task-bench",
+                        Some("bench"),
+                        None,
+                        "completed",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "bench"),
+        "terminal subagent clears child row"
+    );
+    assert!(
+        !labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "terminal subagent clears parent Waiting badge"
+    );
+}
+
+#[gpui_kit::test]
+fn background_working_parent_with_known_child_and_own_run_precedence(cx: &mut TestAppContext) {
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    // Normal working parent with known native child (never focused).
+    let shell = minimal_native_sidebar_shell(true, true);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("threads.sqlite3"), cx);
+            app.set_shell(shell.clone(), cx);
+            app.select_thread("idle", cx);
+            assert!(
+                app.thread_subscribed_for_test("cache"),
+                "working parent with known native child must be subscribed"
+            );
+            assert!(
+                app.thread("cache").is_none(),
+                "engine watch must not load full transcript into held"
+            );
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        1,
+                        "cache",
+                        "task-bench",
+                        Some("bench"),
+                        None,
+                        "running",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread stays selected"
+    );
+    assert!(
+        labelled(cx, window, "Working: Benchmark cold start"),
+        "working parent updates known native child in visible sidebar"
+    );
+
+    // Own-run precedence: once the child has its own completed run, it ignores the parent's running record.
+    let mut bench = shell
+        .threads
+        .into_iter()
+        .find(|t| t.id == "bench")
+        .unwrap_or_else(|| panic!("bench thread"));
+    bench.latest_run_id = Some("run-own".into());
+    bench.status = Status::Completed;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(vec![shell_thread_updated_event(2, &bench)], cx);
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "bench"),
+        "child with its own completed run must override parent running subagent record"
+    );
+}
+
+#[gpui_kit::test]
+fn background_subagents_discover_linked_delegates_without_sqlite_race_and_isolate_environments(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    let shell = minimal_native_sidebar_shell(true, false);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("primary.sqlite3"), cx);
+            app.start_linked_engine_for_test("env-other", &dir.path().join("other.sqlite3"), cx);
+            app.set_shell(shell, cx);
+            app.select_thread("idle", cx);
+
+            // Another environment emits a running subagent for the SAME thread id `cache` -> must be isolated.
+            app.apply_env_thread_item_for_test(
+                "env-other",
+                "cache",
+                background_subagent_event(1, "cache", "task-bench", Some("bench"), None, "running"),
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        !labelled(cx, window, "Working: Benchmark cold start"),
+        "foreign environment subagent must not affect primary parent's visible sidebar"
+    );
+    assert!(
+        !labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "foreign environment subagent must not mark primary parent waiting"
+    );
+
+    // Primary non-held background parent receives a remote delegate -> discovered synchronously without SQLite flush.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        2,
+                        "cache",
+                        "task-remote",
+                        None,
+                        Some(("env-remote", "remote-child-1")),
+                        "running",
+                    ),
+                }],
+                cx,
+            );
+            assert!(
+                app.thread("cache").is_none(),
+                "parent transcript remains unheld in memory"
+            );
+            let remotes = app.held_remote_children_for_test();
+            assert!(
+                remotes.iter().any(|work| {
+                    work.parent_thread_id == "cache"
+                        && work.environment_id == "env-remote"
+                        && work.thread_id == "remote-child-1"
+                }),
+                "remote delegate must be discovered synchronously without waiting for SQLite commit: {remotes:?}"
+            );
+        });
+    });
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread stays selected"
+    );
+
+    // Terminal cleanup clears synchronous remote delegate discovery too.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        3,
+                        "cache",
+                        "task-remote",
+                        None,
+                        Some(("env-remote", "remote-child-1")),
+                        "completed",
+                    ),
+                }],
+                cx,
+            );
+            assert!(
+                app.held_remote_children_for_test().is_empty(),
+                "terminal remote subagent must clear synchronous delegate discovery"
+            );
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn background_cold_parents_already_subscribed_do_not_leak_probe_slots_past_eight(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    let make_parent = |idx: usize, running: bool, updated_at: &str| {
+        let id = format!("parent-{idx}");
+        let title = format!("Parent {idx}");
+        let mut thread = make_thread_shell(ThreadSeedSpec {
+            id: &id,
+            title: &title,
+            status: if running { "running" } else { "completed" },
+            project_id: "proj-parity",
+            activity_run_status: None,
+            pinned_at: None,
+            settled_at: None,
+            pending_kind: None,
+        });
+        thread.active_run_id = running.then(|| format!("run-{idx}"));
+        thread.subagent_count = None;
+        thread.pending_background_tasks = None;
+        thread.updated_at = updated_at.to_owned();
+        thread
+    };
+    let make_child = |idx: usize, updated_at: &str| {
+        let id = format!("child-{idx}");
+        let title = format!("Child {idx}");
+        let parent_id = format!("parent-{idx}");
+        let mut thread = make_thread_shell(ThreadSeedSpec {
+            id: &id,
+            title: &title,
+            status: "idle",
+            project_id: "proj-parity",
+            activity_run_status: None,
+            pinned_at: None,
+            settled_at: None,
+            pending_kind: None,
+        });
+        thread.provider_instance_id = "codex".to_owned();
+        thread.active_run_id = None;
+        thread.latest_run_id = None;
+        thread.updated_at = updated_at.to_owned();
+        thread.lineage = from_json(json!({
+            "parentThreadId": parent_id,
+            "rootThreadId": parent_id,
+            "relationshipToParent": "subagent",
+        }))
+        .unwrap_or_else(|e| panic!("child lineage: {e}"));
+        thread
+    };
+
+    // Start with 8 active parents (each with an idle native Codex child) plus an unrelated open thread.
+    let mut shell = minimal_native_sidebar_shell(false, false);
+    shell.threads.retain(|t| t.id == "idle");
+    for idx in 0..8 {
+        shell
+            .threads
+            .push(make_parent(idx, true, "2026-12-16T10:00:00Z"));
+        shell.threads.push(make_child(idx, "2026-12-16T10:00:00Z"));
+    }
+
+    let sync_item: conn_state::ThreadStreamItem =
+        from_json(json!({ "kind": "synchronized" })).unwrap_or_else(|e| panic!("sync item: {e}"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("threads.sqlite3"), cx);
+            app.set_shell(shell.clone(), cx);
+            app.select_thread("idle", cx);
+            for idx in 0..8 {
+                let parent_id = format!("parent-{idx}");
+                assert!(
+                    app.thread_subscribed_for_test(&parent_id),
+                    "working parent {parent_id} must be subscribed"
+                );
+                assert!(
+                    app.thread(&parent_id).is_none(),
+                    "working parent {parent_id} must stay unheld in memory"
+                );
+            }
+            let mut sync_batch = Vec::new();
+            for idx in 0..8 {
+                let parent_id = format!("parent-{idx}");
+                sync_batch.push(conn_client::ClientEvent::Thread {
+                    thread_id: parent_id.clone(),
+                    generation: None,
+                    item: empty_thread_snapshot_item(&parent_id, 1),
+                });
+                sync_batch.push(conn_client::ClientEvent::Thread {
+                    thread_id: parent_id,
+                    generation: None,
+                    item: sync_item.clone(),
+                });
+            }
+            app.apply_batch_for_test(sync_batch, cx);
+        });
+    });
+
+    // All 8 parents complete and go idle with newer `updated_at` while older parents #9 and #10 arrive.
+    // Because parent-0..parent-7 are already subscribed and synchronized with no live subagents, they
+    // must be stamped done immediately instead of leaking all 8 cold probe slots and starving #9/#10.
+    let mut seq = 2_i64;
+    let mut idle_batch = Vec::new();
+    shell.threads.retain(|t| t.id == "idle");
+    for idx in 0..8 {
+        let parent = make_parent(idx, false, "2026-12-16T11:00:00Z");
+        let child = make_child(idx, "2026-12-16T10:00:00Z");
+        idle_batch.push(shell_thread_updated_event(seq, &parent));
+        seq += 1;
+        shell.threads.push(parent);
+        shell.threads.push(child);
+    }
+    let parent_8 = make_parent(8, false, "2026-12-16T09:00:00Z");
+    let child_8 = make_child(8, "2026-12-16T09:00:00Z");
+    let parent_9 = make_parent(9, false, "2026-12-16T08:00:00Z");
+    let child_9 = make_child(9, "2026-12-16T08:00:00Z");
+    for thread in [&parent_8, &child_8, &parent_9, &child_9] {
+        idle_batch.push(shell_thread_updated_event(seq, thread));
+        seq += 1;
+    }
+    shell.threads.extend([parent_8, child_8, parent_9, child_9]);
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(idle_batch, cx);
+            assert!(
+                app.thread_subscribed_for_test("parent-8"),
+                "older cold parent #9 must be probed after 8 synchronized parents go idle"
+            );
+            assert!(
+                app.thread_subscribed_for_test("parent-9"),
+                "older cold parent #10 must be probed after 8 synchronized parents go idle"
+            );
+            assert!(
+                app.thread("parent-8").is_none(),
+                "cold probe #9 must not retain a full transcript"
+            );
+            app.apply_batch_for_test(
+                vec![
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "parent-8".into(),
+                        generation: None,
+                        item: background_subagent_event(
+                            1,
+                            "parent-8",
+                            "task-8",
+                            Some("child-8"),
+                            None,
+                            "running",
+                        ),
+                    },
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "parent-8".into(),
+                        generation: None,
+                        item: sync_item.clone(),
+                    },
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "parent-9".into(),
+                        generation: None,
+                        item: empty_thread_snapshot_item("parent-9", 1),
+                    },
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "parent-9".into(),
+                        generation: None,
+                        item: sync_item.clone(),
+                    },
+                ],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread must stay selected"
+    );
+    assert!(
+        labelled(cx, window, "Working: Child 8"),
+        "older cold parent #9 must update the visible sidebar"
+    );
+    assert!(
+        labelled(cx, window, "Waiting: Parent 8"),
+        "older cold parent #9 must show Waiting for its running child"
+    );
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "child-9"),
+        "settled cold parent #10 with no live subagents must keep its child hidden"
+    );
+
+    // A shell snapshot clears checked_agent_parents while parent-0..parent-7 remain subscribed and
+    // synchronized: older cold parent #11 must still be probed instead of starved by the first 8.
+    shell
+        .threads
+        .push(make_parent(10, false, "2026-12-16T07:00:00Z"));
+    shell.threads.push(make_child(10, "2026-12-16T07:00:00Z"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(vec![shell_snapshot_event(100, &shell)], cx);
+            assert!(
+                app.thread_subscribed_for_test("parent-10"),
+                "shell snapshot must not let 8 already-synchronized idle parents starve parent #11"
+            );
+            app.apply_batch_for_test(
+                vec![
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "parent-10".into(),
+                        generation: None,
+                        item: background_subagent_event(
+                            1,
+                            "parent-10",
+                            "task-10",
+                            Some("child-10"),
+                            None,
+                            "running",
+                        ),
+                    },
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "parent-10".into(),
+                        generation: None,
+                        item: sync_item,
+                    },
+                ],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        labelled(cx, window, "Working: Child 10"),
+        "older cold parent #11 must update the visible sidebar after shell snapshot"
+    );
+    assert!(
+        labelled(cx, window, "Waiting: Parent 10"),
+        "older cold parent #11 must show Waiting after shell snapshot"
+    );
+
+    // Late subagent records on an already-settled idle parent still update and clean up cleanly.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "parent-0".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        2,
+                        "parent-0",
+                        "task-0",
+                        Some("child-0"),
+                        None,
+                        "running",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        labelled(cx, window, "Working: Child 0"),
+        "late running subagent on already-settled parent must still show in visible sidebar"
+    );
+    assert!(
+        labelled(cx, window, "Waiting: Parent 0"),
+        "late running subagent on already-settled parent must mark parent Waiting"
+    );
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "parent-0".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        3,
+                        "parent-0",
+                        "task-0",
+                        Some("child-0"),
+                        None,
+                        "completed",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        !labelled(cx, window, "Working: Child 0"),
+        "terminal subagent on already-settled parent must clear child Working badge"
+    );
+    assert!(
+        !labelled(cx, window, "Waiting: Parent 0"),
+        "terminal subagent on already-settled parent must clear parent Waiting badge"
+    );
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "child-0"),
+        "terminal subagent on already-settled parent must remove child row"
+    );
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread remains selected throughout"
+    );
+}

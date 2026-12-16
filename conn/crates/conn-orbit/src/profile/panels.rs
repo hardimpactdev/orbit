@@ -264,6 +264,12 @@ impl ProfilePanelsSection {
         self.rows.iter().map(|row| decode_item(row))
     }
 
+    /// Each row with the JSON it was read from, for properties [`PanelItem`] does not decode
+    /// (such as `platforms`).
+    pub fn items_with_raw(&self) -> impl Iterator<Item = (&RawValue, ProfilePanelRow<'_>)> {
+        self.rows.iter().map(|row| (&**row, decode_item(row)))
+    }
+
     /// Disabled profile rows suppress discovery entries with the same id.
     pub fn disabled_ids(&self) -> HashSet<String> {
         self.items()
@@ -470,6 +476,7 @@ impl OrbitProfileClient {
                         "needsProject",
                         "platforms",
                         "capabilities",
+                        "webmcp",
                         "tools",
                     ];
                     let mut update = PanelUpdate::Unchanged;

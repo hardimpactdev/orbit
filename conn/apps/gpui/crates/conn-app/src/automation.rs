@@ -187,6 +187,13 @@ pub(crate) async fn run(
             .map_err(|e| err(e.into()))??;
             Ok(json!(true))
         }
+        "connect-saved-primary" => {
+            app.update(cx, |app, cx| {
+                app.automation_connect_primary(text(cmd, "id"), cx)
+            })
+            .map_err(|e| err(e.into()))??;
+            Ok(json!(true))
+        }
         "seed-big-thread" => {
             let turns = cmd
                 .get("turns")

@@ -13,6 +13,7 @@ pub(crate) mod host;
 )]
 mod loader;
 mod loader_support;
+pub(crate) mod profile;
 mod toolbar_hooks;
 
 pub(crate) mod view;

@@ -22,7 +22,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use conn_theme::Tokens;
-use conn_web::{BrowserView, Rect as WebRect, WebRuntime, WebRuntimeState};
+use conn_web::{
+    BrowserProfile, BrowserView, ProfileStatus, Rect as WebRect, WebError, WebRuntime,
+    WebRuntimeState,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Corners, CursorStyle, EventEmitter, FocusHandle, IntoElement, KeyDownEvent,
@@ -49,6 +52,10 @@ const UI_LINE_HEIGHT_PX: f32 = 20.0;
 const EVENT_QUEUE: usize = 256;
 /// A console line this long can only be abuse (the host page caps messages below it).
 const MAX_CONSOLE_BYTES: usize = MAX_MESSAGE_BYTES + 1024;
+/// How often a panel asks again whether Chromium has loaded its profile from disk.
+const PROFILE_POLL: Duration = Duration::from_millis(25);
+/// How long a panel waits for Chromium to load its profile before it shows a failure.
+const PROFILE_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where the shared Chromium runtime is, as far as this surface can tell.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +67,54 @@ pub(super) enum SurfacePhase {
     Failed(String),
     /// The loopback server for the host page could not start.
     PageUnavailable,
+    /// The page's own browser profile (a web panel's) could not be opened. No view is made in
+    /// any other profile instead.
+    ProfileUnavailable(String),
+}
+
+/// Stands in for Chromium in tests: a surface counts the runtime as running and asks this for
+/// each view instead of [`BrowserView::create`]. Tests see which profile a view was asked in.
+#[cfg(any(test, feature = "test-support"))]
+pub struct TestViewOpener(pub Rc<dyn Fn(&BrowserProfile) -> Result<BrowserView, WebError>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl gpui_kit::Global for TestViewOpener {}
+
+#[cfg(any(test, feature = "test-support"))]
+impl fmt::Debug for TestViewOpener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TestViewOpener(..)")
+    }
+}
+
+/// Whether Chromium can make views now (a test's stand-in counts).
+fn runtime_running(cx: &gpui_kit::App) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if cx.has_global::<TestViewOpener>() {
+        return true;
+    }
+    let _ = cx;
+    WebRuntime::global().state() == WebRuntimeState::Running
+}
+
+/// Opens the page's view in `profile`, or a test's stand-in for it. `Ok(None)` while Chromium
+/// is still loading the profile from disk.
+fn open_view(
+    rect: WebRect,
+    scale: f32,
+    url: &str,
+    profile: &BrowserProfile,
+    cx: &gpui_kit::App,
+) -> Result<Option<BrowserView>, WebError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(opener) = cx.try_global::<TestViewOpener>() {
+        return (opener.0)(profile).map(Some);
+    }
+    let _ = cx;
+    if WebRuntime::global().open_profile(profile)? == ProfileStatus::Opening {
+        return Ok(None);
+    }
+    BrowserView::create(rect, scale, url, profile).map(Some)
 }
 
 /// A signed URL: a secret, so it never prints.
@@ -137,6 +192,10 @@ pub struct IsolatedSurface {
     navigation_origin: Rc<RefCell<Option<String>>>,
     /// Optional document-start script hook (used by web panels for the WebMCP bootstrap).
     document_start_script: Rc<RefCell<Option<DocumentStartHook>>>,
+    /// The browser profile the page runs in: a web panel's own, or the shared one.
+    profile: BrowserProfile,
+    /// Since when the view waits for Chromium to load its profile.
+    profile_wait: Rc<Cell<Option<std::time::Instant>>>,
     phase: SurfacePhase,
     polling_runtime: bool,
     wake_task: Option<Task<()>>,
@@ -266,6 +325,8 @@ impl IsolatedSurface {
             view_while_hidden: Rc::new(Cell::new(false)),
             navigation_origin: Rc::new(RefCell::new(None)),
             document_start_script: Rc::new(RefCell::new(None)),
+            profile: BrowserProfile::Shared,
+            profile_wait: Rc::new(Cell::new(None)),
             phase,
             polling_runtime: false,
             wake_task: None,
@@ -287,9 +348,15 @@ impl IsolatedSurface {
         surface
     }
 
-    /// Loads a web panel’s URL directly and clips its frames to the enclosing shell card.
+    /// Loads a web panel’s URL directly in `profile` and clips its frames to the enclosing shell
+    /// card.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the profile is required up front so a panel page never opens in another one"
+    )]
     pub fn new_url(
         page_url: String,
+        profile: BrowserProfile,
         ax_id: impl Into<SharedString>,
         ax_label: impl Into<SharedString>,
         card_clip: conn_ui::chrome::CardClip,
@@ -332,6 +399,8 @@ impl IsolatedSurface {
             view_while_hidden: Rc::new(Cell::new(false)),
             navigation_origin: Rc::new(RefCell::new(None)),
             document_start_script: Rc::new(RefCell::new(None)),
+            profile,
+            profile_wait: Rc::new(Cell::new(None)),
             phase,
             polling_runtime: false,
             wake_task: None,
@@ -426,7 +495,7 @@ impl IsolatedSurface {
             self.start_runtime(cx);
             return;
         }
-        if WebRuntime::global().state() == WebRuntimeState::Running {
+        if runtime_running(cx) {
             self.phase = SurfacePhase::Running;
             self.maybe_create_view_deferred(cx);
         } else {
@@ -443,6 +512,7 @@ impl IsolatedSurface {
         match &self.phase {
             SurfacePhase::Failed(why) => Some(why.clone()),
             SurfacePhase::PageUnavailable => Some("Web panel page is unavailable.".to_owned()),
+            SurfacePhase::ProfileUnavailable(why) => Some(profile_failure_message(why)),
             SurfacePhase::Idle
             | SurfacePhase::Downloading(_)
             | SurfacePhase::Starting
@@ -456,6 +526,12 @@ impl IsolatedSurface {
     }
 
     /// Hidden surfaces stop painting and mute; showing one starts the runtime if it had not.
+    /// Whether the surface is shown.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible.get()
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         if self.visible.get() == visible {
             return;
@@ -508,14 +584,11 @@ impl IsolatedSurface {
             apply_hidden(&self.view, &self.applied_hidden, !self.visible.get());
             return;
         }
-        if runtime_warmup::disabled() {
-            self.phase = SurfacePhase::Failed("Chromium is turned off in this run".into());
-            cx.notify();
-            return;
-        }
-        if WebRuntime::global().state() == WebRuntimeState::Running {
+        if runtime_running(cx) {
             self.phase = SurfacePhase::Running;
             self.maybe_create_view_deferred(cx);
+        } else if runtime_warmup::disabled() {
+            self.phase = SurfacePhase::Failed("Chromium is turned off in this run".into());
         } else {
             // The launch warm-up is normally under way; this joins it, or retries after a failure.
             runtime_warmup::begin(cx);
@@ -606,6 +679,8 @@ impl IsolatedSurface {
         let applied_hidden = self.applied_hidden.clone();
         let navigation_origin = self.navigation_origin.clone();
         let document_start_script = self.document_start_script.clone();
+        let profile = self.profile.clone();
+        let profile_wait = self.profile_wait.clone();
         let entity = cx.entity().downgrade();
 
         // Defer BrowserView creation until after GPUI finishes the current frame.
@@ -619,8 +694,29 @@ impl IsolatedSurface {
             }
             let rect = last_bounds.get().unwrap_or(bounds);
             let scale = last_scale.get().max(1.0);
-            match BrowserView::create(rect, scale, &page_url) {
-                Ok(browser_view) => {
+            let opened = open_view(rect, scale, &page_url, &profile, cx);
+            if !matches!(opened, Ok(None)) {
+                profile_wait.set(None);
+            }
+            match opened {
+                Ok(None) => {
+                    let since = profile_wait.get().unwrap_or_else(std::time::Instant::now);
+                    profile_wait.set(Some(since));
+                    if let Some(surface) = entity.upgrade() {
+                        surface.update(cx, |surface, cx| {
+                            if since.elapsed() > PROFILE_OPEN_TIMEOUT {
+                                surface.profile_wait.set(None);
+                                surface.phase = SurfacePhase::ProfileUnavailable(
+                                    "Chromium did not finish opening it".to_owned(),
+                                );
+                                cx.notify();
+                            } else {
+                                surface.create_view_soon(cx);
+                            }
+                        });
+                    }
+                }
+                Ok(Some(browser_view)) => {
                     // Capacity 1 coalesces frame bursts into one repaint without a busy loop.
                     let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
                     browser_view.on_frame(move || {
@@ -708,15 +804,29 @@ impl IsolatedSurface {
                     }
                 }
                 Err(err) => {
+                    // A panel whose profile cannot open shows that, and gets no view anywhere else.
+                    let phase = match err {
+                        WebError::Profile(why) => SurfacePhase::ProfileUnavailable(why),
+                        other => SurfacePhase::Failed(other.to_string()),
+                    };
                     if let Some(surface) = entity.upgrade() {
                         surface.update(cx, |surface, cx| {
-                            surface.phase = SurfacePhase::Failed(err.to_string());
+                            surface.phase = phase;
                             cx.notify();
                         });
                     }
                 }
             }
         });
+    }
+
+    /// Asks for the view again shortly, while Chromium loads the page's profile.
+    fn create_view_soon(&self, cx: &mut Context<'_, Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PROFILE_POLL).await;
+            let _ = this.update(cx, |surface, cx| surface.maybe_create_view_deferred(cx));
+        })
+        .detach();
     }
 
     #[cfg(all(
@@ -789,6 +899,11 @@ impl IsolatedSurface {
         let bounds = self.last_bounds.get()?;
         Some(gpui_kit::point(px(bounds.x), px(bounds.y)))
     }
+}
+
+/// What a panel whose own browser profile cannot open shows, and tells agents.
+fn profile_failure_message(why: &str) -> String {
+    format!("Couldn't open this panel's private browser storage: {why}")
 }
 
 fn wheel_phase(phase: TouchPhase) -> conn_web::WheelPhase {
@@ -997,6 +1112,7 @@ impl Render for IsolatedSurface {
             SurfacePhase::Starting | SurfacePhase::Idle => Some("Starting Chromium…".to_owned()),
             SurfacePhase::Failed(why) => Some(format!("Chromium failed: {why}")),
             SurfacePhase::PageUnavailable => Some("Couldn't start the local page.".to_owned()),
+            SurfacePhase::ProfileUnavailable(why) => Some(profile_failure_message(why)),
             SurfacePhase::Running => None,
         }
         .filter(|_| !has_view);
@@ -1159,6 +1275,7 @@ mod tests {
         let (window, _) = shots::open(&mut ctx, &tokens.clone(), (480.0, 320.0), move |w, cx| {
             IsolatedSurface::new_url(
                 String::new(),
+                BrowserProfile::Shared,
                 "test.page",
                 "Page",
                 CardClip::default(),
@@ -1201,7 +1318,16 @@ mod tests {
                     Bounds::new(Point::default(), w.viewport_size()),
                     CardJoin::default().corners(&Default::default()),
                 );
-                IsolatedSurface::new_url(String::new(), "test.page", "Page", clip, tokens, w, cx)
+                IsolatedSurface::new_url(
+                    String::new(),
+                    BrowserProfile::Shared,
+                    "test.page",
+                    "Page",
+                    clip,
+                    tokens,
+                    w,
+                    cx,
+                )
             });
         let inputs = Rc::new(Cell::new(0));
         let _subscription = ctx.update(|cx| {

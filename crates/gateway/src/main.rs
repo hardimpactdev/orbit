@@ -125,6 +125,23 @@ fn main() -> ExitCode {
             }
         };
     }
+    // `orbit-gateway actions-preflight` reads the installed GitHub App's Actions and webhook grant once, read-only.
+    if std::env::args().nth(1).as_deref() == Some("actions-preflight") {
+        return match actions_preflight(std::env::args().skip(2).collect()) {
+            Ok(report) => {
+                print!("{}", report.render());
+                if report.passed() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (config, release_source, asset_origin) = match Config::from_env().and_then(|c| {
         let source = gateway_release::source_from_env()?;
         let asset_origin = std::env::var("ORBIT_GATEWAY_RELEASE_URL")
@@ -235,6 +252,32 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
         None => anyhow::bail!("no Fleet Root CA yet: `orbit-gateway fleet-ca generate` makes one"),
     }
     Ok(())
+}
+
+/// `actions-preflight --installation <id> --repository <id> --name <owner/name>`: the one-off, read-only check that the
+/// stored GitHub App can read the source's Actions runs and jobs and one of its webhook deliveries. It opens the
+/// Gateway's database read-only (`ORBIT_DB`, the App key decrypted with `APP_KEY`), so it stores nothing.
+fn actions_preflight(args: Vec<String>) -> anyhow::Result<github::actions::preflight::Report> {
+    use github::actions::preflight;
+    let expected = preflight::Expected::parse(&args).map_err(|usage| anyhow::anyhow!(usage))?;
+    let api = std::env::var("ORBIT_GITHUB_API_URL")
+        .unwrap_or_else(|_| orbit_gateway_core::state::DEFAULT_GITHUB_API.to_owned());
+    anyhow::ensure!(
+        api.starts_with("https://") && !api.contains(|c: char| c.is_whitespace() || c.is_control()),
+        "ORBIT_GITHUB_API_URL must be an https URL"
+    );
+    let db_path = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
+    let db_path = std::path::Path::new(&db_path);
+    anyhow::ensure!(db_path.exists(), "no Gateway database at ORBIT_DB");
+    let app = app::offline_tool(db_path, true);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(app.scope(async move || {
+            app::check_key()?;
+            Ok::<_, laravel::Error>(preflight::run(&api, &expected).await)
+        }))
+        .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 #[cfg(test)]

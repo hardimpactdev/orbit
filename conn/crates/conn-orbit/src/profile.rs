@@ -1913,6 +1913,7 @@ mod tests {
                     needs_project: false,
                     platforms: vec![OrbitPanelPlatform::Desktop, OrbitPanelPlatform::Mobile],
                     capabilities: Vec::new(),
+                    webmcp: false,
                     tools: Vec::new(),
                 },
             )

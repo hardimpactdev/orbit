@@ -30,9 +30,9 @@ impl ConnApp {
     }
 
     pub(super) fn sidebar_agents(&self) -> crate::sidebar::thread_list::SidebarAgents<'_> {
-        crate::sidebar::thread_list::SidebarAgents::new(
+        crate::sidebar::thread_list::SidebarAgents::from_subagents(
             &self.shell,
-            |id| self.thread(id),
+            |id| self.thread_subagents(id),
             self.offline_environments(),
         )
     }
@@ -397,20 +397,28 @@ impl ConnApp {
 
     pub(super) fn finish_event_batch(&mut self, shows: bool, cx: &mut Context<'_, Self>) {
         let subagents_changed = std::mem::take(&mut self.threads.subagents_changed);
+        let probe_settled = std::mem::take(&mut self.threads.probe_settled);
+        if subagents_changed || probe_settled {
+            self.sync_open_threads(cx);
+        }
         if subagents_changed {
             self.schedule_work_demand(cx);
         }
         if shows {
             self.sync_chat(cx);
             cx.notify();
-        } else if subagents_changed {
-            // A background parent can make another projection necessary even with the sidebar hidden.
-            self.sync_open_threads(cx);
+        } else if subagents_changed && self.layout.sidebar_open {
+            cx.notify();
         }
     }
 
     /// Applies one primary shell item to the merged shell. [`Self::settle_shell`] catches up.
     pub(super) fn apply_shell_item(&mut self, item: conn_state::ShellStreamItem) {
+        if matches!(item, conn_state::ShellStreamItem::Snapshot(_))
+            && let Some(env) = self.server_url.clone()
+        {
+            self.clear_checked_agent_parents_for(&env);
+        }
         self.reconcile_opened_thread(None, &item);
         self.note_primary_shell_item(&item);
         let touches_projects_or_colliding_thread = match &item {
@@ -502,18 +510,12 @@ impl ConnApp {
         }
     }
 
-    /// Only the open chat, its approvals, and subagent changes in a loaded projection
-    /// can affect the window. Ordinary background thread events do not need a redraw.
+    /// Only the open chat and its child approvals need a full chat sync; background subagent
+    /// changes trigger sidebar redraws and stream reconciliation through `subagents_changed`
+    /// once reduced in [`Self::apply_thread_item`].
     pub(super) fn event_shows(&self, event: &ClientEvent) -> bool {
         match event {
-            ClientEvent::Thread {
-                thread_id, item, ..
-            } => {
-                self.thread_on_screen(thread_id)
-                    || (self.layout.sidebar_open
-                        && conn_state::touches_subagents(item)
-                        && self.thread(thread_id).is_some())
-            }
+            ClientEvent::Thread { thread_id, .. } => self.thread_on_screen(thread_id),
             _ => true,
         }
     }
@@ -545,6 +547,9 @@ impl ConnApp {
                 if matches!(status, ConnectionStatus::Connected) {
                     self.orbit.connecting_server_id = None;
                     let env = self.server_url.clone();
+                    if let Some(env) = env.as_deref() {
+                        self.clear_checked_agent_parents_for(env);
+                    }
                     self.clear_stream_retries_for_env(env.as_deref());
                 } else {
                     // A reconnect may reach another server: its next snapshot confirms who.
