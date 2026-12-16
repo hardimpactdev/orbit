@@ -1254,16 +1254,6 @@ impl Engine {
                 self.held.remove(&id);
                 if !self.is_kept(&id) && !self.subscribed.contains_key(&id) {
                     self.forget(&id, false);
-                } else if self.index.contains_key(&id) {
-                    // Drop any disconnected scroll-back history ranges for closed threads while
-                    // preserving their continuous live tail and `older` cursor.
-                    self.write(
-                        &id,
-                        ThreadWrite {
-                            trim_disconnected: true,
-                            ..Default::default()
-                        },
-                    );
                 }
             }
         }
@@ -2378,13 +2368,8 @@ async fn run(
                 if write.reset || write.forget {
                     had_deletions = true;
                     frozen.remove(thread);
-                } else {
-                    if write.trim_disconnected {
-                        had_deletions = true;
-                    }
-                    if frozen.contains(thread) {
-                        write.seq = None;
-                    }
+                } else if frozen.contains(thread) {
+                    write.seq = None;
                 }
             }
             let threads: Vec<String> = writes.keys().cloned().collect();

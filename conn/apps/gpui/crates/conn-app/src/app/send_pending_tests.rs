@@ -885,7 +885,38 @@ fn an_idle_send_appears_optimistically_at_once_and_dedupes_on_echo(cx: &mut Test
             before_rows + 1,
             "optimistic user bubble shows immediately at t=0"
         );
+        assert!(
+            pending_rows(app, cx).is_empty(),
+            "optimistic send must not also render a tray entry at t=0"
+        );
         entries(app)[0].message_id.clone()
+    });
+    // Wait until the server accepts the dispatch and SLOW_SEND_AFTER elapses: the send must stay
+    // represented solely by the optimistic bubble without a duplicate tray entry before echo.
+    pump_until(
+        cx,
+        &app,
+        "the send is accepted",
+        |app, _, _| {
+            entries(app)
+                .first()
+                .is_some_and(|e| e.state == conn_cache::OutboxState::Accepted)
+        },
+        &server,
+    );
+    cx.executor().advance_clock(SLOW_SEND_AFTER);
+    settle(cx);
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.chat.read(cx).timeline_rows_for_test(),
+            before_rows + 1,
+            "optimistic bubble remains visible while awaiting server echo"
+        );
+        assert!(
+            pending_rows(app, cx).is_empty(),
+            "accepted optimistic send must not duplicate in the tray"
+        );
     });
     // When the server echoes the exact turn-item:{message_id}, the bubble deduplicates in place.
     show_in_thread(cx, &app, &message_id);
@@ -898,5 +929,85 @@ fn an_idle_send_appears_optimistically_at_once_and_dedupes_on_echo(cx: &mut Test
             "server echo replaces optimistic bubble without duplication"
         );
         assert!(entries(app).is_empty(), "reconciled outbox entry removed");
+        assert!(
+            pending_rows(app, cx).is_empty(),
+            "tray stays empty after echo"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn an_optimistic_send_falls_back_to_tray_controls_on_failure_and_offline(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            if let Some(thread) = app.thread_mut(OPEN) {
+                thread.working = false;
+                thread.revision = thread.revision.wrapping_add(1);
+            }
+            app.sync_chat(cx);
+        });
+    });
+    let before_rows = cx.read(|cx| app.read(cx).chat.read(cx).timeline_rows_for_test());
+
+    server.mode.store(REFUSE, Ordering::Release);
+    send(cx, window, &app, "refused idle send", Vec::new());
+    pump_until(
+        cx,
+        &app,
+        "the refusal settles",
+        |app, _, _| {
+            entries(app)
+                .first()
+                .is_some_and(|e| e.state == conn_cache::OutboxState::Rejected)
+        },
+        &server,
+    );
+    let refused_id = cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.chat.read(cx).timeline_rows_for_test(),
+            before_rows,
+            "rejected send drops its optimistic bubble"
+        );
+        let rows = pending_rows(app, cx);
+        assert_eq!(rows.len(), 1, "rejected send moves to tray");
+        assert_eq!(rows[0].status(), "Not sent");
+        assert!(
+            rows[0].editable,
+            "rejected tray row keeps edit/discard controls"
+        );
+        assert!(
+            rows[0].detail.is_some(),
+            "rejected tray row keeps error detail"
+        );
+        entries(app)[0].message_id.clone()
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.cancel_queued_message(&format!("local:{refused_id}"), cx);
+        });
+    });
+
+    go_offline(cx, &app, &server);
+    send(cx, window, &app, "offline idle send", Vec::new());
+    settle(cx);
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.chat.read(cx).timeline_rows_for_test(),
+            before_rows,
+            "offline send does not render an optimistic bubble"
+        );
+        let rows = pending_rows(app, cx);
+        assert_eq!(rows.len(), 1, "offline send shows in tray");
+        assert_eq!(rows[0].status(), "Waiting for connection");
+        assert!(
+            rows[0].editable,
+            "offline tray row keeps edit/discard controls"
+        );
     });
 }

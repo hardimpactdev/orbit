@@ -1613,3 +1613,53 @@ async fn ordinary_active_lingering_and_top_idle_threads_still_backfill_ten_turns
         "explicit older history navigation remains intact"
     );
 }
+
+#[tokio::test]
+async fn normal_thread_eviction_preserves_disconnected_history_for_offline_restore() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = dir.path().join("eviction-history.sqlite3");
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut first = engine(&path, Settings::default()).await;
+    assert_eq!(
+        first.settings.threads_in_memory,
+        Some(3),
+        "default retention keeps 3 closed threads in memory"
+    );
+
+    open(&mut first, id).await;
+    t.snapshot(&mut first, 400..425);
+    let older_page = t.page(100..120, true);
+    first.write(id, page_write(id, &older_page, None).unwrap_or_default());
+    first.flush().await;
+    first.close_thread(id);
+
+    // Exceed the 3-thread in-memory cache so `id` is evicted while remaining in the kept set.
+    for n in 1..=4 {
+        let other = format!("other-thread-{n}");
+        open(&mut first, &other).await;
+        first.handle(&other, turn_snapshot(&t, &other, 9_000_000, 0..2));
+        first.close_thread(&other);
+    }
+    assert!(
+        !first.held.contains_key(id),
+        "first thread should be evicted from memory after 4 newer threads close"
+    );
+    first.flush().await;
+    drop(first);
+
+    // Reopen offline on a fresh engine: both the live tail and disconnected history range remain.
+    let mut offline = engine(&path, Settings::default()).await;
+    open(&mut offline, id).await;
+    assert_eq!(t.check(&offline), 400..425, "live tail restores offline");
+    let seek = answer(offline.seek(id, "item-110")).await;
+    assert!(
+        offline.finish_seek(id, seek),
+        "disconnected history range must survive normal in-memory eviction"
+    );
+    assert_eq!(
+        t.check(&offline),
+        100..120,
+        "disconnected history span restores offline without network access"
+    );
+}
