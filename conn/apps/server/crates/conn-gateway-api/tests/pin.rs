@@ -99,7 +99,8 @@ fn digest_matches_orbits_document() {
     assert_eq!(
         source("sha256"),
         digest,
-        "docs/openapi.json changed: review it, pin it and regenerate"
+        "docs/openapi.json changed: review it, pin it and regenerate \
+         (dev/regenerate-gateway-api-pins.sh from the repository root)"
     );
     assert_eq!(digest, OPENAPI_SHA256, "src/ was generated from the pin");
 }
