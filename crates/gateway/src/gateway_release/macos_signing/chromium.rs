@@ -1987,6 +1987,22 @@ pub(crate) async fn resolve_verified_published_cef_binding(
             ),
         });
     }
+    let result_summary_ok = result.get("policy").and_then(Value::as_str)
+        == Some(expected_policy_id)
+        && result
+            .get("input_sha256")
+            .and_then(Value::as_str)
+            .is_some_and(|s| constant_time_eq(s.as_bytes(), policy.upstream_sha256.as_bytes()))
+        && result.get("input_bytes").and_then(Value::as_u64) == Some(policy.upstream_bytes);
+    if !result_summary_ok {
+        return Ok(PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            message: format!(
+                "settled Chromium operation {} result summary did not match compiled-in CEF upstream pin",
+                op.id
+            ),
+        });
+    }
     let Some(receipt_val) = result.get("receipt") else {
         return Ok(PublishedCefRuntime::Invalid {
             code: error_code::BAD_RECEIPT,
