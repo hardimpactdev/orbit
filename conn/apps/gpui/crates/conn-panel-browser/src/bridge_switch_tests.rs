@@ -55,6 +55,7 @@ fn registration(capabilities: &[&str]) -> OrbitPanelDescriptor {
         needs_project: false,
         platforms: Vec::new(),
         capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+        webmcp: false,
         tools: Vec::new(),
     }
 }

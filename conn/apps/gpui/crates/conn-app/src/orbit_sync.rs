@@ -1092,6 +1092,7 @@ pub(crate) mod tests {
             needs_project: false,
             platforms: Vec::new(),
             capabilities: vec!["api.send".to_owned()],
+            webmcp: false,
             tools: Vec::new(),
         }];
         let mut state = OrbitSyncState {

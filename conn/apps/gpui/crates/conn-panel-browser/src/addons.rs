@@ -1620,6 +1620,7 @@ mod tests {
             needs_project: false,
             platforms: Vec::new(),
             capabilities: vec![crate::web_bridge::CAPABILITY_API_SEND.to_owned()],
+            webmcp: false,
             tools: Vec::new(),
         }
     }
@@ -1756,6 +1757,7 @@ mod tests {
             needs_project: false,
             platforms: Vec::new(),
             capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+            webmcp: false,
             tools: serde_json::from_value(serde_json::json!([
                 { "name": MCP_ADDON_CONNECT_TOOL },
                 { "name": MCP_ADDON_CALL_TOOL }

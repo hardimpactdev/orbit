@@ -470,6 +470,7 @@ impl OrbitProfileClient {
                         "needsProject",
                         "platforms",
                         "capabilities",
+                        "webmcp",
                         "tools",
                     ];
                     let mut update = PanelUpdate::Unchanged;
