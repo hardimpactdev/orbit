@@ -10,9 +10,13 @@ name: Apple signing inputs
 # - Darwin Technician (`technician-darwin-arm64`, automatic signing enabled): reuses the exact
 #   `orbit-agent-<sha>-darwin-arm64.tar.gz` bytes already built by `ci.yml`'s
 #   `release-agent-darwin` job (no duplicate build, no `.sha256` inside the verified artifact).
-# - Commander Desktop (`commander-darwin-arm64`, signing-readiness packaging only; automatic
-#   signing gated on Chromium/CEF): packages unsigned `Conn GPUI.app` via
-#   `conn/apps/gpui/scripts/bundle-app.sh --unsigned-release`.
+# - Commander Desktop (`commander-darwin-arm64`, eligible-only automatic signing): packages
+#   official unsigned `Conn GPUI.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) via
+#   `conn/apps/gpui/scripts/bundle-app.sh --unsigned-release`. ONLY verified builds carrying the
+#   approved matching signed Chromium (CEF) release tuple (`cef_pin_status=pinned`) authorize and
+#   upload `apple-signing-verified-commander-darwin-arm64-<run_id>-<run_attempt>`;
+#   `unpinned-bootstrap` builds (when the fixed `cef-<ver>-g<rev>` prerelease does not yet exist)
+#   never authorize signing and never upload a verified signing artifact.
 #
 # Trust and isolation boundaries:
 # - `workflow_call` only (no `push`, `pull_request`, `workflow_dispatch`, `schedule`, or tags).
@@ -39,7 +43,7 @@ on:
         type: boolean
         default: false
       commander:
-        description: Build, attest, and verify unsigned Commander Desktop (Conn GPUI.app) readiness input
+        description: Build, attest, and verify unsigned Commander Desktop (Conn GPUI.app) signing input (eligible only when pinned CEF release matches)
         type: boolean
         default: false
       technician_build_attempt:
@@ -790,9 +794,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ----------------------------------------------------------------------------
-  # Commander Desktop (commander-darwin-arm64) — signing-readiness packaging ONLY
-  # Automatic signing remains disabled/refused pending Chromium (CEF) hardened
-  # runtime resolution (`ApprovedBundle::ConnGpui.is_release_signing_enabled() == false`).
+  # Commander Desktop (commander-darwin-arm64) — eligible-only automatic signing
+  # Official unsigned `Conn GPUI.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
+  # the verified matching signed CEF release tuple (`cef_pin_status=pinned`)
+  # authorizes and uploads `apple-signing-verified-commander-darwin-arm64-*`.
+  # `unpinned-bootstrap` builds (HTTP 404 before a fixed CEF prerelease exists)
+  # omit `OrbitCef*`, skip upload/authorization, and are never eligible.
   # ----------------------------------------------------------------------------
   build-commander:
     name: Build Commander unsigned (macos-arm64)
@@ -1268,8 +1275,20 @@ jobs:
               out.write(f"cef_pin_status={cef_pin_status}\n")
           PY
 
+      - name: Authorize pinned Commander signing input
+        if: steps.verify.outputs.cef_pin_status == 'pinned'
+        env:
+          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
+          CEF_VERSION: ${{ needs.build-commander.outputs.cef_version }}
+          CEF_ARCHIVE_SHA256: ${{ needs.build-commander.outputs.cef_archive_sha256 }}
+          CEF_ARCHIVE_BYTES: ${{ needs.build-commander.outputs.cef_archive_bytes }}
+        run: |
+          set -euo pipefail
+          echo "Authorized pinned Commander signing input for commit $GITHUB_SHA (run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT, CEF release $CEF_RELEASE_TAG, version $CEF_VERSION, sha256 $CEF_ARCHIVE_SHA256, bytes $CEF_ARCHIVE_BYTES)"
+
       - name: Upload verified Commander signing input
         id: upload_verified
+        if: steps.verify.outputs.cef_pin_status == 'pinned'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: apple-signing-verified-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1279,6 +1298,7 @@ jobs:
 
       - name: Confirm verified Commander artifact record
         id: confirm_artifact
+        if: steps.verify.outputs.cef_pin_status == 'pinned'
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: apple-signing-verified-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1333,10 +1353,28 @@ jobs:
               out.write(f"artifact_digest={artifact_digest}\n")
           PY
           {
-            echo "### Verified Commander Signing-Readiness Input (Signing Disabled / Gated on Chromium)"
-            echo "- Target: \`commander-darwin-arm64\` (packaging readiness only; automatic signing refused pending CEF)"
-            echo "- Chromium pin: \`$CEF_PIN_STATUS\` (fixed release tag \`$CEF_RELEASE_TAG\`; unpinned-bootstrap artifacts are never signable)"
+            echo "### Verified Commander Signing Input (Pinned CEF Release)"
+            echo "- Target: \`commander-darwin-arm64\` (official unsigned release with verified matching signed CEF tuple; eligible for Hub signing)"
+            echo "- Chromium pin: \`$CEF_PIN_STATUS\` (fixed release tag \`$CEF_RELEASE_TAG\`)"
             echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
             echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
+            echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record unpinned Commander bootstrap readiness
+        if: steps.verify.outputs.cef_pin_status == 'unpinned-bootstrap'
+        env:
+          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
+          ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
+          ZIP_SHA256: ${{ steps.verify.outputs.zip_sha256 }}
+          ZIP_BYTES: ${{ steps.verify.outputs.zip_bytes }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Unpinned Commander Bootstrap Readiness (Not Eligible for Signing)"
+            echo "- Target: \`commander-darwin-arm64\` (\`cef_pin_status=unpinned-bootstrap\`)"
+            echo "- Fixed Chromium release \`$CEF_RELEASE_TAG\` was not published yet when this build ran."
+            echo "- No verified signing artifact (\`apple-signing-verified-commander-darwin-arm64-*\`) was uploaded; this build is never eligible for Hub signing."
+            echo "- Staged ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
             echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
           } >> "$GITHUB_STEP_SUMMARY"

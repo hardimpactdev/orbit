@@ -2177,6 +2177,63 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual((build_step.get("env") or {}).get("CONN_WEB_OFFICIAL_RELEASE"), "1")
 
+    def test_commander_eligible_pinned_vs_unpinned_bootstrap_admission_contract(self):
+        """verify-commander unambiguously distinguishes eligible pinned Commander builds from
+        unpinned-bootstrap builds at Hub admission without changing job names or artifact format:
+        only cef_pin_status == 'pinned' runs Authorize/Upload/Confirm, while unpinned-bootstrap
+        skips upload/authorization and runs Record unpinned Commander bootstrap readiness."""
+        import apple_signing_plan as asp
+
+        wf = load("apple-signing-inputs.yml")
+        verify_steps = wf["jobs"]["verify-commander"]["steps"]
+        by_name = {s.get("name"): s for s in verify_steps}
+        names = [s.get("name") for s in verify_steps]
+
+        verify_idx = names.index("Verify Commander provenance and bundle")
+        auth_idx = names.index(asp.COMMANDER_AUTHORIZE_STEP_NAME)
+        upload_idx = names.index("Upload verified Commander signing input")
+        confirm_idx = names.index("Confirm verified Commander artifact record")
+        unpinned_idx = names.index(asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME)
+        self.assertLess(verify_idx, auth_idx)
+        self.assertLess(auth_idx, upload_idx)
+        self.assertLess(upload_idx, confirm_idx)
+        self.assertLess(confirm_idx, unpinned_idx)
+
+        auth_step = by_name[asp.COMMANDER_AUTHORIZE_STEP_NAME]
+        upload_step = by_name["Upload verified Commander signing input"]
+        confirm_step = by_name["Confirm verified Commander artifact record"]
+        unpinned_step = by_name[asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME]
+
+        # Positive authorization step does no signing, upload, or network I/O.
+        self.assertNotIn("uses", auth_step)
+        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl"):
+            self.assertNotIn(forbidden, auth_step["run"])
+
+        # Truthful messaging: eligible pinned summary no longer says signing disabled/gated.
+        self.assertNotIn("Signing Disabled / Gated on Chromium", confirm_step["run"])
+        self.assertIn("never eligible for Hub signing", unpinned_step["run"])
+
+        # Evaluate exact step `if:` conditions across pinned, unpinned-bootstrap, empty, and bogus states.
+        for status, expect_pinned, expect_unpinned in (
+            ("pinned", True, False),
+            ("unpinned-bootstrap", False, True),
+            ("", False, False),
+            ("bogus", False, False),
+        ):
+            ctx = {"steps.verify.outputs.cef_pin_status": status}
+            with self.subTest(cef_pin_status=status):
+                for step in (auth_step, upload_step, confirm_step):
+                    self.assertEqual(
+                        bool(eval_github_expression(step["if"], ctx)),
+                        expect_pinned,
+                        (step["name"], status),
+                    )
+                self.assertEqual(
+                    bool(eval_github_expression(unpinned_step["if"], ctx)),
+                    expect_unpinned,
+                    (unpinned_step["name"], status),
+                )
+
     def test_rerun_same_attempt_guards_and_full_rerun_artifact_immutability(self):
         """Partial reruns fail closed with explicit actionable output ('Re-run all jobs') across
         publish, attest-*, and verify-*, while full reruns succeed cleanly using immutable
