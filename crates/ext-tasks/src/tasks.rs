@@ -168,6 +168,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "status": status,
         "mode": r.mode,
         "interactive": interactive,
+        "corrections": crate::correction::history(r).await?,
         "issue": r.issue,
         "pr_mode": publish::mode(r).await?,
         "runner": runner::view(runner.as_ref()),
@@ -281,13 +282,10 @@ async fn hub_state(
     if lifecycle::check_start(task, instance).is_ok()
         && (instance.is_some()
             || match runner {
-                Some(runner) if binding.is_none_or(|b| b.placement.is_none()) => {
-                    runner::admit(host, runner, task.project_id).await.is_ok()
-                }
+                Some(runner) => runner::admit(host, runner, task.project_id).await.is_ok(),
                 // An interactive task without a macOS runner starts on Linux only for a web-serving Project.
-                _ => {
+                None => {
                     !task.mode.is_interactive()
-                        || binding.is_some_and(|b| b.placement.is_some())
                         || lifecycle::serves_web(host, task.project_id)
                             .await
                             .unwrap_or(false)
@@ -301,6 +299,10 @@ async fn hub_state(
     }
     if End::Cancel.check(task).is_ok() {
         hub.available_actions.push(TaskAction::Cancel);
+    }
+    if let Some(approval) = crate::correction::offer(host, task).await {
+        hub.available_actions.push(TaskAction::RequestChanges);
+        hub.review_approval_id = Some(approval);
     }
     hub
 }

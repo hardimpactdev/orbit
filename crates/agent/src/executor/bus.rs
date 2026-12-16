@@ -15,6 +15,12 @@
 //! ended and the background host changes ([`Running::hold`]) settled ([`Running::drain`]), and only
 //! then starts the swap. A swap that does not start opens the agent to orders again.
 //!
+//! A development replica relay ([`Running::hold_relay`]) outlives the Offer order that opened it:
+//! its destination streams the snapshot after the order ended. The swap never cuts one off. Once
+//! the orders drained, the decision to start is taken under the same lock that admits relays, and
+//! a live relay refuses the swap with `tool.agent_update_busy`: the plan is dropped, the agent
+//! takes orders again, and a later update finishes once no transfer needs this node.
+//!
 //! Each order runs on its own task, at most [`crate::orders::ORDER_SLOTS`] at once, so a long order (a database import of up to an hour)
 //! holds one slot and never holds up the others. The consumer lets [`orbit_proto::stream::ORDER_ACK_PENDING`] orders wait for their
 //! acknowledgement, well above the slots.
@@ -31,7 +37,9 @@ use orbit_proto::seal::SealKey;
 use orbit_proto::{ActionRequest, ActionResult, Order, Progress, rpc, subject};
 use uuid::Uuid;
 
-use super::{Context, cancellation, dispatch, journal::Journal, node_remove, progress};
+use super::{
+    Context, cancellation, dispatch, dispatch_owned, journal::Journal, node_remove, progress,
+};
 use crate::orders::{
     ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
 };
@@ -100,6 +108,20 @@ struct State {
     closed: bool,
     /// Background host changes running now.
     background: usize,
+    /// Replica relays whose thread still lives ([`Running::hold_relay`]).
+    relays: usize,
+}
+
+/// How a swap attempt ended; see [`swap_when_drained`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Swap {
+    /// The installer launched.
+    Started,
+    /// The installer did not launch; the agent takes orders again.
+    NotStarted,
+    /// A replica relay still streams from this node; the installer did not launch and the agent
+    /// stays closed until the caller recorded the refusal ([`refuse_busy`]).
+    Busy,
 }
 
 impl Running {
@@ -190,6 +212,30 @@ impl Running {
         Some(Background(self.clone()))
     }
 
+    /// Marks a replica relay that streams a snapshot to another node, so the agent's swap is
+    /// refused while it lives. `None` once the swap is next: an Offer cannot slip past the
+    /// decision. Orders are fenced by then, so a running Offer always gets its hold first.
+    pub(in crate::executor) fn hold_relay(&self) -> Option<RelayHold> {
+        let mut state = self.0.state.lock().expect("running orders");
+        if state.closed {
+            return None;
+        }
+        state.relays += 1;
+        Some(RelayHold(self.clone()))
+    }
+
+    /// The final swap decision: no replica relay lives. Taken under the lock
+    /// [`Running::hold_relay`] takes, after the drain closed the agent, so none opens after it.
+    fn relays_idle(&self) -> bool {
+        self.0.state.lock().expect("running orders").relays == 0
+    }
+
+    /// The replica relays alive now.
+    #[cfg(test)]
+    pub(in crate::executor) fn relays_now(&self) -> usize {
+        self.0.state.lock().expect("running orders").relays
+    }
+
     /// Waits until `done` holds, woken by [`Orders::idle`].
     async fn until_idle(&self, done: impl Fn(&mut State) -> bool) {
         loop {
@@ -277,6 +323,22 @@ impl Drop for Background {
         let mut state = orders.state.lock().expect("running orders");
         state.background -= 1;
         if state.background == 0 {
+            orders.idle.notify_waiters();
+        }
+    }
+}
+
+/// A live replica relay; see [`Running::hold_relay`]. Dropped when its relay thread ends, by
+/// completion, error, cancellation, timeout or panic.
+#[must_use]
+pub(in crate::executor) struct RelayHold(Running);
+
+impl Drop for RelayHold {
+    fn drop(&mut self) {
+        let orders = &(self.0).0;
+        let mut state = orders.state.lock().expect("running orders");
+        state.relays -= 1;
+        if state.relays == 0 {
             orders.idle.notify_waiters();
         }
     }
@@ -491,26 +553,51 @@ async fn start_swap(
         return;
     };
     let plan_id = plan.id;
-    let ctx = Arc::clone(ctx);
+    let node = super::tools::install_node(ctx);
+    let (launch_node, launch_plan) = (node.clone(), plan.clone());
     let client = bus.client.clone();
-    swap_when_drained(
+    let swap = swap_when_drained(
         &bus.running,
         generation,
         async move {
             let _ = client.flush().await;
         },
-        move || agent_install::start(&super::tools::install_node(&ctx), &plan),
+        move || agent_install::start(&launch_node, &launch_plan),
         move || agent_install::release_swap(plan_id),
         BACKGROUND_SETTLE,
         SWAP_RESTART_WAIT,
     )
     .await;
+    if swap == Swap::Busy {
+        refuse_busy(&bus.running, generation, node, plan).await;
+    }
+}
+
+/// Records that a replica transfer kept `plan`'s swap from starting, removes its plan file and
+/// releases the swap guard, then takes orders again if `generation` still owns the swap. The
+/// caller retries the update later; no update is scheduled here.
+async fn refuse_busy(
+    running: &Running,
+    generation: u64,
+    node: agent_install::Node,
+    plan: agent_install::swap::Plan,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        agent_install::abandon(
+            &node,
+            &plan,
+            "tool.agent_update_busy",
+            "a development replica transfer still streams from this node",
+        );
+    })
+    .await;
+    running.resume_swap(generation);
 }
 
 /// Waits until the orders in flight ended and background changes settled (at most `settle`),
-/// flushes, then runs `start` on a blocking thread. A swap that did not start opens the agent to
-/// orders at once; one that started but did not restart the agent within `restart_wait` does so
-/// then. Returns whether the swap started.
+/// flushes, then runs `start` on a blocking thread unless a replica relay still lives
+/// ([`Swap::Busy`]). A swap that did not start opens the agent to orders at once; one that started
+/// but did not restart the agent within `restart_wait` does so then.
 async fn swap_when_drained(
     running: &Running,
     generation: u64,
@@ -519,7 +606,7 @@ async fn swap_when_drained(
     on_restart_timeout: impl FnOnce() + Send + 'static,
     settle: Duration,
     restart_wait: Duration,
-) -> bool {
+) -> Swap {
     // The swap restarts this agent: the orders in flight end first, and no new one starts. Each of
     // them journals its answer before it leaves `running`, so a receipt the restart loses is
     // answered from the journal.
@@ -530,11 +617,16 @@ async fn swap_when_drained(
         );
     }
     flush.await;
+    // Orders are fenced and the drain closed the agent, so no relay opens after this check.
+    if !running.relays_idle() {
+        tracing::warn!("a replica relay still streams from this node; refusing the agent swap");
+        return Swap::Busy;
+    }
     let started = tokio::task::spawn_blocking(start).await.unwrap_or(false);
     if !started {
         tracing::warn!("the agent swap did not start; taking orders again");
         running.resume_swap(generation);
-        return false;
+        return Swap::NotStarted;
     }
     let running = running.clone();
     tokio::spawn(async move {
@@ -544,7 +636,7 @@ async fn swap_when_drained(
             tracing::warn!("the agent swap did not restart this agent; taking orders again");
         }
     });
-    true
+    Swap::Started
 }
 
 impl LinuxOrderHandler {
@@ -564,9 +656,19 @@ impl LinuxOrderHandler {
         let order_id = active.order.clone();
         let signal = Arc::clone(&active.signal);
         let mut work = tokio::task::spawn_blocking(move || {
+            struct ZeroizingRequest(Option<ActionRequest>);
+            impl Drop for ZeroizingRequest {
+                fn drop(&mut self) {
+                    if let Some(req) = &mut self.0 {
+                        orbit_proto::seal::zeroize_value(&mut req.params);
+                    }
+                }
+            }
+            let mut req = ZeroizingRequest(Some(req));
             let _cancel = cancellation::scope(signal);
             if !resuming && let Err(error) = cancellation::checkpoint() {
-                return (ActionResult::failure(req.id, error), None);
+                let id = req.0.as_ref().map_or_else(Uuid::nil, |r| r.id);
+                return (ActionResult::failure(id, error), None);
             }
             let _scope = progress::scope(
                 &order_id,
@@ -574,10 +676,12 @@ impl LinuxOrderHandler {
                     let _ = phases_tx.send(p);
                 }),
             );
-            (
-                runner(&ctx, &req),
-                agent_install::take_pending().map(PreparedSwap::new),
-            )
+            let result = if std::ptr::fn_addr_eq(runner, dispatch as Runner) {
+                dispatch_owned(&ctx, req.0.take().expect("request present"))
+            } else {
+                runner(&ctx, req.0.as_ref().expect("request present"))
+            };
+            (result, agent_install::take_pending().map(PreparedSwap::new))
         });
         let subject = subject::progress(&self.bus.prefix, &self.bus.node);
         let forward = async {
@@ -900,7 +1004,7 @@ mod tests {
             Duration::from_secs(60),
         )
         .await;
-        assert!(!started);
+        assert_eq!(started, Swap::NotStarted);
         assert!(running.claim("op.ping.0").is_ok());
         assert!(running.hold().is_some());
 
@@ -919,7 +1023,7 @@ mod tests {
             Duration::from_millis(100),
         )
         .await;
-        assert!(started);
+        assert_eq!(started, Swap::Started);
         assert!(
             flushed.load(std::sync::atomic::Ordering::SeqCst),
             "the swap started before the flush"
@@ -1058,5 +1162,442 @@ mod tests {
         assert!(!should_stop_self(action::NODE_REMOVE, &failed));
         assert!(!should_stop_self(action::NODE_SETUP, &ok));
         assert!(!should_stop_self(action::PING, &ok));
+    }
+
+    /// A loopback Incus socket that answers each migration websocket upgrade and hands the test
+    /// its end of the admitted stream.
+    struct FakeIncus {
+        _dir: tempfile::TempDir,
+        socket: std::path::PathBuf,
+        admitted: tokio::sync::mpsc::UnboundedReceiver<tokio::net::UnixStream>,
+    }
+
+    impl FakeIncus {
+        fn start() -> Self {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("unix.socket");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let (tx, admitted) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut header = Vec::new();
+                    while !header.ends_with(b"\r\n\r\n") {
+                        header.push(stream.read_u8().await.unwrap());
+                    }
+                    stream
+                        .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let _ = tx.send(stream);
+                }
+            });
+            Self {
+                _dir: dir,
+                socket,
+                admitted,
+            }
+        }
+    }
+
+    type Peer = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+    /// The destination's side of one source relay: both channels admitted and streaming.
+    struct Transfer {
+        id: Uuid,
+        operation: String,
+        peers: Vec<Peer>,
+        incus: Vec<tokio::net::UnixStream>,
+    }
+
+    const CHANNELS: [(&str, &str); 2] = [("control", "fixture-control"), ("fs", "fixture-fs")];
+
+    /// Opens the source relay as an Offer order does, releases that order's claim, and connects
+    /// the destination with `secrets` (all channels by default).
+    async fn offer(running: &Running, incus: &FakeIncus, id: Uuid) -> (String, String, u16) {
+        let offer = running
+            .claim(&format!("op.instance-replica-offer.{id}"))
+            .unwrap();
+        let operation = format!("/1.0/operations/{}", Uuid::new_v4());
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let secrets = CHANNELS
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let (certificate, port) = super::super::instance::test_relay(
+            running,
+            incus.socket.clone(),
+            listener,
+            std::net::Ipv4Addr::LOCALHOST,
+            id,
+            &operation,
+            &secrets,
+        )
+        .unwrap();
+        // The Offer order ends here; only the relay thread is left.
+        drop(offer);
+        (operation, certificate, port)
+    }
+
+    /// Connects one channel as the destination does and sends `request` as its upgrade line.
+    async fn connect(certificate: &str, port: u16, request: &str) -> std::io::Result<Peer> {
+        use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap())
+            .unwrap();
+        #[expect(deprecated, reason = "Use the same ring provider as the relay")]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(std::net::Ipv4Addr::LOCALHOST.into(), tcp)
+            .await?;
+        stream
+            .write_all(
+                format!("{request}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\r\n\r\n") {
+            reply.push(stream.read_u8().await?);
+        }
+        if !reply.starts_with(b"HTTP/1.1 101 ") {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(stream)
+    }
+
+    impl Transfer {
+        /// A source relay whose Offer order ended and whose destination streams on both channels.
+        async fn open(running: &Running, incus: &mut FakeIncus, id: Uuid) -> Self {
+            let (operation, certificate, port) = offer(running, incus, id).await;
+            let mut peers = Vec::new();
+            let mut admitted = Vec::new();
+            for (_, secret) in CHANNELS {
+                let request = format!("GET {operation}/websocket?secret={secret} HTTP/1.1");
+                peers.push(connect(&certificate, port, &request).await.unwrap());
+                admitted.push(
+                    tokio::time::timeout(Duration::from_secs(10), incus.admitted.recv())
+                        .await
+                        .expect("the relay admits the stream")
+                        .unwrap(),
+                );
+            }
+            Self {
+                id,
+                operation,
+                peers,
+                incus: admitted,
+            }
+        }
+
+        /// Bytes still cross every channel in both directions.
+        async fn flows(&mut self) {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+            for (peer, incus) in self.peers.iter_mut().zip(&mut self.incus) {
+                let check = async {
+                    let mut buf = [0; 5];
+                    incus.write_all(b"chunk").await?;
+                    peer.read_exact(&mut buf).await?;
+                    assert_eq!(&buf, b"chunk");
+                    peer.write_all(b"ackno").await?;
+                    peer.flush().await?;
+                    incus.read_exact(&mut buf).await?;
+                    assert_eq!(&buf, b"ackno");
+                    std::io::Result::Ok(())
+                };
+                tokio::time::timeout(Duration::from_secs(10), check)
+                    .await
+                    .expect("the transfer stalled")
+                    .expect("the transfer broke");
+            }
+        }
+    }
+
+    /// The real relay lifecycle against a loopback destination: after the Offer order ended and
+    /// both channels were admitted, the agent swap's decision must not launch the installer while
+    /// the snapshot still streams.
+    #[tokio::test]
+    async fn active_replica_relay_prevents_agent_swap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ctx = crate::executor::tests::ctx();
+        let running = Running::default();
+        let mut incus = FakeIncus::start();
+        let mut transfer = Transfer::open(&running, &mut incus, Uuid::new_v4()).await;
+        transfer.flows().await;
+
+        let installs = Arc::new(AtomicUsize::new(0));
+        let token = running.try_begin_swap().unwrap();
+        let seen = Arc::clone(&installs);
+        let _ = swap_when_drained(
+            &running,
+            token,
+            async {},
+            move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            || {},
+            Duration::from_secs(5),
+            Duration::from_secs(600),
+        )
+        .await;
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            0,
+            "the installer launched while a replica relay streamed"
+        );
+        transfer.flows().await;
+        running.resume_swap(token);
+        super::super::instance::test_close(&ctx, transfer.id, Some(&transfer.operation)).unwrap();
+    }
+
+    /// A Linux agent install folder in `dir`, as [`super::super::tools::install_node`] lays it out.
+    fn install_node(dir: &std::path::Path) -> agent_install::Node {
+        agent_install::Node {
+            runtime: dir.join("agent"),
+            unit: "orbit-agent.service".into(),
+            state: dir.to_owned(),
+            swap_unit: "orbit-agent-install".into(),
+        }
+    }
+
+    /// One whole agent update attempt as [`start_swap`] runs it, with a recording installer: a
+    /// prepared plan, the drain and decision, and a busy refusal's record. Asserts the refusal
+    /// cleared the prepared swap and reopened the agent.
+    async fn update(
+        running: &Running,
+        node: &agent_install::Node,
+        installs: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Swap {
+        let plan = agent_install::swap::Plan {
+            id: Uuid::new_v4(),
+            root: node.runtime.clone(),
+            version: "v2".into(),
+            previous: "v1".into(),
+            unit: node.unit.clone(),
+            state: node.state.clone(),
+            target_mode: agent_install::runtime::ActivationMode::Versioned,
+            previous_mode: agent_install::runtime::ActivationMode::Versioned,
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
+        };
+        let plan_file = agent_install::plan_path(&node.state, plan.id);
+        agent_install::write_json(&plan_file, &plan).unwrap();
+        let generation = running.try_begin_swap().expect("no swap pending");
+        let seen = Arc::clone(installs);
+        let fenced = running.clone();
+        let swap = swap_when_drained(
+            running,
+            generation,
+            async {},
+            move || {
+                assert!(
+                    fenced.hold_relay().is_none(),
+                    "an Offer could open a relay after the decision"
+                );
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                true
+            },
+            || {},
+            Duration::from_secs(5),
+            Duration::from_secs(600),
+        )
+        .await;
+        if swap == Swap::Busy {
+            assert!(
+                matches!(running.claim("op.ping.busy"), Err(ClaimBusy::Draining)),
+                "orders were admitted before the refusal was recorded"
+            );
+            refuse_busy(running, generation, node.clone(), plan.clone()).await;
+            assert!(!plan_file.exists(), "the refused plan stayed prepared");
+            let record: orbit_proto::InstallRecord = serde_json::from_slice(
+                &std::fs::read(agent_install::record_path(&node.state)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record.id, plan.id);
+            assert_eq!(record.outcome, orbit_proto::InstallOutcome::RolledBack);
+            assert_eq!(record.error_code.as_deref(), Some("tool.agent_update_busy"));
+            drop(running.claim("op.ping.busy").expect("orders stay refused"));
+            assert!(running.hold().is_some(), "background changes stay refused");
+        }
+        swap
+    }
+
+    /// Waits, bounded, until no relay thread lives.
+    async fn relays_end(running: &Running) {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            running.until_idle(|state| state.relays == 0),
+        )
+        .await
+        .expect("a relay thread outlived its streams");
+    }
+
+    /// Two destinations refresh from this node at once. Each update attempt is refused while
+    /// either still streams, without breaking either; one finishing never releases the other,
+    /// including across the second's Container Finish and Inner Offer. Once both ended, a fresh
+    /// update launches exactly once.
+    #[tokio::test]
+    async fn a_busy_update_keeps_concurrent_transfers_and_a_fresh_one_launches_after_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ctx = crate::executor::tests::ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let node = install_node(dir.path());
+        let installs = Arc::new(AtomicUsize::new(0));
+        let running = Running::default();
+        let mut incus = FakeIncus::start();
+        let close = |t: &Transfer| {
+            super::super::instance::test_close(&ctx, t.id, Some(&t.operation)).unwrap();
+        };
+
+        let mut sabre = Transfer::open(&running, &mut incus, Uuid::new_v4()).await;
+        let mut shark = Transfer::open(&running, &mut incus, Uuid::new_v4()).await;
+        assert_eq!(update(&running, &node, &installs).await, Swap::Busy);
+        sabre.flows().await;
+        shark.flows().await;
+
+        // Sabre's Finish ends its relay; Shark still streams its container.
+        close(&sabre);
+        assert_eq!(running.relays_now(), 1);
+        assert_eq!(update(&running, &node, &installs).await, Swap::Busy);
+        shark.flows().await;
+
+        // Shark's Container Finish, then its Inner Offer for the same generation.
+        close(&shark);
+        let mut inner = Transfer::open(&running, &mut incus, shark.id).await;
+        assert_eq!(update(&running, &node, &installs).await, Swap::Busy);
+        inner.flows().await;
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+
+        // The destination finishes the inner snapshot and closes its streams.
+        drop(inner);
+        relays_end(&running).await;
+        assert_eq!(update(&running, &node, &installs).await, Swap::Started);
+        assert_eq!(installs.load(Ordering::SeqCst), 1);
+        assert!(
+            running.try_begin_swap().is_none(),
+            "a second update started during the first"
+        );
+    }
+
+    /// With no relay, an update launches as before. Between a Container Finish and the Inner Offer
+    /// no relay lives, so a swap may start there; one that did not restart the agent leaves the
+    /// next Offer free to open its relay.
+    #[tokio::test]
+    async fn an_idle_update_launches_and_the_inner_offer_still_runs_after_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ctx = crate::executor::tests::ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let node = install_node(dir.path());
+        let installs = Arc::new(AtomicUsize::new(0));
+        let running = Running::default();
+        let mut incus = FakeIncus::start();
+
+        let container = Transfer::open(&running, &mut incus, Uuid::new_v4()).await;
+        super::super::instance::test_close(&ctx, container.id, Some(&container.operation)).unwrap();
+        let generation = running.try_begin_swap().unwrap();
+        let seen = Arc::clone(&installs);
+        let swap = swap_when_drained(
+            &running,
+            generation,
+            async {},
+            move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+            || {},
+            Duration::from_secs(5),
+            Duration::from_secs(600),
+        )
+        .await;
+        assert_eq!(swap, Swap::NotStarted);
+        assert_eq!(installs.load(Ordering::SeqCst), 1);
+        let mut inner = Transfer::open(&running, &mut incus, container.id).await;
+        inner.flows().await;
+        super::super::instance::test_close(&ctx, inner.id, None).unwrap();
+        assert_eq!(running.relays_now(), 0);
+
+        assert_eq!(update(&running, &node, &installs).await, Swap::Started);
+        assert_eq!(installs.load(Ordering::SeqCst), 2);
+    }
+
+    /// A relay that ends without a transfer releases its protection: a refused or aborted
+    /// admission, a Cleanup that cancels it, and a peer lost mid-stream. A stale refusal never
+    /// reopens a newer swap.
+    #[tokio::test]
+    async fn a_failed_or_cancelled_relay_releases_the_swap_and_a_stale_refusal_reopens_nothing() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let ctx = crate::executor::tests::ctx();
+        let running = Running::default();
+        let mut incus = FakeIncus::start();
+
+        // A wrong secret is refused at admission.
+        let (operation, certificate, port) = offer(&running, &incus, Uuid::new_v4()).await;
+        assert_eq!(running.relays_now(), 1);
+        let request = format!("GET {operation}/websocket?secret=wrong HTTP/1.1");
+        assert!(connect(&certificate, port, &request).await.is_err());
+        relays_end(&running).await;
+
+        // A destination that connects and leaves before its upgrade aborts the admission.
+        let (_, _, port) = offer(&running, &incus, Uuid::new_v4()).await;
+        let mut tcp = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        tcp.write_all(b"not tls").await.unwrap();
+        drop(tcp);
+        relays_end(&running).await;
+
+        // A Cleanup cancels a relay that is still waiting for its destination.
+        let id = Uuid::new_v4();
+        offer(&running, &incus, id).await;
+        super::super::instance::test_close(&ctx, id, None).unwrap();
+        assert_eq!(running.relays_now(), 0);
+
+        // A destination lost mid-stream ends the relay.
+        let mut lost = Transfer::open(&running, &mut incus, Uuid::new_v4()).await;
+        lost.flows().await;
+        drop(lost.peers.drain(..));
+        drop(lost);
+        relays_end(&running).await;
+
+        // A refusal for an older swap leaves the newer one closed.
+        let dir = tempfile::tempdir().unwrap();
+        let node = install_node(dir.path());
+        let newer = running.try_begin_swap().unwrap();
+        let plan = agent_install::swap::Plan {
+            id: Uuid::new_v4(),
+            root: node.runtime.clone(),
+            version: "v2".into(),
+            previous: "v1".into(),
+            unit: node.unit.clone(),
+            state: node.state.clone(),
+            target_mode: agent_install::runtime::ActivationMode::Versioned,
+            previous_mode: agent_install::runtime::ActivationMode::Versioned,
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
+        };
+        refuse_busy(&running, newer.wrapping_sub(1), node, plan).await;
+        assert!(matches!(
+            running.claim("op.ping.0"),
+            Err(ClaimBusy::Draining)
+        ));
+        assert!(running.resume_swap(newer));
     }
 }

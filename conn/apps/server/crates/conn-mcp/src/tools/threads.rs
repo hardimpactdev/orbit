@@ -2,8 +2,10 @@
 
 use std::time::Duration;
 
-use conn_contract::{OrchestrationV2LinkedSender, from_json};
-use conn_engine::EngineError;
+use conn_contract::{OrchestrationV2LinkedSender, ThreadId, from_json};
+use conn_engine::{
+    EngineError, ThreadReadPage, ThreadReadQuery, ThreadReadSelection, ThreadReadView,
+};
 use serde_json::{Value, json};
 
 use super::{
@@ -22,7 +24,6 @@ const DEFAULT_ITEM_MAX_CHARS: usize = 500;
 const READ_RESULT_MAX_BYTES: usize = 30_000;
 const DEFAULT_WAIT_MS: u64 = 10 * 60 * 1000;
 pub(super) const MAX_WAIT_MS: u64 = 60 * 60 * 1000;
-const MESSAGE_VIEW_TYPES: [&str; 3] = ["user_message", "assistant_message", "proposed_plan"];
 
 fn thread_id(args: &Args) -> &str {
     str_arg(args, "threadId").unwrap_or_default()
@@ -164,8 +165,49 @@ pub(super) async fn list(cx: &Cx<'_>, args: &Args) -> ToolResult {
     }))
 }
 
+async fn read_thread_page(
+    cx: &Cx<'_>,
+    thread_id: &str,
+    query: &ThreadReadQuery,
+) -> Result<ThreadReadPage, ToolError> {
+    match cx
+        .engine()
+        .thread_read(ThreadId::from(thread_id), query.clone())
+        .await
+    {
+        Ok(Some(page)) => Ok(page),
+        Ok(None) | Err(EngineError::Rejected(_)) => Err(fail(
+            "thread_not_found",
+            format!("Thread {thread_id} is no longer available."),
+        )),
+        Err(EngineError::Internal(message)) => Err(internal(message)),
+    }
+}
+
+/// Bounded read of `threadId` with the same `thread_<id>` chip fallback as [`chip_thread`].
+async fn chip_thread_read(
+    cx: &Cx<'_>,
+    args: &Args,
+    query: &ThreadReadQuery,
+) -> Result<ThreadReadPage, ToolError> {
+    let id = thread_id(args);
+    let found = read_thread_page(cx, id, query).await;
+    if let Some(bare) = id.strip_prefix("thread_").filter(|bare| !bare.is_empty())
+        && matches!(
+            found,
+            Err(ToolError::Failure {
+                code: "thread_not_found",
+                ..
+            })
+        )
+        && let Ok(page) = read_thread_page(cx, bare, query).await
+    {
+        return Ok(page);
+    }
+    found
+}
+
 pub(super) async fn read(cx: &Cx<'_>, args: &Args) -> ToolResult {
-    let (_, projection) = chip_thread(cx, args).await?;
     let view_name = str_arg(args, "view").unwrap_or("messages");
     let limit = u64_arg(args, "limit").map_or(DEFAULT_READ_LIMIT, |l| l.min(100) as usize);
     let max_chars =
@@ -177,53 +219,30 @@ pub(super) async fn read(cx: &Cx<'_>, args: &Args) -> ToolResult {
     // Thread callers read newest first; clients (the CLI, Swamp) page forward from the start.
     let newest_first = before.is_some()
         || (after.is_none() && item_id.is_none() && cx.caller_thread_id().is_some());
-
-    let rows: Vec<&Value> = projection["visibleTurnItems"]
-        .as_array()
-        .map(|r| r.iter().collect())
-        .unwrap_or_default();
-    let in_view = |row: &&Value| {
-        view_name == "activity"
-            || MESSAGE_VIEW_TYPES.contains(&row["item"]["type"].as_str().unwrap_or(""))
-    };
-    let position = |row: &Value| row["position"].as_i64().unwrap_or(0);
-    let (page, mut has_more, has_earlier): (Vec<&Value>, bool, bool) = if let Some(item) = item_id {
-        let found: Vec<&Value> = rows
-            .iter()
-            .copied()
-            .filter(|r| r["sourceItemId"] == item)
-            .collect();
-        (found, false, false)
+    let selection = if let Some(item) = item_id {
+        ThreadReadSelection::ItemId(item.to_owned())
     } else if newest_first {
-        let matching: Vec<&Value> = rows
-            .iter()
-            .copied()
-            .filter(in_view)
-            .filter(|r| before.is_none_or(|b| position(r) < b as i64))
-            .filter(|r| after.is_none_or(|a| position(r) > a))
-            .collect();
-        let start = matching.len().saturating_sub(limit);
-        (matching[start..].to_vec(), false, start > 0)
+        ThreadReadSelection::NewestFirst {
+            after,
+            before,
+            limit,
+        }
     } else {
-        let after = after.unwrap_or(-1);
-        let matching: Vec<&Value> = rows
-            .iter()
-            .copied()
-            .filter(in_view)
-            .filter(|r| position(r) > after)
-            .collect();
-        let earlier = rows
-            .iter()
-            .copied()
-            .filter(in_view)
-            .any(|r| position(r) <= after);
-        (
-            matching.iter().copied().take(limit).collect(),
-            matching.len() > limit,
-            earlier,
-        )
+        ThreadReadSelection::OldestFirst {
+            after: after.unwrap_or(-1),
+            limit,
+        }
     };
-    let messages: &[Value] = projection["messages"].as_array().map_or(&[], Vec::as_slice);
+    let query = ThreadReadQuery {
+        view: if view_name == "activity" {
+            ThreadReadView::Activity
+        } else {
+            ThreadReadView::Messages
+        },
+        selection,
+        run_limit,
+    };
+    let page = chip_thread_read(cx, args, &query).await?;
     let offset = if item_id.is_some() {
         u64_arg(args, "textOffset").unwrap_or(0) as usize
     } else {
@@ -234,62 +253,45 @@ pub(super) async fn read(cx: &Cx<'_>, args: &Args) -> ToolResult {
     } else {
         view::Page::Later
     };
-    let mut thread =
-        view::thread_detail(cx.config(), cx.caller, &projection, &now_iso(), page_kind);
-    // What the thread waits on, so a parent in another environment can relay it. A question
-    // counts once `conn_pending_request` can read its item.
-    let asked = |request: &Value| {
-        request["kind"] != "user_input"
-            || projection["turnItems"].as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|i| i["type"] == "user_input_request" && i["requestId"] == request["id"])
-            })
-    };
-    thread["pendingRequests"] = projection["runtimeRequests"]
-        .as_array()
-        .map_or_else(Vec::new, |requests| {
-            requests
-                .iter()
-                .filter(|r| r["status"] == "pending" && asked(r))
-                .map(|r| json!({"requestId": r["id"], "kind": r["kind"]}))
-                .collect()
-        })
-        .into();
-    let mut runs: Vec<&Value> = projection["runs"]
-        .as_array()
-        .map(|r| r.iter().collect())
-        .unwrap_or_default();
-    runs.sort_by_key(|run| std::cmp::Reverse(run["ordinal"].as_u64().unwrap_or(0)));
-    let recent_runs: Vec<Value> = runs
-        .into_iter()
-        .take(run_limit)
-        .map(|run| view::thread_run(&projection, run))
-        .collect();
-
-    let total = page.len();
-    let (items, start) = items_within_budget(
-        &json!({"thread": thread, "recentRuns": recent_runs}),
-        &page,
-        messages,
-        max_chars,
-        offset,
-        newest_first,
-    );
-    if !newest_first && items.len() < total {
-        has_more = true;
-    }
-    let earlier = (has_earlier || start > 0)
-        .then(|| items.first().map(|i| i["position"].clone()))
-        .flatten();
-    Ok(json!({
-        "thread": thread,
-        "recentRuns": recent_runs,
-        "nextPosition": items.last().map_or(Value::Null, |i| i["position"].clone()),
-        "hasMore": has_more,
-        "earlierPosition": earlier,
-        "items": items,
-    }))
+    let thread =
+        view::thread_detail_from_read(cx.config(), cx.caller, &page, &now_iso(), page_kind);
+    // Format items, enforce the byte budget and drop the materialized page off the reactor.
+    tokio::task::spawn_blocking(move || {
+        let recent_runs: Vec<Value> = page
+            .recent_runs
+            .iter()
+            .map(|run| view::thread_run(&page.provider_turns, run))
+            .collect();
+        let row_refs: Vec<&Value> = page.rows.iter().collect();
+        let total = row_refs.len();
+        let (items, start) = items_within_budget(
+            &json!({"thread": thread, "recentRuns": recent_runs}),
+            &row_refs,
+            &page.messages,
+            max_chars,
+            offset,
+            newest_first,
+        );
+        let mut has_more = page.has_more;
+        if !newest_first && items.len() < total {
+            has_more = true;
+        }
+        let earlier = (page.has_earlier || start > 0)
+            .then(|| items.first().map(|i| i["position"].clone()))
+            .flatten();
+        let result = json!({
+            "thread": thread,
+            "recentRuns": recent_runs,
+            "nextPosition": items.last().map_or(Value::Null, |i| i["position"].clone()),
+            "hasMore": has_more,
+            "earlierPosition": earlier,
+            "items": items,
+        });
+        drop(page);
+        result
+    })
+    .await
+    .map_err(|e| internal(e.to_string()))
 }
 
 /// `timelineItemsWithinBudget`: the items, taken from the end the caller pages toward, whose
@@ -856,13 +858,15 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     // An instance the settings do not enable is refused by the engine's dispatch with T3's
     // text (`ThreadManagementProviderInstanceDisabledError`); T3 checks nothing else here.
     let model_selection = normalize_selection(model_selection);
-    // A caller's own Codex effort must be one the model lists now, before new work starts.
-    // A delegate launch keeps its own admission.
+    // A caller's own Codex or Claude effort must be one the model lists now, and a Claude model
+    // one the instance's CLI can run, before new work starts. A delegate launch keeps its own
+    // admission.
     if args.get("modelSelection").is_some()
         && !args.get("delegatedFrom").is_some_and(Value::is_object)
         && starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await?
     {
         check_codex_effort(cx, &model_selection)?;
+        check_claude_launch_effort(cx, &model_selection)?;
     }
     let runtime_mode = resolve_runtime_mode(&limits.runtime_mode, str_arg(args, "runtimeMode"))?;
     let interaction_mode =
@@ -985,7 +989,7 @@ fn requested_efforts(options: &Value) -> Vec<&str> {
 /// Refuses an effort that the selected Codex model does not list in the Station's current
 /// provider listing, the one `orchestrator_capabilities` reads. A model that is not listed, or
 /// whose descriptor has no effort choices, is left to the engine and the provider as before.
-fn check_codex_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
+pub(super) fn check_codex_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
         selection["model"].as_str(),
@@ -1028,6 +1032,170 @@ fn check_codex_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
         )),
         None => Ok(()),
     }
+}
+
+/// Claude's effort option, as its model descriptors name it.
+const CLAUDE_EFFORT: &str = "effort";
+
+/// The effort a Claude turn reads from a selection: the first `effort` entry the engine
+/// stores (an option map becomes entries with trimmed keys and values, blank text and
+/// non-text values other than booleans dropped), trimmed as the provider trims it. `None`
+/// when that entry is not text or is blank: the provider's default then applies.
+fn requested_claude_effort(options: &Value) -> Option<&str> {
+    let value = match options {
+        Value::Array(list) => list
+            .iter()
+            .find(|o| o["id"] == CLAUDE_EFFORT)?
+            .get("value")?,
+        Value::Object(map) => map.iter().find_map(|(id, v)| {
+            let kept = v.is_boolean() || v.as_str().is_some_and(|s| !s.trim().is_empty());
+            (id.trim() == CLAUDE_EFFORT && kept).then_some(v)
+        })?,
+        _ => return None,
+    };
+    Some(value.as_str()?.trim()).filter(|v| !v.is_empty())
+}
+
+/// Refuses a launch's Claude model or effort that the Station's current provider listing, the
+/// one `orchestrator_capabilities` reads, rules out. Only an enabled `claudeAgent` instance is
+/// checked, from one read of its full entry. A model the instance says needs a newer Claude
+/// Code ([`update_required_refusal`]) is refused whatever the effort. Then a model listed
+/// under its exact slug with a populated effort select has its effort checked. The legacy
+/// `ultracode` effort passes where the model has the Ultracode toggle, which the provider
+/// turns it into.
+fn check_claude_launch_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
+    let (Some(instance), Some(model)) = (
+        selection["instanceId"].as_str(),
+        selection["model"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let providers = (cx.config().providers)();
+    let Some(provider) = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+        .filter(|p| p["driver"] == "claudeAgent")
+    else {
+        return Ok(());
+    };
+    if let Some(refusal) = update_required_refusal(instance, provider, model) {
+        return Err(fail("invalid_request", refusal));
+    }
+    let Some(requested) = requested_claude_effort(&selection["options"]) else {
+        return Ok(());
+    };
+    match claude_effort_refusal(instance, provider, model, requested) {
+        Some(refusal) => Err(fail("invalid_request", refusal)),
+        None => Ok(()),
+    }
+}
+
+/// Refuses an idle thread's new Claude effort that the Station's current listing rules out,
+/// for `conn_thread_configure`. Only an explicit ranked effort ([`CLAUDE_RANKED_EFFORTS`]) on
+/// an enabled `claudeAgent` instance is checked, as a launch checks it; every other effort,
+/// and a model the instance lists only as needing an update, is left as before.
+pub(super) fn check_claude_ranked_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
+    let (Some(instance), Some(model)) = (
+        selection["instanceId"].as_str(),
+        selection["model"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let Some(requested) = requested_claude_effort(&selection["options"])
+        .filter(|effort| CLAUDE_RANKED_EFFORTS.contains(effort))
+    else {
+        return Ok(());
+    };
+    let providers = (cx.config().providers)();
+    let Some(provider) = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+        .filter(|p| p["driver"] == "claudeAgent")
+    else {
+        return Ok(());
+    };
+    match claude_effort_refusal(instance, provider, model, requested) {
+        Some(refusal) => Err(fail("invalid_request", refusal)),
+        None => Ok(()),
+    }
+}
+
+/// The refusal for `requested` on a Claude instance's listing entry: only a model listed under
+/// its exact slug with an effort select of usable choice IDs is checked. The legacy
+/// `ultracode` effort passes where the model has the Ultracode toggle, which the provider
+/// turns it into; the toggle admits nothing else.
+fn claude_effort_refusal(
+    instance: &str,
+    provider: &Value,
+    model: &str,
+    requested: &str,
+) -> Option<String> {
+    let descriptors = provider["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["slug"] == model))
+        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())?;
+    let allowed: Vec<&str> = descriptors
+        .iter()
+        .find(|d| d["id"] == CLAUDE_EFFORT && d["type"] == "select")
+        .and_then(|d| d["options"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str())
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    let toggle = descriptors
+        .iter()
+        .any(|d| d["id"] == "ultracode" && d["type"] == "boolean");
+    if allowed.is_empty() || allowed.contains(&requested) || (requested == "ultracode" && toggle) {
+        return None;
+    }
+    Some(format!(
+        "Model {model} on Claude instance {instance} does not support {CLAUDE_EFFORT} \"{requested}\". Choose one of: {}. orchestrator_capabilities lists each model's current options.",
+        allowed.join(", ")
+    ))
+}
+
+/// The refusal for launching `model` on a Claude instance whose entry gives explicit evidence
+/// that its Claude Code is too old for it: no exact `models` entry for the nonblank slug, and
+/// one or more exact `updateRequiredModels` entries that all name the same nonblank
+/// `minVersion`. Anything less (an alias, an unlisted model, missing, blank, non-text or
+/// conflicting minimums, an entry without the list) is left alone, as the Claude provider's
+/// own model switch leaves it. Versions are not compared: the status probe did that.
+fn update_required_refusal(instance: &str, entry: &Value, model: &str) -> Option<String> {
+    if model.trim().is_empty() {
+        return None;
+    }
+    let listed = |key: &str| {
+        entry[key]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(move |m| m["slug"].as_str() == Some(model))
+    };
+    if listed("models").next().is_some() {
+        return None;
+    }
+    let mut minimum = None;
+    for required in listed("updateRequiredModels") {
+        let min = required["minVersion"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())?;
+        if minimum.is_some_and(|known| known != min) {
+            return None;
+        }
+        minimum = Some(min);
+    }
+    let minimum = minimum?;
+    let installed = entry["version"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" The instance reports Claude Code {v}."))
+        .unwrap_or_default();
+    Some(format!(
+        "Model {model} on Claude instance {instance} requires Claude Code {minimum} or newer.{installed} Update Claude Code for this instance and refresh its provider status, or choose a model the instance lists as available (orchestrator_capabilities lists them). Then retry this launch with the same clientRequestId."
+    ))
 }
 
 /// TS `assertProjectWorktree`: an `existing_worktree` launch binds only one of the project's
@@ -1122,8 +1290,23 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
         ("queue", _) | (_, Some(_)) => json!({"type": "queue_after_active"}),
         _ => json!({"type": "start_immediately"}),
     };
-    if mode == "queue" && !fresh {
-        check_first_claude_effort(cx, &projection, &command_id, args).await?;
+    if mode == "queue"
+        && !fresh
+        && let Some(selection) = first_send_selection(&projection, args)
+    {
+        // The Codex check comes first: Claude's reads only a Claude `effort`.
+        match check_codex_effort(cx, selection) {
+            Err(refusal) if !sent_before(cx, &command_id).await? => {
+                return Err(match refusal {
+                    ToolError::Failure { code, message } => {
+                        fail(code, format!("{message} {RETRY_FIRST_SEND}"))
+                    }
+                    other => other,
+                });
+            }
+            Err(_) => {}
+            Ok(()) => check_first_claude_effort(cx, selection, &command_id).await?,
+        }
     }
     let sender = cx.caller_thread_id().map(str::to_owned);
     let mut command = json!({
@@ -1200,37 +1383,70 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
 /// not checked here.
 const CLAUDE_RANKED_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-/// Refuses the first queued send on an idle Claude thread whose saved ranked effort its model
-/// no longer offers in the Station's current listing, the one `orchestrator_capabilities`
-/// reads. An idle launch saves the selection before the first prompt, and the choices can
-/// change in between. A send this command identity already made replays as before; a
-/// delegated child, a maintenance command, a thread with messages or runs, another driver, an
-/// unlisted model, and an effort descriptor that is not a populated select are left alone. The
-/// refusal comes before dispatch, so it records nothing and the same request ID can retry.
-async fn check_first_claude_effort(
-    cx: &Cx<'_>,
-    projection: &Value,
-    command_id: &str,
-    args: &Args,
-) -> Result<(), ToolError> {
+/// How a refused first send goes on once the caller has corrected the thread's selection.
+const RETRY_FIRST_SEND: &str = "Change the thread's effort with conn_thread_configure, then retry this send with the same clientRequestId.";
+
+/// The saved selection of an idle thread whose first queued send is checked against the
+/// Station's current listing, the one `orchestrator_capabilities` reads. An idle launch saves
+/// the selection before the first prompt, and the choices can change in between. A delegated
+/// child, a maintenance command and a thread with messages or runs are left alone (`None`).
+fn first_send_selection<'p>(projection: &'p Value, args: &Args) -> Option<&'p Value> {
     let thread = &projection["thread"];
     let empty = |key: &str| projection[key].as_array().is_none_or(Vec::is_empty);
     let text = str_arg(args, "message").unwrap_or_default().trim();
-    if thread["delegatedFrom"].is_object()
+    let skipped = thread["delegatedFrom"].is_object()
         || !empty("messages")
         || !empty("runs")
         || text.eq_ignore_ascii_case("/compact")
-        || text.eq_ignore_ascii_case("/logout")
-    {
-        return Ok(());
-    }
-    let selection = &thread["modelSelection"];
+        || text.eq_ignore_ascii_case("/logout");
+    (!skipped).then_some(&thread["modelSelection"])
+}
+
+/// Whether this send's command identity was handled before: it replays its recorded outcome,
+/// so a first-send check no longer applies to it.
+async fn sent_before(cx: &Cx<'_>, command_id: &str) -> Result<bool, ToolError> {
+    cx.engine().has_receipt(command_id).await.map_err(internal)
+}
+
+/// How a first send refused for a model that needs a newer Claude Code goes on: the launch's
+/// own retry sentence, which [`update_required_refusal`] ends with, does not apply to a send.
+const RETRY_UPDATE_REQUIRED_LAUNCH: &str = " Then retry this launch with the same clientRequestId.";
+const RETRY_UPDATE_REQUIRED_SEND: &str = " To choose an available model, change the thread's model with conn_thread_configure, then retry this send with the same clientRequestId.";
+
+/// Refuses the first queued send (see [`first_send_selection`]) of a Claude thread whose saved
+/// model the instance now says needs a newer Claude Code ([`update_required_refusal`], as a
+/// launch checks it), whatever the effort, or whose saved ranked effort its model no longer
+/// offers. Both read one current listing. A send this command identity already made replays
+/// as before; another driver, an unlisted model, and an effort descriptor that is not a
+/// populated select are left alone. The refusal comes before dispatch, so it records nothing
+/// and the same request ID can retry.
+async fn check_first_claude_effort(
+    cx: &Cx<'_>,
+    selection: &Value,
+    command_id: &str,
+) -> Result<(), ToolError> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
         selection["model"].as_str(),
     ) else {
         return Ok(());
     };
+    let providers = (cx.config().providers)();
+    let provider = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+        .filter(|p| p["driver"] == "claudeAgent");
+    if let Some(refusal) = provider.and_then(|p| update_required_refusal(instance, p, model))
+        && !sent_before(cx, command_id).await?
+    {
+        let refusal = refusal
+            .strip_suffix(RETRY_UPDATE_REQUIRED_LAUNCH)
+            .unwrap_or(&refusal);
+        return Err(fail(
+            "invalid_request",
+            format!("{refusal}{RETRY_UPDATE_REQUIRED_SEND}"),
+        ));
+    }
     let saved = match &selection["options"] {
         Value::Array(options) => options
             .iter()
@@ -1245,11 +1461,7 @@ async fn check_first_claude_effort(
     else {
         return Ok(());
     };
-    let providers = (cx.config().providers)();
-    let choices = providers
-        .iter()
-        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
-        .filter(|p| p["driver"] == "claudeAgent")
+    let choices = provider
         .and_then(|p| p["models"].as_array())
         .and_then(|models| models.iter().find(|m| m["slug"] == model))
         .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
@@ -1265,18 +1477,13 @@ async fn check_first_claude_effort(
         return Ok(());
     }
     // Only a fresh send is checked: one this identity made replays its recorded outcome.
-    if cx
-        .engine()
-        .has_receipt(command_id)
-        .await
-        .map_err(internal)?
-    {
+    if sent_before(cx, command_id).await? {
         return Ok(());
     }
     Err(fail(
         "invalid_request",
         format!(
-            "Model {model} on Claude instance {instance} no longer offers effort \"{effort}\". It offers: {}. Change the thread's effort with conn_thread_configure, then retry this send with the same clientRequestId. orchestrator_capabilities lists each model's current options.",
+            "Model {model} on Claude instance {instance} no longer offers effort \"{effort}\". It offers: {}. {RETRY_FIRST_SEND} orchestrator_capabilities lists each model's current options.",
             offered.join(", ")
         ),
     ))

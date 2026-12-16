@@ -18,10 +18,13 @@ use orbit_proto::{ActionError, ActionResult, Order, action, tool_pins};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::ai_forwarder;
 use super::app_sign;
+use super::polar_release;
+use super::scaleset;
 use super::vmpal;
 use super::wireguard::WireGuardManager;
 use super::{config, host, metrics, sync::MacSync};
@@ -41,8 +44,15 @@ pub struct MacContext {
     pub primary_user: Option<String>,
     pub started_at: DateTime<Utc>,
     pub sync: Arc<MacSync>,
-    /// The agent Tool's version: the `/opt/orbit-agent/<version>` folder this agent runs from.
+    /// The agent Tool's version: the active version under `/opt/orbit-agent` (`live` or legacy).
     pub runtime_version: Option<String>,
+    /// True only while running from a transient legacy `/opt/orbit-agent/<version>/bin/orbit-agent`
+    /// path awaiting second-step fixed-path activation into `/opt/orbit-agent/live/bin/orbit-agent`.
+    pub awaiting_fixed_path: bool,
+    /// The private routes that publish the clones' Conn Servers on the node's Orbit address.
+    pub(crate) routes: Arc<vmpal::Routes>,
+    /// Host-wide native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
+    pub(crate) scaleset: Arc<scaleset::NativeRunner>,
 }
 
 impl MacContext {
@@ -55,7 +65,11 @@ impl MacContext {
 impl MacContext {
     pub fn build_node_state(&self) -> NodeState {
         let user = self.primary_user.as_deref();
-        let scan = host::scan_all_tools(user, host::ScanMode::LocalOnly).unwrap_or_default();
+        let scan = if self.awaiting_fixed_path {
+            host::FullToolScan::default()
+        } else {
+            host::scan_all_tools(user, host::ScanMode::LocalOnly).unwrap_or_default()
+        };
         let mut tools: BTreeMap<String, BTreeMap<String, String>> = scan
             .observed_managers
             .into_iter()
@@ -150,6 +164,12 @@ impl rpc::Handler for MacRpcHandler {
     }
 
     fn tool_scan(&self, _: rpc::ToolScan) -> Result<ToolScanReply, String> {
+        if self.ctx.awaiting_fixed_path {
+            return Err(
+                "tool.agent_migration_pending: macOS tool scan is deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent"
+                    .into(),
+            );
+        }
         let user = self.ctx.primary_user.as_deref();
         let brew = host::scan_brew_tools(user, host::ScanMode::LocalOnly)
             .map_err(|err| format!("tool.scan_failed: {err}"))?;
@@ -265,7 +285,22 @@ impl rpc::Handler for MacRpcHandler {
     }
 
     fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
-        self.in_flight.cancel(&self.journal, call)
+        if call.kind != action::CI_SCALESET_RUN {
+            return self.in_flight.cancel(&self.journal, call);
+        }
+        if !orbit_proto::is_order_id(&call.id) {
+            return Err("validation.failed: invalid order id".into());
+        }
+        // Serialize journal recovery with delivery of this order only. Other orders remain
+        // cancellable while we check process and directory absence.
+        let Some(_claim) = self.in_flight.claim_or_signal(&call.id, true) else {
+            self.ctx.scaleset.signal_active_order(&call.id);
+            return Ok(rpc::CancelOrderReply::Signaled);
+        };
+        self.ctx
+            .scaleset
+            .cancel_idle_order(&self.journal, &call.id)
+            .map_err(|err| format!("operation.cancel_failed: {err}"))
     }
 
     fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
@@ -583,10 +618,22 @@ fn dispatch_order_with(
             ),
         },
         action::TOOL_REMOVE => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
-            Ok(p) => match remove_tool(ctx.primary_user.as_deref(), &p) {
-                Ok(out) => ActionResult::success(run_id, out),
-                Err(err) => ActionResult::failure(run_id, err),
-            },
+            Ok(p) => {
+                if p.manager != agent_install::MANAGER && ctx.awaiting_fixed_path {
+                    ActionResult::failure(
+                        run_id,
+                        ActionError::coded(
+                            "tool.agent_migration_pending",
+                            "non-agent macOS tool writes are deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
+                        ),
+                    )
+                } else {
+                    match remove_tool(ctx.primary_user.as_deref(), &p) {
+                        Ok(out) => ActionResult::success(run_id, out),
+                        Err(err) => ActionResult::failure(run_id, err),
+                    }
+                }
+            }
             Err(err) => ActionResult::failure(
                 run_id,
                 ActionError::coded("validation.failed", format!("invalid tool params: {err}")),
@@ -643,7 +690,14 @@ fn dispatch_order_with(
         },
         action::METRICS_EXPORTER_CONVERGE | action::METRICS_EXPORTER_REMOVE => {
             let result = if kind == action::METRICS_EXPORTER_CONVERGE {
-                metrics::converge(ctx, params)
+                if ctx.awaiting_fixed_path {
+                    Err(ActionError::coded(
+                        "tool.agent_migration_pending",
+                        "metrics exporter converge is deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
+                    ))
+                } else {
+                    metrics::converge(ctx, params)
+                }
             } else {
                 metrics::remove(params)
             };
@@ -669,11 +723,19 @@ fn dispatch_order_with(
                 })
             };
             vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
-                vmpal::create(uid, state_dir, &model, params)
+                vmpal::create(uid, state_dir, &ctx.routes, &model, params)
             })
         }
-        action::INSTANCE_DESTROY => vmpal_result(run_id, ctx, kind, params, vmpal::destroy),
+        action::INSTANCE_DESTROY => {
+            vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
+                vmpal::destroy(uid, state_dir, &ctx.routes, params)
+            })
+        }
         action::CONN_SESSION_ISSUE => match conn_session_issue(ctx, params) {
+            Ok(output) => ActionResult::success(run_id, output),
+            Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
+        },
+        action::CONN_SESSION_REVOKE => match vmpal::session_revoke(&conn_guest(ctx), params) {
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
         },
@@ -729,6 +791,35 @@ fn dispatch_order_with(
                 ),
             ),
         },
+        action::CI_SCALESET_RUN => {
+            let mut owned = params.clone();
+            let order_id = format!("direct.{run_id}");
+            ctx.scaleset
+                .execute_order_action_with_cancel(&order_id, run_id, &mut owned, None)
+        }
+        action::MACOS_POLAR_RELEASE => match macos_polar_host_state(ctx) {
+            Ok((host_state, run_as_uid)) => {
+                let runner = app_sign::SystemToolRunner {
+                    cancel: signing_controls.cancel.clone(),
+                };
+                let vmpal_host = vmpal::SystemHost::with_cancel(
+                    Some(run_as_uid),
+                    signing_controls.cancel.clone(),
+                );
+                match polar_release::run_with_controls(
+                    &host_state,
+                    Path::new(&ctx.state_dir),
+                    &runner,
+                    &vmpal_host,
+                    params,
+                    &signing_controls,
+                ) {
+                    Ok(output) => ActionResult::success(run_id, output),
+                    Err(err) => ActionResult::failure(run_id, err),
+                }
+            }
+            Err(err) => ActionResult::failure(run_id, err),
+        },
         other => ActionResult::failure(
             run_id,
             ActionError::coded(
@@ -744,6 +835,11 @@ fn dispatch_order_with(
 fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Value, ActionError> {
     if p.manager == agent_install::MANAGER {
         agent_write(ctx, p)
+    } else if ctx.awaiting_fixed_path {
+        Err(ActionError::coded(
+            "tool.agent_migration_pending",
+            "non-agent macOS tool writes are deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
+        ))
     } else {
         apply_tool_write(ctx.primary_user.as_deref(), p, update)
     }
@@ -766,6 +862,33 @@ fn macos_signing_host_state(ctx: &MacContext) -> Result<app_sign::HostState, Act
             }
         });
     app_sign::HostState::from_live_host(ctx.node.clone(), host::console_uid(), primary_user)
+}
+
+/// Snapshots and validates physical `nick` host identity, root effective uid, active console uid,
+/// and distinct non-root `primary_user` for `macos.polar_release`.
+fn macos_polar_host_state(
+    ctx: &MacContext,
+) -> Result<(polar_release::HostState, u32), ActionError> {
+    let primary_user = ctx
+        .primary_user
+        .as_deref()
+        .and_then(|name| host::resolve_unprivileged_user(name).ok())
+        .map(|user| {
+            let home = PathBuf::from(user.home());
+            app_sign::SigningUser {
+                name: user.name,
+                uid: user.uid,
+                gid: user.gid,
+                home,
+            }
+        });
+    let uid = primary_user.as_ref().map(|u| u.uid).unwrap_or(0);
+    let host_state = polar_release::HostState::from_live_host(
+        ctx.node.clone(),
+        host::console_uid(),
+        primary_user,
+    )?;
+    Ok((host_state, uid))
 }
 
 /// The uid VMPal commands run as: the `primary_user` under the root daemon, none in a developer's own run.
@@ -807,20 +930,62 @@ fn vmpal_result(
 }
 
 /// Registers the Instances whose clones VMPal still lists, so a restart keeps their forwarder placeholders valid.
-pub async fn restore_ai_clones(ctx: &Arc<MacContext>) {
+pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationToken) {
     let user = ctx.primary_user.clone();
-    let listed = tokio::task::spawn_blocking(move || {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let mut list = tokio::task::spawn_blocking(move || {
         vmpal_run_as(user.as_deref())
             .map_err(|err| err.message().to_owned())
-            .and_then(vmpal::clone_instances)
-    })
-    .await;
+            .and_then(|uid| vmpal::clone_instances(uid, flag))
+    });
+    let listed = tokio::select! {
+        result = &mut list => result,
+        () = shutdown.cancelled() => {
+            // Dropping the blocking task would leave the CLI running until its two-minute timeout.
+            cancel.store(true, Ordering::Release);
+            let _ = list.await;
+            return;
+        }
+    };
     match listed {
         Ok(Ok(ids)) => ai_forwarder::restore(ids),
         Ok(Err(err)) => {
             tracing::warn!(%err, "could not list the VMPal clones for model forwarding")
         }
         Err(err) => tracing::warn!(%err, "listing the VMPal clones for model forwarding panicked"),
+    }
+}
+
+/// Rechecks active private Conn routes against live tunnel evidence without waiting on VMPal operations or inventory.
+pub async fn revalidate_conn_routes(ctx: &Arc<MacContext>) {
+    let routes = Arc::clone(&ctx.routes);
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        vmpal::revalidate_routes(&routes);
+    })
+    .await
+    {
+        tracing::warn!(%err, "revalidating the Conn routes panicked");
+    }
+}
+
+/// Publishes the private Conn routes of the clones this Mac's records trust, and closes routes whose clone is gone.
+/// Runs at startup and then on every tick, so a route whose guest or tunnel is not up yet opens once it is.
+pub async fn reconcile_conn_routes(ctx: &Arc<MacContext>) {
+    revalidate_conn_routes(ctx).await;
+    let ctx = Arc::clone(ctx);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let run_as =
+            vmpal_run_as(ctx.primary_user.as_deref()).map_err(|e| e.message().to_owned())?;
+        vmpal::recover_routes(run_as, Path::new(&ctx.state_dir), &ctx.routes)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "could not list the VMPal clones for their Conn routes")
+        }
+        Err(err) => tracing::warn!(%err, "reconciling the Conn routes panicked"),
     }
 }
 
@@ -832,11 +997,18 @@ pub struct InFlight(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
 
 impl InFlight {
     fn claim(&self, order: &str) -> Option<Claim> {
+        self.claim_or_signal(order, false)
+    }
+
+    fn claim_or_signal(&self, order: &str, signal: bool) -> Option<Claim> {
         let mut map = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.contains_key(order) {
+        if let Some(cancel) = map.get(order) {
+            if signal {
+                cancel.store(true, Ordering::Release);
+            }
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1005,7 +1177,7 @@ impl OrderHandler for MacOrderHandler {
         claim: &Self::Claim,
         resuming: bool,
         expires_at: DateTime<Utc>,
-        request: orbit_proto::ActionRequest,
+        mut request: orbit_proto::ActionRequest,
         ack_wait: Duration,
     ) -> (ActionResult, Option<Self::After>) {
         if resuming && request.kind == action::MACOS_APP_SIGN {
@@ -1019,6 +1191,63 @@ impl OrderHandler for MacOrderHandler {
                 ),
                 None,
             );
+        }
+        if resuming && request.kind == action::CI_SCALESET_RUN {
+            orbit_proto::seal::zeroize_value(&mut request.params);
+            return (
+                ActionResult::failure(
+                    request.id,
+                    ActionError::coded(
+                        "ci.scaleset_interrupted",
+                        "the agent stopped while the ci.scaleset_run ran; the one-use JIT configuration cannot be replayed",
+                    ),
+                ),
+                None,
+            );
+        }
+        if resuming && request.kind == action::MACOS_POLAR_RELEASE {
+            return (
+                ActionResult::failure(
+                    request.id,
+                    ActionError::coded(
+                        "operation.interrupted",
+                        "macos.polar_release never resumes an interrupted order; inspect state or send a fresh order with a new id",
+                    ),
+                ),
+                None,
+            );
+        }
+        if request.kind == action::CI_SCALESET_RUN {
+            let ctx = Arc::clone(&self.ctx);
+            let order_id = claim.order.clone();
+            let cancel_flag = claim.cancel_flag();
+            return with_progress_ack(delivery, ack_wait, async move {
+                let action_id = request.id;
+                let mut params = request.params;
+                tokio::task::spawn_blocking(move || {
+                    let result = ctx.scaleset.execute_order_action_with_cancel(
+                        &order_id,
+                        action_id,
+                        &mut params,
+                        Some(cancel_flag),
+                    );
+                    (result, None)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        ActionResult::failure(
+                            action_id,
+                            ActionError::coded(
+                                "ci.runner_exec_failed",
+                                "scaleset order task panicked",
+                            ),
+                        ),
+                        None,
+                    )
+                })
+            })
+            .await;
         }
         let ctx = Arc::clone(&self.ctx);
         let sink = vmpal::JetStreamSink {
@@ -1112,7 +1341,7 @@ impl OrderHandler for MacOrderHandler {
             return;
         }
         if fresh {
-            if is_tool_mutation(&order.kind) {
+            if is_tool_mutation(&order.kind) && !self.ctx.awaiting_fixed_path {
                 let sync = Arc::clone(&self.ctx.sync);
                 let primary_user = self.ctx.primary_user.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1201,13 +1430,21 @@ mod tests {
 
     fn ctx() -> MacContext {
         let state_dir = std::env::temp_dir().display().to_string();
+        let sync = Arc::new(MacSync::new(&state_dir));
+        let scaleset = Arc::new(scaleset::NativeRunner::new(
+            Path::new(&state_dir),
+            scaleset::NativeRunnerConfig::default(),
+        ));
         MacContext {
             node: "mac".into(),
-            sync: Arc::new(MacSync::new(&state_dir)),
+            sync,
             state_dir,
             primary_user: None,
             started_at: Utc::now(),
             runtime_version: None,
+            awaiting_fixed_path: false,
+            routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
+            scaleset,
         }
     }
 
@@ -1415,6 +1652,85 @@ mod tests {
         assert_eq!(tools[2]["error_code"], "tool.invalid");
     }
 
+    #[test]
+    fn transient_legacy_path_defers_brew_observation_and_writes() {
+        let mut c = ctx();
+        c.runtime_version = Some("S1".into());
+        c.awaiting_fixed_path = true;
+
+        // NodeState reports the agent Tool version without invoking brew scans.
+        let state = c.build_node_state();
+        assert_eq!(
+            state
+                .tools
+                .get(agent_install::MANAGER)
+                .and_then(|pkgs| pkgs.get(agent_install::PACKAGE))
+                .map(String::as_str),
+            Some("S1")
+        );
+        assert!(!state.tools.contains_key("brew"));
+        assert!(!state.tools.contains_key("brew-cask"));
+
+        // Non-agent tool writes and removals are deferred while awaiting fixed-path activation.
+        let write_err = tool_write(
+            &c,
+            &params(json!({"manager": "brew", "package": "jq"})),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(write_err.code(), "tool.agent_migration_pending");
+
+        let remove = dispatch_order(
+            &c,
+            action::TOOL_REMOVE,
+            &json!({"manager": "brew", "package": "jq"}),
+        );
+        assert!(!remove.ok);
+        assert!(
+            remove
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("tool.agent_migration_pending:")
+        );
+    }
+
+    #[test]
+    fn transient_legacy_path_defers_metrics_exporter_converge_but_keeps_remove() {
+        let mut c = ctx();
+        c.runtime_version = Some("S1".into());
+        c.awaiting_fixed_path = true;
+
+        let converge = dispatch_order(&c, action::METRICS_EXPORTER_CONVERGE, &json!({}));
+        assert!(!converge.ok);
+        assert!(
+            converge
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("tool.agent_migration_pending:"),
+            "unexpected error: {:?}",
+            converge.error
+        );
+
+        // Removal still reaches `metrics::remove` without hitting the migration deferral guard.
+        let remove = dispatch_order(
+            &c,
+            action::METRICS_EXPORTER_REMOVE,
+            &json!({"unexpected": true}),
+        );
+        assert!(!remove.ok);
+        assert!(
+            remove
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("validation.failed:"),
+            "removal should reach metrics::remove validation, got {:?}",
+            remove.error
+        );
+    }
+
     /// A swap whose receipt was never stored is abandoned: its plan file goes and the record says why.
     #[test]
     fn an_unstarted_swap_is_abandoned_when_dropped() {
@@ -1427,6 +1743,11 @@ mod tests {
             previous: "v1".into(),
             unit: node.unit.clone(),
             state: node.state.clone(),
+            target_mode: agent_install::runtime::ActivationMode::FixedLive,
+            previous_mode: agent_install::runtime::ActivationMode::FixedLive,
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
         };
         let plan_file = agent_install::plan_path(&node.state, plan.id);
         agent_install::write_json(&plan_file, &plan).unwrap();
@@ -1499,6 +1820,10 @@ mod tests {
 
         async fn receipt(&self, _: u64, _: &str) -> orbit_proto::conn::ReceiptFile {
             orbit_proto::conn::ReceiptFile::Missing
+        }
+
+        async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
         }
     }
 

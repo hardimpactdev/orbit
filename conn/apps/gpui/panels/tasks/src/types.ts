@@ -87,7 +87,16 @@ export type AttentionKind =
 export interface TaskAttention {
   kind: AttentionKind;
   question?: string | null;
+  /** Omega's attention code (`agent_question`, `check_failed`, `publish_failed`, ...). */
   reason?: string | null;
+  message?: string | null;
+}
+
+/** Why a started task still waits for its Instance (Omega `start_waiting`). */
+export interface TaskStartWaiting {
+  code?: string | null;
+  message?: string | null;
+  position?: number | null;
 }
 
 export interface TaskMetrics {
@@ -141,6 +150,7 @@ export interface TaskSummary {
   project: TaskProject;
   workspace?: TaskWorkspace | null;
   pull_request?: TaskPullRequest | null;
+  start_waiting?: TaskStartWaiting | null;
   subtask_counts?: SubtaskCounts | null;
   created_at?: string;
   updated_at?: string;

@@ -225,7 +225,23 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("POST", "/api/v1/tasks/{}/finish", "tasks.finish"),
     endpoint("POST", "/api/v1/tasks/{}/cancel", "tasks.cancel"),
     endpoint("POST", "/api/v1/tasks/{}/complete", "tasks.cancel"),
+    endpoint(
+        "POST",
+        "/api/v1/tasks/{}/request-changes",
+        "tasks.request_changes",
+    ),
     endpoint("PUT", "/api/v1/ci/runners/{}", "ci.runners_reconcile"),
+    endpoint("POST", "/api/v1/ci/scaleset/proof", "ci.scaleset_proof"),
+    endpoint(
+        "POST",
+        "/api/v1/ci/scaleset/proof/cleanup",
+        "ci.scaleset_proof_cleanup",
+    ),
+    endpoint(
+        "POST",
+        "/api/v1/ci/scaleset/macos-native",
+        "ci.scaleset_macos_native",
+    ),
     secret_endpoint(
         "PUT",
         "/api/v1/vault",

@@ -224,6 +224,12 @@ pub trait Resources: Send + Sync + 'static {
         image: String,
     ) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
+    fn process_reconcile_docker(
+        &self,
+        id: i64,
+        process: DockerProcess,
+    ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
     fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
@@ -402,6 +408,8 @@ impl<S: Resources> Host for GatewayHost<S> {
                     wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
                     serves_routes: crate::validation::domain::serves_routes(&node),
                     max_concurrent_vms: node.settings.concurrent_vms(),
+                    task_instances: node.settings.task_instances,
+                    task_slots: node.settings.task_slots,
                     name: node.name,
                     platform: node.platform,
                     roles: node
@@ -558,23 +566,21 @@ impl<S: Resources> Host for GatewayHost<S> {
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         Box::pin(async move {
             let restricted = instances::restricted_guest(id).await.map_err(db_error)?;
-            Ok(instances::get(id)
-                .await
-                .map_err(db_error)?
-                .map(|i| instance_facts(i, restricted)))
-        })
-    }
-
-    fn project_default(&self, project: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
-        Box::pin(async move {
-            let Some(i) = instances::by_name(project, instances::DEFAULT)
-                .await
-                .map_err(db_error)?
-            else {
-                return Ok(None);
-            };
-            let restricted = instances::restricted_guest(i.id).await.map_err(db_error)?;
-            Ok(Some(instance_facts(i, restricted)))
+            Ok(instances::get(id).await.map_err(db_error)?.map(|i| {
+                let production = i.is_production();
+                InstanceFacts {
+                    id: i.id,
+                    project_id: i.project_id,
+                    node: i.node,
+                    name: i.name,
+                    branch: i.branch,
+                    domain: i.domain,
+                    production,
+                    restricted,
+                    status: i.status,
+                    power: i.power,
+                }
+            }))
         })
     }
 
@@ -798,6 +804,14 @@ impl<S: Resources> Host for GatewayHost<S> {
         self.resources.process_update_image(id, image)
     }
 
+    fn process_reconcile_docker(
+        &self,
+        id: i64,
+        process: DockerProcess,
+    ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        self.resources.process_reconcile_docker(id, process)
+    }
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         self.resources.process_destroy(id)
     }
@@ -976,6 +990,51 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
+    fn start_admitted_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        admit: orbit_extension::AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let node = crate::access::gateway_node(&self.state)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| {
+                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                })?;
+            let op = crate::operations::record(&node, kind, serde_json::json!({}))
+                .await
+                .map_err(db_error)?;
+            if let Err(refusal) = admit(op.id).await {
+                let settled = refusal.clone();
+                crate::operations::run_local(
+                    &self.state,
+                    op,
+                    extension_job(async move { Err(settled) }),
+                    lock,
+                );
+                return Err(refusal);
+            }
+            crate::operations::run_local(&self.state, op.clone(), extension_job(job), lock);
+            Ok(api::accepted(op))
+        })
+    }
+
+    fn accepted_operation(
+        &self,
+        id: Uuid,
+    ) -> BoxFuture<'_, HostResult<Option<axum::response::Response>>> {
+        Box::pin(async move {
+            Ok(db::get_operation(id)
+                .await
+                .map_err(db_error)?
+                .map(api::accepted))
+        })
+    }
+
     fn start_internal_operation(
         &self,
         kind: &'static str,
@@ -1113,21 +1172,5 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn publish_live(&self, event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(realtime::publish_extension(event))
-    }
-}
-
-fn instance_facts(i: instances::Instance, restricted: bool) -> InstanceFacts {
-    let production = i.is_production();
-    InstanceFacts {
-        id: i.id,
-        project_id: i.project_id,
-        node: i.node,
-        name: i.name,
-        branch: i.branch,
-        domain: i.domain,
-        production,
-        restricted,
-        status: i.status,
-        power: i.power,
     }
 }

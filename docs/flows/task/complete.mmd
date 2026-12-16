@@ -2,6 +2,7 @@ sequenceDiagram
   %% command: task:complete
   %% kind: tasks.complete
   %% not built yet: the refusal of a task whose pull request has not merged (`409 tasks.not_merged`); today `task:complete` accepts any `waiting_for_review` task, first publishes the approved commit when the task has not published it yet (the default `review_before_pr` mode), then destroys the Instance and marks the task `completed` while its pull request is still open
+  %% not built yet: as long as today's publication by `task:complete` (line 4) remains, it publishes only the task's current approval under the task lock, and an approval revoked by `task:request-changes` is never published (see `task/request-changes`); the target above, which refuses an unmerged task with `409 tasks.not_merged`, removes this publication together with `review_before_pr` and `task:request-changes`
   %% not built yet: the Operation kind `tasks.complete`; today `task:complete` starts an Operation recorded as `tasks.cancel`
   %% not built yet: a task completed by its merged pull request (see `task/publish-and-merge`) needs no `task:complete`; this command only retries a cleanup that did not finish, or confirms a completion
   %% not built yet: the live read of the pull request from GitHub when `merged_at` is not recorded, so a merged webhook that never arrived (the Gateway was down, or the delivery failed) still completes the task; today `task:complete` never reads the pull request
@@ -23,9 +24,9 @@ sequenceDiagram
   Note over G: Authenticate and check the task<br/>switch · top-level · task lock · status
   %%> Checks:
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
-  %%> - no other start, cancel, complete, publication or merge step holds the task (`409 extension.busy`)
+  %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`); `task:complete` and `task:request-changes` on a held approval take the same task lock, so only the first acts and the other is refused
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
-  %%> - the task is `waiting_for_review` or already `completed` (`409 tasks.not_completable`)
+  %%> - the task is `waiting_for_review` or already `completed` (`409 tasks.not_completable`); a task in a correction round from `task:request-changes` is `running` or `reviewing` with its approval revoked, so it is refused until the correction holds a new approval
   %%> - a `waiting_for_review` task's pull request merged: `merged_at` is recorded, or GitHub reports the merge when it is not (`409 tasks.not_merged`)
   opt waiting_for_review with no recorded merge
     G->>GH: Read the task's pull request<br/>Gateway's GitHub App

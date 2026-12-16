@@ -199,11 +199,13 @@ async fn destroy_vm_for_rollback(state: &AppState, id: i64) -> Result<(), JobErr
 const STEP_CREATE_CONTAINER: &str = "create.container";
 const STEP_CREATE_ROUTE: &str = "create.route";
 const STEP_CREATE_SCHEDULES: &str = "create.schedules";
+const STEP_CREATE_SLEEP: &str = "create.sleep";
 
 /// instance.create: makes the container and its checkout, attaches any requested databases (their `.env` keys and
 /// container access, as `instance:database:add` writes them) before the setup steps run, starts the Instance, seeds a
-/// default without the attachments, installs Schedules, and publishes its Route. Every phase is checkpointed in
-/// `operation_steps` so a Gateway restart resumes where it stopped without repeating completed orders.
+/// default without the attachments, installs Schedules, publishes its Route, and puts an eligible authoritative
+/// development default to sleep. Every phase is checkpointed in `operation_steps` so a Gateway restart resumes where
+/// it stopped without repeating completed orders.
 pub async fn create(
     state: AppState,
     id: i64,
@@ -215,10 +217,32 @@ pub async fn create(
         return finish_failed_provision_rollback(&state, id, &rollback).await;
     }
     match create_phases(&state, id, seed_archive, &databases, files.as_deref()).await {
-        Ok(out) => {
+        Ok(mut out) => {
             idb::set_status(id, status::ACTIVE, Utc::now())
                 .await
                 .map_err(db_err)?;
+            let supports_auto_sleep = load_step(STEP_CREATE_CONTAINER)
+                .await?
+                .and_then(|saved| saved["automatic_sleep"].as_bool())
+                == Some(true);
+            let sleep = match load_step(STEP_CREATE_SLEEP).await? {
+                Some(saved) => saved,
+                None if supports_auto_sleep => {
+                    let outcome =
+                        super::power::auto_sleep_default(&state, id, "create-sleep", false)
+                            .await?
+                            .unwrap_or(Value::Null);
+                    record_step(STEP_CREATE_SLEEP, &outcome).await?;
+                    outcome
+                }
+                // Mixed-version safety: an older agent that did not signal `automatic_sleep: true`
+                // ignores automatic sleep guards; skip automatic sleep until the node upgrades.
+                None => Value::Null,
+            };
+            if sleep.is_object() {
+                out["power"] = sleep["power"].clone();
+                out["sleep"] = sleep["sleep"].clone();
+            }
             Ok(out)
         }
         // As Orbit: a failed create withdraws the Instance's Route; the record stays for the destroy.
@@ -647,6 +671,7 @@ async fn create_phases(
                 "databases": attachments.summaries,
                 "mail": made["mail"],
                 "phases": made["phases"],
+                "automatic_sleep": made["automatic_sleep"].as_bool() == Some(true),
             });
             let saved = with_fleet(saved, &made["fleet"]);
             record_step(STEP_CREATE_CONTAINER, &saved).await?;
@@ -1124,7 +1149,9 @@ pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: St
 pub use orbit_gateway_core::operations::kinds::instances::*;
 pub use orbit_gateway_core::validation::instance::*;
 
+const STEP_DEPLOY_WOKE: &str = "deploy.woke";
 const STEP_DEPLOY_COMMITTED: &str = "deploy.committed";
+const STEP_DEPLOY_SLEEP: &str = "deploy.sleep";
 
 async fn deploy_default(
     state: &AppState,
@@ -1140,97 +1167,172 @@ async fn deploy_default(
         Some(saved) => saved,
         None => {
             require_online(state, &i.node).await?;
-            super::power::ensure_awake(state, &i, Some("deploy-wake")).await?;
-            let branch = i.branch.clone().ok_or_else(|| {
-                JobError::coded("instance.default_missing", "the default has no branch yet")
-            })?;
-            // As Orbit's deploy-default: the Project's dev deploy steps, not its setup steps.
-            let steps = crate::db::steps::dev_deploy_steps(p.id)
+            let woke_step = load_step(STEP_DEPLOY_WOKE).await?;
+            let was_asleep = i.power == idb::power::ASLEEP || woke_step.is_some();
+            let wake_supports_auto_sleep = if let Some(saved) = &woke_step {
+                saved["automatic_sleep"].as_bool() == Some(true)
+            } else {
+                let supported = super::power::ensure_awake(state, &i, Some("deploy-wake")).await?;
+                if was_asleep {
+                    record_step(
+                        STEP_DEPLOY_WOKE,
+                        &json!({"woke": true, "automatic_sleep": supported}),
+                    )
+                    .await?;
+                }
+                supported
+            };
+            let run_deploy = async {
+                let branch = i.branch.clone().ok_or_else(|| {
+                    JobError::coded("instance.default_missing", "the default has no branch yet")
+                })?;
+                // As Orbit's deploy-default: the Project's dev deploy steps, not its setup steps.
+                let steps = crate::db::steps::dev_deploy_steps(p.id)
+                    .await
+                    .map_err(db_err)?;
+                let preserve_step_records: Vec<String> = idb::setup_steps(p.id)
+                    .await
+                    .map_err(db_err)?
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                let source_token =
+                    crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
+                        .await?
+                        .map(|t| t.token);
+                // A changed PHP or Bun minor takes effect with the deploy, once the node serves it.
+                let runtime = runtime_selection(&i).await?;
+                crate::operations::ensure_runtimes(state, &i.node).await?;
+                let plan =
+                    jobs::plan_instance_processes(&process_target(&i, &p, false).await?).await?;
+                let boot_autostart = if i.is_default() {
+                    Some(if i.never_sleep { "default" } else { "disable" })
+                } else {
+                    None
+                };
+                let params = json!({
+                    "runtime": runtime,
+                    "instance_id": i.id,
+                    "instance_name": i.name,
+                    "address": i.address,
+                    "boot_autostart": boot_autostart,
+                    "repository_url": p.repository_url,
+                    "source_token": source_token,
+                    "branch": branch,
+                    "commit": commit,
+                    "origin": origin,
+                    "application": application(&i, &p),
+                    "php_index": php_index_policy(&i, &p),
+                    "steps": steps,
+                    "preserve_step_records": preserve_step_records,
+                    "web": web(&i, &p),
+                    "processes": jobs::instance_params(&plan.records),
+                    "attachments": deploy_attachments(state, &i).await?,
+                    "nested": nested_fleet(&i, &p).await?,
+                });
+                let answer = async {
+                    let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
+                    let commit = out["commit"]
+                        .as_str()
+                        .ok_or("deploy: the answer has no commit")?
+                        .to_owned();
+                    let seed = out["seed"]["snapshot"]
+                        .as_str()
+                        .or(out["seed"].as_str())
+                        .ok_or("deploy: the answer has no seed")?
+                        .to_owned();
+                    Ok::<_, JobError>((out, commit, seed))
+                };
+                let (out, commit, seed) = match answer.await {
+                    Ok(answer) => answer,
+                    Err(e) => {
+                        jobs::abandon_instance_plan(&plan).await?;
+                        return Err(e);
+                    }
+                };
+                let deployed = out["deployed"].as_bool() == Some(true);
+                let woke_for_deploy = was_asleep || out["woke"].as_bool() == Some(true);
+                // Whether or not the default moved, the agent converged its Processes to the plan.
+                let now = Utc::now();
+                let saved = crate::db::transaction(async |_| {
+                    idb::set_seed(id, &seed, &commit, now).await?;
+                    let removed =
+                        jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"]))
+                            .await?;
+                    let result = with_fleet(
+                        json!({
+                            "instance_id": i.id,
+                            "deployed": deployed,
+                            "commit": commit,
+                            "seed": seed,
+                            "steps": out["steps"],
+                            "best_effort_steps": best_effort_steps(&out["steps"]),
+                            "cleaned": out["cleaned"],
+                            "processes_removed": removed,
+                            "phases": out["phases"],
+                        }),
+                        &out["fleet"],
+                    );
+                    let saved = json!({
+                        "was_asleep": woke_for_deploy,
+                        "automatic_sleep": out["automatic_sleep"].as_bool() == Some(true),
+                        "result": result,
+                    });
+                    if let Some(op) = super::current_operation() {
+                        crate::db::put_operation_step(op, STEP_DEPLOY_COMMITTED, &saved, now)
+                            .await?;
+                    }
+                    Ok(saved)
+                })
                 .await
                 .map_err(db_err)?;
-            let preserve_step_records: Vec<String> = idb::setup_steps(p.id)
-                .await
-                .map_err(db_err)?
-                .into_iter()
-                .map(|s| s.name)
-                .collect();
-            let source_token =
-                crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
-                    .await?
-                    .map(|t| t.token);
-            // A changed PHP or Bun minor takes effect with the deploy, once the node serves it.
-            let runtime = runtime_selection(&i).await?;
-            crate::operations::ensure_runtimes(state, &i.node).await?;
-            let plan = jobs::plan_instance_processes(&process_target(&i, &p, false).await?).await?;
-            let params = json!({
-                "runtime": runtime,
-                "instance_id": i.id,
-                "instance_name": i.name,
-                "repository_url": p.repository_url,
-                "source_token": source_token,
-                "branch": branch,
-                "commit": commit,
-                "origin": origin,
-                "application": application(&i, &p),
-                "php_index": php_index_policy(&i, &p),
-                "steps": steps,
-                "preserve_step_records": preserve_step_records,
-                "web": web(&i, &p),
-                "processes": jobs::instance_params(&plan.records),
-                "attachments": deploy_attachments(state, &i).await?,
-                "nested": nested_fleet(&i, &p).await?,
-            });
-            let answer = async {
-                let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
-                let commit = out["commit"]
-                    .as_str()
-                    .ok_or("deploy: the answer has no commit")?
-                    .to_owned();
-                let seed = out["seed"]["snapshot"]
-                    .as_str()
-                    .or(out["seed"].as_str())
-                    .ok_or("deploy: the answer has no seed")?
-                    .to_owned();
-                Ok::<_, JobError>((out, commit, seed))
+                Ok::<_, JobError>(saved)
             };
-            let (out, commit, seed) = match answer.await {
-                Ok(answer) => answer,
+            match run_deploy.await {
+                Ok(saved) => saved,
                 Err(e) => {
-                    jobs::abandon_instance_plan(&plan).await?;
+                    // Best-effort return to sleep on failed refresh ONLY when this agent positively
+                    // confirmed `automatic_sleep: true` on `deploy-wake`, without masking the deploy
+                    // failure or touching the previous usable seed.
+                    if wake_supports_auto_sleep
+                        && let Err(sleep_err) = super::power::auto_sleep_default(
+                            state,
+                            id,
+                            "deploy-fail-sleep",
+                            !was_asleep,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            instance_id = id,
+                            %sleep_err,
+                            "automatic default sleep after failed deploy errored"
+                        );
+                    }
                     return Err(e);
                 }
-            };
-            let deployed = out["deployed"].as_bool() == Some(true);
-            // Whether or not the default moved, the agent converged its Processes to the plan.
-            let now = Utc::now();
-            crate::db::transaction(async |_| {
-                idb::set_seed(id, &seed, &commit, now).await?;
-                let removed =
-                    jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"])).await?;
-                let saved = json!({
-                    "result": {
-                        "instance_id": i.id,
-                        "deployed": deployed,
-                        "commit": commit,
-                        "seed": seed,
-                        "steps": out["steps"],
-                        "best_effort_steps": best_effort_steps(&out["steps"]),
-                        "cleaned": out["cleaned"],
-                        "processes_removed": removed,
-                        "phases": out["phases"],
-                    },
-                });
-                let saved = json!({"result": with_fleet(saved["result"].clone(), &out["fleet"])});
-                if let Some(op) = super::current_operation() {
-                    crate::db::put_operation_step(op, STEP_DEPLOY_COMMITTED, &saved, now).await?;
-                }
-                Ok(saved)
-            })
-            .await
-            .map_err(db_err)?
+            }
         }
     };
+    let woke_for_deploy = committed["was_asleep"].as_bool().unwrap_or(false);
+    let supports_auto_sleep = committed["automatic_sleep"].as_bool() == Some(true);
+    let sleep = match load_step(STEP_DEPLOY_SLEEP).await? {
+        Some(saved) => saved,
+        None if supports_auto_sleep => {
+            let outcome =
+                super::power::auto_sleep_default(state, id, "deploy-sleep", !woke_for_deploy)
+                    .await?
+                    .unwrap_or(Value::Null);
+            record_step(STEP_DEPLOY_SLEEP, &outcome).await?;
+            outcome
+        }
+        None => Value::Null,
+    };
     let mut result = committed["result"].clone();
+    if sleep.is_object() {
+        result["power"] = sleep["power"].clone();
+        result["sleep"] = sleep["sleep"].clone();
+    }
     result["seconds"] = json!(secs(started));
     Ok(result)
 }
@@ -1262,7 +1364,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             // frozen one is woken first, as one with teardown steps is.
             if (!teardown.is_empty() || nested) && i.power == idb::power::ASLEEP {
                 match super::power::ensure_awake(&state, &i, Some("destroy-wake")).await {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     // A failed Instance's container may already be gone; let destroy finish cleaning up.
                     Err(e) if e.message().contains("unknown_target") => {}
                     Err(e) => return Err(e),

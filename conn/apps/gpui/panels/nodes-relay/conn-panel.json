@@ -4,7 +4,7 @@
   "icon": "plug",
   "needsProject": false,
   "entry": "panel/index.html",
-  "capabilities": ["orbit.gateway"],
+  "capabilities": ["api.send"],
   "tools": [
     {
       "name": "nodes_attach",

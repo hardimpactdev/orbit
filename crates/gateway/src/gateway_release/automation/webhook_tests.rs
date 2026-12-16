@@ -99,17 +99,24 @@ fn dev_default_token(request: &client::Request) -> Value {
 
 fn dev_default_app() -> Application {
     crate::app::testing_with(|state| {
-        let agent = crate::bus::fake::Agent::new(|kind, params| {
-            assert_eq!(kind, orbit_proto::action::INSTANCE_DEPLOY);
-            assert_eq!(params["branch"], "main");
-            assert_eq!(params["commit"], HEAD);
-            assert_eq!(params["origin"], "auto");
-            Ok(json!({
-                "deployed": true,
-                "commit": HEAD,
-                "seed": {"snapshot": format!("seed-{HEAD}")},
-                "started": [],
-            }))
+        let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+            orbit_proto::action::INSTANCE_DEPLOY => {
+                assert_eq!(params["branch"], "main");
+                assert_eq!(params["commit"], HEAD);
+                assert_eq!(params["origin"], "auto");
+                Ok(json!({
+                    "deployed": true,
+                    "commit": HEAD,
+                    "seed": {"snapshot": format!("seed-{HEAD}")},
+                    "started": [],
+                    "automatic_sleep": true,
+                }))
+            }
+            orbit_proto::action::INSTANCE_WAKE => {
+                Ok(json!({"wake": "resumed", "automatic_sleep": true}))
+            }
+            orbit_proto::action::INSTANCE_SLEEP => Ok(json!({"sleep": "frozen"})),
+            other => panic!("unexpected agent action in dev_default_app: {other}"),
         });
         state.bus = std::sync::Arc::new(
             crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),

@@ -277,6 +277,26 @@ pub async fn test_seen(node: &str, version: &str, at: DateTime<Utc>) -> db::Resu
     Ok(true)
 }
 
+/// Drives the live online-transition path for `node` in tests (matching a presence KV put), firing
+/// `node.updated`, ingress catch-up, fleet rollout wake, and Linux task capacity wakeup when the
+/// node transitions from offline to online.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_come_online(state: &AppState, node: &str, at: DateTime<Utc>) -> db::Result<bool> {
+    if db::get_node(node).await?.is_none() {
+        return Ok(false);
+    }
+    let came_online = state.presence.put(test_beat(node), at);
+    if came_online {
+        node_updated(node).await;
+        ingress_came_online(state, node).await;
+        if let Some(wake) = state.hooks.wake_fleet_rollout {
+            wake().await;
+        }
+        linux_app_dev_came_online(node).await;
+    }
+    Ok(came_online)
+}
+
 /// A heartbeat of node `node` as an agent sends it, for tests.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub fn test_beat(node: &str) -> Heartbeat {
@@ -436,6 +456,7 @@ async fn apply_presence(
         if let Some(wake) = state.hooks.wake_fleet_rollout {
             wake().await;
         }
+        linux_app_dev_came_online(&node).await;
     }
 }
 
@@ -657,6 +678,26 @@ async fn ingress_came_online(state: &AppState, node: &str) {
         Ok(true) => catchup(state.clone()),
         Ok(false) => {}
         Err(_) => tracing::warn!("Could not check ingress role for GitHub webhook catch-up"),
+    }
+}
+
+async fn linux_app_dev_came_online(node: &str) {
+    let eligible = match db::get_node(node).await {
+        Ok(Some(n)) => {
+            n.agent
+                && n.platform == "linux"
+                && n.roles
+                    .iter()
+                    .any(|r| r.role == "app-dev" && r.status == "active")
+        }
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(%node, %err, "read node after coming online");
+            false
+        }
+    };
+    if eligible {
+        crate::extensions::spawn_linux_task_capacity_signal();
     }
 }
 

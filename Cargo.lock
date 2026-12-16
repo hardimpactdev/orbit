@@ -3225,6 +3225,7 @@ dependencies = [
  "base64 0.23.1",
  "boringtun",
  "chrono",
+ "flate2",
  "futures",
  "hmac 0.12.1",
  "http-body-util",
@@ -3259,6 +3260,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -3694,6 +3696,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "data-encoding",
+ "ed25519-dalek",
  "flate2",
  "futures",
  "hmac 0.12.1",
@@ -3729,6 +3732,7 @@ dependencies = [
  "orbit-gateway-tools",
  "orbit-gateway-websockets",
  "orbit-http",
+ "orbit-incus",
  "orbit-proto",
  "orbit-redact",
  "pem",
@@ -3753,6 +3757,7 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

@@ -470,6 +470,13 @@ impl RowCache {
         Some(next_after.saturating_sub(1))
     }
 
+    /// Loaded prompts that start above virtual item `top_item_index`: the whole turns still above
+    /// the reader. Zero inside an oversized turn whose prompt hasn't loaded yet.
+    pub(super) fn turns_above(&self, top_item_index: usize) -> usize {
+        self.toc
+            .partition_point(|entry| entry.item_index < top_item_index)
+    }
+
     pub(super) fn prompt_at(&self, index: usize) -> Option<&str> {
         let VirtualItem::User { row_idx, .. } = self.items.get(index)? else {
             return None;
@@ -1235,6 +1242,13 @@ mod tests {
         assert_eq!(cache.active_toc_index(6), Some(1));
         assert_eq!(cache.active_toc_index(7), Some(2));
         assert_eq!(cache.active_toc_index(999), Some(4));
+
+        // Whole turns above the reader, which decide when the next older page is fetched.
+        assert_eq!(cache.turns_above(0), 0, "at the first prompt");
+        assert_eq!(cache.turns_above(2), 1, "inside turn 1");
+        assert_eq!(cache.turns_above(3), 1, "at turn 2's prompt");
+        assert_eq!(cache.turns_above(7), 2);
+        assert_eq!(cache.turns_above(999), 5);
     }
 
     #[test]

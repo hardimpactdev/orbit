@@ -16,7 +16,7 @@ use crate::rows::{self, Row};
 
 /// Bumped when the tables change; an older file is dropped and refetched (`open`), except a
 /// version [`open_file`] upgrades in place.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS rows (
@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS attachment_images (
   position INTEGER PRIMARY KEY, environment TEXT NOT NULL, thread TEXT NOT NULL,
   version TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(environment,thread,version));
 ";
+
+/// The tables of version 3, before the outbox, to build an old file in tests.
+#[cfg(test)]
+pub(crate) const SCHEMA_V3_FOR_TEST: &str = SCHEMA;
 
 /// Window bounds: whole turns, until 5 user turns or 40 rows, never past 75 rows or 1 MiB.
 const MIN_ROWS: usize = 40;
@@ -214,6 +218,7 @@ pub(crate) async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
             )
             .await?;
         pool.execute(SCHEMA).await?;
+        pool.execute(crate::outbox::SCHEMA).await?;
         return Ok(pool);
     }
     if let Some(pool) = shared(path) {
@@ -279,8 +284,9 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .fetch_one(&pool)
         .await?;
     if version != SCHEMA_VERSION {
-        // Versions 2 and 3 only add indexes and a table. Keep existing rows.
-        if !matches!(version, 1 | 2) {
+        // Versions 2, 3 and 4 only add indexes and tables. Keep existing rows; the outbox (4)
+        // holds unsent messages and is never dropped.
+        if !matches!(version, 1..=3) {
             pool.execute(
                 "DROP TABLE IF EXISTS history_ranges; DROP TABLE IF EXISTS rows; DROP TABLE IF EXISTS threads;
              DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS thread_views;
@@ -295,6 +301,8 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .execute(&pool)
         .await?;
     }
+    // Every version keeps the outbox: an older file gains it here, untouched rows and all.
+    pool.execute(crate::outbox::SCHEMA).await?;
     // Switching an existing database from `auto_vacuum = NONE` to `INCREMENTAL` only takes
     // effect after a one-time `VACUUM`; brand-new files are already in mode 2 (`INCREMENTAL`).
     // Best-effort: a nearly full device or busy lock must never prevent the cache from opening.
@@ -434,6 +442,123 @@ async fn merge_span(
         .execute(tx)
         .await?;
     Ok(None)
+}
+
+/// How deep the device's continuous copy of a thread reaches: the turns it holds, counted from
+/// the newest row down, and what the server pages next.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Depth {
+    /// Turn starts in the continuous tail, up to the number asked for.
+    pub turns: usize,
+    /// The server's cursor for the rows before the tail; `None` when the thread starts there.
+    pub older: Option<String>,
+    /// The lowest place in the tail, where the next older page attaches.
+    pub floor: Option<f64>,
+}
+
+/// Whether a stored timeline item starts a turn: a prompt from the user or from the parent
+/// that delegated it, never a steer, an activity or an assistant update (the server's
+/// `isThreadHistoryTurnStart`).
+fn starts_turn(kind: Option<&str>, intent: Option<&str>) -> bool {
+    kind == Some("user_message") && matches!(intent, Some("turn_start" | "queued_turn"))
+}
+
+/// Counts the turns in the tail the stream keeps current (rows above every disconnected
+/// history range), newest first in small index-ordered chunks, stopping at `want`. Reads no
+/// row bodies beyond two JSON fields and never scans past the turns it needs.
+pub(crate) async fn depth(
+    pool: &SqlitePool,
+    env: &str,
+    thread: &str,
+    want: usize,
+) -> Result<Option<Depth>, sqlx::Error> {
+    const CHUNK: i64 = 256;
+    let head = sqlx::query(
+        "SELECT older, (SELECT MAX(hi) FROM history_ranges WHERE env = ?1 AND thread = ?2)
+         FROM threads WHERE env = ?1 AND thread = ?2 AND cursor IS NOT NULL",
+    )
+    .bind(env)
+    .bind(thread)
+    .fetch_optional(pool)
+    .await?;
+    let Some(head) = head else {
+        return Ok(None);
+    };
+    let older: Option<String> = head.get(0);
+    let ranges: Option<f64> = head.get(1);
+    let bottom = ranges.unwrap_or(f64::MIN);
+    let mut turns = 0;
+    let mut floor = None;
+    let mut below = f64::MAX;
+    loop {
+        let found = sqlx::query(
+            "SELECT ord,
+               CASE kind WHEN 'visible' THEN json_extract(body, '$.item.type')
+                 ELSE json_extract(body, '$.type') END,
+               CASE kind WHEN 'visible' THEN json_extract(body, '$.item.inputIntent')
+                 ELSE json_extract(body, '$.inputIntent') END
+             FROM rows WHERE env = ? AND thread = ? AND ord IS NOT NULL AND ord < ? AND ord > ?
+             ORDER BY ord DESC LIMIT ?",
+        )
+        .bind(env)
+        .bind(thread)
+        .bind(below)
+        .bind(bottom)
+        .bind(CHUNK)
+        .fetch_all(pool)
+        .await?;
+        let complete = found.len() < usize::try_from(CHUNK).unwrap_or(usize::MAX);
+        for row in &found {
+            let ord: f64 = row.get(0);
+            floor = Some(ord);
+            below = ord;
+            let kind: Option<String> = row.get(1);
+            let intent: Option<String> = row.get(2);
+            if starts_turn(kind.as_deref(), intent.as_deref()) {
+                turns += 1;
+                if turns >= want {
+                    return Ok(Some(Depth {
+                        turns,
+                        older,
+                        floor,
+                    }));
+                }
+            }
+        }
+        if complete {
+            break;
+        }
+    }
+    // A tail that stops at a disconnected range has not reached the thread's start: page on
+    // from the tail's own cursor only, never across the range.
+    Ok(Some(Depth {
+        turns,
+        older,
+        floor,
+    }))
+}
+
+/// Commits an older page beneath the tail when the tail still ends at `older`: a reply that
+/// a fresh window, a reader's page or a reset overtook is dropped, and the caller measures
+/// again. Returns whether the rows were written.
+pub(crate) async fn extend(
+    pool: &SqlitePool,
+    env: &str,
+    thread: &str,
+    older: &str,
+    write: ThreadWrite,
+) -> Result<bool, sqlx::Error> {
+    let current: Option<Option<String>> =
+        sqlx::query_scalar("SELECT older FROM threads WHERE env = ? AND thread = ?")
+            .bind(env)
+            .bind(thread)
+            .fetch_optional(pool)
+            .await?;
+    if current.flatten().as_deref() != Some(older) {
+        return Ok(false);
+    }
+    commit(pool, env, HashMap::from([(thread.to_owned(), write)])).await?;
+    Ok(true)
 }
 
 /// Commits a batch in one transaction. Returns each thread's committed sequence.

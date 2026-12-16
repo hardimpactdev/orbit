@@ -460,6 +460,9 @@ pub struct Change {
     pub forget: Vec<String>,
     /// The container's whole access after the change ([`access`]).
     pub access: Value,
+    /// When true, asks the agent to clear `boot.autostart=false` on a running development default that became exempt
+    /// (for example when a Node service target is attached).
+    pub restore_autostart: bool,
 }
 
 impl Change {
@@ -496,6 +499,9 @@ impl Change {
         }
         if let Some(role) = role {
             params["role"] = json!(role);
+        }
+        if !self.production && self.restore_autostart {
+            params["restore_autostart"] = json!(true);
         }
         params
     }
@@ -632,6 +638,7 @@ pub async fn rebind_websocket(
         set: Map::new(),
         forget: Vec::new(),
         access: web_base_access.clone(),
+        restore_autostart: false,
     };
     if let Some(worker_node) = i.worker_node.as_deref() {
         require_online(state, worker_node).await?;
@@ -987,6 +994,7 @@ mod tests {
             set: serde_json::from_value(json!({"REVERB_HOST": "reverb.orbit"})).unwrap(),
             forget: vec!["DB_PASSWORD".into(), "DB_HOST".into(), "DB_PORT".into()],
             access: json!({"endpoints": []}),
+            restore_autostart: false,
         };
         let p = change.params(&stored);
         assert_eq!(p["access"], json!({"endpoints": []}));

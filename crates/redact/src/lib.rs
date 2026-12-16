@@ -41,6 +41,7 @@ const SECRET_WORDS: &[&str] = &[
     "session",
     "sessionid",
     "phpsessid",
+    "jitconfig",
 ];
 
 const NON_SECRET_KEYS: &[&str] = &[
@@ -195,7 +196,7 @@ fn patterns() -> &'static Patterns {
     static PATTERNS: OnceLock<Patterns> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         let keys = format!(
-            "(?:{PREFIX}*(?:TOKENS?|SECRETS?|PASSWORDS?|PASSWD|PASSPHRASE|CREDENTIALS?|BEARER|APIKEY|APPKEY|AUTHTOKEN|ACCESSTOKEN|PRIVATEKEY)|{PREFIX}+KEYS?){SUFFIX}"
+            "(?:{PREFIX}*(?:TOKENS?|SECRETS?|PASSWORDS?|PASSWD|PASSPHRASE|CREDENTIALS?|BEARER|APIKEY|APPKEY|AUTHTOKEN|ACCESSTOKEN|PRIVATEKEY|JITCONFIG)|{PREFIX}+KEYS?){SUFFIX}"
         );
         let compile = |pattern: &str| Regex::new(pattern).expect("redaction pattern compiles");
         Patterns {
@@ -366,6 +367,9 @@ pub const COMMAND_OUTPUT_FIELDS: &[(&str, &[&str])] = &[
     ("tool.converge", &["tools", "*", "error"]),
     // Agent `log.streams_apply`: refused stream resolve error (may carry command stderr).
     ("log.streams_apply", &["refused", "*", "reason"]),
+    // Technician `ci.scaleset_run` and Gateway `ci.scaleset_proof`: redacted runner output tail.
+    ("ci.scaleset_run", &["output_tail"]),
+    ("ci.scaleset_proof", &["runner", "output_tail"]),
 ];
 
 /// Redacts every command-output or failed-step field of `value` for action or Operation `kind`

@@ -475,7 +475,7 @@ fn effort_cap(settings: &Value) -> Option<EffortCap> {
 }
 
 /// The rank of a ranked effort level; `None` for a prompt value or anything else.
-fn effort_rank(level: &str) -> Option<usize> {
+pub(crate) fn effort_rank(level: &str) -> Option<usize> {
     EFFORT_LEVELS.iter().position(|l| *l == level)
 }
 

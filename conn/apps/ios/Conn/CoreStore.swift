@@ -713,11 +713,15 @@ final class CoreStore {
         session?.closeThread(threadId: threadId)
     }
 
-    /// A reply leaves the composer at once: the core shows it as a pending row keyed by the draft's
-    /// idempotency key, and the field is free for the next message. A failed reply comes back into
+    /// A reply leaves the composer once the core saved it in the device outbox: it shows under the
+    /// queue at once, offline too, and the field is free for the next message. If it could not be
+    /// saved it comes back into the draft. A failed reply comes back into
     /// the draft after anything typed since. A new thread keeps its draft until it launches.
     func submit(_ draft: ComposerDraft, for draftKey: ComposerDraftKey, to target: FfiComposerTarget) async -> String? {
-        guard status == .connected, let core, drafts[draftKey] === draft, draft.hasContent, !draft.locked else { return nil }
+        let reply: Bool = if case .reply = target { true } else { false }
+        // A reply is saved on the device first and goes when the server is back; a new thread
+        // needs the server now.
+        guard status == .connected || reply, let core, drafts[draftKey] === draft, draft.hasContent, !draft.locked else { return nil }
         draft.error = nil
         let epoch = identityEpoch
         let key = draft.key
@@ -725,7 +729,6 @@ final class CoreStore {
         let sentFiles = draft.files
         let text = sentText.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = sentFiles.map(\.ffi)
-        let reply: Bool = if case .reply = target { true } else { false }
         let uploads = sentFiles.indices.map { "pending:\(key):\($0)" }
         if reply {
             for (id, file) in zip(uploads, sentFiles) { pendingUploads[id] = file }
@@ -830,6 +833,10 @@ final class CoreStore {
 
     /// Remove: the row goes at once and comes back if the server refuses.
     func removeQueuedMessage(threadId: String, runId: String) async {
+        if let messageId = QueuedMessage.localMessageId(runId) {
+            await removeOutboxMessage(threadId: threadId, runId: runId, messageId: messageId)
+            return
+        }
         guard status == .connected, let core, !queuedBusy.contains(runId) else { return }
         let draft = composerDraft(.thread(threadId))
         if draft.queuedEdit?.runId == runId { draft.cancelQueuedEdit() }
@@ -849,6 +856,10 @@ final class CoreStore {
     /// text again and, unless something new was typed, the edit reopens with what was written.
     func saveQueuedEdit(threadId: String) async {
         let draft = composerDraft(.thread(threadId))
+        if let edit = draft.queuedEdit, let messageId = QueuedMessage.localMessageId(edit.runId) {
+            await saveOutboxEdit(threadId: threadId, draft: draft, edit: edit, messageId: messageId)
+            return
+        }
         guard status == .connected, let core, let edit = draft.queuedEdit, !draft.locked else { return }
         let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -871,6 +882,45 @@ final class CoreStore {
                 draft.files = newFiles
             }
             draft.error = "Could not update queued message: " + connectionMessage(error)
+        }
+    }
+
+    /// Remove on a reply still on this device: it is withdrawn there and never sent. Offline too.
+    private func removeOutboxMessage(threadId: String, runId: String, messageId: String) async {
+        guard let core, !queuedBusy.contains(runId) else { return }
+        let draft = composerDraft(.thread(threadId))
+        if draft.queuedEdit?.runId == runId { draft.cancelQueuedEdit() }
+        queuedBusy.insert(runId)
+        defer { queuedBusy.remove(runId) }
+        do {
+            try await core.cancelOutbox(messageId: messageId)
+        } catch {
+            draft.error = "Could not remove the message: " + connectionMessage(error)
+        }
+    }
+
+    /// Save on a reply still on this device: its text (and the files kept) change in place.
+    /// Files added while editing would be lost, so they stay in the draft for a new message.
+    private func saveOutboxEdit(threadId: String, draft: ComposerDraft, edit: QueuedEdit, messageId: String) async {
+        guard let core, !draft.locked else { return }
+        let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty || !edit.attachments.isEmpty else { return }
+        guard draft.files.isEmpty else {
+            draft.error = "Send new files as a new message."
+            return
+        }
+        draft.error = nil
+        draft.queuedEdit = nil
+        draft.text = edit.savedText
+        draft.files = edit.savedFiles
+        do {
+            try await core.editOutbox(messageId: messageId, text: text, keptAttachmentIds: edit.keptAttachmentIds)
+        } catch {
+            if draft.queuedEdit == nil, draft.text == edit.savedText {
+                draft.queuedEdit = edit
+                draft.text = text
+            }
+            draft.error = "Could not update the message: " + connectionMessage(error)
         }
     }
 

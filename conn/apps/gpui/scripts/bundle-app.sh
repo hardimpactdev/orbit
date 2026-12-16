@@ -5,8 +5,8 @@
 # team `9SVJ4SYB9B`, matching `apps/desktop/scripts/electron-launcher.mjs`).
 #
 #   scripts/bundle-app.sh [debug|release] [--install]
-#   scripts/bundle-app.sh --unsigned-release --version <semver> --commit <40-hex-sha> [--out <dir>] [--zip <archive.zip>]
-#   scripts/bundle-app.sh release --unsigned --version <semver> --commit <40-hex-sha> [--out <dir>] [--zip <archive.zip>]
+#   scripts/bundle-app.sh --unsigned-release --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
+#   scripts/bundle-app.sh release --unsigned --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
 #
 # Default mode signs the assembled `Conn GPUI.app` locally (`--timestamp=none`, no hardened
 # runtime). With `--install` (or `CONN_INSTALL_APPLICATIONS=1`), it installs the signed bundle
@@ -21,7 +21,14 @@
 #     lowercase hex `--commit`, and refuses `--install` or non-release `CONN_BUNDLE_ID`;
 #   - sets `CFBundleShortVersionString` to `--version` and records `--commit` in `OrbitSourceCommit`
 #     in `Contents/Info.plist` (default signed mode is unchanged);
-#   - builds and requires both approved helpers (`conn-browser-panel`, `conn-database-helper`);
+#   - when all three verified Chromium release pin arguments are supplied (`--cef-version`,
+#     `--cef-archive-sha256`, `--cef-archive-bytes`), records `OrbitCefVersion` (string),
+#     `OrbitCefArchiveSha256` (string), and `OrbitCefArchiveBytes` (integer) in `Info.plist`
+#     (never a user-supplied URL; partial pin arguments are refused; omitting all three produces
+#     a bootstrap readiness-only bundle that is never signable for production distribution);
+#   - builds and requires all four approved helpers (`conn-browser-panel`, `conn-database-helper`,
+#     and both flat CEF helper executables `conn-cef-helper` and `conn-cef-renderer` staged
+#     byte-identically from `-p conn-web --bin conn-cef-helper`);
 #   - never runs `codesign` or `security` and guarantees no `Contents/_CodeSignature`;
 #   - normalizes Unix modes (`0755` dirs and approved executables, `0644` all other files) and
 #     rejects symlinks, AppleDouble/resource-fork entries, and disallowed nested bundles/dylibs;
@@ -42,8 +49,8 @@ usage() {
   cat >&2 <<'USAGE'
 usage:
   scripts/bundle-app.sh [debug|release] [--install]
-  scripts/bundle-app.sh --unsigned-release --version <semver> --commit <40-hex-sha> [--out <dir>] [--zip <archive.zip>]
-  scripts/bundle-app.sh release --unsigned --version <semver> --commit <40-hex-sha> [--out <dir>] [--zip <archive.zip>]
+  scripts/bundle-app.sh --unsigned-release --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
+  scripts/bundle-app.sh release --unsigned --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
 USAGE
 }
 
@@ -55,6 +62,10 @@ OUT_DIR=""
 ZIP_OUT=""
 RELEASE_VERSION=""
 RELEASE_COMMIT=""
+CEF_VERSION=""
+CEF_ARCHIVE_SHA256=""
+CEF_ARCHIVE_BYTES=""
+CEF_PIN_PRESENT=0
 
 while (($#)); do
   case "$1" in
@@ -96,6 +107,21 @@ while (($#)); do
       RELEASE_COMMIT="$2"
       shift 2
       ;;
+    --cef-version)
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--cef-version requires a full pinned CEF version"
+      CEF_VERSION="$2"
+      shift 2
+      ;;
+    --cef-archive-sha256)
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--cef-archive-sha256 requires a 64-character lowercase hex SHA-256"
+      CEF_ARCHIVE_SHA256="$2"
+      shift 2
+      ;;
+    --cef-archive-bytes)
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--cef-archive-bytes requires a positive integer byte size"
+      CEF_ARCHIVE_BYTES="$2"
+      shift 2
+      ;;
     -h | --help)
       usage
       exit 0
@@ -109,6 +135,9 @@ done
 
 SEMVER_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 COMMIT_PATTERN='^[0-9a-f]{40}$'
+CEF_VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]{7,}\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+SHA256_PATTERN='^[0-9a-f]{64}$'
+POS_INT_PATTERN='^[1-9][0-9]*$'
 
 if [[ "$UNSIGNED" == "1" ]]; then
   if [[ -z "$PROFILE" && "$UNSIGNED_IMPLIED_RELEASE" == "1" ]]; then
@@ -133,6 +162,24 @@ if [[ "$UNSIGNED" == "1" ]]; then
   if [[ ! "$RELEASE_COMMIT" =~ $COMMIT_PATTERN ]]; then
     die "--commit '$RELEASE_COMMIT' must be a full 40-character lowercase hexadecimal Git SHA"
   fi
+  if [[ -n "$CEF_VERSION" || -n "$CEF_ARCHIVE_SHA256" || -n "$CEF_ARCHIVE_BYTES" ]]; then
+    if [[ -z "$CEF_VERSION" || -z "$CEF_ARCHIVE_SHA256" || -z "$CEF_ARCHIVE_BYTES" ]]; then
+      die "--cef-version, --cef-archive-sha256, and --cef-archive-bytes must all be provided together"
+    fi
+    if [[ ! "$CEF_VERSION" =~ $CEF_VERSION_PATTERN ]]; then
+      die "--cef-version '$CEF_VERSION' must be a full pinned CEF version (e.g. 156.0.26+g8ea0c73+chromium-156.0.8078.88)"
+    fi
+    if [[ ! "$CEF_ARCHIVE_SHA256" =~ $SHA256_PATTERN ]]; then
+      die "--cef-archive-sha256 '$CEF_ARCHIVE_SHA256' must be a 64-character lowercase hex SHA-256 digest"
+    fi
+    if [[ ! "$CEF_ARCHIVE_BYTES" =~ $POS_INT_PATTERN ]]; then
+      die "--cef-archive-bytes '$CEF_ARCHIVE_BYTES' must be a positive integer byte size"
+    fi
+    if (( CEF_ARCHIVE_BYTES < 140000000 || CEF_ARCHIVE_BYTES > 268435456 )); then
+      die "--cef-archive-bytes '$CEF_ARCHIVE_BYTES' must be between 140000000 and 268435456 bytes"
+    fi
+    CEF_PIN_PRESENT=1
+  fi
   if [[ -n "$OUT_DIR" ]]; then
     OUT_DIR="${OUT_DIR%/}"
     [[ -n "$OUT_DIR" ]] || die "--out cannot be '/'"
@@ -147,8 +194,8 @@ else
   if [[ "${CONN_INSTALL_APPLICATIONS:-0}" == "1" ]]; then
     INSTALL=1
   fi
-  if [[ -n "$OUT_DIR" || -n "$ZIP_OUT" || -n "$RELEASE_VERSION" || -n "$RELEASE_COMMIT" ]]; then
-    die "--out, --zip, --version, and --commit are only supported with --unsigned-release or 'release --unsigned'"
+  if [[ -n "$OUT_DIR" || -n "$ZIP_OUT" || -n "$RELEASE_VERSION" || -n "$RELEASE_COMMIT" || -n "$CEF_VERSION" || -n "$CEF_ARCHIVE_SHA256" || -n "$CEF_ARCHIVE_BYTES" ]]; then
+    die "--out, --zip, --version, --commit, and --cef-* are only supported with --unsigned-release or 'release --unsigned'"
   fi
 fi
 
@@ -179,14 +226,12 @@ fi
 
 find_helper_bin() {
   local name="$1"
+  local workspace="${2:-$REPO_ROOT}"
   local candidates=()
   if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
     candidates+=("$CARGO_TARGET_DIR/$PROFILE/$name")
   fi
-  candidates+=(
-    "$REPO_ROOT/target/$PROFILE/$name"
-    "$ROOT/target/$PROFILE/$name"
-  )
+  candidates+=("$workspace/target/$PROFILE/$name")
   local candidate
   for candidate in "${candidates[@]}"; do
     if [[ -x "$candidate" ]]; then
@@ -201,9 +246,15 @@ write_info_plist() {
   local app_dir="$1"
   local short_version="0.1.0"
   local commit_entry=""
+  local cef_entries=""
   if [[ "$UNSIGNED" == "1" ]]; then
     short_version="$RELEASE_VERSION"
     commit_entry="  <key>OrbitSourceCommit</key><string>${RELEASE_COMMIT}</string>"$'\n'
+    if [[ "$CEF_PIN_PRESENT" == "1" ]]; then
+      cef_entries="  <key>OrbitCefVersion</key><string>${CEF_VERSION}</string>"$'\n'
+      cef_entries+="  <key>OrbitCefArchiveSha256</key><string>${CEF_ARCHIVE_SHA256}</string>"$'\n'
+      cef_entries+="  <key>OrbitCefArchiveBytes</key><integer>${CEF_ARCHIVE_BYTES}</integer>"$'\n'
+    fi
   fi
   cat > "$app_dir/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -216,7 +267,7 @@ write_info_plist() {
   <key>CFBundleIconFile</key><string>Conn</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${short_version}</string>
-${commit_entry}  <key>LSMinimumSystemVersion</key><string>27.0</string>
+${commit_entry}${cef_entries}  <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>CFBundleURLTypes</key>
@@ -264,12 +315,25 @@ if [[ "$UNSIGNED" == "1" ]]; then
     exit 1
   }
 
-  BROWSER_PANEL_BIN="$(find_helper_bin conn-browser-panel)" || {
+  CEF_HELPER_BUILD=(
+    cargo build --locked --release
+    -p conn-web --bin conn-cef-helper
+  )
+  (cd "$ROOT" && CONN_WEB_OFFICIAL_RELEASE=1 "${CEF_HELPER_BUILD[@]}") || {
+    echo "failed to build release CEF helper (conn-cef-helper): ${CEF_HELPER_BUILD[*]}" >&2
+    exit 1
+  }
+
+  BROWSER_PANEL_BIN="$(find_helper_bin conn-browser-panel "$REPO_ROOT")" || {
     echo "missing conn-browser-panel (release) after building it" >&2
     exit 1
   }
-  DATABASE_HELPER_BIN="$(find_helper_bin conn-database-helper)" || {
+  DATABASE_HELPER_BIN="$(find_helper_bin conn-database-helper "$REPO_ROOT")" || {
     echo "missing conn-database-helper (release) after building it" >&2
+    exit 1
+  }
+  CEF_HELPER_BIN="$(find_helper_bin conn-cef-helper "$ROOT")" || {
+    echo "missing conn-cef-helper (release) after building it" >&2
     exit 1
   }
 
@@ -278,6 +342,10 @@ if [[ "$UNSIGNED" == "1" ]]; then
   cp "$BIN" "$STAGE_APP/Contents/MacOS/conn-app"
   cp "$BROWSER_PANEL_BIN" "$STAGE_APP/Contents/MacOS/conn-browser-panel"
   cp "$DATABASE_HELPER_BIN" "$STAGE_APP/Contents/MacOS/conn-database-helper"
+  cp "$CEF_HELPER_BIN" "$STAGE_APP/Contents/MacOS/conn-cef-helper"
+  cp "$CEF_HELPER_BIN" "$STAGE_APP/Contents/MacOS/conn-cef-renderer"
+  cmp -s "$STAGE_APP/Contents/MacOS/conn-cef-helper" "$STAGE_APP/Contents/MacOS/conn-cef-renderer" \
+    || die "conn-cef-helper and conn-cef-renderer bytes must be identical pre-sign"
   cp "$ROOT/icons/Conn.icns" "$STAGE_APP/Contents/Resources/Conn.icns"
   "$ROOT/scripts/stage-panels.sh" --publish "$PANEL_CACHE" "$STAGE_APP/Contents/Resources/panels"
   write_info_plist "$STAGE_APP"
@@ -301,16 +369,18 @@ if [[ "$UNSIGNED" == "1" ]]; then
   bad_shlib="$(find "$STAGE_APP" -type f \( -iname '*.dylib' -o -iname '*.so' \) -print -quit)"
   [[ -z "$bad_shlib" ]] || die "unsigned release bundle contains disallowed shared library: $bad_shlib"
   macos_entries="$(find "$STAGE_APP/Contents/MacOS" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ')"
-  [[ "$macos_entries" == "conn-app conn-browser-panel conn-database-helper " ]] \
+  [[ "$macos_entries" == "conn-app conn-browser-panel conn-cef-helper conn-cef-renderer conn-database-helper " ]] \
     || die "unexpected Contents/MacOS entries: $macos_entries"
 
-  # Normalize Unix permissions for macos.app_sign: 0755 dirs and the 3 approved executables only;
+  # Normalize Unix permissions for macos.app_sign: 0755 dirs and the 5 approved executables only;
   # every other regular file is 0644 (world-readable, non-writable by group/other, non-executable).
   find "$STAGE_APP" -type d -exec chmod 755 {} +
   find "$STAGE_APP" -type f -exec chmod 644 {} +
   chmod 755 \
     "$STAGE_APP/Contents/MacOS/conn-app" \
     "$STAGE_APP/Contents/MacOS/conn-browser-panel" \
+    "$STAGE_APP/Contents/MacOS/conn-cef-helper" \
+    "$STAGE_APP/Contents/MacOS/conn-cef-renderer" \
     "$STAGE_APP/Contents/MacOS/conn-database-helper"
 
   if [[ -z "$OUT_DIR" && -z "$ZIP_OUT" ]]; then
@@ -341,6 +411,9 @@ if [[ "$UNSIGNED" == "1" ]]; then
   fi
   exit 0
 fi
+
+# Dev/local signed mode must never compile with the official release marker.
+unset CONN_WEB_OFFICIAL_RELEASE
 
 # Build every prerequisite before touching the bundle, so a failed build leaves a working app.
 PANEL_CACHE="$ROOT/target/$PROFILE/bundled-panels"

@@ -45,3 +45,30 @@ cases:
           expect: {status: 409, code: gateway.release_not_paused}
     expect:
       - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: operations
+          query: {kind: macos.polar_release}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 0}
+      - api:
+          method: GET
+          path: operations
+          query: {kind: macos.app_sign}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 0}
+      - api:
+          method: GET
+          path: activities
+          query: {command: "gateway:auto-release:macos-fixed-path"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 0}

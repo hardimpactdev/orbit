@@ -54,7 +54,7 @@ pub fn valid_egress(grants: &[EgressGrant]) -> bool {
 }
 
 /// Startup configuration supplied by an extension for a trusted Docker image.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DockerStartup {
     /// A command override for the image's entrypoint.
     pub command: Option<Vec<String>>,
@@ -65,6 +65,9 @@ pub struct DockerStartup {
     /// Allow a trusted image to inspect host resources through a read-only mount.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_inspection: Option<HostInspection>,
+    /// Override Docker's own `HEALTHCHECK` test command (`CMD`), inheriting image timing settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthcheck_command: Option<Vec<String>>,
 }
 
 /// Where Docker mounts a monitored host's filesystem inside a trusted container.
@@ -89,6 +92,13 @@ impl DockerStartup {
                 .files
                 .keys()
                 .all(|path| path_ok(path) && !path.contains('\0'))
+    }
+
+    /// Whether the optional Docker `HEALTHCHECK` command is a valid exec-form command.
+    pub fn valid_healthcheck(&self) -> bool {
+        self.healthcheck_command
+            .as_deref()
+            .is_none_or(crate::health_check::valid_command)
     }
 }
 
@@ -275,6 +285,51 @@ mod tests {
         assert!(name_ok(&"a".repeat(128)));
         for bad in ["", "-x", "a b", "a/b", &"a".repeat(129)] {
             assert!(!name_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn docker_startup_healthcheck_command_is_optional_and_validated() {
+        let plain = DockerStartup {
+            command: None,
+            files: BTreeMap::new(),
+            host_network: true,
+            host_inspection: Some(HostInspection::Cgroups),
+            healthcheck_command: None,
+        };
+        let wire = serde_json::to_value(&plain).unwrap();
+        assert!(wire.get("healthcheck_command").is_none(), "{wire}");
+        assert!(plain.valid_healthcheck());
+        let decoded: DockerStartup = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, plain);
+
+        let with_hc = DockerStartup {
+            healthcheck_command: Some(vec![
+                "wget".into(),
+                "-q".into(),
+                "-O".into(),
+                "/dev/null".into(),
+                "http://10.44.0.3:19102/healthz".into(),
+            ]),
+            ..plain.clone()
+        };
+        assert!(with_hc.valid_healthcheck());
+        let wire = serde_json::to_value(&with_hc).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DockerStartup>(wire).unwrap(),
+            with_hc
+        );
+
+        for bad in [
+            vec![],
+            vec!["../wget".into()],
+            vec!["wget".into(), "http://10.44.0.3:19102/healthz\n".into()],
+        ] {
+            let invalid = DockerStartup {
+                healthcheck_command: Some(bad),
+                ..plain.clone()
+            };
+            assert!(!invalid.valid_healthcheck(), "{invalid:?}");
         }
     }
 }

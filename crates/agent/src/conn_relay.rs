@@ -4,19 +4,21 @@ mod http;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile};
+use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile, RunReceipt};
 use orbit_proto::rpc::{TaskMetrics, TaskMetricsReply, TaskTurn, TaskTurnReply};
 use serde::Deserialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 pub use http::Session;
+use http::WaitEnd;
 
 /// Records the NATS connection for [`Relay::follow`]: its generation advances on every change, so a reconnect
 /// that raced a request is seen.
@@ -33,6 +35,14 @@ pub fn set_connected(state: &watch::Sender<(u64, bool)>, connected: bool) {
 
 const RETRY: Duration = Duration::from_secs(2);
 const SEEN_EVENTS: usize = 4096;
+/// Receipt files read when one thread's work settles, at most: its newest runs first.
+const SETTLED_RECEIPTS: usize = 16;
+/// Receipt bytes one settle carries, at most, so it fits one NATS message.
+const SETTLED_BYTES: usize = 768 * 1024;
+/// Settle waits one Instance's stream holds open at once, at most: one per thread.
+const MAX_WAITS: usize = 64;
+/// Threads whose answered end event is remembered, at most.
+const ANSWERED: usize = 1024;
 const MAX_SNAPSHOT_EVENTS: usize = 16_384;
 pub const MAX_RECEIPT_BYTES: usize = 128 * 1024;
 
@@ -44,6 +54,11 @@ pub trait Instances: Send + Sync + 'static {
         access: Access,
     ) -> impl Future<Output = Result<Session, String>> + Send;
     fn receipt(&self, instance: u64, run_id: &str) -> impl Future<Output = ReceiptFile> + Send;
+    /// The run IDs that have a receipt file in the task checkout's receipts folder.
+    fn receipt_names(
+        &self,
+        instance: u64,
+    ) -> impl Future<Output = Result<Vec<String>, String>> + Send;
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +71,8 @@ pub struct Relay<I> {
     instances: I,
     http: reqwest::Client,
     workspace: &'static str,
+    /// Settle waits one Instance's stream holds open at once.
+    wait_slots: usize,
 }
 
 impl<I: Instances> Relay<I> {
@@ -63,6 +80,7 @@ impl<I: Instances> Relay<I> {
         Ok(Self {
             instances,
             workspace,
+            wait_slots: MAX_WAITS,
             http: orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(45))
                 .build()?,
         })
@@ -176,9 +194,11 @@ impl<I: Instances> Relay<I> {
         }
     }
 
-    async fn relay_instance(&self, id: u64, publisher: &Publisher) {
+    async fn relay_instance<O: Outbox>(&self, id: u64, publisher: &O) {
         let mut state = State::default();
-        let mut session = None;
+        let mut session: Option<Observe> = None;
+        // The next session replaces one Conn refused for a wait.
+        let mut renewing = false;
         let mut delay = RETRY;
         loop {
             if let Some(current) = &session {
@@ -193,13 +213,18 @@ impl<I: Instances> Relay<I> {
                     delay = RETRY;
                 }
                 if matches!(error, http::EventError::Auth) {
+                    renewing = state.reauth.is_some();
                     session = None;
                 }
                 tracing::debug!(instance = id, %error, "reconnecting Conn events");
             } else {
                 match self.instances.session(id, Access::Observe).await {
                     Ok(issued) => {
-                        session = Some(issued);
+                        session = Some(Observe {
+                            session: issued,
+                            accepted: Arc::default(),
+                            renewed: std::mem::take(&mut renewing),
+                        });
                         continue;
                     }
                     Err(_) => tracing::debug!(instance = id, "Conn event session unavailable"),
@@ -210,52 +235,231 @@ impl<I: Instances> Relay<I> {
         }
     }
 
-    async fn stream(&self, session: &Session, sink: &mut Sink<'_, I>) -> (bool, http::EventError) {
-        let mut lines = match session.events(&self.http).await {
+    /// Follows one Instance's events until the stream ends. After a thread's run ends, it asks
+    /// Conn Server, with one held `conn_thread_wait` per thread, to answer once the agent's work
+    /// is settled, and relays that as [`Event::WorkSettled`]. The waits end with the stream.
+    async fn stream<O: Outbox>(
+        &self,
+        observe: &Observe,
+        sink: &mut Sink<'_, I, O>,
+    ) -> (bool, http::EventError) {
+        let mut lines = match observe.session.events(&self.http).await {
             Ok(lines) => lines,
             Err(error) => return (false, error),
         };
+        // The wait Conn refused the previous session for is asked again at once, on this one.
+        if let Some(end) = sink.state.reauth.take() {
+            sink.state.wanted.push(end);
+        }
+        let mut waits = Waits::default();
         let mut data = None;
         let mut snapshot = Some(Vec::new());
-        while let Some(Ok(line)) = lines.next().await {
-            if let Some(content) = line.strip_prefix("data:") {
-                // Conn emits one JSON data line per frame.
-                data = Some(content.trim_start().to_owned());
+        let end = loop {
+            // A settle held for its run's end event goes out now that the end has.
+            for (open, run) in std::mem::take(&mut sink.state.released) {
+                sink.publish_settle(&open, run).await;
             }
-            if !line.is_empty() {
-                continue;
-            }
-            let Some(frame) = data.take() else { continue };
-            let Ok(event) = serde_json::from_str::<WireEvent>(&frame) else {
-                continue;
-            };
-            if event.version != 1 {
-                continue;
-            }
-            match event.notification {
-                Notification::Synchronized { .. } => {
-                    if let Some(initial) = snapshot.take() {
-                        sink.reconcile(initial, event.occurred_at).await;
+            waits.open(&self.http, observe, sink.state, self.wait_slots);
+            tokio::select! {
+                line = lines.next() => {
+                    let Some(Ok(line)) = line else {
+                        break http::EventError::Disconnected;
+                    };
+                    if let Some(content) = line.strip_prefix("data:") {
+                        // Conn emits one JSON data line per frame.
+                        data = Some(content.trim_start().to_owned());
                     }
-                }
-                Notification::Thread(thread) => {
-                    let Some(observation) =
-                        thread.observation(sink.id, event.event_id, event.occurred_at)
-                    else {
+                    if !line.is_empty() {
+                        continue;
+                    }
+                    let Some(frame) = data.take() else { continue };
+                    let Ok(event) = serde_json::from_str::<WireEvent>(&frame) else {
                         continue;
                     };
-                    if let Some(snapshot) = &mut snapshot {
-                        if snapshot.len() == MAX_SNAPSHOT_EVENTS {
-                            break;
+                    if event.version != 1 {
+                        continue;
+                    }
+                    match event.notification {
+                        Notification::Synchronized { .. } => {
+                            if let Some(initial) = snapshot.take() {
+                                sink.reconcile(initial, event.occurred_at).await;
+                            }
                         }
-                        snapshot.push(observation);
-                    } else {
-                        sink.emit(observation).await;
+                        // An interrupted run is not relayed, but it ended: a settle held for it
+                        // goes out.
+                        Notification::Thread(WireThread {
+                            thread_id,
+                            event: WireKind::TurnInterrupted { run_id },
+                            ..
+                        }) => sink.state.end_seen(&thread_id, &run_id),
+                        Notification::Thread(thread) => {
+                            let Some(observation) =
+                                thread.observation(sink.id, event.event_id, event.occurred_at)
+                            else {
+                                continue;
+                            };
+                            if let Some(snapshot) = &mut snapshot {
+                                if snapshot.len() == MAX_SNAPSHOT_EVENTS {
+                                    break http::EventError::Disconnected;
+                                }
+                                snapshot.push(observation);
+                            } else {
+                                sink.emit(observation).await;
+                            }
+                        }
+                    }
+                }
+                Some(done) = waits.tasks.join_next(), if !waits.tasks.is_empty() => {
+                    let Ok((thread, outcome)) = done else { continue };
+                    let Some(open) = waits.open.remove(&thread) else { continue };
+                    match outcome {
+                        Ok(run) => sink.settled(open, run).await,
+                        Err(WaitEnd::Refused(message)) => sink.refused(&open, message).await,
+                        // Conn refused a session it had just issued, before accepting any
+                        // wait on it: a refusal for good.
+                        Err(WaitEnd::Auth)
+                            if observe.renewed && !observe.accepted.load(Ordering::SeqCst) =>
+                        {
+                            let message = "Conn Server refused to report when the agent's work settles: it refused the node's read-only session for conn_thread_wait (HTTP 401 or 403), also a session issued for it just now.";
+                            sink.refused(&open, message.into()).await;
+                        }
+                        // An expired session: renew it, as often as it expires, and ask again.
+                        Err(WaitEnd::Auth) => {
+                            sink.state.reauth = Some(open.end);
+                            break http::EventError::Auth;
+                        }
+                        // Re-establish the waits with the stream.
+                        Err(WaitEnd::Dropped | WaitEnd::Evicted) => {
+                            break http::EventError::Disconnected;
+                        }
                     }
                 }
             }
+        };
+        (snapshot.is_none(), end)
+    }
+}
+
+/// The read-only session a stream and its settle waits use.
+struct Observe {
+    session: Session,
+    /// Conn accepted a wait on this session.
+    accepted: Arc<AtomicBool>,
+    /// Issued because Conn refused the previous session for a wait.
+    renewed: bool,
+}
+
+/// The settle waits of one stream connection: at most one per thread.
+#[derive(Default)]
+struct Waits {
+    tasks: JoinSet<(String, Result<String, WaitEnd>)>,
+    /// The thread's wait: the end event that opened it, and the newest end event seen since.
+    open: HashMap<String, Open>,
+}
+
+#[derive(Clone)]
+struct Open {
+    end: Observation,
+    /// The newest end event of the thread since the wait opened, and its run.
+    latest: String,
+    latest_run: String,
+}
+
+/// The run an end event names.
+fn ended_run(end: &Observation) -> &str {
+    match &end.event {
+        Event::TurnFinished { run_id } | Event::TurnFailed { run_id, .. } => run_id,
+        _ => "",
+    }
+}
+
+impl Waits {
+    /// Opens a wait for each thread whose run ended, unless one is open, or its work already
+    /// settled after that same end event (a replay after a reconnect). Past `slots` open
+    /// waits, an end waits in `state.wanted` until a wait ends: never dropped.
+    fn open(&mut self, http: &reqwest::Client, observe: &Observe, state: &mut State, slots: usize) {
+        let mut queued: Vec<Observation> = Vec::new();
+        for end in std::mem::take(&mut state.wanted) {
+            if let Some(open) = self.open.get_mut(&end.thread_id) {
+                open.latest_run = ended_run(&end).to_owned();
+                open.latest = end.event_id;
+                continue;
+            }
+            if state.answered.get(&end.thread_id) == Some(&end.event_id) {
+                continue;
+            }
+            if self.open.len() >= slots {
+                queued.retain(|other| other.thread_id != end.thread_id);
+                queued.push(end);
+                continue;
+            }
+            let (http, session, thread, accepted) = (
+                http.clone(),
+                observe.session.clone(),
+                end.thread_id.clone(),
+                observe.accepted.clone(),
+            );
+            self.tasks.spawn(async move {
+                let outcome = wait_settled(&http, &session, &thread, &accepted).await;
+                (thread, outcome)
+            });
+            self.open.insert(
+                end.thread_id.clone(),
+                Open {
+                    latest: end.event_id.clone(),
+                    latest_run: ended_run(&end).to_owned(),
+                    end,
+                },
+            );
         }
-        (snapshot.is_none(), http::EventError::Disconnected)
+        state.wanted = queued;
+    }
+}
+
+/// Holds `conn_thread_wait` open on `thread` until Conn answers that its work is settled,
+/// asking again each time a wait reaches Conn's limit, and on a new MCP session when Conn
+/// evicted the old one. The result run, or how it ended. Dropping it closes its MCP session.
+async fn wait_settled(
+    http: &reqwest::Client,
+    session: &Session,
+    thread: &str,
+    accepted: &AtomicBool,
+) -> Result<String, WaitEnd> {
+    let mut mcp = session.wait_session(http).await?;
+    // No wait answered on this MCP session yet.
+    let mut fresh = true;
+    loop {
+        match mcp.wait_settled(http, thread).await {
+            Ok(Some(run)) => {
+                accepted.store(true, Ordering::SeqCst);
+                return Ok(run);
+            }
+            Ok(None) => {
+                accepted.store(true, Ordering::SeqCst);
+                fresh = false;
+            }
+            Err(WaitEnd::Evicted) if !fresh => {
+                mcp = session.wait_session(http).await?;
+                fresh = true;
+            }
+            Err(WaitEnd::Evicted) => {
+                return Err(WaitEnd::Refused(
+                    "Conn Server refused to report when the agent's work settles: it answered HTTP 404 on an MCP session it had just opened.".into(),
+                ));
+            }
+            Err(end) => return Err(end),
+        }
+    }
+}
+
+/// Where a relay stores its observations: the Gateway's JetStream subject.
+trait Outbox: Sync {
+    fn publish(&self, observation: &Observation) -> impl Future<Output = ()> + Send;
+}
+
+impl Outbox for Publisher {
+    async fn publish(&self, observation: &Observation) {
+        self.store(observation).await;
     }
 }
 
@@ -267,7 +471,7 @@ struct Publisher {
 }
 
 impl Publisher {
-    async fn publish(&self, observation: &Observation) {
+    async fn store(&self, observation: &Observation) {
         let payload = serde_json::to_vec(observation).expect("Conn observations serialize to JSON");
         let message_id = format!(
             "{}:{}:{}",
@@ -309,16 +513,181 @@ struct State {
     pending: HashMap<String, Observation>,
     ids: HashSet<String>,
     order: VecDeque<String>,
+    /// End events of followed, non-delegated threads that want a settle wait.
+    wanted: Vec<Observation>,
+    /// Per thread, the newest end event its work settled after, or was refused after.
+    answered: HashMap<String, String>,
+    /// The end whose wait Conn refused the session for: asked again on the next session.
+    reauth: Option<Observation>,
+    /// Per thread, the runs whose end event the relay has seen, newest last.
+    ends: HashMap<String, Vec<String>>,
+    /// Per thread, a settle Conn answered before the relay saw its result run end.
+    held: HashMap<String, (Open, String)>,
+    /// Held settles whose run's end the relay has now seen and relayed: to publish next.
+    released: Vec<(Open, String)>,
 }
 
-struct Sink<'a, I> {
+impl State {
+    /// Whether the relay has seen `run`'s end on `thread`, or the end of a later run of the
+    /// thread (Conn's `run:<thread>:<n>`), so `run` has ended too.
+    fn ended(&self, thread: &str, run: &str) -> bool {
+        let prefix = format!("run:{thread}:");
+        let ordinal = |run: &str| {
+            run.strip_prefix(&prefix)
+                .and_then(|n| n.parse::<u64>().ok())
+        };
+        self.ends.get(thread).is_some_and(|ends| {
+            ends.iter()
+                .any(|end| end == run || ordinal(end).zip(ordinal(run)).is_some_and(|(e, r)| e > r))
+        })
+    }
+
+    /// `run` ended on `thread`: a settle held for it is released.
+    fn end_seen(&mut self, thread: &str, run: &str) {
+        if self.ends.len() >= ANSWERED && !self.ends.contains_key(thread) {
+            self.ends.clear();
+        }
+        let ends = self.ends.entry(thread.to_owned()).or_default();
+        if !ends.iter().any(|end| end == run) {
+            if ends.len() == SETTLED_RECEIPTS {
+                ends.remove(0);
+            }
+            ends.push(run.to_owned());
+        }
+        if self
+            .held
+            .get(thread)
+            .is_some_and(|(_, held)| self.ended(thread, held))
+            && let Some(held) = self.held.remove(thread)
+        {
+            self.released.push(held);
+        }
+    }
+}
+
+/// The receipt files to read for a settle of `thread`: Conn's runs of this thread
+/// (`run:<thread>:<ordinal>`) newest first, then the others; at most [`SETTLED_RECEIPTS`].
+fn receipt_order(thread: &str, mut runs: Vec<String>) -> Vec<String> {
+    let prefix = format!("run:{thread}:");
+    let ordinal = |run: &str| {
+        run.strip_prefix(&prefix)
+            .and_then(|n| n.parse::<u64>().ok())
+    };
+    runs.sort_by(|a, b| match (ordinal(a), ordinal(b)) {
+        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.cmp(a),
+    });
+    runs.dedup();
+    runs.truncate(SETTLED_RECEIPTS);
+    runs
+}
+
+struct Sink<'a, I, O> {
     id: u64,
     instances: &'a I,
-    publisher: &'a Publisher,
+    publisher: &'a O,
     state: &'a mut State,
 }
 
-impl<I: Instances> Sink<'_, I> {
+impl<I: Instances, O: Outbox> Sink<'_, I, O> {
+    fn answer(&mut self, open: &Open) {
+        if self.state.answered.len() >= ANSWERED {
+            self.state.answered.clear();
+        }
+        self.state
+            .answered
+            .insert(open.end.thread_id.clone(), open.latest.clone());
+    }
+
+    /// The thread's work is settled with `run` as Conn's result: relay it once, after `run`'s
+    /// end event, with the receipt files on disk then. Its event ID names the result run, so a
+    /// replayed or repeated wait relays nothing new.
+    async fn settled(&mut self, open: Open, run: String) {
+        self.answer(&open);
+        if self
+            .state
+            .ids
+            .contains(&format!("{}:work_settled:{run}", open.end.thread_id))
+        {
+            return;
+        }
+        // Conn can answer before the relay reads `run`'s end from the stream: the end goes
+        // out first, so the Tasks extension sees the turn end before its settle.
+        if !self.state.ended(&open.end.thread_id, &run) {
+            self.state
+                .held
+                .insert(open.end.thread_id.clone(), (open, run));
+            return;
+        }
+        self.publish_settle(&open, run).await;
+    }
+
+    /// Relays the settle with the receipt files on disk now. A listing that fails is tried
+    /// once more; failing again, it is reported on the task as a refusal, with its error.
+    async fn publish_settle(&mut self, open: &Open, run: String) {
+        let event_id = format!("{}:work_settled:{run}", open.end.thread_id);
+        if self.state.ids.contains(&event_id) {
+            return;
+        }
+        let names = match self.instances.receipt_names(self.id).await {
+            Ok(names) => names,
+            Err(_) => match self.instances.receipt_names(self.id).await {
+                Ok(names) => names,
+                Err(error) => {
+                    let message = format!(
+                        "Orbit could not read the agent's receipts in the task Instance: {error}"
+                    );
+                    self.refused(open, message).await;
+                    return;
+                }
+            },
+        };
+        let mut receipts = Vec::new();
+        let mut bytes = 0;
+        for name in receipt_order(&open.end.thread_id, names) {
+            let receipt = self.instances.receipt(self.id, &name).await;
+            if let ReceiptFile::Present(text) = &receipt {
+                bytes += text.len();
+                if bytes > SETTLED_BYTES {
+                    break;
+                }
+            }
+            receipts.push(RunReceipt {
+                run_id: name,
+                receipt,
+            });
+        }
+        self.emit(Observation {
+            event_id,
+            occurred_at: Utc::now(),
+            initial: false,
+            event: Event::WorkSettled {
+                run_id: run,
+                receipts,
+            },
+            ..open.end.clone()
+        })
+        .await;
+    }
+
+    /// Conn refused the wait for good: the task must show it.
+    async fn refused(&mut self, open: &Open, message: String) {
+        self.answer(open);
+        self.emit(Observation {
+            event_id: format!("{}:wait_refused:{}", open.end.thread_id, open.latest),
+            occurred_at: Utc::now(),
+            initial: false,
+            event: Event::WaitRefused {
+                run_id: open.latest_run.clone(),
+                message,
+            },
+            ..open.end.clone()
+        })
+        .await;
+    }
+
     async fn reconcile(&mut self, snapshot: Vec<Observation>, at: DateTime<Utc>) {
         let still_waiting: HashSet<_> = snapshot
             .iter()
@@ -348,18 +717,31 @@ impl<I: Instances> Sink<'_, I> {
         }
     }
 
-    async fn emit(&mut self, mut observation: Observation) {
+    async fn emit(&mut self, observation: Observation) {
+        // A replayed end event opens a wait again if its thread has none and its work did not
+        // settle after it; the event itself is relayed once.
+        if matches!(
+            observation.event,
+            Event::TurnFinished { .. } | Event::TurnFailed { .. }
+        ) && !observation.delegated
+        {
+            self.state.wanted.push(observation.clone());
+        }
         if self.state.ids.contains(&observation.event_id) {
+            if let Event::TurnFinished { run_id } | Event::TurnFailed { run_id, .. } =
+                &observation.event
+            {
+                self.state.end_seen(&observation.thread_id, run_id);
+            }
             return;
         }
-        if let Event::TurnFinished { run_id, receipt } = &mut observation.event {
-            *receipt = if file_id(run_id) {
-                self.instances.receipt(self.id, run_id).await
-            } else {
-                ReceiptFile::Invalid
-            };
-        }
         self.publisher.publish(&observation).await;
+        // Only after the end event is relayed may a settle held for its run follow.
+        if let Event::TurnFinished { run_id } | Event::TurnFailed { run_id, .. } =
+            &observation.event
+        {
+            self.state.end_seen(&observation.thread_id, run_id);
+        }
         let id = observation.event_id.clone();
         if pending(&observation.event).is_some() {
             self.state
@@ -452,6 +834,10 @@ enum WireKind {
         error_class: Option<String>,
         error_code: Option<String>,
     },
+    /// Not relayed; the relay only notes that the run ended.
+    TurnInterrupted {
+        run_id: String,
+    },
     WaitingForInput {
         kind: WaitKind,
         run_id: Option<String>,
@@ -486,10 +872,7 @@ impl WireThread {
             return None;
         }
         let event = match self.event {
-            WireKind::TurnFinished { run_id } => Event::TurnFinished {
-                run_id,
-                receipt: ReceiptFile::Missing,
-            },
+            WireKind::TurnFinished { run_id } => Event::TurnFinished { run_id },
             WireKind::TurnFailed {
                 run_id,
                 error_class,
@@ -510,6 +893,8 @@ impl WireThread {
                 request_id,
             } => Event::Approval { run_id, request_id },
             WireKind::InputResolved { request_id } => Event::Cleared { request_id },
+            // Noted by the stream, never relayed.
+            WireKind::TurnInterrupted { .. } => return None,
         };
         let request_id = match &event {
             Event::Input { request_id, .. }
@@ -541,6 +926,752 @@ fn wire_id(id: &str) -> bool {
 mod tests {
     use super::*;
 
+    mod fake_conn {
+        //! A Conn Server stand-in: an event stream the test writes, and `/mcp` whose
+        //! `conn_thread_wait` calls the test answers one by one.
+
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{
+            Json, Router,
+            body::Body,
+            extract::State as Shared,
+            http::{HeaderMap, StatusCode},
+            response::{IntoResponse as _, Response},
+            routing::get,
+        };
+        use serde_json::{Value, json};
+        use tokio::sync::{mpsc, oneshot};
+
+        use super::*;
+
+        /// One held `conn_thread_wait`: its arguments and the answer the test gives.
+        pub struct Wait {
+            pub arguments: Value,
+            pub reply: oneshot::Sender<(StatusCode, Value)>,
+        }
+
+        /// MCP sessions Conn opened and closed.
+        #[derive(Default)]
+        pub struct Calls {
+            pub opened: AtomicUsize,
+            pub closed: AtomicUsize,
+        }
+
+        #[derive(Clone)]
+        struct Fake {
+            streams: mpsc::UnboundedSender<mpsc::UnboundedSender<String>>,
+            waits: mpsc::UnboundedSender<Wait>,
+            calls: Arc<Calls>,
+        }
+
+        pub struct Conn {
+            pub origin: String,
+            pub streams: mpsc::UnboundedReceiver<mpsc::UnboundedSender<String>>,
+            pub waits: mpsc::UnboundedReceiver<Wait>,
+            pub calls: Arc<Calls>,
+        }
+
+        pub async fn start() -> Conn {
+            let (streams, stream_rx) = mpsc::unbounded_channel();
+            let (waits, wait_rx) = mpsc::unbounded_channel();
+            let calls = Arc::new(Calls::default());
+            let router = Router::new()
+                .route("/api/orbit/events", get(events))
+                .route("/mcp", axum::routing::post(mcp).delete(close))
+                .with_state(Fake {
+                    streams,
+                    waits,
+                    calls: calls.clone(),
+                });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            Conn {
+                origin,
+                streams: stream_rx,
+                waits: wait_rx,
+                calls,
+            }
+        }
+
+        async fn events(Shared(fake): Shared<Fake>) -> Response {
+            let (frames, rx) = mpsc::unbounded_channel::<String>();
+            fake.streams.send(frames).unwrap();
+            let body = futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv()
+                    .await
+                    .map(|frame| (Ok::<_, std::io::Error>(frame), rx))
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(body))
+                .unwrap()
+        }
+
+        async fn close(Shared(fake): Shared<Fake>, headers: HeaderMap) -> StatusCode {
+            assert_eq!(headers["mcp-session-id"], "wait-mcp");
+            fake.calls.closed.fetch_add(1, Ordering::SeqCst);
+            StatusCode::NO_CONTENT
+        }
+
+        async fn mcp(
+            Shared(fake): Shared<Fake>,
+            headers: HeaderMap,
+            Json(request): Json<Value>,
+        ) -> Response {
+            assert!(
+                headers["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("Bearer observe-")
+            );
+            match request["method"].as_str() {
+                Some("initialize") => {
+                    fake.calls.opened.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .header("mcp-session-id", "wait-mcp")
+                        .body(Body::empty())
+                        .unwrap()
+                }
+                Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                _ => {
+                    assert_eq!(headers["mcp-session-id"], "wait-mcp");
+                    assert_eq!(request["params"]["name"], "conn_thread_wait");
+                    let (reply, answer) = oneshot::channel();
+                    fake.waits
+                        .send(Wait {
+                            arguments: request["params"]["arguments"].clone(),
+                            reply,
+                        })
+                        .unwrap();
+                    let Ok((status, body)) = answer.await else {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    };
+                    if status != StatusCode::OK {
+                        return status.into_response();
+                    }
+                    // As Conn answers: an SSE frame, after a notification.
+                    let note =
+                        json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+                    let reply = json!({"jsonrpc": "2.0", "id": 1, "result": body});
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(format!(
+                            "event: message\ndata: {note}\n\nevent: message\ndata: {reply}\n\n"
+                        )))
+                        .unwrap()
+                }
+            }
+        }
+
+        /// The guest: sessions numbered by issue, the receipt files on its disk, and the
+        /// receipts read.
+        #[derive(Default)]
+        pub struct Guest {
+            pub origin: String,
+            pub sessions: Mutex<u32>,
+            pub disk: Arc<Mutex<Vec<String>>>,
+            pub receipts: Arc<Mutex<Vec<String>>>,
+            /// Listings to fail before one succeeds.
+            pub list_failures: Mutex<usize>,
+        }
+
+        impl Instances for Guest {
+            async fn session(&self, _: u64, access: Access) -> Result<Session, String> {
+                assert!(matches!(access, Access::Observe));
+                let mut n = self.sessions.lock().unwrap();
+                *n += 1;
+                Ok(Session::new(
+                    self.origin.clone(),
+                    zeroize::Zeroizing::new(format!("observe-{n}")),
+                ))
+            }
+
+            async fn receipt(&self, _: u64, run: &str) -> ReceiptFile {
+                self.receipts.lock().unwrap().push(run.to_owned());
+                if self.disk.lock().unwrap().iter().any(|file| file == run) {
+                    ReceiptFile::Present(format!("receipt of {run}"))
+                } else {
+                    ReceiptFile::Missing
+                }
+            }
+
+            async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
+                {
+                    let mut failures = self.list_failures.lock().unwrap();
+                    if *failures > 0 {
+                        *failures -= 1;
+                        return Err("ls: cannot open directory: Permission denied".into());
+                    }
+                }
+                Ok(self.disk.lock().unwrap().clone())
+            }
+        }
+
+        /// Collects the relay's observations.
+        pub struct Collect(pub mpsc::UnboundedSender<Observation>);
+
+        impl Outbox for Collect {
+            async fn publish(&self, observation: &Observation) {
+                let _ = self.0.send(observation.clone());
+            }
+        }
+
+        pub fn frame(
+            stream: &mpsc::UnboundedSender<String>,
+            id: &str,
+            kind: &str,
+            thread: &str,
+            extra: Value,
+        ) {
+            let mut event = json!({"version": 1, "eventId": id, "type": kind,
+                "occurredAt": "2026-12-16T10:00:00Z"});
+            if kind != "synchronized" {
+                event["threadId"] = json!(thread);
+                event["projectId"] = json!("p");
+                event["initial"] = json!(false);
+                event["delegated"] = json!(thread.starts_with("delegated"));
+            }
+            event
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            stream
+                .send(format!("id: {id}\nevent: {kind}\ndata: {event}\n\n"))
+                .unwrap();
+        }
+
+        /// `turn_finished` of `run` on `thread`.
+        pub fn ended(stream: &mpsc::UnboundedSender<String>, thread: &str, run: &str) {
+            frame(
+                stream,
+                &format!("{thread}:turn_finished:{run}"),
+                "turn_finished",
+                thread,
+                json!({"runId": run}),
+            );
+        }
+
+        pub fn synchronized(stream: &mpsc::UnboundedSender<String>) {
+            frame(stream, "sync", "synchronized", "", json!({}));
+        }
+
+        pub fn settled(run: &str) -> (StatusCode, Value) {
+            (
+                StatusCode::OK,
+                json!({"isError": false, "structuredContent": {
+                "threadId": "t", "timedOut": false, "status": "completed", "newField": 1,
+                "resultRun": {"runId": run, "status": "completed"}}}),
+            )
+        }
+
+        pub fn timed_out() -> (StatusCode, Value) {
+            (
+                StatusCode::OK,
+                json!({"isError": false, "structuredContent": {
+                "threadId": "t", "timedOut": true, "status": "completed"}}),
+            )
+        }
+
+        pub fn status(code: StatusCode) -> (StatusCode, Value) {
+            (code, json!({}))
+        }
+    }
+
+    use axum::http::StatusCode;
+    use fake_conn::{Collect, Guest, ended, frame, settled, status, synchronized, timed_out};
+    use serde_json::json;
+
+    const STEP: Duration = Duration::from_secs(10);
+
+    async fn next<T>(rx: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
+        tokio::time::timeout(STEP, rx.recv())
+            .await
+            .expect("in time")
+            .expect("open")
+    }
+
+    /// Waits until `count` holds `value`.
+    async fn reaches(count: &std::sync::atomic::AtomicUsize, value: usize) {
+        tokio::time::timeout(STEP, async {
+            while count.load(Ordering::SeqCst) < value {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("in time");
+        assert_eq!(count.load(Ordering::SeqCst), value);
+    }
+
+    type Disk = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A running relay, its observations, its receipt reads and the relay itself.
+    type Running = (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::UnboundedReceiver<Observation>,
+        Disk,
+        Arc<Relay<Guest>>,
+    );
+
+    fn disk(files: &[&str]) -> Disk {
+        Arc::new(std::sync::Mutex::new(
+            files.iter().map(|file| (*file).to_owned()).collect(),
+        ))
+    }
+
+    /// A relay for Instance 7 of a fake Conn Server whose guest has the receipt files `disk`,
+    /// with `slots` settle waits at most.
+    fn relay(conn: &fake_conn::Conn, disk: Disk, slots: usize) -> Running {
+        let guest = Guest {
+            origin: conn.origin.clone(),
+            disk,
+            ..Guest::default()
+        };
+        let receipts = guest.receipts.clone();
+        let mut relay = Relay::new(guest, "/srv/workspace").unwrap();
+        relay.wait_slots = slots;
+        let relay = Arc::new(relay);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let running = relay.clone();
+        let task = tokio::spawn(async move { running.relay_instance(7, &Collect(tx)).await });
+        (task, rx, receipts, relay)
+    }
+
+    fn finished_run(observation: &Observation) -> &str {
+        match &observation.event {
+            Event::TurnFinished { run_id } => run_id,
+            other => panic!("expected turn_finished, got {other:?}"),
+        }
+    }
+
+    fn settled_run(observation: &Observation) -> (&str, Vec<(&str, &ReceiptFile)>) {
+        match &observation.event {
+            Event::WorkSettled { run_id, receipts } => (
+                run_id,
+                receipts
+                    .iter()
+                    .map(|r| (r.run_id.as_str(), &r.receipt))
+                    .collect(),
+            ),
+            other => panic!("expected a settle, got {other:?}"),
+        }
+    }
+
+    /// After `turn_finished`, one held wait; nothing settles or reads a receipt while it is
+    /// held, a second `turn_finished` opens no second wait, a timed-out wait is asked again,
+    /// and the settled answer relays exactly one settle with the receipts on disk then. A
+    /// reconnect that replays the end event relays no second settle, and the abandoned wait
+    /// closes its MCP session.
+    #[tokio::test]
+    async fn a_held_wait_relays_one_settle_after_the_work_settles() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, reads, _relay) = relay(&conn, disk(&["r1", "r2"]), MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        ended(&stream, "t1", "r1");
+        assert_eq!(finished_run(&next(&mut seen).await), "r1");
+        let wait = next(&mut conn.waits).await;
+        assert_eq!(
+            wait.arguments,
+            json!({"threadId": "t1", "untilDelegatedWorkSettled": true, "timeoutMs": 3_600_000})
+        );
+
+        // The wake's run ends while the wait is held: relayed, no second wait. A delegated
+        // child's end opens none; another thread's end opens its own.
+        ended(&stream, "t1", "r2");
+        ended(&stream, "delegated-1", "c1");
+        ended(&stream, "t2", "x1");
+        for run in ["r2", "c1", "x1"] {
+            assert_eq!(finished_run(&next(&mut seen).await), run);
+        }
+        let other = next(&mut conn.waits).await;
+        assert_eq!(other.arguments["threadId"], "t2");
+        assert!(
+            reads.lock().unwrap().is_empty(),
+            "no receipt while the work goes on"
+        );
+
+        // Conn's limit: asked again on the same MCP session, nothing relayed.
+        wait.reply.send(timed_out()).unwrap();
+        let again = next(&mut conn.waits).await;
+        assert_eq!(again.arguments["threadId"], "t1");
+        assert!(seen.try_recv().is_err());
+
+        again.reply.send(settled("r2")).unwrap();
+        let settle = next(&mut seen).await;
+        assert_eq!(settle.event_id, "t1:work_settled:r2");
+        assert_eq!(settle.thread_id, "t1");
+        let present = |run: &str| ReceiptFile::Present(format!("receipt of {run}"));
+        let (r2, r1) = (present("r2"), present("r1"));
+        assert_eq!(settled_run(&settle), ("r2", vec![("r2", &r2), ("r1", &r1)]));
+        assert_eq!(*reads.lock().unwrap(), ["r2", "r1"]);
+
+        // The stream drops, abandoning t2's held wait: its MCP session is closed. The replay
+        // of t1's end opens no wait and relays nothing again.
+        // t1's finished wait closed its MCP session.
+        reaches(&conn.calls.closed, 1).await;
+        drop(stream);
+        let stream = next(&mut conn.streams).await;
+        reaches(&conn.calls.closed, 2).await;
+        drop(other);
+        ended(&stream, "t1", "r2");
+        synchronized(&stream);
+        ended(&stream, "t3", "z1");
+        let fresh = next(&mut conn.waits).await;
+        assert_eq!(fresh.arguments["threadId"], "t3");
+        assert_eq!(finished_run(&next(&mut seen).await), "z1");
+        assert!(seen.try_recv().is_err(), "no second settle for r2");
+        assert!(conn.waits.try_recv().is_err(), "no wait for t1");
+        task.abort();
+    }
+
+    /// Conn refuses the wait for good: the thread gets a refusal for that end. A dropped wait
+    /// is opened again with the stream. A session refused right after it was issued for the
+    /// refused wait is a refusal.
+    #[tokio::test]
+    async fn a_refused_wait_is_relayed_and_a_dropped_one_is_asked_again() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _, relay) = relay(&conn, disk(&[]), MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        ended(&stream, "t1", "r1");
+        next(&mut seen).await;
+        next(&mut conn.waits)
+            .await
+            .reply
+            .send((
+                StatusCode::OK,
+                json!({"isError": true, "content": [{"type": "text", "text": "Unknown tool:\nconn_thread_wait"}]}),
+            ))
+            .unwrap();
+        let refused = next(&mut seen).await;
+        assert_eq!(refused.thread_id, "t1");
+        assert_eq!(refused.event_id, "t1:wait_refused:t1:turn_finished:r1");
+        assert_eq!(
+            refused.event,
+            Event::WaitRefused {
+                run_id: "r1".into(),
+                message: "Conn Server refused to report when the agent's work settles: Unknown tool: conn_thread_wait".into()
+            }
+        );
+
+        // A dropped wait: the stream reconnects and the replay opens the wait again.
+        ended(&stream, "t2", "x1");
+        next(&mut seen).await;
+        next(&mut conn.waits)
+            .await
+            .reply
+            .send(status(StatusCode::BAD_GATEWAY))
+            .unwrap();
+        let stream = next(&mut conn.streams).await;
+        assert_eq!(
+            *relay.instances.sessions.lock().unwrap(),
+            1,
+            "the same session"
+        );
+        ended(&stream, "t2", "x1");
+        synchronized(&stream);
+        let again = next(&mut conn.waits).await;
+        assert_eq!(again.arguments["threadId"], "t2");
+
+        // Conn refuses the session: a new one, and the wait at once on it. Refused again
+        // before any wait is answered on it: a refusal, for that end.
+        again.reply.send(status(StatusCode::UNAUTHORIZED)).unwrap();
+        let stream = next(&mut conn.streams).await;
+        assert_eq!(
+            *relay.instances.sessions.lock().unwrap(),
+            2,
+            "a new session"
+        );
+        let fresh = next(&mut conn.waits).await;
+        assert_eq!(fresh.arguments["threadId"], "t2");
+        fresh.reply.send(status(StatusCode::FORBIDDEN)).unwrap();
+        let refused = next(&mut seen).await;
+        assert!(
+            matches!(&refused.event, Event::WaitRefused { run_id, message }
+                if run_id == "x1" && message.contains("HTTP 401 or 403")),
+            "{refused:?}"
+        );
+        assert_eq!(refused.thread_id, "t2");
+        drop(stream);
+        task.abort();
+    }
+
+    /// An expired session is renewed every time it expires, also after a reconnect for another
+    /// reason on the renewed session: the turn end after it settles, never a refusal.
+    #[tokio::test]
+    async fn an_expired_session_is_renewed_each_time_it_expires() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _, relay) = relay(&conn, disk(&[]), MAX_WAITS);
+        let sessions = || *relay.instances.sessions.lock().unwrap();
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        ended(&stream, "t1", "r1");
+        next(&mut seen).await;
+        // (1) The token expired: a new session, and the refused wait is asked again on it.
+        next(&mut conn.waits)
+            .await
+            .reply
+            .send(status(StatusCode::UNAUTHORIZED))
+            .unwrap();
+        let stream = next(&mut conn.streams).await;
+        assert_eq!(sessions(), 2);
+        synchronized(&stream);
+        let renewed = next(&mut conn.waits).await;
+        assert_eq!(renewed.arguments["threadId"], "t1");
+        renewed.reply.send(settled("r1")).unwrap();
+        assert_eq!(settled_run(&next(&mut seen).await).0, "r1");
+
+        // (2) A reconnect for another reason keeps the session.
+        ended(&stream, "t2", "x1");
+        next(&mut seen).await;
+        next(&mut conn.waits)
+            .await
+            .reply
+            .send(status(StatusCode::BAD_GATEWAY))
+            .unwrap();
+        let stream = next(&mut conn.streams).await;
+        assert_eq!(sessions(), 2, "the same session");
+        synchronized(&stream);
+
+        // (3) That session expires too; the next turn end is refused once, then settles.
+        ended(&stream, "t3", "z1");
+        next(&mut seen).await;
+        let expired = next(&mut conn.waits).await;
+        assert_eq!(expired.arguments["threadId"], "t3");
+        expired
+            .reply
+            .send(status(StatusCode::UNAUTHORIZED))
+            .unwrap();
+        let stream = next(&mut conn.streams).await;
+        assert_eq!(sessions(), 3, "renewed again");
+        synchronized(&stream);
+        let asked = next(&mut conn.waits).await;
+        assert_eq!(asked.arguments["threadId"], "t3");
+        asked.reply.send(settled("z1")).unwrap();
+        let settle = next(&mut seen).await;
+        assert_eq!(settle.thread_id, "t3");
+        assert_eq!(settled_run(&settle).0, "z1");
+
+        drop(stream);
+        task.abort();
+    }
+
+    /// The relay restarts while the accepted run's wake runs: Conn's replay shows only the
+    /// wake, but the settle still carries the accepted run's receipt, read from disk.
+    #[tokio::test]
+    async fn a_relay_restart_keeps_the_accepted_runs_receipt() {
+        let mut conn = fake_conn::start().await;
+        let files = disk(&["run:t1:1"]);
+        let (first, mut seen, _, _relay) = relay(&conn, files.clone(), MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        ended(&stream, "t1", "run:t1:1");
+        assert_eq!(finished_run(&next(&mut seen).await), "run:t1:1");
+        let held = next(&mut conn.waits).await;
+        first.abort();
+        drop((held, stream));
+
+        let (second, mut seen, _, _relay) = relay(&conn, files, MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        // The replay: the wake runs, so no end event of the accepted run.
+        frame(
+            &stream,
+            "t1:turn_started:run:t1:2",
+            "turn_started",
+            "t1",
+            json!({"runId": "run:t1:2"}),
+        );
+        synchronized(&stream);
+        ended(&stream, "t1", "run:t1:2");
+        assert_eq!(finished_run(&next(&mut seen).await), "run:t1:2");
+        next(&mut conn.waits)
+            .await
+            .reply
+            .send(settled("run:t1:2"))
+            .unwrap();
+        let settle = next(&mut seen).await;
+        let receipt = ReceiptFile::Present("receipt of run:t1:1".into());
+        assert_eq!(
+            settled_run(&settle),
+            ("run:t1:2", vec![("run:t1:1", &receipt)])
+        );
+        second.abort();
+    }
+
+    /// Conn evicted the MCP session (HTTP 404) after a wait it answered: a new MCP session
+    /// asks again. A 404 on a session just opened is a refusal.
+    #[tokio::test]
+    async fn an_evicted_mcp_session_is_opened_again() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _, _relay) = relay(&conn, disk(&[]), MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        ended(&stream, "t1", "r1");
+        next(&mut seen).await;
+        next(&mut conn.waits).await.reply.send(timed_out()).unwrap();
+        assert_eq!(conn.calls.opened.load(Ordering::SeqCst), 1);
+        next(&mut conn.waits)
+            .await
+            .reply
+            .send(status(StatusCode::NOT_FOUND))
+            .unwrap();
+        let again = next(&mut conn.waits).await;
+        assert_eq!(
+            conn.calls.opened.load(Ordering::SeqCst),
+            2,
+            "a new MCP session"
+        );
+        again.reply.send(settled("r1")).unwrap();
+        assert_eq!(settled_run(&next(&mut seen).await).0, "r1");
+
+        ended(&stream, "t2", "x1");
+        next(&mut seen).await;
+        next(&mut conn.waits)
+            .await
+            .reply
+            .send(status(StatusCode::NOT_FOUND))
+            .unwrap();
+        let refused = next(&mut seen).await;
+        assert!(
+            matches!(&refused.event, Event::WaitRefused { run_id, message }
+                if run_id == "x1" && message.contains("HTTP 404")),
+            "{refused:?}"
+        );
+        task.abort();
+    }
+
+    /// With every wait slot taken, a turn end waits for a free slot: never dropped.
+    #[tokio::test]
+    async fn a_turn_end_past_the_wait_limit_waits_for_a_slot() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _, _relay) = relay(&conn, disk(&[]), 1);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        ended(&stream, "t1", "r1");
+        ended(&stream, "t2", "x1");
+        next(&mut seen).await;
+        next(&mut seen).await;
+        let first = next(&mut conn.waits).await;
+        assert_eq!(first.arguments["threadId"], "t1");
+        assert!(conn.waits.try_recv().is_err(), "no slot for t2 yet");
+        first.reply.send(settled("r1")).unwrap();
+        assert_eq!(settled_run(&next(&mut seen).await).0, "r1");
+        let second = next(&mut conn.waits).await;
+        assert_eq!(second.arguments["threadId"], "t2");
+        second.reply.send(settled("x1")).unwrap();
+        let settle = next(&mut seen).await;
+        assert_eq!(
+            (settle.thread_id.as_str(), settled_run(&settle).0),
+            ("t2", "x1")
+        );
+        task.abort();
+    }
+
+    /// A wait opened after R1 failed is answered "settled, result R2" before the stream
+    /// delivers R2's end: the end goes out first, then exactly one settle, also when the wait
+    /// R2's end opens is answered the same.
+    #[tokio::test]
+    async fn a_settle_answered_before_its_runs_end_follows_the_end() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _, _relay) = relay(&conn, disk(&["run:t1:2"]), MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        frame(
+            &stream,
+            "t1:turn_failed:run:t1:1",
+            "turn_failed",
+            "t1",
+            json!({"runId": "run:t1:1", "errorClass": "provider", "errorCode": null}),
+        );
+        assert!(matches!(
+            next(&mut seen).await.event,
+            Event::TurnFailed { .. }
+        ));
+        let held = next(&mut conn.waits).await;
+        held.reply.send(settled("run:t1:2")).unwrap();
+        // Conn answered first: nothing goes out before R2's end.
+        reaches(&conn.calls.closed, 1).await;
+        assert!(seen.try_recv().is_err(), "no settle before its run's end");
+        ended(&stream, "t1", "run:t1:2");
+        assert_eq!(finished_run(&next(&mut seen).await), "run:t1:2");
+        let settle = next(&mut seen).await;
+        assert_eq!(settle.event_id, "t1:work_settled:run:t1:2");
+        let receipt = ReceiptFile::Present("receipt of run:t1:2".into());
+        assert_eq!(
+            settled_run(&settle),
+            ("run:t1:2", vec![("run:t1:2", &receipt)])
+        );
+        // R2's end opens a wait too; Conn answers R2 again; nothing more goes out.
+        next(&mut conn.waits)
+            .await
+            .reply
+            .send(settled("run:t1:2"))
+            .unwrap();
+        ended(&stream, "t2", "x1");
+        assert_eq!(finished_run(&next(&mut seen).await), "x1");
+        assert!(seen.try_recv().is_err(), "exactly one settle");
+        task.abort();
+    }
+
+    /// Receipts that cannot be listed are tried once more; failing again, the task shows the
+    /// failure with its error, and the relay stops asking for that settle. Failing once, the
+    /// settle goes out as usual.
+    #[tokio::test]
+    async fn receipts_that_cannot_be_listed_show_on_the_task() {
+        for (failures, settles) in [(2, false), (1, true)] {
+            let mut conn = fake_conn::start().await;
+            let (task, mut seen, _, relay) = relay(&conn, disk(&["r1"]), MAX_WAITS);
+            *relay.instances.list_failures.lock().unwrap() = failures;
+            let stream = next(&mut conn.streams).await;
+            synchronized(&stream);
+            ended(&stream, "t1", "r1");
+            next(&mut seen).await;
+            next(&mut conn.waits)
+                .await
+                .reply
+                .send(settled("r1"))
+                .unwrap();
+            let answer = next(&mut seen).await;
+            if settles {
+                assert_eq!(settled_run(&answer).0, "r1");
+            } else {
+                assert!(
+                    matches!(&answer.event, Event::WaitRefused { run_id, message }
+                        if run_id == "r1" && message.ends_with("ls: cannot open directory: Permission denied")),
+                    "{answer:?}"
+                );
+            }
+            // No reconnect and no further listing for that settle.
+            ended(&stream, "t2", "x1");
+            assert_eq!(finished_run(&next(&mut seen).await), "x1");
+            assert!(seen.try_recv().is_err());
+            assert_eq!(*relay.instances.sessions.lock().unwrap(), 1);
+            drop(stream);
+            task.abort();
+        }
+    }
+
+    /// The receipts a settle reads: this thread's runs newest first, then the rest.
+    #[test]
+    fn a_settle_reads_its_threads_newest_receipts_first() {
+        let files = ["run:t1:2", "run:t2:9", "other", "run:t1:10", "run:t1:1"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(
+            receipt_order("t1", files),
+            ["run:t1:10", "run:t1:2", "run:t1:1", "run:t2:9", "other"]
+        );
+        let many = (0..SETTLED_RECEIPTS + 4)
+            .map(|n| format!("run:t1:{n}"))
+            .collect();
+        let read = receipt_order("t1", many);
+        assert_eq!(read.len(), SETTLED_RECEIPTS);
+        assert_eq!(read[0], format!("run:t1:{}", SETTLED_RECEIPTS + 3));
+    }
+
     #[test]
     fn the_connection_generation_advances_only_when_the_state_changes() {
         let (state, seen) = watch::channel((0, false));
@@ -561,8 +1692,7 @@ mod tests {
             "..",
             "../receipt",
             "run:/etc/hosts",
-            "run:with
-newline",
+            "run:with\nnewline",
         ] {
             assert!(!file_id(malformed));
         }

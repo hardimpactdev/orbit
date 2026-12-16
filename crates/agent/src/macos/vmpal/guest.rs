@@ -3,6 +3,8 @@
 //!
 //! The Gateway never connects to a guest. The agent reaches the server at `127.0.0.1:<host_port>`, the port VMPal
 //! forwards to the guest's 3773, and runs the server's CLI and reads turn receipts inside the guest with `vmpal exec`.
+//! Callers the Gateway granted a held session reach the same server through the Instance's private route
+//! ([`super::route`]); `conn.session_revoke` revokes those sessions here, as on Linux.
 //!
 //! # Guest template contract
 //!
@@ -26,18 +28,21 @@
 //!
 //! The decisions are plain code over the [`Host`] trait and run in Linux tests with a fake host.
 
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::time::Duration;
 
-use orbit_agent::conn_guest::Guest;
+use orbit_agent::conn_guest::{self, Guest, RevokeParams};
 use orbit_agent::conn_relay::{MAX_RECEIPT_BYTES, file_id};
 use orbit_git::HardenedGit;
 use orbit_proto::conn::ReceiptFile;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use serde_json::Value;
+
 use super::cli::VmpalCommand;
-use super::lifecycle::{CmdOutput, Host, describe};
+use super::lifecycle::{CmdOutput, Host, clone_instances, describe};
 use super::names::clone_name;
 use super::ports::Ports;
 
@@ -79,6 +84,40 @@ impl<S> VmGuest<S> {
     pub(crate) fn new(source: S, ports: Ports) -> Self {
         Self { source, ports }
     }
+
+    /// VMPal's loopback forward to the clone's Conn Server.
+    fn forward(&self, instance: u64) -> Result<SocketAddrV4, String> {
+        forward(&self.ports, instance)
+    }
+}
+
+/// VMPal's loopback forward to the clone of `instance`, from its reservation.
+fn forward(ports: &Ports, instance: u64) -> Result<SocketAddrV4, String> {
+    let port = ports.get(instance).ok_or_else(|| {
+        format!("conn.environment_missing: instance {instance} has no Conn Server forward")
+    })?;
+    Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+}
+
+impl<S: HostSource> VmGuest<S> {
+    /// `conn.session_revoke` on the clone's Conn Server ([`revoke`]).
+    pub(crate) fn session_revoke(&self, p: &RevokeParams) -> Result<Value, String> {
+        revoke(self.source.host()?.as_ref(), &self.ports, p)
+    }
+}
+
+/// `conn.session_revoke` ([`conn_guest::session_revoke`]) on the clone's Conn Server, as Linux revokes it: the server
+/// refuses the sessions' new requests and closes their open sockets, which ends the streams the private route carries.
+/// A clone VMPal no longer lists holds none.
+pub(crate) fn revoke(host: &dyn Host, ports: &Ports, p: &RevokeParams) -> Result<Value, String> {
+    if !clone_instances(host)?.contains(&p.instance_id) {
+        return Ok(p.none_held());
+    }
+    conn_guest::session_revoke(
+        &|args| conn_cli(host, p.instance_id, args),
+        &|| forward(ports, p.instance_id),
+        p,
+    )
 }
 
 /// Runs the server's CLI in the clone of `instance`, on the clone's own state. Only the CLI's output is read: a failure
@@ -148,12 +187,41 @@ fn read_receipt(host: &dyn Host, instance: u64, run_id: &str) -> ReceiptFile {
     }
 }
 
+/// The run IDs of the receipt files in the clone's checkout.
+fn receipt_names(host: &dyn Host, instance: u64) -> Result<Vec<String>, String> {
+    let command = VmpalCommand::Exec {
+        name: clone_name(instance),
+        cwd: None,
+        timeout: SCRIPT_TIMEOUT,
+        command: vec![
+            "/bin/ls".into(),
+            "-1".into(),
+            "--".into(),
+            format!("{GUEST_WORKSPACE}/.git/orbit/receipts"),
+        ],
+    };
+    let output = host
+        .run(&command)
+        .map_err(|_| "conn.receipts_unreadable: VMPal could not list the receipts")?;
+    if !output.success {
+        return if output.stderr.contains("No such file") {
+            Ok(Vec::new())
+        } else {
+            Err("conn.receipts_unreadable: the receipts folder could not be listed".into())
+        };
+    }
+    Ok(output
+        .stdout
+        .lines()
+        .filter_map(|file| file.strip_suffix(".json"))
+        .filter(|run| file_id(run))
+        .map(str::to_owned)
+        .collect())
+}
+
 impl<S: HostSource> Guest for VmGuest<S> {
     fn origin(&self, instance: u64) -> Result<String, String> {
-        let port = self.ports.get(instance).ok_or_else(|| {
-            format!("conn.environment_missing: instance {instance} has no Conn Server forward")
-        })?;
-        Ok(format!("http://127.0.0.1:{port}"))
+        Ok(format!("http://{}", self.forward(instance)?))
     }
 
     fn cli(&self, instance: u64, args: &[&str]) -> Result<Zeroizing<String>, String> {
@@ -165,6 +233,10 @@ impl<S: HostSource> Guest for VmGuest<S> {
             Ok(host) => read_receipt(host.as_ref(), instance, run_id),
             Err(_) => ReceiptFile::Unreadable,
         }
+    }
+
+    fn receipt_names(&self, instance: u64) -> Result<Vec<String>, String> {
+        receipt_names(self.source.host()?.as_ref(), instance)
     }
 }
 
@@ -400,7 +472,16 @@ mod tests {
                 .unwrap_err()
                 .starts_with("conn.environment_missing")
         );
-        ports.reserve(7, 41000).unwrap();
+        ports
+            .reserve(
+                7,
+                &super::super::ports::Reservation {
+                    port: 41000,
+                    listen: Ipv4Addr::new(10, 44, 0, 6),
+                    environment: "env-7".into(),
+                },
+            )
+            .unwrap();
         assert_eq!(guest.origin(7).unwrap(), "http://127.0.0.1:41000");
         ports.release(7).unwrap();
         assert!(guest.origin(7).is_err());

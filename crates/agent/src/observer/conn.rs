@@ -28,6 +28,23 @@ impl Instances for Guests {
         .map_err(|_| "conn.session_failed: the session worker stopped")?
     }
 
+    async fn receipt_names(&self, id: u64) -> Result<Vec<String>, String> {
+        let s = self.0.clone();
+        let name = instance::container_name(id);
+        let folder = format!("{}/.git/orbit/receipts", roles::instances::WORKSPACE);
+        tokio::task::spawn_blocking(move || {
+            let project = instance::project_of(&s, id)?;
+            let path =
+                FilePath::new(&project, &name, &folder).map_err(|_| "conn.receipts_unreadable")?;
+            let files = Local::default()
+                .list_files(path, Instant::now() + Duration::from_secs(5))
+                .map_err(|_| "conn.receipts_unreadable: the receipts folder could not be listed")?;
+            Ok(receipt_runs(files))
+        })
+        .await
+        .map_err(|_| "conn.receipts_unreadable: the listing worker stopped".to_owned())?
+    }
+
     async fn receipt(&self, id: u64, run_id: &str) -> ReceiptFile {
         let s = self.0.clone();
         let name = instance::container_name(id);
@@ -42,6 +59,15 @@ impl Instances for Guests {
         .await
         .unwrap_or(ReceiptFile::Unreadable)
     }
+}
+
+/// The run IDs of the receipt files among a folder's entries.
+fn receipt_runs(files: Vec<String>) -> Vec<String> {
+    files
+        .into_iter()
+        .filter_map(|file| file.strip_suffix(".json").map(str::to_owned))
+        .filter(|run| orbit_agent::conn_relay::file_id(run))
+        .collect()
 }
 
 fn read_receipt(client: &Local, project: &str, name: &str, path: &str) -> ReceiptFile {

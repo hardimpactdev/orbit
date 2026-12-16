@@ -1,0 +1,597 @@
+"""Tests for tools/ci-plan/apple_signing_plan.py: target selection, event/ref/repo guards,
+and Hub correlation contract constants."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+import apple_signing_plan as asp
+import release_selection as rs
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+real_graph = unittest.skipUnless(
+    os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
+    "reads the real Cargo graphs; set ORBIT_TEST_RELEASE_GRAPH=1",
+)
+
+
+class EligibilityTests(unittest.TestCase):
+    def test_only_canonical_main_push_with_real_base_is_eligible(self):
+        sha = "a" * 40
+        self.assertTrue(
+            asp.is_eligible_main_push(
+                event="push",
+                ref="refs/heads/main",
+                repository="hardimpactdev/orbit",
+                base=sha,
+            )
+        )
+        negatives = [
+            ("pull_request", "refs/heads/main", "hardimpactdev/orbit", sha),
+            ("pull_request_target", "refs/heads/main", "hardimpactdev/orbit", sha),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1", "hardimpactdev/orbit", sha),
+            ("workflow_dispatch", "refs/heads/main", "hardimpactdev/orbit", sha),
+            ("schedule", "refs/heads/main", "hardimpactdev/orbit", sha),
+            ("push", "refs/heads/feature", "hardimpactdev/orbit", sha),
+            ("push", "refs/tags/conn-server-v0.7.7", "hardimpactdev/orbit", sha),
+            ("push", "refs/heads/main", "fork/orbit", sha),
+            ("push", "refs/heads/main", "", sha),
+            ("push", "refs/heads/main", "hardimpactdev/orbit", ""),
+            ("push", "refs/heads/main", "hardimpactdev/orbit", None),
+            ("push", "refs/heads/main", "hardimpactdev/orbit", "0" * 40),
+        ]
+        for event, ref, repo, base in negatives:
+            with self.subTest(event=event, ref=ref, repo=repo, base=base):
+                self.assertFalse(
+                    asp.is_eligible_main_push(event=event, ref=ref, repository=repo, base=base)
+                )
+
+
+class SelectionTests(unittest.TestCase):
+    def _mock_select(self, artifacts, current_releases=(), uncertainties=()):
+        return {
+            "artifacts": {a: ["reason"] for a in artifacts},
+            "current_releases": list(current_releases),
+            "uncertainties": list(uncertainties),
+        }
+
+    def test_selects_only_affected_mac_targets(self):
+        cases = [
+            (
+                "station only",
+                [rs.STATION_LINUX, rs.STATION_DARWIN],
+                [],
+                {
+                    "apple_sign_station": True,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "technician with current_releases",
+                [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN],
+                [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN],
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "technician without current_releases (workflow-only edit where release-agent-darwin skips)",
+                [rs.TECHNICIAN_DARWIN],
+                [],
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "commander only",
+                [rs.COMMANDER_MACOS],
+                [],
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "Conn.icns affects station and commander only",
+                [rs.STATION_DARWIN, rs.COMMANDER_MACOS],
+                [],
+                {
+                    "apple_sign_station": True,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "hub only affects no Mac or Polar target",
+                [rs.HUB],
+                [rs.HUB],
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "iOS only sets apple_deliver_polar without macOS signing targets",
+                [rs.COMMANDER_IOS],
+                [],
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": True,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "docs or tests only",
+                [],
+                [],
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+        ]
+        for label, artifacts, current_releases, expected in cases:
+            with self.subTest(label):
+                with mock.patch.object(
+                    rs, "select", return_value=self._mock_select(artifacts, current_releases)
+                ):
+                    selected, uncertainties = asp.select_targets(ROOT, ["some/path.rs"], base="a" * 40)
+                self.assertEqual(selected, expected)
+                self.assertEqual(uncertainties, [])
+
+    def test_empty_paths_returns_all_false_without_calling_selector(self):
+        with mock.patch.object(rs, "select", side_effect=AssertionError("must not call select")):
+            selected, uncertainties = asp.select_targets(ROOT, [])
+        self.assertEqual(selected, asp.empty_outputs())
+        self.assertEqual(uncertainties, [])
+
+    def test_unrelated_uncertainties_do_not_fabricate_signing_or_fail_cli(self):
+        mock_answer = self._mock_select(
+            [],
+            [],
+            ["apps/macos/Sources/OrbitCore/Models.swift: Orbit.app (apps/macos) has no release job"],
+        )
+        with mock.patch.object(rs, "select", return_value=mock_answer):
+            selected, uncertainties = asp.select_targets(ROOT, ["apps/macos/Sources/OrbitCore/Models.swift"])
+        self.assertEqual(selected, asp.empty_outputs())
+        self.assertEqual(len(uncertainties), 1)
+
+    def test_cli_fails_closed_for_non_main_or_non_canonical_events(self):
+        for extra_args in (
+            ["--event", "pull_request", "--ref", "refs/heads/main", "--repository", "hardimpactdev/orbit", "a" * 40],
+            ["--event", "merge_group", "--ref", "refs/heads/gh-readonly-queue/main/pr-1", "--repository", "hardimpactdev/orbit", "a" * 40],
+            ["--event", "workflow_dispatch", "--ref", "refs/heads/main", "--repository", "hardimpactdev/orbit", "a" * 40],
+            ["--event", "push", "--ref", "refs/tags/conn-server-v0.7.7", "--repository", "hardimpactdev/orbit", "a" * 40],
+            ["--event", "push", "--ref", "refs/heads/main", "--repository", "other/orbit", "a" * 40],
+            ["--event", "push", "--ref", "refs/heads/main", "--repository", "hardimpactdev/orbit", "0" * 40],
+            ["--event", "pull_request", "--paths", "conn/apps/server/crates/conn-server/src/main.rs"],
+            ["--event", "pull_request", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
+            ["--event", "push", "--ref", "refs/heads/feature", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
+            ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
+            ["--event", "pull_request", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
+            ["--event", "push", "--ref", "refs/tags/cef-156.0.26-g8ea0c73", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
+            ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
+        ):
+            with self.subTest(args=extra_args):
+                proc = subprocess.run(
+                    [sys.executable, str(HERE / "apple_signing_plan.py"), *extra_args],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                parsed = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+                self.assertEqual(
+                    parsed,
+                    {
+                        "apple_sign_station": "false",
+                        "apple_sign_technician": "false",
+                        "apple_sign_commander": "false",
+                        "apple_deliver_polar": "false",
+                        "apple_deliver_chromium": "false",
+                    },
+                )
+
+    def test_contract_constants_and_verified_artifact_names(self):
+        self.assertEqual(
+            asp.verified_artifact_name(rs.STATION_DARWIN, 12345, 2),
+            "apple-signing-verified-station-darwin-arm64-12345-2",
+        )
+        self.assertEqual(
+            asp.verified_artifact_name(rs.TECHNICIAN_DARWIN, 12345, 2),
+            "apple-signing-verified-technician-darwin-arm64-12345-2",
+        )
+        self.assertEqual(
+            asp.verified_artifact_name(rs.COMMANDER_MACOS, 12345, 2),
+            "apple-signing-verified-commander-darwin-arm64-12345-2",
+        )
+        self.assertTrue(asp.TARGETS[rs.STATION_DARWIN]["signing_enabled"])
+        self.assertTrue(asp.TARGETS[rs.TECHNICIAN_DARWIN]["signing_enabled"])
+        self.assertTrue(asp.TARGETS[rs.COMMANDER_MACOS]["signing_enabled"])
+        self.assertEqual(
+            asp.COMMANDER_AUTHORIZE_STEP_NAME,
+            "Authorize pinned Commander signing input",
+        )
+        self.assertEqual(
+            asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
+            "Record unpinned Commander bootstrap readiness",
+        )
+        self.assertIn(
+            asp.COMMANDER_AUTHORIZE_STEP_NAME,
+            asp.TARGETS[rs.COMMANDER_MACOS]["verify_steps"],
+        )
+        self.assertEqual(
+            asp.TARGETS[rs.COMMANDER_MACOS]["unpinned_bootstrap_step"],
+            asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
+        )
+        self.assertEqual(asp.POLAR_OUTPUT_KEY, "apple_deliver_polar")
+        self.assertEqual(asp.POLAR_AUTHORIZE_JOB_NAME, "Required checks")
+        self.assertEqual(asp.POLAR_AUTHORIZE_STEP_NAME, "Authorize verified Polar build")
+        self.assertEqual(asp.CHROMIUM_OUTPUT_KEY, "apple_deliver_chromium")
+        self.assertEqual(asp.CHROMIUM_AUTHORIZE_JOB_NAME, "Required checks")
+        self.assertEqual(asp.CHROMIUM_AUTHORIZE_STEP_NAME, "Authorize pinned Chromium runtime")
+        self.assertEqual(asp.CHROMIUM_RELEASE_ASSET_NAME, "conn-cef-macos-arm64.zip")
+        self.assertEqual(
+            asp.chromium_release_tag("156.0.26+g8ea0c73+chromium-156.0.8078.88"),
+            "cef-156.0.26-g8ea0c73",
+        )
+        for spec in asp.TARGETS.values():
+            self.assertFalse(spec["verified_artifact_prefix"].startswith("release-"))
+
+    def test_tracked_chromium_pin_file_schema_and_archive_rs_alignment(self):
+        pin_path = ROOT / asp.CHROMIUM_PIN_PATH
+        self.assertTrue(pin_path.is_file() and not pin_path.is_symlink())
+        raw = json.loads(pin_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(raw), {"cef_version", "platform", "upstream_sha256", "upstream_bytes"})
+        parsed = asp.parse_chromium_pin(pin_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed,
+            {
+                "cef_version": "156.0.26+g8ea0c73+chromium-156.0.8078.88",
+                "platform": "macosarm64",
+                "upstream_sha256": "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6",
+                "upstream_bytes": 134979837,
+            },
+        )
+        self.assertIs(type(parsed["upstream_bytes"]), int)
+        # Keep tracked pin aligned with conn-web/src/archive.rs.
+        archive_rs = (ROOT / "conn/apps/gpui/crates/conn-web/src/archive.rs").read_text(encoding="utf-8")
+        self.assertIn(f'"{parsed["cef_version"]}"', archive_rs)
+        self.assertIn(f'"{parsed["upstream_sha256"]}"', archive_rs)
+
+        # Reject extra/missing keys, wrong platform, bool/string bytes, or bad sha256/version.
+        for bad in (
+            dict(parsed, extra="nope"),
+            {k: v for k, v in parsed.items() if k != "upstream_bytes"},
+            dict(parsed, platform="macosx64"),
+            dict(parsed, upstream_bytes=str(parsed["upstream_bytes"])),
+            dict(parsed, upstream_bytes=True),
+            dict(parsed, upstream_bytes=0),
+            dict(parsed, upstream_sha256="not-hex"),
+            dict(parsed, cef_version="156.0.26"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                asp.parse_chromium_pin(json.dumps(bad))
+
+    def test_chromium_pin_change_detection_handles_initial_add_edit_noop_and_non_pin(self):
+        import tempfile
+
+        base_pin = {
+            "cef_version": "156.0.26+g8ea0c73+chromium-156.0.8078.88",
+            "platform": "macosarm64",
+            "upstream_sha256": "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6",
+            "upstream_bytes": 134979837,
+        }
+        bumped_pin = dict(
+            base_pin,
+            cef_version="156.0.27+gdeadbeef+chromium-156.0.8078.99",
+            upstream_sha256="a" * 64,
+            upstream_bytes=135000000,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            pin_file = fake_root / asp.CHROMIUM_PIN_PATH
+            pin_file.parent.mkdir(parents=True)
+            pin_file.write_text(json.dumps(base_pin, indent=2) + "\n", encoding="utf-8")
+
+            # Initial addition (absent at base) -> True.
+            with mock.patch.object(rs, "git_show", return_value=None):
+                self.assertTrue(asp.chromium_pin_changed(fake_root, [asp.CHROMIUM_PIN_PATH], base="a" * 40))
+
+            # Unrelated Conn path or app version file only -> False.
+            for unrelated in (
+                "conn/apps/gpui/Cargo.toml",
+                "conn/apps/gpui/crates/conn-app/src/main.rs",
+                "conn/apps/server/crates/conn-server/src/main.rs",
+            ):
+                with mock.patch.object(rs, "git_show", return_value=json.dumps(base_pin)):
+                    self.assertFalse(asp.chromium_pin_changed(fake_root, [unrelated], base="a" * 40), unrelated)
+
+            # Whitespace-only edit with identical pin values -> False.
+            with mock.patch.object(rs, "git_show", return_value=json.dumps(base_pin, separators=(",", ":"))):
+                self.assertFalse(asp.chromium_pin_changed(fake_root, [asp.CHROMIUM_PIN_PATH], base="a" * 40))
+
+            # Changing pinned CEF version/sha/bytes -> True.
+            pin_file.write_text(json.dumps(bumped_pin, indent=2) + "\n", encoding="utf-8")
+            with mock.patch.object(rs, "git_show", return_value=json.dumps(base_pin)):
+                self.assertTrue(asp.chromium_pin_changed(fake_root, [asp.CHROMIUM_PIN_PATH], base="a" * 40))
+
+            # Deleted pin file -> False.
+            pin_file.unlink()
+            with mock.patch.object(rs, "git_show", return_value=json.dumps(base_pin)):
+                self.assertFalse(asp.chromium_pin_changed(fake_root, [asp.CHROMIUM_PIN_PATH], base="a" * 40))
+
+    @real_graph
+    def test_real_graph_selects_affected_mac_products(self):
+        import surfaces
+
+        # Changing only chromium-pin.json selects conn-gpui + tooling with zero unknown paths,
+        # triggers ONLY apple_deliver_chromium (no per-app Commander/Station/Technician/Polar rebuild).
+        sel = surfaces.select({asp.CHROMIUM_PIN_PATH}, ROOT)
+        self.assertEqual(sel.unknown, [])
+        self.assertEqual(sel.jobs(), {"conn-gpui", "tooling"})
+        with mock.patch.object(rs, "git_show", return_value=None):
+            selected, uncertainties = asp.select_targets(ROOT, [asp.CHROMIUM_PIN_PATH], base="HEAD")
+        self.assertEqual(uncertainties, [])
+        self.assertEqual(
+            selected,
+            {
+                "apple_sign_station": False,
+                "apple_sign_technician": False,
+                "apple_sign_commander": False,
+                "apple_deliver_polar": False,
+                "apple_deliver_chromium": True,
+            },
+        )
+
+        # Changing only conn/apps/gpui/Cargo.toml's workspace version (without changing chromium-pin.json)
+        # triggers ONLY apple_sign_commander (never apple_deliver_chromium), deterministically.
+        gpui_toml = (ROOT / "conn/apps/gpui/Cargo.toml").read_text(encoding="utf-8")
+        older_gpui_toml = gpui_toml.replace('version = "0.1.0"', 'version = "0.0.9"', 1)
+        self.assertNotEqual(older_gpui_toml, gpui_toml)
+        with mock.patch.object(rs, "git_show", return_value=older_gpui_toml):
+            selected, uncertainties = asp.select_targets(ROOT, ["conn/apps/gpui/Cargo.toml"], base="HEAD")
+        self.assertEqual(uncertainties, [])
+        self.assertEqual(
+            selected,
+            {
+                "apple_sign_station": False,
+                "apple_sign_technician": False,
+                "apple_sign_commander": True,
+                "apple_deliver_polar": False,
+                "apple_deliver_chromium": False,
+            },
+        )
+
+        for path, expected in (
+            (
+                "conn/apps/server/crates/conn-server/src/main.rs",
+                {
+                    "apple_sign_station": True,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "crates/agent/src/lib.rs",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/crates/conn-app/src/main.rs",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/icons/Conn.icns",
+                {
+                    "apple_sign_station": True,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/ios/project.yml",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": True,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/crates/conn-ffi/src/lib.rs",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": True,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/ios/scripts/ios_release.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/ios/scripts/ios_guest_build.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/mini_sign_chromium_runtime.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/bundle-app.sh",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/chromium_runtime.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/test_mini_sign_chromium_runtime.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/test-bundle-app.sh",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/ios/scripts/check_project.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/ios/scripts/test_ios_release.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "crates/gateway/src/main.rs",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "docs/start.mdx",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+        ):
+            with self.subTest(path=path):
+                selected, _ = asp.select_targets(ROOT, [path], base="HEAD")
+                self.assertEqual(selected, expected)
+
+
+        for path, expected in (
+            ("conn/apps/ios/scripts/ios_release.py", {"conn-ios", "macos-agent", "nats", "rust", "tooling"}),
+            ("conn/apps/ios/scripts/ios_guest_build.py", {"conn-ios", "macos-agent", "nats", "rust", "tooling"}),
+            ("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py", {"conn-gpui", "macos-agent", "nats", "rust"}),
+        ):
+            with self.subTest(embedded_agent_script=path):
+                import plan
+                orbit, sel = plan.plan_paths(ROOT, {path}, base="HEAD")
+                out = plan.outputs(orbit, sel)
+                self.assertEqual(sel.unknown, [])
+                self.assertTrue(out["agent_changed"])
+                self.assertTrue(out["macos_agent"])
+                self.assertFalse(out["gateway_changed"])
+                self.assertEqual(orbit.releases, ["orbit-agent"])
+                self.assertIn("orbit-agent", orbit.packages)
+                self.assertEqual(set(json.loads(out["selected"])), expected)
+                rs_out = rs.select(ROOT, [path], base="HEAD")
+                self.assertEqual(rs_out["uncertainties"], [])
+                self.assertEqual(set(rs_out["artifacts"]), {rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN})
+                self.assertEqual(rs_out["current_releases"], [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN])
+
+
+if __name__ == "__main__":
+    unittest.main()

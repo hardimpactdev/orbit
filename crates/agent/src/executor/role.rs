@@ -167,6 +167,8 @@ where
         nested_fleet_source: None,
         nested_memory_cap_gib: None,
         max_concurrent_vms: None,
+        task_instances: None,
+        task_slots: None,
     };
     rs.validate()
         .map_err(|e| format!("invalid role settings in agent.env: {e}"))?;

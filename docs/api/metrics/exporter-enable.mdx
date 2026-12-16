@@ -11,7 +11,7 @@ Install the native `node_exporter` on an online Linux or macOS node's WireGuard 
 curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/beast"
 ```
 
-On macOS, Orbit installs `node_exporter` through Homebrew and runs it under launchd with `KeepAlive` and a five-second restart throttle. When the Metrics stack is ready, a self-enrolled macOS node without an existing exporter selection gets host mode on its first agent check-in.
+On macOS, Orbit installs `node_exporter` through Homebrew and runs it under launchd with `KeepAlive` and a five-second restart throttle. When the Metrics stack is ready, a self-enrolled macOS node without an existing exporter selection gets host mode on its first agent check-in. While a macOS agent awaits fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`, `metrics.exporter_converge` fails with `tool.agent_migration_pending` (observable in the Operation error), while `metrics.exporter_remove` remains permitted.
 
 To register an existing exporter, send `"mode": "external"`. Set `port` if it listens on a port other than `9100`.
 
@@ -28,7 +28,7 @@ curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/mini" \
 
 The Gateway probes `/metrics` before saving a host or external selection. For a host exporter, it retries briefly while the service starts. It requires HTTP `200` with `text/plain` or `application/openmetrics-text`. A failed probe reports `metrics.exporter_not_running`.
 
-Switching a Docker selection to host mode removes the Docker `node_exporter` after the native service converges. Orbit keeps a running cAdvisor on Docker nodes. An older agent reports `metrics.agent_upgrade_required` and the existing selection stays active.
+Switching a Docker selection to host mode removes the Docker `node_exporter` after the native service converges. In `host` and `docker` modes, `metrics:exporter:enable` creates or repairs a missing, stopped, or failed cAdvisor Process with a private WireGuard `/healthz` Docker health check, keeps an already active running cAdvisor whose spec matches, and updates a running cAdvisor in place when its stored spec differs. Automatic node convergence leaves an already active running cAdvisor Process unchanged. An older agent reports `metrics.agent_upgrade_required` and the existing selection stays active.
 
 <div className="flow-at" data-chart="metrics/exporter-enable"></div>
 

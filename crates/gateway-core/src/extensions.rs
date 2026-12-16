@@ -100,8 +100,8 @@ static ADMISSION_SIGNALS: LazyLock<tokio::sync::watch::Sender<usize>> =
     LazyLock::new(|| tokio::sync::watch::Sender::new(0));
 
 /// Sends the typed copy-admission signal for Instance `instance` once the caller's transaction commits (now, outside
-/// one). Call it wherever a change to a Project's default may reopen copy admission: its create, deploy or replica
-/// refresh ended, its automatic deployment's public tick result changed, or its automatic deployment policy changed. A non-default
+/// one). Call it wherever a change to a Project's default may reopen copy admission: its create or deploy ended, its
+/// automatic deployment's public tick result changed, or its automatic deployment policy changed. A non-default
 /// Instance sends nothing. Extensions recheck admission themselves; the signal never admits a copy.
 pub async fn copy_admission_may_reopen(instance: i64) -> crate::db::Result<()> {
     laravel::db::after_commit(move || async move {
@@ -191,6 +191,44 @@ async fn tell_vm_capacity_raised(node: &str) {
                 extension = extension.slug(),
                 code = error.code,
                 "VM-capacity hook failed"
+            );
+        }
+    }
+}
+
+/// Sends the typed Linux task-capacity signal once the caller's transaction commits (now, outside one). Extensions
+/// recheck admission themselves; the signal never admits a copy.
+pub async fn linux_task_capacity_changed() -> crate::db::Result<()> {
+    laravel::db::after_commit(|| async move {
+        spawn_linux_task_capacity_signal();
+        Ok(())
+    })
+    .await
+}
+
+/// Spawns the Linux task-capacity signal now. Use only where the change has already committed or has no SQLite
+/// transaction (such as presence coming online).
+pub fn spawn_linux_task_capacity_signal() {
+    ADMISSION_SIGNALS.send_modify(|pending| *pending += 1);
+    laravel::task::spawn(async move {
+        tell_linux_task_capacity_changed().await;
+        ADMISSION_SIGNALS.send_modify(|pending| *pending -= 1);
+    });
+}
+
+/// Tells enabled extensions that Linux task Instance capacity or eligible node readiness may have reopened. A hook
+/// failure is logged and changes nothing in core.
+async fn tell_linux_task_capacity_changed() {
+    let Ok(enabled) = crate::db::extensions::enabled().await else {
+        tracing::warn!("could not read enabled extensions for a Linux task-capacity signal");
+        return;
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.linux_task_capacity_changed().await {
+            tracing::warn!(
+                extension = extension.slug(),
+                code = error.code,
+                "Linux task-capacity hook failed"
             );
         }
     }

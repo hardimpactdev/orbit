@@ -41,11 +41,13 @@ pub mod metrics;
 pub mod nested_fleet;
 pub mod object;
 pub mod pki;
+pub mod polar_release;
 pub mod production;
 pub mod replica;
 pub mod role_settings;
 pub mod rpc;
 pub mod runtimes;
+pub mod scaleset;
 pub mod seal;
 pub mod state;
 pub mod storage;
@@ -600,9 +602,19 @@ pub mod action {
     /// [`INSTANCE_SPLIT_WEB_DEPLOY`]: `quiesce_previous`, `rollback_prepare`,
     /// `activate_candidate`, and `abort_candidate`.
     pub const INSTANCE_SPLIT_WORKER_CUTOVER: &str = "instance.split_worker_cutover";
-    /// Signs one Gateway-approved macOS `.app` ZIP on `mini` via shared JetStream object channels
-    /// ([`super::macos_signing::AppSignOrder`] -> [`super::macos_signing::AppSignReceipt`]).
+    /// Runs one bounded GitHub Actions Scale Set job with a sealed one-use JIT config
+    /// ([`super::scaleset::RunAssignment`]: Linux Incus [`super::scaleset::RunRequest`] or native
+    /// macOS [`super::scaleset::MacosRunRequest`]), then verifies cleanup.
+    pub const CI_SCALESET_RUN: &str = "ci.scaleset_run";
+    /// Signs one Gateway-approved macOS release artifact on `mini` via shared JetStream object
+    /// channels ([`super::macos_signing::SignOrder`] -> [`super::macos_signing::SignReceipt`]:
+    /// `.app` ZIP via [`super::macos_signing::AppSignOrder`] or standalone arm64 binary `tar.gz`
+    /// via [`super::macos_signing::BinarySignOrder`]).
     pub const MACOS_APP_SIGN: &str = "macos.app_sign";
+    /// Runs one Hub-approved Conn iOS Polar release phase (`prepare` or `deliver`) on physical
+    /// signing host `nick` ([`super::polar_release::PolarOrder`] ->
+    /// [`super::polar_release::PolarReceipt`]).
+    pub const MACOS_POLAR_RELEASE: &str = "macos.polar_release";
 
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
@@ -695,7 +707,9 @@ pub mod action {
         INSTANCE_SPLIT_WORKER_PREPARE,
         INSTANCE_SPLIT_WEB_DEPLOY,
         INSTANCE_SPLIT_WORKER_CUTOVER,
+        CI_SCALESET_RUN,
         MACOS_APP_SIGN,
+        MACOS_POLAR_RELEASE,
     ];
 }
 
@@ -1075,10 +1089,36 @@ pub struct IdleSleepRequest {
     pub idle_instance_id: u64,
 }
 
+/// A node checks whether an Instance is an active authoritative development default eligible for
+/// automatic idle sleep (used when node-wide idle hibernation is disabled and for headless
+/// containers; uses its own field name so older Gateways fail closed instead of approving
+/// non-default Instances).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultIdleSleepRequest {
+    pub idle_default_instance_id: u64,
+}
+
+/// Policy classification for a development-default idle sleep check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultSleepPolicy {
+    /// Active authoritative Linux development default eligible to auto-sleep now.
+    Eligible,
+    /// Active authoritative Linux development default explicitly exempted via `never_sleep` or an attached Node service.
+    Exempt,
+    /// Active authoritative Linux development default temporarily busy with an in-flight Operation.
+    Busy,
+    /// Not an active authoritative Linux development default (feature, task, staged, production, VM, or unknown).
+    Ineligible,
+}
+
 /// Whether the Instance is eligible for idle sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleSleepReply {
     pub eligible: bool,
+    /// Present for `DefaultIdleSleepRequest` answers so nodes distinguish explicit exemption from busy/ineligible/unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_policy: Option<DefaultSleepPolicy>,
 }
 
 /// An Instance's power, as the Gateway records it.
@@ -1190,11 +1230,21 @@ impl ActionResult {
     }
 
     pub fn failure(id: Uuid, error: impl Into<ActionError>) -> Self {
+        Self::failure_with_output(id, error, serde_json::Value::Null)
+    }
+
+    /// Builds a failed receipt carrying structured non-secret evidence in `output` alongside the
+    /// primary error (for example, explicit assignment-bound `ci.scaleset_run` cleanup proof).
+    pub fn failure_with_output(
+        id: Uuid,
+        error: impl Into<ActionError>,
+        output: serde_json::Value,
+    ) -> Self {
         let error = error.into();
         Self {
             id,
             ok: false,
-            output: serde_json::Value::Null,
+            output,
             error: Some(error.message().into()),
             error_code: Some(error.code().into()),
             failed_step: error.phase().map(str::to_owned),
@@ -1240,6 +1290,16 @@ mod tests {
         assert_eq!(run.schedule_id, "nightly");
         let idle: IdleSleepRequest = read(json!({"idle_instance_id": 3}));
         assert_eq!(idle.idle_instance_id, 3);
+        let default_idle: DefaultIdleSleepRequest = read(json!({"idle_default_instance_id": 7}));
+        assert_eq!(default_idle.idle_default_instance_id, 7);
+        // Distinct field name guarantees older Gateways fail closed on DefaultIdleSleepRequest.
+        assert!(
+            serde_json::from_value::<IdleSleepRequest>(json!({"idle_default_instance_id": 7}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<PowerNotice>(json!({"idle_default_instance_id": 7})).is_err()
+        );
         let settings: RoleSettings = read(json!({"caddy_http_port": 8080}));
         assert_eq!(settings.caddy_http_port, Some(8080));
         let check: HealthCheck = read(json!({"command": ["true"]}));

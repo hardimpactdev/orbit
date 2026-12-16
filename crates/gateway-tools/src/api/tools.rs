@@ -392,6 +392,22 @@ fn check_pin(
     }
 }
 
+/// Enforces that a macOS `agent` (`orbit-agent`) Tool pin passes verified retained signed Darwin
+/// Technician validation ([`jobs::verify_darwin_pin`]).
+async fn check_darwin_agent_pin(
+    state: &AppState,
+    node: &db::Node,
+    manager: &str,
+    desired_version: Option<&str>,
+    release: Option<&Release>,
+) -> ApiResult<()> {
+    if node.platform != "macos" || manager != tdb::AGENT_MANAGER {
+        return Ok(());
+    }
+    jobs::verify_darwin_pin(state, desired_version, release).await?;
+    Ok(())
+}
+
 /// Checks a Tool's constraint (Orbit's `ToolDefinitionResolver::validate`): apt only, a valid range, and an exact version
 /// inside it.
 fn check_constraint(
@@ -704,6 +720,14 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     check_new(&node, &b.manager, &b.package)?;
     check_enabled(&b.manager, b.enabled)?;
     check_pin(&b.manager, b.desired_version.as_deref(), b.release.as_ref())?;
+    check_darwin_agent_pin(
+        &state,
+        &node,
+        &b.manager,
+        b.desired_version.as_deref(),
+        b.release.as_ref(),
+    )
+    .await?;
     check_reserved(&state, &b.node, &b.manager, &b.package)?;
     let claim = hold(&state, &b.node)?;
     let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
@@ -807,6 +831,14 @@ async fn update(
     let desired = b.desired_version.unwrap_or(tool.desired_version.clone());
     let release = b.release.or(tool.release.clone());
     check_pin(&tool.manager, desired.as_deref(), release.as_ref())?;
+    check_darwin_agent_pin(
+        &state,
+        &node,
+        &tool.manager,
+        desired.as_deref(),
+        release.as_ref(),
+    )
+    .await?;
     check_reserved(&state, &tool.node, &tool.manager, &tool.package)?;
     check_constraint(
         &tool.manager,
@@ -938,6 +970,14 @@ async fn converge(
     };
     for tool in &chosen {
         check_manager(&record, &tool.manager)?;
+        check_darwin_agent_pin(
+            &state,
+            &record,
+            &tool.manager,
+            tool.desired_version.as_deref(),
+            tool.release.as_ref(),
+        )
+        .await?;
     }
     let ids: Vec<i64> = chosen.iter().map(|t| t.id).collect();
     let input = json!({"tool_ids": ids});

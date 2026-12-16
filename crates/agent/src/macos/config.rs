@@ -7,6 +7,26 @@ use std::path::{Path, PathBuf};
 use orbit_proto::managed;
 use serde::{Deserialize, Serialize};
 
+/// Explicit opt-in configuration for native macOS CI Scale Set execution (`nick` only, default off).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NativeScalesetConfig {
+    /// Explicit opt-in switch (`false` by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Explicit host trust classification (`false` by default).
+    #[serde(default)]
+    pub trusted_host: bool,
+    /// Optional override for the root-owned bootstrap entrypoint path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_entrypoint: Option<String>,
+    /// Optional override for the pinned pristine runner bundle directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_source_dir: Option<String>,
+    /// Optional override for the root-owned jobs root directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs_root: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedConfig {
     #[serde(default)]
@@ -19,6 +39,8 @@ pub struct SavedConfig {
     pub primary_user: Option<String>,
     #[serde(default = "default_true")]
     pub auto_maintain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_scaleset: Option<NativeScalesetConfig>,
 }
 
 impl Default for SavedConfig {
@@ -29,6 +51,7 @@ impl Default for SavedConfig {
             subject_prefix: None,
             primary_user: None,
             auto_maintain: true,
+            ci_scaleset: None,
         }
     }
 }
@@ -134,5 +157,31 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("{second}\n"));
         assert_eq!(mode(path), 0o600);
         assert_eq!(fs::read_dir(state_dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn ci_scaleset_defaults_off_and_round_trips_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+        fs::write(
+            config_path(state_dir),
+            br#"{"node":"nick","primary_user":"nick","auto_maintain":true}"#,
+        )
+        .unwrap();
+        let loaded = load(state_dir).unwrap();
+        assert_eq!(loaded.ci_scaleset, None);
+
+        let opted_in = SavedConfig {
+            ci_scaleset: Some(NativeScalesetConfig {
+                enabled: true,
+                trusted_host: true,
+                runner_entrypoint: None,
+                runner_source_dir: None,
+                jobs_root: None,
+            }),
+            ..loaded
+        };
+        save(state_dir, &opted_in).unwrap();
+        assert_eq!(load(state_dir).unwrap(), opted_in);
     }
 }

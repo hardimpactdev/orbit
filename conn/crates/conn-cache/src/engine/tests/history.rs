@@ -512,6 +512,109 @@ async fn frozen_resume_cursor_does_not_keep_the_reader_in_history() {
     assert!(e.newer(id).is_none());
 }
 
+/// A generic decode error (`mark_stale`) freezes the committed cursor without wiping cached rows
+/// or older history on `resubscribe` / `open_thread`, while a scoped `refresh_thread` explicitly
+/// resets the stream to fetch an authoritative snapshot.
+#[tokio::test]
+async fn stale_stream_preserves_committed_cursor_and_older_history_while_refresh_resets() {
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(
+        Path::new(db::IN_MEMORY),
+        Settings {
+            threads_in_memory: Some(0),
+            ..Settings::default()
+        },
+    )
+    .await;
+    open(&mut e, id).await;
+    t.snapshot(&mut e, 0..120);
+    settle(&e, id).await;
+    assert_eq!(
+        e.cursor(id),
+        Some(9_000_000),
+        "initial snapshot commits cursor"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_000),
+        "initial resume cursor uses committed cursor"
+    );
+
+    // Generic decode error marks stale: later live events must not advance the committed cursor,
+    // and resubscribe / reopen must keep resuming from the last known good cursor without wiping
+    // older cached history.
+    e.mark_stale(id);
+    t.send(&mut e, 120);
+    settle(&e, id).await;
+    assert_eq!(
+        e.cursor(id),
+        Some(9_000_000),
+        "stale stream keeps last known good committed cursor"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_000),
+        "resubscribe/open after generic decode error keeps committed cursor instead of wiping cache"
+    );
+    assert!(
+        e.resubscribe(id),
+        "resubscribe succeeds for subscribed stale thread"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_000),
+        "resubscribe does not enter resetting or clear cursor"
+    );
+    e.close_thread(id);
+    open(&mut e, id).await;
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_000),
+        "reopening a stale thread preserves committed cursor"
+    );
+    let reply = answer(e.seek(id, "item-10")).await;
+    assert!(
+        e.finish_seek(id, reply),
+        "older cached history remains intact after generic decode error"
+    );
+
+    // Scoped question-only reconcile explicitly calls `refresh_thread`, which resets to request
+    // an authoritative snapshot (`resume_cursor == None`) until the snapshot arrives.
+    assert!(
+        e.refresh_thread(id),
+        "scoped refresh_thread succeeds for subscribed thread"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        None,
+        "scoped refresh_thread requests a fresh authoritative snapshot"
+    );
+    let page = t.page(60..121, false);
+    let mut fresh = t.snapshot.clone();
+    fresh["snapshotSequence"] = json!(9_000_050);
+    fresh["projection"]["visibleTurnItems"] = json!(page.items);
+    fresh["historyCursor"] = json!(page.next_cursor);
+    fresh["hasMoreHistory"] = json!(page.has_more_history);
+    let generation = e.sub_generation.get(id).copied();
+    e.handle_for(
+        id,
+        generation,
+        from_json(fresh).unwrap_or_else(|err| panic!("{err}")),
+    );
+    settle(&e, id).await;
+    assert_eq!(
+        e.cursor(id),
+        Some(9_000_050),
+        "fresh snapshot advances committed cursor after scoped refresh"
+    );
+    assert_eq!(
+        e.resume_cursor(id),
+        Some(9_000_050),
+        "fresh snapshot clears resetting/stale state"
+    );
+}
+
 #[tokio::test]
 async fn newer_with_a_gap_keeps_live_rows_out_and_replays_edits_once() {
     let t = Transcript::new();
@@ -580,4 +683,97 @@ async fn an_overflowing_replay_requests_one_snapshot_instead_of_joining_a_gap() 
     assert!(!e.thread(id).expect("held").has_newer_history);
     t.send(&mut e, 400);
     assert_eq!(t.check(&e).end, 401);
+}
+
+/// Desktop's ready window: the device counts whole turns from its newest row down, stops at
+/// the turns asked for, and takes an older page beneath its tail only while the tail still
+/// ends where the page was asked for.
+#[tokio::test]
+async fn ready_turns_count_whole_turns_and_extend_only_the_tail_they_measured() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(&dir.path().join("ready.sqlite3"), Settings::default()).await;
+    assert_eq!(
+        Settings::default().ready_turns,
+        None,
+        "shared default unchanged"
+    );
+    // Every seventh row is a prompt; a steer between them never starts a turn.
+    let prompt = |row: &mut Value, n: usize| {
+        let intent = match n % 7 {
+            0 => "turn_start",
+            3 => "steer",
+            _ => return,
+        };
+        row["type"] = json!("user_message");
+        row["inputIntent"] = json!(intent);
+        row["createdBy"] = json!("user");
+        row["creationSource"] = json!("web");
+        row["attachments"] = json!([]);
+    };
+    let page = |range: std::ops::Range<usize>| {
+        let mut page =
+            serde_json::to_value(t.page(range.clone(), false)).unwrap_or_else(|e| panic!("{e}"));
+        for (row, n) in page["items"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("items"))
+            .iter_mut()
+            .zip(range)
+        {
+            prompt(&mut row["item"], n);
+        }
+        from_json::<OrchestrationV2ThreadHistoryPage>(page).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let window = page(950..1000);
+    let mut snapshot = t.snapshot.clone();
+    snapshot["snapshotSequence"] = json!(9_000_000);
+    snapshot["projection"]["visibleTurnItems"] = json!(window.items);
+    snapshot["historyCursor"] = json!(window.next_cursor);
+    snapshot["hasMoreHistory"] = json!(true);
+    e.handle(id, from_json(snapshot).unwrap_or_else(|e| panic!("{e}")));
+    e.flush().await;
+
+    let prompts = |range: std::ops::Range<usize>| range.filter(|n| n % 7 == 0).count();
+    let Some(depth) = db::depth(&e.pool, "env", id, 10)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+    else {
+        panic!("a stored thread has a depth");
+    };
+    assert_eq!(depth.turns, prompts(950..1000), "steers are not turns");
+    assert_eq!(depth.older.as_deref(), Some("cursor-950"));
+    assert!(depth.floor.is_some());
+    let more = page(900..950);
+    let stale = page_write(id, &more, depth.floor).unwrap_or_else(|| panic!("write"));
+    assert!(
+        !db::extend(&e.pool, "env", id, "cursor-0", stale)
+            .await
+            .unwrap_or_else(|e| panic!("{e}")),
+        "a page for another tail is dropped"
+    );
+    let write = page_write(id, &more, depth.floor).unwrap_or_else(|| panic!("write"));
+    assert!(
+        db::extend(&e.pool, "env", id, "cursor-950", write)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+    );
+    let deeper = db::depth(&e.pool, "env", id, 10)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("depth"));
+    assert_eq!(deeper.turns, 10, "counting stops at the turns asked for");
+    let all = db::depth(&e.pool, "env", id, usize::MAX)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("depth"));
+    assert_eq!(all.turns, prompts(900..1000), "the page joined the tail");
+    assert_eq!(all.older.as_deref(), Some("cursor-900"));
+    assert!(all.floor < depth.floor);
+    assert_eq!(
+        db::depth(&e.pool, "env", "unknown", 10)
+            .await
+            .unwrap_or_else(|e| panic!("{e}")),
+        None
+    );
 }

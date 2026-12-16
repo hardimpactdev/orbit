@@ -38,6 +38,21 @@ const SHELL_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30)
 /// `changesAfterSequence` when opened.
 const DEFAULT_MAX_BACKGROUND_SUBSCRIPTIONS: usize = 20;
 
+/// With [`Settings::cover_active`], how long a thread that stopped working or waiting keeps its
+/// live stream, so the events that end its turn reach the device after the shell says idle.
+const SETTLE_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The longest a stopped thread lingers while its stream is still catching up.
+const SETTLE_LINGER_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// With [`Settings::ready_turns`], the most older server pages one fill pass writes for one
+/// thread. Each page holds at most 75 rows or 1 MiB, so a pass stays bounded even when a few
+/// turns hold hundreds of activities; the next catch-up resumes where it stopped.
+const READY_PAGES_PER_PASS: usize = 12;
+
+/// With [`Settings::ready_turns`], how many threads of one environment fill at once.
+const READY_FILLS_AT_ONCE: usize = 2;
+
 /// Client-side retention and live-subscription limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -45,6 +60,14 @@ pub struct Settings {
     pub threads_in_memory: Option<usize>,
     /// Maximum non-open kept threads subscribed live in the background; `None` disables the cap.
     pub max_background_subscriptions: Option<usize>,
+    /// Keeps every thread that is working or waits on the user live in the background, children
+    /// included, and applies [`Self::max_background_subscriptions`] to idle threads only. A
+    /// thread that stops keeps its stream for [`SETTLE_LINGER`] so its last events land.
+    pub cover_active: bool,
+    /// Turns each live thread keeps on the device before it is opened: once its stream caught
+    /// up, older server pages fill the device in bounded chunks until this many turns are
+    /// stored or the thread starts. `None` keeps what the stream's window holds.
+    pub ready_turns: Option<usize>,
 }
 
 impl Default for Settings {
@@ -52,8 +75,25 @@ impl Default for Settings {
         Self {
             threads_in_memory: Some(3),
             max_background_subscriptions: Some(DEFAULT_MAX_BACKGROUND_SUBSCRIPTIONS),
+            cover_active: false,
+            ready_turns: None,
         }
     }
+}
+
+/// How many threads an engine streams, for diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Every live thread stream, open threads included.
+    pub subscribed: usize,
+    /// Background threads live because they work, wait on the user, or just stopped.
+    pub active: usize,
+    /// Background idle threads live within the cap.
+    pub idle: usize,
+    /// Stopped threads still streaming their last events.
+    pub lingering: usize,
+    /// Streams still catching up.
+    pub catching_up: usize,
 }
 
 /// Image bytes on the device, by environment, thread and version.
@@ -94,6 +134,19 @@ enum Job {
     },
     /// Resolves after all writes, reads, and shell saves queued before it complete.
     Flush(oneshot::Sender<()>),
+    /// How many turns the device holds, counted up to `want`, after the writes before it.
+    Depth {
+        thread: String,
+        want: usize,
+        reply: oneshot::Sender<Option<db::Depth>>,
+    },
+    /// An older page for beneath the tail, written only while the tail still ends at `older`.
+    Extend {
+        thread: String,
+        older: String,
+        write: ThreadWrite,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 struct Held {
@@ -183,6 +236,12 @@ pub struct Engine {
     /// The capped subset of [`Self::kept`] that stays live-subscribed in the background; `None`
     /// before the first [`Self::update_kept`].
     live_kept: Option<HashSet<String>>,
+    /// With [`Settings::cover_active`]: the threads the last [`Self::update_kept`] found working
+    /// or waiting on the user.
+    active: HashSet<String>,
+    /// With [`Settings::cover_active`]: threads that stopped, live until the first instant
+    /// (or, while still catching up, the second) so their final events land.
+    lingering: HashMap<String, (std::time::Instant, std::time::Instant)>,
     /// Thread IDs the server explicitly refused as missing/deleted; skipped by [`Self::update_kept`]
     /// so shell bursts never re-subscribe them until explicitly opened again.
     missing: HashSet<String>,
@@ -206,6 +265,10 @@ pub struct Engine {
     next_generation: u64,
     runtime: tokio::runtime::Handle,
     perf: Perf,
+    /// With [`Settings::ready_turns`]: threads with a fill pass running, shared with the pass.
+    filling: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    /// With [`Settings::ready_turns`]: bounds the passes running at once.
+    fill_gate: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 /// Bookkeeping for the `sync.open_current` and `sync.kept_current` lines (`conn_client::perf`).
@@ -285,6 +348,8 @@ impl Engine {
             next_sub_generation: 1,
             kept: None,
             live_kept: None,
+            active: HashSet::new(),
+            lingering: HashMap::new(),
             missing: HashSet::new(),
             committed,
             stale: HashSet::new(),
@@ -294,6 +359,8 @@ impl Engine {
             next_generation: 1,
             runtime: tokio::runtime::Handle::current(),
             perf: Perf::default(),
+            filling: std::sync::Arc::default(),
+            fill_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(READY_FILLS_AT_ONCE)),
         })
     }
 
@@ -321,6 +388,15 @@ impl Engine {
     + use<> {
         let pool = self.pool.clone();
         async move { db::active_remote_children(&pool).await }
+    }
+
+    /// The device outbox of `account` on this environment, in the same database.
+    #[must_use]
+    pub fn outbox(&self, account: &str) -> crate::Outbox {
+        crate::Outbox::with_pool(
+            self.pool.clone(),
+            crate::OutboxScope::new(account, self.env.clone()),
+        )
     }
 
     #[must_use]
@@ -491,6 +567,9 @@ impl Engine {
         }
         let synchronized = matches!(item, Item::Synchronized(_));
         let caught_up = synchronized && self.catching_up.remove(thread);
+        if synchronized {
+            self.fill(thread);
+        }
         if synchronized && conn_client::perf::enabled() {
             self.note_synchronized(thread, caught_up);
         }
@@ -558,6 +637,41 @@ impl Engine {
         }
     }
 
+    /// With [`Settings::ready_turns`]: once a live thread's stream caught up, writes older
+    /// server pages beneath its device rows until they hold the turns asked for, the thread
+    /// starts, or the pass spent [`READY_PAGES_PER_PASS`]. Pages go to the device only; the
+    /// thread in memory takes them as it pages back. A failed read ends the pass quietly, and
+    /// the next catch-up (a reconnect, a fresh window) tries again, so nothing loops offline.
+    fn fill(&mut self, thread: &str) {
+        let Some(want) = self.settings.ready_turns.filter(|want| *want > 0) else {
+            return;
+        };
+        if !self.subscribed.contains_key(thread)
+            || self.stale.contains(thread)
+            || self.resetting.contains(thread)
+        {
+            return;
+        }
+        {
+            let mut filling = self
+                .filling
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !filling.insert(thread.to_owned()) {
+                return;
+            }
+        }
+        let pass = Fill {
+            thread: thread.to_owned(),
+            want,
+            jobs: self.jobs.clone(),
+            connection: self.connection.clone(),
+            filling: self.filling.clone(),
+            gate: self.fill_gate.clone(),
+        };
+        self.runtime.spawn(pass.run());
+    }
+
     /// After a rollback or a gap we cannot bridge, keep the cursor where it
     /// is and request a fresh window from the subscription.
     fn reset(&mut self, thread: &str) {
@@ -575,21 +689,35 @@ impl Engine {
         self.catching_up.insert(thread.to_owned());
     }
 
+    fn resume_cursor(&self, id: &str) -> Option<i64> {
+        if self.resetting.contains(id) {
+            None
+        } else {
+            self.cursor(id)
+        }
+    }
+
     /// Subscribes a kept thread again after its stream ended, at its rank and committed cursor.
     /// False when the engine does not keep the thread.
     pub fn resubscribe(&mut self, id: &str) -> bool {
         let Some(rank) = self.subscribed.get(id).copied() else {
             return false;
         };
-        let after = if self.resetting.contains(id) {
-            None
-        } else {
-            self.cursor(id)
-        };
+        let after = self.resume_cursor(id);
         let generation = self.allocate_sub_generation(id);
         self.connection
             .subscribe_thread_from(id, after, rank, generation);
         self.catching_up.insert(id.to_owned());
+        true
+    }
+
+    /// Requests a fresh authoritative snapshot for `id` without changing which threads the
+    /// engine keeps. Returns `false` when `id` is not currently subscribed.
+    pub fn refresh_thread(&mut self, id: &str) -> bool {
+        if !self.subscribed.contains_key(id) {
+            return false;
+        }
+        self.reset(id);
         true
     }
 
@@ -624,11 +752,7 @@ impl Engine {
             ix.opened_at = now_ms();
         }
         // The open thread catches up first.
-        let after = if self.resetting.contains(id) {
-            None
-        } else {
-            self.cursor(id)
-        };
+        let after = self.resume_cursor(id);
         if self.subscribed.get(id) != Some(&0) {
             let generation = if self.subscribed.contains_key(id) {
                 self.sub_generation
@@ -1052,6 +1176,9 @@ impl Engine {
     /// non-open kept threads stay live-subscribed (attention first, then working, then most
     /// recently updated). Older idle threads beyond the cap leave their live streams while
     /// keeping their device rows so opening one catches up via `changesAfterSequence`.
+    /// With [`Settings::cover_active`] the cap counts idle threads only: every thread that works
+    /// or waits on the user stays live, children included, and one that stops lingers until
+    /// [`Self::kept_due`], when this should run again.
     /// Call it with a synchronized shell only: a thread missing from a shell is judged by its
     /// stored record, never by its absence.
     pub fn update_kept(&mut self, shell: &ShellState) {
@@ -1092,6 +1219,9 @@ impl Engine {
                     .or_insert((3, ix.active_at.max(ix.opened_at)));
             }
         }
+        if self.settings.cover_active {
+            self.want_active(shell, &own, &mut want);
+        }
         let kept_disk: HashSet<String> = want.keys().cloned().collect();
         self.kept = Some(kept_disk.clone());
 
@@ -1108,7 +1238,22 @@ impl Engine {
             .map(|(id, (tier, at))| (tier, std::cmp::Reverse(at), id))
             .collect();
         background.sort();
-        if let Some(cap) = self.settings.max_background_subscriptions {
+        if self.settings.cover_active {
+            // Only idle threads count against the cap: working, waiting and stopping ones
+            // (tiers 1 and 2) all stay live, ahead of the idle ones.
+            let cap = self
+                .settings
+                .max_background_subscriptions
+                .unwrap_or(usize::MAX);
+            let mut idle = 0;
+            background.retain(|(tier, _, _)| {
+                if *tier <= 2 {
+                    return true;
+                }
+                idle += 1;
+                idle <= cap
+            });
+        } else if let Some(cap) = self.settings.max_background_subscriptions {
             background.truncate(cap);
         }
         let live_bg: HashSet<String> = background.iter().map(|(_, _, id)| id.clone()).collect();
@@ -1180,6 +1325,97 @@ impl Engine {
         if conn_client::perf::enabled() {
             self.perf.kept_ranked = true;
             self.check_kept_current();
+        }
+    }
+
+    /// [`Settings::cover_active`]: adds every thread of `shell` that works or waits on the user,
+    /// children and settled threads included, at tier 1 or 2, and keeps a thread that just
+    /// stopped at tier 2 while it lingers.
+    fn want_active(
+        &mut self,
+        shell: &ShellState,
+        own: &impl Fn(&str) -> bool,
+        want: &mut HashMap<String, (u8, i64)>,
+    ) {
+        let now = std::time::Instant::now();
+        let mut active = HashSet::new();
+        for thread in shell
+            .threads
+            .iter()
+            .filter(|t| t.deleted_at.is_none() && own(&t.id))
+        {
+            if self.missing.contains(&thread.id) {
+                continue;
+            }
+            let tier = match shell.activity(&thread.id) {
+                ThreadActivity::NeedsAttention => 1,
+                ThreadActivity::Working => 2,
+                ThreadActivity::Idle | ThreadActivity::Failed => continue,
+            };
+            let updated = parse_iso8601_epoch_ms(&thread.updated_at).unwrap_or(0);
+            want.insert(thread.id.clone(), (tier, updated));
+            active.insert(thread.id.clone());
+        }
+        for id in self.active.difference(&active) {
+            if self.subscribed.contains_key(id) {
+                self.lingering
+                    .entry(id.clone())
+                    .or_insert((now + SETTLE_LINGER, now + SETTLE_LINGER_MAX));
+            }
+        }
+        let shown = |id: &str| {
+            shell
+                .find_thread(id)
+                .filter(|t| t.deleted_at.is_none() && own(id))
+        };
+        self.lingering.retain(|id, (soft, hard)| {
+            !active.contains(id)
+                && !self.missing.contains(id)
+                && self.subscribed.contains_key(id)
+                && shown(id).is_some()
+                && (now < *soft || (now < *hard && self.catching_up.contains(id)))
+        });
+        for id in self.lingering.keys() {
+            let updated = shown(id)
+                .and_then(|t| parse_iso8601_epoch_ms(&t.updated_at))
+                .unwrap_or(0);
+            want.entry(id.clone())
+                .and_modify(|(tier, _)| *tier = (*tier).min(2))
+                .or_insert((2, updated));
+        }
+        self.active = active;
+    }
+
+    /// When [`Self::update_kept`] should run again so a thread that stopped leaves its stream;
+    /// `None` while none lingers.
+    #[must_use]
+    pub fn kept_due(&self) -> Option<std::time::Instant> {
+        let now = std::time::Instant::now();
+        self.lingering
+            .values()
+            .map(|(soft, hard)| if *soft > now { *soft } else { *hard })
+            .min()
+    }
+
+    /// How many threads this engine streams, by reason.
+    #[must_use]
+    pub fn coverage(&self) -> Coverage {
+        let open: HashSet<&str> = self.open.iter().map(String::as_str).collect();
+        let background = || {
+            self.subscribed
+                .keys()
+                .filter(|id| !open.contains(id.as_str()))
+        };
+        let lingering = background()
+            .filter(|id| self.lingering.contains_key(*id))
+            .count();
+        let active = background().filter(|id| self.active.contains(*id)).count();
+        Coverage {
+            subscribed: self.subscribed.len(),
+            active: active + lingering,
+            idle: background().count() - active - lingering,
+            lingering,
+            catching_up: self.catching_up.len(),
         }
     }
 
@@ -1396,6 +1632,92 @@ fn history_page(
     Ok((from_json(Value::Object(page))?, controls))
 }
 
+/// One bounded fill pass of [`Engine::fill`], off the engine on its runtime.
+struct Fill {
+    thread: String,
+    want: usize,
+    jobs: mpsc::UnboundedSender<Job>,
+    connection: Connection,
+    filling: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Fill {
+    async fn run(self) {
+        if let Ok(_permit) = self.gate.clone().acquire_owned().await {
+            let started = std::time::Instant::now();
+            let (pages, turns) = self.pages().await;
+            if pages > 0 {
+                conn_client::perf_log!(
+                    "sync.ready thread={} pages={pages} turns={turns} +{:.1}ms",
+                    self.thread,
+                    conn_client::perf::ms_since(started)
+                );
+            }
+        }
+        self.filling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.thread);
+    }
+
+    /// Returns the pages written and the turns the device then held, as far as measured.
+    async fn pages(&self) -> (usize, usize) {
+        let mut written = 0;
+        let mut turns = 0;
+        let mut last: Option<String> = None;
+        for _ in 0..READY_PAGES_PER_PASS {
+            let (reply, rx) = oneshot::channel();
+            let job = Job::Depth {
+                thread: self.thread.clone(),
+                want: self.want,
+                reply,
+            };
+            if self.jobs.send(job).is_err() {
+                break;
+            }
+            let Some(depth) = rx.await.ok().flatten() else {
+                break;
+            };
+            turns = depth.turns;
+            // An empty tail has no place to attach a page, and a cursor that did not move
+            // means the last page could not attach: stop rather than fetch it again.
+            let Some(older) = depth
+                .older
+                .filter(|older| depth.turns < self.want && last.as_ref() != Some(older))
+                .filter(|_| depth.floor.is_some())
+            else {
+                break;
+            };
+            last = Some(older.clone());
+            let Ok(page) = self
+                .connection
+                .fetch_thread_history_page(&self.thread, &older)
+                .await
+            else {
+                break;
+            };
+            let Some(write) = page_write(&self.thread, &page, depth.floor) else {
+                break;
+            };
+            let (reply, rx) = oneshot::channel();
+            let job = Job::Extend {
+                thread: self.thread.clone(),
+                older,
+                write,
+                reply,
+            };
+            if self.jobs.send(job).is_err() {
+                break;
+            }
+            if rx.await.unwrap_or(false) {
+                written += 1;
+            }
+        }
+        (written, turns)
+    }
+}
+
 fn held_from(id: &str, window: Window) -> Held {
     let source = if window.timeline.is_empty() {
         "server"
@@ -1444,6 +1766,7 @@ async fn run(
     let mut batch: HashMap<String, ThreadWrite> = HashMap::new();
     let mut reads: Reads = vec![];
     let mut flushes: Flushes = vec![];
+    let mut fills: Fills = vec![];
     // Threads whose rows a failed write lost: their cursor stays until a fresh window, so a
     // later write cannot move it past the lost change.
     let mut frozen: HashSet<String> = HashSet::new();
@@ -1454,6 +1777,7 @@ async fn run(
     loop {
         if batch.is_empty()
             && reads.is_empty()
+            && fills.is_empty()
             && flushes.is_empty()
             && shell.is_none()
             && !vacuum_due
@@ -1462,7 +1786,14 @@ async fn run(
                 return;
             }
             match jobs.recv().await {
-                Some(job) => take(job, &mut batch, &mut reads, &mut shell, &mut flushes),
+                Some(job) => take(
+                    job,
+                    &mut batch,
+                    &mut reads,
+                    &mut shell,
+                    &mut flushes,
+                    &mut fills,
+                ),
                 None => return,
             }
         }
@@ -1471,10 +1802,18 @@ async fn run(
         let due = tokio::time::Instant::now() + WRITE_WINDOW;
         loop {
             while let Ok(job) = jobs.try_recv() {
-                take(job, &mut batch, &mut reads, &mut shell, &mut flushes);
+                take(
+                    job,
+                    &mut batch,
+                    &mut reads,
+                    &mut shell,
+                    &mut flushes,
+                    &mut fills,
+                );
             }
             if closed
                 || !reads.is_empty()
+                || !fills.is_empty()
                 || !flushes.is_empty()
                 || shell.is_some()
                 || batch.is_empty()
@@ -1482,7 +1821,14 @@ async fn run(
                 break;
             }
             match tokio::time::timeout_at(due, jobs.recv()).await {
-                Ok(Some(job)) => take(job, &mut batch, &mut reads, &mut shell, &mut flushes),
+                Ok(Some(job)) => take(
+                    job,
+                    &mut batch,
+                    &mut reads,
+                    &mut shell,
+                    &mut flushes,
+                    &mut fills,
+                ),
                 Ok(None) => {
                     closed = true;
                     break;
@@ -1530,6 +1876,36 @@ async fn run(
                 }
             }
         }
+        // Fill passes measure and extend after the writes before them, between reads.
+        for fill in fills.drain(..) {
+            match fill {
+                FillJob::Depth {
+                    thread,
+                    want,
+                    reply,
+                } => {
+                    let depth = if frozen.contains(&thread) {
+                        None
+                    } else {
+                        db::depth(&pool, &env, &thread, want).await.ok().flatten()
+                    };
+                    let _ = reply.send(depth);
+                }
+                FillJob::Extend {
+                    thread,
+                    older,
+                    write,
+                    reply,
+                } => {
+                    let written = !frozen.contains(&thread)
+                        && db::extend(&pool, &env, &thread, &older, write)
+                            .await
+                            .inspect_err(|e| eprintln!("conn-cache: fill failed: {e}"))
+                            .unwrap_or(false);
+                    let _ = reply.send(written);
+                }
+            }
+        }
         // Serve reads before shell saves so multi-MB shell JSON never blocks thread opens, but
         // only for a few turns in a row, so reads that keep coming cannot starve the rest.
         if !reads.is_empty() {
@@ -1548,7 +1924,14 @@ async fn run(
         // Flushes taken from here on may follow jobs this turn has not done yet.
         let answerable = flushes.len();
         while let Ok(job) = jobs.try_recv() {
-            take(job, &mut batch, &mut reads, &mut shell, &mut flushes);
+            take(
+                job,
+                &mut batch,
+                &mut reads,
+                &mut shell,
+                &mut flushes,
+                &mut fills,
+            );
         }
         if !reads.is_empty() && read_turns < MAX_READ_TURNS {
             continue;
@@ -1580,6 +1963,22 @@ async fn run(
 
 type Reads = Vec<(String, Read, oneshot::Sender<Option<Window>>)>;
 type Flushes = Vec<oneshot::Sender<()>>;
+type Fills = Vec<FillJob>;
+
+/// A [`Job::Depth`] or [`Job::Extend`] waiting for the database task.
+enum FillJob {
+    Depth {
+        thread: String,
+        want: usize,
+        reply: oneshot::Sender<Option<db::Depth>>,
+    },
+    Extend {
+        thread: String,
+        older: String,
+        write: ThreadWrite,
+        reply: oneshot::Sender<bool>,
+    },
+}
 
 fn take(
     job: Job,
@@ -1587,6 +1986,7 @@ fn take(
     reads: &mut Reads,
     shell: &mut Option<Box<ShellState>>,
     flushes: &mut Flushes,
+    fills: &mut Fills,
 ) {
     match job {
         Job::Write(thread, write) => match batch.get_mut(&thread) {
@@ -1602,6 +2002,26 @@ fn take(
         } => reads.push((thread, read, reply)),
         Job::Shell(list) => *shell = Some(list),
         Job::Flush(reply) => flushes.push(reply),
+        Job::Depth {
+            thread,
+            want,
+            reply,
+        } => fills.push(FillJob::Depth {
+            thread,
+            want,
+            reply,
+        }),
+        Job::Extend {
+            thread,
+            older,
+            write,
+            reply,
+        } => fills.push(FillJob::Extend {
+            thread,
+            older,
+            write,
+            reply,
+        }),
     }
 }
 
@@ -2909,6 +3329,8 @@ mod tests {
             Settings {
                 threads_in_memory: Some(0),
                 max_background_subscriptions: Some(2),
+                cover_active: false,
+                ready_turns: None,
             },
         )
         .await;
@@ -2970,6 +3392,253 @@ mod tests {
             Some(42),
             "rows kept for next open"
         );
+    }
+
+    /// `count` threads of one status, the oldest first, a minute apart from `day`.
+    fn threads_of(prefix: &str, status: &str, count: usize, day: u32) -> Vec<(String, String)> {
+        (0..count)
+            .map(|n| {
+                (
+                    format!("{prefix}-{n:02}"),
+                    format!("2026-11-{day:02}T00:{n:02}:00.000Z"),
+                )
+            })
+            .map(|(id, at)| (id, format!("{status}|{at}")))
+            .collect()
+    }
+
+    /// A shell of `threads` (id, `status|updatedAt`) and `children` (id, parent, status).
+    fn shell_with_children(
+        threads: &[(String, String)],
+        children: &[(&str, &str, &str)],
+    ) -> ShellState {
+        let mut rows: Vec<(&str, &str, &str)> = threads
+            .iter()
+            .map(|(id, spec)| {
+                let (status, at) = spec.split_once('|').unwrap_or((spec, ""));
+                (id.as_str(), status, at)
+            })
+            .collect();
+        rows.extend(
+            children
+                .iter()
+                .map(|(id, _, status)| (*id, *status, "2026-11-01T00:00:00.000Z")),
+        );
+        let mut shell = shell_with_threads(&rows);
+        for (id, parent, _) in children {
+            if let Some(child) = shell.threads.iter_mut().find(|t| t.id == *id) {
+                let mut lineage =
+                    serde_json::to_value(&child.lineage).unwrap_or_else(|e| panic!("{e}"));
+                lineage["parentThreadId"] = json!(parent);
+                lineage["relationshipToParent"] = json!("subagent");
+                child.lineage = serde_json::from_value(lineage).unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+        shell
+    }
+
+    fn covering(cap: usize) -> Settings {
+        Settings {
+            threads_in_memory: Some(0),
+            max_background_subscriptions: Some(cap),
+            cover_active: true,
+            ready_turns: None,
+        }
+    }
+
+    /// Desktop's coverage: more running threads than the background cap all stay live, a
+    /// running child included, ahead of the idle threads, which alone fill the cap. The same
+    /// shell under the default settings (iOS) leaves the oldest running threads without a
+    /// stream and never streams a child.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn covering_keeps_every_running_thread_live_and_caps_idle_ones() {
+        let mut threads = threads_of("idle", "idle", 24, 27);
+        threads.extend(threads_of("run", "running", 26, 20));
+        threads.extend(threads_of("ask", "attention", 1, 10));
+        let shell = shell_with_children(
+            &threads,
+            &[
+                ("child-run", "run-25", "running"),
+                ("child-ask", "run-24", "attention"),
+                ("child-idle", "run-23", "idle"),
+            ],
+        );
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let mut old = engine(&dir.path().join("old.sqlite3"), Settings::default()).await;
+        old.update_kept(&shell);
+        assert_eq!(
+            old.subscribed.len(),
+            20,
+            "the old cap counts running threads"
+        );
+        assert!(
+            !old.subscribed.contains_key("run-00"),
+            "oldest running thread"
+        );
+        assert!(!old.subscribed.contains_key("child-run"));
+        assert!(!old.subscribed.contains_key("child-ask"));
+
+        let mut engine = engine(&dir.path().join("new.sqlite3"), covering(20)).await;
+        engine.update_kept(&shell);
+        for n in 0..26 {
+            assert!(
+                engine.subscribed.contains_key(&format!("run-{n:02}")),
+                "run-{n:02}"
+            );
+        }
+        for id in ["ask-00", "child-run", "child-ask"] {
+            assert!(engine.subscribed.contains_key(id), "{id}");
+        }
+        assert!(!engine.subscribed.contains_key("child-idle"), "idle child");
+        let idle: Vec<&String> = engine
+            .subscribed
+            .keys()
+            .filter(|id| id.starts_with("idle-"))
+            .collect();
+        assert_eq!(idle.len(), 20, "idle threads fill the cap: {idle:?}");
+        assert!(!engine.subscribed.contains_key("idle-00"), "oldest idle");
+        // Questions first, then running, then idle: catch-up opens in this order.
+        let rank = |id: &str| engine.subscribed.get(id).copied().unwrap_or(u32::MAX);
+        assert!(rank("ask-00").max(rank("child-ask")) < rank("run-00"));
+        assert!(rank("run-00") < rank("idle-23"));
+        assert_eq!(
+            engine.coverage(),
+            Coverage {
+                subscribed: 49,
+                active: 29,
+                idle: 20,
+                lingering: 0,
+                catching_up: 49,
+            }
+        );
+        assert_eq!(engine.kept_due(), None);
+    }
+
+    /// A running thread that stops keeps its stream until its last events can land, then
+    /// leaves it like any idle thread past the cap: a listed one keeps its rows, a child is
+    /// dropped as before. A thread that starts again stops lingering.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_stopped_thread_lingers_then_leaves_its_stream() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let mut engine = engine(&dir.path().join("local.sqlite3"), covering(1)).await;
+        let idle = threads_of("idle", "idle", 2, 27);
+        let mut running = idle.clone();
+        running.extend(threads_of("run", "running", 2, 20));
+        engine.update_kept(&shell_with_children(
+            &running,
+            &[("child", "run-01", "running")],
+        ));
+        for id in ["run-00", "run-01", "child"] {
+            assert!(engine.subscribed.contains_key(id), "{id}");
+            engine.catching_up.remove(id);
+        }
+
+        let mut stopped = idle;
+        stopped.extend(threads_of("run", "idle", 2, 20));
+        let stopped_shell = shell_with_children(&stopped, &[("child", "run-01", "idle")]);
+        engine.update_kept(&stopped_shell);
+        for id in ["run-00", "run-01", "child"] {
+            assert!(engine.subscribed.contains_key(id), "{id} lingers");
+        }
+        assert_eq!(engine.coverage().lingering, 3);
+        let due = engine
+            .kept_due()
+            .unwrap_or_else(|| panic!("a recheck is due"));
+        assert!(due > std::time::Instant::now());
+
+        // `run-01` starts again: it is active, not lingering.
+        let mut again = stopped.clone();
+        again.retain(|(id, _)| id != "run-01");
+        again.extend([(
+            "run-01".to_owned(),
+            "running|2026-11-20T00:01:00.000Z".to_owned(),
+        )]);
+        let again_shell = shell_with_children(&again, &[("child", "run-01", "idle")]);
+        engine.update_kept(&again_shell);
+        assert!(!engine.lingering.contains_key("run-01"));
+        assert!(engine.active.contains("run-01"));
+
+        // The linger ends: past the cap, the stopped threads leave their streams.
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap_or_else(std::time::Instant::now);
+        for (soft, hard) in engine.lingering.values_mut() {
+            *soft = past;
+            *hard = past;
+        }
+        engine.update_kept(&again_shell);
+        assert!(
+            !engine.subscribed.contains_key("run-00"),
+            "past the idle cap"
+        );
+        assert!(!engine.subscribed.contains_key("child"));
+        assert!(engine.subscribed.contains_key("run-01"), "running again");
+        assert!(engine.is_kept("run-00"), "a listed thread keeps its rows");
+        assert!(!engine.is_kept("child"), "a child is not kept once idle");
+        assert_eq!(engine.kept_due(), None);
+        assert_eq!(
+            engine.coverage(),
+            Coverage {
+                subscribed: 2,
+                active: 1,
+                idle: 1,
+                lingering: 0,
+                catching_up: 1,
+            }
+        );
+    }
+
+    /// A stopped thread whose stream is still catching up lingers past the short wait, up to
+    /// the longer one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_stopped_thread_catching_up_lingers_longer() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let mut engine = engine(&dir.path().join("local.sqlite3"), covering(0)).await;
+        engine.update_kept(&shell_with_children(
+            &threads_of("run", "running", 1, 20),
+            &[],
+        ));
+        assert!(engine.catching_up.contains("run-00"));
+        let stopped = shell_with_children(&threads_of("run", "idle", 1, 20), &[]);
+        engine.update_kept(&stopped);
+        let now = std::time::Instant::now();
+        let past = now
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap_or(now);
+        if let Some((soft, _)) = engine.lingering.get_mut("run-00") {
+            *soft = past;
+        }
+        engine.update_kept(&stopped);
+        assert!(
+            engine.subscribed.contains_key("run-00"),
+            "still catching up"
+        );
+        assert!(engine.kept_due().is_some_and(|due| due > now));
+        engine.catching_up.remove("run-00");
+        engine.update_kept(&stopped);
+        assert!(!engine.subscribed.contains_key("run-00"));
+    }
+
+    /// Coverage stays within its environment: a merged shell judged for one environment
+    /// leaves the other's running threads and children alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn covering_stays_within_its_environment() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let mut engine = engine(&dir.path().join("local.sqlite3"), covering(20)).await;
+        let mut threads = threads_of("here", "running", 2, 20);
+        threads.extend(threads_of("there", "running", 2, 20));
+        let shell = shell_with_children(
+            &threads,
+            &[
+                ("there-child", "there-00", "running"),
+                ("here-child", "here-00", "running"),
+            ],
+        );
+        engine.update_kept_where(&shell, |id| id.starts_with("here"));
+        let mut live: Vec<&str> = engine.subscribed.keys().map(String::as_str).collect();
+        live.sort_unstable();
+        assert_eq!(live, ["here-00", "here-01", "here-child"]);
     }
 
     /// An open dead thread forgotten via `forget_missing` is skipped by subsequent `update_kept`

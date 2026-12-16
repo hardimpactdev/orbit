@@ -4,12 +4,12 @@
 /** The exported document and its sha256, as on disk when this file was written. */
 export const source = {
   "document": "docs/openapi.json",
-  "sha256": "94a9b02c4534d9dcc2cf24ab3421be88d08676575abb8ab29fd9f3f9f916da0d",
+  "sha256": "c58a97a949f94cdd34eb8f08a9dd5fc64f529b284a07baecebd067db227ec90f",
   "openapi": "3.1.0",
   "version": "0.1.0"
 } as const;
 
-/** Operations a panel may and may not call through the scoped `orbit.gateway` bridge. */
+/** Operations a panel may and may not call through the `api.send` bridge. */
 export const scope = {
   "origin": "https://gateway.orbit",
   "eligible": {

@@ -1543,20 +1543,28 @@ impl RightPanel {
             project_id: self.project_id.clone(),
             workspace_root: self.workspace_root.clone(),
             settings: None,
+            mcp: self.web_panel_mcp_scope(),
         }
+    }
+
+    /// The shown owner's MCP scope, the same for every bridged panel.
+    #[cfg(feature = "panel-mcp")]
+    fn web_panel_mcp_scope(&self) -> web_panel::WebPanelMcpScope {
+        let local_project = matches!(self.mcp_editor_scope, McpEditorScope::Project(_))
+            && self.linked_environment.is_none();
+        web_panel::WebPanelMcpScope {
+            project_key: self.mcp_project_key.clone(),
+            workspace_root: self.workspace_root.clone().filter(|_| local_project),
+        }
+    }
+
+    #[cfg(not(feature = "panel-mcp"))]
+    fn web_panel_mcp_scope(&self) -> web_panel::WebPanelMcpScope {
+        web_panel::WebPanelMcpScope::default()
     }
 
     fn web_panel_context_for_addon(&self, id: &str) -> web_panel::WebPanelContext {
         let mut context = self.web_panel_context();
-        #[cfg(feature = "panel-mcp")]
-        if id == addons::MCP_ADDON_ID {
-            context.project_id = self.mcp_project_key.clone();
-            if !matches!(self.mcp_editor_scope, McpEditorScope::Project(_))
-                || self.linked_environment.is_some()
-            {
-                context.workspace_root = None;
-            }
-        }
         context.settings =
             addons::find_addon(id, &self.addons).and_then(|a| a.manifest.settings.clone());
         context
@@ -1949,7 +1957,8 @@ impl RightPanel {
         };
         #[cfg(feature = "panel-mcp")]
         let scope = context
-            .project_id
+            .mcp
+            .project_key
             .clone()
             .map_or(McpEditorScope::General, McpEditorScope::Project);
         let host = if let Some(host) = self
@@ -1996,12 +2005,12 @@ impl RightPanel {
             }
             host
         };
+        // Every bridged host takes its MCP scope from its owner, whatever its panel id. The
+        // owner's local folder is already filtered out of `context.mcp` for a linked owner.
         #[cfg(feature = "panel-mcp")]
-        if matches!(tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID) {
-            host.update(cx, |host, _| {
-                host.bind_mcp_editor(&scope, false, Some(&owner.environment))
-            });
-        }
+        host.update(cx, |host, _| {
+            host.bind_mcp_editor(&scope, false, Some(&owner.environment))
+        });
         host.update(cx, |page, _| page.last_used = std::time::Instant::now());
         // The caller starts its tool or preview operation in this same update.
         let panel = cx.weak_entity();
@@ -3468,7 +3477,7 @@ impl RightPanel {
                 || matches!(&self.tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID))
                 && matches!(
                     addons::current_mcp_addon_route(&self.addons),
-                    addons::McpAddonRoute::Official(_)
+                    addons::McpAddonRoute::Ready(_)
                 );
             if !is_mcp_surface {
                 return None;
@@ -3607,7 +3616,7 @@ impl RightPanel {
     }
 }
 
-/// Handles trusted bundled web-panel host actions.
+/// Handles host actions from bridged web panels, whatever their panel id.
 impl RightPanel {
     fn handle_web_panel_host_action(
         &mut self,
@@ -3892,20 +3901,16 @@ mod right_panel_bridge_tests {
 
         let temp = tempfile::TempDir::new().expect("tempdir");
         let bundled = temp.path().join("bundled");
-        let pr_dir = bundled.join(web_host_bridge::PULL_REQUEST_ADDON_ID);
+        let pr_dir = bundled.join(addons::PULL_REQUEST_ADDON_ID);
         std::fs::create_dir_all(pr_dir.join("dist")).expect("mkdir");
         std::fs::write(pr_dir.join("dist/index.html"), "<!doctype html>").expect("write html");
         std::fs::write(
             pr_dir.join("conn-panel.json"),
             json!({
-                "id": web_host_bridge::PULL_REQUEST_ADDON_ID,
+                "id": addons::PULL_REQUEST_ADDON_ID,
                 "name": "Pull request",
                 "entry": "dist/index.html",
-                "capabilities": [
-                    web_host_bridge::CAPABILITY_CONN_RPC_PULL_REQUESTS,
-                    web_host_bridge::CAPABILITY_CONN_EVENTS_PULL_REQUESTS,
-                    web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS
-                ]
+                "capabilities": ["api.send"]
             })
             .to_string(),
         )
@@ -3930,7 +3935,7 @@ mod right_panel_bridge_tests {
 
         let owner_a = PanelOwner::new("env-a", "thread-a");
         let owner_b = PanelOwner::new("env-b", "thread-b");
-        let addon_id = web_host_bridge::PULL_REQUEST_ADDON_ID;
+        let addon_id = addons::PULL_REQUEST_ADDON_ID;
         let prompts_received = Arc::new(AtomicUsize::new(0));
         let prompts_clone = Arc::clone(&prompts_received);
 
@@ -4215,7 +4220,8 @@ mod right_panel_bridge_tests {
                             external_url: Some("https://panel-dev.orbit-panel.test:5173".into()),
                             is_preview_route: false,
                             static_root: None,
-                            capabilities: vec![super::web_bridge::CAPABILITY_ORBIT_GATEWAY.into()],
+                            capabilities: vec![super::web_bridge::CAPABILITY_API_SEND.into()],
+                            registered_origins: std::collections::HashSet::new(),
                             requests_store: None,
                         },
                         tokens.clone(),

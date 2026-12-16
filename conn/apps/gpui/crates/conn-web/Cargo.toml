@@ -16,15 +16,20 @@ url.workspace = true
 
 # CEF download/verify/unpack dependencies. CEF itself downloads on first use at runtime.
 bzip2.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+plist.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 tar.workspace = true
 ureq.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 cef.workspace = true
 cef-dll-sys.workspace = true
-libc.workspace = true
 
 [dev-dependencies]
 # `tests/sqlite_across_cef.rs` opens the same bundled SQLite that `conn-cache` gives `conn-app`.
@@ -34,6 +39,10 @@ tokio.workspace = true
 
 [build-dependencies]
 cc.workspace = true
+
+[[bin]]
+name = "conn-cef-helper"
+path = "src/bin/conn_cef_helper.rs"
 
 [[example]]
 name = "cef_smoke"

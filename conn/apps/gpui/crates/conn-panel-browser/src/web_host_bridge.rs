@@ -1,19 +1,20 @@
-//! Bundled-only host RPC, pull-request diff, SSE event stream, and host-action endpoints for
+//! Host RPC, pull-request diff, SSE event stream, and host-action endpoints for
 //! [`super::web_bridge::WebBridge`].
 //!
 //! Security model:
-//! - Only bundled panels served from their own canonical folder directly inside the app bundle's
-//!   `Contents/Resources/panels` (or dev/automation `CONN_BUNDLED_PANELS_DIR` fallback) may hold any
-//!   `conn.*` capability, and only for their own declared `(panel_id, capability)` pair.
-//! - Every `/conn/*` endpoint requires the session's 256-bit bearer token, enforces exact
-//!   same-origin matching against the bridge's own loopback origin, and checks fine-grained
-//!   per-method / per-command / per-action allowlists.
+//! - A panel whose registration enables the bridge (`api.send`, at an origin that registration
+//!   names) may use every endpoint here. No panel id and no install location takes part; older
+//!   capability names grant nothing.
+//! - Every `/conn/*` endpoint requires the session's 256-bit bearer token, serves only requests
+//!   without an `Origin` or from the panel's mounted registered origin (the bridge's own loopback
+//!   origin for static files), and keeps its safety checks: the allowed Conn calls and the
+//!   commands that may be dispatched, typed parsing and size limits, and URL validation on host
+//!   actions.
 //! - Server RPCs and streams route through the owning thread's live `conn_client::Connection`
 //!   (primary or linked environment automatically), so server bearer tokens never enter CEF.
 
 use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -30,27 +31,6 @@ use tokio::sync::{broadcast, mpsc, watch};
 use super::web_bridge::{build_http_response, json_error_body, read_exact_body_bytes};
 use crate::orbit_tasks::OrbitTasksRuntime;
 
-/// Bundled Linked items web panel id (`apps/gpui/panels/linked-items`).
-pub const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
-/// Bundled Tasks web panel id (`apps/gpui/panels/tasks`).
-pub const TASKS_ADDON_ID: &str = "tasks-addon";
-/// Bundled Pull request + Inbox web panel id (`apps/gpui/panels/pull-request`).
-pub const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
-
-/// Capability allowing the bundled Linked items panel to call its allowlisted server RPCs.
-pub const CAPABILITY_CONN_RPC_LINKED_ITEMS: &str = "conn.rpc.linked_items";
-/// Capability allowing the bundled Pull request panel to call its allowlisted server RPCs and
-/// `POST /conn/pull-requests/diff`.
-pub const CAPABILITY_CONN_RPC_PULL_REQUESTS: &str = "conn.rpc.pull_requests";
-/// Capability allowing the bundled Linked items panel to subscribe to its live SSE feeds.
-pub const CAPABILITY_CONN_EVENTS_LINKED_ITEMS: &str = "conn.events.linked_items";
-/// Capability allowing the bundled Tasks panel to subscribe to app-level Orbit NATS updates.
-pub const CAPABILITY_CONN_EVENTS_ORBIT_TASKS: &str = "conn.events.orbit_tasks";
-/// Capability allowing the bundled Pull request panel to subscribe to PR refresh & shell SSE feeds.
-pub const CAPABILITY_CONN_EVENTS_PULL_REQUESTS: &str = "conn.events.pull_requests";
-/// Capability allowing trusted bundled panels to dispatch allowlisted desktop shell intents.
-pub const CAPABILITY_CONN_HOST_ACTIONS: &str = "conn.host.actions";
-
 /// Maximum request body accepted by `/conn/rpc`, `/conn/pull-requests/diff`, and `/conn/host-action`.
 const MAX_HOST_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum UTF-8 byte length of a prompt submitted through `HostPanelAction::SendPrompt`.
@@ -61,6 +41,14 @@ const MAX_SSE_CLIENTS: usize = 8;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 /// Upper bound for writing one SSE frame so a stalled client cannot block bridge shutdown.
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+use super::web_bridge::CAPABILITY_API_SEND;
+
+/// Whether `capabilities` holds the bridge switch: the whole bridge, or nothing.
+#[must_use]
+pub fn bridge_enabled(capabilities: &HashSet<String>) -> bool {
+    capabilities.contains(CAPABILITY_API_SEND)
+}
 
 const LINKED_ITEMS_RPC_METHODS: &[&str] = &[
     "server.getConfig",
@@ -100,45 +88,7 @@ const PULL_REQUESTS_RPC_METHODS: &[&str] = &[
     "pullRequests.setReaction",
 ];
 
-/// Returns `true` when `panel_id` is allowed to hold the bundled-only `conn.*` `capability`
-/// based on both the explicit `(panel_id, capability)` table and canonical bundle containment.
-#[must_use]
-pub fn bundled_host_capability_eligible(
-    panel_id: &str,
-    capability: &str,
-    served_root: Option<&Path>,
-    bundled_dir: Option<&Path>,
-) -> bool {
-    let pair_allowed = matches!(
-        (panel_id, capability),
-        (
-            LINKED_ITEMS_ADDON_ID,
-            CAPABILITY_CONN_RPC_LINKED_ITEMS
-                | CAPABILITY_CONN_EVENTS_LINKED_ITEMS
-                | CAPABILITY_CONN_HOST_ACTIONS
-        ) | (
-            TASKS_ADDON_ID,
-            CAPABILITY_CONN_EVENTS_ORBIT_TASKS | CAPABILITY_CONN_HOST_ACTIONS
-        ) | (
-            PULL_REQUEST_ADDON_ID,
-            CAPABILITY_CONN_RPC_PULL_REQUESTS
-                | CAPABILITY_CONN_EVENTS_PULL_REQUESTS
-                | CAPABILITY_CONN_HOST_ACTIONS
-        )
-    );
-    if !pair_allowed {
-        return false;
-    }
-    let (Some(root), Some(bundled_dir)) = (served_root, bundled_dir) else {
-        return false;
-    };
-    let (Ok(root), Ok(bundled_dir)) = (root.canonicalize(), bundled_dir.canonicalize()) else {
-        return false;
-    };
-    root.parent() == Some(bundled_dir.as_path())
-}
-
-/// Strictly allowlisted desktop shell intents dispatched by bundled panels via `POST /conn/host-action`.
+/// Strictly allowlisted desktop shell intents dispatched by bridged panels via `POST /conn/host-action`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum HostPanelAction {
@@ -190,12 +140,12 @@ pub enum HostPanelAction {
     },
 }
 
-/// Live host handles wired into [`super::web_bridge::WebBridge`] for trusted bundled panels.
+/// Live host handles wired into [`super::web_bridge::WebBridge`] for bridged panels.
 #[derive(Clone, Default)]
 pub struct HostBridgeRuntime {
     /// Dynamic owning thread [`Connection`] (`primary` or linked environment).
     pub connection: Option<watch::Receiver<Option<Connection>>>,
-    /// App-owned Orbit Tasks NATS runtime for `conn.events.orbit_tasks`.
+    /// App-owned Orbit Tasks NATS runtime for the `orbit_tasks` events.
     pub orbit_tasks: Option<Arc<OrbitTasksRuntime>>,
     /// Channel delivering validated [`HostPanelAction`] intents to `WebPanelHost`.
     pub host_action_tx: Option<mpsc::Sender<HostPanelAction>>,
@@ -214,22 +164,25 @@ impl fmt::Debug for HostBridgeRuntime {
 /// Shared state held inside `BridgeState` for `/conn/*` endpoints.
 #[derive(Debug)]
 pub struct HostBridgeState {
-    pub local_origin: String,
+    /// The registered origin the panel is mounted at (the bridge's own origin for static files);
+    /// `None` serves no page origin.
+    pub mounted_origin: Option<String>,
     pub runtime: HostBridgeRuntime,
     active_sse: Arc<AtomicUsize>,
 }
 
 impl HostBridgeState {
-    pub fn new(local_origin: String, runtime: HostBridgeRuntime) -> Self {
+    pub fn new(mounted_origin: Option<String>, runtime: HostBridgeRuntime) -> Self {
         Self {
-            local_origin,
+            mounted_origin,
             runtime,
             active_sse: Arc::new(AtomicUsize::new(0)),
         }
     }
 
+    /// The bridge-wide origin rule, re-checked here: no `Origin`, or the mounted origin.
     fn origin_allowed(&self, origin: Option<&str>) -> bool {
-        !origin.is_some_and(|o| o != self.local_origin)
+        origin.is_none_or(|origin| self.mounted_origin.as_deref() == Some(origin))
     }
 
     fn current_connection(&self) -> Option<Connection> {
@@ -248,30 +201,20 @@ struct ConnRpcRequest {
     payload: Value,
 }
 
-/// Checks whether `method` (and for `orchestration.dispatchCommand`, its `payload.type`) is
-/// permitted by `capabilities`.
+/// Checks whether a bridged panel may call `method` (and for `orchestration.dispatchCommand`,
+/// its `payload.type`): the allowed Conn calls, the same list for every bridged panel.
 #[must_use]
 pub fn is_conn_rpc_allowed(capabilities: &HashSet<String>, method: &str, payload: &Value) -> bool {
+    if !bridge_enabled(capabilities) {
+        return false;
+    }
     if method == "orchestration.dispatchCommand" {
-        if !capabilities.contains(CAPABILITY_CONN_RPC_LINKED_ITEMS) {
-            return false;
-        }
         return payload
             .get("type")
             .and_then(Value::as_str)
             .is_some_and(|cmd_type| LINKED_ITEMS_DISPATCH_COMMANDS.contains(&cmd_type));
     }
-    if capabilities.contains(CAPABILITY_CONN_RPC_LINKED_ITEMS)
-        && LINKED_ITEMS_RPC_METHODS.contains(&method)
-    {
-        return true;
-    }
-    if capabilities.contains(CAPABILITY_CONN_RPC_PULL_REQUESTS)
-        && PULL_REQUESTS_RPC_METHODS.contains(&method)
-    {
-        return true;
-    }
-    false
+    LINKED_ITEMS_RPC_METHODS.contains(&method) || PULL_REQUESTS_RPC_METHODS.contains(&method)
 }
 
 /// Validates that `raw` is a clean `http://` or `https://` URL with a non-empty host,
@@ -288,13 +231,14 @@ pub fn is_http_or_https_url(raw: &str) -> bool {
     matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty())
 }
 
-/// Validates both capability authorization and payload invariants for a [`HostPanelAction`].
+/// Validates the bridge switch and payload invariants for a [`HostPanelAction`]. Any bridged
+/// panel may call any host action; URLs, prompts and ids keep their checks.
 pub fn validate_host_action(
     capabilities: &HashSet<String>,
     action: &HostPanelAction,
 ) -> Result<(), (u16, &'static str)> {
-    if !capabilities.contains(CAPABILITY_CONN_HOST_ACTIONS) {
-        return Err((403, "Missing capability: conn.host.actions"));
+    if !bridge_enabled(capabilities) {
+        return Err((403, "Missing capability: api.send"));
     }
     match action {
         HostPanelAction::OpenPullRequest {
@@ -304,12 +248,6 @@ pub fn validate_host_action(
             number,
             url,
         } => {
-            let domain_ok = capabilities.contains(CAPABILITY_CONN_RPC_LINKED_ITEMS)
-                || capabilities.contains(CAPABILITY_CONN_EVENTS_ORBIT_TASKS)
-                || capabilities.contains(CAPABILITY_CONN_RPC_PULL_REQUESTS);
-            if !domain_ok {
-                return Err((403, "Panel is not permitted to open pull requests"));
-            }
             if project_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
                 return Err((400, "Invalid pull request projectId"));
             }
@@ -322,16 +260,8 @@ pub fn validate_host_action(
             }
             Ok(())
         }
-        HostPanelAction::OpenPullRequestsInbox => {
-            if !capabilities.contains(CAPABILITY_CONN_RPC_PULL_REQUESTS) {
-                return Err((403, "Panel is not permitted to open pull requests inbox"));
-            }
-            Ok(())
-        }
+        HostPanelAction::OpenPullRequestsInbox | HostPanelAction::CloseTaskAgent => Ok(()),
         HostPanelAction::OpenIssue { url, .. } => {
-            if !capabilities.contains(CAPABILITY_CONN_RPC_LINKED_ITEMS) {
-                return Err((403, "Panel is not permitted to open issues"));
-            }
             if !is_http_or_https_url(url) {
                 return Err((400, "Invalid issue URL"));
             }
@@ -344,9 +274,6 @@ pub fn validate_host_action(
             Ok(())
         }
         HostPanelAction::SendPrompt { prompt } => {
-            if !capabilities.contains(CAPABILITY_CONN_RPC_PULL_REQUESTS) {
-                return Err((403, "Panel is not permitted to send chat prompts"));
-            }
             if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
                 return Err((400, "Invalid prompt payload"));
             }
@@ -357,17 +284,8 @@ pub fn validate_host_action(
             thread_id,
             ..
         } => {
-            if !capabilities.contains(CAPABILITY_CONN_EVENTS_ORBIT_TASKS) {
-                return Err((403, "Panel is not permitted to open task agents"));
-            }
             if environment_id.trim().is_empty() || thread_id.trim().is_empty() {
                 return Err((400, "environmentId and threadId are required"));
-            }
-            Ok(())
-        }
-        HostPanelAction::CloseTaskAgent => {
-            if !capabilities.contains(CAPABILITY_CONN_EVENTS_ORBIT_TASKS) {
-                return Err((403, "Panel is not permitted to close task agents"));
             }
             Ok(())
         }
@@ -378,21 +296,6 @@ pub fn validate_host_action(
             Ok(())
         }
     }
-}
-
-/// Returns `true` if `capabilities` grants at least one `conn.rpc.*` capability.
-#[must_use]
-pub fn has_any_conn_rpc_capability(capabilities: &HashSet<String>) -> bool {
-    capabilities.contains(CAPABILITY_CONN_RPC_LINKED_ITEMS)
-        || capabilities.contains(CAPABILITY_CONN_RPC_PULL_REQUESTS)
-}
-
-/// Returns `true` if `capabilities` grants at least one `conn.events.*` subscription.
-#[must_use]
-pub fn has_any_conn_events_capability(capabilities: &HashSet<String>) -> bool {
-    capabilities.contains(CAPABILITY_CONN_EVENTS_LINKED_ITEMS)
-        || capabilities.contains(CAPABILITY_CONN_EVENTS_ORBIT_TASKS)
-        || capabilities.contains(CAPABILITY_CONN_EVENTS_PULL_REQUESTS)
 }
 
 fn client_error_response(err: ClientError, cors: &str) -> Vec<u8> {
@@ -439,13 +342,13 @@ pub async fn handle_conn_rpc(
             &json_error_body("Origin not allowed"),
         );
     }
-    if !has_any_conn_rpc_capability(capabilities) {
+    if !bridge_enabled(capabilities) {
         return build_http_response(
             403,
             "Forbidden",
             json_ct,
             cors,
-            &json_error_body("Missing conn.rpc.* capability"),
+            &json_error_body("Missing capability: api.send"),
         );
     }
     if content_length > MAX_HOST_JSON_BODY_BYTES {
@@ -489,7 +392,7 @@ pub async fn handle_conn_rpc(
             "Forbidden",
             json_ct,
             cors,
-            &json_error_body("Method not allowed for this panel's capabilities"),
+            &json_error_body("Method not allowed for panels"),
         );
     }
     let Some(conn) = host.current_connection() else {
@@ -531,13 +434,13 @@ pub async fn handle_conn_pull_request_diff(
             &json_error_body("Origin not allowed"),
         );
     }
-    if !capabilities.contains(CAPABILITY_CONN_RPC_PULL_REQUESTS) {
+    if !bridge_enabled(capabilities) {
         return build_http_response(
             403,
             "Forbidden",
             json_ct,
             cors,
-            &json_error_body("Missing capability: conn.rpc.pull_requests"),
+            &json_error_body("Missing capability: api.send"),
         );
     }
     if content_length > MAX_HOST_JSON_BODY_BYTES {
@@ -609,13 +512,13 @@ pub async fn handle_conn_host_action(
             &json_error_body("Origin not allowed"),
         );
     }
-    if !capabilities.contains(CAPABILITY_CONN_HOST_ACTIONS) {
+    if !bridge_enabled(capabilities) {
         return build_http_response(
             403,
             "Forbidden",
             json_ct,
             cors,
-            &json_error_body("Missing capability: conn.host.actions"),
+            &json_error_body("Missing capability: api.send"),
         );
     }
     if content_length > MAX_HOST_JSON_BODY_BYTES {
@@ -782,21 +685,17 @@ impl ActiveServerStreams {
         let Some(conn) = conn else {
             return;
         };
-        let want_linked = capabilities.contains(CAPABILITY_CONN_EVENTS_LINKED_ITEMS);
-        let want_pr = capabilities.contains(CAPABILITY_CONN_EVENTS_PULL_REQUESTS);
-        let mut subs: Vec<(&'static str, &'static str)> = Vec::new();
-        if want_linked {
-            subs.push((
+        if !bridge_enabled(capabilities) {
+            return;
+        }
+        let subs: [(&'static str, &'static str); 3] = [
+            (
                 "pullRequests.subscribeLinkedThreadRefreshes",
                 "pullRequests.linkedThreadRefresh",
-            ));
-        }
-        if want_pr {
-            subs.push(("pullRequests.subscribeRefreshes", "pullRequests.refresh"));
-        }
-        if want_linked || want_pr {
-            subs.push(("orchestration.subscribeShell", "orchestration.shell"));
-        }
+            ),
+            ("pullRequests.subscribeRefreshes", "pullRequests.refresh"),
+            ("orchestration.subscribeShell", "orchestration.shell"),
+        ];
         for (rpc_tag, sse_event) in subs {
             let (stream_id, mut rx) = conn.stream_json(rpc_tag, json!({}));
             self.stream_ids.push(stream_id);
@@ -850,13 +749,13 @@ pub async fn handle_conn_events_sse(
         let _ = stream.shutdown().await;
         return;
     }
-    if !has_any_conn_events_capability(capabilities) {
+    if !bridge_enabled(capabilities) {
         let resp = build_http_response(
             403,
             "Forbidden",
             json_ct,
             cors,
-            &json_error_body("Missing conn.events.* capability"),
+            &json_error_body("Missing capability: api.send"),
         );
         let _ = stream.write_all(&resp).await;
         let _ = stream.shutdown().await;
@@ -891,64 +790,47 @@ pub async fn handle_conn_events_sse(
         return;
     }
 
-    let want_server = capabilities.contains(CAPABILITY_CONN_EVENTS_LINKED_ITEMS)
-        || capabilities.contains(CAPABILITY_CONN_EVENTS_PULL_REQUESTS);
+    // The bridge switch subscribes to every stream: the owner's server refreshes and shell
+    // updates, and the app's Orbit Tasks feed.
     let (mut server_tx, mut server_rx) = mpsc::channel::<ServerStreamMsg>(128);
     let mut server_streams = ActiveServerStreams::empty();
-    let mut conn_rx = if want_server {
-        host.runtime.connection.clone()
-    } else {
-        None
-    };
-
-    if want_server {
-        let initial_conn = conn_rx
-            .as_mut()
-            .and_then(|rx| rx.borrow_and_update().clone());
-        let connected = initial_conn.is_some();
-        if write_sse_with_timeout(
-            &mut write_half,
-            &format_sse_event("connection", &json!({ "connected": connected })),
-        )
-        .await
-        .is_err()
-        {
-            return;
-        }
-        server_streams.open_for(initial_conn, capabilities, &server_tx);
+    let mut conn_rx = host.runtime.connection.clone();
+    let initial_conn = conn_rx
+        .as_mut()
+        .and_then(|rx| rx.borrow_and_update().clone());
+    let connected = initial_conn.is_some();
+    if write_sse_with_timeout(
+        &mut write_half,
+        &format_sse_event("connection", &json!({ "connected": connected })),
+    )
+    .await
+    .is_err()
+    {
+        return;
     }
+    server_streams.open_for(initial_conn, capabilities, &server_tx);
 
-    let want_orbit = capabilities.contains(CAPABILITY_CONN_EVENTS_ORBIT_TASKS);
-    let mut orbit_status_rx = if want_orbit {
-        host.runtime
-            .orbit_tasks
-            .as_ref()
-            .and_then(|rt| rt.live_status())
-    } else {
-        None
-    };
-    let mut orbit_inv_rx = if want_orbit {
-        host.runtime
-            .orbit_tasks
-            .as_ref()
-            .and_then(|rt| rt.subscribe_task_invalidations())
-    } else {
-        None
-    };
-
-    if want_orbit {
-        let initial_status = orbit_status_rx
-            .as_mut()
-            .map_or("polling", |rx| live_status_str(*rx.borrow_and_update()));
-        if write_sse_with_timeout(
-            &mut write_half,
-            &format_sse_event("orbit.tasks.status", &json!({ "status": initial_status })),
-        )
-        .await
-        .is_err()
-        {
-            return;
-        }
+    let mut orbit_status_rx = host
+        .runtime
+        .orbit_tasks
+        .as_ref()
+        .and_then(|rt| rt.live_status());
+    let mut orbit_inv_rx = host
+        .runtime
+        .orbit_tasks
+        .as_ref()
+        .and_then(|rt| rt.subscribe_task_invalidations());
+    let initial_status = orbit_status_rx
+        .as_mut()
+        .map_or("polling", |rx| live_status_str(*rx.borrow_and_update()));
+    if write_sse_with_timeout(
+        &mut write_half,
+        &format_sse_event("orbit.tasks.status", &json!({ "status": initial_status })),
+    )
+    .await
+    .is_err()
+    {
+        return;
     }
 
     let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
@@ -1007,23 +889,21 @@ pub async fn handle_conn_events_sse(
                 let next_conn = conn_rx
                     .as_mut()
                     .and_then(|rx| rx.borrow_and_update().clone());
-                if want_server {
-                    server_streams.cancel_all();
-                    let (next_tx, next_rx) = mpsc::channel::<ServerStreamMsg>(128);
-                    server_tx = next_tx;
-                    server_rx = next_rx;
-                    let connected = next_conn.is_some();
-                    if write_sse_with_timeout(
-                        &mut write_half,
-                        &format_sse_event("connection", &json!({ "connected": connected })),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        break;
-                    }
-                    server_streams.open_for(next_conn, capabilities, &server_tx);
+                server_streams.cancel_all();
+                let (next_tx, next_rx) = mpsc::channel::<ServerStreamMsg>(128);
+                server_tx = next_tx;
+                server_rx = next_rx;
+                let connected = next_conn.is_some();
+                if write_sse_with_timeout(
+                    &mut write_half,
+                    &format_sse_event("connection", &json!({ "connected": connected })),
+                )
+                .await
+                .is_err()
+                {
+                    break;
                 }
+                server_streams.open_for(next_conn, capabilities, &server_tx);
             }
             status_changed = async {
                 match orbit_status_rx.as_mut() {
@@ -1085,239 +965,185 @@ pub async fn handle_conn_events_sse(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use conn_desktop::orbit::client::OrbitTasksClient;
     use conn_desktop::orbit::fixtures::{FixtureScenario, FixtureTransport};
 
     use super::*;
     use crate::web_bridge::{WebBridge, WebBridgeConfig};
 
+    fn bridged() -> HashSet<String> {
+        HashSet::from([CAPABILITY_API_SEND.to_owned()])
+    }
+
+    /// The older capability names a registration may still carry. They grant nothing.
+    fn older_names() -> HashSet<String> {
+        [
+            "conn.rpc.linked_items",
+            "conn.rpc.pull_requests",
+            "conn.events.linked_items",
+            "conn.events.orbit_tasks",
+            "conn.events.pull_requests",
+            "conn.host.actions",
+            "mcp.servers",
+            "mcp.connect",
+            "mcp.call",
+            "mcp.configure",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
     #[test]
-    fn bundled_host_capability_requires_exact_panel_and_canonical_bundle_dir() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let bundled = dir.path().join("bundled");
-        let user_dir = dir.path().join("user");
-        let linked = bundled.join(LINKED_ITEMS_ADDON_ID);
-        let tasks = bundled.join(TASKS_ADDON_ID);
-        let pr = bundled.join(PULL_REQUEST_ADDON_ID);
-        let imposter = user_dir.join(LINKED_ITEMS_ADDON_ID);
-        for path in [&linked, &tasks, &pr, &imposter] {
-            fs::create_dir_all(path).expect("create dir");
-        }
+    fn the_switch_alone_enables_the_bridge() {
+        assert!(bridge_enabled(&bridged()));
+        assert!(!bridge_enabled(&older_names()));
+        assert!(!bridge_enabled(&HashSet::new()));
+        let mut both = older_names();
+        both.extend(bridged());
+        assert!(bridge_enabled(&both));
+    }
 
-        // Valid bundled pairs succeed.
-        assert!(bundled_host_capability_eligible(
-            LINKED_ITEMS_ADDON_ID,
-            CAPABILITY_CONN_RPC_LINKED_ITEMS,
-            Some(&linked),
-            Some(&bundled),
-        ));
-        assert!(bundled_host_capability_eligible(
-            TASKS_ADDON_ID,
-            CAPABILITY_CONN_EVENTS_ORBIT_TASKS,
-            Some(&tasks),
-            Some(&bundled),
-        ));
-        assert!(bundled_host_capability_eligible(
-            PULL_REQUEST_ADDON_ID,
-            CAPABILITY_CONN_RPC_PULL_REQUESTS,
-            Some(&pr),
-            Some(&bundled),
-        ));
-
-        // Cross-panel capability escalation is rejected even inside the bundle.
-        assert!(!bundled_host_capability_eligible(
-            TASKS_ADDON_ID,
-            CAPABILITY_CONN_RPC_PULL_REQUESTS,
-            Some(&tasks),
-            Some(&bundled),
-        ));
-        assert!(!bundled_host_capability_eligible(
-            "api-addon",
-            CAPABILITY_CONN_HOST_ACTIONS,
-            Some(&linked),
-            Some(&bundled),
-        ));
-
-        // User-installed copy with identical id is rejected.
-        assert!(!bundled_host_capability_eligible(
-            LINKED_ITEMS_ADDON_ID,
-            CAPABILITY_CONN_RPC_LINKED_ITEMS,
-            Some(&imposter),
-            Some(&bundled),
-        ));
-
-        // Remote / external URL (served_root = None) is rejected.
-        assert!(!bundled_host_capability_eligible(
-            LINKED_ITEMS_ADDON_ID,
-            CAPABILITY_CONN_RPC_LINKED_ITEMS,
-            None,
-            Some(&bundled),
-        ));
-
-        // Symlink inside bundled dir pointing outside bundle is rejected.
-        #[cfg(unix)]
+    #[test]
+    fn conn_rpc_allowlist_is_one_list_for_every_bridged_panel() {
+        let bridged = bridged();
+        for method in LINKED_ITEMS_RPC_METHODS
+            .iter()
+            .chain(PULL_REQUESTS_RPC_METHODS)
         {
-            let link_path = bundled.join("symlinked-linked-items");
-            std::os::unix::fs::symlink(&imposter, &link_path).expect("symlink");
-            assert!(!bundled_host_capability_eligible(
-                LINKED_ITEMS_ADDON_ID,
-                CAPABILITY_CONN_RPC_LINKED_ITEMS,
-                Some(&link_path),
-                Some(&bundled),
+            assert!(
+                is_conn_rpc_allowed(&bridged, method, &json!({})),
+                "{method}"
+            );
+            assert!(
+                !is_conn_rpc_allowed(&older_names(), method, &json!({})),
+                "older names alone: {method}"
+            );
+        }
+        for command in LINKED_ITEMS_DISPATCH_COMMANDS {
+            assert!(is_conn_rpc_allowed(
+                &bridged,
+                "orchestration.dispatchCommand",
+                &json!({ "type": command })
             ));
         }
-    }
-
-    #[test]
-    fn rpc_allowlist_enforces_methods_and_dispatch_command_types() {
-        let linked: HashSet<String> = [CAPABILITY_CONN_RPC_LINKED_ITEMS.to_owned()]
-            .into_iter()
-            .collect();
-        let pr: HashSet<String> = [CAPABILITY_CONN_RPC_PULL_REQUESTS.to_owned()]
-            .into_iter()
-            .collect();
-
-        assert!(is_conn_rpc_allowed(&linked, "server.getConfig", &json!({})));
-        assert!(is_conn_rpc_allowed(&linked, "issues.detail", &json!({})));
-        assert!(is_conn_rpc_allowed(
-            &linked,
-            "orchestration.dispatchCommand",
-            &json!({ "type": "thread.pull-request.link" })
-        ));
-        assert!(is_conn_rpc_allowed(
-            &linked,
-            "orchestration.dispatchCommand",
-            &json!({ "type": "thread.pull-request.watch" })
-        ));
-        // Disallowed command types and cross-scope methods are rejected.
-        assert!(!is_conn_rpc_allowed(
-            &linked,
-            "orchestration.dispatchCommand",
-            &json!({ "type": "thread.turn.start" })
-        ));
-        assert!(!is_conn_rpc_allowed(
-            &linked,
-            "pullRequests.submitReview",
-            &json!({})
-        ));
-        assert!(!is_conn_rpc_allowed(
-            &linked,
+        // The safety checks still refuse what they refused before: other commands, a missing
+        // command type, and calls outside the list.
+        for payload in [
+            json!({ "type": "thread.turn.start" }),
+            json!({ "type": "thread.delete" }),
+            json!({}),
+            json!({ "type": 7 }),
+        ] {
+            assert!(
+                !is_conn_rpc_allowed(&bridged, "orchestration.dispatchCommand", &payload),
+                "{payload}"
+            );
+        }
+        for method in [
             "testLogins.reveal",
-            &json!({})
-        ));
-
-        // PR capability allows PR writes but NOT orchestration.dispatchCommand or unrelated RPCs.
-        assert!(is_conn_rpc_allowed(
-            &pr,
-            "pullRequests.submitReview",
-            &json!({})
-        ));
-        assert!(!is_conn_rpc_allowed(
-            &pr,
-            "orchestration.dispatchCommand",
-            &json!({ "type": "thread.pull-request.link" })
-        ));
-        assert!(!is_conn_rpc_allowed(&pr, "testLogins.reveal", &json!({})));
+            "orchestration.dispatchCommands",
+            "server.setConfig",
+            "",
+        ] {
+            assert!(
+                !is_conn_rpc_allowed(&bridged, method, &json!({})),
+                "{method}"
+            );
+        }
     }
 
     #[test]
-    fn host_action_validation_enforces_urls_and_per_panel_scoping() {
-        let linked_caps: HashSet<String> = [
-            CAPABILITY_CONN_HOST_ACTIONS.to_owned(),
-            CAPABILITY_CONN_RPC_LINKED_ITEMS.to_owned(),
-        ]
-        .into_iter()
-        .collect();
-        let tasks_caps: HashSet<String> = [
-            CAPABILITY_CONN_HOST_ACTIONS.to_owned(),
-            CAPABILITY_CONN_EVENTS_ORBIT_TASKS.to_owned(),
-        ]
-        .into_iter()
-        .collect();
-        let pr_caps: HashSet<String> = [
-            CAPABILITY_CONN_HOST_ACTIONS.to_owned(),
-            CAPABILITY_CONN_RPC_PULL_REQUESTS.to_owned(),
-        ]
-        .into_iter()
-        .collect();
+    fn any_bridged_panel_may_call_any_host_action_with_the_same_validation() {
+        let bridged = bridged();
+        let valid = [
+            HostPanelAction::OpenPullRequest {
+                project_id: Some("p1".to_owned()),
+                host: "github.com".to_owned(),
+                repository: "nckrtl/conn".to_owned(),
+                number: 1,
+                url: "https://github.com/nckrtl/conn/pull/1".to_owned(),
+            },
+            HostPanelAction::OpenPullRequestsInbox,
+            HostPanelAction::OpenIssue {
+                project_id: "p1".to_owned(),
+                tracker: "github".to_owned(),
+                host: "github.com".to_owned(),
+                scope: "nckrtl/conn".to_owned(),
+                key: "1".to_owned(),
+                display_key: "#1".to_owned(),
+                url: "https://github.com/nckrtl/conn/issues/1".to_owned(),
+            },
+            HostPanelAction::OpenExternal {
+                url: "https://github.com/nckrtl/conn/pull/1".to_owned(),
+            },
+            HostPanelAction::SendPrompt {
+                prompt: "Fix CI".to_owned(),
+            },
+            HostPanelAction::OpenTaskAgent {
+                environment_id: "e1".to_owned(),
+                thread_id: "t1".to_owned(),
+                task_id: Some(7),
+                agent_label: None,
+                agent_role: None,
+            },
+            HostPanelAction::CloseTaskAgent,
+            HostPanelAction::OpenTab {
+                url: "https://example.com".to_owned(),
+                background: true,
+            },
+        ];
+        for action in &valid {
+            assert_eq!(validate_host_action(&bridged, action), Ok(()), "{action:?}");
+            assert_eq!(
+                validate_host_action(&older_names(), action),
+                Err((403, "Missing capability: api.send")),
+                "older names alone: {action:?}"
+            );
+        }
 
-        // Rejects dangerous URL schemes.
-        assert!(
-            validate_host_action(
-                &linked_caps,
-                &HostPanelAction::OpenExternal {
-                    url: "javascript:alert(1)".to_owned()
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            validate_host_action(
-                &linked_caps,
-                &HostPanelAction::OpenTab {
-                    url: "file:///etc/passwd".to_owned(),
-                    background: false,
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            validate_host_action(
-                &linked_caps,
-                &HostPanelAction::OpenExternal {
-                    url: "https://github.com/nckrtl/conn/pull/1".to_owned()
-                }
-            )
-            .is_ok()
-        );
-
-        // Cross-domain actions rejected.
-        assert!(
-            validate_host_action(
-                &linked_caps,
-                &HostPanelAction::SendPrompt {
-                    prompt: "hi".to_owned()
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            validate_host_action(
-                &pr_caps,
-                &HostPanelAction::SendPrompt {
-                    prompt: "Fix CI".to_owned()
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_host_action(
-                &pr_caps,
-                &HostPanelAction::OpenTaskAgent {
-                    environment_id: "e1".to_owned(),
-                    thread_id: "t1".to_owned(),
-                    task_id: None,
-                    agent_label: None,
-                    agent_role: None,
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            validate_host_action(
-                &tasks_caps,
-                &HostPanelAction::OpenTaskAgent {
-                    environment_id: "e1".to_owned(),
-                    thread_id: "t1".to_owned(),
-                    task_id: Some(7),
-                    agent_label: None,
-                    agent_role: None,
-                }
-            )
-            .is_ok()
-        );
+        // URL validation and payload limits refuse what they refused before.
+        let refused = [
+            HostPanelAction::OpenExternal {
+                url: "javascript:alert(1)".to_owned(),
+            },
+            HostPanelAction::OpenTab {
+                url: "file:///etc/passwd".to_owned(),
+                background: false,
+            },
+            HostPanelAction::OpenIssue {
+                project_id: "p1".to_owned(),
+                tracker: "github".to_owned(),
+                host: "github.com".to_owned(),
+                scope: "nckrtl/conn".to_owned(),
+                key: "1".to_owned(),
+                display_key: "#1".to_owned(),
+                url: "file:///etc/passwd".to_owned(),
+            },
+            HostPanelAction::OpenPullRequest {
+                project_id: None,
+                host: "github.com".to_owned(),
+                repository: "nckrtl/conn".to_owned(),
+                number: 0,
+                url: "https://github.com/nckrtl/conn/pull/1".to_owned(),
+            },
+            HostPanelAction::SendPrompt {
+                prompt: "   ".to_owned(),
+            },
+            HostPanelAction::OpenTaskAgent {
+                environment_id: " ".to_owned(),
+                thread_id: "t1".to_owned(),
+                task_id: None,
+                agent_label: None,
+                agent_role: None,
+            },
+        ];
+        for action in &refused {
+            assert!(
+                matches!(validate_host_action(&bridged, action), Err((400, _))),
+                "{action:?}"
+            );
+        }
     }
 
     async fn raw_http(
@@ -1360,13 +1186,7 @@ mod tests {
         let (_conn_tx, conn_rx) = watch::channel(None);
         let (action_tx, mut action_rx) = mpsc::channel(8);
 
-        let capabilities: HashSet<String> = [
-            CAPABILITY_CONN_RPC_LINKED_ITEMS.to_owned(),
-            CAPABILITY_CONN_EVENTS_ORBIT_TASKS.to_owned(),
-            CAPABILITY_CONN_HOST_ACTIONS.to_owned(),
-        ]
-        .into_iter()
-        .collect();
+        let capabilities = bridged();
 
         let bridge = WebBridge::start_with_config(WebBridgeConfig {
             capabilities,
@@ -1496,12 +1316,7 @@ mod tests {
         assert!(!is_http_or_https_url("file:///etc/passwd"));
         assert!(!is_http_or_https_url("javascript:alert(1)"));
 
-        let pr_caps: HashSet<String> = [
-            CAPABILITY_CONN_HOST_ACTIONS.to_owned(),
-            CAPABILITY_CONN_RPC_PULL_REQUESTS.to_owned(),
-        ]
-        .into_iter()
-        .collect();
+        let pr_caps = bridged();
         assert_eq!(
             validate_host_action(
                 &pr_caps,
@@ -1533,12 +1348,7 @@ mod tests {
         let (conn_tx, conn_rx) = watch::channel(None);
         let _ = conn_tx.send(None);
 
-        let capabilities: HashSet<String> = [
-            CAPABILITY_CONN_RPC_PULL_REQUESTS.to_owned(),
-            CAPABILITY_CONN_EVENTS_PULL_REQUESTS.to_owned(),
-        ]
-        .into_iter()
-        .collect();
+        let capabilities = bridged();
 
         let bridge = WebBridge::start_with_config(WebBridgeConfig {
             capabilities,
@@ -1579,7 +1389,7 @@ mod tests {
         .await;
         assert!(resp.starts_with("HTTP/1.1 403"), "foreign origin: {resp}");
 
-        // Missing conn.host.actions fails with 403 before reading/parsing the body.
+        // A host action is parsed as its type: anything else is refused.
         let resp = raw_http(
             port,
             "POST",
@@ -1590,8 +1400,8 @@ mod tests {
         )
         .await;
         assert!(
-            resp.starts_with("HTTP/1.1 403"),
-            "missing host action cap: {resp}"
+            resp.starts_with("HTTP/1.1 400"),
+            "untyped host action: {resp}"
         );
 
         // Invalid diff payload returns 400.

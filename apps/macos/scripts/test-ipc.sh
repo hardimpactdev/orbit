@@ -8,7 +8,7 @@ package="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/OrbitIPCTests.XXXXXX")"
 trap 'rm -rf "$package"' EXIT
 mkdir -p "$package/Sources/OrbitApp"
 cp -R Sources/OrbitCore "$package/Sources"
-cp Sources/OrbitApp/{DaemonRegistration,OrbitMark,OrbitState}.swift "$package/Sources/OrbitApp"
+cp Sources/OrbitApp/{DaemonRegistration,OrbitMark,OrbitState,TechnicianSignature}.swift "$package/Sources/OrbitApp"
 cp -R Tests "$package"
 cat > "$package/Package.swift" <<'SWIFT'
 // swift-tools-version: 6.2
@@ -25,3 +25,4 @@ let package = Package(
 )
 SWIFT
 swift test --package-path "$package"
+scripts/test-build-dmg.sh

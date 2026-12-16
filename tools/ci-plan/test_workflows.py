@@ -1,7 +1,10 @@
 """The workflows agree with the planner and the gate: every check job reads `selected`, Required
 checks needs every job, the Conn workflows are callable with the inputs ci.yml passes, nothing
-reads a secret or runs on a self-hosted runner except ci.yml's reviewed macos-agent opt-in, and
-the moved Conn workflows read their files from conn/."""
+reads a secret or runs on a self-hosted runner except the reviewed macOS CI/release opt-ins
+(ci.yml macos-agent and release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos,
+conn-ios-checks.yml apple, apple-signing-inputs.yml build-station/build-commander, and
+conn-server-release.yml macos/verify-signed on orbit-nick), and the moved Conn workflows read
+their files from conn/."""
 
 from pathlib import Path
 import math
@@ -23,13 +26,12 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 
 # GitHub-hosted runner labels; Apple jobs use exactly xcode-27 (the GA macOS 27 arm64 image).
-# Custom self-hosted labels such as orbit-mini-vm are never added here.
+# Custom self-hosted labels such as orbit-mini-vm and orbit-nick are never added here.
 HOSTED_RUNNER_RE = re.compile(r"((ubuntu|macos)-\d+(\.\d+)?|xcode-27)$")
 RUST_HOSTED_RUNS_ON = "${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}"
-# The single reviewed self-hosted routing expression for ci.yml's read-only macos-agent job.
-MACOS_AGENT_MINI_VM_RUNS_ON = (
-    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true'"
-    " && github.repository == 'hardimpactdev/orbit'"
+# Shared reviewed trust predicate for the reviewed self-hosted macOS CI opt-in jobs.
+SELF_HOSTED_TRUST_CONDITION = (
+    "github.repository == 'hardimpactdev/orbit'"
     " && ((github.actor != ''"
     " && !endsWith(github.actor, '[bot]')"
     " && github.triggering_actor != ''"
@@ -57,9 +59,65 @@ MACOS_AGENT_MINI_VM_RUNS_ON = (
     " && github.triggering_actor == 'orbit-nckrtl[bot]'"
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'orbit-nckrtl[bot]'"
-    " && github.event.sender.id == 331678173))"
-    " && 'orbit-mini-vm' || 'xcode-27' }}"
+    " && github.event.sender.id == 331678173)"
+    " || (github.event_name == 'push'"
+    " && github.ref == 'refs/heads/main'"
+    " && github.actor == 'github-merge-queue[bot]'"
+    " && github.actor_id == '118344674'"
+    " && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl')"
+    " && github.event.sender.type == 'Bot'"
+    " && github.event.sender.login == 'github-merge-queue[bot]'"
+    " && github.event.sender.id == 118344674))"
 )
+
+
+RELEASE_SELF_HOSTED_TRUST_CONDITION = (
+    "github.repository == 'hardimpactdev/orbit'"
+    " && (github.event_name == 'workflow_dispatch'"
+    " || (github.event_name == 'push'"
+    " && github.ref_type == 'tag'"
+    " && startsWith(github.ref, 'refs/tags/conn-server-v')))"
+    " && ((github.actor != ''"
+    " && !endsWith(github.actor, '[bot]')"
+    " && github.actor_id == '18613261'"
+    " && github.triggering_actor != ''"
+    " && !endsWith(github.triggering_actor, '[bot]')"
+    " && github.triggering_actor == github.actor"
+    " && github.event.sender.type == 'User'"
+    " && github.event.sender.id == 18613261)"
+    " || (github.actor == 'orbit-nckrtl[bot]'"
+    " && github.actor_id == '331678173'"
+    " && github.triggering_actor == 'orbit-nckrtl[bot]'"
+    " && github.event.sender.type == 'Bot'"
+    " && github.event.sender.login == 'orbit-nckrtl[bot]'"
+    " && github.event.sender.id == 331678173))"
+)
+
+
+def _self_hosted_mac_runs_on(flag_var, runner_label):
+    return f"${{{{ vars.{flag_var} == 'true' && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'xcode-27' }}}}"
+
+
+def _self_hosted_release_mac_runs_on(flag_var, runner_label):
+    return f"${{{{ vars.{flag_var} == 'true' && {RELEASE_SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'xcode-27' }}}}"
+
+
+ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
+ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
+REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
+    ("ci.yml", "macos-agent"): ORBIT_NICK_RUNS_ON,
+    ("ci.yml", "release-agent-darwin"): ORBIT_NICK_RUNS_ON,
+    ("macos-ipc.yml", "swift"): ORBIT_NICK_RUNS_ON,
+    ("conn-gpui-checks.yml", "macos"): ORBIT_NICK_RUNS_ON,
+    ("conn-ios-checks.yml", "apple"): ORBIT_NICK_RUNS_ON,
+    ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
+    ("apple-signing-inputs.yml", "build-commander"): ORBIT_NICK_RUNS_ON,
+}
+REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON = {
+    ("conn-server-release.yml", "macos"): ORBIT_NICK_RELEASE_RUNS_ON,
+    ("conn-server-release.yml", "verify-signed"): ORBIT_NICK_RELEASE_RUNS_ON,
+}
+REVIEWED_SELF_HOSTED_RUNS_ON = REVIEWED_PR_SELF_HOSTED_RUNS_ON | REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON
 
 
 class _GHValue:
@@ -129,7 +187,7 @@ class _GHValue:
 
 _GH_EXPR_PART = re.compile(
     r"'[^']*'"
-    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+)\b"
+    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|steps\.[\w-]+\.outputs\.[\w-]+|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+)\b"
     r"|&&|\|\||!(?!=)"
 )
 
@@ -160,6 +218,8 @@ def eval_github_expression(expression, context):
             "_GHValue": _GHValue,
             "always": lambda: True,
             "endsWith": lambda value, suffix: str(value).lower().endswith(str(suffix).lower()),
+            "startsWith": lambda value, prefix: str(value).lower().startswith(str(prefix).lower()),
+            "format": lambda fmt, *args: _GHValue(str(fmt).format(*[str(a) for a in args])),
         },
     )  # noqa: S307 - evaluates the repo's own workflow expressions
 
@@ -172,9 +232,10 @@ def runner_policy_problem(workflow_name, job_name, runner):
         if runner != RUST_HOSTED_RUNS_ON:
             return f"ci.yml rust: expected hosted visibility expression, got {runner!r}"
         return None
-    if workflow_name == "ci.yml" and job_name == "macos-agent":
-        if runner != MACOS_AGENT_MINI_VM_RUNS_ON:
-            return f"ci.yml macos-agent: expected exact reviewed Mini VM routing expression, got {runner!r}"
+    if (workflow_name, job_name) in REVIEWED_SELF_HOSTED_RUNS_ON:
+        expected = REVIEWED_SELF_HOSTED_RUNS_ON[(workflow_name, job_name)]
+        if runner != expected:
+            return f"{workflow_name} {job_name}: expected exact reviewed self-hosted routing expression, got {runner!r}"
         return None
     if "vars." in str(runner):
         return f"{workflow_name} {job_name}: vars.* is forbidden in runs-on ({runner!r})"
@@ -202,7 +263,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_every_check_job_runs_exactly_when_selected(self):
         self.assertEqual(set(self.jobs) - {"plan", "required", gate.VERDICT_JOB},
-                         set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS))
+                         set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS) | set(gate.APPLE_SIGNING_JOBS))
         for job in surfaces.CHECK_JOBS:
             with self.subTest(job):
                 condition = self.jobs[job]["if"]
@@ -376,12 +437,14 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(any(f".github/workflows/{workflow}" == p for p in surfaces.TRUSTED_PREFIXES))
 
     def test_hosted_runners_only_and_no_secrets(self):
-        # Every checked workflow stays secret-free and GitHub-hosted, except ci.yml's single
-        # reviewed macos-agent opt-in to the dedicated orbit-mini-vm runner.
+        # Every checked workflow stays secret-free and GitHub-hosted, except the nine reviewed
+        # macOS self-hosted opt-ins on orbit-nick behind ORBIT_NICK_CI_ENABLED.
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
+        self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-nick"))
         for path in WORKFLOWS.glob("*.yml"):
-            if path.name not in {"ci.yml", "conn-gpui-checks.yml", "conn-server-checks.yml",
-                                 "conn-server-ci.yml", "conn-checks.yml", "conn-ios-checks.yml", "macos-ipc.yml"}:
+            if path.name not in {"ci.yml", "apple-signing-inputs.yml", "conn-gpui-checks.yml", "conn-server-checks.yml",
+                                 "conn-server-ci.yml", "conn-server-release.yml", "conn-checks.yml",
+                                 "conn-ios-checks.yml", "macos-ipc.yml"}:
                 continue
             text = path.read_text()
             with self.subTest(path.name):
@@ -393,486 +456,771 @@ class WorkflowTests(unittest.TestCase):
                     else:
                         self.assertIsNone(runner_policy_problem(path.name, name, runner))
 
-    def test_runner_policy_rejects_copied_or_altered_mini_vm_expressions(self):
+    def test_runner_policy_rejects_copied_or_altered_self_hosted_expressions(self):
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
-        self.assertIsNone(runner_policy_problem("ci.yml", "macos-agent", MACOS_AGENT_MINI_VM_RUNS_ON))
-        # Copying the exact expression to any other job or workflow is refused.
-        for wf, job in (
+        self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-nick"))
+        self.assertEqual(
+            set(REVIEWED_SELF_HOSTED_RUNS_ON),
+            {
+                ("ci.yml", "macos-agent"),
+                ("ci.yml", "release-agent-darwin"),
+                ("macos-ipc.yml", "swift"),
+                ("conn-gpui-checks.yml", "macos"),
+                ("conn-ios-checks.yml", "apple"),
+                ("apple-signing-inputs.yml", "build-station"),
+                ("apple-signing-inputs.yml", "build-commander"),
+                ("conn-server-release.yml", "macos"),
+                ("conn-server-release.yml", "verify-signed"),
+            },
+        )
+        other_targets = (
             ("ci.yml", "rust"),
             ("ci.yml", "nats"),
-            ("ci.yml", "release-agent-darwin"),
             ("ci.yml", "plan"),
             ("ci.yml", "verdict"),
             ("ci.yml", "required"),
             ("ci.yml", "publish"),
-            ("macos-ipc.yml", "swift"),
-            ("conn-gpui-checks.yml", "macos"),
-            ("conn-ios-checks.yml", "apple"),
-            ("conn-server-release.yml", "macos"),
+            ("conn-gpui-checks.yml", "core"),
+            ("conn-gpui-checks.yml", "scripts"),
+            ("conn-gpui-checks.yml", "checks"),
+            ("conn-ios-checks.yml", "bindings"),
+            ("conn-ios-checks.yml", "checks"),
+            ("apple-signing-inputs.yml", "attest-station"),
+            ("apple-signing-inputs.yml", "verify-station"),
+            ("apple-signing-inputs.yml", "attest-technician"),
+            ("apple-signing-inputs.yml", "verify-technician"),
+            ("apple-signing-inputs.yml", "attest-commander"),
+            ("apple-signing-inputs.yml", "verify-commander"),
+            ("conn-server-release.yml", "gate"),
+            ("conn-server-release.yml", "linux"),
+            ("conn-server-release.yml", "attest"),
+            ("conn-server-release.yml", "draft"),
+            ("conn-server-release.yml", "signed-intake"),
+            ("conn-server-release.yml", "attest-release"),
+            ("conn-server-release.yml", "publish"),
             ("conn-checks.yml", "api"),
-        ):
-            with self.subTest(workflow=wf, job=job):
-                self.assertIsNotNone(runner_policy_problem(wf, job, MACOS_AGENT_MINI_VM_RUNS_ON))
-        # Raw custom label, self-hosted arrays, arbitrary vars.*, or any altered expression fail.
-        for bad in (
-            "orbit-mini-vm",
-            ["orbit-mini-vm"],
-            ["self-hosted", "orbit-mini-vm"],
-            "${{ vars.ORBIT_MINI_VM_RUNNER }}",
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("vars.ORBIT_MINI_VM_ENABLED == 'true' && ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("hardimpactdev/orbit", "other-org/orbit"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& !endsWith(github.actor, '[bot]') ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("|| github.event.pull_request.author_association == 'COLLABORATOR'",
-                                                "|| github.event.pull_request.author_association == 'CONTRIBUTOR'"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(" && github.actor_id == '18613261'", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(" && github.triggering_actor == github.actor", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event.pull_request.user.id == 18613261 && ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("18613261", "99999999"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
-                "github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor",
-                "github.event.pull_request.user.login == github.actor && github.triggering_actor == github.actor",
-            ),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
-                "&& github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' ",
-                "",
-                1,
-            ),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
-                "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
-                "|| (github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot'",
-            ),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
-                "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
-                "|| ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
-            ),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.pull_request.user.type == 'Bot' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.pull_request.user.login == 'orbit-nckrtl[bot]' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.actor_id == '331678173' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.sender.type == 'Bot' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(" && github.event.sender.id == 331678173", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("331678173", "5011494"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("331678173", "164772419"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("orbit-nckrtl[bot]", "dependabot[bot]"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
-                                                "(github.event_name == 'push' || github.event_name == 'merge_group')"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
-                                                "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("'orbit-mini-vm'", "'self-hosted'"),
-        ):
-            with self.subTest(bad=bad):
-                self.assertNotEqual(bad, MACOS_AGENT_MINI_VM_RUNS_ON)
-                self.assertIsNotNone(runner_policy_problem("ci.yml", "macos-agent", bad))
+        )
+        for (wf_name, job_name), expected_expr in REVIEWED_PR_SELF_HOSTED_RUNS_ON.items():
+            flag_var = "ORBIT_NICK_CI_ENABLED"
+            other_flag_var = "ORBIT_MINI_VM_ENABLED"
+            runner_label = "orbit-nick"
+            other_runner_label = "orbit-mini-vm"
+            self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
+            # Never derive runner labels from caller inputs or upstream job outputs.
+            self.assertNotIn("inputs.", expected_expr)
+            self.assertNotIn("needs.", expected_expr)
+            # Copying the exact expression to any unapproved job or swapping runner expressions fails.
+            for other_wf, other_job in other_targets:
+                with self.subTest(source=(wf_name, job_name), target=(other_wf, other_job)):
+                    self.assertIsNotNone(runner_policy_problem(other_wf, other_job, expected_expr))
+            for (other_wf, other_job), other_expr in REVIEWED_SELF_HOSTED_RUNS_ON.items():
+                if other_expr == expected_expr:
+                    continue
+                with self.subTest(source=(wf_name, job_name), swap=(other_wf, other_job)):
+                    self.assertIsNotNone(runner_policy_problem(other_wf, other_job, expected_expr))
+            # Raw custom label, self-hosted arrays, arbitrary vars.*, or any altered expression fail.
+            mutants = [
+                "orbit-mini-vm",
+                ["orbit-mini-vm"],
+                ["self-hosted", "orbit-mini-vm"],
+                "orbit-nick",
+                ["orbit-nick"],
+                ["self-hosted", "orbit-nick"],
+                "${{ vars.ORBIT_MINI_VM_RUNNER }}",
+                "${{ inputs.runner }}",
+                "${{ needs.plan.outputs.runner }}",
+                expected_expr.replace(f"vars.{flag_var} == 'true' && ", ""),
+                expected_expr.replace(flag_var, other_flag_var),
+                expected_expr.replace("hardimpactdev/orbit", "other-org/orbit"),
+                expected_expr.replace("&& !endsWith(github.actor, '[bot]') ", ""),
+                expected_expr.replace(
+                    "|| github.event.pull_request.author_association == 'COLLABORATOR'",
+                    "|| github.event.pull_request.author_association == 'CONTRIBUTOR'",
+                ),
+                expected_expr.replace(" && github.actor_id == '18613261'", ""),
+                expected_expr.replace(" && github.triggering_actor == github.actor", ""),
+                expected_expr.replace("github.event.pull_request.user.id == 18613261 && ", ""),
+                expected_expr.replace("18613261", "99999999"),
+                expected_expr.replace(
+                    "github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor",
+                    "github.event.pull_request.user.login == github.actor && github.triggering_actor == github.actor",
+                ),
+                expected_expr.replace(
+                    "&& github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' ",
+                    "",
+                    1,
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+                    "|| (github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot'",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+                    "|| ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+                ),
+                expected_expr.replace("&& github.event.pull_request.user.type == 'Bot' ", ""),
+                expected_expr.replace("&& github.event.pull_request.user.login == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
+                expected_expr.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& github.actor_id == '331678173' ", ""),
+                expected_expr.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' ", "&& github.event.sender.login == 'orbit-nckrtl[bot]' "),
+                expected_expr.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace(" && github.event.sender.id == 331678173", ""),
+                expected_expr.replace("331678173", "5011494"),
+                expected_expr.replace("331678173", "164772419"),
+                expected_expr.replace("orbit-nckrtl[bot]", "dependabot[bot]"),
+                # Merge-queue bot push mutants
+                expected_expr.replace(
+                    "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
+                    "|| ((github.event_name == 'push' || github.event_name == 'merge_group') && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
+                    "|| (github.event_name == 'push' && github.actor == 'github-merge-queue[bot]'",
+                ),
+                expected_expr.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
+                expected_expr.replace("&& github.actor_id == '118344674' ", ""),
+                expected_expr.replace("&& (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') ", ""),
+                expected_expr.replace("|| github.triggering_actor == 'nckrtl'", "|| github.triggering_actor == 'other-user'"),
+                expected_expr.replace("|| github.triggering_actor == 'nckrtl'", "|| github.triggering_actor != ''"),
+                expected_expr.replace("|| github.triggering_actor == 'nckrtl'", "|| !endsWith(github.triggering_actor, '[bot]')"),
+                expected_expr.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' ", "&& github.event.sender.login == 'github-merge-queue[bot]' "),
+                expected_expr.replace("&& github.event.sender.login == 'github-merge-queue[bot]' ", ""),
+                expected_expr.replace(" && github.event.sender.id == 118344674", ""),
+                expected_expr.replace("118344674", "118344675"),
+                expected_expr.replace("github-merge-queue[bot]", "github-actions[bot]"),
+                expected_expr.replace("github.event_name == 'push'", "(github.event_name == 'push' || github.event_name == 'merge_group')"),
+                expected_expr.replace("github.event_name == 'push'", "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')"),
+                expected_expr.replace(f"'{runner_label}'", f"'{other_runner_label}'"),
+                expected_expr.replace(f"'{runner_label}'", "'self-hosted'"),
+            ]
+            for bad in mutants:
+                with self.subTest(workflow=wf_name, job=job_name, bad=bad):
+                    self.assertNotEqual(bad, expected_expr)
+                    self.assertIsNotNone(runner_policy_problem(wf_name, job_name, bad))
 
-    def test_macos_agent_mini_vm_routing_positive_and_negative(self):
-        expr = self.jobs["macos-agent"]["runs-on"]
-        self.assertEqual(expr, MACOS_AGENT_MINI_VM_RUNS_ON)
+        for (wf_name, job_name), expected_expr in REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON.items():
+            self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
+            self.assertNotIn("inputs.", expected_expr)
+            self.assertNotIn("needs.", expected_expr)
+            for other_wf, other_job in other_targets:
+                with self.subTest(source=(wf_name, job_name), target=(other_wf, other_job)):
+                    self.assertIsNotNone(runner_policy_problem(other_wf, other_job, expected_expr))
+            for other_wf, other_job in REVIEWED_PR_SELF_HOSTED_RUNS_ON:
+                with self.subTest(source=(wf_name, job_name), swap=(other_wf, other_job)):
+                    self.assertIsNotNone(runner_policy_problem(other_wf, other_job, expected_expr))
+            mutants = [
+                "orbit-nick",
+                ["orbit-nick"],
+                ["self-hosted", "orbit-nick"],
+                ORBIT_NICK_RUNS_ON,
+                expected_expr.replace("vars.ORBIT_NICK_CI_ENABLED == 'true' && ", ""),
+                expected_expr.replace("hardimpactdev/orbit", "other-org/orbit"),
+                expected_expr.replace("&& !endsWith(github.actor, '[bot]') ", ""),
+                expected_expr.replace("&& github.actor_id == '18613261' ", ""),
+                expected_expr.replace("&& github.triggering_actor == github.actor ", ""),
+                expected_expr.replace("&& github.event.sender.type == 'User' ", ""),
+                expected_expr.replace(" && github.event.sender.id == 18613261", ""),
+                expected_expr.replace("18613261", "99999999"),
+                expected_expr.replace("&& github.actor_id == '331678173' ", ""),
+                expected_expr.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& github.event.sender.type == 'Bot' ", ""),
+                expected_expr.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace(" && github.event.sender.id == 331678173", ""),
+                expected_expr.replace("331678173", "5011494"),
+                expected_expr.replace("331678173", "164772419"),
+                expected_expr.replace("orbit-nckrtl[bot]", "dependabot[bot]"),
+                expected_expr.replace("&& github.ref_type == 'tag' ", ""),
+                expected_expr.replace("&& startsWith(github.ref, 'refs/tags/conn-server-v')", ""),
+                expected_expr.replace("'orbit-nick'", "'self-hosted'"),
+            ]
+            for bad in mutants:
+                with self.subTest(workflow=wf_name, job=job_name, bad=bad):
+                    self.assertNotEqual(bad, expected_expr)
+                    self.assertIsNotNone(runner_policy_problem(wf_name, job_name, bad))
+
+    def test_self_hosted_routing_positive_and_negative(self):
         # Python and Conn release-lib policy constants stay identical.
         release_lib = (ROOT / "conn/apps/server/tools/release/release-lib.mjs").read_text()
-        self.assertIn(f'"{MACOS_AGENT_MINI_VM_RUNS_ON}"', release_lib)
+        trust_match = re.search(r"const SELF_HOSTED_TRUST_CONDITION =\s*((?:\s*\"[^\"]*\"\s*\+?\s*)+);", release_lib)
+        self.assertIsNotNone(trust_match, "SELF_HOSTED_TRUST_CONDITION not found in release-lib.mjs")
+        js_trust = "".join(re.findall(r'"([^"]*)"', trust_match.group(1)))
+        self.assertEqual(js_trust, SELF_HOSTED_TRUST_CONDITION)
+        rel_trust_match = re.search(
+            r"const RELEASE_SELF_HOSTED_TRUST_CONDITION =\s*((?:\s*\"[^\"]*\"\s*\+?\s*)+);",
+            release_lib,
+        )
+        self.assertIsNotNone(rel_trust_match, "RELEASE_SELF_HOSTED_TRUST_CONDITION not found in release-lib.mjs")
+        js_rel_trust = "".join(re.findall(r'"([^"]*)"', rel_trust_match.group(1)))
+        self.assertEqual(js_rel_trust, RELEASE_SELF_HOSTED_TRUST_CONDITION)
+        if shutil.which("node"):
+            import json
+            out = subprocess.check_output(
+                [
+                    "node",
+                    "--input-type=module",
+                    "-e",
+                    "import * as R from './conn/apps/server/tools/release/release-lib.mjs';"
+                    "console.log(JSON.stringify([...R.REVIEWED_PR_SELF_HOSTED_RUNS_ON, ...R.REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON]));",
+                ],
+                cwd=ROOT,
+                text=True,
+            )
+            js_reviewed = {
+                (Path(entry["workflow"]).name, entry["job"]): entry["runsOn"]
+                for entry in json.loads(out)
+            }
+            self.assertEqual(js_reviewed, REVIEWED_SELF_HOSTED_RUNS_ON)
 
-        pr_base = {
-            "vars.ORBIT_MINI_VM_ENABLED": "true",
-            "github.repository": "hardimpactdev/orbit",
-            "github.event_name": "pull_request",
-            "github.actor": "maintainer",
-            "github.actor_id": "42424242",
-            "github.triggering_actor": "maintainer",
-            "github.event.sender.type": "User",
-            "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
-            "github.event.pull_request.user.type": "User",
-            "github.event.pull_request.user.login": "maintainer",
-            "github.event.pull_request.user.id": 42424242,
-            "github.event.pull_request.author_association": "OWNER",
-        }
-        verified_id_pr = pr_base | {
-            "github.actor": "verified-human",
-            "github.actor_id": "18613261",
-            "github.triggering_actor": "verified-human",
-            "github.event.pull_request.user.login": "verified-human",
-            "github.event.pull_request.user.id": 18613261,
-            "github.event.pull_request.author_association": "CONTRIBUTOR",
-        }
-        official_app_bot_pr = {
-            "vars.ORBIT_MINI_VM_ENABLED": "true",
-            "github.repository": "hardimpactdev/orbit",
-            "github.event_name": "pull_request",
-            "github.actor": "orbit-nckrtl[bot]",
-            "github.actor_id": "331678173",
-            "github.triggering_actor": "orbit-nckrtl[bot]",
-            "github.event.sender.type": "Bot",
-            "github.event.sender.login": "orbit-nckrtl[bot]",
-            "github.event.sender.id": 331678173,
-            "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
-            "github.event.pull_request.user.type": "Bot",
-            "github.event.pull_request.user.login": "orbit-nckrtl[bot]",
-            "github.event.pull_request.user.id": 331678173,
-            "github.event.pull_request.author_association": "CONTRIBUTOR",
-        }
-        push_base = {
-            "vars.ORBIT_MINI_VM_ENABLED": "true",
-            "github.repository": "hardimpactdev/orbit",
-            "github.event_name": "push",
-            "github.ref": "refs/heads/main",
-            "github.actor": "maintainer",
-            "github.actor_id": "42424242",
-            "github.triggering_actor": "maintainer",
-            "github.event.sender.type": "User",
-        }
+        job_specs = (
+            ("ci.yml", "macos-agent", "ORBIT_NICK_CI_ENABLED", "orbit-nick", True),
+            ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
+            ("macos-ipc.yml", "swift", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
+            ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", True),
+            ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-nick", True),
+            ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
+            ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
+        )
 
-        # Positive cases -> orbit-mini-vm
-        for association in ("OWNER", "MEMBER", "COLLABORATOR"):
-            ctx = pr_base | {"github.event.pull_request.author_association": association}
-            self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", association)
-        for association in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"):
-            ctx = verified_id_pr | {"github.event.pull_request.author_association": association}
-            self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", f"verified id {association}")
-        self.assertEqual(
-            str(eval_github_expression(
-                expr,
-                {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.author_association"},
-            )),
-            "orbit-mini-vm",
-        )
-        self.assertEqual(
-            str(eval_github_expression(expr, verified_id_pr | {"github.triggering_actor": "VERIFIED-HUMAN"})),
-            "orbit-mini-vm",
-        )
-        for association in ("CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"):
-            ctx = official_app_bot_pr | {"github.event.pull_request.author_association": association}
-            self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", f"official app bot {association}")
-        self.assertEqual(
-            str(eval_github_expression(
-                expr,
-                {k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.author_association"},
-            )),
-            "orbit-mini-vm",
-        )
-        self.assertEqual(
-            str(eval_github_expression(
-                expr,
-                official_app_bot_pr | {
-                    "github.actor": "ORBIT-NCKRTL[BOT]",
-                    "github.triggering_actor": "Orbit-Nckrtl[bot]",
-                    "github.event.sender.login": "ORBIT-NCKRTL[BOT]",
-                    "github.event.pull_request.user.login": "Orbit-Nckrtl[bot]",
-                },
-            )),
-            "orbit-mini-vm",
-        )
-        self.assertEqual(str(eval_github_expression(expr, push_base)), "orbit-mini-vm")
+        for wf_name, job_name, flag_var, target_runner, has_full_diag in job_specs:
+            job = load(wf_name)["jobs"][job_name]
+            expr = job["runs-on"]
+            self.assertEqual(expr, REVIEWED_SELF_HOSTED_RUNS_ON[(wf_name, job_name)], (wf_name, job_name))
+            flag_key = f"vars.{flag_var}"
 
-        # Negative cases -> xcode-27
-        negatives = [
-            ("flag missing (PR)", {k: v for k, v in pr_base.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
-            ("flag empty (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": ""}),
-            ("flag false (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
-            ("flag 1 (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "1"}),
-            ("flag false (verified id PR)", verified_id_pr | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
-            ("flag missing (verified id PR)", {k: v for k, v in verified_id_pr.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
-            ("flag false (push)", push_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
-            ("flag missing (push)", {k: v for k, v in push_base.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
-            ("alternate repo (PR)", pr_base | {
-                "github.repository": "other-org/orbit",
-                "github.event.pull_request.head.repo.full_name": "other-org/orbit",
-            }),
-            ("alternate repo (verified id PR)", verified_id_pr | {
-                "github.repository": "other-org/orbit",
-                "github.event.pull_request.head.repo.full_name": "other-org/orbit",
-            }),
-            ("alternate repo (push)", push_base | {"github.repository": "other-org/orbit"}),
-            ("fork repo name", pr_base | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
-            ("fork repo name (verified id)", verified_id_pr | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
-            ("deleted fork / missing head repo", {
-                k: v for k, v in pr_base.items() if k != "github.event.pull_request.head.repo.full_name"
-            }),
-            ("deleted fork / missing head repo (verified id)", {
-                k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.head.repo.full_name"
-            }),
-            ("outsider CONTRIBUTOR", pr_base | {"github.event.pull_request.author_association": "CONTRIBUTOR"}),
-            ("outsider FIRST_TIME_CONTRIBUTOR", pr_base | {
-                "github.event.pull_request.author_association": "FIRST_TIME_CONTRIBUTOR"
-            }),
-            ("outsider FIRST_TIMER", pr_base | {"github.event.pull_request.author_association": "FIRST_TIMER"}),
-            ("outsider MANNEQUIN", pr_base | {"github.event.pull_request.author_association": "MANNEQUIN"}),
-            ("outsider NONE", pr_base | {"github.event.pull_request.author_association": "NONE"}),
-            ("missing author_association", {
-                k: v for k, v in pr_base.items() if k != "github.event.pull_request.author_association"
-            }),
-            ("verified id wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
-            ("verified id absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
-            ("verified id zero PR author id", verified_id_pr | {"github.event.pull_request.user.id": 0}),
-            ("verified id wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
-            ("verified id leading-zero actor_id", verified_id_pr | {"github.actor_id": "018613261"}),
-            ("verified id absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
-            ("verified id empty actor_id", verified_id_pr | {"github.actor_id": ""}),
-            ("verified id different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
-            ("verified id different actor and actor_id", verified_id_pr | {
-                "github.actor": "other-human",
-                "github.actor_id": "99999999",
-                "github.triggering_actor": "other-human",
-            }),
-            ("verified id actor on other author PR", verified_id_pr | {
-                "github.event.pull_request.user.login": "other-human",
-                "github.event.pull_request.user.id": 99999999,
-            }),
-            ("arbitrary matching non-exception account", verified_id_pr | {
-                "github.event.pull_request.user.id": 99999999,
-                "github.actor_id": "99999999",
-            }),
-            ("verified id bot sender", verified_id_pr | {"github.event.sender.type": "Bot"}),
-            ("verified id bot PR user type", verified_id_pr | {"github.event.pull_request.user.type": "Bot"}),
-            ("verified id bot actor suffix", verified_id_pr | {
-                "github.actor": "dependabot[bot]",
-                "github.triggering_actor": "dependabot[bot]",
-            }),
-            ("verified id bot PR author suffix", verified_id_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
-            ("verified id pull_request_target", verified_id_pr | {"github.event_name": "pull_request_target"}),
-            ("dependabot PR", pr_base | {
-                "github.actor": "dependabot[bot]",
-                "github.triggering_actor": "dependabot[bot]",
-                "github.event.sender.type": "Bot",
-                "github.event.pull_request.user.type": "Bot",
-                "github.event.pull_request.user.login": "dependabot[bot]",
-                "github.event.pull_request.author_association": "NONE",
-            }),
-            ("human re-running dependabot PR", pr_base | {
-                "github.event.pull_request.user.type": "Bot",
-                "github.event.pull_request.user.login": "dependabot[bot]",
-            }),
-            ("PR author user.type Bot without [bot] suffix", pr_base | {
-                "github.event.pull_request.user.type": "Bot",
-                "github.event.pull_request.user.login": "automation-app",
-            }),
-            ("PR author login [bot] with User type", pr_base | {
-                "github.event.pull_request.user.login": "Dependabot[BOT]",
-            }),
-            ("bot actor on human PR", pr_base | {"github.actor": "github-actions[bot]"}),
-            ("bot triggering_actor on human PR", pr_base | {"github.triggering_actor": "dependabot[bot]"}),
-            ("bot sender.type on human PR", pr_base | {"github.event.sender.type": "Bot"}),
-            ("dependabot push to main", push_base | {
-                "github.actor": "dependabot[bot]",
-                "github.triggering_actor": "dependabot[bot]",
-                "github.event.sender.type": "Bot",
-            }),
-            ("bot actor push to main", push_base | {"github.actor": "github-actions[bot]"}),
-            ("bot triggering_actor push to main", push_base | {"github.triggering_actor": "github-actions[bot]"}),
-            ("bot sender.type push to main", push_base | {"github.event.sender.type": "Bot"}),
-            ("merge_group", push_base | {
-                "github.event_name": "merge_group",
-                "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
-            }),
-            ("workflow_dispatch on main", push_base | {"github.event_name": "workflow_dispatch"}),
-            ("pull_request_target", pr_base | {"github.event_name": "pull_request_target"}),
-            ("schedule", push_base | {"github.event_name": "schedule"}),
-            ("push to feature branch", push_base | {"github.ref": "refs/heads/feature"}),
-            ("push tag", push_base | {"github.ref": "refs/tags/v1.0.0"}),
-            ("missing actor", {k: v for k, v in pr_base.items() if k != "github.actor"}),
-            ("missing triggering_actor", {k: v for k, v in pr_base.items() if k != "github.triggering_actor"}),
-            ("missing sender.type", {k: v for k, v in push_base.items() if k != "github.event.sender.type"}),
-            ("missing user.type", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.type"}),
-            ("missing user.login", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.login"}),
-            ("missing ref on push", {k: v for k, v in push_base.items() if k != "github.ref"}),
-            ("official app bot flag false", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
-            ("official app bot flag empty", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": ""}),
-            ("official app bot flag 1", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": "1"}),
-            ("official app bot flag missing", {k: v for k, v in official_app_bot_pr.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
-            ("official app bot alternate repo", official_app_bot_pr | {
-                "github.repository": "other-org/orbit",
-                "github.event.pull_request.head.repo.full_name": "other-org/orbit",
-            }),
-            ("official app bot fork PR", official_app_bot_pr | {
-                "github.event.pull_request.head.repo.full_name": "outsider/orbit",
-            }),
-            ("official app bot missing head repo", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.head.repo.full_name"
-            }),
-            ("official app bot push to main", push_base | {
-                "github.actor": "orbit-nckrtl[bot]",
-                "github.actor_id": "331678173",
-                "github.triggering_actor": "orbit-nckrtl[bot]",
-                "github.event.sender.type": "Bot",
-                "github.event.sender.login": "orbit-nckrtl[bot]",
-                "github.event.sender.id": 331678173,
-            }),
-            ("official app bot merge_group", official_app_bot_pr | {
-                "github.event_name": "merge_group",
-                "github.ref": "refs/heads/gh-readonly-queue/main/pr-153",
-            }),
-            ("official app bot workflow_dispatch", official_app_bot_pr | {"github.event_name": "workflow_dispatch"}),
-            ("official app bot pull_request_target", official_app_bot_pr | {"github.event_name": "pull_request_target"}),
-            ("official app bot schedule", official_app_bot_pr | {"github.event_name": "schedule"}),
-            ("impersonator human named orbit-nckrtl", official_app_bot_pr | {
-                "github.actor": "orbit-nckrtl",
-                "github.actor_id": "99999999",
-                "github.triggering_actor": "orbit-nckrtl",
+            pr_base = {
+                flag_key: "true",
+                "github.repository": "hardimpactdev/orbit",
+                "github.event_name": "pull_request",
+                "github.actor": "maintainer",
+                "github.actor_id": "42424242",
+                "github.triggering_actor": "maintainer",
                 "github.event.sender.type": "User",
-                "github.event.sender.login": "orbit-nckrtl",
-                "github.event.sender.id": 99999999,
+                "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
                 "github.event.pull_request.user.type": "User",
-                "github.event.pull_request.user.login": "orbit-nckrtl",
-                "github.event.pull_request.user.id": 99999999,
-            }),
-            ("impersonator App ID 5011494 instead of bot user ID", official_app_bot_pr | {
-                "github.actor_id": "5011494",
-                "github.event.sender.id": 5011494,
-                "github.event.pull_request.user.id": 5011494,
-            }),
-            ("impersonator installation ID 164772419 instead of bot user ID", official_app_bot_pr | {
-                "github.actor_id": "164772419",
-                "github.event.sender.id": 164772419,
-                "github.event.pull_request.user.id": 164772419,
-            }),
-            ("impersonator bot login with wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
-            ("impersonator bot login with missing PR user.id", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.id"
-            }),
-            ("impersonator bot login with zero PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 0}),
-            ("impersonator bot login with wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
-            ("impersonator bot login with leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
-            ("impersonator bot login with empty actor_id", official_app_bot_pr | {"github.actor_id": ""}),
-            ("impersonator bot login with missing actor_id", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.actor_id"
-            }),
-            ("impersonator bot login with wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
-            ("impersonator bot login with missing sender.id", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"
-            }),
-            ("impersonator bot ID with User PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
-            ("impersonator bot ID with missing PR user.type", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.type"
-            }),
-            ("impersonator bot ID with User sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
-            ("impersonator bot ID with missing sender.type", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.type"
-            }),
-            ("impersonator bot ID with wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
-            ("impersonator bot ID with wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
-            ("impersonator bot ID with wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
-            ("other bot renovate[bot] PR", official_app_bot_pr | {
-                "github.actor": "renovate[bot]",
-                "github.actor_id": "29139614",
-                "github.triggering_actor": "renovate[bot]",
-                "github.event.sender.login": "renovate[bot]",
-                "github.event.sender.id": 29139614,
-                "github.event.pull_request.user.login": "renovate[bot]",
-                "github.event.pull_request.user.id": 29139614,
-            }),
-            ("other bot orbit-other[bot] PR", official_app_bot_pr | {
-                "github.actor": "orbit-other[bot]",
-                "github.actor_id": "331678999",
-                "github.triggering_actor": "orbit-other[bot]",
-                "github.event.sender.login": "orbit-other[bot]",
-                "github.event.sender.id": 331678999,
-                "github.event.pull_request.user.login": "orbit-other[bot]",
-                "github.event.pull_request.user.id": 331678999,
-            }),
-            ("mismatched trigger: human re-running official app bot PR", official_app_bot_pr | {
-                "github.triggering_actor": "nckrtl",
-            }),
-            ("mismatched trigger: other bot re-running official app bot PR", official_app_bot_pr | {
-                "github.triggering_actor": "github-actions[bot]",
-            }),
-            ("mismatched trigger: missing triggering_actor on official app bot PR", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.triggering_actor"
-            }),
-            ("mismatched trigger: human acting on official app bot PR", official_app_bot_pr | {
-                "github.actor": "nckrtl",
+                "github.event.pull_request.user.login": "maintainer",
+                "github.event.pull_request.user.id": 42424242,
+                "github.event.pull_request.author_association": "OWNER",
+            }
+            verified_id_pr = pr_base | {
+                "github.actor": "verified-human",
                 "github.actor_id": "18613261",
-                "github.triggering_actor": "nckrtl",
-                "github.event.sender.type": "User",
-                "github.event.sender.login": "nckrtl",
-                "github.event.sender.id": 18613261,
-            }),
-            ("mismatched trigger: official app bot acting on OWNER human PR", pr_base | {
+                "github.triggering_actor": "verified-human",
+                "github.event.pull_request.user.login": "verified-human",
+                "github.event.pull_request.user.id": 18613261,
+                "github.event.pull_request.author_association": "CONTRIBUTOR",
+            }
+            official_app_bot_pr = {
+                flag_key: "true",
+                "github.repository": "hardimpactdev/orbit",
+                "github.event_name": "pull_request",
                 "github.actor": "orbit-nckrtl[bot]",
                 "github.actor_id": "331678173",
                 "github.triggering_actor": "orbit-nckrtl[bot]",
                 "github.event.sender.type": "Bot",
                 "github.event.sender.login": "orbit-nckrtl[bot]",
                 "github.event.sender.id": 331678173,
-            }),
-            ("mismatched trigger: official app bot acting on verified human PR", verified_id_pr | {
-                "github.actor": "orbit-nckrtl[bot]",
-                "github.actor_id": "331678173",
-                "github.triggering_actor": "orbit-nckrtl[bot]",
-                "github.event.sender.type": "Bot",
-                "github.event.sender.login": "orbit-nckrtl[bot]",
-                "github.event.sender.id": 331678173,
-            }),
-            ("mismatched trigger: official app bot acting on dependabot PR", official_app_bot_pr | {
-                "github.event.pull_request.user.login": "dependabot[bot]",
-                "github.event.pull_request.user.id": 49699333,
-            }),
-            ("mismatched trigger: human sender on official app bot PR", official_app_bot_pr | {
+                "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
+                "github.event.pull_request.user.type": "Bot",
+                "github.event.pull_request.user.login": "orbit-nckrtl[bot]",
+                "github.event.pull_request.user.id": 331678173,
+                "github.event.pull_request.author_association": "CONTRIBUTOR",
+            }
+            push_base = {
+                flag_key: "true",
+                "github.repository": "hardimpactdev/orbit",
+                "github.event_name": "push",
+                "github.ref": "refs/heads/main",
+                "github.actor": "maintainer",
+                "github.actor_id": "42424242",
+                "github.triggering_actor": "maintainer",
                 "github.event.sender.type": "User",
-                "github.event.sender.login": "nckrtl",
-                "github.event.sender.id": 18613261,
-            }),
-            ("empty metadata", {}),
-        ]
-        for label, ctx in negatives:
-            with self.subTest(label):
-                self.assertEqual(str(eval_github_expression(expr, ctx)), "xcode-27", label)
+            }
+            merge_queue_bot_push = {
+                flag_key: "true",
+                "github.repository": "hardimpactdev/orbit",
+                "github.event_name": "push",
+                "github.ref": "refs/heads/main",
+                "github.actor": "github-merge-queue[bot]",
+                "github.actor_id": "118344674",
+                "github.triggering_actor": "github-merge-queue[bot]",
+                "github.event.sender.type": "Bot",
+                "github.event.sender.login": "github-merge-queue[bot]",
+                "github.event.sender.id": 118344674,
+            }
 
-        # Boolean-only account_match and app_bot_match diagnostics agree with their guards.
-        env_step = self.jobs["macos-agent"]["steps"][0]
-        account_match_expr = env_step["env"]["ROUTE_PR_ACCOUNT_MATCH"]
-        app_bot_match_expr = env_step["env"]["ROUTE_PR_APP_BOT_MATCH"]
-        self.assertIn("account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset}", env_step["run"])
-        self.assertIn("app_bot_match=${ROUTE_PR_APP_BOT_MATCH:-unset}", env_step["run"])
-        for env_key, env_expr in env_step["env"].items():
-            self.assertTrue(env_key.startswith("ROUTE_"), env_key)
-            for sample in (pr_base, verified_id_pr, official_app_bot_pr, push_base, {}):
-                self.assertIsInstance(eval_github_expression(env_expr, sample), bool, (env_key, sample))
-        self.assertIs(eval_github_expression(account_match_expr, verified_id_pr), True)
-        for label, ctx in (
-            ("non-exception PR", pr_base),
-            ("official app bot PR", official_app_bot_pr),
-            ("wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
-            ("absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
-            ("wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
-            ("absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
-            ("different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
-            ("push event", push_base),
-            ("empty metadata", {}),
-        ):
-            with self.subTest(diagnostic=label):
-                self.assertIs(eval_github_expression(account_match_expr, ctx), False, label)
+            with self.subTest(workflow=wf_name, job=job_name):
+                # Positive cases -> target_runner
+                for association in ("OWNER", "MEMBER", "COLLABORATOR"):
+                    ctx = pr_base | {"github.event.pull_request.author_association": association}
+                    self.assertEqual(str(eval_github_expression(expr, ctx)), target_runner, association)
+                for association in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"):
+                    ctx = verified_id_pr | {"github.event.pull_request.author_association": association}
+                    self.assertEqual(str(eval_github_expression(expr, ctx)), target_runner, f"verified id {association}")
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.author_association"},
+                    )),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(expr, verified_id_pr | {"github.triggering_actor": "VERIFIED-HUMAN"})),
+                    target_runner,
+                )
+                for association in ("CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"):
+                    ctx = official_app_bot_pr | {"github.event.pull_request.author_association": association}
+                    self.assertEqual(str(eval_github_expression(expr, ctx)), target_runner, f"official app bot {association}")
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        {k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.author_association"},
+                    )),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        official_app_bot_pr | {
+                            "github.actor": "ORBIT-NCKRTL[BOT]",
+                            "github.triggering_actor": "Orbit-Nckrtl[bot]",
+                            "github.event.sender.login": "ORBIT-NCKRTL[BOT]",
+                            "github.event.pull_request.user.login": "Orbit-Nckrtl[bot]",
+                        },
+                    )),
+                    target_runner,
+                )
+                self.assertEqual(str(eval_github_expression(expr, push_base)), target_runner)
+                self.assertEqual(str(eval_github_expression(expr, merge_queue_bot_push)), target_runner)
+                self.assertEqual(
+                    str(eval_github_expression(expr, merge_queue_bot_push | {"github.triggering_actor": "nckrtl"})),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(expr, merge_queue_bot_push | {"github.triggering_actor": "NCKRTL"})),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        merge_queue_bot_push | {
+                            "github.actor": "GITHUB-MERGE-QUEUE[BOT]",
+                            "github.triggering_actor": "GitHub-Merge-Queue[bot]",
+                            "github.event.sender.login": "GITHUB-MERGE-QUEUE[BOT]",
+                        },
+                    )),
+                    target_runner,
+                )
 
-        self.assertIs(eval_github_expression(app_bot_match_expr, official_app_bot_pr), True)
-        for label, ctx in (
-            ("human OWNER PR", pr_base),
-            ("verified human PR", verified_id_pr),
-            ("App ID 5011494", official_app_bot_pr | {
-                "github.actor_id": "5011494",
-                "github.event.sender.id": 5011494,
-                "github.event.pull_request.user.id": 5011494,
-            }),
-            ("installation ID 164772419", official_app_bot_pr | {
-                "github.actor_id": "164772419",
-                "github.event.sender.id": 164772419,
-                "github.event.pull_request.user.id": 164772419,
-            }),
-            ("wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
-            ("wrong PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
-            ("wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
-            ("wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
-            ("wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
-            ("leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
-            ("mismatched triggering_actor", official_app_bot_pr | {"github.triggering_actor": "nckrtl"}),
-            ("wrong sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
-            ("wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
-            ("wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
-            ("missing sender.id", {k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"}),
-            ("push event", push_base),
-            ("empty metadata", {}),
-        ):
-            with self.subTest(app_bot_diagnostic=label):
-                self.assertIs(eval_github_expression(app_bot_match_expr, ctx), False, label)
+                # Negative cases -> xcode-27
+                other_flag_key = "vars.ORBIT_NICK_CI_ENABLED" if flag_var == "ORBIT_MINI_VM_ENABLED" else "vars.ORBIT_MINI_VM_ENABLED"
+                negatives = [
+                    ("flag missing (PR)", {k: v for k, v in pr_base.items() if k != flag_key}),
+                    ("flag empty (PR)", pr_base | {flag_key: ""}),
+                    ("flag false (PR)", pr_base | {flag_key: "false"}),
+                    ("flag 1 (PR)", pr_base | {flag_key: "1"}),
+                    ("only other runner flag set (PR)", {k: v for k, v in pr_base.items() if k != flag_key} | {other_flag_key: "true"}),
+                    ("flag false (verified id PR)", verified_id_pr | {flag_key: "false"}),
+                    ("flag missing (verified id PR)", {k: v for k, v in verified_id_pr.items() if k != flag_key}),
+                    ("flag false (push)", push_base | {flag_key: "false"}),
+                    ("flag missing (push)", {k: v for k, v in push_base.items() if k != flag_key}),
+                    ("flag false (merge queue push)", merge_queue_bot_push | {flag_key: "false"}),
+                    ("flag missing (merge queue push)", {k: v for k, v in merge_queue_bot_push.items() if k != flag_key}),
+                    ("alternate repo (PR)", pr_base | {
+                        "github.repository": "other-org/orbit",
+                        "github.event.pull_request.head.repo.full_name": "other-org/orbit",
+                    }),
+                    ("alternate repo (verified id PR)", verified_id_pr | {
+                        "github.repository": "other-org/orbit",
+                        "github.event.pull_request.head.repo.full_name": "other-org/orbit",
+                    }),
+                    ("alternate repo (push)", push_base | {"github.repository": "other-org/orbit"}),
+                    ("alternate repo (merge queue push)", merge_queue_bot_push | {"github.repository": "other-org/orbit"}),
+                    ("fork repo name", pr_base | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
+                    ("fork repo name (verified id)", verified_id_pr | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
+                    ("deleted fork / missing head repo", {
+                        k: v for k, v in pr_base.items() if k != "github.event.pull_request.head.repo.full_name"
+                    }),
+                    ("deleted fork / missing head repo (verified id)", {
+                        k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.head.repo.full_name"
+                    }),
+                    ("outsider CONTRIBUTOR", pr_base | {"github.event.pull_request.author_association": "CONTRIBUTOR"}),
+                    ("outsider FIRST_TIME_CONTRIBUTOR", pr_base | {
+                        "github.event.pull_request.author_association": "FIRST_TIME_CONTRIBUTOR"
+                    }),
+                    ("outsider FIRST_TIMER", pr_base | {"github.event.pull_request.author_association": "FIRST_TIMER"}),
+                    ("outsider MANNEQUIN", pr_base | {"github.event.pull_request.author_association": "MANNEQUIN"}),
+                    ("outsider NONE", pr_base | {"github.event.pull_request.author_association": "NONE"}),
+                    ("missing author_association", {
+                        k: v for k, v in pr_base.items() if k != "github.event.pull_request.author_association"
+                    }),
+                    ("verified id wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
+                    ("verified id absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
+                    ("verified id zero PR author id", verified_id_pr | {"github.event.pull_request.user.id": 0}),
+                    ("verified id wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
+                    ("verified id leading-zero actor_id", verified_id_pr | {"github.actor_id": "018613261"}),
+                    ("verified id absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
+                    ("verified id empty actor_id", verified_id_pr | {"github.actor_id": ""}),
+                    ("verified id different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
+                    ("verified id different actor and actor_id", verified_id_pr | {
+                        "github.actor": "other-human",
+                        "github.actor_id": "99999999",
+                        "github.triggering_actor": "other-human",
+                    }),
+                    ("verified id actor on other author PR", verified_id_pr | {
+                        "github.event.pull_request.user.login": "other-human",
+                        "github.event.pull_request.user.id": 99999999,
+                    }),
+                    ("arbitrary matching non-exception account", verified_id_pr | {
+                        "github.event.pull_request.user.id": 99999999,
+                        "github.actor_id": "99999999",
+                    }),
+                    ("verified id bot sender", verified_id_pr | {"github.event.sender.type": "Bot"}),
+                    ("verified id bot PR user type", verified_id_pr | {"github.event.pull_request.user.type": "Bot"}),
+                    ("verified id bot actor suffix", verified_id_pr | {
+                        "github.actor": "dependabot[bot]",
+                        "github.triggering_actor": "dependabot[bot]",
+                    }),
+                    ("verified id bot PR author suffix", verified_id_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
+                    ("verified id pull_request_target", verified_id_pr | {"github.event_name": "pull_request_target"}),
+                    ("dependabot PR", pr_base | {
+                        "github.actor": "dependabot[bot]",
+                        "github.triggering_actor": "dependabot[bot]",
+                        "github.event.sender.type": "Bot",
+                        "github.event.pull_request.user.type": "Bot",
+                        "github.event.pull_request.user.login": "dependabot[bot]",
+                        "github.event.pull_request.author_association": "NONE",
+                    }),
+                    ("human re-running dependabot PR", pr_base | {
+                        "github.event.pull_request.user.type": "Bot",
+                        "github.event.pull_request.user.login": "dependabot[bot]",
+                    }),
+                    ("PR author user.type Bot without [bot] suffix", pr_base | {
+                        "github.event.pull_request.user.type": "Bot",
+                        "github.event.pull_request.user.login": "automation-app",
+                    }),
+                    ("PR author login [bot] with User type", pr_base | {
+                        "github.event.pull_request.user.login": "Dependabot[BOT]",
+                    }),
+                    ("bot actor on human PR", pr_base | {"github.actor": "github-actions[bot]"}),
+                    ("bot triggering_actor on human PR", pr_base | {"github.triggering_actor": "dependabot[bot]"}),
+                    ("bot sender.type on human PR", pr_base | {"github.event.sender.type": "Bot"}),
+                    ("dependabot push to main", push_base | {
+                        "github.actor": "dependabot[bot]",
+                        "github.triggering_actor": "dependabot[bot]",
+                        "github.event.sender.type": "Bot",
+                    }),
+                    ("bot actor push to main", push_base | {"github.actor": "github-actions[bot]"}),
+                    ("bot triggering_actor push to main", push_base | {"github.triggering_actor": "github-actions[bot]"}),
+                    ("bot sender.type push to main", push_base | {"github.event.sender.type": "Bot"}),
+                    ("merge_group human", push_base | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    }),
+                    ("merge_group github-merge-queue[bot] queue ref", merge_queue_bot_push | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    }),
+                    ("merge_group github-merge-queue[bot] main ref", merge_queue_bot_push | {
+                        "github.event_name": "merge_group",
+                    }),
+                    ("merge queue bot PR", merge_queue_bot_push | {
+                        "github.event_name": "pull_request",
+                        "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
+                        "github.event.pull_request.user.type": "Bot",
+                        "github.event.pull_request.user.login": "github-merge-queue[bot]",
+                        "github.event.pull_request.user.id": 118344674,
+                    }),
+                    ("merge queue bot workflow_dispatch", merge_queue_bot_push | {"github.event_name": "workflow_dispatch"}),
+                    ("merge queue bot pull_request_target", merge_queue_bot_push | {"github.event_name": "pull_request_target"}),
+                    ("merge queue bot schedule", merge_queue_bot_push | {"github.event_name": "schedule"}),
+                    ("merge queue bot push to feature branch", merge_queue_bot_push | {"github.ref": "refs/heads/feature"}),
+                    ("merge queue bot push to readonly queue branch", merge_queue_bot_push | {
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    }),
+                    ("merge queue bot push tag", merge_queue_bot_push | {"github.ref": "refs/tags/v1.0.0"}),
+                    ("merge queue bot missing ref", {k: v for k, v in merge_queue_bot_push.items() if k != "github.ref"}),
+                    ("merge queue bot wrong actor", merge_queue_bot_push | {"github.actor": "github-actions[bot]"}),
+                    ("merge queue bot wrong actor_id", merge_queue_bot_push | {"github.actor_id": "118344675"}),
+                    ("merge queue bot leading-zero actor_id", merge_queue_bot_push | {"github.actor_id": "0118344674"}),
+                    ("merge queue bot empty actor_id", merge_queue_bot_push | {"github.actor_id": ""}),
+                    ("merge queue bot missing actor_id", {k: v for k, v in merge_queue_bot_push.items() if k != "github.actor_id"}),
+                    ("merge queue bot mismatched other human triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "maintainer"}),
+                    ("merge queue bot mismatched official app bot triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "orbit-nckrtl[bot]"}),
+                    ("merge queue bot mismatched other bot triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "github-actions[bot]"}),
+                    ("merge queue bot missing triggering_actor", {k: v for k, v in merge_queue_bot_push.items() if k != "github.triggering_actor"}),
+                    ("owner rerun of merge queue bot push on alternate repo", merge_queue_bot_push | {
+                        "github.repository": "other-org/orbit",
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of merge queue bot push to feature branch", merge_queue_bot_push | {
+                        "github.ref": "refs/heads/feature",
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of merge_group event", merge_queue_bot_push | {
+                        "github.event_name": "merge_group",
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of merge queue bot wrong actor_id", merge_queue_bot_push | {
+                        "github.actor_id": "118344675",
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of merge queue bot wrong sender.id", merge_queue_bot_push | {
+                        "github.event.sender.id": 118344675,
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("owner rerun of other bot push to main", merge_queue_bot_push | {
+                        "github.actor": "github-actions[bot]",
+                        "github.event.sender.login": "github-actions[bot]",
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("merge queue bot User sender.type", merge_queue_bot_push | {"github.event.sender.type": "User"}),
+                    ("merge queue bot missing sender.type", {k: v for k, v in merge_queue_bot_push.items() if k != "github.event.sender.type"}),
+                    ("merge queue bot wrong sender.login", merge_queue_bot_push | {"github.event.sender.login": "github-actions[bot]"}),
+                    ("merge queue bot missing sender.login", {k: v for k, v in merge_queue_bot_push.items() if k != "github.event.sender.login"}),
+                    ("merge queue bot wrong sender.id", merge_queue_bot_push | {"github.event.sender.id": 118344675}),
+                    ("merge queue bot zero sender.id", merge_queue_bot_push | {"github.event.sender.id": 0}),
+                    ("merge queue bot missing sender.id", {k: v for k, v in merge_queue_bot_push.items() if k != "github.event.sender.id"}),
+                    ("workflow_dispatch on main", push_base | {"github.event_name": "workflow_dispatch"}),
+                    ("pull_request_target", pr_base | {"github.event_name": "pull_request_target"}),
+                    ("schedule", push_base | {"github.event_name": "schedule"}),
+                    ("push to feature branch", push_base | {"github.ref": "refs/heads/feature"}),
+                    ("push tag", push_base | {"github.ref": "refs/tags/v1.0.0"}),
+                    ("missing actor", {k: v for k, v in pr_base.items() if k != "github.actor"}),
+                    ("missing triggering_actor", {k: v for k, v in pr_base.items() if k != "github.triggering_actor"}),
+                    ("missing sender.type", {k: v for k, v in push_base.items() if k != "github.event.sender.type"}),
+                    ("missing user.type", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.type"}),
+                    ("missing user.login", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.login"}),
+                    ("missing ref on push", {k: v for k, v in push_base.items() if k != "github.ref"}),
+                    ("official app bot flag false", official_app_bot_pr | {flag_key: "false"}),
+                    ("official app bot flag empty", official_app_bot_pr | {flag_key: ""}),
+                    ("official app bot flag 1", official_app_bot_pr | {flag_key: "1"}),
+                    ("official app bot flag missing", {k: v for k, v in official_app_bot_pr.items() if k != flag_key}),
+                    ("official app bot alternate repo", official_app_bot_pr | {
+                        "github.repository": "other-org/orbit",
+                        "github.event.pull_request.head.repo.full_name": "other-org/orbit",
+                    }),
+                    ("official app bot fork PR", official_app_bot_pr | {
+                        "github.event.pull_request.head.repo.full_name": "outsider/orbit",
+                    }),
+                    ("official app bot missing head repo", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.head.repo.full_name"
+                    }),
+                    ("official app bot push to main", push_base | {
+                        "github.actor": "orbit-nckrtl[bot]",
+                        "github.actor_id": "331678173",
+                        "github.triggering_actor": "orbit-nckrtl[bot]",
+                        "github.event.sender.type": "Bot",
+                        "github.event.sender.login": "orbit-nckrtl[bot]",
+                        "github.event.sender.id": 331678173,
+                    }),
+                    ("official app bot merge_group", official_app_bot_pr | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-153",
+                    }),
+                    ("official app bot workflow_dispatch", official_app_bot_pr | {"github.event_name": "workflow_dispatch"}),
+                    ("official app bot pull_request_target", official_app_bot_pr | {"github.event_name": "pull_request_target"}),
+                    ("official app bot schedule", official_app_bot_pr | {"github.event_name": "schedule"}),
+                    ("impersonator human named orbit-nckrtl", official_app_bot_pr | {
+                        "github.actor": "orbit-nckrtl",
+                        "github.actor_id": "99999999",
+                        "github.triggering_actor": "orbit-nckrtl",
+                        "github.event.sender.type": "User",
+                        "github.event.sender.login": "orbit-nckrtl",
+                        "github.event.sender.id": 99999999,
+                        "github.event.pull_request.user.type": "User",
+                        "github.event.pull_request.user.login": "orbit-nckrtl",
+                        "github.event.pull_request.user.id": 99999999,
+                    }),
+                    ("impersonator App ID 5011494 instead of bot user ID", official_app_bot_pr | {
+                        "github.actor_id": "5011494",
+                        "github.event.sender.id": 5011494,
+                        "github.event.pull_request.user.id": 5011494,
+                    }),
+                    ("impersonator installation ID 164772419 instead of bot user ID", official_app_bot_pr | {
+                        "github.actor_id": "164772419",
+                        "github.event.sender.id": 164772419,
+                        "github.event.pull_request.user.id": 164772419,
+                    }),
+                    ("impersonator bot login with wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
+                    ("impersonator bot login with missing PR user.id", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.id"
+                    }),
+                    ("impersonator bot login with zero PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 0}),
+                    ("impersonator bot login with wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
+                    ("impersonator bot login with leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
+                    ("impersonator bot login with empty actor_id", official_app_bot_pr | {"github.actor_id": ""}),
+                    ("impersonator bot login with missing actor_id", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.actor_id"
+                    }),
+                    ("impersonator bot login with wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
+                    ("impersonator bot login with missing sender.id", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"
+                    }),
+                    ("impersonator bot ID with User PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
+                    ("impersonator bot ID with missing PR user.type", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.type"
+                    }),
+                    ("impersonator bot ID with User sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
+                    ("impersonator bot ID with missing sender.type", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.type"
+                    }),
+                    ("impersonator bot ID with wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
+                    ("impersonator bot ID with wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
+                    ("impersonator bot ID with wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
+                    ("other bot renovate[bot] PR", official_app_bot_pr | {
+                        "github.actor": "renovate[bot]",
+                        "github.actor_id": "29139614",
+                        "github.triggering_actor": "renovate[bot]",
+                        "github.event.sender.login": "renovate[bot]",
+                        "github.event.sender.id": 29139614,
+                        "github.event.pull_request.user.login": "renovate[bot]",
+                        "github.event.pull_request.user.id": 29139614,
+                    }),
+                    ("other bot orbit-other[bot] PR", official_app_bot_pr | {
+                        "github.actor": "orbit-other[bot]",
+                        "github.actor_id": "331678999",
+                        "github.triggering_actor": "orbit-other[bot]",
+                        "github.event.sender.login": "orbit-other[bot]",
+                        "github.event.sender.id": 331678999,
+                        "github.event.pull_request.user.login": "orbit-other[bot]",
+                        "github.event.pull_request.user.id": 331678999,
+                    }),
+                    ("mismatched trigger: human re-running official app bot PR", official_app_bot_pr | {
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("mismatched trigger: other bot re-running official app bot PR", official_app_bot_pr | {
+                        "github.triggering_actor": "github-actions[bot]",
+                    }),
+                    ("mismatched trigger: missing triggering_actor on official app bot PR", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.triggering_actor"
+                    }),
+                    ("mismatched trigger: human acting on official app bot PR", official_app_bot_pr | {
+                        "github.actor": "nckrtl",
+                        "github.actor_id": "18613261",
+                        "github.triggering_actor": "nckrtl",
+                        "github.event.sender.type": "User",
+                        "github.event.sender.login": "nckrtl",
+                        "github.event.sender.id": 18613261,
+                    }),
+                    ("mismatched trigger: official app bot acting on OWNER human PR", pr_base | {
+                        "github.actor": "orbit-nckrtl[bot]",
+                        "github.actor_id": "331678173",
+                        "github.triggering_actor": "orbit-nckrtl[bot]",
+                        "github.event.sender.type": "Bot",
+                        "github.event.sender.login": "orbit-nckrtl[bot]",
+                        "github.event.sender.id": 331678173,
+                    }),
+                    ("mismatched trigger: official app bot acting on verified human PR", verified_id_pr | {
+                        "github.actor": "orbit-nckrtl[bot]",
+                        "github.actor_id": "331678173",
+                        "github.triggering_actor": "orbit-nckrtl[bot]",
+                        "github.event.sender.type": "Bot",
+                        "github.event.sender.login": "orbit-nckrtl[bot]",
+                        "github.event.sender.id": 331678173,
+                    }),
+                    ("mismatched trigger: official app bot acting on dependabot PR", official_app_bot_pr | {
+                        "github.event.pull_request.user.login": "dependabot[bot]",
+                        "github.event.pull_request.user.id": 49699333,
+                    }),
+                    ("mismatched trigger: human sender on official app bot PR", official_app_bot_pr | {
+                        "github.event.sender.type": "User",
+                        "github.event.sender.login": "nckrtl",
+                        "github.event.sender.id": 18613261,
+                    }),
+                    ("empty metadata", {}),
+                ]
+                for label, ctx in negatives:
+                    with self.subTest(label=label):
+                        self.assertEqual(str(eval_github_expression(expr, ctx)), "xcode-27", label)
+
+                # Boolean-only diagnostics agree with their guards on jobs that log full routing details.
+                env_step = job["steps"][0]
+                if not has_full_diag:
+                    for env_key, env_expr in (env_step.get("env") or {}).items():
+                        self.assertTrue(env_key.startswith("ROUTE_"), env_key)
+                        for sample in (pr_base, verified_id_pr, official_app_bot_pr, push_base, merge_queue_bot_push, {}):
+                            self.assertIsInstance(eval_github_expression(env_expr, sample), bool, (env_key, sample))
+                    continue
+                account_match_expr = env_step["env"]["ROUTE_PR_ACCOUNT_MATCH"]
+                app_bot_match_expr = env_step["env"]["ROUTE_PR_APP_BOT_MATCH"]
+                mq_bot_match_expr = env_step["env"]["ROUTE_PUSH_MERGE_QUEUE_BOT_MATCH"]
+                self.assertIn("account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset}", env_step["run"])
+                self.assertIn("app_bot_match=${ROUTE_PR_APP_BOT_MATCH:-unset}", env_step["run"])
+                self.assertIn("merge_queue_bot_push=${ROUTE_PUSH_MERGE_QUEUE_BOT_MATCH:-unset}", env_step["run"])
+                for env_key, env_expr in env_step["env"].items():
+                    self.assertTrue(env_key.startswith("ROUTE_"), env_key)
+                    for sample in (pr_base, verified_id_pr, official_app_bot_pr, push_base, merge_queue_bot_push, {}):
+                        self.assertIsInstance(eval_github_expression(env_expr, sample), bool, (env_key, sample))
+
+                self.assertIs(eval_github_expression(account_match_expr, verified_id_pr), True)
+                for label, ctx in (
+                    ("non-exception PR", pr_base),
+                    ("official app bot PR", official_app_bot_pr),
+                    ("merge queue bot push", merge_queue_bot_push),
+                    ("wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
+                    ("absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
+                    ("wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
+                    ("absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
+                    ("different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
+                    ("push event", push_base),
+                    ("empty metadata", {}),
+                ):
+                    self.assertIs(eval_github_expression(account_match_expr, ctx), False, label)
+
+                self.assertIs(eval_github_expression(app_bot_match_expr, official_app_bot_pr), True)
+                for label, ctx in (
+                    ("human OWNER PR", pr_base),
+                    ("verified human PR", verified_id_pr),
+                    ("merge queue bot push", merge_queue_bot_push),
+                    ("App ID 5011494", official_app_bot_pr | {
+                        "github.actor_id": "5011494",
+                        "github.event.sender.id": 5011494,
+                        "github.event.pull_request.user.id": 5011494,
+                    }),
+                    ("installation ID 164772419", official_app_bot_pr | {
+                        "github.actor_id": "164772419",
+                        "github.event.sender.id": 164772419,
+                        "github.event.pull_request.user.id": 164772419,
+                    }),
+                    ("wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
+                    ("wrong PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
+                    ("wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
+                    ("wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
+                    ("wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
+                    ("leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
+                    ("mismatched triggering_actor", official_app_bot_pr | {"github.triggering_actor": "nckrtl"}),
+                    ("wrong sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
+                    ("wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
+                    ("wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
+                    ("missing sender.id", {k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"}),
+                    ("push event", push_base),
+                    ("empty metadata", {}),
+                ):
+                    self.assertIs(eval_github_expression(app_bot_match_expr, ctx), False, label)
+
+                self.assertIs(eval_github_expression(mq_bot_match_expr, merge_queue_bot_push), True)
+                self.assertIs(eval_github_expression(mq_bot_match_expr, merge_queue_bot_push | {"github.triggering_actor": "nckrtl"}), True)
+                self.assertIs(eval_github_expression(mq_bot_match_expr, merge_queue_bot_push | {"github.triggering_actor": "NCKRTL"}), True)
+                for label, ctx in (
+                    ("human push", push_base),
+                    ("human PR", pr_base),
+                    ("official app bot PR", official_app_bot_pr),
+                    ("merge_group event", merge_queue_bot_push | {"github.event_name": "merge_group"}),
+                    ("non-main push", merge_queue_bot_push | {"github.ref": "refs/heads/feature"}),
+                    ("wrong actor", merge_queue_bot_push | {"github.actor": "github-actions[bot]"}),
+                    ("wrong actor_id", merge_queue_bot_push | {"github.actor_id": "118344675"}),
+                    ("leading-zero actor_id", merge_queue_bot_push | {"github.actor_id": "0118344674"}),
+                    ("mismatched other human triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "maintainer"}),
+                    ("mismatched other bot triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "github-actions[bot]"}),
+                    ("wrong sender.type", merge_queue_bot_push | {"github.event.sender.type": "User"}),
+                    ("wrong sender.login", merge_queue_bot_push | {"github.event.sender.login": "github-actions[bot]"}),
+                    ("wrong sender.id", merge_queue_bot_push | {"github.event.sender.id": 118344675}),
+                    ("missing sender.id", {k: v for k, v in merge_queue_bot_push.items() if k != "github.event.sender.id"}),
+                    ("empty metadata", {}),
+                ):
+                    self.assertIs(eval_github_expression(mq_bot_match_expr, ctx), False, label)
 
     def test_macos_agent_job_invariants_clt_toolchain_isolation_and_nonzero_tests(self):
         job = self.jobs["macos-agent"]
@@ -912,28 +1260,29 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", env_step["run"]], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, expect_rc, (label, proc.stdout, proc.stderr))
 
-        # VM isolation limits Cargo parallelism to 2, isolates target/tmp under /tmp, and cleans up.
-        iso = by_name["Isolate Mini VM work and temp directories"]
+        # Self-hosted isolation isolates target/tmp under /tmp without capping Cargo parallelism, and cleans up.
+        iso = by_name["Isolate self-hosted work and temp directories"]
         self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
-        self.assertIn("CARGO_BUILD_JOBS=2", iso["run"])
+        self.assertNotIn("CARGO_BUILD_JOBS", iso["run"])
+        self.assertNotIn("ORBIT_CI_BUILD_JOBS", iso["run"])
         self.assertIn("CARGO_TARGET_DIR=", iso["run"])
         self.assertIn("TMPDIR=", iso["run"])
-        self.assertIn("ORBIT_MINI_VM_WORK_DIR=", iso["run"])
-        cleanup = by_name["Clean up Mini VM work and temp directories"]
-        self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_MINI_VM_WORK_DIR != ''")
+        self.assertIn("ORBIT_RUNNER_WORK_DIR=", iso["run"])
+        cleanup = by_name["Clean up self-hosted work and temp directories"]
+        self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''")
         self.assertIn('rm -rf -- "$work_root"', cleanup["run"])
         for runner_env, expect_iso in (("self-hosted", True), ("github-hosted", False), ("", True)):
             self.assertEqual(bool(eval_github_expression(iso["if"], {"runner.environment": runner_env})), expect_iso)
             self.assertEqual(
                 bool(eval_github_expression(cleanup["if"], {
                     "runner.environment": runner_env,
-                    "env.ORBIT_MINI_VM_WORK_DIR": "/tmp/om.12345678",
+                    "env.ORBIT_RUNNER_WORK_DIR": "/tmp/on.12345678",
                 })),
                 expect_iso,
             )
             self.assertFalse(bool(eval_github_expression(cleanup["if"], {
                 "runner.environment": runner_env,
-                "env.ORBIT_MINI_VM_WORK_DIR": "",
+                "env.ORBIT_RUNNER_WORK_DIR": "",
             })))
 
         # Repo-pinned Rust 1.100.1 verified against rust-toolchain.toml.
@@ -944,8 +1293,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("rustup show active-toolchain", rust_step["run"])
         self.assertIn('rustc ${expected} ', rust_step["run"])
 
-        # Both locked commands are present and nonzero macos:: passing tests are enforced.
+        # Locked check and both macOS unit-test steps enforce nonzero passing tests.
         self.assertTrue(any(s.get("run") == "cargo check --locked --package orbit-agent" for s in steps))
+        install_step = by_name["macOS agent installer unit tests"]
+        self.assertIn("cargo test --locked --package orbit-agent-tools agent_install::", install_step["run"])
+        self.assertIn("(( passed > 0 ))", install_step["run"])
+        self.assertIsNotNone(re.search(r"passed=\"\$\((awk .*?)\)\"", install_step["run"]))
         test_step = by_name["macOS security unit tests"]
         self.assertIn("cargo test --locked --package orbit-agent --bin orbit-agent macos::", test_step["run"])
         self.assertIn("(( passed > 0 ))", test_step["run"])
@@ -963,9 +1316,9 @@ class WorkflowTests(unittest.TestCase):
                                       capture_output=True, text=True, check=True)
                 self.assertEqual(proc.stdout.strip(), expected_count)
 
-    def test_macos_agent_mini_vm_short_private_work_root(self):
+    def test_macos_agent_self_hosted_short_private_work_root(self):
         steps = {s.get("name"): s for s in self.jobs["macos-agent"]["steps"] if s.get("name")}
-        iso, cleanup = steps["Isolate Mini VM work and temp directories"], steps["Clean up Mini VM work and temp directories"]
+        iso, cleanup = steps["Isolate self-hosted work and temp directories"], steps["Clean up self-hosted work and temp directories"]
         self.assertTrue(cleanup["if"].startswith("always() && "))
         fixtures = []
         try:
@@ -974,20 +1327,20 @@ class WorkflowTests(unittest.TestCase):
                 long_runner_temp.mkdir(parents=True)
                 gh_env = Path(sandbox) / "github_env"
                 gh_env.write_text("")
-                sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/om.XXXXXXXX"], text=True).strip())
+                sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/on.XXXXXXXX"], text=True).strip())
                 fixtures.append(sibling)
 
                 setup = subprocess.run(["bash", "-c", iso["run"]], capture_output=True, text=True,
                                        env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(long_runner_temp), "GITHUB_ENV": str(gh_env)})
                 self.assertEqual(setup.returncode, 0, (setup.stdout, setup.stderr))
                 exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
-                work_dir = Path(exported["ORBIT_MINI_VM_WORK_DIR"])
+                work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
                 fixtures.append(work_dir)
 
-                self.assertEqual(exported["CARGO_BUILD_JOBS"], "2")
+                self.assertNotIn("CARGO_BUILD_JOBS", exported)
                 self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
                 self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
-                self.assertRegex(str(work_dir), r"^/tmp/om\.[A-Za-z0-9]{8}$")
+                self.assertRegex(str(work_dir), r"^/tmp/on\.[A-Za-z0-9]{8}$")
                 self.assertFalse(work_dir.is_symlink())
                 for d in (work_dir, work_dir / "target", work_dir / "tmp"):
                     self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
@@ -998,30 +1351,774 @@ class WorkflowTests(unittest.TestCase):
                 (work_dir / "tmp/artifact").write_text("x")
                 for val in (str(work_dir), str(work_dir), ""):
                     res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
-                                         env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": val})
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": val})
                     self.assertEqual(res.returncode, 0, (val, res.stdout, res.stderr))
                 self.assertFalse(work_dir.exists())
                 self.assertTrue(sibling.is_dir())
 
-                symlink = Path(subprocess.check_output(["mktemp", "-d", "/tmp/om.XXXXXXXX"], text=True).strip())
+                symlink = Path(subprocess.check_output(["mktemp", "-d", "/tmp/on.XXXXXXXX"], text=True).strip())
                 symlink.rmdir()
                 symlink.symlink_to(sibling)
                 fixtures.append(symlink)
-                for bad in ("/tmp", "/tmp/om.1234567", f"/tmp/om.12345678/../{sibling.name}", str(symlink)):
+                for bad in ("/tmp", "/tmp/on.1234567", f"/tmp/on.12345678/../{sibling.name}", str(symlink)):
                     res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
-                                         env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": bad})
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": bad})
                     self.assertNotEqual(res.returncode, 0, (bad, res.stdout, res.stderr))
                     self.assertTrue(sibling.is_dir(), bad)
         finally:
             for p in fixtures:
                 p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
 
+    def test_conn_gpui_and_ios_mini_vm_invariants_isolation_toolchain_and_caches(self):
+        gpui_doc = load("conn-gpui-checks.yml")
+        ios_doc = load("conn-ios-checks.yml")
+        self.assertEqual(gpui_doc["permissions"], {"contents": "read"})
+        self.assertEqual(ios_doc["permissions"], {"contents": "read"})
+        gpui = gpui_doc["jobs"]["macos"]
+        ios = ios_doc["jobs"]["apple"]
+        self.assertNotIn("permissions", gpui)
+        self.assertNotIn("permissions", ios)
+        self.assertEqual(gpui["env"]["CARGO_PROFILE_DEV_DEBUG_ASSERTIONS"], "true")
+        self.assertEqual(gpui["env"]["CONN_REQUIRE_CEF_STRESS"], "1")
+
+        gpui_steps = {s.get("name"): s for s in gpui["steps"] if s.get("name")}
+        ios_steps = {s.get("name"): s for s in ios["steps"] if s.get("name")}
+
+        # Checkout persists no credentials and cleans the workspace on both.
+        for label, job in (("gpui", gpui), ("ios", ios)):
+            checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+            self.assertIs(checkout["with"]["persist-credentials"], False, label)
+            self.assertIs(checkout["with"]["clean"], True, label)
+
+        # Setup Rust (dtolnay/rust-toolchain) is hosted-only so Mini VM default Rust 1.100.1 stays intact.
+        self.assertEqual(gpui_steps["Setup Rust"]["if"], "runner.environment == 'github-hosted'")
+        self.assertEqual(ios_steps["Setup Rust"]["if"], "runner.environment == 'github-hosted'")
+
+        # Hosted caches are never restored or saved on Mini VM; hosted cold/main behavior is preserved.
+        for step_name, expect_cold in (
+            ("Restore CEF", False),
+            ("Restore Cargo", True),
+            ("Save CEF", False),
+            ("Save Cargo on main", True),
+        ):
+            cond = gpui_steps[step_name]["if"]
+            self.assertIn("runner.environment == 'github-hosted'", cond, step_name)
+            for runner_env in ("self-hosted", ""):
+                self.assertFalse(
+                    bool(eval_github_expression(cond, {
+                        "runner.environment": runner_env,
+                        "inputs.cold": False,
+                        "github.event_name": "push",
+                        "github.ref": "refs/heads/main",
+                        "steps.cef-cache.outputs.cache-hit": "false",
+                        "steps.cargo-cache.outputs.cache-hit": "false",
+                    })),
+                    (step_name, runner_env),
+                )
+            self.assertTrue(
+                bool(eval_github_expression(cond, {
+                    "runner.environment": "github-hosted",
+                    "inputs.cold": False,
+                    "github.event_name": "push",
+                    "github.ref": "refs/heads/main",
+                    "steps.cef-cache.outputs.cache-hit": "false",
+                    "steps.cargo-cache.outputs.cache-hit": "false",
+                })),
+                (step_name, "github-hosted"),
+            )
+            if expect_cold:
+                self.assertFalse(
+                    bool(eval_github_expression(cond, {
+                        "runner.environment": "github-hosted",
+                        "inputs.cold": True,
+                        "github.event_name": "push",
+                        "github.ref": "refs/heads/main",
+                        "steps.cargo-cache.outputs.cache-hit": "false",
+                    })),
+                    (step_name, "cold"),
+                )
+
+        for step_name in ("Restore Cargo", "Save Cargo on main"):
+            cond = ios_steps[step_name]["if"]
+            self.assertIn("runner.environment == 'github-hosted'", cond, step_name)
+            for runner_env in ("self-hosted", ""):
+                self.assertFalse(
+                    bool(eval_github_expression(cond, {
+                        "runner.environment": runner_env,
+                        "inputs.cold": False,
+                        "github.event_name": "push",
+                        "github.ref": "refs/heads/main",
+                        "steps.cargo-cache.outputs.cache-hit": "false",
+                    })),
+                    ("ios", step_name, runner_env),
+                )
+            self.assertTrue(
+                bool(eval_github_expression(cond, {
+                    "runner.environment": "github-hosted",
+                    "inputs.cold": False,
+                    "github.event_name": "push",
+                    "github.ref": "refs/heads/main",
+                    "steps.cargo-cache.outputs.cache-hit": "false",
+                })),
+                ("ios", step_name, "github-hosted"),
+            )
+            self.assertFalse(
+                bool(eval_github_expression(cond, {
+                    "runner.environment": "github-hosted",
+                    "inputs.cold": True,
+                    "github.event_name": "push",
+                    "github.ref": "refs/heads/main",
+                    "steps.cargo-cache.outputs.cache-hit": "false",
+                })),
+                ("ios", step_name, "cold"),
+            )
+
+        # GPUI CEF path uses runner.temp on hosted and private Mini VM dir on self-hosted.
+        for step_name in (
+            "Provision pinned CEF runtime",
+            "Run GPUI checks",
+            "Run early_malloc_zone and sqlite_across_cef integration tests",
+        ):
+            cef_expr = gpui_steps[step_name]["env"]["CONN_GPUI_CEF_DIR"]
+            self.assertEqual(
+                str(eval_github_expression(cef_expr, {
+                    "runner.environment": "github-hosted",
+                    "runner.temp": "/Users/runner/work/_temp",
+                    "env.CONN_GPUI_CEF_DIR": "",
+                })),
+                "/Users/runner/work/_temp/conn-gpui-cef",
+                step_name,
+            )
+            self.assertEqual(
+                str(eval_github_expression(cef_expr, {
+                    "runner.environment": "self-hosted",
+                    "runner.temp": "/Users/runner/work/_temp",
+                    "env.CONN_GPUI_CEF_DIR": "/tmp/om.12345678/cef",
+                })),
+                "/tmp/om.12345678/cef",
+                step_name,
+            )
+
+        # Real tests, stress and SDK gates are preserved.
+        self.assertIn("clang -fsyntax-only -Wall -Wextra -Werror conn/apps/gpui/crates/conn-web/native/early_malloc_zone.c",
+                      gpui_steps["Syntax-check early_malloc_zone.c"]["run"])
+        self.assertIn("cargo run --locked -p conn-web --example ensure_cef",
+                      gpui_steps["Provision pinned CEF runtime"]["run"])
+        self.assertEqual(gpui_steps["Run GPUI checks"]["run"], "conn/apps/gpui/scripts/check.sh --gpui-only")
+        self.assertEqual(
+            gpui_steps["Run early_malloc_zone and sqlite_across_cef integration tests"]["run"],
+            "cargo test --locked -p conn-web --test early_malloc_zone --test sqlite_across_cef",
+        )
+        self.assertIn("xcodebuild -version", ios_steps["The iOS SDK covers the deployment target"]["run"])
+        self.assertIn("xcrun --sdk iphonesimulator --show-sdk-version", ios_steps["The iOS SDK covers the deployment target"]["run"])
+        self.assertEqual(ios_steps["Build conn-ffi for iOS and package ConnCore.xcframework"]["run"], "scripts/build-core.sh")
+        self.assertIn("xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6",
+                      ios_steps["Typecheck the bindings and the DesignKit-free app files"]["run"])
+
+        # Offline validation of macOS 27 + SDK 27 check for GPUI and iOS.
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+
+            def write_stub(name, body):
+                p = bin_dir / name
+                p.write_text(f"#!/usr/bin/env bash\n{body}\n")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+            for wf_label, step in (("gpui", gpui["steps"][0]), ("ios", ios["steps"][0])):
+                for case, os_ver, sdk_ver, expect_rc in (
+                    ("macOS 27 + SDK 27", "27.0", "27.0", 0),
+                    ("macOS 26", "26.4", "27.0", 1),
+                    ("SDK 26", "27.0", "26.4", 1),
+                ):
+                    write_stub("sw_vers", f'if [[ "$1" == "-productVersion" ]]; then echo "{os_ver}"; else echo "27A1"; fi')
+                    write_stub("xcrun", f'echo "{sdk_ver}"')
+                    write_stub("xcode-select", 'echo "/Applications/Xcode.app/Contents/Developer"')
+                    write_stub("xcodebuild", 'echo "Xcode 27.0"')
+                    proc = subprocess.run(["bash", "-c", step["run"]], env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+                                          capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, expect_rc, (wf_label, case, proc.stdout, proc.stderr))
+
+        # Offline validation of unprivileged Rust 1.99.1 install/verify without altering default 1.100.1.
+        for wf_label, step, work_dir, need_targets in (
+            ("gpui", gpui_steps["Verify pinned Rust toolchain"], ROOT / "conn/apps/gpui", False),
+            ("ios", ios_steps["Verify pinned Rust toolchain"], ROOT / "conn", True),
+        ):
+            for mode in ("missing_toolchain", "missing_extras", "already_installed", "github_hosted"):
+                with self.subTest(toolchain_check=wf_label, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    fake_home = Path(tmp) / "home"
+                    cargo_bin = fake_home / ".cargo/bin"
+                    cargo_bin.mkdir(parents=True)
+                    state_dir = Path(tmp) / "state"
+                    state_dir.mkdir()
+                    log_file = Path(tmp) / "rustup.log"
+                    gh_path = Path(tmp) / "github_path"
+                    gh_path.write_text("")
+                    if mode in ("already_installed", "github_hosted"):
+                        (state_dir / "components").write_text(
+                            "rustc-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\n"
+                        )
+                        (state_dir / "targets").write_text(
+                            "aarch64-apple-darwin\naarch64-apple-ios\naarch64-apple-ios-sim\n"
+                        )
+                    elif mode == "missing_extras":
+                        (state_dir / "components").write_text("rustc-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n")
+                        (state_dir / "targets").write_text("aarch64-apple-darwin\naarch64-apple-ios\n")
+
+                    rustup_script = cargo_bin / "rustup"
+                    rustup_script.write_text(
+                        "#!/usr/bin/env bash\n"
+                        "set -euo pipefail\n"
+                        f'STATE="{state_dir}"\n'
+                        f'LOG="{log_file}"\n'
+                        'printf "%s\\n" "$*" >> "$LOG"\n'
+                        'case "$1" in\n'
+                        '  default) echo "must never change default" >&2; exit 99 ;;\n'
+                        '  toolchain)\n'
+                        '    if [[ "$*" == *"--default"* ]]; then echo "must never pass --default" >&2; exit 99; fi\n'
+                        '    printf "rustc-aarch64-apple-darwin\\nrustfmt-aarch64-apple-darwin\\nclippy-aarch64-apple-darwin\\n" > "$STATE/components"\n'
+                        '    printf "aarch64-apple-darwin\\n" > "$STATE/targets"\n'
+                        '    if [[ "$*" == *"aarch64-apple-ios"* ]]; then\n'
+                        '      printf "aarch64-apple-ios\\naarch64-apple-ios-sim\\n" >> "$STATE/targets"\n'
+                        '    fi\n'
+                        '    ;;\n'
+                        '  component)\n'
+                        '    if [[ "$2" == "list" ]]; then\n'
+                        '      [[ -f "$STATE/components" ]] || exit 1\n'
+                        '      cat "$STATE/components"\n'
+                        '    elif [[ "$2" == "add" ]]; then\n'
+                        '      printf "%s-aarch64-apple-darwin\\n" "${@: -1}" >> "$STATE/components"\n'
+                        '    fi\n'
+                        '    ;;\n'
+                        '  target)\n'
+                        '    if [[ "$2" == "list" ]]; then\n'
+                        '      [[ -f "$STATE/targets" ]] || exit 1\n'
+                        '      cat "$STATE/targets"\n'
+                        '    elif [[ "$2" == "add" ]]; then\n'
+                        '      printf "%s\\n" "${@: -1}" >> "$STATE/targets"\n'
+                        '    fi\n'
+                        '    ;;\n'
+                        '  show)\n'
+                        '    echo "1.99.1-aarch64-apple-darwin (overridden by rust-toolchain.toml)"\n'
+                        '    ;;\n'
+                        'esac\n'
+                    )
+                    rustup_script.chmod(0o755)
+                    for tool, out in (("rustc", "rustc 1.99.1 (stub)"), ("cargo", "cargo 1.99.1 (stub)")):
+                        p = cargo_bin / tool
+                        p.write_text(f"#!/usr/bin/env bash\necho '{out}'\n")
+                        p.chmod(0o755)
+
+                    env = {
+                        "PATH": "/usr/bin:/bin",
+                        "HOME": str(fake_home),
+                        "GITHUB_PATH": str(gh_path),
+                        "RUST_TOOLCHAIN": "1.99.1",
+                        "RUNNER_ENV": "github-hosted" if mode == "github_hosted" else "self-hosted",
+                    }
+                    proc = subprocess.run(["bash", "-c", step["run"]], cwd=work_dir, env=env, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, (wf_label, mode, proc.stdout, proc.stderr))
+                    logged = log_file.read_text() if log_file.exists() else ""
+                    self.assertNotIn("default", logged)
+                    if mode == "missing_toolchain":
+                        self.assertIn("toolchain install 1.99.1 --profile minimal --component rustfmt,clippy", logged)
+                        self.assertIn("--no-self-update", logged)
+                        if need_targets:
+                            self.assertIn("--target aarch64-apple-ios,aarch64-apple-ios-sim", logged)
+                    elif mode == "missing_extras":
+                        self.assertNotIn("toolchain install", logged)
+                        self.assertIn("component add --toolchain 1.99.1 clippy", logged)
+                        if need_targets:
+                            self.assertIn("target add --toolchain 1.99.1 aarch64-apple-ios-sim", logged)
+                    else:
+                        self.assertNotIn("toolchain install", logged)
+                        self.assertNotIn("component add", logged)
+                        self.assertNotIn("target add", logged)
+
+        # Offline validation of GPUI and iOS self-hosted setup and cleanup scripts.
+        fixtures = []
+        try:
+            # GPUI isolation & cleanup (includes target, tmp, cef, cef-profile)
+            with tempfile.TemporaryDirectory() as sandbox:
+                iso = gpui_steps["Isolate self-hosted work and temp directories"]
+                cleanup = gpui_steps["Clean up self-hosted work and temp directories"]
+                self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+                self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''")
+                gh_env = Path(sandbox) / "github_env"
+                gh_env.write_text("")
+                sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/on.XXXXXXXX"], text=True).strip())
+                fixtures.append(sibling)
+
+                setup = subprocess.run(["bash", "-c", iso["run"]], capture_output=True, text=True,
+                                       env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)})
+                self.assertEqual(setup.returncode, 0, (setup.stdout, setup.stderr))
+                exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+                work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
+                fixtures.append(work_dir)
+                self.assertNotIn("CARGO_BUILD_JOBS", exported)
+                self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
+                self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
+                self.assertEqual(exported["CONN_GPUI_CEF_DIR"], str(work_dir / "cef"))
+                self.assertEqual(exported["CONN_GPUI_CEF_PROFILE_DIR"], str(work_dir / "cef-profile"))
+                self.assertRegex(str(work_dir), r"^/tmp/on\.[A-Za-z0-9]{8}$")
+                for d in (work_dir, work_dir / "target", work_dir / "tmp", work_dir / "cef", work_dir / "cef-profile"):
+                    self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
+                (work_dir / "cef/runtime").write_text("x")
+                (work_dir / "cef-profile/state").write_text("x")
+
+                for val in (str(work_dir), str(work_dir), ""):
+                    res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": val})
+                    self.assertEqual(res.returncode, 0, (val, res.stdout, res.stderr))
+                self.assertFalse(work_dir.exists())
+                self.assertTrue(sibling.is_dir())
+
+                symlink = Path(subprocess.check_output(["mktemp", "-d", "/tmp/on.XXXXXXXX"], text=True).strip())
+                symlink.rmdir()
+                symlink.symlink_to(sibling)
+                fixtures.append(symlink)
+                for bad in ("/tmp", "/tmp/on.1234567", f"/tmp/on.12345678/../{sibling.name}", str(symlink)):
+                    res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": bad})
+                    self.assertNotEqual(res.returncode, 0, (bad, res.stdout, res.stderr))
+                    self.assertTrue(sibling.is_dir(), bad)
+
+            # iOS isolation & cleanup (includes target, tmp, and conn/apps/ios/build/ConnCore.xcframework)
+            with tempfile.TemporaryDirectory() as sandbox:
+                iso = ios_steps["Isolate self-hosted work and temp directories"]
+                cleanup = ios_steps["Clean up self-hosted work and temp directories"]
+                self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+                self.assertEqual(iso.get("working-directory"), ".")
+                self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''")
+                self.assertEqual(cleanup.get("working-directory"), ".")
+                gh_env = Path(sandbox) / "github_env"
+                gh_env.write_text("")
+                sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/on.XXXXXXXX"], text=True).strip())
+                fixtures.append(sibling)
+
+                fake_repo = Path(sandbox) / "repo"
+                xcf = fake_repo / "conn/apps/ios/build/ConnCore.xcframework"
+                xcf.mkdir(parents=True)
+                (xcf / "Info.plist").write_text("plist")
+
+                setup = subprocess.run(["bash", "-c", iso["run"]], cwd=fake_repo, capture_output=True, text=True,
+                                       env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)})
+                self.assertEqual(setup.returncode, 0, (setup.stdout, setup.stderr))
+                exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+                work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
+                fixtures.append(work_dir)
+                self.assertNotIn("CARGO_BUILD_JOBS", exported)
+                self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
+                self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
+                self.assertRegex(str(work_dir), r"^/tmp/on\.[A-Za-z0-9]{8}$")
+                for d in (work_dir, work_dir / "target", work_dir / "tmp"):
+                    self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
+
+                for val in (str(work_dir), str(work_dir), ""):
+                    res = subprocess.run(["bash", "-c", cleanup["run"]], cwd=fake_repo, capture_output=True, text=True,
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": val})
+                    self.assertEqual(res.returncode, 0, (val, res.stdout, res.stderr))
+                self.assertFalse(work_dir.exists())
+                self.assertFalse(xcf.exists())
+                self.assertFalse(xcf.parent.exists())
+                self.assertTrue(sibling.is_dir())
+
+                # Symlink refusal for XCFramework path and parent build directory.
+                xcf.parent.mkdir(parents=True)
+                xcf.symlink_to(sibling)
+                res = subprocess.run(["bash", "-c", cleanup["run"]], cwd=fake_repo, capture_output=True, text=True,
+                                     env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": ""})
+                self.assertNotEqual(res.returncode, 0)
+                self.assertTrue(sibling.is_dir())
+                xcf.unlink()
+                xcf.parent.rmdir()
+                xcf.parent.symlink_to(sibling)
+                res = subprocess.run(["bash", "-c", cleanup["run"]], cwd=fake_repo, capture_output=True, text=True,
+                                     env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": ""})
+                self.assertNotEqual(res.returncode, 0)
+                self.assertTrue(sibling.is_dir())
+        finally:
+            for p in fixtures:
+                p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
+
+    def test_self_hosted_mac_jobs_reset_workspace_before_checkout(self):
+        """Every self-hosted macOS CI/build job empties $GITHUB_WORKSPACE (including .git) from
+        runner.temp before actions/checkout so persistent runners never leak sparse-checkout or
+        stale workspace state across jobs."""
+        scripts = {}
+        for wf_name, job_name in REVIEWED_SELF_HOSTED_RUNS_ON:
+            steps = load(wf_name)["jobs"][job_name]["steps"]
+            reset_idx = next(
+                (i for i, s in enumerate(steps) if s.get("name") == "Reset self-hosted workspace"),
+                None,
+            )
+            checkout_idx = next(
+                (i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@")),
+                None,
+            )
+            with self.subTest(workflow=wf_name, job=job_name):
+                self.assertIsNotNone(reset_idx, "missing Reset self-hosted workspace step")
+                self.assertIsNotNone(checkout_idx, "missing actions/checkout step")
+                self.assertLess(reset_idx, checkout_idx)
+                step = steps[reset_idx]
+                self.assertEqual(step.get("if"), "runner.environment != 'github-hosted'")
+                self.assertEqual(step.get("working-directory"), "${{ runner.temp }}")
+                for runner_env, expect in (("self-hosted", True), ("", True), ("github-hosted", False)):
+                    self.assertEqual(
+                        bool(eval_github_expression(step["if"], {"runner.environment": runner_env})),
+                        expect,
+                        runner_env,
+                    )
+                scripts[(wf_name, job_name)] = step["run"]
+
+        # All nine jobs share the exact same reset script.
+        self.assertEqual(len(set(scripts.values())), 1)
+        reset_script = next(iter(scripts.values()))
+
+        # Execute the real reset script against a simulated broken sparse-checkout workspace.
+        with tempfile.TemporaryDirectory() as sandbox:
+            root = Path(sandbox)
+            runner_temp = root / "runner/_work/_temp"
+            runner_ws = root / "runner/_work/orbit"
+            ws = runner_ws / "orbit"
+            outside = root / "outside-sentinel"
+            runner_temp.mkdir(parents=True)
+            ws.mkdir(parents=True)
+            outside.mkdir()
+            (outside / "keep.txt").write_text("do-not-delete")
+
+            # Populate sparse git repo state, dotfiles, read-only subdir, and symlink to outside.
+            subprocess.run(["git", "-C", str(ws), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(ws), "config", "core.sparseCheckout", "true"], check=True)
+            (ws / ".git/info/sparse-checkout").write_text("/conn/apps/server/\n")
+            (ws / ".git/config.worktree").write_text("[core]\n\tsparseCheckout = false\n")
+            (ws / ".env.stale").write_text("stale")
+            (ws / "tracked.txt").write_text("stale")
+            ro_dir = ws / "readonly-dir"
+            ro_dir.mkdir()
+            (ro_dir / "nested.txt").write_text("ro")
+            ro_dir.chmod(0o500)
+            (ws / "link-to-outside").symlink_to(outside)
+
+            base_env = {
+                "PATH": "/usr/bin:/bin",
+                "GITHUB_WORKSPACE": str(ws),
+                "RUNNER_WORKSPACE": str(runner_ws),
+                "RUNNER_TEMP": str(runner_temp),
+            }
+            res = subprocess.run(["bash", "-c", reset_script], cwd=runner_temp, env=base_env,
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+            self.assertTrue(ws.is_dir())
+            self.assertEqual(os.listdir(ws), [])
+            self.assertTrue((outside / "keep.txt").is_file())
+
+            # Idempotent on an already-empty workspace.
+            res2 = subprocess.run(["bash", "-c", reset_script], cwd=runner_temp, env=base_env,
+                                  capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, (res2.stdout, res2.stderr))
+
+            # Unsafe targets must all fail closed without deleting outside files.
+            sym_ws = runner_ws / "sym-orbit"
+            sym_ws.symlink_to(outside)
+            sym_rw = root / "runner/_work/sym-rw"
+            sym_rw.symlink_to(runner_ws)
+            file_ws = runner_ws / "not-a-dir"
+            file_ws.write_text("file")
+            other_ws = root / "runner/_work/other/other"
+            other_ws.mkdir(parents=True)
+            (other_ws / "keep.txt").write_text("other")
+            temp_sub = runner_temp / "sub"
+            temp_sub.mkdir()
+            (temp_sub / "keep.txt").write_text("temp")
+
+            bad_cases = [
+                ("empty workspace", {"GITHUB_WORKSPACE": ""}),
+                ("root slash", {"GITHUB_WORKSPACE": "/"}),
+                ("outside _work", {"GITHUB_WORKSPACE": str(outside), "RUNNER_WORKSPACE": ""}),
+                ("_work itself", {"GITHUB_WORKSPACE": str(root / "runner/_work"), "RUNNER_WORKSPACE": ""}),
+                ("_work/<repo> only", {"GITHUB_WORKSPACE": str(runner_ws), "RUNNER_WORKSPACE": ""}),
+                ("_work/_temp", {"GITHUB_WORKSPACE": str(runner_temp), "RUNNER_WORKSPACE": ""}),
+                ("_work/_temp/sub", {"GITHUB_WORKSPACE": str(temp_sub), "RUNNER_WORKSPACE": ""}),
+                ("parent traversal", {"GITHUB_WORKSPACE": f"{runner_ws}/orbit/../../outside-sentinel"}),
+                ("symlink workspace", {"GITHUB_WORKSPACE": str(sym_ws)}),
+                ("file workspace", {"GITHUB_WORKSPACE": str(file_ws)}),
+                ("outside RUNNER_WORKSPACE", {"GITHUB_WORKSPACE": str(other_ws), "RUNNER_WORKSPACE": str(runner_ws)}),
+                ("symlink RUNNER_WORKSPACE", {"GITHUB_WORKSPACE": str(ws), "RUNNER_WORKSPACE": str(sym_rw)}),
+            ]
+            for label, overrides in bad_cases:
+                with self.subTest(unsafe=label):
+                    proc = subprocess.run(
+                        ["bash", "-c", reset_script],
+                        cwd=runner_temp,
+                        env=base_env | overrides,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, (label, proc.stdout, proc.stderr))
+            self.assertTrue((outside / "keep.txt").is_file())
+            self.assertTrue((other_ws / "keep.txt").is_file())
+            self.assertTrue((temp_sub / "keep.txt").is_file())
+
+    def test_self_hosted_uncapped_build_jobs_and_per_home_rustup_lock(self):
+        """Self-hosted macOS jobs impose no Cargo or Swift build-parallelism cap (using all cores)
+        and use a per-$HOME rustup lock with stale-lock recovery."""
+        cargo_jobs = (
+            ("ci.yml", "macos-agent"),
+            ("ci.yml", "release-agent-darwin"),
+            ("conn-gpui-checks.yml", "macos"),
+            ("conn-ios-checks.yml", "apple"),
+            ("apple-signing-inputs.yml", "build-station"),
+            ("apple-signing-inputs.yml", "build-commander"),
+            ("conn-server-release.yml", "macos"),
+        )
+        for wf_name, job_name in cargo_jobs:
+            steps = {s.get("name"): s for s in load(wf_name)["jobs"][job_name]["steps"] if s.get("name")}
+            iso = steps["Isolate self-hosted work and temp directories"]
+            rust = steps["Verify pinned Rust toolchain"]
+            with self.subTest(cargo_job=(wf_name, job_name)):
+                self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+                self.assertNotIn("CARGO_BUILD_JOBS", iso["run"])
+                self.assertNotIn("ORBIT_CI_BUILD_JOBS", iso["run"])
+                self.assertNotIn("/tmp/orbit-nick-rustup.lock", rust["run"])
+                self.assertIn('lock_dir="${HOME:?}/.orbit-ci-rustup.lock"', rust["run"])
+                self.assertIn("kill -0", rust["run"])
+                self.assertIn("-mmin +15", rust["run"])
+
+        # macos-ipc.yml and apps/macos/scripts/test-ipc.sh impose no SwiftPM --jobs cap.
+        ipc_steps = {s.get("name"): s for s in load("macos-ipc.yml")["jobs"]["swift"]["steps"] if s.get("name")}
+        self.assertNotIn("Cap self-hosted build parallelism", ipc_steps)
+        test_ipc = (ROOT / "apps/macos/scripts/test-ipc.sh").read_text()
+        self.assertNotIn("ORBIT_SWIFT_BUILD_JOBS", test_ipc)
+        self.assertNotIn("--jobs", test_ipc)
+        self.assertIn('swift test --package-path "$package"', test_ipc)
+
+        # Stale-lock recovery for per-$HOME rustup lock in ci.yml macos-agent.
+        rust_step = {s.get("name"): s for s in load("ci.yml")["jobs"]["macos-agent"]["steps"] if s.get("name")}[
+            "Verify pinned Rust toolchain"
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            cargo_bin = fake_home / ".cargo/bin"
+            cargo_bin.mkdir(parents=True)
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir()
+            gh_path = Path(tmp) / "github_path"
+            gh_path.write_text("")
+            # Spawn a short-lived process and wait for it to exit so we get a guaranteed dead PID.
+            dead = subprocess.Popen(["/bin/true"])
+            dead.wait()
+            stale_lock = fake_home / ".orbit-ci-rustup.lock"
+            stale_lock.mkdir()
+            (stale_lock / "pid").write_text(f"{dead.pid}\n")
+
+            rustup_stub = cargo_bin / "rustup"
+            rustup_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'STATE="{state_dir}"\n'
+                'case "$1" in\n'
+                '  toolchain) printf "rustc-aarch64-apple-darwin\\n" > "$STATE/components" ;;\n'
+                '  component) [[ -f "$STATE/components" ]] && cat "$STATE/components" || exit 1 ;;\n'
+                '  show) echo "1.100.1-aarch64-apple-darwin" ;;\n'
+                'esac\n'
+            )
+            rustup_stub.chmod(0o755)
+            rustc_stub = cargo_bin / "rustc"
+            rustc_stub.write_text("#!/usr/bin/env bash\necho 'rustc 1.100.1 (stub)'\n")
+            rustc_stub.chmod(0o755)
+
+            proc = subprocess.run(
+                ["bash", "-c", rust_step["run"]],
+                cwd=ROOT,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(fake_home),
+                    "GITHUB_PATH": str(gh_path),
+                    "RUNNER_ENV": "self-hosted",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+            self.assertFalse(stale_lock.exists(), "stale lock should be recovered and cleaned up")
+            self.assertTrue((state_dir / "components").is_file(), "toolchain install should have run")
+
+    def test_conn_server_release_self_hosted_routing_and_isolation(self):
+        """conn-server-release.yml macos and verify-signed route to orbit-nick only for trusted
+        owner (nckrtl, id 18613261) or official orbit-nckrtl[bot] (id 331678173) workflow_dispatch
+        or conn-server-v* tag pushes on hardimpactdev/orbit behind ORBIT_NICK_CI_ENABLED, isolate
+        work under /tmp/on.XXXXXXXX, and clean up on always()."""
+        wf = load("conn-server-release.yml")
+        dispatch_base = {
+            "vars.ORBIT_NICK_CI_ENABLED": "true",
+            "github.repository": "hardimpactdev/orbit",
+            "github.event_name": "workflow_dispatch",
+            "github.ref": "refs/heads/main",
+            "github.ref_type": "branch",
+            "github.actor": "nckrtl",
+            "github.actor_id": "18613261",
+            "github.triggering_actor": "nckrtl",
+            "github.event.sender.type": "User",
+            "github.event.sender.id": 18613261,
+        }
+        tag_push_base = dispatch_base | {
+            "github.event_name": "push",
+            "github.ref": "refs/tags/conn-server-v0.8.0",
+            "github.ref_type": "tag",
+        }
+        bot_dispatch_base = dispatch_base | {
+            "github.actor": "orbit-nckrtl[bot]",
+            "github.actor_id": "331678173",
+            "github.triggering_actor": "orbit-nckrtl[bot]",
+            "github.event.sender.type": "Bot",
+            "github.event.sender.login": "orbit-nckrtl[bot]",
+            "github.event.sender.id": 331678173,
+        }
+        bot_tag_push_base = bot_dispatch_base | {
+            "github.event_name": "push",
+            "github.ref": "refs/tags/conn-server-v0.8.0",
+            "github.ref_type": "tag",
+        }
+        negatives = [
+            ("flag missing", {k: v for k, v in dispatch_base.items() if k != "vars.ORBIT_NICK_CI_ENABLED"}),
+            ("flag false", dispatch_base | {"vars.ORBIT_NICK_CI_ENABLED": "false"}),
+            ("bot flag false", bot_dispatch_base | {"vars.ORBIT_NICK_CI_ENABLED": "false"}),
+            ("fork repo", dispatch_base | {"github.repository": "outsider/orbit"}),
+            ("fork tag push", tag_push_base | {"github.repository": "outsider/orbit"}),
+            ("bot fork dispatch", bot_dispatch_base | {"github.repository": "outsider/orbit"}),
+            ("bot fork tag push", bot_tag_push_base | {"github.repository": "outsider/orbit"}),
+            ("other human actor", dispatch_base | {"github.actor": "other", "github.actor_id": "42424242", "github.triggering_actor": "other", "github.event.sender.id": 42424242}),
+            ("mismatched triggering_actor", dispatch_base | {"github.triggering_actor": "other"}),
+            ("wrong sender.id", dispatch_base | {"github.event.sender.id": 42424242}),
+            ("bot sender.type on human", dispatch_base | {"github.event.sender.type": "Bot"}),
+            ("bot mismatched human triggering_actor", bot_dispatch_base | {"github.triggering_actor": "nckrtl"}),
+            ("bot wrong actor_id", bot_dispatch_base | {"github.actor_id": "331678174"}),
+            ("bot App ID 5011494", bot_dispatch_base | {"github.actor_id": "5011494", "github.event.sender.id": 5011494}),
+            ("bot installation ID 164772419", bot_dispatch_base | {"github.actor_id": "164772419", "github.event.sender.id": 164772419}),
+            ("bot User sender.type", bot_dispatch_base | {"github.event.sender.type": "User"}),
+            ("bot wrong sender.login", bot_dispatch_base | {"github.event.sender.login": "dependabot[bot]"}),
+            ("bot wrong sender.id", bot_dispatch_base | {"github.event.sender.id": 331678174}),
+            ("bot branch push to main", bot_tag_push_base | {"github.ref": "refs/heads/main", "github.ref_type": "branch"}),
+            ("bot unrelated tag push", bot_tag_push_base | {"github.ref": "refs/tags/v1.0.0"}),
+            ("bot pull_request", bot_dispatch_base | {"github.event_name": "pull_request"}),
+            ("github-merge-queue[bot] tag", tag_push_base | {"github.actor": "github-merge-queue[bot]", "github.actor_id": "118344674", "github.triggering_actor": "github-merge-queue[bot]", "github.event.sender.type": "Bot", "github.event.sender.login": "github-merge-queue[bot]", "github.event.sender.id": 118344674}),
+            ("dependabot tag", tag_push_base | {"github.actor": "dependabot[bot]", "github.actor_id": "49699333", "github.triggering_actor": "dependabot[bot]", "github.event.sender.type": "Bot", "github.event.sender.login": "dependabot[bot]", "github.event.sender.id": 49699333}),
+            ("branch push to main", tag_push_base | {"github.ref": "refs/heads/main", "github.ref_type": "branch"}),
+            ("unrelated tag push", tag_push_base | {"github.ref": "refs/tags/v1.0.0"}),
+            ("branch ref_type on tag ref", tag_push_base | {"github.ref_type": "branch"}),
+            ("pull_request", dispatch_base | {"github.event_name": "pull_request"}),
+            ("pull_request_target", dispatch_base | {"github.event_name": "pull_request_target"}),
+            ("merge_group", dispatch_base | {"github.event_name": "merge_group"}),
+            ("schedule", dispatch_base | {"github.event_name": "schedule"}),
+            ("empty metadata", {}),
+        ]
+        fixtures = []
+        try:
+            for job_name in ("macos", "verify-signed"):
+                job = wf["jobs"][job_name]
+                expr = job["runs-on"]
+                self.assertEqual(expr, ORBIT_NICK_RELEASE_RUNS_ON, job_name)
+                self.assertEqual(str(eval_github_expression(expr, dispatch_base)), "orbit-nick", job_name)
+                self.assertEqual(str(eval_github_expression(expr, tag_push_base)), "orbit-nick", job_name)
+                self.assertEqual(str(eval_github_expression(expr, bot_dispatch_base)), "orbit-nick", job_name)
+                self.assertEqual(str(eval_github_expression(expr, bot_tag_push_base)), "orbit-nick", job_name)
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        bot_tag_push_base | {
+                            "github.actor": "ORBIT-NCKRTL[BOT]",
+                            "github.triggering_actor": "Orbit-Nckrtl[bot]",
+                            "github.event.sender.login": "ORBIT-NCKRTL[BOT]",
+                        },
+                    )),
+                    "orbit-nick",
+                    job_name,
+                )
+                for label, ctx in negatives:
+                    with self.subTest(job=job_name, label=label):
+                        self.assertEqual(str(eval_github_expression(expr, ctx)), "xcode-27", label)
+
+                steps = {s.get("name"): s for s in job["steps"] if s.get("name")}
+                iso = steps["Isolate self-hosted work and temp directories"]
+                cleanup = steps["Clean up self-hosted work and temp directories"]
+                self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+                self.assertEqual(iso.get("working-directory"), ".")
+                self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''")
+                self.assertEqual(cleanup.get("working-directory"), ".")
+
+                with tempfile.TemporaryDirectory() as sandbox:
+                    gh_env = Path(sandbox) / "github_env"
+                    gh_path = Path(sandbox) / "github_path"
+                    gh_env.write_text("")
+                    gh_path.write_text("")
+                    fake_repo = Path(sandbox) / "repo"
+                    (fake_repo / "conn/apps/server/dist").mkdir(parents=True)
+                    (fake_repo / "conn/apps/server/dist/artifact.zip").write_text("zip")
+                    sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/on.XXXXXXXX"], text=True).strip())
+                    fixtures.append(sibling)
+
+                    setup = subprocess.run(
+                        ["bash", "-c", iso["run"]],
+                        cwd=fake_repo,
+                        capture_output=True,
+                        text=True,
+                        env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env), "GITHUB_PATH": str(gh_path)},
+                    )
+                    self.assertEqual(setup.returncode, 0, (job_name, setup.stdout, setup.stderr))
+                    exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+                    work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
+                    fixtures.append(work_dir)
+                    self.assertRegex(str(work_dir), r"^/tmp/on\.[A-Za-z0-9]{8}$")
+                    self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
+                    expected_subdirs = [work_dir, work_dir / "tmp"]
+                    if job_name == "macos":
+                        self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
+                        self.assertNotIn("CARGO_BUILD_JOBS", exported)
+                        expected_subdirs.append(work_dir / "target")
+                    else:
+                        expected_subdirs.extend([work_dir / "unsigned", work_dir / "signed"])
+                    for d in expected_subdirs:
+                        self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
+
+                    for val in (str(work_dir), str(work_dir), ""):
+                        res = subprocess.run(
+                            ["bash", "-c", cleanup["run"]],
+                            cwd=fake_repo,
+                            capture_output=True,
+                            text=True,
+                            env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": val},
+                        )
+                        self.assertEqual(res.returncode, 0, (job_name, val, res.stdout, res.stderr))
+                    self.assertFalse(work_dir.exists())
+                    self.assertTrue(sibling.is_dir())
+                    if job_name == "macos":
+                        self.assertFalse((fake_repo / "conn/apps/server/dist").exists())
+
+                    symlink = Path(subprocess.check_output(["mktemp", "-d", "/tmp/on.XXXXXXXX"], text=True).strip())
+                    symlink.rmdir()
+                    symlink.symlink_to(sibling)
+                    fixtures.append(symlink)
+                    for bad in ("/tmp", "/tmp/on.1234567", f"/tmp/on.12345678/../{sibling.name}", str(symlink)):
+                        res = subprocess.run(
+                            ["bash", "-c", cleanup["run"]],
+                            cwd=fake_repo,
+                            capture_output=True,
+                            text=True,
+                            env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": bad},
+                        )
+                        self.assertNotEqual(res.returncode, 0, (job_name, bad, res.stdout, res.stderr))
+                        self.assertTrue(sibling.is_dir(), bad)
+        finally:
+            for p in fixtures:
+                p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
+
     def test_apple_jobs_run_on_macos_27_and_target_27(self):
         """Only the latest Apple releases: every GitHub-hosted Apple job runs on xcode-27 (GitHub's GA
-        macOS 27 arm64 image) — with ci.yml's macos-agent opting into orbit-mini-vm only under its
-        reviewed expression — checks that it got macOS 27 with the macOS 27 SDK, and keeps compiled
-        caches to 27. The apps' minimums are 27.0."""
-        for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 ", "orbit-mini-vm"):
+        macOS 27 arm64 image) — with the nine reviewed self-hosted macOS CI/release jobs opting into
+        orbit-nick only under their reviewed expressions — checks that it got macOS 27
+        with the macOS 27 SDK, and keeps compiled caches to 27. The apps' minimums are 27.0."""
+        for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 ", "orbit-mini-vm", "orbit-nick"):
             self.assertIsNone(HOSTED_RUNNER_RE.fullmatch(label), label)
         apple = []
         for path in sorted(WORKFLOWS.glob("*.yml")):
@@ -1029,9 +2126,8 @@ class WorkflowTests(unittest.TestCase):
                 runner = str(job.get("runs-on", ""))
                 with self.subTest(f"{path.name} {name}"):
                     self.assertFalse(runner.startswith("macos-"), "Apple jobs run on xcode-27")
-                    is_macos_agent = path.name == "ci.yml" and name == "macos-agent"
-                    if is_macos_agent:
-                        self.assertEqual(runner, MACOS_AGENT_MINI_VM_RUNS_ON)
+                    if (path.name, name) in REVIEWED_SELF_HOSTED_RUNS_ON:
+                        self.assertEqual(runner, REVIEWED_SELF_HOSTED_RUNS_ON[(path.name, name)])
                     elif runner != "xcode-27":
                         continue
                     apple.append(f"{path.name} {name}")
@@ -1049,11 +2145,12 @@ class WorkflowTests(unittest.TestCase):
                             key, prefix = step["with"]["key"], step["with"]["restore-keys"]
                             self.assertRegex(key, r"-(macos|ios)27-")
                             self.assertTrue(key.startswith(prefix), (key, prefix))
-        self.assertEqual(apple, ["ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
+        self.assertEqual(apple, ["apple-signing-inputs.yml build-station", "apple-signing-inputs.yml build-commander",
+                                 "ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
                                  "conn-server-release.yml verify-signed", "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
-                         ["ubuntu-26.04", "xcode-27", "orbit-mini-vm"])
+                         ["ubuntu-26.04", "xcode-27", "orbit-nick"])
         ios = ROOT / "conn/apps/ios"
         self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
         self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),
@@ -1085,7 +2182,7 @@ class WorkflowTests(unittest.TestCase):
             for step in job.get("steps", []):
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
                     with self.subTest(job=job_name):
-                        if job_name == "macos-agent":
+                        if job_name in {"macos-agent", "release-agent-darwin"}:
                             self.assertEqual(
                                 step.get("if"),
                                 "needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'",
@@ -1129,8 +2226,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(text.count("actions/checkout@"), 2)
 
     def test_conn_workflows_read_conn_paths(self):
-        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-checks.yml",
-                     "conn-ios-checks.yml"):
+        for name in ("apple-signing-inputs.yml", "conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml",
+                     "conn-checks.yml", "conn-ios-checks.yml"):
             text = (WORKFLOWS / name).read_text()
             with self.subTest(name):
                 for folder in re.findall(r"(?:working-directory|manifest-path):\s*(\S+)", text):
@@ -1152,8 +2249,8 @@ class WorkflowTests(unittest.TestCase):
         # directory upward, not from --manifest-path. A Conn cargo call at the repository root
         # loses conn/.cargo/config.toml (LIBSQLITE3_FLAGS=-DSQLITE_WITHOUT_ZONEMALLOC, which
         # sqlite_across_cef needs) and builds with Orbit's toolchain.
-        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-checks.yml",
-                     "conn-ios-checks.yml"):
+        for name in ("apple-signing-inputs.yml", "conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml",
+                     "conn-checks.yml", "conn-ios-checks.yml"):
             document = load(name)
             top = document.get("defaults", {}).get("run", {}).get("working-directory")
             for job_name, job in document["jobs"].items():
@@ -1262,8 +2359,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_toolchain_pins_match_check_sh(self):
         pin = re.search(r'channel = "([^"]+)"', (ROOT / "conn/apps/server/rust-toolchain.toml").read_text())[1]
-        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-checks.yml",
-                     "conn-ios-checks.yml"):
+        for name in ("apple-signing-inputs.yml", "conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml",
+                     "conn-checks.yml", "conn-ios-checks.yml"):
             with self.subTest(name):
                 self.assertEqual(load(name)["env"]["RUST_TOOLCHAIN"], pin)
         core = re.search(r'channel = "([^"]+)"', (ROOT / "conn/rust-toolchain.toml").read_text())[1]
@@ -1272,6 +2369,1413 @@ class WorkflowTests(unittest.TestCase):
         check = (ROOT / "conn/apps/server/tools/check.sh").read_text()
         self.assertIn('"$root"/.github/workflows/conn-server-{ci,checks,release}.yml', check)
         self.assertFalse((ROOT / "conn/.github/workflows").exists())
+
+    def test_apple_signing_inputs_workflow_contract_and_guards(self):
+        """apple-signing-inputs.yml is workflow_call-only, called solely by ci.yml on green
+        hardimpactdev/orbit main pushes after verdict, uses minimal per-job permissions with no
+        checkout on attest/verify, never writes to release-* or builds-main, never uses secrets
+        or self-hosted runners, and matches the Hub integration contract verbatim."""
+        import apple_signing_plan as asp
+        import release_selection as rs
+
+        wf = load("apple-signing-inputs.yml")
+        text = (WORKFLOWS / "apple-signing-inputs.yml").read_text()
+        self.assertEqual(set(wf["on"]), {"workflow_call"})
+        self.assertEqual(wf["permissions"], {})
+        self.assertIsNone(re.search(r"\$\{\{[^}]*secrets\.", text))
+        self.assertNotIn("overwrite: true", text)
+        self.assertIn(".github/workflows/apple-signing-inputs.yml", github.TRUSTED)
+        self.assertIn(".github/workflows/apple-signing-inputs.yml", surfaces.TRUSTED_PREFIXES)
+
+        # Caller wiring in ci.yml.
+        caller = self.jobs["apple-signing-inputs"]
+        self.assertEqual(caller["name"], asp.CALLER_JOB_NAME)
+        self.assertEqual(caller["uses"], "./.github/workflows/apple-signing-inputs.yml")
+        self.assertNotIn("secrets", caller)
+        self.assertEqual(set(caller["needs"]), {"plan", "verdict", "release-agent-darwin"})
+        self.assertIn("apple-signing-inputs", self.jobs["required"]["needs"])
+        self.assertNotIn("apple-signing-inputs", self.jobs["verdict"]["needs"])
+        declared = wf["on"]["workflow_call"]["inputs"]
+        self.assertEqual(set(caller["with"]) - set(declared), set())
+
+        # Every action uses a full 40-char commit SHA pin.
+        for job_name, job in wf["jobs"].items():
+            for step in job["steps"]:
+                uses = step.get("uses")
+                if uses:
+                    self.assertRegex(uses, r"^[^@]+@[0-9a-f]{40}$", (job_name, uses))
+
+        # Exact job names, runner isolation, permissions, no-checkout attest/verify, and artifact names.
+        jobs = wf["jobs"]
+        self.assertEqual(
+            set(jobs),
+            {
+                "build-station", "attest-station", "verify-station",
+                "attest-technician", "verify-technician",
+                "build-commander", "attest-commander", "verify-commander",
+            },
+        )
+        for job_name, job in jobs.items():
+            if job_name.startswith("build-"):
+                self.assertEqual(job["runs-on"], ORBIT_NICK_RUNS_ON, job_name)
+                self.assertEqual(job["permissions"], {"contents": "read"}, job_name)
+            elif job_name.startswith("attest-"):
+                self.assertEqual(job["runs-on"], "ubuntu-24.04", job_name)
+                self.assertEqual(job["permissions"], {"id-token": "write", "attestations": "write"}, job_name)
+                self.assertFalse(any(str(s.get("uses", "")).startswith("actions/checkout@") for s in job["steps"]), job_name)
+            elif job_name.startswith("verify-"):
+                self.assertEqual(job["runs-on"], "ubuntu-24.04", job_name)
+                self.assertEqual(job["permissions"], {"attestations": "read", "actions": "read"}, job_name)
+                self.assertFalse(any(str(s.get("uses", "")).startswith("actions/checkout@") for s in job["steps"]), job_name)
+            # No job in apple-signing-inputs ever uploads a release-* artifact.
+            for step in job["steps"]:
+                if str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                    art_name = step["with"]["name"]
+                    self.assertFalse(art_name.startswith("release-"), (job_name, art_name))
+                    if job_name.startswith("verify-"):
+                        self.assertIn("${{ github.run_id }}-${{ github.run_attempt }}", art_name)
+                        self.assertTrue(art_name.startswith("apple-signing-verified-"), (job_name, art_name))
+                    else:
+                        self.assertTrue(art_name.startswith("apple-signing-stage-"), (job_name, art_name))
+
+        # Exact contract alignment with apple_signing_plan.TARGETS.
+        prefix = f"{asp.CALLER_JOB_NAME} / "
+        for target, (build_key, attest_key, verify_key) in (
+            (rs.STATION_DARWIN, ("build-station", "attest-station", "verify-station")),
+            (rs.TECHNICIAN_DARWIN, (None, "attest-technician", "verify-technician")),
+            (rs.COMMANDER_MACOS, ("build-commander", "attest-commander", "verify-commander")),
+        ):
+            spec = asp.TARGETS[target]
+            if build_key:
+                self.assertEqual(prefix + jobs[build_key]["name"], spec["build_job"])
+            else:
+                self.assertEqual(self.jobs["release-agent-darwin"]["name"], spec["build_job"])
+            self.assertEqual(prefix + jobs[attest_key]["name"], spec["attest_job"])
+            self.assertEqual(prefix + jobs[verify_key]["name"], spec["verify_job"])
+            verify_step_names = [s.get("name") for s in jobs[verify_key]["steps"]]
+            for expected_step in spec["verify_steps"]:
+                self.assertIn(expected_step, verify_step_names, (target, expected_step))
+            upload_step = next(
+                s for s in jobs[verify_key]["steps"]
+                if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+            )
+            self.assertEqual(
+                upload_step["with"]["name"],
+                f"{spec['verified_artifact_prefix']}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}",
+            )
+
+        # Every job's `if:` refuses PRs, merge groups, dispatches, tags, non-main branches, and forks.
+        for job_name, job in jobs.items():
+            target_flag = "station" if "station" in job_name else ("technician" if "technician" in job_name else "commander")
+            good = {
+                "github.event_name": "push",
+                "github.ref": "refs/heads/main",
+                "github.repository": "hardimpactdev/orbit",
+                f"inputs.{target_flag}": True,
+            }
+            self.assertTrue(bool(eval_github_expression(job["if"], good)), job_name)
+            for label, override in (
+                ("flag false", {f"inputs.{target_flag}": False}),
+                ("PR", {"github.event_name": "pull_request"}),
+                ("merge_group", {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
+                ("workflow_dispatch", {"github.event_name": "workflow_dispatch"}),
+                ("feature branch", {"github.ref": "refs/heads/feature"}),
+                ("tag push", {"github.ref": "refs/tags/conn-server-v0.7.7"}),
+                ("fork repo", {"github.repository": "fork/orbit"}),
+            ):
+                self.assertFalse(bool(eval_github_expression(job["if"], good | override)), (job_name, label))
+
+        # Existing Conn Server publication gate stays off.
+        release_lib = (ROOT / "conn/apps/server/tools/release/release-lib.mjs").read_text()
+        self.assertIn("export const PUBLISH_APPROVED = false;", release_lib)
+
+    def test_polar_authorization_marker_in_required_checks(self):
+        """Polar (commander-ios-arm64) gets only a conditional positive marker step in Required
+        checks after Verify every stage, gated on green checks + canonical main push +
+        apple_deliver_polar == 'true', with no new iOS workflow and no iOS signing on CI."""
+        import apple_signing_plan as asp
+
+        # Plan output and non-main fallback emit apple_deliver_polar.
+        self.assertEqual(
+            self.jobs["plan"]["outputs"]["apple_deliver_polar"],
+            "${{ steps.apple_signing_plan.outputs.apple_deliver_polar }}",
+        )
+        plan_step = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "apple_signing_plan")
+        self.assertIn("apple_deliver_polar=false", plan_step["run"])
+
+        # Positive marker step in Required checks strictly after Verify every stage.
+        required = self.jobs["required"]
+        self.assertEqual(required["name"], asp.POLAR_AUTHORIZE_JOB_NAME)
+        step_names = [s.get("name") for s in required["steps"]]
+        self.assertIn("Verify every stage", step_names)
+        self.assertIn(asp.POLAR_AUTHORIZE_STEP_NAME, step_names)
+        self.assertGreater(
+            step_names.index(asp.POLAR_AUTHORIZE_STEP_NAME),
+            step_names.index("Verify every stage"),
+        )
+        marker = next(s for s in required["steps"] if s.get("name") == asp.POLAR_AUTHORIZE_STEP_NAME)
+        cond = marker["if"]
+        self.assertIn("success()", cond)
+        self.assertNotIn("always()", cond)
+        # No signing, upload, or network action in the marker step.
+        self.assertNotIn("uses", marker)
+        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl"):
+            self.assertNotIn(forbidden, marker["run"])
+
+        # Evaluate marker `if:` expression (including explicit success() state for Verify every stage).
+        def eval_marker(ctx, prior_steps_ok=True):
+            expr = cond.replace("success()", "('1' == '1')" if prior_steps_ok else "('1' == '0')")
+            return bool(eval_github_expression(expr, ctx))
+
+        good = {
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+            "github.repository": "hardimpactdev/orbit",
+            "github.run_attempt": "2",
+            "needs.plan.result": "success",
+            "needs.verdict.result": "success",
+            "needs.plan.outputs.run_attempt": "2",
+            "needs.verdict.outputs.run_attempt": "2",
+            "needs.plan.outputs.apple_deliver_polar": "true",
+        }
+        self.assertTrue(eval_marker(good, prior_steps_ok=True))
+        for label, prior_ok, override in (
+            ("Verify every stage failed", False, {}),
+            ("partial rerun plan from attempt 1", True, {"needs.plan.outputs.run_attempt": "1"}),
+            ("partial rerun verdict from attempt 1", True, {"needs.verdict.outputs.run_attempt": "1"}),
+            ("apple_deliver_polar false", True, {"needs.plan.outputs.apple_deliver_polar": "false"}),
+            ("apple_deliver_polar empty", True, {"needs.plan.outputs.apple_deliver_polar": ""}),
+            ("plan failed", True, {"needs.plan.result": "failure"}),
+            ("verdict failed", True, {"needs.verdict.result": "failure"}),
+            ("PR", True, {"github.event_name": "pull_request"}),
+            ("merge_group", True, {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
+            ("workflow_dispatch", True, {"github.event_name": "workflow_dispatch"}),
+            ("feature branch", True, {"github.ref": "refs/heads/feature"}),
+            ("tag push", True, {"github.ref": "refs/tags/conn-server-v0.7.7"}),
+            ("fork repo", True, {"github.repository": "fork/orbit"}),
+        ):
+            with self.subTest(label):
+                self.assertFalse(eval_marker(good | override, prior_steps_ok=prior_ok), label)
+
+        # No new iOS workflow added and apple_deliver_polar does not trigger apple-signing-inputs.
+        self.assertEqual(
+            sorted(p.name for p in WORKFLOWS.glob("*ios*.yml")),
+            ["conn-ios-checks.yml"],
+        )
+        self.assertNotIn("apple_deliver_polar", self.jobs["apple-signing-inputs"]["if"])
+
+    def test_chromium_runtime_authorization_marker_in_required_checks(self):
+        """Pinned Chromium runtime gets only a conditional positive marker step named
+        'Authorize pinned Chromium runtime' in Required checks strictly after Verify every stage,
+        parallel to Polar, driven solely by exact CEF pin changes in chromium-pin.json on green
+        canonical protected main pushes, with no per-build Chromium signing/upload."""
+        import apple_signing_plan as asp
+
+        self.assertEqual(
+            self.jobs["plan"]["outputs"]["apple_deliver_chromium"],
+            "${{ steps.apple_signing_plan.outputs.apple_deliver_chromium }}",
+        )
+        plan_step = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "apple_signing_plan")
+        self.assertIn("apple_deliver_chromium=false", plan_step["run"])
+
+        required = self.jobs["required"]
+        self.assertEqual(required["name"], asp.CHROMIUM_AUTHORIZE_JOB_NAME)
+        step_names = [s.get("name") for s in required["steps"]]
+        self.assertIn("Verify every stage", step_names)
+        self.assertIn(asp.CHROMIUM_AUTHORIZE_STEP_NAME, step_names)
+        self.assertGreater(
+            step_names.index(asp.CHROMIUM_AUTHORIZE_STEP_NAME),
+            step_names.index("Verify every stage"),
+        )
+        verify_env = next(s for s in required["steps"] if s.get("name") == "Verify every stage")["env"]
+        self.assertEqual(
+            verify_env["APPLE_DELIVER_CHROMIUM"],
+            "${{ needs.plan.outputs.apple_deliver_chromium }}",
+        )
+        marker = next(s for s in required["steps"] if s.get("name") == asp.CHROMIUM_AUTHORIZE_STEP_NAME)
+        cond = marker["if"]
+        self.assertIn("success()", cond)
+        self.assertNotIn("always()", cond)
+        self.assertNotIn("uses", marker)
+        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl", "builds-main"):
+            self.assertNotIn(forbidden, marker["run"])
+
+        def eval_marker(ctx, prior_steps_ok=True):
+            expr = cond.replace("success()", "('1' == '1')" if prior_steps_ok else "('1' == '0')")
+            return bool(eval_github_expression(expr, ctx))
+
+        good = {
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+            "github.repository": "hardimpactdev/orbit",
+            "github.run_attempt": "2",
+            "needs.plan.result": "success",
+            "needs.verdict.result": "success",
+            "needs.plan.outputs.run_attempt": "2",
+            "needs.verdict.outputs.run_attempt": "2",
+            "needs.plan.outputs.apple_deliver_chromium": "true",
+        }
+        self.assertTrue(eval_marker(good, prior_steps_ok=True))
+        for label, prior_ok, override in (
+            ("Verify every stage failed", False, {}),
+            ("partial rerun plan from attempt 1", True, {"needs.plan.outputs.run_attempt": "1"}),
+            ("partial rerun verdict from attempt 1", True, {"needs.verdict.outputs.run_attempt": "1"}),
+            ("apple_deliver_chromium false", True, {"needs.plan.outputs.apple_deliver_chromium": "false"}),
+            ("apple_deliver_chromium empty", True, {"needs.plan.outputs.apple_deliver_chromium": ""}),
+            ("plan failed", True, {"needs.plan.result": "failure"}),
+            ("verdict failed", True, {"needs.verdict.result": "failure"}),
+            ("PR", True, {"github.event_name": "pull_request"}),
+            ("merge_group", True, {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
+            ("workflow_dispatch", True, {"github.event_name": "workflow_dispatch"}),
+            ("feature branch", True, {"github.ref": "refs/heads/feature"}),
+            ("tag push", True, {"github.ref": "refs/tags/cef-156.0.26-g8ea0c73"}),
+            ("fork repo", True, {"github.repository": "fork/orbit"}),
+        ):
+            with self.subTest(label):
+                self.assertFalse(eval_marker(good | override, prior_steps_ok=prior_ok), label)
+
+        self.assertNotIn("apple_deliver_chromium", self.jobs["apple-signing-inputs"]["if"])
+        self.assertNotIn("apple_deliver_chromium", self.jobs["publish"]["if"])
+
+    def test_gpui_ci_runs_chromium_python_suites_and_bundle_app_offline_without_official_flag(self):
+        """GPUI CI runs both Chromium Python test suites and test-bundle-app.sh offline on Linux
+        whenever GPUI scripts or GPUI macOS checks run, and never sets CONN_WEB_OFFICIAL_RELEASE
+        (which is restricted to official unsigned release builds in apple-signing-inputs.yml and
+        bundle-app.sh --unsigned-release)."""
+        gpui_wf = load("conn-gpui-checks.yml")
+        gpui_text = (WORKFLOWS / "conn-gpui-checks.yml").read_text()
+        self.assertNotIn("CONN_WEB_OFFICIAL_RELEASE", gpui_text)
+        self.assertIn("scripts", gpui_wf["on"]["workflow_call"]["inputs"])
+        self.assertEqual(
+            self.jobs["plan"]["outputs"]["conn_gpui_scripts"],
+            "${{ steps.plan.outputs.conn_gpui_scripts }}",
+        )
+        self.assertEqual(
+            self.jobs["conn-gpui"]["with"]["scripts"],
+            "${{ needs.plan.outputs.conn_gpui_scripts == 'true' }}",
+        )
+
+        scripts_job = gpui_wf["jobs"]["scripts"]
+        self.assertEqual(scripts_job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(
+            scripts_job["if"],
+            "github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos",
+        )
+        steps = {s.get("name"): s for s in scripts_job["steps"]}
+        self.assertIn("Chromium runtime and Mini signing script tests", steps)
+        py_run = steps["Chromium runtime and Mini signing script tests"]["run"]
+        self.assertIn("python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_chromium_runtime.py'", py_run)
+        self.assertIn("python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_mini_sign_chromium_runtime.py'", py_run)
+        self.assertIn("Bundle assembly script tests", steps)
+        self.assertIn("conn/apps/gpui/scripts/test-bundle-app.sh", steps["Bundle assembly script tests"]["run"])
+        self.assertIn("scripts", gpui_wf["jobs"]["checks"]["needs"])
+        checks_env = gpui_wf["jobs"]["checks"]["steps"][0]["env"]
+        self.assertEqual(checks_env["SCRIPTS"], "${{ needs.scripts.result }}")
+        self.assertEqual(
+            checks_env["WANT_SCRIPTS"],
+            "${{ github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos }}",
+        )
+
+        # Official unsigned release build in apple-signing-inputs.yml sets CONN_WEB_OFFICIAL_RELEASE=1.
+        asi_wf = load("apple-signing-inputs.yml")
+        build_step = next(
+            s for s in asi_wf["jobs"]["build-commander"]["steps"]
+            if s.get("name") == "Build release conn-app"
+        )
+        self.assertEqual((build_step.get("env") or {}).get("CONN_WEB_OFFICIAL_RELEASE"), "1")
+
+    def test_commander_eligible_pinned_vs_unpinned_bootstrap_admission_contract(self):
+        """verify-commander unambiguously distinguishes eligible pinned Commander builds from
+        unpinned-bootstrap builds at Hub admission without changing job names or artifact format:
+        only cef_pin_status == 'pinned' runs Authorize/Upload/Confirm, while unpinned-bootstrap
+        skips upload/authorization and runs Record unpinned Commander bootstrap readiness."""
+        import apple_signing_plan as asp
+
+        wf = load("apple-signing-inputs.yml")
+        verify_steps = wf["jobs"]["verify-commander"]["steps"]
+        by_name = {s.get("name"): s for s in verify_steps}
+        names = [s.get("name") for s in verify_steps]
+
+        verify_idx = names.index("Verify Commander provenance and bundle")
+        auth_idx = names.index(asp.COMMANDER_AUTHORIZE_STEP_NAME)
+        upload_idx = names.index("Upload verified Commander signing input")
+        confirm_idx = names.index("Confirm verified Commander artifact record")
+        unpinned_idx = names.index(asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME)
+        self.assertLess(verify_idx, auth_idx)
+        self.assertLess(auth_idx, upload_idx)
+        self.assertLess(upload_idx, confirm_idx)
+        self.assertLess(confirm_idx, unpinned_idx)
+
+        auth_step = by_name[asp.COMMANDER_AUTHORIZE_STEP_NAME]
+        upload_step = by_name["Upload verified Commander signing input"]
+        confirm_step = by_name["Confirm verified Commander artifact record"]
+        unpinned_step = by_name[asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME]
+
+        # Positive authorization step does no signing, upload, or network I/O.
+        self.assertNotIn("uses", auth_step)
+        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl"):
+            self.assertNotIn(forbidden, auth_step["run"])
+
+        # Truthful messaging: verified eligible pinned input with eligible-only Hub automatic signing enabled.
+        self.assertNotIn("Signing Disabled / Gated on Chromium", confirm_step["run"])
+        self.assertNotIn("Hub signing activation remains gated", confirm_step["run"])
+        self.assertIn("verified eligible pinned signing input", confirm_step["run"])
+        self.assertIn("eligible for Hub automatic signing", confirm_step["run"])
+        self.assertIn("never eligible for Hub signing", unpinned_step["run"])
+        workflow_text = (ROOT / ".github/workflows/apple-signing-inputs.yml").read_text(encoding="utf-8")
+        self.assertNotIn("apple-signing-activation", workflow_text)
+        self.assertNotIn("Hub admission prepared", workflow_text)
+        status_text = (ROOT / "conn/apps/gpui/docs/status.md").read_text(encoding="utf-8")
+        self.assertNotIn("apple-signing-activation", status_text)
+        self.assertNotIn("Hub admission prepared", status_text)
+
+        # Evaluate exact step `if:` conditions across pinned, unpinned-bootstrap, empty, and bogus states.
+        for status, expect_pinned, expect_unpinned in (
+            ("pinned", True, False),
+            ("unpinned-bootstrap", False, True),
+            ("", False, False),
+            ("bogus", False, False),
+        ):
+            ctx = {"steps.verify.outputs.cef_pin_status": status}
+            with self.subTest(cef_pin_status=status):
+                for step in (auth_step, upload_step, confirm_step):
+                    self.assertEqual(
+                        bool(eval_github_expression(step["if"], ctx)),
+                        expect_pinned,
+                        (step["name"], status),
+                    )
+                self.assertEqual(
+                    bool(eval_github_expression(unpinned_step["if"], ctx)),
+                    expect_unpinned,
+                    (unpinned_step["name"], status),
+                )
+
+    def test_rerun_same_attempt_guards_and_full_rerun_artifact_immutability(self):
+        """Partial reruns fail closed with explicit actionable output ('Re-run all jobs') across
+        publish, attest-*, and verify-*, while full reruns succeed cleanly using immutable
+        per-attempt release-* and apple-signing-* artifact names without changing publication semantics."""
+        import hashlib
+        import io
+        import json
+        import tarfile
+        from unittest import mock
+
+        wf = load("apple-signing-inputs.yml")
+
+        # 1. Immutable per-attempt release-* artifact names avoid 409 Conflict on full rerun
+        #    without ever using overwrite: true, and publish downloads only the current attempt.
+        bin_upload = next(
+            s for s in self.jobs["release-binaries"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        )
+        darwin_upload = next(
+            s for s in self.jobs["release-agent-darwin"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        )
+        pub_download = next(
+            s for s in self.jobs["publish"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/download-artifact@")
+        )
+        self.assertEqual(bin_upload["with"]["name"], "release-${{ matrix.binary }}-attempt-${{ github.run_attempt }}")
+        self.assertNotIn("overwrite", bin_upload["with"])
+        self.assertEqual(darwin_upload["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}")
+        self.assertNotIn("overwrite", darwin_upload["with"])
+        self.assertEqual(pub_download["with"]["pattern"], "release-*-attempt-${{ github.run_attempt }}")
+
+        for job_key in ("attest-technician", "verify-technician"):
+            dl = next(
+                s for s in wf["jobs"][job_key]["steps"]
+                if str(s.get("uses", "")).startswith("actions/download-artifact@")
+            )
+            self.assertEqual(dl["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}", job_key)
+
+        # Reusable workflow exports per-target attempts and accepts technician_build_attempt.
+        self.assertIn("technician_build_attempt", wf["on"]["workflow_call"]["inputs"])
+        self.assertEqual(
+            self.jobs["apple-signing-inputs"]["with"]["technician_build_attempt"],
+            "${{ needs.release-agent-darwin.outputs.run_attempt || '' }}",
+        )
+        self.assertEqual(
+            set(wf["on"]["workflow_call"]["outputs"]),
+            {"station_attempt", "technician_attempt", "commander_attempt"},
+        )
+
+        # 2. Execute the real "Require same run attempt" step scripts across publish, attest-*, verify-*.
+        pub_guard = next(
+            s["run"] for s in self.jobs["publish"]["steps"]
+            if s.get("name") == "Require same run attempt for release artifacts"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            base_env = {"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": str(summary)}
+            # Full rerun attempt 2 passes (gateway-only and agent).
+            for env_extra in (
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+            ):
+                p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, (env_extra, p.stdout, p.stderr))
+            # Partial rerun fails closed with actionable message.
+            for env_extra in (
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "1", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+            ):
+                summary.write_text("")
+                p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 1, env_extra)
+                self.assertIn("::error::", p.stdout)
+                self.assertIn("Re-run all jobs", p.stdout)
+                self.assertIn("Partial Workflow Rerun Refused", summary.read_text())
+
+        for job_key in (
+            "attest-station", "verify-station",
+            "attest-technician", "verify-technician",
+            "attest-commander", "verify-commander",
+        ):
+            steps = wf["jobs"][job_key]["steps"]
+            self.assertEqual(steps[0]["name"], "Require same run attempt", job_key)
+            guard = steps[0]["run"]
+            is_verify = job_key.startswith("verify-")
+            with tempfile.TemporaryDirectory() as tmp:
+                gh_out = Path(tmp) / "out"
+                summary = Path(tmp) / "summary.md"
+                base_env = {
+                    "PATH": "/usr/bin:/bin",
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                }
+                # Same attempt (1 or full rerun 2) succeeds and records run_attempt.
+                for attempt in ("1", "2"):
+                    gh_out.write_text("")
+                    env = base_env | {"GITHUB_RUN_ATTEMPT": attempt, "BUILD_ATTEMPT": attempt}
+                    if is_verify:
+                        env["ATTEST_ATTEMPT"] = attempt
+                    p = subprocess.run(["bash", "-c", guard], env=env, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, (job_key, attempt, p.stdout, p.stderr))
+                    self.assertIn(f"run_attempt={attempt}", gh_out.read_text())
+                # Partial rerun (prior build or prior attest or missing) fails closed with actionable guidance.
+                bad_cases = [{"GITHUB_RUN_ATTEMPT": "2", "BUILD_ATTEMPT": "1"}]
+                if is_verify:
+                    bad_cases[0]["ATTEST_ATTEMPT"] = "2"
+                    bad_cases.append({"GITHUB_RUN_ATTEMPT": "2", "BUILD_ATTEMPT": "2", "ATTEST_ATTEMPT": "1"})
+                    bad_cases.append({"GITHUB_RUN_ATTEMPT": "2", "BUILD_ATTEMPT": "1", "ATTEST_ATTEMPT": "1"})
+                for bad_env in bad_cases:
+                    summary.write_text("")
+                    p = subprocess.run(["bash", "-c", guard], env=base_env | bad_env, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 1, (job_key, bad_env))
+                    self.assertIn("::error::", p.stdout)
+                    self.assertIn("Re-run all jobs", p.stdout)
+                    self.assertIn("Partial Workflow Rerun Refused", summary.read_text())
+
+        # 3. Verify full rerun publishing succeeds cleanly with immutable per-attempt directories
+        #    and already-published builds-main assets (preserving existing publication semantics).
+        sha = "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_dir = Path(tmp) / "assets"
+            # Attempt 2 download pattern `release-*-attempt-2` yields only attempt-2 folders.
+            linux_dir = assets_dir / "release-orbit-agent-attempt-2"
+            darwin_dir = assets_dir / "release-orbit-agent-darwin-arm64-attempt-2"
+            linux_dir.mkdir(parents=True)
+            darwin_dir.mkdir(parents=True)
+
+            def make_ustar_gz(payload):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                    info = tarfile.TarInfo("orbit-agent")
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+                return buf.getvalue()
+
+            linux_name = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+            darwin_name = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+            linux_bytes_a2 = make_ustar_gz(b"linux-attempt-2")
+            darwin_bytes_a2 = make_ustar_gz(b"darwin-attempt-2")
+            (linux_dir / linux_name).write_bytes(linux_bytes_a2)
+            (linux_dir / f"{linux_name}.sha256").write_text(
+                f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+            )
+            (darwin_dir / darwin_name).write_bytes(darwin_bytes_a2)
+            (darwin_dir / f"{darwin_name}.sha256").write_text(
+                f"{hashlib.sha256(darwin_bytes_a2).hexdigest()}  {darwin_name}\n"
+            )
+
+            # First publish validates both Linux and Darwin attempt artifacts, but uploads only Linux publicly.
+            first_uploaded = []
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
+                mock.patch.object(github, "rolling_release", return_value=77),
+                mock.patch.object(github, "assets", return_value=[]),
+                mock.patch.object(github, "upload", side_effect=lambda *a: first_uploaded.append(a[1].name)),
+            ):
+                github.publish(assets_dir, sha, ["orbit-agent"])
+            self.assertEqual(first_uploaded, [linux_name, f"{linux_name}.sha256"])
+
+            # Simulate Attempt 1 already having published immutable Linux assets (and also with legacy Darwin).
+            linux_a1_sha = hashlib.sha256(b"linux-attempt-1").hexdigest()
+            darwin_a1_sha = hashlib.sha256(b"darwin-attempt-1").hexdigest()
+            linux_a1_csum = f"{linux_a1_sha}  {linux_name}\n".encode()
+            darwin_a1_csum = f"{darwin_a1_sha}  {darwin_name}\n".encode()
+            linux_existing = [
+                {"id": 1, "name": linux_name, "state": "uploaded", "digest": f"sha256:{linux_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 2, "name": f"{linux_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(linux_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
+            ]
+            legacy_existing = linux_existing + [
+                {"id": 3, "name": darwin_name, "state": "uploaded", "digest": f"sha256:{darwin_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 4, "name": f"{darwin_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(darwin_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
+            ]
+            for existing in (linux_existing, legacy_existing):
+                uploaded = []
+                (linux_dir / f"{linux_name}.sha256").write_text(
+                    f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+                )
+                with (
+                    mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
+                    mock.patch.object(github, "rolling_release", return_value=77),
+                    mock.patch.object(github, "assets", return_value=existing),
+                    mock.patch.object(github, "upload", side_effect=lambda *a: uploaded.append(a)),
+                    mock.patch.object(github, "gh") as gh_mock,
+                ):
+                    github.publish(assets_dir, sha, ["orbit-agent"])
+                # Already-published Attempt 1 assets stay immutable; full rerun succeeds with zero overwrites or deletions.
+                self.assertEqual(uploaded, [])
+                gh_mock.assert_not_called()
+
+            # Negative control: if attempt-1 and attempt-2 were mixed (broken pattern), publish refuses.
+            dup_dir = assets_dir / "release-orbit-agent-attempt-1"
+            dup_dir.mkdir()
+            (dup_dir / linux_name).write_bytes(linux_bytes_a2)
+            (dup_dir / f"{linux_name}.sha256").write_text(
+                f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+            )
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
+                self.assertRaises(ValueError),
+            ):
+                github.publish(assets_dir, sha, ["orbit-agent"])
+
+    def test_apple_signing_verify_scripts_offline_positive_and_negative(self):
+        """Execute the real inline verification and artifact-confirmation scripts from
+        apple-signing-inputs.yml offline with stubbed `gh` and synthetic artifacts, covering
+        positive flows and tampering/mismatch negatives for Station, Technician, and Commander."""
+        import hashlib
+        import io
+        import json
+        import plistlib
+        import tarfile
+        import zipfile
+
+        wf = load("apple-signing-inputs.yml")
+        sha = "a" * 40
+        run_id = "987654321"
+        run_attempt = "2"
+
+        def make_attestation(filename, digest, **overrides):
+            cert = {
+                "sourceRepositoryURI": "https://github.com/hardimpactdev/orbit",
+                "sourceRepositoryRef": "refs/heads/main",
+                "sourceRepositoryDigest": sha,
+                "runnerEnvironment": "github-hosted",
+                "buildSignerURI": "https://github.com/hardimpactdev/orbit/.github/workflows/apple-signing-inputs.yml@refs/heads/main",
+                "buildConfigURI": "https://github.com/hardimpactdev/orbit/.github/workflows/ci.yml@refs/heads/main",
+                "runInvocationURI": f"https://github.com/hardimpactdev/orbit/actions/runs/{run_id}/attempts/{run_attempt}",
+            }
+            workflow = {
+                "repository": "https://github.com/hardimpactdev/orbit",
+                "path": ".github/workflows/ci.yml",
+                "ref": "refs/heads/main",
+            }
+            subject = [{"name": filename, "digest": {"sha256": digest}}]
+            for key, value in overrides.items():
+                if key in cert:
+                    cert[key] = value
+                elif key.startswith("wf_"):
+                    workflow[key.removeprefix("wf_")] = value
+                elif key == "subject_digest":
+                    subject[0]["digest"]["sha256"] = value
+                elif key == "subject_name":
+                    subject[0]["name"] = value
+            return [{
+                "verificationResult": {
+                    "signature": {"certificate": cert},
+                    "statement": {
+                        "subject": subject,
+                        "predicate": {"buildDefinition": {"externalParameters": {"workflow": workflow}}},
+                    },
+                }
+            }]
+
+        def write_gh_stub(bin_dir, fixtures_dir):
+            stub = bin_dir / "gh"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'FIXTURES="{fixtures_dir}"\n'
+                'if [[ "$1" == "attestation" && "$2" == "verify" ]]; then\n'
+                '  file="$(basename "$3")"\n'
+                '  cat "$FIXTURES/att-$file.json"\n'
+                'elif [[ "$1" == "api" ]]; then\n'
+                '  if [[ "$*" == *"/actions/runs/"*"/artifacts"* ]]; then\n'
+                '    cat "$FIXTURES/run-artifacts.json"\n'
+                '  else\n'
+                '    cat "$FIXTURES/artifact.json"\n'
+                '  fi\n'
+                'else\n'
+                '  echo "unexpected gh invocation: $*" >&2; exit 99\n'
+                'fi\n'
+            )
+            stub.chmod(0o755)
+
+        def sha256_bytes(data):
+            return hashlib.sha256(data).hexdigest()
+
+        # ---- 1. Station verify + confirm ----
+        station_verify = next(
+            s["run"] for s in wf["jobs"]["verify-station"]["steps"]
+            if s.get("name") == "Verify Station provenance and manifest"
+        )
+        station_confirm = next(
+            s["run"] for s in wf["jobs"]["verify-station"]["steps"]
+            if s.get("name") == "Confirm verified Station artifact record"
+        )
+
+        def run_station(mutate=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "work"
+                verified = work / "verified"
+                verified.mkdir(parents=True)
+                runner_temp = tmp_path / "temp"
+                runner_temp.mkdir()
+                fixtures = tmp_path / "fixtures"
+                fixtures.mkdir()
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                write_gh_stub(bin_dir, fixtures)
+
+                version = "0.7.7"
+                zip_name = f"conn-server-{version}-macos-arm64-unsigned.zip"
+                manifest_name = f"conn-server-{version}-macos-arm64-unsigned.json"
+                plist_bytes = plistlib.dumps({
+                    "CFBundleIdentifier": "com.nckrtl.conn-server",
+                    "CFBundleShortVersionString": version,
+                    "ConnServerCommit": sha,
+                })
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("Conn Server.app/Contents/Info.plist", plist_bytes)
+                    zf.writestr("Conn Server.app/Contents/MacOS/conn-server", b"macho")
+                    if mutate == "codesig":
+                        zf.writestr("Conn Server.app/Contents/_CodeSignature/CodeResources", b"sig")
+                zip_bytes = buf.getvalue()
+                (verified / zip_name).write_bytes(zip_bytes)
+                zip_sha = sha256_bytes(zip_bytes)
+
+                manifest = {
+                    "schema": 1,
+                    "kind": "conn-server-macos-arm64-unsigned",
+                    "version": version,
+                    "tag": "conn-server-v0.7.7" if mutate == "non_null_tag" else None,
+                    "commit": sha,
+                    "repository": "hardimpactdev/orbit",
+                    "run": {"id": run_id, "attempt": "1" if mutate == "wrong_manifest_attempt" else run_attempt},
+                    "zip": {"name": zip_name, "sha256": zip_sha, "bytes": len(zip_bytes)},
+                    "entries": [],
+                }
+                manifest_bytes = json.dumps(manifest).encode()
+                (verified / manifest_name).write_bytes(manifest_bytes)
+                manifest_sha = sha256_bytes(manifest_bytes)
+
+                att_overrides = {}
+                if mutate == "self_hosted":
+                    att_overrides["runnerEnvironment"] = "self-hosted"
+                elif mutate == "wrong_attempt":
+                    att_overrides["runInvocationURI"] = f"https://github.com/hardimpactdev/orbit/actions/runs/{run_id}/attempts/1"
+                elif mutate == "wrong_caller":
+                    att_overrides["buildConfigURI"] = "https://github.com/hardimpactdev/orbit/.github/workflows/other.yml@refs/heads/main"
+                elif mutate == "wrong_ref":
+                    att_overrides["sourceRepositoryRef"] = "refs/heads/feature"
+                elif mutate == "bad_digest":
+                    att_overrides["subject_digest"] = "0" * 64
+                if mutate == "extra_file":
+                    (verified / "extra.txt").write_text("nope")
+
+                (fixtures / f"att-{zip_name}.json").write_text(json.dumps(make_attestation(zip_name, zip_sha, **att_overrides)))
+                (fixtures / f"att-{manifest_name}.json").write_text(json.dumps(make_attestation(manifest_name, manifest_sha)))
+
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "VERSION": version,
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", station_verify], cwd=work, env=env, capture_output=True, text=True)
+                return proc, gh_out.read_text()
+
+        proc, out = run_station()
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("zip_sha256=", out)
+        for bad in ("codesig", "non_null_tag", "wrong_manifest_attempt", "self_hosted",
+                    "wrong_attempt", "wrong_caller", "wrong_ref", "bad_digest", "extra_file"):
+            with self.subTest(station_negative=bad):
+                proc, _ = run_station(bad)
+                self.assertNotEqual(proc.returncode, 0, bad)
+
+        # ---- 2. Technician verify ----
+        tech_verify = next(
+            s["run"] for s in wf["jobs"]["verify-technician"]["steps"]
+            if s.get("name") == "Verify Darwin Technician provenance and archive"
+        )
+
+        def run_technician(mutate=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "work"
+                stage = work / "stage"
+                stage.mkdir(parents=True)
+                runner_temp = tmp_path / "temp"
+                runner_temp.mkdir()
+                fixtures = tmp_path / "fixtures"
+                fixtures.mkdir()
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                write_gh_stub(bin_dir, fixtures)
+
+                archive_name = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    payload = b"macho-agent"
+                    info = tarfile.TarInfo("orbit-agent")
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+                    if mutate == "extra_tar_entry":
+                        extra = tarfile.TarInfo("other")
+                        extra.size = 1
+                        tf.addfile(extra, io.BytesIO(b"x"))
+                archive_bytes = buf.getvalue()
+                (stage / archive_name).write_bytes(archive_bytes)
+                archive_sha = sha256_bytes(archive_bytes)
+                (stage / f"{archive_name}.sha256").write_text(
+                    f"{'0' * 64 if mutate == 'bad_sha256_file' else archive_sha}  {archive_name}\n"
+                )
+                att_overrides = {"wf_path": ".github/workflows/other.yml"} if mutate == "wrong_slsa_workflow" else {}
+                (fixtures / f"att-{archive_name}.json").write_text(
+                    json.dumps(make_attestation(archive_name, archive_sha, **att_overrides))
+                )
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", tech_verify], cwd=work, env=env, capture_output=True, text=True)
+                verified_files = sorted(p.name for p in (work / "verified").iterdir()) if (work / "verified").exists() else []
+                return proc, verified_files
+
+        proc, verified_files = run_technician()
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual(verified_files, [f"orbit-agent-{sha}-darwin-arm64.tar.gz"])
+        for bad in ("extra_tar_entry", "bad_sha256_file", "wrong_slsa_workflow"):
+            with self.subTest(technician_negative=bad):
+                proc, _ = run_technician(bad)
+                self.assertNotEqual(proc.returncode, 0, bad)
+
+        # ---- 3. Commander verify ----
+        cmd_verify = next(
+            s["run"] for s in wf["jobs"]["verify-commander"]["steps"]
+            if s.get("name") == "Verify Commander provenance and bundle"
+        )
+
+        sample_cef_version = "156.0.26+g8ea0c73+chromium-156.0.8078.88"
+        sample_cef_tag = "cef-156.0.26-g8ea0c73"
+        sample_cef_sha = "f" * 64
+        sample_cef_bytes = 142345678
+        sample_cef_url = f"https://github.com/hardimpactdev/orbit/releases/download/{sample_cef_tag}/conn-cef-macos-arm64.zip"
+
+        def run_commander(mutate=None, *, pin_status="pinned"):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "work"
+                verified = work / "verified"
+                verified.mkdir(parents=True)
+                runner_temp = tmp_path / "temp"
+                runner_temp.mkdir()
+                fixtures = tmp_path / "fixtures"
+                fixtures.mkdir()
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                write_gh_stub(bin_dir, fixtures)
+
+                version = "0.1.0"
+                zip_name = f"conn-gpui-{version}-macos-arm64-unsigned.zip"
+                plist_obj = {
+                    "CFBundleIdentifier": "com.nckrtl.conn",
+                    "CFBundleShortVersionString": version,
+                    "OrbitSourceCommit": sha,
+                }
+                if pin_status == "pinned" and mutate != "pinned_missing_cef_keys":
+                    plist_obj["OrbitCefVersion"] = sample_cef_version
+                    plist_obj["OrbitCefArchiveSha256"] = "0" * 64 if mutate == "pinned_wrong_cef_sha" else sample_cef_sha
+                    if mutate == "pinned_bytes_as_string":
+                        plist_obj["OrbitCefArchiveBytes"] = str(sample_cef_bytes)
+                    elif mutate == "pinned_bytes_below_min":
+                        plist_obj["OrbitCefArchiveBytes"] = 139_999_999
+                    else:
+                        plist_obj["OrbitCefArchiveBytes"] = sample_cef_bytes
+                    if mutate == "pinned_extra_cef_key":
+                        plist_obj["OrbitCefExtra"] = "unexpected"
+                elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_stray_cef_key":
+                    plist_obj["OrbitCefVersion"] = sample_cef_version
+                elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_extra_cef_key":
+                    plist_obj["OrbitCefExtra"] = "unexpected"
+                plist_bytes = plistlib.dumps(plist_obj)
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("Conn GPUI.app/Contents/Info.plist", plist_bytes)
+                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-app", b"app")
+                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-browser-panel", b"browser")
+                    if mutate != "missing_cef_helper":
+                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-cef-helper", b"cef-bin")
+                    if mutate != "missing_cef_renderer":
+                        zf.writestr(
+                            "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                            b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
+                        )
+                    if mutate != "missing_helper":
+                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-database-helper", b"db")
+                    if mutate == "extra_macos_bin":
+                        zf.writestr("Conn GPUI.app/Contents/MacOS/rogue", b"rogue")
+                    if mutate == "codesig":
+                        zf.writestr("Conn GPUI.app/Contents/_CodeSignature/CodeResources", b"sig")
+                zip_bytes = buf.getvalue()
+                (verified / zip_name).write_bytes(zip_bytes)
+                zip_sha = sha256_bytes(zip_bytes)
+                (fixtures / f"att-{zip_name}.json").write_text(json.dumps(make_attestation(zip_name, zip_sha)))
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "VERSION": version,
+                    "CEF_PIN_STATUS": "bogus" if mutate == "unknown_pin_status" else pin_status,
+                    "CEF_RELEASE_TAG": (
+                        "cef-999.0.0-gdeadbee" if mutate == "pinned_wrong_release_tag"
+                        else ("" if mutate == "unpinned_empty_release_tag" else sample_cef_tag)
+                    ),
+                    "CEF_VERSION": sample_cef_version if pin_status == "pinned" else "",
+                    "CEF_ARCHIVE_SHA256": sample_cef_sha if pin_status == "pinned" else "",
+                    "CEF_ARCHIVE_BYTES": (
+                        "139999999" if mutate == "pinned_bytes_below_min"
+                        else (str(sample_cef_bytes) if pin_status == "pinned" else "")
+                    ),
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", cmd_verify], cwd=work, env=env, capture_output=True, text=True)
+                return proc, gh_out.read_text()
+
+        proc, out = run_commander(pin_status="pinned")
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("cef_pin_status=pinned", out)
+        proc, out = run_commander(pin_status="unpinned-bootstrap")
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("cef_pin_status=unpinned-bootstrap", out)
+        for bad, status in (
+            ("missing_helper", "pinned"),
+            ("missing_cef_helper", "pinned"),
+            ("missing_cef_renderer", "pinned"),
+            ("extra_macos_bin", "pinned"),
+            ("mismatched_cef_bytes", "pinned"),
+            ("codesig", "pinned"),
+            ("pinned_missing_cef_keys", "pinned"),
+            ("pinned_wrong_cef_sha", "pinned"),
+            ("pinned_bytes_as_string", "pinned"),
+            ("pinned_bytes_below_min", "pinned"),
+            ("pinned_extra_cef_key", "pinned"),
+            ("pinned_wrong_release_tag", "pinned"),
+            ("unpinned_stray_cef_key", "unpinned-bootstrap"),
+            ("unpinned_extra_cef_key", "unpinned-bootstrap"),
+            ("unpinned_empty_release_tag", "unpinned-bootstrap"),
+            ("unknown_pin_status", "pinned"),
+        ):
+            with self.subTest(commander_negative=bad):
+                proc, _ = run_commander(bad, pin_status=status)
+                self.assertNotEqual(proc.returncode, 0, bad)
+
+        # ---- 3b. Commander pinned Chromium GitHub release metadata lookup (two-stage bootstrap) ----
+        cef_lookup = next(
+            s["run"] for s in wf["jobs"]["build-commander"]["steps"]
+            if s.get("name") == "Resolve pinned Chromium release metadata"
+        )
+        pin_file = ROOT / "conn/apps/gpui/scripts/chromium-pin.json"
+
+        def run_cef_lookup(http_status, body_obj, exit_code=0):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "gpui"
+                (work / "scripts").mkdir(parents=True)
+                shutil.copy(pin_file, work / "scripts/chromium-pin.json")
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                resp_file = tmp_path / "resp.txt"
+                resp_text = f"HTTP/2.0 {http_status} Status\r\nContent-Type: application/json\r\n\r\n{json.dumps(body_obj)}"
+                resp_file.write_text(resp_text)
+                stub = bin_dir / "gh"
+                stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'cat "{resp_file}"\n'
+                    f"exit {exit_code}\n"
+                )
+                stub.chmod(0o755)
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", cef_lookup], cwd=work, env=env, capture_output=True, text=True)
+                parsed = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+                return proc, parsed
+
+        good_release = {
+            "tag_name": sample_cef_tag,
+            "draft": False,
+            "prerelease": True,
+            "assets": [{
+                "name": "conn-cef-macos-arm64.zip",
+                "state": "uploaded",
+                "browser_download_url": sample_cef_url,
+                "digest": f"sha256:{sample_cef_sha}",
+                "size": sample_cef_bytes,
+            }],
+        }
+        proc, parsed = run_cef_lookup(200, good_release, exit_code=0)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual(parsed, {
+            "cef_pin_status": "pinned",
+            "cef_release_tag": "cef-156.0.26-g8ea0c73",
+            "cef_version": sample_cef_version,
+            "cef_archive_sha256": sample_cef_sha,
+            "cef_archive_bytes": str(sample_cef_bytes),
+        })
+
+        # Bootstrap HTTP 404: succeeds cleanly as unpinned-bootstrap with empty pins.
+        proc, parsed = run_cef_lookup(404, {"message": "Not Found"}, exit_code=1)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("::notice::", proc.stdout)
+        self.assertIn("never signable", proc.stdout)
+        self.assertEqual(parsed, {
+            "cef_pin_status": "unpinned-bootstrap",
+            "cef_release_tag": "cef-156.0.26-g8ea0c73",
+            "cef_version": "",
+            "cef_archive_sha256": "",
+            "cef_archive_bytes": "",
+        })
+
+        # Corrupt / non-404 API failures fail closed.
+        for label, status, body, rc in (
+            ("http 500", 500, {"message": "Internal Server Error"}, 1),
+            ("http 403", 403, {"message": "Forbidden"}, 1),
+            ("draft release", 200, good_release | {"draft": True}, 0),
+            ("non-prerelease", 200, good_release | {"prerelease": False}, 0),
+            ("wrong tag", 200, good_release | {"tag_name": "cef-other"}, 0),
+            ("missing asset", 200, good_release | {"assets": []}, 0),
+            ("extra release asset", 200, good_release | {"assets": [good_release["assets"][0], {"name": "extra.txt", "state": "uploaded"}]}, 0),
+            ("wrong asset name", 200, good_release | {"assets": [good_release["assets"][0] | {"name": "other.zip"}]}, 0),
+            ("wrong browser_download_url", 200, good_release | {"assets": [good_release["assets"][0] | {"browser_download_url": "https://evil.example/conn-cef-macos-arm64.zip"}]}, 0),
+            ("missing browser_download_url", 200, good_release | {"assets": [{k: v for k, v in good_release["assets"][0].items() if k != "browser_download_url"}]}, 0),
+            ("un-uploaded asset", 200, good_release | {"assets": [good_release["assets"][0] | {"state": "starter"}]}, 0),
+            ("missing digest", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": None}]}, 0),
+            ("bad digest prefix", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": sample_cef_sha}]}, 0),
+            ("digest equals upstream tarball", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": f"sha256:{json.loads(pin_file.read_text())['upstream_sha256']}"}]}, 0),
+            ("zero size", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 0}]}, 0),
+            ("below min size", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 139_999_999}]}, 0),
+            ("oversized asset", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 256 * 1024 * 1024 + 1}]}, 0),
+        ):
+            with self.subTest(cef_lookup_negative=label):
+                proc, _ = run_cef_lookup(status, body, exit_code=rc)
+                self.assertNotEqual(proc.returncode, 0, label)
+
+        # ---- 4. Artifact confirmation step (Station, Technician, Commander):
+        #      normalizes bare hex vs sha256: prefix, retries ONLY transient read-after-upload
+        #      metadata 404 / list-visibility lag with short bounded backoff, never re-uploads,
+        #      never retries auth/5xx/malformed/mismatched responses, and isolates attempt 2
+        #      from orphaned attempt 1 artifacts ----
+        tech_confirm = next(
+            s["run"] for s in wf["jobs"]["verify-technician"]["steps"]
+            if s.get("name") == "Confirm verified Darwin Technician artifact record"
+        )
+        cmd_confirm = next(
+            s["run"] for s in wf["jobs"]["verify-commander"]["steps"]
+            if s.get("name") == "Confirm verified Commander artifact record"
+        )
+
+        # Confirm uses a single YAML scalar run anchor (&confirm_verified_artifact) on Station
+        # aliased by Technician and Commander (never << merge keys), keeping all 3 step runs identical.
+        raw_wf = (WORKFLOWS / "apple-signing-inputs.yml").read_text(encoding="utf-8")
+        self.assertEqual(raw_wf.count("run: &confirm_verified_artifact |"), 1)
+        self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 2)
+        self.assertNotRegex(raw_wf, r"(?m)^\s*<<\s*:")
+        self.assertEqual(station_confirm, tech_confirm)
+        self.assertEqual(station_confirm, cmd_confirm)
+
+        confirm_targets = {
+            "station": (
+                station_confirm,
+                "station-darwin-arm64",
+                "### Verified Station Signing Input",
+                {
+                    "ZIP_NAME": "conn-server-0.7.7-macos-arm64-unsigned.zip",
+                    "ZIP_SHA256": "c" * 64,
+                    "ZIP_BYTES": "1234",
+                    "MANIFEST_NAME": "conn-server-0.7.7-macos-arm64-unsigned.json",
+                    "MANIFEST_SHA256": "d" * 64,
+                    "MANIFEST_BYTES": "567",
+                },
+            ),
+            "technician": (
+                tech_confirm,
+                "technician-darwin-arm64",
+                "### Verified Darwin Technician Signing Input",
+                {
+                    "ARCHIVE_NAME": f"orbit-agent-{sha}-darwin-arm64.tar.gz",
+                    "ARCHIVE_SHA256": "c" * 64,
+                    "ARCHIVE_BYTES": "1234",
+                },
+            ),
+            "commander": (
+                cmd_confirm,
+                "commander-darwin-arm64",
+                "### Verified Commander Signing Input (Pinned CEF Release)",
+                {
+                    "ZIP_NAME": "conn-gpui-0.1.0-macos-arm64-unsigned.zip",
+                    "ZIP_SHA256": "c" * 64,
+                    "ZIP_BYTES": "1234",
+                    "CEF_PIN_STATUS": "pinned",
+                    "CEF_RELEASE_TAG": sample_cef_tag,
+                },
+            ),
+        }
+
+        def http_resp(status: int, body: str, *, reason: str = "Status", rc: int | None = None, stderr: str = ""):
+            if rc is None:
+                rc = 0 if status == 200 else 1
+            if not stderr and rc != 0:
+                stderr = f"gh: {reason} (HTTP {status})\n"
+            return {
+                "stdout": f"HTTP/2.0 {status} {reason}\r\nContent-Type: application/json\r\n\r\n{body}",
+                "stderr": stderr,
+                "rc": rc,
+            }
+
+        def run_confirm(
+            upload_digest,
+            *,
+            target="station",
+            duplicate=False,
+            expired=False,
+            wrong_branch=False,
+            wrong_sha=False,
+            artifact_responses=None,
+            run_artifacts_responses=None,
+            prior_attempt_artifact=False,
+            artifact_name_override=None,
+            token="ghs_test_secret_token_never_echo",
+        ):
+            script, target_slug, summary_heading, extra_env = confirm_targets[target]
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                runner_temp = tmp_path / "temp"
+                runner_temp.mkdir()
+                fixtures = tmp_path / "fixtures"
+                fixtures.mkdir()
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+
+                art_name = artifact_name_override or f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
+                art_id = 424242
+                canonical_digest = "sha256:" + "b" * 64
+                record = {
+                    "id": art_id,
+                    "name": art_name,
+                    "expired": expired,
+                    "digest": canonical_digest,
+                    "workflow_run": {
+                        "id": int(run_id),
+                        "head_sha": ("0" * 40) if wrong_sha else sha,
+                        "head_branch": "feature" if wrong_branch else "main",
+                    },
+                }
+                if artifact_responses is None:
+                    artifact_responses = [http_resp(200, json.dumps(record), reason="OK")]
+                if run_artifacts_responses is None:
+                    artifacts_list = [record, record] if duplicate else [record]
+                    if prior_attempt_artifact:
+                        prior = dict(
+                            record,
+                            id=art_id - 1,
+                            name=f"apple-signing-verified-{target_slug}-{run_id}-1",
+                            digest="sha256:" + "9" * 64,
+                        )
+                        artifacts_list = [prior, *artifacts_list]
+                    run_artifacts_responses = [
+                        {"stdout": json.dumps([{"artifacts": artifacts_list}]), "stderr": "", "rc": 0}
+                    ]
+
+                (fixtures / "artifact-responses.json").write_text(json.dumps(artifact_responses))
+                (fixtures / "run-artifacts-responses.json").write_text(json.dumps(run_artifacts_responses))
+                (fixtures / "calls.log").write_text("")
+                (fixtures / "sleeps.log").write_text("")
+
+                gh_stub = bin_dir / "gh"
+                gh_stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "from pathlib import Path\n"
+                    f"fixtures = Path({str(fixtures)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "if not args or args[0] != 'api':\n"
+                    "    sys.stderr.write(f'unexpected gh invocation: {args}\\n')\n"
+                    "    sys.exit(99)\n"
+                    "is_run_list = any('/actions/runs/' in a and '/artifacts' in a for a in args)\n"
+                    "key = 'run-artifacts' if is_run_list else 'artifact'\n"
+                    "with (fixtures / 'calls.log').open('a') as fh:\n"
+                    "    fh.write(f'{key}\\n')\n"
+                    "queue_path = fixtures / f'{key}-responses.json'\n"
+                    "queue = json.loads(queue_path.read_text())\n"
+                    "resp = queue.pop(0) if len(queue) > 1 else queue[0]\n"
+                    "queue_path.write_text(json.dumps(queue))\n"
+                    "sys.stdout.write(resp.get('stdout', ''))\n"
+                    "sys.stderr.write(resp.get('stderr', ''))\n"
+                    "sys.exit(int(resp.get('rc', 0)))\n"
+                )
+                gh_stub.chmod(0o755)
+
+                sleep_stub = bin_dir / "sleep"
+                sleep_stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'printf "%s\\n" "$1" >> "{fixtures}/sleeps.log"\n'
+                )
+                sleep_stub.chmod(0o755)
+
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                gh_sum = tmp_path / "github_summary"
+                gh_sum.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_STEP_SUMMARY": str(gh_sum),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GH_TOKEN": token,
+                    "ARTIFACT_NAME": art_name,
+                    "ARTIFACT_ID": str(art_id),
+                    "ARTIFACT_DIGEST": upload_digest,
+                    **extra_env,
+                }
+                proc = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+                calls = [line for line in (fixtures / "calls.log").read_text().splitlines() if line]
+                sleeps = [line for line in (fixtures / "sleeps.log").read_text().splitlines() if line]
+                summary = gh_sum.read_text()
+                self.assertNotIn(token, proc.stdout)
+                self.assertNotIn(token, proc.stderr)
+                self.assertNotIn(token, summary)
+                if proc.returncode == 0:
+                    self.assertIn(summary_heading, summary)
+                else:
+                    # Never write a verified summary after a failed confirm.
+                    self.assertEqual(summary, "")
+                return proc, gh_out.read_text(), calls, sleeps
+
+        # Accepts both bare 64-hex (actions/upload-artifact output) and sha256:-prefixed digest with 0 sleeps.
+        for digest_in in ("b" * 64, "sha256:" + "b" * 64):
+            proc, out, calls, sleeps = run_confirm(digest_in)
+            self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+            self.assertEqual(calls, ["artifact", "run-artifacts"])
+            self.assertEqual(sleeps, [])
+            self.assertIn("artifact_id=424242\n", out)
+            self.assertIn("artifact_digest=sha256:" + "b" * 64 + "\n", out)
+
+        # Transient read-after-upload 404 -> valid succeeds with short bounded backoff across all 3 targets.
+        for target_key in ("station", "technician", "commander"):
+            target_slug = confirm_targets[target_key][1]
+            art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
+            valid_record = {
+                "id": 424242,
+                "name": art_name,
+                "expired": False,
+                "digest": "sha256:" + "b" * 64,
+                "workflow_run": {"id": int(run_id), "head_sha": sha, "head_branch": "main"},
+            }
+            with self.subTest(transient_404_target=target_key):
+                proc, out, calls, sleeps = run_confirm(
+                    "b" * 64,
+                    target=target_key,
+                    artifact_responses=[
+                        http_resp(404, '{"message":"Not Found"}', reason="Not Found"),
+                        http_resp(404, '{"message":"Not Found"}', reason="Not Found"),
+                        http_resp(200, json.dumps(valid_record), reason="OK"),
+                    ],
+                    run_artifacts_responses=[
+                        {"stdout": json.dumps([{"artifacts": []}]), "stderr": "", "rc": 0},
+                        {"stdout": json.dumps([{"artifacts": [valid_record]}]), "stderr": "", "rc": 0},
+                    ],
+                )
+                self.assertEqual(proc.returncode, 0, (target_key, proc.stdout, proc.stderr))
+                self.assertEqual(calls, ["artifact", "artifact", "artifact", "run-artifacts", "run-artifacts"])
+                self.assertEqual(sleeps, ["0.5", "1", "2"])
+                self.assertIn(f"artifact_name={art_name}\n", out)
+
+        # List-only transient HTTP 404 -> valid retries ONLY the run-artifacts endpoint (never re-fetches artifact by ID).
+        for target_key in ("station", "technician", "commander"):
+            target_slug = confirm_targets[target_key][1]
+            art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
+            valid_record = {
+                "id": 424242,
+                "name": art_name,
+                "expired": False,
+                "digest": "sha256:" + "b" * 64,
+                "workflow_run": {"id": int(run_id), "head_sha": sha, "head_branch": "main"},
+            }
+            with self.subTest(list_only_404_target=target_key):
+                proc, out, calls, sleeps = run_confirm(
+                    "b" * 64,
+                    target=target_key,
+                    run_artifacts_responses=[
+                        {"stdout": "", "stderr": "gh: Not Found (HTTP 404)\n", "rc": 1},
+                        {"stdout": json.dumps([{"artifacts": [valid_record]}]), "stderr": "", "rc": 0},
+                    ],
+                )
+                self.assertEqual(proc.returncode, 0, (target_key, proc.stdout, proc.stderr))
+                self.assertEqual(calls, ["artifact", "run-artifacts", "run-artifacts"])
+                self.assertEqual(sleeps, ["0.5"])
+                self.assertIn(f"artifact_name={art_name}\n", out)
+
+        # Unexpected artifact name prefix fails closed before writing any summary.
+        proc, _, calls, sleeps = run_confirm(
+            "b" * 64,
+            target="station",
+            artifact_name_override=f"apple-signing-verified-unknown-darwin-arm64-{run_id}-{run_attempt}",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(sleeps, [])
+
+        # Full rerun (attempt 2): coexisting orphaned attempt-1 artifact in run-artifacts does not confuse attempt 2.
+        proc, _, calls, sleeps = run_confirm("b" * 64, target="technician", prior_attempt_artifact=True)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual(calls, ["artifact", "run-artifacts"])
+        self.assertEqual(sleeps, [])
+
+        # Persistent 404 exhausts the bounded retry schedule and fails closed.
+        proc, _, calls, sleeps = run_confirm(
+            "b" * 64,
+            target="technician",
+            artifact_responses=[http_resp(404, '{"message":"Not Found"}', reason="Not Found")],
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(calls, ["artifact"] * 6)
+        self.assertEqual(sleeps, ["0.5", "1", "2", "4", "8"])
+
+        # Persistent absence in run-artifacts exhausts the bounded retry schedule without re-fetching artifact by ID.
+        proc, _, calls, sleeps = run_confirm(
+            "b" * 64,
+            target="technician",
+            run_artifacts_responses=[{"stdout": json.dumps([{"artifacts": []}]), "stderr": "", "rc": 0}],
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(calls, ["artifact", *(["run-artifacts"] * 6)])
+        self.assertEqual(sleeps, ["0.5", "1", "2", "4", "8"])
+
+        # Mismatches and duplicates fail immediately with ZERO retries / ZERO sleeps.
+        for label, kwargs in (
+            ("digest mismatch", {"upload_digest": "e" * 64}),
+            ("duplicate artifact in run list", {"upload_digest": "b" * 64, "duplicate": True}),
+            ("expired artifact", {"upload_digest": "b" * 64, "expired": True}),
+            ("wrong branch", {"upload_digest": "b" * 64, "wrong_branch": True}),
+            ("wrong head_sha", {"upload_digest": "b" * 64, "wrong_sha": True}),
+            (
+                "mismatched id in run list",
+                {
+                    "upload_digest": "b" * 64,
+                    "run_artifacts_responses": [{
+                        "stdout": json.dumps([{
+                            "artifacts": [{
+                                "id": 999999,
+                                "name": f"apple-signing-verified-station-darwin-arm64-{run_id}-{run_attempt}",
+                                "expired": False,
+                                "digest": "sha256:" + "b" * 64,
+                            }]
+                        }]),
+                        "stderr": "",
+                        "rc": 0,
+                    }],
+                },
+            ),
+            (
+                "expired entry in run list",
+                {
+                    "upload_digest": "b" * 64,
+                    "run_artifacts_responses": [{
+                        "stdout": json.dumps([{
+                            "artifacts": [{
+                                "id": 424242,
+                                "name": f"apple-signing-verified-station-darwin-arm64-{run_id}-{run_attempt}",
+                                "expired": True,
+                                "digest": "sha256:" + "b" * 64,
+                            }]
+                        }]),
+                        "stderr": "",
+                        "rc": 0,
+                    }],
+                },
+            ),
+        ):
+            with self.subTest(confirm_mismatch=label):
+                proc, _, _, sleeps = run_confirm(**kwargs)
+                self.assertNotEqual(proc.returncode, 0, label)
+                self.assertEqual(sleeps, [], label)
+
+        # Non-retryable errors (auth 401/403, 500, network, malformed headers/JSON) fail immediately with 0 sleeps.
+        for label, kwargs in (
+            ("http 401 unauthorized", {"artifact_responses": [http_resp(401, '{"message":"Bad credentials"}', reason="Unauthorized")]}),
+            ("http 403 forbidden", {"artifact_responses": [http_resp(403, '{"message":"Forbidden"}', reason="Forbidden")]}),
+            ("http 500 server error", {"artifact_responses": [http_resp(500, '{"message":"Internal Server Error"}', reason="Internal Server Error")]}),
+            ("http 404 with zero exit code (bogus)", {"artifact_responses": [http_resp(404, '{"message":"Not Found"}', reason="Not Found", rc=0)]}),
+            ("network error without http status", {"artifact_responses": [{"stdout": "", "stderr": "error connecting to api.github.com\n", "rc": 1}]}),
+            ("missing header/body separator", {"artifact_responses": [{"stdout": "HTTP/2.0 200 OK\r\nno-blank-line", "stderr": "", "rc": 0}]}),
+            ("malformed artifact json", {"artifact_responses": [http_resp(200, "{not-json", reason="OK")]}),
+            ("non-object artifact json", {"artifact_responses": [http_resp(200, "[]", reason="OK")]}),
+            ("run-artifacts http 403", {"run_artifacts_responses": [{"stdout": "", "stderr": "gh: Forbidden (HTTP 403)\n", "rc": 1}]}),
+            ("run-artifacts http 500", {"run_artifacts_responses": [{"stdout": "", "stderr": "gh: Internal Server Error (HTTP 500)\n", "rc": 1}]}),
+            ("run-artifacts malformed json", {"run_artifacts_responses": [{"stdout": "{bad", "stderr": "", "rc": 0}]}),
+            ("run-artifacts wrong schema", {"run_artifacts_responses": [{"stdout": "[123]", "stderr": "", "rc": 0}]}),
+        ):
+            with self.subTest(confirm_nonretryable=label):
+                proc, _, calls, sleeps = run_confirm("b" * 64, **kwargs)
+                self.assertNotEqual(proc.returncode, 0, label)
+                self.assertEqual(sleeps, [], label)
+                if "artifact_responses" in kwargs:
+                    self.assertEqual(calls, ["artifact"], label)
+                else:
+                    self.assertEqual(calls, ["artifact", "run-artifacts"], label)
 
 
 if __name__ == "__main__":

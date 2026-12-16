@@ -35,7 +35,7 @@ The body is a JSON object. Unknown fields are refused (`422 validation_failed`).
 | `node` | yes | The node name. |
 | `manager` | yes | `apt`, `release`, or `agent`. |
 | `package` | yes | 2 to 128 characters from lowercase letters, digits, `+`, `.`, or `-`, starting with a letter or digit and holding at least one letter. For `agent`, use `orbit-agent`. |
-| `desired_version` | for `release` and `agent` | apt accepts an optional exact version with at most 255 printable characters and no spaces. Release versions name the version folder. Use 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit. The name `current` is reserved. |
+| `desired_version` | for `release` and `agent` | apt accepts an optional exact version with at most 255 printable characters and no spaces. Release versions name the version folder. Use 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit. The names `current` and `live` (case-insensitive on the agent) are reserved. |
 | `version_constraint` | no | apt only. A Composer range, at most 255 characters, that the installed version and apt's candidate must meet. See [Version constraints](/concepts/tools#version-constraints). A `desired_version` must be inside it. A Tool that already has a constraint keeps it; leave the field out or send the same one. |
 | `repository` | no | apt only. The name of a `ready` apt repository on the same node. |
 | `release` | for `release` and `agent` | The release pin, described below. Refused for apt (`tool.package_invalid`). |
@@ -86,16 +86,19 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 | `409` | `tool.package_protected` | Orbit protects this package on its hosts. |
 | `409` | `tool.constraint_conflict` | The Tool already has another `version_constraint`. |
 | `409` | `tool.state_invalid` | The Tool's removal failed; run [`tool:remove`](/api/tool/remove) again first. |
+| `409` | `gateway.agent_asset_not_ready` | No verified retained signed `darwin-arm64` build is ready for the macOS `agent` Tool commit (`details` gives `platform`, `reason`, and `retryable`). |
 | `409` | `node.busy` | Another Operation holds the node. |
 | `422` | `validation_failed` | The body is not a JSON object, or has a missing or unknown field. |
 | `422` | `tool.manager_unsupported` | The Tool Manager cannot write packages on this node. |
 | `422` | `tool.package_invalid` | `package` or an apt `desired_version` is invalid, or an apt Tool has a `release`. |
-| `422` | `tool.release_invalid` | A release Tool lacks a valid `desired_version` or `release`. |
+| `422` | `tool.release_invalid` | A release or agent Tool lacks a valid `desired_version` or `release`, or a macOS `agent` pin is not the Gateway's verified retained signed `darwin-arm64` pin for a 40-character commit SHA. |
 | `422` | `tool.constraint_invalid` | `version_constraint` is not a valid range, or the Tool is not an apt Tool. |
 | `422` | `tool.version_constraint_blocked` | `desired_version` is outside `version_constraint`. |
 | `422` | `tool.repository_invalid` | A `repository` is named for a non-apt Tool. |
 | `422` | `tool.repository_missing` | The node has no repository with this name. |
 | `500` | `internal` | Internal database error. |
+| `502` | `gateway.agent_asset_unavailable` | The Gateway could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
+| `503` | `gateway.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while admitting a macOS `agent` Tool pin. |
 
 The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored on the Tool. Common codes:
 
@@ -118,4 +121,6 @@ The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored
 | `tool.upgrade_rolled_back` | A Process that runs the Tool failed its check; the previous version runs again. |
 | `tool.rollback_unavailable` | A Process failed its check and the previous version is no longer offered. |
 | `tool.rollback_failed` | Rolling back the Tool or bringing its Processes back up failed. The node needs a person. |
+| `tool.agent_signature_invalid` | On macOS, the candidate `orbit-agent` binary failed strict Developer ID Application signature verification before activation. |
+| `tool.agent_migration_pending` | On macOS, a non-agent Tool write was deferred because `orbit-agent` is still awaiting fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`. |
 | `tool.manager_failed` | The order timed out or failed without a Tool code. |

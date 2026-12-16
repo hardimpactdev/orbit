@@ -17,7 +17,7 @@ sequenceDiagram
   Note over GW: Validate and record<br/>Tool: updating · tool.update
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), positive integer `tool` and known fields (`422 validation_failed`)
-  %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`)
+  %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`); on macOS `agent` requires a 40-char commit SHA and the Gateway's verified retained signed `darwin-arm64` pin (`409 gateway.agent_asset_not_ready`, `502 gateway.agent_asset_unavailable`, `503 gateway.agent_assets_disabled`)
   %%> - Orbit owns an installed package (`409 tool.state_invalid`) and no other Operation holds the node (`409 node.busy`)
   %%> - apt and release Tools run on Linux; the agent Tool runs on Linux and macOS (`422 tool.manager_unsupported`)
   %%> Result:
@@ -25,7 +25,7 @@ sequenceDiagram
   %%> Reserved packages:
   %%> - a package a role installs or the host needs is never updated (`409 tool.package_role_owned`, `409 tool.package_protected`); `desired_version` stays inside the Tool's constraint (`422 tool.version_constraint_blocked`)
   alt refused
-    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500 · 502 · 503
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     GW->>A: Publish tool.update order<br/>orbit.agent.{node}.orders
@@ -33,17 +33,19 @@ sequenceDiagram
     %%> - checks the node is online (`tool.node_offline`), then sends the sealed order with the Tool and any Processes that run it
     alt apt or release Tool
       A->>N: Install the new version<br/>same steps as tool:install
+      %%> On macOS, non-agent Tool writes fail with `tool.agent_migration_pending` while `orbit-agent` runs from a version folder awaiting fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`.
       A-->>GW: Publish receipt<br/>orbit.agent.{node}.receipts
     else agent Tool
       A->>N: Build next version folder<br/>/opt/orbit-agent/{version}
       %%> What it does:
-      %%> - Linux runs the agent under systemd; macOS runs it under launchd from the same runtime folder
+      %%> - Linux runs the agent under systemd (`current -> <version>`); macOS runs it under launchd (`current -> live` and `/opt/orbit-agent/live/bin/orbit-agent`), reserves `current` and `live` case-insensitively, and enforces strict Developer ID Application signature verification (`tool.agent_signature_invalid`) before staging and activation
       A-->>GW: Publish receipt<br/>status: swapping · install_id
-      Note over N: Swap the agent<br/>flip current · cycle agent · refresh proxy
-      %%> The new agent must publish a heartbeat within 30 s and stay active 5 s more; on Linux, an already-running managed `<prefix>-proxy.service` that needs the new binary is restarted and verified for active executable and TCP listener readiness (up to 15 s plus 2 s stability). On any failure the swap flips `current` back and restores the previous version.
+      Note over N: Swap the agent<br/>flip current or activate live · cycle agent · refresh proxy
+      %%> The new agent must publish a heartbeat within 30 s (on macOS confirming a fresh PID, `/opt/orbit-agent/live/bin/orbit-agent`, `runtime_version`, and binary `sha256`) and stay active 5 s more; on Linux, an already-running managed `<prefix>-proxy.service` that needs the new binary is restarted and verified for active executable and TCP listener readiness (up to 15 s plus 2 s stability). On any activation or health failure the swap restores the previous layout (`live` or versioned folder) and previous version.
       N-->>GW: Heartbeat<br/>install.id · outcome · runtime_version
       %%> What it does:
       %%> - the Gateway waits up to 120 s for the heartbeat that reports this swap
+      %%> - on macOS, dispatch re-verifies the retained signed archive, mints a node-bound `darwin-arm64` download grant, and requires the reported `binary_sha256` to match the verified signed executable digest distinct from the tarball digest (`tool.agent_runtime_drift` on mismatch)
       %%> - `installed` at the desired version succeeds; `rolled_back`, `rollback_failed`, a wrong version or no heartbeat fails
     end
     alt update succeeds

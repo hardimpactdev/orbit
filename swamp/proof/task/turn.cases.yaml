@@ -143,7 +143,7 @@ cases:
     exclusive: true
     timeout: 3600
     covers:
-      - "task:start of an interactive task of a web Project without a macOS runner succeeds on a restricted Linux copy of the default on the default's node, with result.preview_url"
+      - "task:start of an interactive task of a web Project without a macOS runner succeeds on a restricted Linux copy of the default on the node core's Linux task placement picks (app-dev, the only opted-in app-dev node, with a free task slot), with result.preview_url"
       - "the preview is the copy's own private, active Route at https://{reserved name}.{private suffix}; the HTTPS preview serves the agent's edit (marker A)"
       - "a second task:turn (marker B) edits the same copy on the same Conn thread: the same URL serves A and B, and no second copy or Route exists"
       - "replaying the turn's request UUID with the same prompt is deduplicated: the same run, no new turn and no model call; another prompt under it is refused 409 tasks.idempotency_conflict"
@@ -194,6 +194,12 @@ cases:
               - {path: data.enabled, equals: true}
       - project_fixture: {as: proj, type: laravel-app, root: public}
       - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      # Core places the copy with the same rule as every Linux task copy: app-dev is the only opted-in node.
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 2}
+          expect: {status: 200}
       - task_fixture:
           as: web
           project_id: "${proj.id}"

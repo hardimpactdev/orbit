@@ -45,6 +45,7 @@ pub(super) fn spec(node: &str, runner: &Runner, token: Secret) -> DockerProcess 
             files: BTreeMap::new(),
             host_network: false,
             host_inspection: None,
+            healthcheck_command: None,
         }),
         start: StartProcess::Running,
     }

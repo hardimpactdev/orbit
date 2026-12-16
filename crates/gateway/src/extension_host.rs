@@ -304,6 +304,19 @@ impl Resources for GatewayResources {
         })
     }
 
+    fn process_reconcile_docker(
+        &self,
+        id: i64,
+        process: DockerProcess,
+    ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(api::processes::reconcile_docker(&self.state, id, process)
+                .await?
+                .map(operation_facts))
+        })
+    }
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
             outside_transaction()?;

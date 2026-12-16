@@ -17,8 +17,9 @@ struct AppBundleIdentity: Equatable, Sendable {
 
     static let canonicalPath = "/Applications/Orbit.app"
     static let canonicalBundleIdentifier = SingleInstanceLock.defaultBundleIdentifier
+    static let bundledAgentPart = "Contents/MacOS/orbit-agent"
     static let registeredParts = [
-        "Contents/MacOS/orbit-agent",
+        bundledAgentPart,
         "Contents/Library/LaunchDaemons/\(OrbitState.daemonPlistName)",
     ]
 
@@ -81,9 +82,28 @@ enum RegistrationEligibility: Equatable, Sendable {
         return .eligible
     }
 
+    static func evaluate(
+        _ bundle: AppBundleIdentity,
+        verifyBundledAgent: (String) async -> TechnicianSignatureResult
+    ) async -> RegistrationEligibility {
+        let base = evaluate(bundle)
+        guard base == .eligible else { return base }
+        guard let agentPath = bundle.resolvedParts[AppBundleIdentity.bundledAgentPart] ?? nil,
+              agentPath.hasPrefix(AppBundleIdentity.canonicalPath + "/Contents/")
+        else {
+            return refuse("The bundled orbit-agent binary is missing from \(AppBundleIdentity.canonicalPath).")
+        }
+        switch await verifyBundledAgent(agentPath) {
+        case .valid:
+            return .eligible
+        case .invalid(let reason):
+            return refuse(reason)
+        }
+    }
+
     private static func refuse(_ reason: String) -> RegistrationEligibility {
         .refused(
-            "\(reason) Only Orbit installed at \(AppBundleIdentity.canonicalPath) can set up the Orbit background service, so this copy did not register it. "
+            "\(reason) Only Orbit installed at \(AppBundleIdentity.canonicalPath) with a Developer ID signed orbit-agent can set up the Orbit background service, so this copy did not register it. "
                 + "If an Orbit agent is already installed on this Mac, make sure it is running, then try again."
         )
     }
@@ -95,6 +115,7 @@ struct DaemonEffects {
     var status: () async throws -> AgentStatus
     var externalInstalled: () -> Bool
     var bundle: () -> AppBundleIdentity
+    var verifyBundledAgent: @Sendable (String) async -> TechnicianSignatureResult
     var serviceStatus: () -> SMAppService.Status
     var register: () throws -> Void
     var openSettings: () -> Void
@@ -107,6 +128,11 @@ struct DaemonEffects {
             status: { try await Task.detached { try client.status() }.value },
             externalInstalled: { OrbitState.externalDaemonInstalled() },
             bundle: { AppBundleIdentity.current() },
+            verifyBundledAgent: { path in
+                await Task.detached {
+                    TechnicianSignatureVerifier.verify(binaryPath: path)
+                }.value
+            },
             serviceStatus: { SMAppService.daemon(plistName: plistName).status },
             register: { try SMAppService.daemon(plistName: plistName).register() },
             openSettings: { SMAppService.openSystemSettingsLoginItems() }

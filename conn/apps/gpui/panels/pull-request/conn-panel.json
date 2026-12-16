@@ -5,11 +5,7 @@
   "needsProject": false,
   "entry": "dist/index.html",
   "webmcp": true,
-  "capabilities": [
-    "conn.rpc.pull_requests",
-    "conn.events.pull_requests",
-    "conn.host.actions"
-  ],
+  "capabilities": ["api.send"],
   "tools": [
     {
       "name": "open_pull_request",

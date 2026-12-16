@@ -555,6 +555,14 @@ mod tests {
             started_at: chrono::Utc::now(),
             sync: std::sync::Arc::new(crate::macos::sync::MacSync::new("")),
             runtime_version: None,
+            awaiting_fixed_path: false,
+            routes: std::sync::Arc::new(crate::macos::vmpal::Routes::new(Box::new(|_| {
+                Err("no routes".into())
+            }))),
+            scaleset: std::sync::Arc::new(crate::macos::scaleset::NativeRunner::new(
+                std::path::Path::new(""),
+                crate::macos::scaleset::NativeRunnerConfig::default(),
+            )),
         };
         for (kind, params) in [
             (action::METRICS_EXPORTER_CONVERGE, json!({})),

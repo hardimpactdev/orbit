@@ -702,3 +702,338 @@ async fn varnish_role_settings_validate_update_and_clear(app: Application) {
     assert_eq!(st, StatusCode::OK, "{reply}");
     assert_eq!(reply["data"]["settings"], json!({}));
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app: Application) {
+    let s = state(&app).await;
+    node("dev-linux", &["app-dev"]).await;
+    node("nick-mac", &[]).await;
+    node("nick-ipad", &[]).await;
+    db::node_settings::set_platform("nick-mac", "macos")
+        .await
+        .unwrap();
+    db::node_settings::set_platform("nick-ipad", "ipados")
+        .await
+        .unwrap();
+
+    let patch_settings = |name: &'static str, body: Value| {
+        let s = &s;
+        async move {
+            call(
+                s,
+                Method::PATCH,
+                &format!("/api/v1/nodes/{name}/settings"),
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    // Initial readback has neither field set.
+    let (st, shown) = call(&s, Method::GET, "/api/v1/nodes/dev-linux", None).await;
+    assert_eq!(st, StatusCode::OK, "{shown}");
+    assert_eq!(shown["data"]["settings"].get("task_instances"), None);
+    assert_eq!(shown["data"]["settings"].get("task_slots"), None);
+
+    // Partial updates set task_instances and task_slots independently on Linux via both endpoints.
+    let (st, reply) = patch_settings("dev-linux", json!({"task_instances": true})).await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["settings"]["task_instances"], true);
+    assert_eq!(reply["data"]["settings"].get("task_slots"), None);
+
+    let (st, reply) = patch(&s, "dev-linux", json!({"settings": {"task_slots": 6}})).await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["settings"]["task_instances"], true);
+    assert_eq!(reply["data"]["settings"]["task_slots"], 6);
+
+    // Boundary values 1 and 64 are valid, and repeating the same value reports node.unchanged.
+    for slots in [1, 64] {
+        let (st, reply) = patch_settings("dev-linux", json!({"task_slots": slots})).await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        assert_eq!(reply["data"]["settings"]["task_slots"], slots);
+    }
+    let (st, reply) = patch_settings("dev-linux", json!({"task_slots": 64})).await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(reply["meta"]["skipped"], "node.unchanged");
+
+    // Invalid bounds and wrong JSON types are refused with 422 without mutating stored settings.
+    for bad in [
+        json!({"task_slots": 0}),
+        json!({"task_slots": 65}),
+        json!({"task_slots": 70000}),
+        json!({"task_slots": -1}),
+        json!({"task_slots": 2.5}),
+        json!({"task_slots": "4"}),
+        json!({"task_slots": true}),
+        json!({"task_slots": []}),
+        json!({"task_instances": "true"}),
+        json!({"task_instances": 1}),
+        json!({"task_instances": {}}),
+    ] {
+        let (st, reply) = patch_settings("dev-linux", bad.clone()).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {reply}");
+        assert_eq!(reply["error"]["code"], "validation.failed", "{bad}");
+    }
+    let stored = db::get_node("dev-linux").await.unwrap().unwrap();
+    assert_eq!(stored.settings.task_instances, Some(true));
+    assert_eq!(stored.settings.task_slots, Some(64));
+
+    // RoleSettings::digest() and converge::plan show zero drift when task_instances/task_slots are set.
+    assert_eq!(
+        stored.settings.digest(),
+        orbit_proto::RoleSettings::default().digest()
+    );
+    let desired = crate::converge::Desired {
+        roles: vec!["app-dev".into()],
+        tools: vec![],
+        role_settings: stored.settings.digest(),
+        pki: None,
+        runtimes: None,
+        fleet_root_ca: None,
+        transport_ports: None,
+    };
+    let observed = orbit_proto::state::NodeState {
+        apt_auto_upgrades_disabled: None,
+        fleet_root_ca_sha256: None,
+        reboot_required: false,
+        kernel: None,
+        time: None,
+        dns: None,
+        wireguard_peer: None,
+        instance_power: Default::default(),
+        node: "dev-linux".into(),
+        observed_at: Utc::now(),
+        tool_names: Default::default(),
+        tool_updates: Default::default(),
+        tool_updates_checked_at: None,
+        roles: std::collections::BTreeMap::from([(
+            "app-dev".into(),
+            orbit_proto::state::RoleState {
+                planned: "a".into(),
+                applied: Some("a".into()),
+                drift: vec![],
+            },
+        )]),
+        tools: std::collections::BTreeMap::new(),
+        settings: "s".into(),
+        reserved: std::collections::BTreeMap::new(),
+        role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+        pki: None,
+        runtimes: None,
+        bridge_address: None,
+        apt_repositories: Default::default(),
+        firewall: None,
+    };
+    let plan = crate::converge::plan(&desired, Some(&observed), None, false);
+    assert!(
+        plan.roles.is_empty(),
+        "expected no converge drift: {plan:?}"
+    );
+
+    // Clearing one field with null leaves the other intact.
+    let (st, reply) = patch_settings("dev-linux", json!({"task_slots": null})).await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["settings"]["task_instances"], true);
+    assert_eq!(reply["data"]["settings"].get("task_slots"), None);
+
+    // Non-Linux nodes reject non-null task_instances/task_slots on node:settings, node:update, and node:role:add.
+    for platform_node in ["nick-mac", "nick-ipad"] {
+        for body in [
+            json!({"task_instances": true}),
+            json!({"task_instances": false}),
+            json!({"task_slots": 4}),
+        ] {
+            let (st, reply) = patch_settings(platform_node, body.clone()).await;
+            assert_eq!(
+                st,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{platform_node} settings {body}: {reply}"
+            );
+            assert_eq!(reply["error"]["code"], "validation.failed");
+
+            let (st, reply) = patch(&s, platform_node, json!({"settings": body})).await;
+            assert_eq!(
+                st,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{platform_node} update {body}: {reply}"
+            );
+            assert_eq!(reply["error"]["code"], "validation.failed");
+
+            let (st, reply) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/nodes/{platform_node}/roles"),
+                Some(json!({"role": "app-dev", "settings": body})),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{platform_node} role:add {body}: {reply}"
+            );
+        }
+        let unchanged = db::get_node(platform_node).await.unwrap().unwrap();
+        assert_eq!(unchanged.settings.task_instances, None);
+        assert_eq!(unchanged.settings.task_slots, None);
+    }
+
+    // Switching an unmanaged Linux node to macOS in the same PATCH refuses non-null Linux task settings.
+    node("unmanaged", &[]).await;
+    let (st, reply) = patch(
+        &s,
+        "unmanaged",
+        json!({"platform": "macos", "settings": {"task_instances": true}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["code"], "validation.failed");
+    assert_eq!(
+        db::get_node("unmanaged").await.unwrap().unwrap().platform,
+        "linux"
+    );
+
+    // Null clears are ALWAYS allowed on non-Linux nodes (even clearing pre-existing stored values).
+    for platform_node in ["nick-mac", "nick-ipad"] {
+        let seeded = orbit_proto::RoleSettings {
+            task_instances: Some(true),
+            task_slots: Some(4),
+            ..Default::default()
+        };
+        db::node_settings::set_settings(platform_node, &seeded)
+            .await
+            .unwrap();
+        let (st, reply) = patch_settings(
+            platform_node,
+            json!({"task_instances": null, "task_slots": null}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{platform_node}: {reply}");
+        assert_eq!(reply["data"]["settings"].get("task_instances"), None);
+        assert_eq!(reply["data"]["settings"].get("task_slots"), None);
+    }
+
+    // Direct apply_settings_patch enforces Linux-only guard even outside update_node (e.g. role_add path).
+    let mac = db::get_node("nick-mac").await.unwrap().unwrap();
+    for bad in [
+        json!({"task_instances": true}),
+        json!({"task_instances": false}),
+        json!({"task_slots": 2}),
+    ] {
+        let err = super::apply_settings_patch(&mac, &mac.platform, &bad).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    let cleared = super::apply_settings_patch(
+        &mac,
+        &mac.platform,
+        &json!({"task_instances": null, "task_slots": null}),
+    )
+    .unwrap();
+    assert_eq!(cleared.task_instances, None);
+    assert_eq!(cleared.task_slots, None);
+
+    // node:role:add on Linux validates task_slots and max_concurrent_vms without mutating settings on failure.
+    node("fresh-linux", &[]).await;
+    for bad in [json!({"task_slots": 0}), json!({"max_concurrent_vms": 1})] {
+        let (st, reply) = call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/fresh-linux/roles",
+            Some(json!({"role": "app-dev", "settings": bad})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {reply}");
+        assert_eq!(reply["error"]["code"], "validation.failed");
+    }
+    let untouched = db::get_node("fresh-linux").await.unwrap().unwrap();
+    assert_eq!(untouched.settings, orbit_proto::RoleSettings::default());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn lowering_task_slots_or_disabling_task_instances_preserves_existing_instances(
+    app: Application,
+) {
+    let s = state(&app).await;
+    node("dev-linux", &["app-dev"]).await;
+    let now = Utc::now();
+    let project = db::projects::insert_project(
+        &db::projects::ProjectFields {
+            name: "Demo".into(),
+            slug: "demo".into(),
+            code: "DEMO".into(),
+            kind: "laravel".into(),
+            repository_url: None,
+            repository_identity: None,
+            source_access: "none".into(),
+            default_branch: Some("main".into()),
+            root: None,
+            node: None,
+            instructions: None,
+            mail: orbit_proto::DevelopmentMail::Mailpit,
+            php_version: None,
+            bun_version: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let instance = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project.id,
+            node: "dev-linux".into(),
+            worker_node: None,
+            name: "feat-keep".into(),
+            branch: Some("feat-keep".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::set_status(instance.id, db::instances::status::ACTIVE, now)
+        .await
+        .unwrap();
+    db::instances::set_power(instance.id, db::instances::power::AWAKE, now)
+        .await
+        .unwrap();
+
+    let (st, reply) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/nodes/dev-linux/settings",
+        Some(json!({"task_instances": true, "task_slots": 4})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+
+    // Lowering task_slots below the running count and disabling task_instances leaves existing instances untouched.
+    let (st, reply) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/nodes/dev-linux/settings",
+        Some(json!({"task_instances": false, "task_slots": 1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["settings"]["task_instances"], false);
+    assert_eq!(reply["data"]["settings"]["task_slots"], 1);
+
+    let kept = db::instances::get(instance.id).await.unwrap().unwrap();
+    assert_eq!(kept.status, db::instances::status::ACTIVE);
+    assert_eq!(kept.power, db::instances::power::AWAKE);
+    assert!(
+        db::list_operations(
+            &db::OperationFilter {
+                node: Some("dev-linux"),
+                ..Default::default()
+            },
+            20,
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "changing task_instances/task_slots must not start any Operation"
+    );
+}

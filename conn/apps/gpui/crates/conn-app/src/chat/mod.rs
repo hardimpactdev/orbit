@@ -64,7 +64,9 @@ mod queue_tray;
 pub(crate) use self::goal_banner::GoalInput;
 #[cfg(test)]
 pub(crate) use self::goal_banner::{CLEARED_MARKER_FOR as GOAL_CLEARED_MARKER_FOR, GoalBanner};
-pub(crate) use self::queue_tray::PendingSendRow;
+pub(crate) use self::queue_tray::{
+    LOCAL_RUN_PREFIX, PendingSendRow, PendingSendState, preview_text as queue_preview,
+};
 #[cfg(all(test, target_os = "macos"))]
 mod queue_tray_shots;
 mod render;
@@ -246,6 +248,15 @@ pub(crate) enum ChatEvent {
         thread_id: String,
         request_id: String,
         decision: String,
+    },
+    /// Reconcile a pending question card against authoritative server status scoped to its owning
+    /// environment, thread, entry, request ID, and submission attempt.
+    ReconcileUserInput {
+        environment_key: Option<String>,
+        thread_id: String,
+        entry_id: String,
+        request_id: String,
+        attempt: u64,
     },
     ModelSelected {
         instance_id: String,

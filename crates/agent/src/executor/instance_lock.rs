@@ -81,7 +81,7 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// Keep a power transition from starting a fresh idle window.
+    /// Keep a power transition or background maintenance hold from starting a fresh idle window.
     pub fn preserve_activity(&mut self) {
         self.record_activity = false;
     }
@@ -104,13 +104,42 @@ pub fn hold(id: u64) -> Guard {
     }
 }
 
+/// Waits until no other order holds Instance `id`, then holds it without advancing its idle activity timestamp.
+pub fn hold_preserving_activity(id: u64) -> Guard {
+    let mut guard = hold(id);
+    guard.preserve_activity();
+    guard
+}
+
+/// Holds an Instance immediately if no active order currently holds it, preserving any prior finished timestamp.
+pub fn try_hold(id: u64) -> Option<Guard> {
+    let mut ids = HELD.ids.lock().unwrap_or_else(PoisonError::into_inner);
+    if matches!(ids.get(&id), Some(Activity::Held)) {
+        return None;
+    }
+    let previous = match ids.insert(id, Activity::Held) {
+        Some(Activity::Finished(at)) => Some(at),
+        _ => None,
+    };
+    Some(Guard {
+        id,
+        previous,
+        record_activity: true,
+    })
+}
+
+fn is_recent(activity: &Activity, idle: Duration, now: Instant) -> bool {
+    match activity {
+        Activity::Held => true,
+        Activity::Finished(at) => now.saturating_duration_since(*at) < idle,
+    }
+}
+
 /// Holds an idle Instance only if no action has started or finished in its idle window.
 pub fn try_hold_idle(id: u64, idle: Duration) -> Option<Guard> {
+    let now = Instant::now();
     let mut ids = HELD.ids.lock().unwrap_or_else(PoisonError::into_inner);
-    ids.retain(|_, activity| match activity {
-        Activity::Held => true,
-        Activity::Finished(at) => at.elapsed() < idle,
-    });
+    ids.retain(|_, activity| is_recent(activity, idle, now));
     if ids.contains_key(&id) {
         return None;
     }
@@ -120,6 +149,27 @@ pub fn try_hold_idle(id: u64, idle: Duration) -> Option<Guard> {
         previous: None,
         record_activity: true,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn finished_at(id: u64) -> Option<Instant> {
+    match HELD
+        .ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&id)
+    {
+        Some(Activity::Finished(at)) => Some(*at),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_finished_at_for_test(id: u64, at: Instant) {
+    HELD.ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id, Activity::Finished(at));
 }
 
 impl Drop for Guard {
@@ -220,6 +270,22 @@ mod tests {
     }
 
     #[test]
+    fn try_hold_blocks_only_while_actively_held_and_preserves_activity() {
+        let id = 900_006;
+        let idle = Duration::from_secs(3600);
+        let active = hold(id);
+        assert!(try_hold(id).is_none());
+        drop(active);
+        // Inside idle window: try_hold_idle refuses, but try_hold (for startup recovery) succeeds.
+        assert!(try_hold_idle(id, idle).is_none());
+        let mut recovery = try_hold(id).expect("recovery acquires unheld instance");
+        recovery.preserve_activity();
+        drop(recovery);
+        // Prior activity timestamp was preserved.
+        assert!(try_hold_idle(id, idle).is_none());
+    }
+
+    #[test]
     fn a_second_order_of_the_instance_waits_and_another_instance_does_not() {
         // Ids no other test uses: the set is shared by the whole process.
         let first = hold(900_001);
@@ -240,5 +306,99 @@ mod tests {
         drop(first);
         waiter.join().unwrap();
         assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn hold_preserving_activity_preserves_prior_timestamp_protects_in_flight_and_honors_cutoff() {
+        let idle = Duration::from_secs(3600);
+
+        // 1. An idle Instance with no prior activity stays idle across repeated maintenance holds,
+        //    including early/error returns.
+        let idle_id = 900_010;
+        let run_maintenance = |fail: bool| -> Result<(), &'static str> {
+            let _guard = hold_preserving_activity(idle_id);
+            assert!(try_hold_idle(idle_id, idle).is_none());
+            assert!(try_hold(idle_id).is_none());
+            if fail {
+                return Err("transient failure");
+            }
+            Ok(())
+        };
+        assert!(run_maintenance(false).is_ok());
+        assert!(run_maintenance(true).is_err());
+        assert_eq!(finished_at(idle_id), None);
+        assert!(try_hold_idle(idle_id, idle).is_some());
+
+        // 2. While held, mutual exclusion blocks concurrent orders until maintenance finishes.
+        let busy_id = 900_011;
+        let maint = hold_preserving_activity(busy_id);
+        let done = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let _order = hold(busy_id);
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "concurrent order entered while maintenance held the Instance"
+        );
+        assert!(try_hold_idle(busy_id, idle).is_none());
+        drop(maint);
+        waiter.join().unwrap();
+        assert!(done.load(Ordering::SeqCst));
+        // The real order that ran after maintenance DOES record activity and delays idle sleep.
+        assert!(finished_at(busy_id).is_some());
+        assert!(try_hold_idle(busy_id, idle).is_none());
+
+        // 3. A previous real activity timestamp survives recurring maintenance verbatim and expires
+        //    at the exact configured idle cutoff.
+        let active_id = 900_012;
+        drop(hold(active_id));
+        let recorded = finished_at(active_id).expect("real order records activity");
+        for fail in [false, true, false] {
+            let outcome: Result<(), &'static str> = (|| {
+                let _guard = hold_preserving_activity(active_id);
+                assert!(try_hold_idle(active_id, idle).is_none());
+                if fail {
+                    return Err("error");
+                }
+                Ok(())
+            })();
+            assert_eq!(outcome.is_err(), fail);
+            assert_eq!(
+                finished_at(active_id),
+                Some(recorded),
+                "maintenance must neither advance nor erase prior real activity"
+            );
+        }
+        assert!(
+            try_hold_idle(active_id, idle).is_none(),
+            "recent real activity delays idle sleep"
+        );
+        assert!(is_recent(
+            &Activity::Finished(recorded),
+            idle,
+            recorded + Duration::from_secs(3599),
+        ));
+        assert!(!is_recent(
+            &Activity::Finished(recorded),
+            idle,
+            recorded + idle,
+        ));
+
+        // 4. When monotonic clock allows constructing a pre-cutoff timestamp, try_hold_idle acquires
+        //    the Instance right after recurring maintenance (neither advanced to `now` nor blocked).
+        let expired_id = 900_013;
+        if let Some(expired) = Instant::now().checked_sub(idle + Duration::from_secs(1)) {
+            set_finished_at_for_test(expired_id, expired);
+            drop(hold_preserving_activity(expired_id));
+            assert!(
+                try_hold_idle(expired_id, idle).is_some(),
+                "default must sleep once prior activity passes the configured cutoff despite maintenance"
+            );
+        }
     }
 }

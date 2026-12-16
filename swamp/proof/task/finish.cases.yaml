@@ -166,6 +166,12 @@ cases:
               - {path: data.enabled, equals: true}
       - project_fixture: {as: proj, type: laravel-app, root: public}
       - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      # Core places the copy with the same rule as every Linux task copy: app-dev is the only opted-in node.
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 2}
+          expect: {status: 200}
       - task_fixture:
           as: web
           project_id: "${proj.id}"

@@ -1,0 +1,253 @@
+# Opt-in private native macOS GitHub Actions Scale Set assignment (`POST /api/v1/ci/scaleset/macos-native`,
+# Operation `ci.scaleset_macos_native`).
+command: ci:scaleset:macos-native
+chart: ci/scaleset-macos-native
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refuses-disabled-missing-opt-in-forbidden-targets-and-incus-fields
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/ci/scaleset/macos-native refuses opt_in=false with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/macos-native refuses non-nick nodes with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/macos-native permanently refuses public hardimpactdev/orbit and Linux Sabre fixture repositories with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/macos-native refuses labels outside orbit-ci-nick-* and unknown/Incus/secret input fields with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/macos-native returns 409 ci.macos_native_disabled when Gateway opt-in is disabled by default"
+    summary: Verify fail-closed validation of explicit opt-in, nick pinning, permanent public/Sabre repository exclusions, zero Incus/secret fields, and default disabled 409 without external GitHub calls.
+    act:
+      - api:
+          method: POST
+          path: ci/scaleset/macos-native
+          body:
+            node: nick
+            opt_in: false
+            scale_set_name: orbit-ci-nick-macos-proof
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-nick-proof
+            repository_id: 1500000001
+            workflow_path: .github/workflows/orbit-nick-macos-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "1111111111111111111111111111111111111111"
+            run_id: 910001
+            run_attempt: 1
+            job_name: macos-swift-a
+            job_id: 810001
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/macos-native
+          body:
+            node: sabre
+            opt_in: true
+            scale_set_name: orbit-ci-nick-macos-proof
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-nick-proof
+            repository_id: 1500000001
+            workflow_path: .github/workflows/orbit-nick-macos-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "1111111111111111111111111111111111111111"
+            run_id: 910001
+            run_attempt: 1
+            job_name: macos-swift-a
+            job_id: 810001
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/macos-native
+          body:
+            node: nick
+            opt_in: true
+            scale_set_name: orbit-ci-nick-macos-proof
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit
+            repository_id: 1486801149
+            workflow_path: .github/workflows/orbit-nick-macos-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "1111111111111111111111111111111111111111"
+            run_id: 910001
+            run_attempt: 1
+            job_name: macos-swift-a
+            job_id: 810001
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/macos-native
+          body:
+            node: nick
+            opt_in: true
+            scale_set_name: orbit-ci-nick-macos-proof
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-nick-macos-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "1111111111111111111111111111111111111111"
+            run_id: 910001
+            run_attempt: 1
+            job_name: macos-swift-a
+            job_id: 810001
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/macos-native
+          body:
+            node: nick
+            opt_in: true
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-nick-proof
+            repository_id: 1500000001
+            workflow_path: .github/workflows/orbit-nick-macos-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "1111111111111111111111111111111111111111"
+            run_id: 910001
+            run_attempt: 1
+            job_name: macos-swift-a
+            job_id: 810001
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/macos-native
+          body:
+            node: nick
+            opt_in: true
+            scale_set_name: orbit-ci-nick-macos-proof
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-nick-proof
+            repository_id: 1500000001
+            workflow_path: .github/workflows/orbit-nick-macos-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "1111111111111111111111111111111111111111"
+            run_id: 910001
+            run_attempt: 1
+            job_name: macos-swift-a
+            job_id: 810001
+            image_alias: orbit-ci-runner-2.339.0
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/macos-native
+          body:
+            node: nick
+            opt_in: true
+            scale_set_name: orbit-ci-nick-macos-proof
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-nick-proof
+            repository_id: 1500000001
+            workflow_path: .github/workflows/orbit-nick-macos-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "1111111111111111111111111111111111111111"
+            run_id: 910001
+            run_attempt: 1
+            job_name: macos-swift-a
+            job_id: 810001
+            jit_config: should-be-rejected
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/macos-native
+          body:
+            node: nick
+            opt_in: true
+            scale_set_name: orbit-ci-nick-macos-proof
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-nick-proof
+            repository_id: 1500000001
+            workflow_path: .github/workflows/orbit-nick-macos-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "1111111111111111111111111111111111111111"
+            run_id: 910001
+            run_attempt: 1
+            job_name: macos-swift-a
+            job_id: 810001
+          expect:
+            status: 409
+            code: ci.macos_native_disabled
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: refuses-without-gateway-grant
+    batch: no-grant
+    exclusive: true
+    covers:
+      - "POST /api/v1/ci/scaleset/macos-native from a peer without Gateway authority returns 403 node_access.required with no Operation"
+    summary: An ungranted WireGuard peer (app-prod in no-grant) cannot admit a native macOS Scale Set assignment and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: ci/scaleset/macos-native
+          as: app-prod
+          body:
+            node: nick
+            opt_in: true
+            scale_set_name: orbit-ci-nick-macos-proof
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-nick-proof
+            repository_id: 1500000001
+            workflow_path: .github/workflows/orbit-nick-macos-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "1111111111111111111111111111111111111111"
+            run_id: 910001
+            run_attempt: 1
+            job_name: macos-swift-a
+            job_id: 810001
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: concurrent-two-slots-third-wait-cancellation-and-quarantine-synthetic
+    batch: enrolled-nodes
+    exclusive: true
+    pending: >-
+      Full concurrent macos_native proof requires an isolated loopback synthetic GitHub and Actions Service server
+      (ORBIT_GITHUB_API_URL, never api.github.com or production), ORBIT_CI_MACOS_NATIVE_ENABLED=true with a synthetic
+      allowlist, an enrolled synthetic online macOS agent node named nick with an active seal key, and synthetic
+      GitHub App 5011494 credentials; never dispatch a live CI job in automatic Swamp runs. Comprehensive offline
+      hermetic integration coverage runs in crates/gateway/src/api/scaleset_macos_tests.rs.
+    covers:
+      - "Two independent private assignments execute concurrently on nick (same repo shared Scale Set and across two allowlisted private repos), enforcing host-wide hard cap 2 without VM dependency"
+      - "A third assignment waits reactively until a running assignment completes verified Hub and Technician cleanup, then claims and reuses the freed slot"
+      - "Independent cancellation cancels one assignment cleanly with verified MacosCleanupEvidence while the concurrent sibling completes unaffected"
+      - "Lost replies, missing/mismatched MacosCleanupEvidence, or Gateway restart while in flight durably quarantine only that slot across restarts without replaying or admitting untrusted jobs"
+      - "After Technician restart or late helper exit, CancelOrder and expired journal recall keep the original job failed and allow reuse only with exact verified cleanup from both sides"
+    summary: Prove concurrent 2-slot macos_native execution, third-assignment waiting and slot reuse, independent cancellation, denial controls, lost-reply quarantine, and restart recovery against an isolated synthetic fixture.
+    act: []
+    expect: []

@@ -1,9 +1,12 @@
 name: Conn GPUI checks
 
 # The shared Rust core (conn/) on GitHub-hosted Linux, and the macOS GPUI desktop workspace
-# (conn/apps/gpui) with its `early_malloc_zone` and `sqlite_across_cef` integration tests on a
-# GitHub-hosted macOS runner. Nothing here signs, uses secrets or runs on the self-hosted
-# `conn-mac-release` runner, so pull requests from forks run it too.
+# (conn/apps/gpui) with its `early_malloc_zone` and `sqlite_across_cef` integration tests on
+# GitHub-hosted `xcode-27` (or the dedicated `orbit-nick` runners when `ORBIT_NICK_CI_ENABLED`
+# is `'true'` on hardimpactdev/orbit for trusted human same-repo PRs, official
+# `orbit-nckrtl[bot]` same-repo PRs, human pushes to main, or verified
+# `github-merge-queue[bot]` pushes to main). Nothing here signs, uses secrets
+# or runs on the self-hosted `conn-mac-release` runner, so pull requests from forks run hosted too.
 #
 # ci.yml calls this workflow when its plan (tools/ci-plan) selects the core or the desktop.
 
@@ -20,6 +23,10 @@ on:
         default: --workspace
       macos:
         description: Check the GPUI desktop workspace on macOS
+        type: boolean
+        default: true
+      scripts:
+        description: Run GPUI packaging and Chromium Python script tests offline on Linux
         type: boolean
         default: true
       cold:
@@ -114,8 +121,55 @@ jobs:
   macos:
     name: GPUI desktop (macos-arm64)
     if: github.event_name == 'workflow_dispatch' || inputs.macos
-    # GitHub-hosted, ephemeral and unsigned: no keychain, no secrets.
-    runs-on: xcode-27
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # `ORBIT_NICK_CI_ENABLED` is `'true'` on hardimpactdev/orbit for trusted human same-repo PRs,
+    # same-repo PRs authored and triggered by the official `orbit-nckrtl[bot]` GitHub App
+    # (user ID 331678173, type Bot), human pushes to main, or verified `github-merge-queue[bot]`
+    # (user ID 118344674, type Bot) pushes to main (including reruns by owner `nckrtl`); hosted xcode-27 otherwise (unsigned, no
+    # keychain, no secrets).
+    runs-on: >-
+      ${{
+      vars.ORBIT_NICK_CI_ENABLED == 'true'
+      && github.repository == 'hardimpactdev/orbit'
+      && ((github.actor != ''
+      && !endsWith(github.actor, '[bot]')
+      && github.triggering_actor != ''
+      && !endsWith(github.triggering_actor, '[bot]')
+      && github.event.sender.type == 'User'
+      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
+      && github.event.pull_request.user.type == 'User'
+      && github.event.pull_request.user.login != ''
+      && !endsWith(github.event.pull_request.user.login, '[bot]')
+      && (github.event.pull_request.author_association == 'OWNER'
+      || github.event.pull_request.author_association == 'MEMBER'
+      || github.event.pull_request.author_association == 'COLLABORATOR'
+      || (github.event.pull_request.user.id == 18613261
+      && github.actor_id == '18613261'
+      && github.triggering_actor == github.actor)))))
+      || (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
+      && github.event.pull_request.user.type == 'Bot'
+      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
+      && github.event.pull_request.user.id == 331678173
+      && github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173)
+      || (github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
+      && github.actor == 'github-merge-queue[bot]'
+      && github.actor_id == '118344674'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'github-merge-queue[bot]'
+      && github.event.sender.id == 118344674))
+      && 'orbit-nick' || 'xcode-27'
+      }}
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
@@ -124,29 +178,214 @@ jobs:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
+        env:
+          ROUTE_FLAG_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
+          ROUTE_REPO_MATCH: ${{ github.repository == 'hardimpactdev/orbit' }}
+          ROUTE_ACTOR_HUMAN: ${{ github.actor != '' && !endsWith(github.actor, '[bot]') }}
+          ROUTE_TRIGGERING_ACTOR_HUMAN: ${{ github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') }}
+          ROUTE_SENDER_USER: ${{ github.event.sender.type == 'User' }}
+          ROUTE_EVENT_PUSH_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          ROUTE_EVENT_PR: ${{ github.event_name == 'pull_request' }}
+          ROUTE_PUSH_MERGE_QUEUE_BOT_MATCH: >-
+            ${{
+            github.event_name == 'push'
+            && github.ref == 'refs/heads/main'
+            && github.actor == 'github-merge-queue[bot]'
+            && github.actor_id == '118344674'
+            && (github.triggering_actor == 'github-merge-queue[bot]'
+            || github.triggering_actor == 'nckrtl')
+            && github.event.sender.type == 'Bot'
+            && github.event.sender.login == 'github-merge-queue[bot]'
+            && github.event.sender.id == 118344674
+            }}
+          ROUTE_PR_SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' }}
+          ROUTE_PR_HUMAN_USER: >-
+            ${{
+            github.event.pull_request.user.type == 'User'
+            && github.event.pull_request.user.login != ''
+            && !endsWith(github.event.pull_request.user.login, '[bot]')
+            }}
+          ROUTE_PR_TRUSTED_ASSOC: >-
+            ${{
+            github.event.pull_request.author_association == 'OWNER'
+            || github.event.pull_request.author_association == 'MEMBER'
+            || github.event.pull_request.author_association == 'COLLABORATOR'
+            }}
+          ROUTE_PR_ACCOUNT_MATCH: >-
+            ${{
+            github.event.pull_request.user.id == 18613261
+            && github.actor_id == '18613261'
+            && github.triggering_actor == github.actor
+            }}
+          ROUTE_PR_APP_BOT_MATCH: >-
+            ${{
+            github.event.pull_request.user.type == 'Bot'
+            && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
+            && github.event.pull_request.user.id == 331678173
+            && github.actor == 'orbit-nckrtl[bot]'
+            && github.actor_id == '331678173'
+            && github.triggering_actor == 'orbit-nckrtl[bot]'
+            && github.event.sender.type == 'Bot'
+            && github.event.sender.login == 'orbit-nckrtl[bot]'
+            && github.event.sender.id == 331678173
+            }}
         run: |
-          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
-          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+          set -euo pipefail
+          os="$(sw_vers -productVersion)"
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          dev_dir="$(xcode-select -p 2>/dev/null || echo unknown)"
+          if tool_ver="$(xcodebuild -version 2>/dev/null | sed -n 1p)" && [[ -n "$tool_ver" ]]; then
+            tools="$tool_ver ($dev_dir)"
+          else
+            tools="Command Line Tools ($dev_dir)"
+          fi
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $tools"
+          echo "orbit-nick routing: flag=${ROUTE_FLAG_ENABLED:-unset} repo=${ROUTE_REPO_MATCH:-unset} actor=${ROUTE_ACTOR_HUMAN:-unset} triggering_actor=${ROUTE_TRIGGERING_ACTOR_HUMAN:-unset} sender_user=${ROUTE_SENDER_USER:-unset}"
+          echo "orbit-nick event: push_main=${ROUTE_EVENT_PUSH_MAIN:-unset} pull_request=${ROUTE_EVENT_PR:-unset} merge_queue_bot_push=${ROUTE_PUSH_MERGE_QUEUE_BOT_MATCH:-unset}"
+          echo "orbit-nick pr: same_head_repo=${ROUTE_PR_SAME_REPO:-unset} human_user=${ROUTE_PR_HUMAN_USER:-unset} trusted_assoc=${ROUTE_PR_TRUSTED_ASSOC:-unset} account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset} app_bot_match=${ROUTE_PR_APP_BOT_MATCH:-unset}"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::conn-gpui-checks macos requires macOS 27 with the macOS 27 SDK"; exit 1; }
+      - name: Reset self-hosted workspace
+        if: runner.environment != 'github-hosted'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          ws="${GITHUB_WORKSPACE:-}"
+          ws="${ws%/}"
+          [[ -n "$ws" && "$ws" == /* && "/$ws/" != *"/../"* && ! -L "$ws" && -d "$ws" && -O "$ws" ]] \
+            || { echo "::error::Refusing unsafe self-hosted workspace: ${GITHUB_WORKSPACE:-unset}" >&2; exit 1; }
+          ws_real="$(cd -P -- "$ws" && pwd -P)"
+          [[ "$ws_real" == */_work/*/* && "$ws_real" != */_work/_temp && "$ws_real" != */_work/_temp/* ]] \
+            || { echo "::error::Refusing self-hosted workspace outside runner _work: $ws_real" >&2; exit 1; }
+          if [[ -n "${RUNNER_WORKSPACE:-}" ]]; then
+            rw="${RUNNER_WORKSPACE%/}"
+            [[ -n "$rw" && "$rw" == /* && "/$rw/" != *"/../"* && ! -L "$rw" && -d "$rw" && -O "$rw" ]] \
+              || { echo "::error::Refusing unsafe RUNNER_WORKSPACE: $RUNNER_WORKSPACE" >&2; exit 1; }
+            rw_real="$(cd -P -- "$rw" && pwd -P)"
+            [[ "$ws_real" == "$rw_real"/* ]] \
+              || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
+          fi
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          [[ -z "$(ls -A "$ws_real")" ]] \
+            || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          clean: true
           persist-credentials: false
 
+      - name: Isolate self-hosted work and temp directories
+        if: runner.environment != 'github-hosted'
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          umask 077
+          work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+          work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
+          trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
+          chmod 700 "$work_root"
+          mkdir -m 700 "$work_root/target" "$work_root/tmp" "$work_root/cef" "$work_root/cef-profile"
+          {
+            echo "CARGO_TARGET_DIR=$work_root/target"
+            echo "TMPDIR=$work_root/tmp"
+            echo "CONN_GPUI_CEF_DIR=$work_root/cef"
+            echo "CONN_GPUI_CEF_PROFILE_DIR=$work_root/cef-profile"
+            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
+          } >> "$GITHUB_ENV"
+          trap - EXIT
+
+      # On self-hosted runners, skip dtolnay/rust-toolchain so rustup's default stays unchanged;
+      # conn/apps/gpui/rust-toolchain.toml selects 1.99.1 per directory, and Verify pinned Rust
+      # toolchain installs any missing 1.99.1 toolchain/components unprivileged under a lock.
       - name: Setup Rust
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
+      - name: Verify pinned Rust toolchain
+        working-directory: conn/apps/gpui
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          expected="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          [[ -n "$expected" && "$expected" == "$RUST_TOOLCHAIN" ]] || { echo "::error::Expected rust-toolchain.toml channel ${RUST_TOOLCHAIN}, got: ${expected:-missing}"; exit 1; }
+          if [[ "$RUNNER_ENV" != "github-hosted" ]]; then
+            need_install=0
+            installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
+            if ! grep -Eq '^rustc(-|$)' <<<"$installed_components"; then
+              need_install=1
+            else
+              for comp in rustfmt clippy; do
+                if ! grep -Eq "^${comp}(-|$)" <<<"$installed_components"; then
+                  need_install=1
+                fi
+              done
+            fi
+            if [[ "$need_install" == "1" ]]; then
+              lock_dir="${HOME:?}/.orbit-ci-rustup.lock"
+              acquired_lock=0
+              trap 'if [[ "$acquired_lock" == "1" ]]; then rm -f "$lock_dir/pid" 2>/dev/null || true; rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
+              for _ in $(seq 1 180); do
+                if mkdir "$lock_dir" 2>/dev/null; then
+                  acquired_lock=1
+                  printf '%s\n' "$$" > "$lock_dir/pid"
+                  break
+                fi
+                if [[ -d "$lock_dir" && ! -L "$lock_dir" && -O "$lock_dir" ]]; then
+                  lock_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+                  if { [[ "$lock_pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_pid" 2>/dev/null; } \
+                    || [[ -n "$(find "$lock_dir" -maxdepth 0 -mmin +15 2>/dev/null)" ]]; then
+                    rm -f "$lock_dir/pid" 2>/dev/null || true
+                    rmdir "$lock_dir" 2>/dev/null || true
+                    continue
+                  fi
+                fi
+                sleep 1
+              done
+              [[ "$acquired_lock" == "1" ]] || { echo "::error::Timed out waiting for rustup lock $lock_dir"; exit 1; }
+              installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
+              if ! grep -Eq '^rustc(-|$)' <<<"$installed_components"; then
+                rustup toolchain install "$expected" --profile minimal --component rustfmt,clippy --no-self-update
+              else
+                for comp in rustfmt clippy; do
+                  if ! grep -Eq "^${comp}(-|$)" <<<"$installed_components"; then
+                    rustup component add --toolchain "$expected" "$comp"
+                  fi
+                done
+              fi
+              rm -f "$lock_dir/pid" 2>/dev/null || true
+              rmdir "$lock_dir" 2>/dev/null || true
+              acquired_lock=0
+            fi
+          fi
+          rustup show active-toolchain
+          actual="$(rustc --version)"
+          echo "$actual"
+          [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected} from conn/apps/gpui/rust-toolchain.toml, got: ${actual}"; exit 1; }
+          components="$(rustup component list --installed)"
+          grep -Eq '^rustfmt(-|$)' <<<"$components" || { echo "::error::Missing rustfmt component for Rust ${expected}"; exit 1; }
+          grep -Eq '^clippy(-|$)' <<<"$components" || { echo "::error::Missing clippy component for Rust ${expected}"; exit 1; }
+          cargo fmt --version
+          cargo clippy --version
+
       - name: Syntax-check early_malloc_zone.c
         run: clang -fsyntax-only -Wall -Wextra -Werror conn/apps/gpui/crates/conn-web/native/early_malloc_zone.c
 
       - name: Disk before the build
-        run: df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+        run: df -h "$GITHUB_WORKSPACE" "${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}"
 
       # The pinned CEF runtime (CEF_VERSION in crates/conn-web/src/archive.rs), cached by that file.
       - name: Restore CEF
+        if: runner.environment == 'github-hosted'
         id: cef-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -154,7 +393,7 @@ jobs:
           key: conn-gpui-cef-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('conn/apps/gpui/crates/conn-web/src/archive.rs') }}
 
       - name: Restore Cargo
-        if: ${{ !inputs.cold }}
+        if: ${{ !inputs.cold && runner.environment == 'github-hosted' }}
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -173,18 +412,21 @@ jobs:
       - name: Provision pinned CEF runtime
         working-directory: conn/apps/gpui
         env:
-          CONN_GPUI_CEF_DIR: ${{ runner.temp }}/conn-gpui-cef
-        run: cargo run --locked -p conn-web --example ensure_cef
+          CONN_GPUI_CEF_DIR: ${{ runner.environment == 'github-hosted' && format('{0}/conn-gpui-cef', runner.temp) || env.CONN_GPUI_CEF_DIR }}
+        run: |
+          set -euo pipefail
+          [[ -n "${CONN_GPUI_CEF_DIR:-}" ]] || { echo "::error::CONN_GPUI_CEF_DIR must be set"; exit 1; }
+          cargo run --locked -p conn-web --example ensure_cef
 
       - name: Run GPUI checks
         env:
-          CONN_GPUI_CEF_DIR: ${{ runner.temp }}/conn-gpui-cef
+          CONN_GPUI_CEF_DIR: ${{ runner.environment == 'github-hosted' && format('{0}/conn-gpui-cef', runner.temp) || env.CONN_GPUI_CEF_DIR }}
         run: conn/apps/gpui/scripts/check.sh --gpui-only
 
       - name: Run early_malloc_zone and sqlite_across_cef integration tests
         working-directory: conn/apps/gpui
         env:
-          CONN_GPUI_CEF_DIR: ${{ runner.temp }}/conn-gpui-cef
+          CONN_GPUI_CEF_DIR: ${{ runner.environment == 'github-hosted' && format('{0}/conn-gpui-cef', runner.temp) || env.CONN_GPUI_CEF_DIR }}
         run: cargo test --locked -p conn-web --test early_malloc_zone --test sqlite_across_cef
 
       - name: Disk after the build
@@ -192,14 +434,14 @@ jobs:
         run: df -h "$GITHUB_WORKSPACE"
 
       - name: Save CEF
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache.outputs.cache-hit != 'true'
+        if: runner.environment == 'github-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/conn-gpui-cef
           key: ${{ steps.cef-cache.outputs.cache-primary-key }}
 
       - name: Save Cargo on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: runner.environment == 'github-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -209,11 +451,53 @@ jobs:
             conn/apps/gpui/target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
+      - name: Clean up self-hosted work and temp directories
+        if: always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
+          [[ -n "$work_root" ]] || exit 0
+          work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+          [[ -e "$work_root" ]] || exit 0
+          [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+          rm -rf -- "$work_root"
+
+  scripts:
+    name: GPUI packaging and Chromium script tests
+    if: github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: conn/apps/gpui/panels/tasks/package.json
+
+      - name: Chromium runtime and Mini signing script tests
+        run: |
+          set -euo pipefail
+          test -f conn/apps/gpui/scripts/test_chromium_runtime.py
+          test -f conn/apps/gpui/scripts/test_mini_sign_chromium_runtime.py
+          python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_chromium_runtime.py' -v
+          python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_mini_sign_chromium_runtime.py' -v
+
+      - name: Bundle assembly script tests
+        run: |
+          set -euo pipefail
+          CONN_BUN="$(command -v bun)" conn/apps/gpui/scripts/test-bundle-app.sh
+
   # The caller sees one result for this workflow. Each requested job must have run and passed.
   checks:
     name: Conn GPUI checks
     if: always()
-    needs: [core, macos]
+    needs: [core, macos, scripts]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -221,9 +505,12 @@ jobs:
         env:
           CORE: ${{ needs.core.result }}
           MACOS: ${{ needs.macos.result }}
+          SCRIPTS: ${{ needs.scripts.result }}
           WANT_CORE: ${{ github.event_name == 'workflow_dispatch' || inputs.core }}
           WANT_MACOS: ${{ github.event_name == 'workflow_dispatch' || inputs.macos }}
+          WANT_SCRIPTS: ${{ github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos }}
         run: |
           set -eu
           if [ "$WANT_CORE" = true ]; then test "$CORE" = success; else test "$CORE" = skipped; fi
           if [ "$WANT_MACOS" = true ]; then test "$MACOS" = success; else test "$MACOS" = skipped; fi
+          if [ "$WANT_SCRIPTS" = true ]; then test "$SCRIPTS" = success; else test "$SCRIPTS" = skipped; fi

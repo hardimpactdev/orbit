@@ -1027,7 +1027,7 @@ def http_stub(run, args):
     'instance_fixture',
     ('setup',),
     {'as', 'project'},
-    {'node', 'name', 'timeout', 'branch', 'seed_archive'},
+    {'node', 'name', 'timeout', 'branch', 'seed_archive', 'awake'},
     lock='global',
     binds=lambda args: (f"{args['as']}.id", f"{args['as']}.container", f"{args['as']}.address", f"{args['as']}.name"),
 )
@@ -1037,6 +1037,7 @@ def instance_fixture(run, args):
     name = str(args.get('name', 'default'))
     project = str(args['project'])
     timeout = int(args.get('timeout', 600))
+    want_awake = bool(args.get('awake', True))
     body = {'project': project, 'node': node, 'name': name}
     body.update({key: args[key] for key in ('branch', 'seed_archive') if key in args})
     request = {'method': 'POST', 'path': '/api/v1/instances', 'body': body,
@@ -1053,6 +1054,15 @@ def instance_fixture(run, args):
     inst = next((r for r in rows if r.get('name') == name and r.get('node') == node), None)
     if not inst:
         return [f'instance_fixture {project}/{name}: created Instance not found in GET /api/v1/instances']
+    # Authoritative development defaults auto-sleep after create; wake the fixture when setup callers expect an awake container.
+    if want_awake and inst.get('power') == 'asleep':
+        wake_req = {'method': 'POST', 'path': f"/api/v1/instances/{inst['id']}/wake",
+                    'follow': 'data.id', 'seconds': 180}
+        wake_reply = run.fleet.api(wake_req, timeout=30)
+        record_evidence(run, 'instance-fixture-wake', wake_req, wake_reply)
+        wake_op = wake_reply.get('operation') or {}
+        if wake_reply['status'] != 202 or wake_op.get('status') != 'succeeded':
+            return [f"instance_fixture {project}/{name}: wake failed ({wake_reply['status']} {wake_op.get('status')} {wake_op.get('error')})"]
     prefix = args['as']
     run.names[f'{prefix}.id'] = inst['id']
     run.names[f'{prefix}.container'] = inst.get('container') or ''

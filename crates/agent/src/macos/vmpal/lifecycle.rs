@@ -8,8 +8,8 @@
 //! 3. `model`: the clone's AI forwarder identity is admitted, and `~/.config/orbit/model.env` and
 //!    `~/.codex/config.toml` land in the guest. Conn Server is then restarted on an empty state folder, so it starts
 //!    with the model environment and its own environment id.
-//! 4. `conn`: the guest's Conn Server answers on its port, then once through the host forward, which names the
-//!    environment id.
+//! 4. `conn`: the guest's Conn Server answers on its port inside the guest, which names its environment id, and then
+//!    once through the host forward, which must name the same id: the forward reaches this clone and no other service.
 //! 5. `checkout`: with a `repository_url`, the base branch is checked out in `/srv/workspace` as the task branch.
 //! 6. `project`: the workspace becomes Conn Server's project.
 //!
@@ -80,11 +80,11 @@ const CONN_RESTART_SCRIPT: &str = r#"set -eu
 /bin/mkdir -p -m 0700 -- "$2"
 exec /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u)/$1""#;
 
-/// Waits up to `$2` seconds for the guest's Conn Server to answer its environment document at `$1`.
+/// Waits up to `$2` seconds for the guest's Conn Server to answer its environment document at `$1`, and prints it.
 const CONN_READY_SCRIPT: &str = r#"
 i=0
 while [ "$i" -lt "$2" ]; do
-  if /usr/bin/curl -fsS --max-time 2 -o /dev/null "$1"; then exit 0; fi
+  if body=$(/usr/bin/curl -fsS --max-time 2 "$1"); then printf '%s' "$body"; exit 0; fi
   i=$((i + 1))
   /bin/sleep 1
 done
@@ -504,32 +504,68 @@ fn deliver_model(host: &dyn Host, name: &str, files: &ModelFiles) -> Result<(), 
 
 /// Restarts the guest's Conn Server on a fresh state folder so it reads the model environment and generates its own
 /// environment id, waits in the guest until it answers, and then reads its environment document once through the host
-/// forward.
+/// forward, which must name the id the guest named.
 fn start_conn(
     host: &dyn Host,
     name: &str,
     host_port: u16,
     services: &Services<'_>,
 ) -> Result<conn_guest::Environment, String> {
-    let bash = |body: &str, args: &[&str], timeout| {
-        let mut command = vec!["/bin/bash", "-c", body, "orbit-guest"];
-        command.extend_from_slice(args);
-        checked(host, &guest_command(name, timeout, &command))
-    };
-    bash(
-        CONN_RESTART_SCRIPT,
-        &[GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE],
-        DELIVERY_TIMEOUT,
+    checked(
+        host,
+        &guest_command(
+            name,
+            DELIVERY_TIMEOUT,
+            &[
+                "/bin/bash",
+                "-c",
+                CONN_RESTART_SCRIPT,
+                "orbit-guest",
+                GUEST_CONN_LAUNCH_AGENT,
+                GUEST_CONN_STATE,
+            ],
+        ),
     )
     .map_err(|e| format!("cannot restart Conn Server: {e}"))?;
+    let inside = guest_environment(host, name, CONN_READY_SECS)?;
+    let forward = (services.environment)(host_port)?;
+    if forward.id != inside.id {
+        return Err(format!(
+            "conn.forward_mismatch: 127.0.0.1:{host_port} answers another Conn Server than {name}"
+        ));
+    }
+    Ok(forward)
+}
+
+/// The environment the clone's Conn Server names inside the guest, waiting up to `secs` seconds for it to answer. Only
+/// this read, through `vmpal exec`, proves which server a host port reaches.
+///
+/// # Errors
+/// `conn.unready` when it does not answer or names no environment.
+pub(crate) fn guest_environment(
+    host: &dyn Host,
+    name: &str,
+    secs: u32,
+) -> Result<conn_guest::Environment, String> {
     let url = format!("http://127.0.0.1:{GUEST_CONN_PORT}{ENVIRONMENT_PATH}");
-    bash(
-        CONN_READY_SCRIPT,
-        &[&url, &CONN_READY_SECS.to_string()],
-        CONN_READY_TIMEOUT,
+    let timeout = CONN_READY_TIMEOUT.max(Duration::from_secs(u64::from(secs) + 15));
+    let output = checked(
+        host,
+        &guest_command(
+            name,
+            timeout,
+            &[
+                "/bin/bash",
+                "-c",
+                CONN_READY_SCRIPT,
+                "orbit-guest",
+                &url,
+                &secs.to_string(),
+            ],
+        ),
     )
     .map_err(|e| format!("conn.unready: {e}"))?;
-    (services.environment)(host_port)
+    conn_guest::parse_environment(200, output.stdout.trim())
 }
 
 /// `instance.destroy`: turns the VM off and deletes it, then deletes the Instance's host mirror. A VM already gone is
@@ -648,6 +684,8 @@ pub(crate) mod fake {
         pub(crate) copies: RefCell<Vec<(String, String, Vec<u8>)>>,
         /// The first run whose arguments contain the text answers the result, once.
         pub(crate) fail_when: RefCell<Vec<(&'static str, Result<CmdOutput, String>)>>,
+        /// What the guest's Conn Server names inside the clone: `env-1` when unset, no answer on `Err`.
+        pub(crate) guest_environment: RefCell<Option<Result<String, String>>>,
     }
 
     /// The commit the fake origin's base branch names.
@@ -845,6 +883,19 @@ pub(crate) mod fake {
                 }
                 VmpalCommand::Status { .. } => ok(r#"{"state":"running"}"#),
                 // The first checkout's script answers the commit it was asked to check out, its fourth argument.
+                VmpalCommand::Exec { command, .. }
+                    if command.get(2).map(String::as_str) == Some(CONN_READY_SCRIPT) =>
+                {
+                    match self
+                        .guest_environment
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| Ok("env-1".into()))
+                    {
+                        Ok(id) => ok(&json!({"environmentId": id}).to_string()),
+                        Err(e) => exit_error(&e),
+                    }
+                }
                 VmpalCommand::Exec { command, .. }
                     if command.len() == 9 && command[2].contains("checkout --quiet -B") =>
                 {

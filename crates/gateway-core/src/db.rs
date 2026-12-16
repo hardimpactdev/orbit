@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::realtime::{self, Record};
 
 pub mod access;
+pub mod actions;
 pub mod activities;
 pub mod capacity;
 pub mod clusters;
@@ -31,6 +32,8 @@ pub mod processes;
 pub mod projects;
 pub mod replicas;
 pub mod routes;
+pub mod scaleset;
+pub mod scaleset_macos;
 pub mod schedules;
 pub mod secrets;
 pub mod steps;
@@ -947,17 +950,13 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     Ok(())
 }
 
-/// The Instance whose ended create, deploy or replica refresh may have changed whether copies of its Project's default
-/// are admitted.
+/// The Instance whose ended create or deploy may have changed whether copies of its Project's default are admitted.
 /// A failed one counts too: copy admission decides whether the failure keeps copies waiting.
 fn admission_instance(op: &Operation) -> Option<i64> {
     use crate::operations::kinds::instances::{CREATE, DEPLOY};
-    match op.kind.as_str() {
-        CREATE | DEPLOY => op.input["instance_id"].as_i64(),
-        // A replica refresh (or disable) of the default ended: a copy waiting for that destination rechecks.
-        orbit_proto::action::INSTANCE_REPLICA => op.input["source_instance_id"].as_i64(),
-        _ => None,
-    }
+    matches!(op.kind.as_str(), CREATE | DEPLOY)
+        .then(|| op.input["instance_id"].as_i64())
+        .flatten()
 }
 
 /// One step a running Operation finished: its result and when it was done.

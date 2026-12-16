@@ -6,13 +6,13 @@ import unittest
 from pathlib import Path
 
 import gate
-from gate import RELEASE_JOBS, VERDICT_JOB, verdict
+from gate import APPLE_SIGNING_JOBS, RELEASE_JOBS, VERDICT_JOB, verdict
 from surfaces import CHECK_JOBS
 
 HERE = Path(__file__).resolve().parent
 
 
-def needs(selected, *, releases=(), **overrides):
+def needs(selected, *, releases=(), apple_signing=(), **overrides):
     """Results as GitHub reports them when the workflow follows the plan."""
     out = {"plan": {"result": "success", "outputs": {}}}
     for job in CHECK_JOBS:
@@ -20,6 +20,8 @@ def needs(selected, *, releases=(), **overrides):
     out[VERDICT_JOB] = {"result": "success", "outputs": {}}
     for job in RELEASE_JOBS:
         out[job] = {"result": "success" if job in releases else "skipped", "outputs": {}}
+    for job in APPLE_SIGNING_JOBS:
+        out[job] = {"result": "success" if job in apple_signing else "skipped", "outputs": {}}
     for job, result in overrides.items():
         job = job.replace("_", "-")
         if result is None:
@@ -29,16 +31,20 @@ def needs(selected, *, releases=(), **overrides):
     return out
 
 
-def check(results, selected, *, proved=False, event="pull_request", gateway=False, agent=False, publish=True):
+def check(results, selected, *, proved=False, event="pull_request", gateway=False, agent=False, publish=True,
+          ref="refs/heads/main", repo="hardimpactdev/orbit",
+          station=False, technician=False, commander=False):
     """The release mechanics after a reviewed opt-in, unless `publish` says otherwise."""
-    return verdict(results, selected, proved=proved, event=event,
-                   gateway_changed=gateway, agent_changed=agent, publish=publish)
+    return verdict(results, selected, proved=proved, event=event, ref=ref, repo=repo,
+                   gateway_changed=gateway, agent_changed=agent, publish=publish,
+                   apple_sign_station=station, apple_sign_technician=technician,
+                   apple_sign_commander=commander)
 
 
 def checks_only(results, selected, *, proved=False, event="pull_request"):
-    """What Checks verdict sees: no release job and no verdict job in its needs."""
+    """What Checks verdict sees: no release job, no Apple signing job and no verdict job in its needs."""
     results = {job: entry for job, entry in results.items()
-               if job not in RELEASE_JOBS and job != VERDICT_JOB}
+               if job not in RELEASE_JOBS and job not in APPLE_SIGNING_JOBS and job != VERDICT_JOB}
     return verdict(results, selected, proved=proved, event=event, checks_only=True)
 
 
@@ -194,9 +200,9 @@ class GateTests(unittest.TestCase):
         run = subprocess.run([sys.executable, str(HERE / "gate.py")], env=missing, capture_output=True, text=True)
         self.assertEqual(run.returncode, 1)
         self.assertIn("publish switch is not true or false", run.stdout)
-        # --checks reads the same input without release jobs.
+        # --checks reads the same input without release or Apple signing jobs.
         checks = {job: entry for job, entry in needs(selected, conn_checks="cancelled").items()
-                  if job not in RELEASE_JOBS and job != VERDICT_JOB}
+                  if job not in RELEASE_JOBS and job not in APPLE_SIGNING_JOBS and job != VERDICT_JOB}
         env["NEEDS"] = json.dumps(checks)
         run = subprocess.run([sys.executable, str(HERE / "gate.py"), "--checks"], env=env,
                              capture_output=True, text=True)
@@ -207,6 +213,137 @@ class GateTests(unittest.TestCase):
         env["NEEDS"] = "not json"
         self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
                                         capture_output=True).returncode, 1)
+
+    def test_apple_signing_inputs_runs_only_on_canonical_main_push_for_affected_targets(self):
+        selected = ["conn-server-checks", "conn-server-ci"]
+        # Station affected on canonical main push -> apple-signing-inputs required.
+        ok = needs(selected, apple_signing=APPLE_SIGNING_JOBS)
+        self.assertEqual(check(ok, selected, event="push", station=True), [])
+        for bad in ("skipped", "failure", "cancelled", None):
+            with self.subTest(bad=bad):
+                self.assertTrue(check(needs(selected, apple_signing_inputs=bad), selected, event="push", station=True))
+        # Technician affected requires agent_changed and publish=True.
+        tech_ok = needs(["rust"], releases=RELEASE_JOBS, apple_signing=APPLE_SIGNING_JOBS)
+        self.assertEqual(check(tech_ok, ["rust"], event="push", agent=True, technician=True, publish=True), [])
+        self.assertEqual(check(needs(["rust"]), ["rust"], event="push", agent=True, technician=True, publish=False), [])
+        self.assertTrue(check(needs(["rust"], apple_signing=APPLE_SIGNING_JOBS), ["rust"],
+                              event="push", agent=True, technician=True, publish=False))
+        # Commander affected on canonical main push -> apple-signing-inputs required.
+        self.assertEqual(check(needs(["conn-gpui"], apple_signing=APPLE_SIGNING_JOBS), ["conn-gpui"],
+                               event="push", commander=True), [])
+        # PR, merge_group, workflow_dispatch, non-main branch, tag, or fork repo -> must be skipped.
+        for event, ref, repo in (
+            ("pull_request", "refs/pull/1/merge", "hardimpactdev/orbit"),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1", "hardimpactdev/orbit"),
+            ("workflow_dispatch", "refs/heads/main", "hardimpactdev/orbit"),
+            ("push", "refs/heads/feature", "hardimpactdev/orbit"),
+            ("push", "refs/tags/conn-server-v0.7.7", "hardimpactdev/orbit"),
+            ("push", "refs/heads/main", "fork/orbit"),
+        ):
+            with self.subTest(event=event, ref=ref, repo=repo):
+                self.assertEqual(check(needs(selected), selected, event=event, ref=ref, repo=repo, station=True), [])
+                self.assertTrue(check(ok, selected, event=event, ref=ref, repo=repo, station=True))
+
+    def test_partial_rerun_fails_closed_with_actionable_message_and_full_rerun_passes(self):
+        import tempfile
+
+        selected = ["rust"]
+        ok_station = needs(selected, apple_signing=APPLE_SIGNING_JOBS)
+        # Full rerun on attempt 2 where plan, verdict, and station all ran in attempt 2 passes.
+        self.assertEqual(
+            verdict(
+                ok_station, selected, proved=False, event="push", publish=True,
+                apple_sign_station=True,
+                run_attempt="2", plan_attempt="2", verdict_attempt="2", station_attempt="2",
+            ),
+            [],
+        )
+        # Unrelated partial rerun (any upstream stayed on attempt 1 while Required checks is attempt 2) fails closed.
+        for field_name in ("plan_attempt", "verdict_attempt", "station_attempt"):
+            with self.subTest(partial_station=field_name):
+                kwargs = dict(run_attempt="2", plan_attempt="2", verdict_attempt="2", station_attempt="2")
+                kwargs[field_name] = "1"
+                problems = verdict(
+                    ok_station, selected, proved=False, event="push", publish=True,
+                    apple_sign_station=True, **kwargs,
+                )
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("partial workflow rerun", problems[0])
+                self.assertIn("Re-run all jobs", problems[0])
+
+        # Technician + Commander partial rerun checks.
+        ok_tech = needs(selected, releases=RELEASE_JOBS, apple_signing=APPLE_SIGNING_JOBS)
+        self.assertEqual(
+            verdict(
+                ok_tech, selected, proved=False, event="push", agent_changed=True, publish=True,
+                apple_sign_technician=True, apple_sign_commander=True,
+                run_attempt="2", plan_attempt="2", verdict_attempt="2",
+                technician_attempt="2", commander_attempt="2",
+            ),
+            [],
+        )
+        problems = verdict(
+            ok_tech, selected, proved=False, event="push", agent_changed=True, publish=True,
+            apple_sign_technician=True, apple_sign_commander=True,
+            run_attempt="2", plan_attempt="2", verdict_attempt="2",
+            technician_attempt="1", commander_attempt="2",
+        )
+        self.assertTrue(any("technician" in p and "Re-run all jobs" in p for p in problems), problems)
+
+        # Polar delivery unrelated partial rerun fails closed too.
+        ok_polar = needs(selected)
+        self.assertEqual(
+            verdict(
+                ok_polar, selected, proved=False, event="push", publish=True,
+                apple_deliver_polar=True, run_attempt="2", plan_attempt="2", verdict_attempt="2",
+            ),
+            [],
+        )
+        polar_problems = verdict(
+            ok_polar, selected, proved=False, event="push", publish=True,
+            apple_deliver_polar=True, run_attempt="2", plan_attempt="1", verdict_attempt="1",
+        )
+        self.assertEqual(len(polar_problems), 2, polar_problems)
+        self.assertTrue(all("Re-run all jobs" in p for p in polar_problems))
+
+        # Pinned Chromium runtime partial rerun fails closed; full rerun passes.
+        self.assertEqual(
+            verdict(
+                ok_polar, selected, proved=False, event="push", publish=True,
+                apple_deliver_chromium=True, run_attempt="2", plan_attempt="2", verdict_attempt="2",
+            ),
+            [],
+        )
+        chromium_problems = verdict(
+            ok_polar, selected, proved=False, event="push", publish=True,
+            apple_deliver_chromium=True, run_attempt="2", plan_attempt="1", verdict_attempt="2",
+        )
+        self.assertEqual(len(chromium_problems), 1, chromium_problems)
+        self.assertIn("Re-run all jobs", chromium_problems[0])
+
+        # CLI writes ::error:: and GITHUB_STEP_SUMMARY on partial rerun.
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            env = {
+                **os.environ,
+                "NEEDS": json.dumps(ok_station),
+                "SELECTED": json.dumps(selected),
+                "EVENT": "push",
+                "REF": "refs/heads/main",
+                "REPO": "hardimpactdev/orbit",
+                "PUBLISH": "true",
+                "APPLE_SIGN_STATION": "true",
+                "RUN_ATTEMPT": "2",
+                "PLAN_ATTEMPT": "1",
+                "VERDICT_ATTEMPT": "1",
+                "APPLE_SIGNING_STATION_ATTEMPT": "1",
+                "GITHUB_STEP_SUMMARY": str(summary),
+            }
+            proc = subprocess.run([sys.executable, str(HERE / "gate.py")], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("::error::", proc.stdout)
+            self.assertIn("Re-run all jobs", proc.stdout)
+            self.assertIn("Partial Workflow Rerun Refused", summary.read_text())
 
 
 if __name__ == "__main__":

@@ -250,6 +250,41 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 fdb::set_status(id, fdb::status::FAILED, Some(CODE), now).await?;
             }
         }
+        kinds::CI_SCALESET_PROOF => {
+            if let Some(record) = db::scaleset::get(op.id).await?
+                && record.phase != db::scaleset::Phase::Cleaned
+            {
+                db::scaleset::mark_quarantined(
+                    op.id,
+                    record.hub_cleanup_verified,
+                    record.technician_cleanup_verified,
+                    "Scale Set proof interrupted without verified cleanup (database restore or unresumable restart)",
+                    now,
+                )
+                .await?;
+            }
+        }
+        kinds::CI_SCALESET_MACOS_NATIVE => {
+            if let Some(record) = db::scaleset_macos::get_assignment(op.id).await?
+                && record.phase != db::scaleset_macos::AssignmentPhase::Cleaned
+            {
+                let reason = "native macOS Scale Set assignment interrupted without verified cleanup (database restore or unresumable restart)";
+                db::scaleset_macos::mark_assignment_quarantined(
+                    op.id,
+                    record.hub_cleanup_verified,
+                    record.technician_cleanup_verified,
+                    reason,
+                    now,
+                )
+                .await?;
+                if let Some(set_id) = record.set_record_id
+                    && let Some(set_rec) = db::scaleset_macos::get_set(set_id).await?
+                    && set_rec.phase != db::scaleset_macos::SetPhase::Cleaned
+                {
+                    db::scaleset_macos::mark_set_quarantined(set_id, reason, now).await?;
+                }
+            }
+        }
         _ => {}
     }
     Ok(())

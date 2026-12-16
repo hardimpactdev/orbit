@@ -360,3 +360,139 @@ async fn reports_connection_failures() {
     );
     assert_eq!(response.url, format!("http://{address}/"), "URL");
 }
+
+/// A server that answers every request with `answer(path)` and counts what it received.
+async fn counting_server(
+    answer: impl Fn(&str) -> (String, Vec<(String, String)>) + Send + Sync + 'static,
+) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let address = listener.local_addr().expect("address");
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let answer = Arc::new(answer);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            let answer = Arc::clone(&answer);
+            tokio::spawn(async move {
+                let Some(request) = read_request(&mut stream).await else {
+                    return;
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let (status, headers) = answer(&request.path);
+                let headers: Vec<(&str, &str)> = headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                respond(&mut stream, &status, &headers, b"moved").await;
+            });
+        }
+    });
+    (address, count)
+}
+
+fn hits(count: &std::sync::atomic::AtomicUsize) -> usize {
+    count.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Every redirect status, to the same host, another host, another port and another scheme, and
+/// through several hops: the answer is the first 3xx, and the target is never asked.
+#[tokio::test]
+async fn the_guarded_client_returns_every_redirect_without_following_it() {
+    let allow_all: AddressGuard = std::sync::Arc::new(|_: &str, _: &[IpAddr]| Ok(()));
+    let guarded = ApiClient::without_redirects_guarded(allow_all).expect("client");
+    let (target, target_hits) = counting_server(|_| ("200 OK".to_owned(), Vec::new())).await;
+    let target_port = target.port();
+    let locations = [
+        ("same host", "/elsewhere".to_owned()),
+        (
+            "other host",
+            format!("http://localhost:{target_port}/landing"),
+        ),
+        (
+            "other port",
+            format!("http://127.0.0.1:{target_port}/landing"),
+        ),
+        (
+            "other scheme",
+            format!("https://127.0.0.1:{target_port}/landing"),
+        ),
+    ];
+    for code in [301_u16, 302, 303, 307, 308] {
+        for (case, location) in &locations {
+            let location = location.clone();
+            let (start, start_hits) = counting_server(move |path| {
+                let reason = match code {
+                    301 => "Moved Permanently",
+                    302 => "Found",
+                    303 => "See Other",
+                    307 => "Temporary Redirect",
+                    _ => "Permanent Redirect",
+                };
+                // `/hop` sends one more hop before the real location.
+                let next = if path == "/hop" {
+                    "/start".to_owned()
+                } else {
+                    location.clone()
+                };
+                (
+                    format!("{code} {reason}"),
+                    vec![("location".to_owned(), next)],
+                )
+            })
+            .await;
+            for path in ["/start", "/hop"] {
+                let url = format!("http://{start}{path}");
+                for (client, response) in [
+                    ("guarded", guarded.send(&request("POST", url.clone())).await),
+                    (
+                        "shared",
+                        send_without_redirects(&request("POST", url.clone())).await,
+                    ),
+                ] {
+                    assert_eq!(response.error, None, "{client} {code} {case} {path}");
+                    assert_eq!(response.status, code, "{client} {code} {case} {path}");
+                    assert_eq!(response.url, url, "{client} {code} {case}: URL unchanged");
+                    assert!(
+                        response.header("location").is_some(),
+                        "{client} {code} {case}: location kept"
+                    );
+                }
+            }
+            assert_eq!(
+                hits(&start_hits),
+                4,
+                "{code} {case}: one request per send, no hop"
+            );
+        }
+    }
+    assert_eq!(hits(&target_hits), 0, "no redirect target was ever asked");
+}
+
+/// The guard sees the resolved addresses before any connection: a refused name reaches nothing.
+#[tokio::test]
+async fn the_guard_refuses_a_name_before_it_connects() {
+    let (address, server_hits) = counting_server(|_| ("200 OK".to_owned(), Vec::new())).await;
+    let refuse_loopback: AddressGuard = std::sync::Arc::new(|name: &str, ips: &[IpAddr]| {
+        if ips.iter().any(IpAddr::is_loopback) {
+            Err(format!("{name} is not allowed here"))
+        } else {
+            Ok(())
+        }
+    });
+    let client = ApiClient::without_redirects_guarded(refuse_loopback).expect("client");
+    let url = format!("http://localhost:{}/echo", address.port());
+    let response = client.send(&request("GET", url.clone())).await;
+    let error = response.error.expect("refused");
+    assert!(error.contains("localhost is not allowed here"), "{error}");
+    assert_eq!((response.status, response.url.as_str()), (0, url.as_str()));
+    assert_eq!(hits(&server_hits), 0, "nothing was sent");
+
+    let allow: AddressGuard = std::sync::Arc::new(|_: &str, _: &[IpAddr]| Ok(()));
+    let client = ApiClient::without_redirects_guarded(allow).expect("client");
+    let response = client.send(&request("GET", url)).await;
+    assert_eq!((response.error, response.status), (None, 200));
+    assert_eq!(hits(&server_hits), 1, "an allowed name is reached");
+}

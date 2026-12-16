@@ -9,12 +9,11 @@ use std::{
 use chrono::Utc;
 use orbit_ext_ai_router::TaskPolicy;
 use orbit_extension::{
-    AgentHomeFile, Host, HostLock, HostResult, LinuxPlacement, OperationFacts, OperationOutput,
-    OperationStatus, Refusal, RestrictedClone,
+    AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, OperationFacts,
+    OperationOutput, OperationStatus, Refusal, RestrictedClone,
 };
 use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::{
     SLUG, check,
@@ -28,15 +27,10 @@ const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
 const PROVISION: &str = "tasks.provision";
 const TURN: &str = "tasks.turn";
 const FINISH: &str = "tasks.finish";
-/// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up, or the
-/// recorded destination's replica refreshes.
+/// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up.
 const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
-/// Core clone admission's refusal when the Project's default is no longer the copy's recorded source.
-const DEFAULT_CHANGED: &str = "instance.default_changed";
-/// The longest node name: a node's name is its agent's NATS subject token.
-const NODE_MAX: usize = 63;
 
-/// A requested start's optional task model policy and Linux destination, as its validated request body.
+/// A requested start's optional task model policy, as its validated request body.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Start {
@@ -44,32 +38,18 @@ pub(crate) struct Start {
     allowed_models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_requests: Option<u64>,
-    /// The typed Linux node of an interactive web task's copy. It is recorded on the reservation, never stored with
-    /// a waiting start's policy.
-    #[serde(skip)]
-    destination: Option<String>,
 }
 
 impl Start {
     pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
-        let mut start = if body.is_empty() {
+        let start = if body.is_empty() {
             Self::default()
         } else {
-            let mut fields: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_slice(body).map_err(|_| shape())?;
-            let destination = fields.remove("destination");
-            let mut start: Self =
-                serde_json::from_value(serde_json::Value::Object(fields)).map_err(|_| shape())?;
-            start.destination = destination
-                .map(|d| destination_node(&d))
-                .transpose()?
-                .flatten();
-            start
+            serde_json::from_slice(body).map_err(|_| {
+                crate::validation("Send an optional list of allowed_models and max_requests.")
+            })?
         };
         start.policy()?;
-        if start.destination.as_deref() == Some("") {
-            start.destination = None;
-        }
         Ok(start)
     }
 
@@ -112,42 +92,6 @@ fn default_models() -> Vec<String> {
         .collect()
 }
 
-fn shape() -> Refusal {
-    crate::validation(
-        "Send an optional list of allowed_models, max_requests, and destination {\"node\": \"<Linux node>\"}.",
-    )
-}
-
-fn destination_refusal(message: impl Into<String>) -> Refusal {
-    Refusal::new(422, "validation.failed", message).with_details(json!({"field": "destination"}))
-}
-
-/// Reads `destination`: null, or exactly `{ "node": "<node>" }` naming a node (1 to 63 ASCII letters, digits, `-` or
-/// `_`), never a path, address or Cluster.
-fn destination_node(value: &serde_json::Value) -> HostResult<Option<String>> {
-    if value.is_null() {
-        return Ok(None);
-    }
-    let node = value
-        .as_object()
-        .filter(|map| map.len() == 1)
-        .and_then(|map| map.get("node"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            destination_refusal("destination: must be {\"node\": \"<Linux node>\"} or null")
-        })?;
-    if !(1..=NODE_MAX).contains(&node.len())
-        || !node
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(destination_refusal(format!(
-            "destination.node: must name a node of 1 to {NODE_MAX} ASCII letters, digits, `-` or `_`"
-        )));
-    }
-    Ok(Some(node.to_owned()))
-}
-
 async fn group(id: i64) -> HostResult<Row> {
     let task = tasks::find(id).await?;
     if task.parent_id.is_some() {
@@ -179,6 +123,23 @@ enum Trigger {
     Requested,
     /// The Project's default finished refreshing, or the Gateway started, while the start waited.
     Resumed,
+    /// The single Linux FIFO capacity drain worker (`queue::drain_linux`).
+    LinuxDrain,
+}
+
+/// Whether a Linux capacity refusal should re-wake the FIFO drain worker after committing its wait.
+///
+/// No-spin invariant:
+/// - Non-drain callers (`Requested` and `Resumed` from seed/reconcile) were not yet in
+///   `linux_queued_starts()` before `wait_linux_capacity` committed. If a post-commit capacity
+///   wakeup ran between reading `before` and commit (`after != before`), its drain missed this
+///   row, so re-waking once guarantees a drain pass observes the committed wait.
+/// - `LinuxDrain` already runs inside the single `run_linux` worker with this row durable in
+///   `linux_queued_starts()`: any concurrent capacity wakeup stores a `Notify` permit that runs
+///   a follow-up drain pass automatically, and when no capacity changed it must never re-wake
+///   itself.
+fn should_rewake_linux_capacity(trigger: Trigger, before: Option<u64>, after: u64) -> bool {
+    trigger != Trigger::LinuxDrain && before.is_some_and(|epoch| epoch != after)
 }
 
 /// What a provisioning attempt reached.
@@ -210,7 +171,7 @@ struct WaitingView {
 pub(crate) enum Target {
     Mac(runner::Runner),
     Linux {
-        /// An interactive web task: a recorded placement and a private preview.
+        /// An interactive web task: its copy serves a private preview.
         interactive: bool,
     },
 }
@@ -244,16 +205,9 @@ pub(crate) async fn serves_web(host: &dyn Host, project: i64) -> HostResult<bool
         .is_some_and(|project| project.serves_web))
 }
 
-/// The task's target. A recorded Linux placement keeps the task on Linux, so a retry never switches.
-pub(crate) async fn target(
-    host: &dyn Host,
-    task: &Row,
-    binding: Option<&store::TaskInstance>,
-) -> HostResult<Target> {
+/// The task's target before it has an Instance.
+pub(crate) async fn target(host: &dyn Host, task: &Row) -> HostResult<Target> {
     let interactive = task.mode.is_interactive();
-    if binding.is_some_and(|binding| binding.placement.is_some()) {
-        return Ok(Target::Linux { interactive });
-    }
     if let Some(runner) = runner::effective(task).await? {
         return Ok(Target::Mac(runner));
     }
@@ -263,43 +217,6 @@ pub(crate) async fn target(
     Ok(Target::Linux { interactive })
 }
 
-/// A `destination` belongs only to an interactive web task, and never switches the node an earlier start recorded.
-fn check_destination(
-    target: &Target,
-    binding: Option<&store::TaskInstance>,
-    destination: Option<&str>,
-) -> HostResult<()> {
-    let Some(node) = destination else {
-        return Ok(());
-    };
-    if !target.interactive_web() {
-        return Err(destination_refusal(
-            "destination: only an interactive task without a macOS runner takes a Linux destination",
-        ));
-    }
-    if let Some(recorded) = binding.and_then(|binding| binding.placement.as_ref())
-        && recorded.node != node
-    {
-        return Err(Refusal::conflict(
-            "tasks.destination_conflict",
-            format!(
-                "An earlier start placed this task's copy on node {}; a retry never switches nodes.",
-                recorded.node
-            ),
-        )
-        .with_details(json!({"node": recorded.node})));
-    }
-    Ok(())
-}
-
-fn destination_stale(recorded: i64, now: Option<i64>) -> Refusal {
-    Refusal::conflict(
-        "tasks.destination_stale",
-        "The Project's default is no longer the Instance this task's copy was placed against. Cancel the task and start a new one.",
-    )
-    .with_details(json!({"source_instance_id": recorded, "instance_id": now}))
-}
-
 pub(crate) async fn start(
     host: Arc<dyn Host>,
     id: i64,
@@ -307,23 +224,20 @@ pub(crate) async fn start(
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
-    let binding = store::task_instance(id).await?;
-    let instance = binding.as_ref().and_then(|i| i.instance_id);
+    let instance = store::task_instance(id).await?.and_then(|i| i.instance_id);
     check_start(&task, instance)?;
-    let target = target(&*host, &task, binding.as_ref()).await?;
-    check_destination(&target, binding.as_ref(), start.destination.as_deref())?;
     // A task that already has its Instance no longer needs its runner node to take a new one.
     if instance.is_none()
-        && let Some(runner) = target.runner()
+        && let Target::Mac(runner) = target(&*host, &task).await?
     {
-        runner::admit(&*host, runner, task.project_id).await?;
+        runner::admit(&*host, &runner, task.project_id).await?;
     }
     let worker = Arc::clone(&host);
     host.start_operation_with_output(
         PROVISION,
         lock,
         Box::pin(async move {
-            OperationOutput::new(attempt(&worker, id, Some(start), Trigger::Requested).await?)
+            OperationOutput::new(attempt(&worker, id, Some(start), Trigger::Requested, None).await?)
         }),
     )
     .await
@@ -477,18 +391,24 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
-    start_resumed(&host, lock, id).await
+    start_resumed(&host, lock, id, Trigger::Resumed, None).await
 }
 
 /// Starts the provisioning attempt of a resumed or queued start, holding the task's lock until it ends. It is the same
 /// Operation as a requested start, so a resumed one records its `waiting` or started result too.
-async fn start_resumed(host: &Arc<dyn Host>, lock: HostLock, id: i64) -> HostResult<()> {
+async fn start_resumed(
+    host: &Arc<dyn Host>,
+    lock: HostLock,
+    id: i64,
+    trigger: Trigger,
+    admitted: Option<tokio::sync::oneshot::Sender<()>>,
+) -> HostResult<()> {
     let worker = Arc::clone(host);
     host.start_operation_with_output(
         PROVISION,
         lock,
         Box::pin(async move {
-            OperationOutput::new(attempt(&worker, id, None, Trigger::Resumed).await?)
+            OperationOutput::new(attempt(&worker, id, None, trigger, admitted).await?)
         }),
     )
     .await?;
@@ -515,19 +435,69 @@ pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()
         }
         return Ok(());
     }
-    start_resumed(host, lock, id).await
+    start_resumed(host, lock, id, Trigger::Resumed, None).await
 }
 
-/// One provisioning attempt. A refusal because the default is not ready records the wait; any other failure ends it
-/// and is not retried.
+/// Starts one waiting Linux task from the FIFO capacity queue ([`queue`]). Awaits only the core
+/// admission decision (never the container build) so the FIFO worker preserves strict admission
+/// order without head-of-line blocking later tasks.
+pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
+    let lock = host.lock(SLUG, &id.to_string()).await?;
+    let binding = store::task_instance(id).await?;
+    let todo = match store::get(id).await? {
+        Some(task) => tasks::status_of(&task)? == TaskStatus::Todo,
+        None => false,
+    };
+    let waiting = todo
+        && binding.as_ref().is_some_and(|binding| {
+            binding.requested
+                && binding.instance_id.is_none()
+                && binding.host.is_none()
+                && binding
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|wait| wait.code == INSTANCE_TASK_CAPACITY_REACHED)
+        });
+    if !waiting {
+        return Ok(());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    start_resumed(host, lock, id, Trigger::LinuxDrain, Some(tx)).await?;
+    let _ = rx.await;
+    Ok(())
+}
+
+/// Releases the Linux FIFO drain handoff once core admission has either admitted the clone or
+/// committed the task's updated waiting/failed state.
+struct AdmissionSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl AdmissionSignal {
+    fn signal(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for AdmissionSignal {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+/// One provisioning attempt. A refusal because the default is not ready or Linux capacity is full
+/// records the wait; any other failure ends it and is not retried.
 async fn attempt(
     host: &Arc<dyn Host>,
     id: i64,
     start: Option<Start>,
     trigger: Trigger,
+    admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
-    match provision(host, id, start).await {
+    let mut admitted = AdmissionSignal(admitted);
+    match provision(host, id, start, trigger, &mut admitted).await {
         Ok(Provisioned::Instance(instance)) => {
+            admitted.signal();
             if let Err(error) = workflow::start(host, id).await {
                 // The copy is ready; the implementer's first turn is what failed.
                 turn_failed(id, trigger, &error).await?;
@@ -545,12 +515,16 @@ async fn attempt(
                 preview_url,
             })
         }
-        Ok(Provisioned::Waiting(waiting)) => Ok(Outcome::Waiting {
-            task_id: id,
-            waiting,
-        }),
+        Ok(Provisioned::Waiting(waiting)) => {
+            admitted.signal();
+            Ok(Outcome::Waiting {
+                task_id: id,
+                waiting,
+            })
+        }
         Err(error) => {
             end_wait(id, trigger, &error).await?;
+            admitted.signal();
             Err(error)
         }
     }
@@ -559,7 +533,7 @@ async fn attempt(
 /// A resumed start whose copy is ready but whose first implementer turn could not be handed off: the task needs
 /// attention for the turn, not the start. A requested start reports it to its caller, who retries with `task:start`.
 async fn turn_failed(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
-    if trigger != Trigger::Resumed {
+    if trigger == Trigger::Requested {
         return Ok(());
     }
     tasks::transaction(async {
@@ -583,7 +557,7 @@ async fn turn_failed(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<(
 async fn end_wait(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
     tasks::transaction(async {
         let mut changed = store::end_request(id).await?;
-        if trigger == Trigger::Resumed {
+        if trigger != Trigger::Requested {
             changed |= store::flag(
                 id,
                 AttentionReason::StartFailed,
@@ -605,28 +579,30 @@ enum Provisioned {
     Waiting(WaitingView),
 }
 
-async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostResult<Provisioned> {
+async fn provision(
+    host: &Arc<dyn Host>,
+    id: i64,
+    start: Option<Start>,
+    trigger: Trigger,
+    admitted: &mut AdmissionSignal,
+) -> HostResult<Provisioned> {
     let requested = start.is_some();
-    let destination = start.as_ref().and_then(|start| start.destination.clone());
     let (project, binding, target) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id))?;
         // A task that already has its Instance keeps it, whatever its runner configuration says now.
         let target = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
-            target(&**host, &task, binding.as_ref()).await?
+            target(&**host, &task).await?
         } else {
             match runner::effective(&task).await? {
-                Some(runner) if binding.as_ref().is_none_or(|b| b.placement.is_none()) => {
-                    Target::Mac(runner)
-                }
-                _ => Target::Linux {
+                Some(runner) => Target::Mac(runner),
+                None => Target::Linux {
                     interactive: task.mode.is_interactive(),
                 },
             }
         };
-        check_destination(&target, binding.as_ref(), destination.as_deref())?;
-        let mut binding = if let Some(binding) = binding {
+        let binding = if let Some(binding) = binding {
             binding
         } else {
             let name = format!("task-{id}-{}", uuid::Uuid::new_v4().simple());
@@ -639,13 +615,8 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
                 start_policy: None,
                 host: None,
                 slot_held: false,
-                placement: None,
             }
         };
-        if binding.instance_id.is_none() && target.interactive_web() {
-            binding.placement =
-                Some(place(&**host, id, task.project_id, &binding, destination).await?);
-        }
         if requested && binding.instance_id.is_none() {
             store::request_start(id, Utc::now()).await?;
         }
@@ -683,21 +654,70 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
     {
         return Ok(Provisioned::Waiting(waiting));
     }
+    // Preserve strict FIFO order when other Linux task starts are already queued: enqueue behind
+    // existing waiters and wake the single drain worker immediately. The drain pass tries older
+    // waiters first and, if they belong to full Projects, admits this start in the same pass
+    // without cross-project head-of-line blocking.
+    if runner.is_none()
+        && trigger == Trigger::Requested
+        && store::has_other_linux_queued_starts(id).await?
+    {
+        let stored = start.stored_text();
+        let message = binding
+            .waiting
+            .as_ref()
+            .filter(|wait| wait.code == INSTANCE_TASK_CAPACITY_REACHED)
+            .map_or_else(
+                || {
+                    "Linux task starts are already waiting for capacity; this start queued in FIFO order."
+                        .to_owned()
+                },
+                |wait| wait.message.clone(),
+            );
+        tasks::transaction(async {
+            store::wait_linux_capacity(
+                id,
+                INSTANCE_TASK_CAPACITY_REACHED,
+                &message,
+                stored.as_deref(),
+                Utc::now(),
+            )
+            .await?;
+            tasks::publish(tasks::UPDATED, id).await
+        })
+        .await?;
+        queue::wake_linux(host).await;
+        return Ok(Provisioned::Waiting(WaitingView {
+            code: INSTANCE_TASK_CAPACITY_REACHED,
+            message,
+        }));
+    }
+    let linux_epoch = if runner.is_none() {
+        Some(queue::linux_epoch().await)
+    } else {
+        None
+    };
     let cloned = host
         .instance_clone(RestrictedClone {
             project,
             name: name.clone(),
             files: receipt_files(),
             runner: runner.as_ref().map(runner::Runner::target),
-            placement: binding.placement.as_ref().map(|placement| LinuxPlacement {
-                node: placement.node.clone(),
-                source: placement.source,
-            }),
             preview: target.interactive_web(),
         })
         .await;
     let (instance, operation) = match cloned {
-        Ok(cloned) => cloned,
+        Ok(cloned) => {
+            tasks::transaction(async {
+                if store::clear_wait(id).await? {
+                    tasks::publish(tasks::UPDATED, id).await?;
+                }
+                Ok(())
+            })
+            .await?;
+            admitted.signal();
+            cloned
+        }
         Err(refusal) if refusal.code == SEED_IN_FLIGHT => {
             let stored = start.stored_text();
             tasks::transaction(async {
@@ -717,16 +737,27 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
                 message: refusal.message,
             }));
         }
-        Err(refusal) if refusal.code == DEFAULT_CHANGED => {
-            let recorded = binding
-                .placement
-                .as_ref()
-                .map_or(0, |placement| placement.source);
-            let now = refusal
-                .details
-                .as_ref()
-                .and_then(|details| details["instance_id"].as_i64());
-            return Err(destination_stale(recorded, now));
+        Err(refusal) if runner.is_none() && refusal.code == INSTANCE_TASK_CAPACITY_REACHED => {
+            let stored = start.stored_text();
+            tasks::transaction(async {
+                store::wait_linux_capacity(
+                    id,
+                    INSTANCE_TASK_CAPACITY_REACHED,
+                    &refusal.message,
+                    stored.as_deref(),
+                    Utc::now(),
+                )
+                .await?;
+                tasks::publish(tasks::UPDATED, id).await
+            })
+            .await?;
+            if should_rewake_linux_capacity(trigger, linux_epoch, queue::linux_epoch().await) {
+                queue::wake_linux(host).await;
+            }
+            return Ok(Provisioned::Waiting(WaitingView {
+                code: INSTANCE_TASK_CAPACITY_REACHED,
+                message: refusal.message,
+            }));
         }
         Err(refusal) => {
             if let Some(runner) = &runner {
@@ -767,43 +798,8 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
     Ok(Provisioned::Instance(instance))
 }
 
-/// The placement of an interactive web task's copy: the one an earlier start recorded, or, at the first start, the
-/// requested destination (the default's own node when none) and the Project's current default, recorded in the same
-/// transaction as the reservation. A default that is no longer the recorded source ends the start
-/// (`tasks.destination_stale`): the copy never moves to the new default or to another node.
-async fn place(
-    host: &dyn Host,
-    id: i64,
-    project: i64,
-    binding: &store::TaskInstance,
-    destination: Option<String>,
-) -> HostResult<store::Placement> {
-    let default = host.project_default(project).await?;
-    if let Some(recorded) = &binding.placement {
-        if default.as_ref().map(|d| d.id) != Some(recorded.source) {
-            return Err(destination_stale(
-                recorded.source,
-                default.as_ref().map(|d| d.id),
-            ));
-        }
-        return Ok(recorded.clone());
-    }
-    let default = default.ok_or_else(|| {
-        Refusal::conflict(
-            "instance.default_missing",
-            "The Project has no default Instance.",
-        )
-    })?;
-    let placement = store::Placement {
-        node: destination.unwrap_or(default.node),
-        source: default.id,
-    };
-    store::record_placement(id, &placement).await?;
-    Ok(placement)
-}
-
 /// The private preview of an interactive Linux task's copy: only once the copy is active and its own private Route
-/// under the configured suffix is live, bound to this task's Instance and node.
+/// under the configured suffix is live, bound to this task's Instance and the node core placed it on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Preview {
     pub url: String,
@@ -815,7 +811,7 @@ pub(crate) async fn preview(
     task: &Row,
     binding: &store::TaskInstance,
 ) -> HostResult<Option<Preview>> {
-    let (Some(placement), Some(id)) = (&binding.placement, binding.instance_id) else {
+    let Some(id) = binding.instance_id else {
         return Ok(None);
     };
     if !task.mode.is_interactive() || tasks::status_of(task)?.ended() {
@@ -827,7 +823,6 @@ pub(crate) async fn preview(
     let domain = format!("{}.{}", binding.name, host.domain_suffix());
     if facts.project_id != task.project_id
         || facts.name != binding.name
-        || facts.node != placement.node
         || !facts.restricted
         || facts.production
         || facts.status != "active"
@@ -1128,79 +1123,21 @@ fn receipt_files() -> Vec<AgentHomeFile> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Start, Target, check_destination};
-    use crate::store::{Placement, TaskInstance};
+    use super::{Start, Trigger, should_rewake_linux_capacity};
 
     #[test]
-    fn a_destination_is_one_typed_node_never_stored_with_the_policy() {
-        let start =
-            Start::parse(br#"{"max_requests": 3, "destination": {"node": "dev-2"}}"#).unwrap();
-        assert_eq!(start.destination.as_deref(), Some("dev-2"));
-        assert_eq!(
-            start.stored_text().as_deref(),
-            Some(r#"{"max_requests":3}"#)
-        );
-        assert_eq!(
-            Start::parse(br#"{"destination": null}"#)
-                .unwrap()
-                .destination,
-            None
-        );
+    fn a_start_names_no_node_core_places_every_linux_copy() {
         for body in [
-            &br#"{"destination": "dev"}"#[..],
-            br#"{"destination": {"node": "../dev"}}"#,
-            br#"{"destination": {"node": "10.0.0.1"}}"#,
-            br#"{"destination": {"node": "dev", "cluster": 1}}"#,
-            br#"{"destination": {}}"#,
+            &br#"{"destination": {"node": "dev-2"}}"#[..],
+            br#"{"destination": null}"#,
+            br#"{"node": "dev"}"#,
         ] {
-            let refused = Start::parse(body).unwrap_err();
             assert_eq!(
-                refused.code,
-                "validation.failed",
+                Start::parse(body).unwrap_err().code,
+                "validation_failed",
                 "{}",
                 String::from_utf8_lossy(body)
             );
-            assert_eq!(refused.details.unwrap()["field"], "destination");
-        }
-        assert_eq!(
-            Start::parse(br#"{"node": "dev"}"#).unwrap_err().code,
-            "validation_failed"
-        );
-    }
-
-    #[test]
-    fn a_destination_belongs_to_an_interactive_web_task_and_never_switches() {
-        let binding = TaskInstance {
-            name: "task-1-a".into(),
-            instance_id: None,
-            requested: false,
-            waiting: None,
-            start_policy: None,
-            host: None,
-            slot_held: false,
-            placement: Some(Placement {
-                node: "dev".into(),
-                source: 7,
-            }),
-        };
-        let web = Target::Linux { interactive: true };
-        assert!(check_destination(&web, Some(&binding), Some("dev")).is_ok());
-        assert!(check_destination(&web, Some(&binding), None).is_ok());
-        let conflict = check_destination(&web, Some(&binding), Some("other")).unwrap_err();
-        assert_eq!(
-            (conflict.status, conflict.code),
-            (409, "tasks.destination_conflict")
-        );
-        assert_eq!(conflict.details.unwrap()["node"], "dev");
-        for target in [
-            Target::Linux { interactive: false },
-            Target::Mac(crate::runner::Runner {
-                node: "nick".into(),
-                vm_template: "nick-vm".into(),
-            }),
-        ] {
-            let refused = check_destination(&target, None, Some("dev")).unwrap_err();
-            assert_eq!((refused.status, refused.code), (422, "validation.failed"));
         }
     }
 
@@ -1215,5 +1152,31 @@ mod tests {
         let stored = Start::stored(&text).unwrap();
         assert!(stored.requested());
         assert_eq!(stored.max_requests, Some(7));
+    }
+
+    #[test]
+    fn linux_capacity_rewake_guard_covers_requested_and_resumed_without_drain_spin() {
+        // Non-drain callers re-wake only when a capacity wakeup happened during the refusal->commit window.
+        assert!(!should_rewake_linux_capacity(
+            Trigger::Requested,
+            Some(4),
+            4
+        ));
+        assert!(should_rewake_linux_capacity(Trigger::Requested, Some(4), 5));
+        assert!(!should_rewake_linux_capacity(Trigger::Resumed, Some(4), 4));
+        assert!(should_rewake_linux_capacity(Trigger::Resumed, Some(4), 5));
+        assert!(!should_rewake_linux_capacity(Trigger::Resumed, None, 5));
+
+        // The single drain worker never re-wakes itself: any concurrent wakeup already stores a Notify permit.
+        assert!(!should_rewake_linux_capacity(
+            Trigger::LinuxDrain,
+            Some(4),
+            4
+        ));
+        assert!(!should_rewake_linux_capacity(
+            Trigger::LinuxDrain,
+            Some(4),
+            5
+        ));
     }
 }

@@ -23,6 +23,7 @@ BRANCH = "main"
 # its run carried main's own copy of every one, so a change to any of them verifies clean.
 TRUSTED = (
     WORKFLOW,
+    ".github/workflows/apple-signing-inputs.yml",
     ".github/workflows/conn-server-checks.yml",
     ".github/workflows/conn-server-ci.yml",
     ".github/workflows/conn-gpui-checks.yml",
@@ -35,12 +36,15 @@ TRUSTED = (
 )
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
 PROOF_VERSION = "v2"
-# Only Linux publishes a Gateway. The agent also publishes for Apple silicon Macs.
+# Only Linux publishes a Gateway. The agent also builds for Apple silicon Macs, whose pre-signing
+# tarball is validated as a release input and consumed by apple-signing-inputs.yml rather than
+# uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).
 ASSET = re.compile(
     r"(?!orbit-gateway-[0-9a-f]{40}-darwin)"
     r"(?P<binary>orbit-gateway|orbit-agent)-(?P<commit>[0-9a-f]{40})"
     r"-(?P<platform>linux-x86_64|darwin-arm64)(?:\.tar\.gz)?(?:\.sha256)?"
 )
+PUBLIC_PLATFORMS = frozenset({"linux-x86_64"})
 KEEP_BUILDS = 20
 
 
@@ -318,13 +322,21 @@ def publish(directory, sha, packages):
     for file in files:
         if not (match := ASSET.fullmatch(file.name)) or match["commit"] != sha:
             raise ValueError(f"unexpected release asset: {file.name}")
-    for binary in binaries:
+    for binary in sorted(binaries):
         checksum = next(file for file in files if file.name == f"{binary}.sha256")
         subprocess.run(["sha256sum", "--check", "--strict", checksum.name], cwd=checksum.parent, check=True)
 
+    # Only Linux Agent/Gateway binaries and checksums upload publicly to builds-main.
+    # The pre-signing Darwin Agent archive is validated above and consumed by apple-signing-inputs.yml.
+    public_binaries = sorted(
+        binary for binary in binaries if ASSET.fullmatch(binary)["platform"] in PUBLIC_PLATFORMS
+    )
+    if not public_binaries:
+        raise ValueError("the release needs at least one public Linux asset")
+
     release_id = rolling_release(repo, sha)
     existing = {asset["name"]: asset for asset in assets(release_id)}
-    for binary in sorted(binaries):
+    for binary in public_binaries:
         file = next(file for file in files if file.name == binary)
         checksum = next(file for file in files if file.name == f"{binary}.sha256")
         old = existing.get(binary)

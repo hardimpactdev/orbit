@@ -15,8 +15,10 @@ use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -65,12 +67,23 @@ impl OpenedTun {
 }
 
 type TunOpener = dyn Fn() -> io::Result<OpenedTun> + Send + Sync;
+type Resolver = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 
-/// What a tunnel touches on the host: the system commands and the tunnel device.
+/// Resolves an endpoint name with the system resolver. It blocks for as long as DNS does.
+fn system_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    (host, port).to_socket_addrs().map(Iterator::collect)
+}
+
+/// How long a connect waits for its peers' endpoint names. A name that has not resolved by then is left to the
+/// engine, which resolves it again, so a stalled resolver delays a connect by at most this long.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a tunnel touches on the host: the system commands, the tunnel device and the name resolver.
 #[derive(Clone)]
 struct Backend {
     sys: Arc<dyn SysNet>,
     open_tun: Arc<TunOpener>,
+    resolve: Arc<Resolver>,
 }
 
 impl Backend {
@@ -78,6 +91,7 @@ impl Backend {
         Self {
             sys: Arc::new(HostSysNet),
             open_tun: Arc::new(|| Utun::open().map(OpenedTun::Utun)),
+            resolve: Arc::new(system_resolve),
         }
     }
 }
@@ -111,8 +125,17 @@ impl Drop for ActiveTunnel {
     }
 }
 
-type Slot = Arc<Mutex<Option<ActiveTunnel>>>;
-type WeakSlot = Weak<Mutex<Option<ActiveTunnel>>>;
+/// The running tunnel of a store, and the generation of the latest request for it. Every connect, disconnect and
+/// shutdown starts a new generation, so work begun for an older one (a startup restore still resolving its
+/// endpoint) cannot bring a tunnel up over a later decision.
+#[derive(Default)]
+struct Store {
+    tunnel: Mutex<Option<ActiveTunnel>>,
+    generation: AtomicU64,
+}
+
+type Slot = Arc<Store>;
+type WeakSlot = Weak<Store>;
 
 /// One tunnel slot per profile store, so every manager of the same state directory sees the same running tunnel.
 /// The registry holds no tunnel itself: once the last manager of a store drops, its tunnel drops and goes down.
@@ -173,6 +196,30 @@ impl WireGuardManager {
         (wg, sys, ends)
     }
 
+    /// A mock manager whose endpoint names resolve through `resolve`.
+    #[cfg(test)]
+    pub(crate) fn mock_with_resolver_for_test(
+        state_dir: impl AsRef<Path>,
+        resolve: impl Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    ) -> (Self, Arc<sysnet::tests::MockSysNet>, tests::Ends) {
+        let (wg, sys, ends) = Self::mock_for_test(state_dir);
+        let backend = Backend {
+            resolve: Arc::new(resolve),
+            ..wg.backend.clone()
+        };
+        (Self { backend, ..wg }, sys, ends)
+    }
+
+    /// Holds the tunnel slot, as a connect does while it sets a tunnel up, until the returned guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold_slot_for_test(&self) -> impl Drop + '_ {
+        struct Held<'a>(#[allow(dead_code)] MutexGuard<'a, Option<ActiveTunnel>>);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {}
+        }
+        Held(self.lock())
+    }
+
     fn active_file(&self) -> PathBuf {
         self.dir.join("active")
     }
@@ -187,6 +234,7 @@ impl WireGuardManager {
 
     fn lock(&self) -> MutexGuard<'_, Option<ActiveTunnel>> {
         self.active
+            .tunnel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -249,7 +297,8 @@ impl WireGuardManager {
             .filter(|s| !s.is_empty())
     }
 
-    /// The `utunN` interface of the running tunnel, if one runs.
+    /// The `utunN` interface of the running tunnel, if one runs. Waits while a connect sets a tunnel up, so the
+    /// status path never calls it.
     pub fn interface(&self) -> Option<String> {
         self.lock().as_ref().map(|t| t.ifname.clone())
     }
@@ -271,10 +320,33 @@ impl WireGuardManager {
         parse_config(&text).map_err(|e| format!("network {id}: {e}; import it again"))
     }
 
-    /// Brings network `id` up, replacing any running tunnel. Connecting the running network again restarts it.
-    pub fn connect(&self, id: &str) -> Result<(), String> {
+    /// Starts a new request generation and returns it.
+    fn supersede(&self) -> u64 {
+        self.active.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Ends any pending restore or connect: work begun before this call will not bring a tunnel up.
+    pub fn cancel_pending(&self) {
+        self.supersede();
+    }
+
+    /// Brings network `id` up, replacing any running tunnel, and returns its interface. Connecting the running
+    /// network again restarts it. A later connect, disconnect or shutdown wins over this one.
+    pub fn connect(&self, id: &str) -> Result<String, String> {
+        let generation = self.supersede();
+        self.connect_at(id, generation)?
+            .ok_or_else(|| format!("connecting {id} was superseded by a newer network request"))
+    }
+
+    /// Connects network `id` unless a newer request has arrived since `generation`; `Ok(None)` when one has.
+    /// Endpoint names resolve before the tunnel slot is taken, so a slow resolver blocks no other request.
+    fn connect_at(&self, id: &str, generation: u64) -> Result<Option<String>, String> {
         let cfg = self.checked_conf(id)?;
+        let resolved = self.resolve_endpoints(&cfg);
         let mut slot = self.lock();
+        if self.active.generation.load(Ordering::SeqCst) != generation {
+            return Ok(None);
+        }
         let switching = self.active_id().as_deref().is_some_and(|prev| prev != id);
         if let Some(mut old) = slot.take() {
             old.stop();
@@ -282,17 +354,65 @@ impl WireGuardManager {
         if switching {
             let _ = fs::remove_file(self.active_file());
         }
-        let tunnel = self.start(id, &cfg)?;
+        let tunnel = self.start(id, &cfg, &resolved)?;
         if let Err(e) = orbit_atomic_file::publish_file(&self.active_file(), id.as_bytes(), 0o600) {
             drop(tunnel);
             return Err(format!("record active network: {e}"));
         }
         tracing::info!(%id, interface = %tunnel.ifname, "WireGuard tunnel up");
+        let ifname = tunnel.ifname.clone();
         *slot = Some(tunnel);
-        Ok(())
+        Ok(Some(ifname))
     }
 
-    fn start(&self, id: &str, cfg: &WgConfig) -> Result<ActiveTunnel, String> {
+    /// The addresses of each peer's endpoint name, in config order; empty for an address endpoint, a peer
+    /// without one, or a name that did not resolve within [`RESOLVE_TIMEOUT`].
+    fn resolve_endpoints(&self, cfg: &WgConfig) -> Vec<Vec<SocketAddr>> {
+        let deadline = Instant::now() + RESOLVE_TIMEOUT;
+        let pending: Vec<Option<mpsc::Receiver<io::Result<Vec<SocketAddr>>>>> = cfg
+            .peers
+            .iter()
+            .map(|p| {
+                let Some(Endpoint::Host(host, port)) = &p.endpoint else {
+                    return None;
+                };
+                let (tx, rx) = mpsc::channel();
+                let resolve = Arc::clone(&self.backend.resolve);
+                let (host, port) = (host.clone(), *port);
+                std::thread::Builder::new()
+                    .name("orbit-wg-resolve".into())
+                    .spawn(move || {
+                        let _ = tx.send(resolve(&host, port));
+                    })
+                    .ok()
+                    .map(|_| rx)
+            })
+            .collect();
+        pending
+            .into_iter()
+            .map(|rx| {
+                let Some(rx) = rx else { return Vec::new() };
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(Ok(addrs)) => addrs,
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "WireGuard endpoint did not resolve; the engine retries");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!("WireGuard endpoint lookup timed out; the engine retries");
+                        Vec::new()
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn start(
+        &self,
+        id: &str,
+        cfg: &WgConfig,
+        resolved: &[Vec<SocketAddr>],
+    ) -> Result<ActiveTunnel, String> {
         let sys = Arc::clone(&self.backend.sys);
         // Only one Orbit tunnel runs, so any Orbit DNS key now is left from a crash.
         sysnet::remove_stale_dns(sys.as_ref());
@@ -302,13 +422,11 @@ impl WireGuardManager {
         let endpoints: Vec<Option<SocketAddr>> = cfg
             .peers
             .iter()
-            .map(|p| match &p.endpoint {
+            .zip(resolved)
+            .map(|(p, addrs)| match &p.endpoint {
                 Some(Endpoint::Addr(addr)) => Some(*addr),
                 // A name that does not resolve now is resolved again by the engine.
-                Some(Endpoint::Host(host, port)) => (host.as_str(), *port)
-                    .to_socket_addrs()
-                    .ok()
-                    .and_then(|addrs| pick_address(addrs, ipv6)),
+                Some(Endpoint::Host(..)) => pick_address(addrs.iter().copied(), ipv6),
                 None => None,
             })
             .collect();
@@ -337,7 +455,16 @@ impl WireGuardManager {
                 let cancel = cancel.clone();
                 let teardown = Arc::clone(&teardown);
                 let id = id.to_owned();
-                move || run_engine(&id, &cfg, &endpoints, opened, udp, cancel, &teardown)
+                let resolve = Arc::clone(&self.backend.resolve);
+                move || {
+                    let engine = EngineParts {
+                        endpoints,
+                        opened,
+                        udp,
+                        resolve,
+                    };
+                    run_engine(&id, &cfg, engine, cancel, &teardown);
+                }
             });
         let thread = match thread {
             Ok(thread) => thread,
@@ -357,6 +484,7 @@ impl WireGuardManager {
 
     /// Takes the tunnel down and forgets the active network.
     pub fn disconnect(&self) -> Result<(), String> {
+        self.supersede();
         let mut slot = self.lock();
         if let Some(mut running) = slot.take() {
             running.stop();
@@ -370,6 +498,7 @@ impl WireGuardManager {
 
     /// Takes the tunnel down when the daemon stops, and keeps the active network so the next start restores it.
     pub fn shutdown(&self) {
+        self.supersede();
         let mut slot = self.lock();
         if let Some(mut tunnel) = slot.take() {
             tracing::info!(id = %tunnel.id, interface = %tunnel.ifname, "stopping WireGuard tunnel");
@@ -377,11 +506,41 @@ impl WireGuardManager {
         }
     }
 
-    pub fn restore_active(&self) {
-        if let Some(id) = self.active_id()
-            && let Err(err) = self.connect(&id)
-        {
-            tracing::warn!(%id, %err, "could not restore active WireGuard tunnel on boot");
+    /// Captures the network to restore at startup and the current request generation. Call it before the
+    /// daemon takes requests, so any connect, disconnect or shutdown after it wins over the restore.
+    pub fn begin_restore(&self) -> Option<PendingRestore> {
+        let id = self.active_id()?;
+        Some(PendingRestore {
+            generation: self.active.generation.load(Ordering::SeqCst),
+            manager: self.clone(),
+            id,
+        })
+    }
+}
+
+/// A startup restore of the active network. It brings the tunnel up only if no request came after it began; a
+/// failure keeps the network selected for the next start.
+pub struct PendingRestore {
+    manager: WireGuardManager,
+    id: String,
+    generation: u64,
+}
+
+impl PendingRestore {
+    pub fn run(self) {
+        let Self {
+            manager,
+            id,
+            generation,
+        } = self;
+        match manager.connect_at(&id, generation) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                tracing::info!(%id, "startup restore superseded by a newer network request")
+            }
+            Err(err) => {
+                tracing::warn!(%id, %err, "could not restore active WireGuard tunnel on boot");
+            }
         }
     }
 }
@@ -398,26 +557,44 @@ fn bind_udp(port: Option<u16>) -> Result<std::net::UdpSocket, String> {
     Ok(socket)
 }
 
+/// What the engine thread takes over from a connect.
+struct EngineParts {
+    endpoints: Vec<Option<SocketAddr>>,
+    opened: OpenedTun,
+    udp: std::net::UdpSocket,
+    resolve: Arc<Resolver>,
+}
+
 /// The engine thread: its own runtime, so the tunnel runs whatever the caller's context. A fatal device error
-/// tears the host setup down at once.
+/// tears the host setup down at once. The runtime shuts down without waiting for an endpoint lookup still in
+/// flight, so stopping a tunnel never waits on DNS.
 fn run_engine(
     id: &str,
     cfg: &WgConfig,
-    endpoints: &[Option<SocketAddr>],
-    opened: OpenedTun,
-    udp: std::net::UdpSocket,
+    parts: EngineParts,
     cancel: CancellationToken,
     teardown: &Teardown,
 ) {
+    let EngineParts {
+        endpoints,
+        opened,
+        udp,
+        resolve,
+    } = parts;
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .and_then(|rt| {
-            rt.block_on(async {
+            let result = rt.block_on(async {
                 let tun = opened.into_device()?;
                 let udp = tokio::net::UdpSocket::from_std(udp)?;
-                Engine::new(cfg, endpoints, tun, udp).run(cancel).await
-            })
+                Engine::new(cfg, &endpoints, tun, udp)
+                    .resolving_with(resolve)
+                    .run(cancel)
+                    .await
+            });
+            rt.shutdown_background();
+            result
         });
     if let Err(err) = result {
         tracing::error!(%id, %err, "WireGuard tunnel stopped");
@@ -434,4 +611,4 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -33,6 +33,7 @@ sequenceDiagram
       GW-->>C: 200 inventory<br/>managers · node
     else agent error or timeout
       A--xGW: Reply (error) or timeout<br/>request's reply subject
+      %%> On macOS, while `orbit-agent` awaits fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`, the agent refuses `tool.scan` with `tool.agent_migration_pending` (surfaced as `502 tool.scan_failed`).
       GW--xC: 502 tool.scan_failed<br/>agent error or timeout
     end
   end

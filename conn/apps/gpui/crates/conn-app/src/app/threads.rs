@@ -28,6 +28,10 @@ pub(super) type RemoteChildrenQuery = std::pin::Pin<
 /// How long shell changes settle before the kept sets are brought in line.
 const KEPT_DELAY: Duration = Duration::from_millis(300);
 
+/// Turns every live thread keeps on the device before it is opened (Desktop only; iOS keeps
+/// the stream's window).
+pub(crate) const READY_TURNS: usize = 10;
+
 struct Slot {
     engine: Engine,
     /// Tells a reply for a replaced engine from one for this engine.
@@ -55,6 +59,8 @@ pub(super) struct Threads {
     /// Linked environments whose live shell has synchronized since they connected.
     synced: HashSet<String>,
     kept_scheduled: bool,
+    /// When the earliest pending wake for a thread that stopped working is set to fire.
+    kept_due: Option<Instant>,
     /// The current event batch contains a projection or a subagent update.
     pub(super) subagents_changed: bool,
     /// Linked engines being opened off the main thread, by environment, with the generation
@@ -77,12 +83,13 @@ impl Threads {
     /// Keeps the device database under the app's support folder, and deletes the folder the
     /// previous offline layer kept there. Tests and the demo keep none.
     pub(super) fn new(enabled: bool) -> Self {
-        if !enabled || (cfg!(test) && std::env::var_os("CONN_GPUI_CONFIG_DIR").is_none()) {
+        if !enabled {
             return Self::default();
         }
-        let dir = conn_desktop::orbit::OrbitSessionStore::default_path()
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-        if let Some(old) = dir.as_ref().map(|dir| dir.join("offline-v1"))
+        let Some(db) = Self::device_db() else {
+            return Self::default();
+        };
+        if let Some(old) = db.parent().map(|dir| dir.join("offline-v1"))
             && old.exists()
         {
             crate::live::RT.spawn_blocking(move || {
@@ -92,9 +99,20 @@ impl Threads {
             });
         }
         Self {
-            db: dir.map(|dir| dir.join("threads.sqlite3")),
+            db: Some(db),
             ..Self::default()
         }
+    }
+
+    /// Where the device database lives under the app's support folder, whether or not this
+    /// session caches threads: the outbox keeps typed messages there from the first send, even
+    /// when the app started without a server. Tests keep none unless they set a config folder.
+    pub(super) fn device_db() -> Option<PathBuf> {
+        if cfg!(test) && std::env::var_os("CONN_GPUI_CONFIG_DIR").is_none() {
+            return None;
+        }
+        conn_desktop::orbit::OrbitSessionStore::default_path()
+            .and_then(|p| p.parent().map(|dir| dir.join("threads.sqlite3")))
     }
 
     /// Ends every engine and plain subscription, keeping where the database lives.
@@ -117,7 +135,15 @@ async fn open_engine(path: PathBuf, env: String, connection: Connection) -> Opti
         eprintln!("thread database folder: {err}");
         return None;
     }
-    Engine::open(&path, &env, connection, Settings::default())
+    // Every working thread and every question stays current on the device, whether or not
+    // the user opened it; only idle threads share the background cap. Each live thread keeps
+    // its latest turns on the device before it is opened, so switching draws them at once.
+    let settings = Settings {
+        cover_active: true,
+        ready_turns: Some(READY_TURNS),
+        ..Settings::default()
+    };
+    Engine::open(&path, &env, connection, settings)
         .await
         .inspect_err(|err| eprintln!("thread database: {err}"))
         .ok()
@@ -284,7 +310,9 @@ impl ConnApp {
         item: ThreadStreamItem,
     ) {
         self.threads.subagents_changed |= conn_state::touches_subagents(&item);
+        let current_generation = self.is_current_thread_generation(env, id, generation);
         let live = matches!(item, ThreadStreamItem::Synchronized(_));
+        let is_snapshot = matches!(item, ThreadStreamItem::Snapshot(_));
         if let Some(slot) = env.and_then(|env| self.threads.engines.get_mut(env)) {
             slot.engine.handle_for(id, generation, item);
         } else {
@@ -294,7 +322,11 @@ impl ConnApp {
                 .or_insert_with(|| ThreadState::new(id))
                 .apply(item);
         }
+        if current_generation && (live || is_snapshot) {
+            self.note_thread_stream_progress(env, id, is_snapshot);
+        }
         if self.opened_before_shell(id) && self.thread(id).is_some_and(|thread| thread.deleted) {
+            self.clear_stream_retry_for_thread(env, id);
             self.forget_unlisted_thread(env, id);
         }
         self.note_child_open(id, live, "server");
@@ -340,9 +372,17 @@ impl ConnApp {
         found
     }
 
-    pub(super) fn thread_stale(&mut self, env: Option<&str>, id: &str, generation: Option<u64>) {
+    pub(super) fn thread_stale(
+        &mut self,
+        env: Option<&str>,
+        id: &str,
+        generation: Option<u64>,
+        cx: &mut Context<'_, Self>,
+    ) {
         if let Some(slot) = env.and_then(|env| self.threads.engines.get_mut(env)) {
             slot.engine.mark_stale_for(id, generation);
+        } else {
+            self.handle_plain_thread_stale(env, id, cx);
         }
     }
 
@@ -407,6 +447,44 @@ impl ConnApp {
     /// lists the thread.
     pub(super) fn keeps_stream(&self, id: &str) -> bool {
         self.threads.open.keys().any(|(_, open)| open == id) || self.thread(id).is_some()
+    }
+
+    /// Whether `env` currently runs a SQLite-backed thread cache engine.
+    pub(super) fn has_engine_for_env(&self, env: &str) -> bool {
+        self.threads.engines.contains_key(env)
+    }
+
+    /// Whether `id` is currently opened in `env` (selected, approval child, prefetch, or sidebar).
+    pub(super) fn is_thread_open_in_env(&self, env: &str, id: &str) -> bool {
+        self.threads
+            .open
+            .contains_key(&(env.to_owned(), id.to_owned()))
+    }
+
+    /// Requests a fresh authoritative snapshot for `id` on `env` (engine reset or plain refresh).
+    pub(super) fn refresh_thread_in_env(&mut self, env: &str, id: &str) -> bool {
+        if let Some(slot) = self.threads.engines.get_mut(env)
+            && slot.engine.refresh_thread(id)
+        {
+            return true;
+        }
+        if let Some(connection) = self.connection_for_thread(id) {
+            connection.refresh_thread(id);
+            return true;
+        }
+        false
+    }
+
+    /// Re-opens `id`'s stream on `env` after a non-not-found stream error. Plain fallback requests
+    /// a fresh authoritative snapshot so any completion missed around the failure is healed.
+    pub(super) fn resubscribe_thread_after_error(&mut self, env: &str, id: &str) {
+        if let Some(slot) = self.threads.engines.get_mut(env) {
+            slot.engine.resubscribe(id);
+            return;
+        }
+        if let Some(connection) = self.connection_for_thread(id) {
+            connection.refresh_thread(id);
+        }
     }
 
     /// Asks again for a stream the server ended.
@@ -641,9 +719,39 @@ impl ConnApp {
         self.threads.kept_scheduled = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(KEPT_DELAY).await;
-            let _ = this.update(cx, |app, _| {
+            let _ = this.update(cx, |app, cx| {
                 app.threads.kept_scheduled = false;
                 app.update_kept();
+                app.schedule_kept_due(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Brings the kept sets in line again when a thread that stopped working has had time for
+    /// its last events, so its stream ends without waiting for another shell change.
+    fn schedule_kept_due(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(due) = self
+            .threads
+            .engines
+            .values()
+            .filter_map(|slot| slot.engine.kept_due())
+            .min()
+        else {
+            return;
+        };
+        if self.threads.kept_due.is_some_and(|at| at <= due) {
+            return;
+        }
+        self.threads.kept_due = Some(due);
+        cx.spawn(async move |this, cx| {
+            let wait = due.saturating_duration_since(Instant::now());
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.threads.kept_due == Some(due) {
+                    app.threads.kept_due = None;
+                }
+                app.schedule_kept(cx);
             });
         })
         .detach();
@@ -665,6 +773,16 @@ impl ConnApp {
                 slot.engine.update_kept(shell);
             }
         }
+    }
+
+    /// How many threads each environment's engine streams, for the automation hook.
+    #[cfg(feature = "automation")]
+    pub(super) fn coverage(&self) -> Vec<(String, conn_cache::Coverage)> {
+        self.threads
+            .engines
+            .iter()
+            .map(|(env, slot)| (env.clone(), slot.engine.coverage()))
+            .collect()
     }
 
     /// Until the user visits the minimap, its ticks come from the current page.

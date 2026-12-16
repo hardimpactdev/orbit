@@ -29,7 +29,8 @@ pub struct BackgroundWait {
 /// `ThreadManagementBackgroundWaitError`, by its `reason`. `Display` is T3's message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundWaitError {
-    /// The live session's provider has no background roster (Codex, ACP).
+    /// The live session's provider has no background roster (Grok and other ACP flavors
+    /// whose tools do not outlive a prompt).
     Unsupported,
     /// The thread is gone, has no active provider thread, or no live session owns it.
     Unavailable,
@@ -336,7 +337,8 @@ mod tests {
         );
     }
 
-    /// A provider without `awaitBackgroundTasks` (Codex, ACP) is `unsupported`, as T3.
+    /// A provider without `awaitBackgroundTasks` (Grok and other ACP flavors whose tools do not
+    /// outlive a prompt) is `unsupported`, as T3. Claude, Codex and Antigravity have it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_provider_without_a_roster_is_unsupported() {
         let provider = FakeProvider::new("claudeAgent").without_background_wait();

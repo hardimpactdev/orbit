@@ -1,7 +1,11 @@
 //! A short-lived endpoint for exactly one Incus migration. Never bind or reconfigure
 //! core.https_address. An established stream reaches only an upgraded migration websocket.
 use super::{ActionError, Ticket, invalid, lan_error};
-use crate::executor::{firewall, roles::Settings};
+use crate::executor::{
+    bus::{RelayHold, Running},
+    firewall,
+    roles::Settings,
+};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use orbit_firewall::policy::LanPeerPort;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -10,6 +14,7 @@ use std::{
     io,
     net::{Ipv4Addr, TcpListener},
     num::NonZeroU16,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -28,6 +33,57 @@ struct Session {
 }
 
 static ACTIVE: Mutex<BTreeMap<Uuid, Session>> = Mutex::new(BTreeMap::new());
+
+/// A relay thread's own lifetime. Built first in the thread, so its end by completion, error,
+/// cancellation, timeout or panic removes this thread's session (never a later one for the same
+/// generation) and then releases the agent's swap protection.
+pub(super) struct Live {
+    id: Uuid,
+    _hold: RelayHold,
+}
+
+impl Live {
+    pub(super) fn new(id: Uuid, hold: RelayHold) -> Self {
+        Self { id, _hold: hold }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let mut active = ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active
+            .get(&self.id)
+            .is_some_and(|s| s.thread.thread().id() == std::thread::current().id())
+        {
+            active.remove(&self.id);
+        }
+    }
+}
+
+fn restarting() -> ActionError {
+    ActionError::coded(
+        "instance.replica_busy",
+        "The agent is about to restart; no replica relay opens.",
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The Incus socket a relay opened on this thread admits streams to. Tests set a loopback fake.
+    pub(super) static TEST_INCUS: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The Incus socket an admitted stream reaches.
+fn incus_socket() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_INCUS.with(|p| p.borrow().clone()) {
+        return path;
+    }
+    orbit_incus::DEFAULT_SOCKET.into()
+}
 
 pub(super) fn bind(ip: Ipv4Addr, first: u16, reserved: &[u16]) -> Result<TcpListener, ActionError> {
     if first < 1024 {
@@ -85,8 +141,10 @@ pub(super) fn open(
     operation: &str,
     secrets: &BTreeMap<String, String>,
     roles: Option<&Settings>,
+    running: &Running,
 ) -> Result<(String, u16), ActionError> {
     validate_secrets(secrets)?;
+    let incus = incus_socket();
     let addr = listener.local_addr().map_err(|_| lan_error())?;
     listener.set_nonblocking(true).map_err(|_| lan_error())?;
     let cert =
@@ -116,6 +174,8 @@ pub(super) fn open(
     if active.contains_key(&id) {
         return Err(invalid());
     }
+    // Held before the Offer returns its ticket, until the relay thread ends.
+    let hold = running.hold_relay().ok_or_else(restarting)?;
     if let Some(settings) = roles {
         firewall::set_lan_peer(
             settings,
@@ -131,6 +191,8 @@ pub(super) fn open(
     let thread = std::thread::Builder::new()
         .name("replica-pull".into())
         .spawn(move || {
+            // The socket, scoped grant and streams go before it, even if the Gateway never returned.
+            let _live = Live::new(id, hold);
             runtime.block_on(async move {
                 let session = serve(
                     listener,
@@ -138,17 +200,13 @@ pub(super) fn open(
                     tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
                     urls,
                     permit,
+                    incus,
                 );
                 tokio::select! {
                     _ = cancelled => {},
                     _ = tokio::time::timeout(Duration::from_secs(7200),session) => {},
                 }
             });
-            // The socket, scoped grant and streams have gone, even if the Gateway never returned.
-            ACTIVE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
         })
         .map_err(|_| lan_error())?;
     active.insert(
@@ -179,6 +237,7 @@ async fn serve(
     tls: tokio_rustls::TlsAcceptor,
     mut urls: BTreeSet<String>,
     permit: Permit,
+    incus: PathBuf,
 ) -> io::Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let mut work = tokio::task::JoinSet::new();
@@ -205,7 +264,7 @@ async fn serve(
                 })
                 .ok_or(io::ErrorKind::InvalidData)?;
             // Reconstruct the authorized request. Never pass through headers, paths or body bytes.
-            let mut local = UnixStream::connect(orbit_incus::DEFAULT_SOCKET).await?;
+            let mut local = UnixStream::connect(&incus).await?;
             let upgrade = format!(
                 "{request}\r\nHost: unix.socket\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
                  Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"

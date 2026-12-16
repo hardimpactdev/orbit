@@ -1091,7 +1091,7 @@ pub(crate) mod tests {
             orbit_project: None,
             needs_project: false,
             platforms: Vec::new(),
-            capabilities: vec!["orbit.gateway".to_owned()],
+            capabilities: vec!["api.send".to_owned()],
             tools: Vec::new(),
         }];
         let mut state = OrbitSyncState {

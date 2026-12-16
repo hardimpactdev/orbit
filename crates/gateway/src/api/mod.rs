@@ -12,6 +12,7 @@ mod gateway;
 mod gateway_releases;
 pub use orbit_gateway_projects::api::github;
 pub use orbit_gateway_projects::api::github_token;
+pub use orbit_gateway_projects::api::scaleset;
 pub(crate) mod idempotency;
 pub use orbit_gateway_instances::api::instances;
 pub use orbit_gateway_nodes::api::node_access;
@@ -39,6 +40,10 @@ mod conn_tests;
 mod idempotency_tests;
 #[cfg(test)]
 mod resume_tests;
+#[cfg(test)]
+mod scaleset_macos_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod scaleset_tests;
 #[cfg(test)]
 mod secret_json_tests;
 #[cfg(test)]
@@ -76,6 +81,7 @@ pub(crate) fn operation(method: &Method, uri: &str) -> Option<&'static Operation
 /// Registers `/health`, the peer-authenticated API and MCP, and the GitHub App callbacks.
 pub fn routes(route: &mut Router) {
     crate::model_forwarder::routes(route);
+    crate::gateway_release::macos_signing::routes(route);
     let mut operations = Vec::new();
     let mut api = Api::new(route, &mut operations, "");
     api.get("gateway:health", "/health", async || {
@@ -117,6 +123,7 @@ pub fn routes(route: &mut Router) {
             gateway_releases::routes(route);
             github::routes(route);
             github_token::routes(route);
+            scaleset::routes(route);
             nodes::routes(route);
             crate::node_maintenance::routes(route);
             node_access::routes(route);
@@ -206,13 +213,25 @@ async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> 
 }
 
 fn browser_origin_allowed(request: &Request) -> bool {
-    origin_allowed(
-        &crate::access::GatewayHosts::configured(),
+    request_origin_allowed(
         request.headers(),
         request.uri(),
         request
             .extension::<crate::access::TrustedProxyForwarded>()
             .is_some(),
+    )
+}
+
+pub(crate) fn request_origin_allowed(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    forwarded: bool,
+) -> bool {
+    origin_allowed(
+        &crate::access::GatewayHosts::configured(),
+        headers,
+        uri,
+        forwarded,
     )
 }
 

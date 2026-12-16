@@ -1,15 +1,15 @@
 # Gateway bridge contract (TypeScript)
 
-Typed calls from a Conn web panel to the Orbit Gateway through Conn's scoped Desktop bridge, for
+Typed calls from a Conn web panel to the Orbit Gateway through Conn's Desktop panel bridge, for
 Mission Control and external consumers. The types come from the published `docs/openapi.json`;
 no wire shape is written by hand.
 
 ## Scope
 
-A panel with the `orbit.gateway` capability posts `POST <bridge>/api/send` with its bearer. The
-desktop forwards only `https://gateway.orbit/api/v1/*`, without redirects, and drops routing
-headers (`conn/apps/gpui/crates/conn-panel-browser/src/web_bridge.rs`). This package adds no
-permission, route or transport. It narrows what a caller may name:
+A panel with the `api.send` capability posts `POST <bridge>/api/send` with its bearer. The
+desktop relays the request (`conn/apps/gpui/crates/conn-panel-browser/src/web_bridge.rs`) and
+drops routing headers when targeting `gateway.orbit`. This package adds no permission, route or
+transport. It narrows what a caller may name:
 
 | Operation | Here | Why |
 | --- | --- | --- |
@@ -22,8 +22,8 @@ permission, route or transport. It narrows what a caller may name:
 `"x-orbit-http-only": false` makes an operation eligible to be listed, never exposed: only
 `ELIGIBLE` in `export.mjs` exposes one, and only a `GET`.
 
-The desktop bridge still forwards the session route to any `orbit.gateway` panel. This package
-does not close that path: only the desktop can (see the hand-back).
+The desktop bridge relays requests for any `api.send` panel, including the session route. This
+package does not close that path: only the desktop can (see the hand-back).
 
 ## Files
 

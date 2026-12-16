@@ -527,30 +527,271 @@ async fn replica_recovery_after_interruption_and_source_removal_is_generation_sc
     assert_eq!(list(&s, other).await[0]["readiness"], "ready");
 }
 
-fn task_copy(
-    project: i64,
-    name: &str,
-    node: &str,
-    source: i64,
-) -> orbit_extension::RestrictedClone {
-    orbit_extension::RestrictedClone {
-        project,
-        name: name.into(),
-        files: Vec::new(),
-        runner: None,
-        placement: Some(orbit_extension::LinuxPlacement {
-            node: node.into(),
-            source,
-        }),
-        preview: true,
-    }
+async fn set_task_settings(node: &str, enabled: Option<bool>, slots: Option<u16>) {
+    let mut settings = db::get_node(node).await.unwrap().unwrap().settings;
+    settings.task_instances = enabled;
+    settings.task_slots = slots;
+    db::node_settings::set_settings(node, &settings)
+        .await
+        .unwrap();
 }
 
-/// Core's refusal of a placed copy, as its error envelope.
+#[laravel::test(app = replica_app)]
+async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replicas_and_enforces_shared_slots_and_over_ceiling(
+    app: Application,
+) {
+    use orbit_proto::instance::{INSTANCE_NO_ELIGIBLE_TASK_NODE, INSTANCE_TASK_CAPACITY_REACHED};
+
+    let s = state(&app).await;
+    let (default_id, cluster) = fixture(&s).await;
+    let project = idb::get(default_id).await.unwrap().unwrap().project_id;
+
+    // Add a third Linux app-dev node `sabre` in the same cluster plus a non-Linux node with leftover settings.
+    for (node, host) in [("sabre", "10.44.0.9"), ("nonlinux", "10.44.0.10")] {
+        db::insert_node(node, host, &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        db::set_role(node, "app-dev", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key(node, &s.bus.agent().unwrap().seal_key(node))
+            .await
+            .unwrap();
+        crate::presence::test_seen(node, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        clusters::add_member(cluster, node, Utc::now())
+            .await
+            .unwrap();
+    }
+
+    // Bring `remote` and `sabre` replicas ready; `broken` fails verification and must never be picked.
+    let remote_rep = set(&s, default_id, "remote", true).await;
+    assert_eq!(done(&s, &remote_rep).await["status"], "succeeded");
+    let sabre_rep = set(&s, default_id, "sabre", true).await;
+    assert_eq!(done(&s, &sabre_rep).await["status"], "succeeded");
+    let broken_rep = set(&s, default_id, "broken", true).await;
+    assert_eq!(done(&s, &broken_rep).await["status"], "failed");
+    // Give `nonlinux` a ready replica first, then mutate its platform in DB to simulate leftover settings.
+    let nl_rep = set(&s, default_id, "nonlinux", true).await;
+    assert_eq!(done(&s, &nl_rep).await["status"], "succeeded");
+    set_task_settings("nonlinux", Some(true), Some(4)).await;
+    db::node_settings::set_platform("nonlinux", "macos")
+        .await
+        .unwrap();
+
+    // 1. Fail-fast `instance.no_eligible_task_node` when zero candidates are opted in.
+    set_task_settings("dev", Some(false), None).await;
+    set_task_settings("remote", Some(false), Some(2)).await;
+    set_task_settings("sabre", None, None).await;
+    set_task_settings("broken", Some(false), None).await;
+    let err = super::super::clone_restricted(&s, restricted(project, "task-none"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, INSTANCE_NO_ELIGIBLE_TASK_NODE);
+
+    // Opting in only `broken` (whose replica failed) never selects `broken`: returns retryable 429.
+    set_task_settings("broken", Some(true), Some(2)).await;
+    let err = super::super::clone_restricted(&s, restricted(project, "task-broken-only"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
+    assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Opt in `dev` (slots=2) and `remote` (slots=2); keep `sabre` unconfigured (must never be chosen).
+    set_task_settings("dev", Some(true), Some(2)).await;
+    set_task_settings("remote", Some(true), Some(2)).await;
+    // Also verify broken replica is ignored even though opted in: with `dev` and `remote` full, returns 429.
+    // Fill `dev` with 2 feature copies (2/2), so `remote` (0/2) is chosen first!
+    for name in ["feat-a", "feat-b"] {
+        let (st, body) = create(&s, json!({"project": "shop", "node": "dev", "name": name})).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(done(&s, &body["data"]).await["status"], "succeeded");
+    }
+    let (task1_id, task1_op) = super::super::clone_restricted(&s, restricted(project, "task-r1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        done(&s, &json!({"id": task1_op.id.to_string()})).await["status"],
+        "succeeded"
+    );
+    let task1 = idb::get(task1_id).await.unwrap().unwrap();
+    assert_eq!(task1.node, "remote", "placed onto ready opted-in replica");
+    assert_eq!(task1.source_instance_id, Some(default_id));
+    assert!(idb::restricted_guest(task1_id).await.unwrap());
+    let order = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .find(|r| r.kind == action::INSTANCE_CREATE && r.params["instance_id"] == task1_id)
+        .expect("agent create order for remote task");
+    assert_eq!(order.node, "remote");
+    assert_eq!(order.params["source"]["instance_id"], default_id);
+    assert_eq!(
+        order.params["source"]["replica"]["generation"],
+        remote_rep["id"]
+    );
+    assert!(order.params["agent_home_files"].is_array());
+
+    // 3. Stale/disabled replica check: disable `remote` and make `dev` full (2/2) -> 429 (never selects `sabre`, `broken`, `nonlinux`).
+    let dis = set(&s, default_id, "remote", false).await;
+    assert_eq!(done(&s, &dis).await["status"], "succeeded");
+    let err = super::super::clone_restricted(&s, restricted(project, "task-full"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
+    assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 4. Shared capacity & over-ceiling guard (`4/3 -> 3/3` still refuses; `3/3 -> 2/3` admits).
+    set_task_settings("dev", Some(true), Some(3)).await;
+    set_task_settings("broken", Some(false), None).await;
+    set_task_settings("remote", Some(false), None).await;
+    // Ordinary feature instances are still allowed even above `task_slots`, and count against `task_slots`.
+    let mut extra_ids = Vec::new();
+    for name in ["feat-c", "feat-d"] {
+        let (st, body) = create(&s, json!({"project": "shop", "node": "dev", "name": name})).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(done(&s, &body["data"]).await["status"], "succeeded");
+        extra_ids.push(body["data"]["input"]["instance_id"].as_i64().unwrap());
+    }
+    assert_eq!(idb::awake_dev_copy_count("dev").await.unwrap(), 4);
+    let err = super::super::clone_restricted(&s, restricted(project, "task-over"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
+    // Drop from 4/3 to 3/3: still strictly not below cap -> still refuses 429!
+    idb::set_power(extra_ids[0], idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(idb::awake_dev_copy_count("dev").await.unwrap(), 3);
+    let err = super::super::clone_restricted(&s, restricted(project, "task-at-cap"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
+    // Drop from 3/3 to 2/3: now admits!
+    idb::set_power(extra_ids[1], idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(idb::awake_dev_copy_count("dev").await.unwrap(), 2);
+    let (admitted_id, admitted_op) =
+        super::super::clone_restricted(&s, restricted(project, "task-under-cap"))
+            .await
+            .unwrap();
+    assert_eq!(
+        done(&s, &json!({"id": admitted_op.id.to_string()})).await["status"],
+        "succeeded"
+    );
+    assert_eq!(idb::get(admitted_id).await.unwrap().unwrap().node, "dev");
+
+    // 5. Load-spreading ratio + Conn-port exhaustion skipping:
+    // `dev` is 3/4 (75%), `sabre` is opted in at 0/2 (0%) with ready replica -> picks `sabre` (lower ratio).
+    set_task_settings("dev", Some(true), Some(4)).await;
+    set_task_settings("sabre", Some(true), Some(2)).await;
+    let (spread_id, spread_op) =
+        super::super::clone_restricted(&s, restricted(project, "task-spread"))
+            .await
+            .unwrap();
+    assert_eq!(
+        done(&s, &json!({"id": spread_op.id.to_string()})).await["status"],
+        "succeeded"
+    );
+    assert_eq!(idb::get(spread_id).await.unwrap().unwrap().node, "sabre");
+    // Exhaust all Conn ports on `sabre` (still 1/2 = 50% < dev 3/4 = 75%): placement skips `sabre` cleanly and picks `dev`!
+    let (first_port, last_port) = s.conn_ports;
+    for port in first_port..=last_port {
+        let _ = crate::db::conn::hold_port(default_id, "sabre", port, Utc::now()).await;
+    }
+    let (fallback_id, fallback_op) =
+        super::super::clone_restricted(&s, restricted(project, "task-skip-port"))
+            .await
+            .unwrap();
+    assert_eq!(
+        done(&s, &json!({"id": fallback_op.id.to_string()})).await["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        idb::get(fallback_id).await.unwrap().unwrap().node,
+        "dev",
+        "skipped Conn-port-exhausted replica and placed on dev"
+    );
+}
+
+#[laravel::test(app = replica_app)]
+async fn replica_placed_restricted_clone_keeps_retry_pin_after_opt_out_and_promotion(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let (default_id, _) = fixture(&s).await;
+    let project = idb::get(default_id).await.unwrap().unwrap().project_id;
+
+    let remote_rep = set(&s, default_id, "remote", true).await;
+    assert_eq!(done(&s, &remote_rep).await["status"], "succeeded");
+    // Place strictly on `remote` by opting out `dev` and opting in `remote` (slots=1).
+    set_task_settings("dev", Some(false), None).await;
+    set_task_settings("remote", Some(true), Some(1)).await;
+
+    let (copy_id, created_op) =
+        super::super::clone_restricted(&s, restricted(project, "task-remote-pin"))
+            .await
+            .unwrap();
+    assert_eq!(
+        done(&s, &json!({"id": created_op.id.to_string()})).await["status"],
+        "succeeded"
+    );
+    let copy = idb::get(copy_id).await.unwrap().unwrap();
+    assert_eq!(copy.node, "remote");
+    assert_eq!(copy.source_instance_id, Some(default_id));
+
+    // Opt out `remote` AND promote a staged default on `dev` with a different root!
+    set_task_settings("remote", Some(false), None).await;
+    let staged = idb::insert(
+        &idb::NewInstance {
+            project_id: project,
+            node: "dev".into(),
+            worker_node: None,
+            name: "shop-staged".into(),
+            branch: Some("main".into()),
+            root: Some("public".into()),
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .id;
+    idb::set_status(staged, status::ACTIVE, Utc::now())
+        .await
+        .unwrap();
+    idb::set_seed(staged, &format!("seed-{SEED_B}"), SEED_B, Utc::now())
+        .await
+        .unwrap();
+    db::nested_fleets::mark(staged, true).await.unwrap();
+    let (st, body) = promote(&s, staged).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    // Retry of the same reserved name MUST keep its recorded placement on `remote` and replay its succeeded create!
+    let (replayed_id, replayed_op) =
+        super::super::clone_restricted(&s, restricted(project, "task-remote-pin"))
+            .await
+            .unwrap_or_else(|e| panic!("retry pin must not fail: {}: {}", e.code, e.message));
+    assert_eq!(replayed_id, copy_id);
+    assert_eq!(replayed_op.id, created_op.id);
+    assert_eq!(replayed_op.status, db::Status::Succeeded);
+    assert_eq!(create_orders(&s, copy_id), 1, "no second create order");
+    let kept = idb::get(copy_id).await.unwrap().unwrap();
+    assert_eq!(kept.node, "remote");
+    assert_eq!(kept.source_instance_id, Some(default_id));
+}
+
+/// Core's refusal of a task copy, as its error envelope; a refused copy leaves no Instance.
 async fn refused(s: &TestState, clone: orbit_extension::RestrictedClone) -> Value {
     let name = clone.name.clone();
     let project = clone.project;
-    let error = crate::api::instances::clone_restricted(s, clone)
+    let error = super::super::clone_restricted(s, clone)
         .await
         .unwrap_err()
         .body();
@@ -561,51 +802,24 @@ async fn refused(s: &TestState, clone: orbit_extension::RestrictedClone) -> Valu
     error["error"].clone()
 }
 
-/// A placed task copy: core alone validates its node (the default's, or a ready replica's in its Cluster), waits on a
-/// refreshing or queued replica refresh, names every other unusable replica, keeps its recorded source, and reserves
-/// its preview as the copy's own private Route under the configured suffix.
-#[laravel::test(app=replica_app)]
-async fn placed_copies_wait_for_replica_refreshes_and_reserve_a_private_preview(app: Application) {
+/// An interactive web task's copy, placed by core like every Linux task copy, reserves its preview as the copy's own
+/// private Route under the configured suffix; a retry replays it, a held domain refuses it, and a package takes none.
+#[laravel::test(app = replica_app)]
+async fn a_task_copy_preview_is_its_own_private_route_wherever_core_places_it(app: Application) {
     let s = state(&app).await;
-    let (id, cluster) = fixture(&s).await;
+    let (id, _) = fixture(&s).await;
     let project = idb::get(id).await.unwrap().unwrap().project_id;
-    let agent = s.bus.agent().unwrap();
-    let reason = |e: &Value| {
-        e["details"]["reason"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
+    let preview = |project, name: &str| orbit_extension::RestrictedClone {
+        preview: true,
+        ..restricted(project, name)
     };
 
-    let e = refused(&s, task_copy(project, "task-1-a", "remote", id)).await;
-    assert_eq!(
-        (e["code"].as_str(), reason(&e).as_str()),
-        (Some("instance.default_elsewhere"), "missing")
-    );
-
-    // An enabled replica whose refresh runs keeps the copy waiting on that node.
-    agent.hold_kind(action::INSTANCE_REPLICA);
-    let op = set(&s, id, "remote", true).await;
-    agent.wait_for_held_receipt().await;
-    let e = refused(&s, task_copy(project, "task-1-a", "remote", id)).await;
-    assert_eq!(e["code"], "instance.default_seed_in_flight", "{e}");
-    assert_eq!(reason(&e), "replica_refreshing");
-    assert_eq!(e["details"]["destination"], "remote");
-    s.bus.release_held();
-    assert_eq!(done(&s, &op).await["status"], "succeeded");
-
-    // A recorded source that is no longer the default is refused, never moved to the new default.
-    let e = refused(&s, task_copy(project, "task-1-a", "remote", id + 1000)).await;
-    assert_eq!(e["code"], "instance.default_changed", "{e}");
-
-    // A ready replica: the copy runs there with its private preview Route bound to it alone.
-    let (copy, op) =
-        crate::api::instances::clone_restricted(&s, task_copy(project, "task-1-a", "remote", id))
-            .await
-            .unwrap();
+    let (copy, op) = super::super::clone_restricted(&s, preview(project, "task-1-a"))
+        .await
+        .unwrap();
     assert_eq!(done(&s, &json!({"id": op.id})).await["status"], "succeeded");
     let made = idb::get(copy).await.unwrap().unwrap();
-    assert_eq!(made.node, "remote");
+    assert_eq!(made.node, "dev", "core placed it; the caller named no node");
     assert_eq!(made.domain.as_deref(), Some("task-1-a.orbit"));
     assert_eq!(made.source_instance_id, Some(id));
     let routes = db::routes::for_instance(copy).await.unwrap();
@@ -619,55 +833,10 @@ async fn placed_copies_wait_for_replica_refreshes_and_reserve_a_private_preview(
         ("task-1-a.orbit", "private", "active")
     );
     // A retry replays the same copy; it never makes a second one.
-    let (again, _) =
-        crate::api::instances::clone_restricted(&s, task_copy(project, "task-1-a", "remote", id))
-            .await
-            .unwrap();
+    let (again, _) = super::super::clone_restricted(&s, preview(project, "task-1-a"))
+        .await
+        .unwrap();
     assert_eq!(again, copy);
-
-    // The default deployed and its enabled replica has not caught up: the refresh is queued, so the copy waits.
-    idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
-        .await
-        .unwrap();
-    let e = refused(&s, task_copy(project, "task-2-b", "remote", id)).await;
-    assert_eq!(reason(&e), "replica_refreshing", "{e}");
-    let before = list(&s, id).await[0]["operation_id"].clone();
-    crate::api::instances::replicas::refresh((*s).clone(), id);
-    let refresh = loop {
-        let rows = list(&s, id).await;
-        if rows[0]["operation_id"] != before {
-            break rows[0]["operation_id"].clone();
-        }
-        tokio::task::yield_now().await;
-    };
-    finished(&s, refresh.as_str().unwrap()).await;
-    let (_, op) =
-        crate::api::instances::clone_restricted(&s, task_copy(project, "task-2-b", "remote", id))
-            .await
-            .unwrap();
-    assert_eq!(done(&s, &json!({"id": op.id})).await["status"], "succeeded");
-
-    // A failed refresh is stale, a node that left the Cluster is `cluster`, a disabled replica is `disabled`.
-    assert_eq!(
-        done(&s, &set(&s, id, "broken", true).await).await["status"],
-        "failed"
-    );
-    let e = refused(&s, task_copy(project, "task-3-c", "broken", id)).await;
-    assert_eq!(
-        (e["code"].as_str(), reason(&e).as_str()),
-        (Some("instance.default_elsewhere"), "stale")
-    );
-    clusters::remove_member(cluster, "broken", Utc::now())
-        .await
-        .unwrap();
-    let e = refused(&s, task_copy(project, "task-3-c", "broken", id)).await;
-    assert_eq!(reason(&e), "cluster", "{e}");
-    assert_eq!(
-        done(&s, &set(&s, id, "remote", false).await).await["status"],
-        "succeeded"
-    );
-    let e = refused(&s, task_copy(project, "task-3-c", "remote", id)).await;
-    assert_eq!(reason(&e), "disabled", "{e}");
 
     // A preview domain another Route holds fails the copy: no Instance, no other name.
     db::routes::insert(
@@ -684,7 +853,7 @@ async fn placed_copies_wait_for_replica_refreshes_and_reserve_a_private_preview(
     .await
     .unwrap()
     .unwrap();
-    let e = refused(&s, task_copy(project, "task-4-d", "dev", id)).await;
+    let e = refused(&s, preview(project, "task-4-d")).await;
     assert_eq!(e["code"], "route.domain_conflict", "{e}");
 
     // A package serves no web pages, so its copy takes no preview.
@@ -693,6 +862,6 @@ async fn placed_copies_wait_for_replica_refreshes_and_reserve_a_private_preview(
         .await
         .unwrap();
     let lib = idb::get(package).await.unwrap().unwrap().project_id;
-    let e = refused(&s, task_copy(lib, "task-5-e", "dev", package)).await;
+    let e = refused(&s, preview(lib, "task-5-e")).await;
     assert_eq!(e["code"], "validation.failed", "{e}");
 }

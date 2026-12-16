@@ -15,7 +15,6 @@ sequenceDiagram
     %%> Requires Gateway authority. An Idempotency-Key replay returns the same Operation, a different body returns 409 operation.idempotency_conflict.
   else Disable a configured destination
     G->>D: Fence the destination immediately and record the Operation
-    %%> After the fence commits, sends the signal that copy admission may have reopened, so a task start waiting on this destination's refresh rechecks and fails instance.default_elsewhere (disabled) instead of waiting.
     G-->>C: 202 Accepted
     Note over D: Retire disabled generations after active copies release them. Keep writable Instances
   else Enable or retry
@@ -57,10 +56,6 @@ sequenceDiagram
         G->>D: Fail only this Operation and keep previous verified data
         %%> instance.replica_stale, instance.replica_invalid, instance.replica_lan, instance.default_seed_unpaired, node or Incus error. Only the current enabled generation can become ready. Retry by enabling again.
       end
-      G-)G: Signal that copy admission may have reopened<br/>Project's default · after the result commits
-      %%> What it does:
-      %%> - sent for a succeeded or failed refresh, once the outcome commits; the tasks extension rechecks waiting task starts, and a start whose recorded destination is this node clones there or keeps waiting, never on another node (see `task/start`)
-      %%> - while the refresh runs, a copy on this destination is refused retryable `instance.default_seed_in_flight` (`replica_refreshing`); a disabled destination or one in another Cluster is refused `instance.default_elsewhere` and does not wait
       G->>D: After completion or Gateway restart, recover tracked work for terminal Operations
       G->>S: Revoke access and remove only the owned staging pair
       opt Unpublished, retired, disabled or source removed

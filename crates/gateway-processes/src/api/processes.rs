@@ -543,11 +543,7 @@ async fn create(
     Ok(accepted(create_operation(&state, body, tool).await?))
 }
 
-/// Starts the same node-owned Docker Process as the HTTP API, using a typed request.
-pub async fn create_docker(
-    state: &AppState,
-    process: orbit_extension::DockerProcess,
-) -> ApiResult<db::Operation> {
+fn build_docker_spec(process: &orbit_extension::DockerProcess) -> ApiResult<Map<String, Value>> {
     let mut errors = Errors::default();
     if process.node.is_empty() {
         errors.add("target_id", "is required: the node name");
@@ -555,16 +551,18 @@ pub async fn create_docker(
     check_create_name(&mut errors, Some(&process.name));
     let environment: Map<String, Value> = process
         .environment
-        .into_iter()
-        .map(|(key, value)| (key, json!(value.expose())))
+        .iter()
+        .map(|(key, value)| (key.clone(), json!(value.expose())))
         .collect();
     let ports: Vec<_> = process
         .ports
-        .into_iter()
+        .iter()
         .map(|p| format!("{}:{}:{}", p.host, p.published, p.container))
         .collect();
     if let Some(startup) = &process.startup
-        && (!startup.valid_files() || (startup.host_network && !ports.is_empty()))
+        && (!startup.valid_files()
+            || !startup.valid_healthcheck()
+            || (startup.host_network && !ports.is_empty()))
     {
         return Err(ApiError::validation(
             "startup",
@@ -581,16 +579,25 @@ pub async fn create_docker(
     if let Some(policy) = process.restart_policy {
         spec.insert("restart_policy".into(), json!(policy));
     }
-    if let Some(check) = process.health_check {
+    if let Some(check) = &process.health_check {
         spec.insert("health_check".into(), json!(check));
     }
-    if let Some(startup) = process.startup {
+    if let Some(startup) = &process.startup {
         spec.insert("startup".into(), json!(startup));
     } else {
         spec.insert("egress".into(), json!([]));
     }
     docker::check(&mut errors, &mut spec);
     errors.finish()?;
+    Ok(spec)
+}
+
+/// Starts the same node-owned Docker Process as the HTTP API, using a typed request.
+pub async fn create_docker(
+    state: &AppState,
+    process: orbit_extension::DockerProcess,
+) -> ApiResult<db::Operation> {
+    let spec = build_docker_spec(&process)?;
     let body = CreateBody {
         owner: Owner::Node(process.node),
         name: process.name,
@@ -908,6 +915,68 @@ pub async fn update_docker_image(
         ("image".into(), json!(image)),
     ]);
     update_operation(state, id, body).await
+}
+
+/// Reconciles an existing node-owned Docker Process against the owning extension's typed spec.
+/// Returns `Ok(None)` when the active Process already matches the desired agent spec.
+pub async fn reconcile_docker(
+    state: &AppState,
+    id: i64,
+    process: orbit_extension::DockerProcess,
+) -> ApiResult<Option<db::Operation>> {
+    let candidate_spec = build_docker_spec(&process)?;
+    let held = find(id).await?;
+    if jobs::busy(state, held.id) {
+        return Err(busy());
+    }
+    let next = crate::api::transaction(async move || {
+        let p = find(id).await?;
+        if p.runtime != "docker"
+            || p.instance_id.is_some()
+            || p.node != process.node
+            || p.name != process.name
+        {
+            return Err(ApiError::conflict(
+                "process.invalid",
+                "Expected a matching node-owned Docker Process.",
+            ));
+        }
+        require_linux_node(&p.node).await?;
+        let spec = retire_secrets(&p.spec, candidate_spec);
+        let candidate = Process {
+            spec: spec.clone(),
+            ..p.clone()
+        };
+        if p.status == "active" && !jobs::agent_spec_changed(&p, &candidate) {
+            return Ok(None);
+        }
+        guard_process(&p, Some(&spec), false).await?;
+        if jobs::busy(state, id) {
+            return Err(busy());
+        }
+        let mut fields: Vec<&String> = spec.keys().filter(|k| *k != RETIRED).collect();
+        fields.sort();
+        let op = operations::record(
+            &p.node,
+            kind::PROCESS_UPDATE,
+            json!({
+                "process": p.id,
+                "name": p.name,
+                "instance_id": p.instance_id,
+                "runtime": p.runtime,
+                "fields": fields,
+            }),
+        )
+        .await?;
+        let payload = json!({"spec": spec});
+        Ok(Some((p.id, op, payload)))
+    })
+    .await?;
+    let Some((id, op, payload)) = next else {
+        return Ok(None);
+    };
+    operations::run(state, op.clone(), move |s| jobs::update(s, payload, id));
+    Ok(Some(op))
 }
 
 async fn update_operation(

@@ -1038,8 +1038,6 @@ fn format_hub_start_error(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
 
     fn test_host(name: &str) -> (Arc<LocalHost>, PathBuf) {
@@ -1061,9 +1059,7 @@ mod tests {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap_or_default();
         }
-        std::fs::write(path, body).unwrap_or_else(|e| panic!("{e}"));
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| panic!("{e}"));
+        conn_support::test_util::executable(path, body).unwrap_or_else(|e| panic!("{e}"));
     }
 
     #[test]

@@ -46,7 +46,7 @@ id's, or in `unserved_calls` when no operationId exists): client, source line, k
 A historical GAP call's `retirement` carries the owner and calling file from `inventory.json` and
 the reason from `operations.txt`. `classified_non_calls` keeps the callers' non-calls (the
 inactive native attention sender, the test-only `list_panels` helper, panel bridge grants,
-fixtures, transports); `panel_bridge` names the grants that let an `orbit.gateway` panel forward
+fixtures, transports); `panel_bridge` names the grants that let an `api.send` panel forward
 any `/api/v1` request.
 
 Each served operation gets a `use` summary: `in_tree` (`shipped`, `declared` for an allowlist arm
@@ -137,7 +137,7 @@ The native attention sender is inactive (it returns `None`) and sends nothing.
 - The registering line comes from a source scan of route calls whose name is a literal or a
   constant in the same file. A route registered another way fails as `source registers no route`.
 - Callers are a static source scan (see `callers.md`, Limits). A call built entirely at
-  runtime is not seen, and what a panel holding `orbit.gateway` or an operator's tool calls is
+  runtime is not seen, and what a panel holding `api.send` or an operator's tool calls is
   unknown here.
 - The `doctor` operation is registered under the bare name `doctor`, not `node:doctor`; the
   inventory reports it as it is.

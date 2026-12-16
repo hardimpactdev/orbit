@@ -1,0 +1,722 @@
+//! Shared protocol types, constants, budgets, and policy for the `macos.polar_release` action.
+//!
+//! `macos.polar_release` is a Hub-only internal sealed action targeting the physical signing Mac
+//! (`nick`). It splits automated Conn iOS release delivery to Nick's paired iPhone (`Polar`) into
+//! two strictly bounded, fail-closed phases:
+//!
+//! 1. `phase = "prepare"` ([`PolarOrder::Prepare`] -> [`PolarReceipt::Prepared`]): verifies the
+//!    physical `nick` host and active primary Aqua session, allocates and persists a strictly
+//!    monotonic decimal build number (`> installed Polar`, `> 144`, and `> local high-water`),
+//!    clones stopped `nick-vm` under VMPal's max-2 VM budget, builds an unsigned Release `Conn.app`
+//!    from pinned `hardimpactdev/orbit` and private `design-kit` commits inside the disposable
+//!    clone, copies the unsigned ZIP back to `nick`, assembles immutable release evidence on the
+//!    host, retains both privately, and unconditionally stops/deletes the disposable clone.
+//! 2. `phase = "deliver"` ([`PolarOrder::Deliver`] -> [`PolarReceipt::Delivered`]): revalidates
+//!    the exact same successful prepared run on `nick` (binding `release_id`, `source_commit`,
+//!    `ci_run_id`, `ci_run_attempt`, `build_number`, `unsigned_sha256`, and `evidence_sha256`),
+//!    refuses fresh signing after any ambiguous prior delivery, and runs the embedded trusted
+//!    `ios_release.py` under `/usr/local/bin/python3 -I` with `Conn-Release.xcent` and pinned
+//!    Polar config to perform a strictly newer in-place install (`app_launched: false`).
+
+use std::fmt;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::macos_signing::{Sha256Hex, is_valid_source_commit};
+
+/// The sole Orbit physical macOS node permitted to execute `macos.polar_release`.
+pub const POLAR_HOST: &str = "nick";
+
+/// The sole stopped VMPal template VM permitted for disposable Polar release build clones.
+pub const POLAR_TEMPLATE_VM: &str = "nick-vm";
+
+/// The sole public GitHub repository approved for Polar release builds.
+pub const APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
+
+/// The sole Git ref recorded and accepted for Polar release builds.
+pub const APPROVED_REF: &str = "refs/heads/main";
+
+/// Exact pinned private `design-kit` commit SHA staged into the disposable build clone.
+pub const APPROVED_DESIGNKIT_COMMIT: &str = "74bd1a005da9718a6f100479e91149bcc96822c1";
+
+/// Expected iOS bundle identifier for Conn on Polar.
+pub const POLAR_BUNDLE_ID: &str = "com.nckrtl.conn.ios";
+
+/// Expected Apple Developer TeamIdentifier for Polar signing.
+pub const POLAR_TEAM_ID: &str = "9SVJ4SYB9B";
+
+/// Minimum baseline build number floor: allocated builds must be strictly greater than this value
+/// (as well as strictly greater than the installed Polar build and local high-water).
+pub const POLAR_BASELINE_BUILD_NUMBER: u64 = 144;
+
+/// Maximum concurrent macOS VMs permitted on `nick` (Apple Virtualization limit).
+pub const MAX_RUNNING_VMS: usize = 2;
+
+/// Maximum unsigned `Conn.app` ZIP size accepted or retained (256 MiB, matching `ios_release.py`).
+pub const MAX_UNSIGNED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum immutable release evidence JSON size accepted or retained (8 MiB).
+pub const MAX_EVIDENCE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Overall timeout budget for `phase = "prepare"` (120 minutes, including cleanup margin).
+pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(120 * 60);
+
+/// Overall timeout budget for `phase = "deliver"` (15 minutes, including cleanup margin).
+pub const DELIVER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Cleanup safety margin reserved inside each phase budget so disposable VMs and scratch staging
+/// are torn down before the order deadline expires.
+pub const CLEANUP_MARGIN: Duration = Duration::from_secs(3 * 60);
+
+/// Active work budget for `phase = "prepare"` before reserving [`CLEANUP_MARGIN`] (117 minutes).
+pub const PREPARE_WORK_BUDGET: Duration = Duration::from_secs(117 * 60);
+
+/// Active work budget for `phase = "deliver"` before reserving [`CLEANUP_MARGIN`] (12 minutes).
+pub const DELIVER_WORK_BUDGET: Duration = Duration::from_secs(12 * 60);
+
+/// Exact JSON field names emitted on [`PolarReceipt::Prepared`].
+pub const PREPARED_RECEIPT_FIELDS: &[&str] = &[
+    "phase",
+    "release_id",
+    "source_commit",
+    "marketing_version",
+    "build_number",
+    "unsigned_sha256",
+    "evidence_sha256",
+    "unsigned_bytes",
+];
+
+/// Exact JSON field names emitted on [`PolarReceipt::Delivered`].
+pub const DELIVERED_RECEIPT_FIELDS: &[&str] = &[
+    "phase",
+    "release_id",
+    "source_commit",
+    "marketing_version",
+    "build_number",
+    "unsigned_sha256",
+    "status",
+    "signed_sha256",
+    "app_launched",
+];
+
+/// Stable machine-readable error codes returned by `macos.polar_release`.
+///
+/// Only [`UNAVAILABLE`], [`BUSY`], and [`SESSION_UNAVAILABLE`] are transient retryable errors;
+/// authorization, host, policy, and evidence failures must never be retried automatically.
+pub mod error_code {
+    /// Order JSON or static policy validation failed before touching host tools or state.
+    pub const VALIDATION_FAILED: &str = "validation.failed";
+    /// Transient: Polar device unreachable/unpaired or VMPal capacity limit reached.
+    pub const UNAVAILABLE: &str = "polar.unavailable";
+    /// Transient: another Polar release or VMPal operation holds the host lock, or `nick-vm` is running.
+    pub const BUSY: &str = "polar.busy";
+    /// Transient: non-root daemon, inactive primary Aqua GUI session, or non-interactive Keychain locked.
+    pub const SESSION_UNAVAILABLE: &str = "polar.session_unavailable";
+    /// Non-retryable: action arrived on a node other than physical macOS host `nick` (or inside a VM).
+    pub const HOST_REFUSED: &str = "polar.host_refused";
+    /// Non-retryable: unauthorized source, bad pin, downgrade refusal, or signing/entitlements policy breach.
+    pub const POLICY_VIOLATION: &str = "polar.policy_violation";
+    /// Non-retryable: missing, stale, corrupt, or mismatched prepared release record, artifact, or evidence.
+    pub const EVIDENCE_INVALID: &str = "polar.evidence_invalid";
+    /// Non-retryable: prepare phase failed (git staging, clone build, artifact inspection, or retention).
+    pub const PREPARE_FAILED: &str = "polar.prepare_failed";
+    /// Non-retryable: deliver phase failed (ambiguous prior delivery, signing/verify failure, or Polar install failure).
+    pub const DELIVER_FAILED: &str = "polar.deliver_failed";
+
+    /// Returns `true` only for stable transient Polar error codes safe for bounded retry.
+    ///
+    /// Authorization, host, policy, and invalid-evidence errors always return `false`.
+    #[must_use]
+    pub fn is_transient(code: &str) -> bool {
+        matches!(code, UNAVAILABLE | BUSY | SESSION_UNAVAILABLE)
+    }
+}
+
+/// Builds the canonical `release_id` (`"polar-<40hex>"`) for a validated 40-char lowercase Git SHA.
+#[must_use]
+pub fn release_id_for_commit(source_commit: &str) -> Option<String> {
+    is_valid_source_commit(source_commit).then(|| format!("polar-{source_commit}"))
+}
+
+/// Validates a canonical `release_id` (`"polar-<40hex>"`).
+#[must_use]
+pub fn is_valid_release_id(release_id: &str) -> bool {
+    release_id
+        .strip_prefix("polar-")
+        .is_some_and(is_valid_source_commit)
+}
+
+/// Parses a strict positive base-10 integer build number (`^[1-9][0-9]*$`, no leading zeroes).
+#[must_use]
+pub fn parse_build_number(text: &str) -> Option<u64> {
+    if text.is_empty()
+        || text.len() > 19
+        || text.starts_with('0')
+        || !text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    text.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Validates an iOS marketing version (`MAJOR.MINOR` or `MAJOR.MINOR.PATCH`, matching
+/// `conn/apps/ios/scripts/ios_release.py`).
+#[must_use]
+pub fn is_valid_marketing_version(version: &str) -> bool {
+    if version.is_empty() || version.len() > 32 {
+        return false;
+    }
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+    };
+    let mut parts = version.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(major), Some(minor), None, None) => valid_part(major) && valid_part(minor),
+        (Some(major), Some(minor), Some(patch), None) => {
+            valid_part(major) && valid_part(minor) && valid_part(patch)
+        }
+        _ => false,
+    }
+}
+
+/// Hub-approved sealed order payload for [`crate::action::MACOS_POLAR_RELEASE`].
+///
+/// Internally tagged by `"phase"` (`"prepare"` or `"deliver"`), rejecting unknown fields so
+/// callers cannot inject untrusted paths, repositories, device IDs, or signing flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PolarOrder {
+    /// Allocate build number, build unsigned Release `Conn.app` in a disposable `nick-vm` clone,
+    /// assemble and verify evidence on `nick`, and retain privately.
+    Prepare {
+        /// Canonical release identifier (`"polar-<40hex>"`, matching `source_commit`).
+        release_id: String,
+        /// Immutable 40-character lowercase Git commit SHA on `hardimpactdev/orbit` `main`.
+        source_commit: String,
+        /// Positive GitHub Actions workflow run ID that passed required checks.
+        ci_run_id: u64,
+        /// Positive GitHub Actions run attempt number.
+        ci_run_attempt: u32,
+    },
+    /// Revalidate the exact retained prepared release and run trusted `ios_release.py` to sign and
+    /// install in-place on Polar without launching the app.
+    Deliver {
+        /// Canonical release identifier (`"polar-<40hex>"`, matching `source_commit`).
+        release_id: String,
+        /// Immutable 40-character lowercase Git commit SHA on `hardimpactdev/orbit` `main`.
+        source_commit: String,
+        /// Positive GitHub Actions workflow run ID matching the prepared run.
+        ci_run_id: u64,
+        /// Positive GitHub Actions run attempt matching the prepared run.
+        ci_run_attempt: u32,
+        /// Exact decimal build number allocated during `prepare` (must be `> 144`).
+        build_number: String,
+        /// Exact 64-character lowercase SHA-256 of the prepared unsigned `Conn.app` ZIP.
+        unsigned_sha256: Sha256Hex,
+        /// Exact 64-character lowercase SHA-256 of the prepared immutable `evidence.json`.
+        evidence_sha256: Sha256Hex,
+    },
+}
+
+impl PolarOrder {
+    /// Returns the order's canonical `release_id`.
+    #[must_use]
+    pub fn release_id(&self) -> &str {
+        match self {
+            Self::Prepare { release_id, .. } | Self::Deliver { release_id, .. } => release_id,
+        }
+    }
+
+    /// Returns the order's pinned `source_commit`.
+    #[must_use]
+    pub fn source_commit(&self) -> &str {
+        match self {
+            Self::Prepare { source_commit, .. } | Self::Deliver { source_commit, .. } => {
+                source_commit
+            }
+        }
+    }
+
+    /// Returns the order's `ci_run_id`.
+    #[must_use]
+    pub const fn ci_run_id(&self) -> u64 {
+        match self {
+            Self::Prepare { ci_run_id, .. } | Self::Deliver { ci_run_id, .. } => *ci_run_id,
+        }
+    }
+
+    /// Returns the order's `ci_run_attempt`.
+    #[must_use]
+    pub const fn ci_run_attempt(&self) -> u32 {
+        match self {
+            Self::Prepare { ci_run_attempt, .. } | Self::Deliver { ci_run_attempt, .. } => {
+                *ci_run_attempt
+            }
+        }
+    }
+
+    /// Returns the total timeout budget for this phase (including [`CLEANUP_MARGIN`]).
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        match self {
+            Self::Prepare { .. } => PREPARE_TIMEOUT,
+            Self::Deliver { .. } => DELIVER_TIMEOUT,
+        }
+    }
+
+    /// Returns the active work budget for this phase before reserving [`CLEANUP_MARGIN`].
+    #[must_use]
+    pub const fn work_budget(&self) -> Duration {
+        match self {
+            Self::Prepare { .. } => PREPARE_WORK_BUDGET,
+            Self::Deliver { .. } => DELIVER_WORK_BUDGET,
+        }
+    }
+
+    /// Validates static order invariants before touching host state, VMs, or Apple tools.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic when any identifier, commit SHA, CI run metadata, or
+    /// build number violates the closed Polar release contract.
+    pub fn validate(&self) -> Result<(), String> {
+        let source_commit = self.source_commit();
+        if !is_valid_source_commit(source_commit) {
+            return Err(
+                "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+            );
+        }
+        let expected_release_id = format!("polar-{source_commit}");
+        if self.release_id() != expected_release_id {
+            return Err(format!(
+                "release_id must match canonical polar-<source_commit> ({expected_release_id})"
+            ));
+        }
+        if self.ci_run_id() == 0 {
+            return Err("ci_run_id must be a positive integer".into());
+        }
+        if self.ci_run_attempt() == 0 {
+            return Err("ci_run_attempt must be a positive integer".into());
+        }
+        if let Self::Deliver { build_number, .. } = self {
+            let parsed = parse_build_number(build_number).ok_or_else(|| {
+                "build_number must be a positive base-10 decimal integer string".to_owned()
+            })?;
+            if parsed <= POLAR_BASELINE_BUILD_NUMBER {
+                return Err(format!(
+                    "build_number {parsed} must be strictly greater than baseline {POLAR_BASELINE_BUILD_NUMBER}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Closed delivery outcome reported by [`PolarReceipt::Delivered`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    /// Verified newer build was signed, retained, installed in-place on Polar, and confirmed.
+    Installed,
+    /// Exact same prepared build/digest was already verified installed on Polar (idempotent replay).
+    AlreadyInstalled,
+    /// Polar already held the exact same `(marketing_version, build_number)` from another install.
+    SkippedEqual,
+}
+
+impl DeliveryStatus {
+    /// Returns the wire snake_case string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::AlreadyInstalled => "already_installed",
+            Self::SkippedEqual => "skipped_equal",
+        }
+    }
+}
+
+impl fmt::Display for DeliveryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed redacted receipt returned by [`crate::action::MACOS_POLAR_RELEASE`].
+///
+/// Never carries local filesystem paths, personal certificate labels, provisioning profiles,
+/// UDIDs, CoreDevice IDs, or secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum PolarReceipt {
+    /// Receipt for a completed `phase = "prepare"` order.
+    Prepared {
+        /// Canonical release identifier (`"polar-<40hex>"`).
+        release_id: String,
+        /// Pinned 40-character lowercase Git commit SHA.
+        source_commit: String,
+        /// Verified `CFBundleShortVersionString` read from `Conn.app/Info.plist`.
+        marketing_version: String,
+        /// Allocated monotonic decimal `CFBundleVersion` persisted for this release.
+        build_number: String,
+        /// SHA-256 digest of the privately retained unsigned `Conn.app` ZIP.
+        unsigned_sha256: Sha256Hex,
+        /// SHA-256 digest of the privately retained immutable `evidence.json`.
+        evidence_sha256: Sha256Hex,
+        /// Exact byte size of the retained unsigned `Conn.app` ZIP.
+        unsigned_bytes: u64,
+    },
+    /// Receipt for a completed `phase = "deliver"` order.
+    Delivered {
+        /// Canonical release identifier (`"polar-<40hex>"`).
+        release_id: String,
+        /// Pinned 40-character lowercase Git commit SHA.
+        source_commit: String,
+        /// Verified `CFBundleShortVersionString`.
+        marketing_version: String,
+        /// Verified decimal `CFBundleVersion`.
+        build_number: String,
+        /// SHA-256 digest of the unsigned `Conn.app` ZIP bound to this delivery.
+        unsigned_sha256: Sha256Hex,
+        /// Closed delivery status (`installed`, `already_installed`, or `skipped_equal`).
+        status: DeliveryStatus,
+        /// SHA-256 digest of the privately retained signed `Conn.app` ZIP when signed/replayed.
+        signed_sha256: Option<Sha256Hex>,
+        /// Always `false`: Polar release never launches the app.
+        app_launched: bool,
+    },
+}
+
+impl PolarReceipt {
+    /// Verifies this receipt matches the Hub-approved [`PolarOrder`] and static policy invariants.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic when phase, identifiers, digests, version/build
+    /// bounds, status/signature pairing, or `app_launched == false` are violated.
+    pub fn validate_against(&self, order: &PolarOrder) -> Result<(), String> {
+        match (order, self) {
+            (
+                PolarOrder::Prepare {
+                    release_id: want_release,
+                    source_commit: want_commit,
+                    ..
+                },
+                Self::Prepared {
+                    release_id,
+                    source_commit,
+                    marketing_version,
+                    build_number,
+                    unsigned_bytes,
+                    ..
+                },
+            ) => {
+                if release_id != want_release {
+                    return Err("receipt release_id does not match prepare order".into());
+                }
+                if source_commit != want_commit {
+                    return Err("receipt source_commit does not match prepare order".into());
+                }
+                if !is_valid_marketing_version(marketing_version) {
+                    return Err("receipt marketing_version is invalid".into());
+                }
+                let parsed_build = parse_build_number(build_number)
+                    .ok_or_else(|| "receipt build_number is invalid".to_owned())?;
+                if parsed_build <= POLAR_BASELINE_BUILD_NUMBER {
+                    return Err(format!(
+                        "receipt build_number {parsed_build} must exceed baseline {POLAR_BASELINE_BUILD_NUMBER}"
+                    ));
+                }
+                if *unsigned_bytes == 0 || *unsigned_bytes > MAX_UNSIGNED_ARCHIVE_BYTES {
+                    return Err(format!(
+                        "receipt unsigned_bytes {unsigned_bytes} must be within 1..={MAX_UNSIGNED_ARCHIVE_BYTES}"
+                    ));
+                }
+                Ok(())
+            }
+            (
+                PolarOrder::Deliver {
+                    release_id: want_release,
+                    source_commit: want_commit,
+                    build_number: want_build,
+                    unsigned_sha256: want_unsigned,
+                    ..
+                },
+                Self::Delivered {
+                    release_id,
+                    source_commit,
+                    marketing_version,
+                    build_number,
+                    unsigned_sha256,
+                    status,
+                    signed_sha256,
+                    app_launched,
+                },
+            ) => {
+                if release_id != want_release {
+                    return Err("receipt release_id does not match deliver order".into());
+                }
+                if source_commit != want_commit {
+                    return Err("receipt source_commit does not match deliver order".into());
+                }
+                if !is_valid_marketing_version(marketing_version) {
+                    return Err("receipt marketing_version is invalid".into());
+                }
+                if build_number != want_build {
+                    return Err("receipt build_number does not match deliver order".into());
+                }
+                if unsigned_sha256 != want_unsigned {
+                    return Err("receipt unsigned_sha256 does not match deliver order".into());
+                }
+                if *app_launched {
+                    return Err("receipt must confirm app_launched is false".into());
+                }
+                match status {
+                    DeliveryStatus::Installed | DeliveryStatus::AlreadyInstalled
+                        if signed_sha256.is_none() =>
+                    {
+                        return Err(format!(
+                            "receipt status {status} requires a verified signed_sha256"
+                        ));
+                    }
+                    DeliveryStatus::SkippedEqual if signed_sha256.is_some() => {
+                        return Err(
+                            "receipt status skipped_equal must not carry signed_sha256".into()
+                        );
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            _ => Err("receipt phase does not match order phase".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::*;
+
+    const SAMPLE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SAMPLE_SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SAMPLE_SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SAMPLE_SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    fn sample_prepare() -> PolarOrder {
+        PolarOrder::Prepare {
+            release_id: release_id_for_commit(SAMPLE_COMMIT).expect("valid release id"),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 123_456,
+            ci_run_attempt: 1,
+        }
+    }
+
+    fn sample_deliver() -> PolarOrder {
+        PolarOrder::Deliver {
+            release_id: release_id_for_commit(SAMPLE_COMMIT).expect("valid release id"),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 123_456,
+            ci_run_attempt: 1,
+            build_number: "145".into(),
+            unsigned_sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+            evidence_sha256: Sha256Hex::parse(SAMPLE_SHA_B).expect("sha"),
+        }
+    }
+
+    #[test]
+    fn polar_orders_round_trip_with_internal_phase_tag_and_budgets() {
+        let prep = sample_prepare();
+        prep.validate().expect("prepare valid");
+        assert_eq!(prep.timeout(), PREPARE_TIMEOUT);
+        assert_eq!(prep.work_budget(), PREPARE_WORK_BUDGET);
+        let prep_wire = serde_json::to_value(&prep).expect("serialize prepare");
+        assert_eq!(prep_wire["phase"], json!("prepare"));
+        assert_eq!(
+            prep_wire["release_id"],
+            json!(format!("polar-{SAMPLE_COMMIT}"))
+        );
+        let prep_back: PolarOrder = serde_json::from_value(prep_wire).expect("deserialize");
+        assert_eq!(prep_back, prep);
+
+        let deliv = sample_deliver();
+        deliv.validate().expect("deliver valid");
+        assert_eq!(deliv.timeout(), DELIVER_TIMEOUT);
+        assert_eq!(deliv.work_budget(), DELIVER_WORK_BUDGET);
+        let deliv_wire = serde_json::to_value(&deliv).expect("serialize deliver");
+        assert_eq!(deliv_wire["phase"], json!("deliver"));
+        assert_eq!(deliv_wire["build_number"], json!("145"));
+        let deliv_back: PolarOrder = serde_json::from_value(deliv_wire).expect("deserialize");
+        assert_eq!(deliv_back, deliv);
+    }
+
+    #[test]
+    fn rejects_invalid_orders_unknown_fields_and_baseline_downgrades() {
+        // Unknown fields rejected on both phases.
+        for base in [sample_prepare(), sample_deliver()] {
+            let mut wire = serde_json::to_value(&base).expect("serialize");
+            wire["repository"] = json!("evil/repo");
+            assert!(serde_json::from_value::<PolarOrder>(wire).is_err());
+
+            let mut wire_path = serde_json::to_value(&base).expect("serialize");
+            wire_path["artifact_path"] = json!("/tmp/evil.zip");
+            assert!(serde_json::from_value::<PolarOrder>(wire_path).is_err());
+        }
+
+        // Unknown phase rejected.
+        assert!(
+            serde_json::from_value::<PolarOrder>(json!({
+                "phase": "launch",
+                "release_id": format!("polar-{SAMPLE_COMMIT}"),
+                "source_commit": SAMPLE_COMMIT,
+                "ci_run_id": 1,
+                "ci_run_attempt": 1
+            }))
+            .is_err()
+        );
+
+        // Mismatched release_id/commit, zero run id/attempt, bad build numbers rejected.
+        let bad_release = PolarOrder::Prepare {
+            release_id: "polar-ffffffffffffffffffffffffffffffffffffffff".into(),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 1,
+            ci_run_attempt: 1,
+        };
+        assert!(bad_release.validate().is_err());
+
+        let zero_run = PolarOrder::Prepare {
+            release_id: format!("polar-{SAMPLE_COMMIT}"),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 0,
+            ci_run_attempt: 1,
+        };
+        assert!(zero_run.validate().is_err());
+
+        for bad_build in ["", "0", "0145", "144", "143", "145.1", "-145", "abc"] {
+            let deliv = PolarOrder::Deliver {
+                release_id: format!("polar-{SAMPLE_COMMIT}"),
+                source_commit: SAMPLE_COMMIT.into(),
+                ci_run_id: 1,
+                ci_run_attempt: 1,
+                build_number: bad_build.into(),
+                unsigned_sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+                evidence_sha256: Sha256Hex::parse(SAMPLE_SHA_B).expect("sha"),
+            };
+            assert!(deliv.validate().is_err(), "bad build {bad_build:?}");
+        }
+    }
+
+    #[test]
+    fn receipts_round_trip_validate_and_tolerate_future_additive_fields() {
+        let prep_order = sample_prepare();
+        let prepared = PolarReceipt::Prepared {
+            release_id: format!("polar-{SAMPLE_COMMIT}"),
+            source_commit: SAMPLE_COMMIT.into(),
+            marketing_version: "0.1.0".into(),
+            build_number: "145".into(),
+            unsigned_sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+            evidence_sha256: Sha256Hex::parse(SAMPLE_SHA_B).expect("sha"),
+            unsigned_bytes: 12_345_678,
+        };
+        prepared
+            .validate_against(&prep_order)
+            .expect("prepared receipt valid");
+        let prep_wire = serde_json::to_value(&prepared).expect("serialize");
+        let prep_keys: BTreeSet<&str> = prep_wire
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(prep_keys, PREPARED_RECEIPT_FIELDS.iter().copied().collect());
+        let mut future_prep = prep_wire;
+        future_prep["added_later"] = json!(true);
+        assert_eq!(
+            serde_json::from_value::<PolarReceipt>(future_prep).expect("rolling upgrade"),
+            prepared
+        );
+
+        let deliv_order = sample_deliver();
+        let delivered = PolarReceipt::Delivered {
+            release_id: format!("polar-{SAMPLE_COMMIT}"),
+            source_commit: SAMPLE_COMMIT.into(),
+            marketing_version: "0.1.0".into(),
+            build_number: "145".into(),
+            unsigned_sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+            status: DeliveryStatus::Installed,
+            signed_sha256: Some(Sha256Hex::parse(SAMPLE_SHA_C).expect("sha")),
+            app_launched: false,
+        };
+        delivered
+            .validate_against(&deliv_order)
+            .expect("delivered receipt valid");
+        let deliv_wire = serde_json::to_value(&delivered).expect("serialize");
+        let deliv_keys: BTreeSet<&str> = deliv_wire
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            deliv_keys,
+            DELIVERED_RECEIPT_FIELDS.iter().copied().collect()
+        );
+        assert_eq!(deliv_wire["status"], json!("installed"));
+        assert_eq!(deliv_wire["app_launched"], json!(false));
+
+        // Phase mismatch, app_launched=true, and invalid status/signed_sha256 pairing rejected.
+        assert!(prepared.validate_against(&deliv_order).is_err());
+        assert!(delivered.validate_against(&prep_order).is_err());
+
+        let launched = PolarReceipt::Delivered {
+            release_id: format!("polar-{SAMPLE_COMMIT}"),
+            source_commit: SAMPLE_COMMIT.into(),
+            marketing_version: "0.1.0".into(),
+            build_number: "145".into(),
+            unsigned_sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+            status: DeliveryStatus::Installed,
+            signed_sha256: Some(Sha256Hex::parse(SAMPLE_SHA_C).expect("sha")),
+            app_launched: true,
+        };
+        assert!(launched.validate_against(&deliv_order).is_err());
+
+        let skipped_ok = PolarReceipt::Delivered {
+            release_id: format!("polar-{SAMPLE_COMMIT}"),
+            source_commit: SAMPLE_COMMIT.into(),
+            marketing_version: "0.1.0".into(),
+            build_number: "145".into(),
+            unsigned_sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+            status: DeliveryStatus::SkippedEqual,
+            signed_sha256: None,
+            app_launched: false,
+        };
+        skipped_ok
+            .validate_against(&deliv_order)
+            .expect("skipped_equal without signed_sha256 is valid");
+    }
+
+    #[test]
+    fn transient_error_classification_excludes_policy_and_evidence_failures() {
+        assert!(error_code::is_transient(error_code::UNAVAILABLE));
+        assert!(error_code::is_transient(error_code::BUSY));
+        assert!(error_code::is_transient(error_code::SESSION_UNAVAILABLE));
+
+        for non_retryable in [
+            error_code::VALIDATION_FAILED,
+            error_code::HOST_REFUSED,
+            error_code::POLICY_VIOLATION,
+            error_code::EVIDENCE_INVALID,
+            error_code::PREPARE_FAILED,
+            error_code::DELIVER_FAILED,
+        ] {
+            assert!(
+                !error_code::is_transient(non_retryable),
+                "{non_retryable} must never be classified transient"
+            );
+        }
+    }
+}

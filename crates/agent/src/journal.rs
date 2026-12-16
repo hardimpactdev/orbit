@@ -37,11 +37,18 @@ pub enum Recall {
 
 /// Whether an order of `kind` must never run a second time. A `database.write` runs its SQL in autocommit: when the
 /// agent stopped after the database committed and before the journal stored the result, running it again would apply
-/// the write twice. A `macos.app_sign` order publishes signed artifact chunks under one single-use output object key:
-/// when the agent stopped mid-signing or mid-upload, re-running the same order would risk ambiguous or corrupted
-/// output; the caller must issue a fresh order with a new output key.
+/// the write twice. A `ci.scaleset_run` consumes a one-use GitHub Actions JIT configuration and runs an ephemeral job.
+/// A `macos.app_sign` order publishes signed artifact chunks under one single-use output object key: when the agent
+/// stopped mid-signing or mid-upload, re-running the same order would risk ambiguous or corrupted output; the caller
+/// must issue a fresh order with a new output key.
 pub fn at_most_once(kind: &str) -> bool {
-    matches!(kind, action::DATABASE_WRITE | action::MACOS_APP_SIGN)
+    matches!(
+        kind,
+        action::DATABASE_WRITE
+            | action::CI_SCALESET_RUN
+            | action::MACOS_APP_SIGN
+            | action::MACOS_POLAR_RELEASE
+    )
 }
 
 /// The failure of an at-most-once order that started and has no stored result.
@@ -51,9 +58,17 @@ fn interrupted(kind: &str) -> ActionError {
             "database.write_outcome_unknown",
             "the agent stopped while the database.write ran; it may have committed",
         ),
+        action::CI_SCALESET_RUN => ActionError::coded(
+            "ci.scaleset_interrupted",
+            "the agent stopped while the ci.scaleset_run ran; the one-use JIT configuration cannot be replayed",
+        ),
         action::MACOS_APP_SIGN => ActionError::coded(
             "operation.interrupted",
             "macos.app_sign was interrupted before completion; send a fresh signing order with a new output key",
+        ),
+        action::MACOS_POLAR_RELEASE => ActionError::coded(
+            "operation.interrupted",
+            "macos.polar_release was interrupted before completion; inspect state or send a fresh order with a new id",
         ),
         _ => ActionError::coded(
             "operation.interrupted",
@@ -337,6 +352,32 @@ mod tests {
     }
 
     #[test]
+    fn a_started_ci_scaleset_run_is_answered_as_interrupted_and_never_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let id = "op.ci.scaleset-run.0";
+        assert!(at_most_once(action::CI_SCALESET_RUN));
+        assert_eq!(
+            journal.recall(id, action::CI_SCALESET_RUN).unwrap(),
+            Recall::New
+        );
+        journal.start(id, action::CI_SCALESET_RUN).unwrap();
+
+        let Recall::Answer(answer) = journal.recall(id, action::CI_SCALESET_RUN).unwrap() else {
+            panic!("a started ci.scaleset_run resumed");
+        };
+        assert!(!answer.ok);
+        assert_eq!(
+            answer.error_code.as_deref(),
+            Some("ci.scaleset_interrupted")
+        );
+        assert_eq!(
+            journal.recall(id, action::CI_SCALESET_RUN).unwrap(),
+            Recall::Answer(answer)
+        );
+    }
+
+    #[test]
     fn a_started_macos_app_sign_is_fenced_as_interrupted_and_never_resumes() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(dir.path()).unwrap();
@@ -356,6 +397,48 @@ mod tests {
         assert_eq!(
             journal.recall(id, action::MACOS_APP_SIGN).unwrap(),
             Recall::Answer(answer)
+        );
+    }
+
+    #[test]
+    fn a_started_macos_polar_release_is_fenced_and_a_finished_one_replays_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        assert!(at_most_once(action::MACOS_POLAR_RELEASE));
+
+        // 1. Interrupted order never resumes blindly.
+        let id = "op.macos.polar.0";
+        assert_eq!(
+            journal.recall(id, action::MACOS_POLAR_RELEASE).unwrap(),
+            Recall::New
+        );
+        journal.start(id, action::MACOS_POLAR_RELEASE).unwrap();
+        let Recall::Answer(answer) = journal.recall(id, action::MACOS_POLAR_RELEASE).unwrap()
+        else {
+            panic!("a started macos.polar_release resumed");
+        };
+        assert!(!answer.ok);
+        assert_eq!(answer.error_code.as_deref(), Some("operation.interrupted"));
+        assert_eq!(
+            journal.recall(id, action::MACOS_POLAR_RELEASE).unwrap(),
+            Recall::Answer(answer)
+        );
+
+        // 2. Completed order safely replays its stored receipt without re-running.
+        let done_id = "op.macos.polar.1";
+        let receipt = ActionResult::success(
+            uuid::Uuid::new_v4(),
+            serde_json::json!({"phase": "prepared", "build_number": "145"}),
+        );
+        journal.start(done_id, action::MACOS_POLAR_RELEASE).unwrap();
+        journal
+            .put(done_id, action::MACOS_POLAR_RELEASE, &receipt)
+            .unwrap();
+        assert_eq!(
+            journal
+                .recall(done_id, action::MACOS_POLAR_RELEASE)
+                .unwrap(),
+            Recall::Answer(receipt)
         );
     }
 

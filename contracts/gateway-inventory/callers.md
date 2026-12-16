@@ -27,7 +27,7 @@ The scanner reads the `roots` in `callers.json` and skips comments, test code an
 - `contract_request(&<op>::OPERATION…)` and `HeldSessionFlow::new(…)`, the calls that the Rust definitions in `contracts/gateway-operations` make;
 - each arm of conn-orbit's allowlist (`is_allowed_conn_method`, `is_root_call`), expanded into one method and path shape per arm (18 today);
 - relative joins of the clients listed in `extractors`: the managed target's `self.post`, `orbit_link`'s `self.call`, the agent's `api_get`, the iPhone's `gatewayBase` with its whole chain of `.appending(path:)`/`.appending(component:)`, and every tasks panel path that starts with `/` or `${ORBIT_BASE}`;
-- every `orbit.gateway` panel capability (`CAPABILITY_ORBIT_GATEWAY` or the manifest string), counted per file.
+- every `api.send` panel capability (`CAPABILITY_API_SEND` or the manifest string), counted per file.
 
 In a path shape, every templated segment is `{}`. A literal segment matches only a literal segment, so `GET /api/v1/instances/resolve` is not `instance-show`. The method must be equal. Parameter names never matter.
 
@@ -67,7 +67,7 @@ A gap (`retirement-candidate`, `deferred`, `repair` or `test-only`) needs an own
 
 ## State at this tree
 
-There are 101 rows. 74 of them give 78 call records, and 27 make no call.
+Of the 104 rows, 74 give 78 call records and 30 make no call. Ten of those 30 track the `api.send` capability in bridge code and panel manifests.
 
 - **Allowlist arms (18)** are permissions, not calls. Each one is a call that conn-orbit may send.
 - **Uses (60)** are the calls that code makes: 59 in shipped code, and 1 that only tests run (`GET /api/v1/conn/panels`, which the allowlist also refuses).
@@ -87,6 +87,6 @@ The scanner checks source text, not runtime behavior:
 - A call whose path is built entirely at runtime, with no literal, no listed join, no allowlist arm and no pinned boundary, is not seen. Every Conn path into the Gateway today passes through one of these.
 - A boundary is pinned by its own pattern. A change that keeps the pattern but changes what the guard admits elsewhere in the function is not seen.
 - A method is read from code near the call. A method passed in from far away (a variable set in another function) shows as `?`, and the row says which calls it makes.
-- External and custom panels that hold `orbit.gateway` can send any request below `/api/v1` through the panel bridge. Their calls are unknown here. Only the grants are inventoried.
+- External and custom panels that hold `api.send` can relay requests (including below `/api/v1`) through the panel bridge. Their calls are unknown here. Only the grants are inventoried.
 - `dev_scope` is not checked for calls.
 - Nothing here measures live traffic.

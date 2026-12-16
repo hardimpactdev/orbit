@@ -179,18 +179,41 @@ impl Provider for ClaudeProvider {
     }
 
     /// A Claude selection takes effect at the next turn (`turnScopedSelectionTransition`).
-    /// An explicit effort the chosen model does not offer is refused here, before the thread
-    /// stores it: the turn would run at the model's default instead.
+    /// Refused here, before the thread stores it, in this order:
+    /// - a model the instance's last status names as needing a newer Claude Code (the turn
+    ///   would fail); only on a change of model;
+    /// - an explicit effort the chosen model does not offer in the catalog (the turn would run
+    ///   at the model's default instead);
+    /// - an explicit ranked effort the instance's last status no longer offers for the model,
+    ///   because a settings ceiling removed it from the advertised choices.
     fn plan_selection_transition(
         &self,
         input: &conn_provider::SelectionTransitionInput,
     ) -> conn_provider::SelectionTransitionPlan {
         let target = conn_contract::to_json(&input.target);
-        match self
-            .config
-            .custom_models
-            .unsupported_effort(&target, &self.config.model_manifest)
-        {
+        // One status snapshot for every decision of this plan.
+        let status = lock(&self.status);
+        // Only a change of model is checked: an effort change keeps the thread's model.
+        let model_changes = conn_contract::to_json(&input.current)["model"] != target["model"];
+        let update_required = if model_changes {
+            status.as_ref().and_then(|entry| {
+                update_required_refusal(self.instance_id.as_str(), entry, &target["model"])
+            })
+        } else {
+            None
+        };
+        let refusal = update_required
+            .or_else(|| {
+                self.config
+                    .custom_models
+                    .unsupported_effort(&target, &self.config.model_manifest)
+            })
+            .or_else(|| {
+                status.as_ref().and_then(|entry| {
+                    capped_effort_refusal(self.instance_id.as_str(), entry, &target)
+                })
+            });
+        match refusal {
             Some(reason) => conn_provider::SelectionTransitionPlan::Reject { reason },
             None => conn_provider::SelectionTransitionPlan::ApplyOnNextTurn,
         }
@@ -531,6 +554,104 @@ pub fn pending_entry_for(
     entry
 }
 
+/// The refusal for a switch to `model` when the instance's status entry gives explicit
+/// evidence that its Claude Code is too old for it: no exact `models` entry for the slug, and
+/// every exact `updateRequiredModels` entry for it names the same nonblank `minVersion`.
+/// Anything less (an alias, an unlisted model, missing, blank or conflicting minimums, an
+/// entry without the list) is not refused here. Versions are not compared: the status probe
+/// did that.
+fn update_required_refusal(instance_id: &str, entry: &Value, model: &Value) -> Option<String> {
+    let slug = model.as_str().filter(|s| !s.trim().is_empty())?;
+    let listed = |key: &str| {
+        entry[key]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(move |m| m["slug"].as_str() == Some(slug))
+    };
+    if listed("models").next().is_some() {
+        return None;
+    }
+    let mut minimum = None;
+    for required in listed("updateRequiredModels") {
+        let min = required["minVersion"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())?;
+        if minimum.is_some_and(|known| known != min) {
+            return None;
+        }
+        minimum = Some(min);
+    }
+    let minimum = minimum?;
+    let installed = entry["version"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" This instance reports Claude Code {v}."))
+        .unwrap_or_default();
+    Some(format!(
+        "Claude instance `{instance_id}` cannot switch to model `{slug}`: it requires Claude Code \
+         {minimum} or newer.{installed} Update Claude Code for this instance (for example with \
+         `claude update`) and refresh its provider status, or choose a model the instance lists \
+         as available. The current selection is unchanged."
+    ))
+}
+
+/// The refusal for an explicit ranked effort that the instance's status entry does not
+/// advertise for the target model, for example because a `maxEffortLevel` ceiling removed it.
+/// Only clear evidence counts: exactly one `models` entry with the target's exact slug, exactly
+/// one `effort` descriptor on it, a `select` whose options all have string ids, and at least
+/// one ranked choice among them. Anything else (an omitted, blank or prompt effort, an alias,
+/// an unlisted model, a missing, empty, duplicated or malformed selector) is not refused here.
+/// The request is never clamped or replaced.
+fn capped_effort_refusal(instance_id: &str, entry: &Value, target: &Value) -> Option<String> {
+    let effort = target["options"]
+        .as_array()?
+        .iter()
+        .find(|o| o["id"] == "effort")?["value"]
+        .as_str()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())?;
+    status::effort_rank(effort)?;
+    let slug = target["model"].as_str()?;
+    let mut listed = entry["models"]
+        .as_array()?
+        .iter()
+        .filter(|m| m["slug"].as_str() == Some(slug));
+    let model = listed.next()?;
+    if listed.next().is_some() {
+        return None;
+    }
+    let mut selectors = model["capabilities"]["optionDescriptors"]
+        .as_array()?
+        .iter()
+        .filter(|d| d["id"] == "effort");
+    let selector = selectors.next()?;
+    if selectors.next().is_some() || selector["type"] != "select" {
+        return None;
+    }
+    let choices: Vec<&str> = selector["options"]
+        .as_array()?
+        .iter()
+        .map(|o| o["id"].as_str())
+        .collect::<Option<_>>()?;
+    let ranked: Vec<&str> = choices
+        .into_iter()
+        .filter(|c| status::effort_rank(c).is_some())
+        .collect();
+    if ranked.is_empty() || ranked.contains(&effort) {
+        return None;
+    }
+    Some(format!(
+        "Claude instance `{instance_id}` does not currently offer effort `{effort}` for model \
+         `{slug}`. Its current effort choices for this model are: {}. Choose one of them, or \
+         raise the effort limit in this instance's Claude settings and refresh its provider \
+         status. The current selection is unchanged.",
+        ranked.join(", ")
+    ))
+}
+
 /// The `ServerProvider` entry (`packages/contracts/src/server.ts`) a client needs to offer
 /// Claude in its model picker and enable Send: enabled, installed, `status: "ready"`.
 /// It belongs in `ServerConfig.providers`, which `subscribeServerConfig` delivers.
@@ -771,6 +892,570 @@ mod tests {
             matches!(&refused, SelectionTransitionPlan::Reject { reason }
                 if reason.contains("max-only") && reason.contains("low") && reason.contains("max")),
             "{refused:?}"
+        );
+    }
+
+    /// The status a Claude Code 2.1.200 discovery leaves: `models` without the catalog models
+    /// that need a newer CLI (custom overlays then applied, as `status::check` does), and
+    /// `updateRequiredModels` naming each with its catalog minimum.
+    fn stale_status(provider: &ClaudeProvider, update_required: Value) -> Value {
+        let mut entry = provider
+            .server_provider_entry("2026-12-15T00:00:00.000Z")
+            .unwrap();
+        let dropped: Vec<&str> = update_required
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["slug"].as_str())
+            .collect();
+        let models: Vec<Value> = entry["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| !m["slug"].as_str().is_some_and(|s| dropped.contains(&s)))
+            .cloned()
+            .collect();
+        entry["models"] = Value::Array(provider.config.custom_models.display(models));
+        entry["version"] = json!("2.1.200");
+        entry["status"] = json!("ready");
+        entry["updateRequiredModels"] = update_required;
+        entry
+    }
+
+    fn listed(provider: &ClaudeProvider, slug: &str) -> Option<Value> {
+        let entry = provider
+            .server_provider_entry("2026-12-15T00:00:00.000Z")
+            .unwrap();
+        entry["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"] == slug)
+            .cloned()
+    }
+
+    /// A next-turn switch to a model the instance's CLI is explicitly too old for is refused
+    /// before the thread stores it; a supported correction and, once the instance offers the
+    /// model again, the original target are accepted.
+    #[test]
+    fn rejects_update_required_claude_model_on_correction() {
+        use conn_provider::{SelectionTransitionInput, SelectionTransitionPlan};
+        const INSTANCE: &str = "claude_work";
+        const OPUS: &str = "claude-opus-5-5";
+        let provider = probe_free_provider(INSTANCE, Some(&json!({"driver": "claudeAgent"})));
+
+        // The catalog's minimum for Opus 5.5.
+        let catalog = catalog::current(&provider.config.model_manifest, 0);
+        let minimum = catalog["compatibility"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["slug"] == OPUS)
+            .and_then(|b| b["minVersion"].as_str())
+            .map(str::to_owned);
+        assert_eq!(minimum.as_deref(), Some("2.1.280"));
+
+        let selection = |model: &str, options: Value| -> conn_contract::ModelSelection {
+            from_json(json!({"instanceId": INSTANCE, "model": model, "options": options})).unwrap()
+        };
+        let effort = |value: &str| json!([{"id": "effort", "value": value}]);
+        let plan_on = |provider: &ClaudeProvider,
+                       current: &conn_contract::ModelSelection,
+                       target: conn_contract::ModelSelection| {
+            provider.plan_selection_transition(&SelectionTransitionInput {
+                current: current.clone(),
+                target,
+                session_capabilities: capabilities(),
+            })
+        };
+        let plan = |current: &conn_contract::ModelSelection,
+                    target: conn_contract::ModelSelection| {
+            plan_on(&provider, current, target)
+        };
+        let sonnet = selection("claude-sonnet-4-6", effort("high"));
+        let opus_high = || selection(OPUS, effort("high"));
+
+        // While the instance offers Opus 5.5, the switch takes the next turn.
+        assert!(listed(&provider, OPUS).is_some());
+        assert_eq!(
+            plan(&sonnet, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // The same provider's status now reports CLI 2.1.200: Sonnet available, Opus 5.5
+        // explicitly needing 2.1.280.
+        let opus_needs =
+            json!([{"slug": OPUS, "name": "Claude Opus 5.5", "minVersion": "2.1.280"}]);
+        *lock(&provider.status) = Some(stale_status(&provider, opus_needs.clone()));
+        assert!(listed(&provider, "claude-sonnet-4-6").is_some());
+        assert!(listed(&provider, OPUS).is_none());
+        let entry = provider
+            .server_provider_entry("2026-12-15T00:00:00.000Z")
+            .unwrap();
+        assert_eq!(entry["updateRequiredModels"], opus_needs);
+
+        for target in [opus_high(), selection(OPUS, json!([]))] {
+            let refused = plan(&sonnet, target.clone());
+            let SelectionTransitionPlan::Reject { reason } = &refused else {
+                panic!("a model the CLI is too old for is refused, not saved: {refused:?}");
+            };
+            for needle in [
+                "`claude_work`",
+                "`claude-opus-5-5`",
+                "2.1.280",
+                "2.1.200",
+                "Update Claude Code",
+                "choose a model",
+            ] {
+                assert!(reason.contains(needle), "{needle}: {reason}");
+            }
+        }
+
+        // An effort-only change on a thread already on Opus 5.5 is not a model switch: it keeps
+        // the existing behavior, including the effort refusal.
+        let opus_medium = selection(OPUS, effort("medium"));
+        assert_eq!(
+            plan(&opus_medium, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        assert_eq!(
+            plan(&opus_medium, selection(OPUS, json!([]))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        let refused = plan(&opus_medium, selection(OPUS, effort("minimal")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("minimal") && !reason.contains("Update Claude Code")),
+            "{refused:?}"
+        );
+
+        // A supported correction from the original selection still takes the next turn.
+        assert_eq!(
+            plan(&sonnet, selection("claude-sonnet-4-6", effort("medium"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        // The #75 effort refusal still applies when the model is not refused for an upgrade.
+        let refused = plan(&sonnet, selection("claude-sonnet-4-6", effort("xhigh")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("claude-sonnet-4-6") && reason.contains("xhigh")
+                    && !reason.contains("Update Claude Code")),
+            "{refused:?}"
+        );
+
+        // Without exact upgrade evidence nothing new is refused: an alias, an unknown model,
+        // and a catalog model absent from the list but not named as update-required.
+        let mut without_haiku = stale_status(&provider, opus_needs.clone());
+        without_haiku["models"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["slug"] != "claude-haiku-5-5");
+        *lock(&provider.status) = Some(without_haiku);
+        assert!(listed(&provider, "claude-haiku-5-5").is_none());
+        for model in ["opus", "claude-next-unknown", "claude-haiku-5-5"] {
+            assert_eq!(
+                plan(&sonnet, selection(model, json!([]))),
+                SelectionTransitionPlan::ApplyOnNextTurn,
+                "{model}"
+            );
+        }
+        // The alias keeps the effort check of the model it resolves to.
+        let refused = plan(&sonnet, selection("opus", effort("minimal")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("minimal") && !reason.contains("Update Claude Code")),
+            "{refused:?}"
+        );
+
+        // Missing, blank or conflicting minimums, and no upgrade list at all: not refused.
+        for update_required in [
+            json!([{"slug": OPUS, "name": "Claude Opus 5.5"}]),
+            json!([{"slug": OPUS, "minVersion": "  "}]),
+            json!([{"slug": OPUS, "minVersion": 2280}]),
+            json!([{"slug": OPUS, "minVersion": "2.1.280"}, {"slug": OPUS, "minVersion": "2.1.300"}]),
+            json!([{"slug": OPUS, "minVersion": "2.1.280"}, {"slug": OPUS}]),
+            json!({"slug": OPUS, "minVersion": "2.1.280"}),
+        ] {
+            *lock(&provider.status) = Some(stale_status(&provider, json!([])));
+            lock(&provider.status).as_mut().unwrap()["updateRequiredModels"] =
+                update_required.clone();
+            assert_eq!(
+                plan(&sonnet, opus_high()),
+                SelectionTransitionPlan::ApplyOnNextTurn,
+                "{update_required}"
+            );
+        }
+        let mut older = stale_status(&provider, json!([]));
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("updateRequiredModels");
+        *lock(&provider.status) = Some(older);
+        assert_eq!(
+            plan(&sonnet, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        // Matching entries that agree on the minimum are still explicit.
+        *lock(&provider.status) = Some(stale_status(
+            &provider,
+            json!([{"slug": OPUS, "minVersion": "2.1.280"}, {"slug": OPUS, "minVersion": "2.1.280"}]),
+        ));
+        assert!(matches!(
+            plan(&sonnet, opus_high()),
+            SelectionTransitionPlan::Reject { .. }
+        ));
+
+        // Once the instance offers Opus 5.5 again, the original target is accepted.
+        *lock(&provider.status) = Some(pending_entry_for(
+            INSTANCE,
+            &status::StatusSettings::from_instance(Some(&json!({"driver": "claudeAgent"}))),
+            &provider.config,
+            "2026-12-15T00:00:00.000Z",
+        ));
+        assert!(listed(&provider, OPUS).is_some());
+        assert_eq!(
+            plan(&sonnet, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // A configured custom model in the available list wins over a conflicting upgrade
+        // entry for the same slug.
+        let custom = probe_free_provider(
+            INSTANCE,
+            Some(
+                &json!({"driver": "claudeAgent", "config": {"customModels": [
+                {"slug": OPUS, "name": "Work Opus"}]}}),
+            ),
+        );
+        *lock(&custom.status) = Some(stale_status(&custom, opus_needs.clone()));
+        let overlay = listed(&custom, OPUS).expect("the custom overlay is listed");
+        assert_eq!(overlay["isCustom"], true);
+        assert_eq!(
+            plan_on(&custom, &sonnet, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // The default instance gets the same check under its own id.
+        let default = probe_free_provider(DRIVER, None);
+        *lock(&default.status) = Some(stale_status(&default, opus_needs));
+        let current: conn_contract::ModelSelection =
+            from_json(json!({"instanceId": DRIVER, "model": "claude-sonnet-4-6"})).unwrap();
+        let target: conn_contract::ModelSelection =
+            from_json(json!({"instanceId": DRIVER, "model": OPUS})).unwrap();
+        let refused = plan_on(&default, &current, target);
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("`claudeAgent`") && reason.contains("2.1.280")),
+            "{refused:?}"
+        );
+    }
+
+    /// The status a discovery leaves when a settings ceiling caps `slug` at `ceiling`: the
+    /// ranked choices above it gone from the model's `effort` select, prompt values and every
+    /// other descriptor kept, as `status::check` advertises it.
+    fn capped_status(provider: &ClaudeProvider, slug: &str, ceiling: &str) -> Value {
+        const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+        let limit = LEVELS.iter().position(|l| *l == ceiling).unwrap();
+        let mut entry = provider
+            .server_provider_entry("2026-12-15T00:00:00.000Z")
+            .unwrap();
+        let model = entry["models"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["slug"] == slug)
+            .unwrap();
+        let descriptor = model["capabilities"]["optionDescriptors"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|d| d["id"] == "effort")
+            .unwrap();
+        descriptor["options"].as_array_mut().unwrap().retain(|o| {
+            LEVELS
+                .iter()
+                .position(|l| o["id"] == *l)
+                .is_none_or(|rank| rank <= limit)
+        });
+        entry["status"] = json!("ready");
+        entry
+    }
+
+    /// The selection's `effort` descriptor on the instance's entry for `slug`, if any.
+    fn effort_selector(provider: &ClaudeProvider, slug: &str) -> Option<Value> {
+        listed(provider, slug)?["capabilities"]["optionDescriptors"]
+            .as_array()?
+            .iter()
+            .find(|d| d["id"] == "effort")
+            .cloned()
+    }
+
+    /// An effort change on a thread of the custom `claudeReview` instance is refused when the
+    /// instance's current status no longer offers that ranked effort for the model, even
+    /// though the catalog does. A supported correction applies, and the original effort
+    /// applies again once the instance offers it.
+    #[test]
+    fn rejects_capped_effort_on_correction() {
+        use conn_provider::{SelectionTransitionInput, SelectionTransitionPlan};
+        const INSTANCE: &str = "claudeReview";
+        const OPUS: &str = "claude-opus-5-5";
+        let provider = probe_free_provider(
+            INSTANCE,
+            Some(
+                &json!({"driver": "claudeAgent", "config": {"customModels": [
+                {"slug": OPUS, "name": "Review Opus"},
+                {"slug": "review-model", "name": "Review Model", "capabilities": {
+                    "optionDescriptors": [{"id": "effort", "label": "Reasoning",
+                        "type": "select", "options": [{"id": "low", "label": "Low"},
+                        {"id": "max", "label": "Max", "isDefault": true}]}]}}]}}),
+            ),
+        );
+        assert_eq!(provider.instance_id().as_str(), INSTANCE);
+        let selection = |model: &str, options: Value| -> conn_contract::ModelSelection {
+            from_json(json!({"instanceId": INSTANCE, "model": model, "options": options})).unwrap()
+        };
+        let effort = |value: &str| json!([{"id": "effort", "value": value}]);
+        let with_fast = |value: &str, fast: bool| json!([{"id": "effort", "value": value}, {"id": "fastMode", "value": fast}]);
+        let plan = |current: &conn_contract::ModelSelection,
+                    target: conn_contract::ModelSelection| {
+            provider.plan_selection_transition(&SelectionTransitionInput {
+                current: current.clone(),
+                target,
+                session_capabilities: capabilities(),
+            })
+        };
+        let low = selection(OPUS, effort("low"));
+
+        // Uncapped: the catalog's choices, and low to high applies.
+        assert!(offered_efforts(&provider, OPUS).iter().any(|e| e == "high"));
+        assert_eq!(
+            plan(&low, selection(OPUS, effort("high"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // The same provider's status now caps Opus 5.5 at medium.
+        let uncapped_entry = lock(&provider.status).clone();
+        let capped = capped_status(&provider, OPUS, "medium");
+        *lock(&provider.status) = Some(capped.clone());
+        let offered = offered_efforts(&provider, OPUS);
+        let ranked: Vec<&str> = offered
+            .iter()
+            .map(String::as_str)
+            .filter(|e| ["low", "medium", "high", "xhigh", "max"].contains(e))
+            .collect();
+        assert_eq!(ranked, ["low", "medium"]);
+        assert_eq!(listed(&provider, OPUS).unwrap()["name"], "Review Opus");
+
+        // Low to high is refused with the instance, model, value and alternatives.
+        let refused = plan(&low, selection(OPUS, effort("high")));
+        let SelectionTransitionPlan::Reject { reason } = &refused else {
+            panic!("a capped effort is refused, not saved: {refused:?}");
+        };
+        for needle in [
+            "`claudeReview`",
+            "`claude-opus-5-5`",
+            "`high`",
+            "low, medium",
+            "Choose one of them",
+            "unchanged",
+        ] {
+            assert!(reason.contains(needle), "{needle}: {reason}");
+        }
+        // Every ranked level above the ceiling is refused the same way.
+        for level in ["xhigh", "max"] {
+            assert!(
+                matches!(
+                    plan(&low, selection(OPUS, effort(level))),
+                    SelectionTransitionPlan::Reject { .. }
+                ),
+                "{level}"
+            );
+        }
+        // A supported correction from the original selection applies.
+        assert_eq!(
+            plan(&low, selection(OPUS, effort("medium"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // Saved high, then capped: changing only another option while keeping high is refused;
+        // the same change with a supported effort applies.
+        let high = selection(OPUS, with_fast("high", false));
+        let refused = plan(&high, selection(OPUS, with_fast("high", true)));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("`high`") && reason.contains("low, medium")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            plan(&high, selection(OPUS, with_fast("medium", true))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        // An omitted effort is not inferred from the saved one.
+        assert_eq!(
+            plan(
+                &high,
+                selection(OPUS, json!([{"id": "fastMode", "value": true}]))
+            ),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // A switch to the capped model from another model is refused the same way; the peer is
+        // unaffected.
+        let sonnet = selection("claude-sonnet-5-5", effort("high"));
+        let refused = plan(&sonnet, selection(OPUS, effort("high")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("`claude-opus-5-5`") && reason.contains("low, medium")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            plan(&sonnet, selection(OPUS, effort("medium"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        assert_eq!(
+            plan(&low, selection("claude-sonnet-5-5", effort("high"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        assert_eq!(
+            plan(&low, selection("review-model", effort("max"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // Prompt, special, omitted and blank efforts keep their behavior; an alias has no exact
+        // match in the status and keeps the catalog check only.
+        for target in [
+            selection(OPUS, effort("ultrathink")),
+            selection(OPUS, json!([])),
+            selection(OPUS, json!([{"id": "effort", "value": null}])),
+            selection(OPUS, effort("  ")),
+            selection(OPUS, json!([{"id": "ultracode", "value": true}])),
+            selection(OPUS, effort("ultracode")),
+            selection("opus", effort("high")),
+        ] {
+            assert_eq!(
+                plan(&low, target.clone()),
+                SelectionTransitionPlan::ApplyOnNextTurn,
+                "{target:?}"
+            );
+        }
+        // #75: the catalog refusal still applies, with or without a status restriction.
+        let refused = plan(&low, selection(OPUS, effort("minimal")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("does not offer effort `minimal`")),
+            "{refused:?}"
+        );
+
+        // Missing, empty, ambiguous or malformed evidence refuses nothing new.
+        let evidence = |edit: &dyn Fn(&mut Value)| {
+            let mut entry = capped.clone();
+            let model = entry["models"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|m| m["slug"] == OPUS)
+                .unwrap();
+            edit(model);
+            entry
+        };
+        let effort_at = |m: &mut Value| -> usize {
+            m["capabilities"]["optionDescriptors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|d| d["id"] == "effort")
+                .unwrap()
+        };
+        let variants: Vec<Value> = vec![
+            evidence(&|m| {
+                let i = effort_at(m);
+                m["capabilities"]["optionDescriptors"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(i);
+            }),
+            evidence(&|m| {
+                let i = effort_at(m);
+                m["capabilities"]["optionDescriptors"][i]["options"] = json!([]);
+            }),
+            evidence(&|m| {
+                let i = effort_at(m);
+                m["capabilities"]["optionDescriptors"][i]["options"] =
+                    json!([{"id": "ultrathink", "label": "Ultrathink"}]);
+            }),
+            evidence(&|m| {
+                let i = effort_at(m);
+                m["capabilities"]["optionDescriptors"][i]["options"] =
+                    json!([{"id": "low"}, {"label": "no id"}]);
+            }),
+            evidence(&|m| {
+                let i = effort_at(m);
+                m["capabilities"]["optionDescriptors"][i]["type"] = json!("boolean");
+            }),
+            evidence(&|m| {
+                let i = effort_at(m);
+                let copy = m["capabilities"]["optionDescriptors"][i].clone();
+                m["capabilities"]["optionDescriptors"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(copy);
+            }),
+            evidence(&|m| m["capabilities"] = Value::Null),
+            {
+                let mut entry = capped.clone();
+                let copy = capped["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["slug"] == OPUS)
+                    .cloned()
+                    .unwrap();
+                entry["models"].as_array_mut().unwrap().push(copy);
+                entry
+            },
+            {
+                let mut entry = capped.clone();
+                entry["models"] = json!({});
+                entry
+            },
+        ];
+        for variant in variants {
+            *lock(&provider.status) = Some(variant.clone());
+            assert_eq!(
+                plan(&low, selection(OPUS, effort("high"))),
+                SelectionTransitionPlan::ApplyOnNextTurn,
+                "{:?}",
+                effort_selector(&provider, OPUS)
+            );
+        }
+
+        // #81: on a model change, the upgrade refusal wins over the effort checks.
+        let mut needs_upgrade = capped.clone();
+        needs_upgrade["models"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["slug"] != OPUS);
+        needs_upgrade["version"] = json!("2.1.200");
+        needs_upgrade["updateRequiredModels"] =
+            json!([{"slug": OPUS, "name": "Claude Opus 5.5", "minVersion": "2.1.280"}]);
+        *lock(&provider.status) = Some(needs_upgrade);
+        let refused = plan(&sonnet, selection(OPUS, effort("high")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("2.1.280") && reason.contains("Update Claude Code")),
+            "{refused:?}"
+        );
+
+        // Once the instance offers high again, the original change applies.
+        *lock(&provider.status) = uncapped_entry;
+        assert!(offered_efforts(&provider, OPUS).iter().any(|e| e == "high"));
+        assert_eq!(
+            plan(&low, selection(OPUS, effort("high"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        assert_eq!(
+            plan(&high, selection(OPUS, with_fast("high", true))),
+            SelectionTransitionPlan::ApplyOnNextTurn
         );
     }
 

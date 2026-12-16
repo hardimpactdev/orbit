@@ -52,8 +52,15 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
                     wake: Default::default(),
                 })
             });
+            #[cfg(test)]
+            services.singleton(|_| async {
+                Ok(crate::gateway_release::macos_signing::TestProofOverride::default())
+            });
             services.singleton(|_| async { Ok(AutoDeployWake::default()) });
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
+            services.singleton(|_| async {
+                Ok(orbit_gateway_projects::github::scaleset::MacosScaleSetHub::default())
+            });
             for extension in crate::extensions::registry().iter() {
                 extension.services(services);
             }
@@ -305,6 +312,15 @@ pub fn serve(
             crate::api::github::spawn_webhook_catchup((*state).clone());
             laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
             operations::resume(&state).await?;
+            let macos_hub = app
+                .resolve::<orbit_gateway_projects::github::scaleset::MacosScaleSetHub>()
+                .await?;
+            laravel::task::spawn(
+                orbit_gateway_projects::github::scaleset::reconcile_quarantined_macos_on_startup(
+                    (*state).clone(),
+                    (*macos_hub).clone(),
+                ),
+            );
             // Only after resume has restored the seed holds of every running copy.
             laravel::task::spawn(orbit_gateway_instances::operations::replicas::recover(
                 (*state).clone(),
@@ -350,6 +366,13 @@ fn with_access_hooks(mut state: AppState) -> AppState {
     state.hooks = orbit_gateway_core::state::Hooks {
         resolve_bootstrap_agent: Some(|state| {
             Box::pin(crate::gateway_release::agent_assets::ensure_bootstrap_agent(state))
+        }),
+        verify_darwin_agent_pin: Some(|state, desired_version, release| {
+            Box::pin(crate::gateway_release::agent_assets::verify_darwin_pin(
+                state,
+                desired_version,
+                release,
+            ))
         }),
         refresh_cluster_routes: Some(|state, members| {
             Box::pin(operations::clusters::refresh_routes(state, members))
@@ -784,6 +807,12 @@ mod tests {
                 WHEN EXISTS (SELECT 1 FROM node_removals WHERE node = NEW.node)
                 BEGIN SELECT RAISE(ABORT, 'node.removing'); END"
                 .to_owned(),
+            "DROP TABLE ci_scaleset_macos_assignments".to_owned(),
+            "DROP TABLE ci_scaleset_macos_sets".to_owned(),
+            "DROP TABLE ci_scaleset_proofs".to_owned(),
+            "DROP TABLE ci_actions_jobs".to_owned(),
+            "DROP TABLE ci_actions_attempts".to_owned(),
+            "DROP TABLE ci_actions_sources".to_owned(),
             "DROP TABLE node_maintenance_receipts".to_owned(),
             "DROP TABLE database_user_reservations".to_owned(),
             "DROP TABLE conn_port_reservations".to_owned(),
@@ -848,6 +877,7 @@ mod tests {
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
+            "DROP TABLE task_corrections".to_owned(),
             "DROP TABLE task_publications".to_owned(),
             "DROP TABLE task_project_publish_modes".to_owned(),
             "DROP TABLE task_workflows".to_owned(),
@@ -1331,6 +1361,240 @@ mod tests {
             as_the_earlier_chain_left_it(&names[..names.len() - 1]).await;
             let err = migrate().await.unwrap_err().to_string();
             assert!(err.contains("ran 39 of the 40 earlier migrations"), "{err}");
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Upgrading an existing database installs `ci_scaleset_proofs` and its single-active index,
+    /// and subsequent startups preserve durable proof rows and admission enforcement.
+    #[test]
+    fn ci_scaleset_proofs_upgrade_preserves_durable_admission_state() {
+        const MIGRATION: &str = "2026_12_15_120000_ci_scaleset_proofs";
+        let (dir, app) = scratch("scaleset-upgrade");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db::{self, scaleset};
+            use chrono::Utc;
+            use uuid::Uuid;
+
+            migrate().await.unwrap();
+            let fresh = schema().await;
+
+            // Simulate an existing post-schema database upgrading to `2026_12_15_120000_ci_scaleset_proofs`.
+            db::sql("DROP TABLE ci_scaleset_proofs")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(MIGRATION)
+                .statement()
+                .await
+                .unwrap();
+            assert_ne!(schema().await, fresh);
+
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+
+            let now = Utc::now();
+            let first = Uuid::new_v4();
+            let second = Uuid::new_v4();
+            for op in [first, second] {
+                db::sql(
+                    "INSERT INTO operations (id, node, kind, params, status, created_at)
+                     VALUES (?1, 'sabre', 'ci.scaleset_proof', '{}', 'running', '2026-12-15T12:00:00Z')",
+                )
+                .unwrap()
+                .bind(op.to_string())
+                .statement()
+                .await
+                .unwrap();
+            }
+
+            let record = |operation_id: Uuid, run_id: &'static str| scaleset::NewProofRecord {
+                operation_id,
+                run_id,
+                node: "sabre",
+                organization: "hardimpactdev",
+                installation_id: 1,
+                repository: "hardimpactdev/orbit",
+                repository_id: 2,
+                scale_set_name: "orbit-proof-1",
+                runner_group_id: 1,
+                owner_name: "orbit-gateway",
+                image_alias: "orbit-ci-base",
+                image_fingerprint: "deadbeef",
+            };
+
+            scaleset::insert(&record(first, "run-1"), now)
+                .await
+                .unwrap();
+            scaleset::mark_quarantined(first, false, false, "unverified cleanup", now)
+                .await
+                .unwrap();
+            let err = scaleset::insert(&record(second, "run-2"), now)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("UNIQUE constraint failed"), "{err}");
+
+            // A subsequent restart keeps the table, partial unique index, and quarantined row intact.
+            migrate().await.unwrap();
+            let preserved = scaleset::active_or_quarantined().await.unwrap().unwrap();
+            assert_eq!(preserved.operation_id, first);
+            assert_eq!(preserved.phase, scaleset::Phase::Quarantined);
+            let err = scaleset::insert(&record(second, "run-2"), now)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("UNIQUE constraint failed"), "{err}");
+
+            scaleset::mark_cleaned(first, now).await.unwrap();
+            scaleset::insert(&record(second, "run-2"), now)
+                .await
+                .unwrap();
+            assert_eq!(
+                scaleset::active_or_quarantined()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .operation_id,
+                second
+            );
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ci_scaleset_macos_upgrade_enforces_host_wide_two_slot_cap() {
+        const MIGRATION: &str = "2026_12_15_180000_ci_scaleset_macos";
+        let (dir, app) = scratch("scaleset-macos-upgrade");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db::{self, scaleset_macos as mdb};
+            use chrono::Utc;
+            use uuid::Uuid;
+
+            migrate().await.unwrap();
+            let fresh = schema().await;
+
+            db::sql("DROP TABLE ci_scaleset_macos_assignments")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("DROP TABLE ci_scaleset_macos_sets")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(MIGRATION)
+                .delete()
+                .await
+                .unwrap();
+            assert_ne!(schema().await, fresh);
+
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+
+            let now = Utc::now();
+            let op0 = Uuid::new_v4();
+            let op1 = Uuid::new_v4();
+            let op_dup_slot = Uuid::new_v4();
+            let op_dup_label = Uuid::new_v4();
+            for op in [op0, op1, op_dup_slot, op_dup_label] {
+                db::sql(
+                    "INSERT INTO operations (id, node, kind, params, status, created_at)
+                     VALUES (?1, 'nick', 'ci.scaleset_macos_native', '{}', 'running', '2026-12-15T18:00:00Z')",
+                )
+                .unwrap()
+                .bind(op.to_string())
+                .statement()
+                .await
+                .unwrap();
+            }
+
+            let rec = |operation_id: Uuid,
+                       run_id: &'static str,
+                       host_slot: Option<u8>,
+                       scale_set_name: &'static str,
+                       job_name: &'static str,
+                       job_id: i64| mdb::NewAssignmentRecord {
+                operation_id,
+                run_id,
+                node: "nick",
+                host_slot,
+                organization: "hardimpactdev",
+                organization_id: 217_877_383,
+                installation_id: 164_772_419,
+                repository: "hardimpactdev/orbit-ci-nick-proof",
+                repository_id: 1_500_000_001,
+                scale_set_name,
+                runner_group_id: 1,
+                workflow_path: ".github/workflows/orbit-nick-macos-proof.yml",
+                git_ref: "refs/heads/main",
+                head_sha: "1111111111111111111111111111111111111111",
+                workflow_run_id: 1001,
+                run_attempt: 1,
+                job_name,
+                job_id,
+            };
+
+            mdb::insert_assignment(
+                &rec(op0, "nick-0", Some(0), "orbit-ci-nick-macos-proof-a", "job-a", 1),
+                now,
+            )
+            .await
+            .unwrap();
+            mdb::insert_assignment(
+                &rec(op1, "nick-1", Some(1), "orbit-ci-nick-macos-proof-b", "job-b", 2),
+                now,
+            )
+            .await
+            .unwrap();
+            // Same-label collision on a distinct job must fail SQLite partial unique index.
+            let label_err = mdb::insert_assignment(
+                &rec(
+                    op_dup_label,
+                    "nick-dup-label",
+                    None,
+                    "orbit-ci-nick-macos-proof-a",
+                    "job-d",
+                    4,
+                ),
+                now,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(label_err.contains("UNIQUE constraint failed"), "{label_err}");
+
+            mdb::mark_assignment_quarantined(op0, false, false, "unverified slot 0", now)
+                .await
+                .unwrap();
+            // Distinct label targeting quarantined slot 0 must fail SQLite host-slot unique index.
+            let err = mdb::insert_assignment(
+                &rec(
+                    op_dup_slot,
+                    "nick-2",
+                    Some(0),
+                    "orbit-ci-nick-macos-proof-c",
+                    "job-c",
+                    3,
+                ),
+                now,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("UNIQUE constraint failed"), "{err}");
+
+            migrate().await.unwrap();
+            let occ = mdb::host_slot_occupancy("nick").await.unwrap();
+            assert_eq!(occ.quarantined_slots, 1);
+            assert_eq!(occ.active_slots, 1);
+            assert_eq!(occ.free_slot, None);
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

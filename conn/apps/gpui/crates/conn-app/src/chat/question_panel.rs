@@ -168,16 +168,32 @@ fn fits_in_lines(window: &Window, candidate: &str, with_more: bool, width: f32) 
 impl ChatView {
     /// Reads the pending question's lead-in and whether anyone can still answer it.
     pub(super) fn sync_question_panel(&mut self, thread: &ThreadState) {
-        let pending = thread.entries.iter().find_map(|entry| match entry {
-            TimelineEntry::UserInputRequest {
-                id,
-                request_id,
-                dismissible,
-                pending: true,
-                ..
-            } => Some((id, request_id, *dismissible)),
-            _ => None,
-        });
+        let active_id = self.pending_question_id.as_deref();
+        let pending = active_id
+            .and_then(|target| {
+                thread.entries.iter().find_map(|entry| match entry {
+                    TimelineEntry::UserInputRequest {
+                        id,
+                        request_id,
+                        dismissible,
+                        pending: true,
+                        ..
+                    } if id == target => Some((id, request_id, *dismissible)),
+                    _ => None,
+                })
+            })
+            .or_else(|| {
+                thread.entries.iter().find_map(|entry| match entry {
+                    TimelineEntry::UserInputRequest {
+                        id,
+                        request_id,
+                        dismissible,
+                        pending: true,
+                        ..
+                    } => Some((id, request_id, *dismissible)),
+                    _ => None,
+                })
+            });
         let panel = &mut self.question_panel;
         let Some((id, request_id, dismissible)) = pending else {
             panel.can_respond = true;
@@ -197,6 +213,13 @@ impl ChatView {
         if panel.context.as_deref() != context {
             panel.context = context.map(str::to_owned);
         }
+    }
+
+    /// The question card's request entry and questions, for the automation hook.
+    #[cfg(feature = "automation")]
+    pub(crate) fn shown_question(&self) -> Option<(String, Vec<UserInputQuestion>)> {
+        self.pending_question()
+            .map(|(id, questions, _)| (id, questions))
     }
 
     fn pending_question(&self) -> Option<(String, Vec<UserInputQuestion>, bool)> {

@@ -60,6 +60,12 @@ pub struct NodeFacts {
     /// The most task VMs it runs at once, from its `max_concurrent_vms` setting (default `2`). Only a macOS node's cap
     /// is read.
     pub max_concurrent_vms: u8,
+    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
+    /// disabled, `None` = unset).
+    pub task_instances: Option<bool>,
+    /// Maximum number of awake or creating non-default development Instances allowed before new Linux task Instances
+    /// stop admitting onto this node (`None` = unset).
+    pub task_slots: Option<u16>,
 }
 
 /// Credentials and network address for a managed database.
@@ -235,25 +241,12 @@ pub struct RestrictedClone {
     /// Files to install in the agent user's home before workspace setup.
     pub files: Vec<AgentHomeFile>,
     /// The macOS node and `VMPal` template that run the Instance instead of a clone of the Project's default.
-    /// `None` clones the default onto its own node, or onto `destination`.
+    /// `None` clones the default onto the Linux node core places it on.
     pub runner: Option<MacRunner>,
-    /// A Linux copy's recorded placement. `None` clones the Project's current default onto its own node.
-    pub placement: Option<LinuxPlacement>,
     /// Whether the copy serves a private HTTPS preview at `{name}.{domain suffix}`: core reserves it as the copy's
     /// own private Route with the Instance and withdraws it with the Instance. Only for a Linux copy of a web-serving
     /// Project.
     pub preview: bool,
-}
-
-/// Where a Linux copy runs and what it copies, recorded once so every retry asks for the same placement.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinuxPlacement {
-    /// The Linux node that runs the copy: the default's own node, or one holding a current, enabled and ready replica
-    /// of `source` in the default's Cluster. Core validates it and never falls back to another node.
-    pub node: String,
-    /// The Instance ID of the Project's default the copy clones. A Project whose default is now another Instance
-    /// (after a promotion) is refused `409 instance.default_changed`.
-    pub source: i64,
 }
 
 /// A macOS node and the typed `VMPal` template its Instance clones.
@@ -486,6 +479,10 @@ pub struct OperationFacts {
 #[derive(Debug, Default)]
 pub struct OperationOutput(serde_json::Value);
 
+/// The admission step of [`Host::start_admitted_operation`]: given the recorded Operation's ID, it commits the work
+/// that the Operation's job then carries out.
+pub type AdmitOperation = Box<dyn FnOnce(Uuid) -> BoxFuture<'static, HostResult<()>> + Send>;
+
 impl OperationOutput {
     /// Encodes the result for use in the Operation response.
     ///
@@ -667,8 +664,6 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'a, HostResult<()>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
-    /// The Project's development `default` Instance, if it has one.
-    fn project_default(&self, project: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
     /// Reads the lockfiles on the node owning an Instance through Core NATS.
     fn instance_dependencies<'a>(
         &'a self,
@@ -753,6 +748,13 @@ pub trait Host: Transactions {
         id: i64,
         image: String,
     ) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Reconciles an existing node-owned Docker Process against the owning extension's typed spec,
+    /// returning `None` when the stored spec already matches and no node action is needed.
+    fn process_reconcile_docker(
+        &self,
+        id: i64,
+        process: DockerProcess,
+    ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
     /// Destroys a node-owned Process using the core Process family.
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// The runtime state of a node-owned Docker Process, read directly from the node.
@@ -813,6 +815,22 @@ pub trait Host: Transactions {
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>>;
+    /// Records a Gateway-local Operation, lets `admit` commit the work that names it while the caller still holds `lock`,
+    /// then runs `job` and returns the standard HTTP 202 response. When `admit` refuses, the Operation settles failed
+    /// with that refusal, `job` never runs and the refusal is returned.
+    fn start_admitted_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        admit: AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>>;
+    /// The standard HTTP 202 response for an Operation recorded earlier, as its start returned it, or `None` when no
+    /// Operation has that ID. For a request replayed with its own identity.
+    fn accepted_operation(
+        &self,
+        id: Uuid,
+    ) -> BoxFuture<'_, HostResult<Option<axum::response::Response>>>;
     /// Starts an in-flight internal Operation whose node orders can be cancelled.
     fn start_internal_operation(
         &self,

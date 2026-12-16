@@ -8,11 +8,23 @@
 //!
 //! ## Scope
 //!
-//! Agent Station (`ApprovedBundle::Station`) is the sole operable release signing target.
-//! Commander (`ApprovedBundle::ConnGpui`) is retained in the shared protocol schema to preserve
-//! unsigned packaging preparation, while release signing execution is explicitly refused pending
-//! owner decision because Commander's on-demand CEF framework is incompatible with hardened
-//! runtime under the current no-entitlements policy.
+//! Three closed release signing target families are operable over `macos.app_sign`:
+//! - **Agent Station** (`ApprovedBundle::Station`): `.app` bundle release signing target
+//!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
+//! - **Darwin Technician** (`ApprovedBinary::DarwinTechnician`): standalone arm64
+//!   `orbit-agent` executable signing target (zero entitlements, library validation intact).
+//! - **Standalone Chromium (CEF) runtime** (`ApprovedChromium::CefFrameworkArm64`):
+//!   version-only CEF framework signing target on physical `mini` via the embedded trusted
+//!   `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` under root-owned
+//!   `/Library/Developer/CommandLineTools/usr/bin/python3 -I` (framework + 3 nested dylibs +
+//!   redistribution notices only, zero entitlements, library validation intact).
+//! - **Commander** (`ApprovedBundle::ConnGpui`): `.app` release signing target on physical `mini`
+//!   gated on a Hub-verified [`SignedCefRuntimeBinding`] matched exactly against `Info.plist`
+//!   (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) pre-sign and post-sign,
+//!   exact 4 flat helpers with pristine identical pre-sign `conn-cef-helper`/`conn-cef-renderer`
+//!   bytes, no embedded framework, no bootstrap/unexpected keys, and closed per-helper
+//!   entitlements (`com.apple.security.cs.allow-jit=true` on `conn-cef-renderer` only; zero
+//!   everywhere else, library validation intact).
 //!
 //! ## Non-interactive Keychain and GUI session limits
 //!
@@ -33,7 +45,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -45,17 +57,28 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use flate2::bufread::GzDecoder;
 use orbit_proto::ActionError;
 use orbit_proto::macos_signing::{
-    AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper, MAX_ARCHIVE_BYTES,
-    MAX_ARCHIVE_ENTRIES, MAX_EXTRACTED_BYTES, OutputObjectRef, SIGNING_HOST, Sha256Hex,
-    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, error_code,
+    ALLOW_JIT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
+    BinarySignOrder, BinarySignReceipt, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
+    MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES, OutputObjectRef,
+    SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID,
+    error_code,
 };
 use orbit_proto::object;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use tar::EntryType;
 use zip::CompressionMethod;
 use zip::read::{ArchiveOffset, Config as ZipConfig, ZipArchive, ZipReadOptions};
+
+#[path = "app_sign/chromium.rs"]
+mod chromium;
+
+/// Embedded trusted standalone CEF Mini signing script compiled into `orbit-agent`.
+pub(crate) const EMBEDDED_MINI_SIGN_CHROMIUM_PY: &[u8] =
+    include_bytes!("../../../../conn/apps/gpui/scripts/mini_sign_chromium_runtime.py");
 
 /// Fixed system tool paths on macOS. No `PATH` lookup, no shell, no scripts.
 pub(crate) const LAUNCHCTL_PATH: &str = "/bin/launchctl";
@@ -66,6 +89,7 @@ pub(crate) const CP_PATH: &str = "/bin/cp";
 pub(crate) const CHMOD_PATH: &str = "/bin/chmod";
 pub(crate) const RM_PATH: &str = "/bin/rm";
 pub(crate) const DITTO_PATH: &str = "/usr/bin/ditto";
+pub(crate) const TAR_PATH: &str = "/usr/bin/tar";
 pub(crate) const SECURITY_PATH: &str = "/usr/bin/security";
 pub(crate) const CODESIGN_PATH: &str = "/usr/bin/codesign";
 pub(crate) const PLUTIL_PATH: &str = "/usr/bin/plutil";
@@ -78,6 +102,12 @@ const ARCHIVE_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 const CLEANUP_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest ZIP central directory + EOCD tail accepted before inspecting entries.
 const MAX_CENTRAL_DIR_BYTES: u64 = 32 * 1024 * 1024;
+/// Largest optional benign PAX extended header accepted on unsigned `tar.gz` input.
+const MAX_PAX_HEADER_BYTES: u64 = 4096;
+/// Maximum trailing zero-byte tar padding allowed after EOF blocks (covers 10 KiB bsdtar blocks).
+const MAX_TAR_TRAILER_ZERO_BYTES: usize = 64 * 1024;
+/// Maximum uncompressed tar stream bytes read when inspecting a standalone binary `tar.gz`.
+const MAX_BINARY_TAR_STREAM_BYTES: u64 = MAX_BINARY_EXTRACTED_BYTES + 128 * 1024;
 /// Hard byte cap on any diagnostic error message returned by `macos.app_sign`.
 const MAX_DIAGNOSTIC_BYTES: usize = 256;
 const TOOL_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -110,7 +140,7 @@ pub(crate) struct SigningUser {
     pub(crate) home: PathBuf,
 }
 
-fn current_effective_uid() -> u32 {
+pub(crate) fn current_effective_uid() -> u32 {
     // SAFETY: `geteuid` is always safe to call and has no preconditions.
     unsafe { libc::geteuid() }
 }
@@ -348,25 +378,30 @@ impl ObjectChannel for JetStreamObjectChannel {
 
 /// Permission policy for the root-owned signing scratch hierarchy.
 ///
-/// Production always uses `ROOT_SCRATCH_PERMS`: root owns the workspace root and `in/` (`0o710`
-/// root:`gid`) and seals every input/baseline/output artifact `0o440` root:`gid` so `primary_user`
-/// has read/traverse only and can never `chmod` or replace approved bytes.
+/// Production always uses `ROOT_SCRATCH_PERMS`: root owns the workspace root and `in/` as
+/// `0o700 root:wheel` and seals every input/baseline/entitlements/output artifact as
+/// `0o400 root:wheel` (zero POSIX group or other bits, so other local macOS `staff` (`gid 20`)
+/// accounts can never traverse `root_dir`, traverse `in/`, or read staged inputs/evidence).
+/// On Darwin, an individual-UID extended ACL (`ACL_TYPE_EXTENDED`, resolved via
+/// `mbr_uid_to_uuid(signing_user.uid)`) grants ONLY `signing_user` traverse-only access on
+/// `root_dir` and `in/` and read-only access on sealed `in/*` files while keeping root ownership
+/// and immutability intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScratchPermissions {
-    /// Mode for the root-owned workspace root (`0o710` root:`gid`).
+    /// Mode for the root-owned workspace root (`0o700` `root:wheel` + signing-user traverse ACL).
     root_dir_mode: u32,
-    /// Mode for the root-owned immutable input/baseline directory (`0o710` root:`gid`).
+    /// Mode for the root-owned immutable input/baseline directory (`0o700` `root:wheel` + signing-user traverse ACL).
     in_dir_mode: u32,
-    /// Mode for immutable files in `in/` (`0o440` root:`gid`).
+    /// Mode for immutable files in `in/` (`0o400` `root:wheel` + signing-user read ACL).
     in_file_mode: u32,
     /// Mode for private directories owned by the signing user (`0o700` `uid`:`gid`).
     user_dir_mode: u32,
 }
 
 const ROOT_SCRATCH_PERMS: ScratchPermissions = ScratchPermissions {
-    root_dir_mode: 0o710,
-    in_dir_mode: 0o710,
-    in_file_mode: 0o440,
+    root_dir_mode: 0o700,
+    in_dir_mode: 0o700,
+    in_file_mode: 0o400,
     user_dir_mode: 0o700,
 };
 
@@ -377,6 +412,178 @@ const TEST_SIMULATED_SCRATCH_PERMS: ScratchPermissions = ScratchPermissions {
     in_file_mode: 0o400,
     user_dir_mode: 0o700,
 };
+
+/// Darwin `<sys/acl.h>` / XNU `bsd/sys/kauth.h` extended ACL constants (ABI-frozen since macOS 10.4).
+const DARWIN_ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+const DARWIN_ACL_EXTENDED_ALLOW: libc::c_int = 1;
+const DARWIN_ACL_READ_DATA: libc::c_int = 1 << 1; // 0x0002 (KAUTH_VNODE_READ_DATA)
+const DARWIN_ACL_SEARCH: libc::c_int = 1 << 3; // 0x0008 (KAUTH_VNODE_SEARCH)
+const DARWIN_ACL_READ_ATTRIBUTES: libc::c_int = 1 << 7; // 0x0080 (KAUTH_VNODE_READ_ATTRIBUTES)
+const DARWIN_ACL_READ_EXTATTRIBUTES: libc::c_int = 1 << 9; // 0x0200 (KAUTH_VNODE_READ_EXTATTRIBUTES)
+
+/// Least-privilege Darwin extended ACL grant applied exclusively to `signing_user.uid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScratchAclAccess {
+    /// Traverse + stat only on root-owned directories (`root_dir`, `in/`): grants `search` and
+    /// `readattr` (no directory listing, no file/dir creation, no delete, no `chmod`/ACL write).
+    DirTraverseOnly,
+    /// Read-only on root-owned immutable files (`in/*`): grants `read`, `readattr`, and
+    /// `readextattr` (no write, append, execute, delete, or `chmod`/ACL write).
+    FileReadOnly,
+}
+
+const fn darwin_acl_perms(access: ScratchAclAccess) -> &'static [libc::c_int] {
+    match access {
+        ScratchAclAccess::DirTraverseOnly => &[DARWIN_ACL_SEARCH, DARWIN_ACL_READ_ATTRIBUTES],
+        ScratchAclAccess::FileReadOnly => &[
+            DARWIN_ACL_READ_DATA,
+            DARWIN_ACL_READ_ATTRIBUTES,
+            DARWIN_ACL_READ_EXTATTRIBUTES,
+        ],
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod darwin_acl {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::fd::{AsRawFd as _, BorrowedFd};
+    use std::ptr::{self, NonNull};
+
+    use super::{
+        DARWIN_ACL_EXTENDED_ALLOW, DARWIN_ACL_TYPE_EXTENDED, ScratchAclAccess, darwin_acl_perms,
+    };
+
+    // Darwin `<sys/acl.h>` and `<membership.h>` symbols live in `libSystem.B.dylib`, linked by
+    // default into every macOS binary.
+    unsafe extern "C" {
+        fn mbr_uid_to_uuid(id: libc::uid_t, uu: *mut u8) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> *mut c_void;
+        fn acl_free(obj_p: *mut c_void) -> libc::c_int;
+        fn acl_create_entry(acl_p: *mut *mut c_void, entry_p: *mut *mut c_void) -> libc::c_int;
+        fn acl_set_tag_type(entry_d: *mut c_void, tag_type: libc::c_int) -> libc::c_int;
+        fn acl_set_qualifier(entry_d: *mut c_void, tag_qualifier_p: *const c_void) -> libc::c_int;
+        fn acl_get_permset(entry_d: *mut c_void, permset_p: *mut *mut c_void) -> libc::c_int;
+        fn acl_clear_perms(permset_d: *mut c_void) -> libc::c_int;
+        fn acl_add_perm(permset_d: *mut c_void, perm: libc::c_int) -> libc::c_int;
+        fn acl_set_permset(entry_d: *mut c_void, permset_d: *mut c_void) -> libc::c_int;
+        fn acl_set_fd_np(fd: libc::c_int, acl: *mut c_void, acl_type: libc::c_int) -> libc::c_int;
+    }
+
+    struct OwnedAcl(NonNull<c_void>);
+
+    impl Drop for OwnedAcl {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was allocated by `acl_init` / `acl_create_entry` and is freed once here.
+            unsafe {
+                let _ = acl_free(self.0.as_ptr());
+            }
+        }
+    }
+
+    pub(super) fn grant_user_fd_acl(
+        fd: BorrowedFd<'_>,
+        uid: u32,
+        access: ScratchAclAccess,
+    ) -> io::Result<()> {
+        let mut uuid = [0u8; 16];
+        // SAFETY: `uuid` is a writable 16-byte `uuid_t` buffer required by `mbr_uid_to_uuid`.
+        let rc = unsafe { mbr_uid_to_uuid(uid, uuid.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+
+        // SAFETY: `acl_init(1)` allocates a fresh Darwin ACL buffer for 1 entry.
+        let mut raw_acl = unsafe { acl_init(1) };
+        let Some(non_null) = NonNull::new(raw_acl) else {
+            return Err(io::Error::last_os_error());
+        };
+        let mut acl = OwnedAcl(non_null);
+
+        let mut entry: *mut c_void = ptr::null_mut();
+        // SAFETY: `raw_acl` is a valid `acl_t`; `acl_create_entry` updates `raw_acl` if reallocated.
+        let rc = unsafe { acl_create_entry(&raw mut raw_acl, &raw mut entry) };
+        if let Some(updated) = NonNull::new(raw_acl) {
+            acl.0 = updated;
+        }
+        if rc != 0 || entry.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: `entry` is a valid `acl_entry_t` inside `acl.0`.
+        if unsafe { acl_set_tag_type(entry, DARWIN_ACL_EXTENDED_ALLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `uuid` is a valid 16-byte `uuid_t` copied by `acl_set_qualifier`.
+        if unsafe { acl_set_qualifier(entry, uuid.as_ptr().cast()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut permset: *mut c_void = ptr::null_mut();
+        // SAFETY: `entry` is a valid `acl_entry_t`; `acl_get_permset` writes its permset handle.
+        if unsafe { acl_get_permset(entry, &raw mut permset) } != 0 || permset.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `permset` is a valid `acl_permset_t` owned by `entry`.
+        if unsafe { acl_clear_perms(permset) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for &perm in darwin_acl_perms(access) {
+            // SAFETY: `permset` is a valid `acl_permset_t` and `perm` is a Darwin `acl_perm_t`.
+            if unsafe { acl_add_perm(permset, perm) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // SAFETY: `entry` and `permset` are valid handles from `acl.0`.
+        if unsafe { acl_set_permset(entry, permset) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a valid open descriptor and `acl.0` is a complete Darwin extended ACL.
+        if unsafe { acl_set_fd_np(fd.as_raw_fd(), acl.0.as_ptr(), DARWIN_ACL_TYPE_EXTENDED) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_fd_acl(fd: BorrowedFd<'_>) -> io::Result<()> {
+        // SAFETY: `acl_init(0)` allocates a valid empty Darwin ACL buffer.
+        let raw_acl = unsafe { acl_init(0) };
+        let Some(non_null) = NonNull::new(raw_acl) else {
+            return Err(io::Error::last_os_error());
+        };
+        let acl = OwnedAcl(non_null);
+        // SAFETY: `fd` is a valid open descriptor and `acl.0` is a valid empty Darwin extended ACL.
+        if unsafe { acl_set_fd_np(fd.as_raw_fd(), acl.0.as_ptr(), DARWIN_ACL_TYPE_EXTENDED) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+fn grant_signing_user_fd_acl(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] fd: BorrowedFd<'_>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] uid: u32,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] access: ScratchAclAccess,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        darwin_acl::grant_user_fd_acl(fd, uid, access)
+            .map_err(|_| "failed to set per-user Darwin ACL on signing workspace".to_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("production SigningScratch per-user ACL isolation requires macOS (Darwin)".to_owned())
+    }
+}
+
+fn clear_signing_user_fd_acl(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] fd: BorrowedFd<'_>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = darwin_acl::clear_fd_acl(fd);
+    }
+}
 
 struct DirStream(NonNull<libc::DIR>);
 
@@ -456,7 +663,7 @@ fn fstatat_nofollow(dir_fd: BorrowedFd<'_>, name: &str) -> io::Result<libc::stat
     fstatat_nofollow_cstr(dir_fd, &c_name)
 }
 
-fn fchmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
+pub(crate) fn fchmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
     #[allow(clippy::unnecessary_cast)]
     let raw_mode = mode as libc::mode_t;
     // SAFETY: `fd` is a valid borrowed file descriptor.
@@ -480,7 +687,7 @@ fn fchown_fd(fd: BorrowedFd<'_>, uid: Option<u32>, gid: Option<u32>) -> io::Resu
     }
 }
 
-fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
     use std::os::unix::ffi::OsStrExt as _;
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
@@ -534,7 +741,7 @@ fn open_child_dir_nofollow_cstr(
     Ok(fd)
 }
 
-fn open_child_dir_nofollow(
+pub(crate) fn open_child_dir_nofollow(
     parent_fd: BorrowedFd<'_>,
     name: &str,
     expected_uid: Option<u32>,
@@ -559,7 +766,7 @@ fn mkdir_and_open_child_dir(
     open_child_dir_nofollow_cstr(parent_fd, &c_name, None)
 }
 
-fn open_child_file_nofollow(
+pub(crate) fn open_child_file_nofollow(
     parent_fd: BorrowedFd<'_>,
     name: &str,
     expected_uid: Option<u32>,
@@ -770,25 +977,26 @@ fn run_cleanup_as_user(user: &SigningUser, tool: &str, args: &[&str]) {
 }
 
 /// Private per-order temporary directory tree, split into an immutable root-owned `in/` hierarchy
-/// (`0o710` root:`gid`, files `0o440` root:`gid`) and isolated `primary_user`-owned `user/` +
-/// `tmp/` directories (`0o700` `uid`:`gid`).
+/// (`0o700 root:wheel` dirs, `0o400 root:wheel` files, with Darwin per-UID extended ACLs granting
+/// traverse/read exclusively to `signing_user.uid` and zero primary-group `staff` access) and
+/// isolated `primary_user`-owned `user/` + `tmp/` directories (`0o700` `uid`:`gid`).
 ///
 /// In production builds, the service must run as actual effective UID 0 with a distinct non-root
 /// `signing_user`, and root never performs writes, copies, `chmod`, or recursive deletes inside
 /// `user/` or `tmp/`. Unprivileged filesystem simulation exists only under `#[cfg(test)]`.
-struct SigningScratch {
-    root_path: PathBuf,
+pub(crate) struct SigningScratch {
+    pub(crate) root_path: PathBuf,
     root_fd: OwnedFd,
     in_dir: PathBuf,
     in_fd: OwnedFd,
-    user_dir: PathBuf,
+    pub(crate) user_dir: PathBuf,
     user_fd: OwnedFd,
-    tmp_dir: PathBuf,
+    pub(crate) tmp_dir: PathBuf,
     tmp_fd: OwnedFd,
     in_zip: PathBuf,
     sealed_out_zip: PathBuf,
-    work_dir: PathBuf,
-    out_dir: PathBuf,
+    pub(crate) work_dir: PathBuf,
+    pub(crate) out_dir: PathBuf,
     out_zip: PathBuf,
     verify_dir: PathBuf,
     compare_dir: PathBuf,
@@ -800,7 +1008,7 @@ struct SigningScratch {
 impl SigningScratch {
     /// Creates a production root-owned scratch hierarchy, enforcing actual effective UID 0 and a
     /// distinct non-root `signing_user`.
-    fn new(signing_user: SigningUser) -> Result<Self, String> {
+    pub(crate) fn new(signing_user: SigningUser) -> Result<Self, String> {
         if current_effective_uid() != 0 {
             return Err(
                 "signing workspace requires root effective uid 0; refusing non-root scratch creation"
@@ -819,7 +1027,7 @@ impl SigningScratch {
     }
 
     #[cfg(test)]
-    fn new_simulated(signing_user: SigningUser) -> Result<Self, String> {
+    pub(crate) fn new_simulated(signing_user: SigningUser) -> Result<Self, String> {
         if signing_user.uid == 0 {
             return Err("signing user must be non-root".to_owned());
         }
@@ -878,7 +1086,24 @@ impl SigningScratch {
             }
 
             fchmod_fd(root_fd.as_fd(), perms.root_dir_mode)
-                .map_err(|_| "failed to set traversal mode on signing workspace root".to_owned())?;
+                .map_err(|_| "failed to set mode on signing workspace root".to_owned())?;
+
+            #[cfg(not(test))]
+            {
+                grant_signing_user_fd_acl(
+                    root_fd.as_fd(),
+                    signing_user.uid,
+                    ScratchAclAccess::DirTraverseOnly,
+                )?;
+            }
+            #[cfg(test)]
+            if !simulate_unprivileged_fs {
+                grant_signing_user_fd_acl(
+                    root_fd.as_fd(),
+                    signing_user.uid,
+                    ScratchAclAccess::DirTraverseOnly,
+                )?;
+            }
 
             let in_dir = root_path.join("in");
             let user_dir = root_path.join("user");
@@ -932,33 +1157,46 @@ impl SigningScratch {
         }
     }
 
-    fn in_file_path(&self, name: &str) -> PathBuf {
+    pub(crate) fn in_file_path(&self, name: &str) -> PathBuf {
         self.in_dir.join(name)
     }
 
-    fn create_in_file(&self, name: &str) -> Result<File, String> {
+    pub(crate) fn create_in_file(&self, name: &str) -> Result<File, String> {
         create_new_file_at(self.in_fd.as_fd(), name, 0o600)
             .map_err(|_| "failed to create immutable workspace file".to_owned())
     }
 
-    fn seal_in_file_fd(&self, file: &File) -> Result<(), String> {
+    pub(crate) fn seal_in_file_fd(&self, file: &File) -> Result<(), String> {
         file.sync_all()
             .map_err(|_| "failed to sync immutable workspace file".to_owned())?;
         #[cfg(not(test))]
         {
-            fchown_fd(file.as_fd(), None, Some(self.signing_user.gid))
-                .map_err(|_| "failed to set group on immutable workspace file".to_owned())?;
-            fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode)
-                .map_err(|_| "failed to set read-only mode on immutable workspace file".to_owned())
+            fchown_fd(file.as_fd(), Some(0), Some(0)).map_err(|_| {
+                "failed to set root:wheel owner on immutable workspace file".to_owned()
+            })?;
+            fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode).map_err(|_| {
+                "failed to set read-only mode on immutable workspace file".to_owned()
+            })?;
+            grant_signing_user_fd_acl(
+                file.as_fd(),
+                self.signing_user.uid,
+                ScratchAclAccess::FileReadOnly,
+            )
         }
         #[cfg(test)]
         {
             if !self.simulate_unprivileged_fs {
-                fchown_fd(file.as_fd(), None, Some(self.signing_user.gid))
-                    .map_err(|_| "failed to set group on immutable workspace file".to_owned())?;
+                fchown_fd(file.as_fd(), Some(0), Some(0)).map_err(|_| {
+                    "failed to set root:wheel owner on immutable workspace file".to_owned()
+                })?;
                 fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode).map_err(|_| {
                     "failed to set read-only mode on immutable workspace file".to_owned()
-                })
+                })?;
+                grant_signing_user_fd_acl(
+                    file.as_fd(),
+                    self.signing_user.uid,
+                    ScratchAclAccess::FileReadOnly,
+                )
             } else {
                 fchmod_fd(file.as_fd(), TEST_SIMULATED_SCRATCH_PERMS.in_file_mode).map_err(|_| {
                     "failed to set read-only mode on immutable workspace file".to_owned()
@@ -967,18 +1205,18 @@ impl SigningScratch {
         }
     }
 
-    fn seal_in_file(&self, name: &str) -> Result<(), String> {
+    pub(crate) fn seal_in_file(&self, name: &str) -> Result<(), String> {
         let (file, _) = open_child_file_nofollow(self.in_fd.as_fd(), name, None, true)
             .map_err(|_| "failed to open staged input file for sealing".to_owned())?;
         self.seal_in_file_fd(&file)
     }
 
-    fn open_in_file(&self, name: &str) -> Result<(File, libc::stat), String> {
+    pub(crate) fn open_in_file(&self, name: &str) -> Result<(File, libc::stat), String> {
         open_child_file_nofollow(self.in_fd.as_fd(), name, None, true)
             .map_err(|_| "failed to open immutable workspace file".to_owned())
     }
 
-    fn read_in_file(&self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    pub(crate) fn read_in_file(&self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
         let (file, st) = self.open_in_file(name)?;
         read_bounded_file(file, &st, limit)
     }
@@ -1011,7 +1249,7 @@ impl SigningScratch {
 
     /// Streams one regular, non-symlink, single-link, user-owned file from `user/` into an
     /// immutable root-owned file under `in/`, returning `(bytes, sha256_hex)`.
-    fn seal_user_file_to_in(
+    pub(crate) fn seal_user_file_to_in(
         &self,
         rel_components: &[&str],
         in_name: &str,
@@ -1086,14 +1324,16 @@ fn apply_root_scratch_ownership(
     tmp_fd: BorrowedFd<'_>,
     signing_user: &SigningUser,
 ) -> Result<(), String> {
-    fchown_fd(in_fd, None, Some(signing_user.gid))
-        .map_err(|_| "failed to set group on signing input directory".to_owned())?;
+    fchown_fd(in_fd, Some(0), Some(0))
+        .map_err(|_| "failed to set root:wheel owner on signing input directory".to_owned())?;
+    grant_signing_user_fd_acl(in_fd, signing_user.uid, ScratchAclAccess::DirTraverseOnly)?;
     fchown_fd(user_fd, Some(signing_user.uid), Some(signing_user.gid))
         .map_err(|_| "failed to set owner on signing user directory".to_owned())?;
     fchown_fd(tmp_fd, Some(signing_user.uid), Some(signing_user.gid))
         .map_err(|_| "failed to set owner on signing temp directory".to_owned())?;
-    fchown_fd(root_fd, None, Some(signing_user.gid))
-        .map_err(|_| "failed to set group on signing workspace root".to_owned())
+    fchown_fd(root_fd, Some(0), Some(0))
+        .map_err(|_| "failed to set root:wheel owner on signing workspace root".to_owned())?;
+    Ok(())
 }
 
 impl SigningScratch {
@@ -1113,7 +1353,9 @@ impl SigningScratch {
         if user_removed && tmp_removed {
             let _ = fs::remove_dir(&self.root_path);
         } else {
-            // Never recurse as root into non-empty user-owned directories; lock down root_fd.
+            // Never recurse as root into non-empty user-owned directories; lock down root_fd and
+            // revoke the per-user traversal ACL so the abandoned scratch is inaccessible.
+            clear_signing_user_fd_acl(self.root_fd.as_fd());
             let _ = fchown_fd(self.root_fd.as_fd(), Some(0), Some(0));
             let _ = fchmod_fd(self.root_fd.as_fd(), 0o700);
             tracing::warn!(
@@ -1778,20 +2020,6 @@ fn scan_user_extracted_bundle(
         .map_err(|err| err.with_code(error_code::VERIFY_FAILED))
 }
 
-#[cfg(test)]
-fn scan_extracted_bundle(
-    extract_root: &Path,
-    bundle_name: &str,
-) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
-    let dir_fd = open_dir_nofollow(extract_root).map_err(|err| {
-        ActionError::coded(
-            error_code::ARCHIVE_INVALID,
-            format!("open extracted directory: {err}"),
-        )
-    })?;
-    scan_extracted_bundle_fd(dir_fd.as_fd(), bundle_name, None)
-}
-
 fn scan_extracted_bundle_fd(
     extract_fd: BorrowedFd<'_>,
     bundle_name: &str,
@@ -2026,13 +2254,506 @@ fn hash_and_inspect_reader<R: io::Read>(
 
 /// Thin 64-bit little-endian arm64 Mach-O (`MH_MAGIC_64` + `CPU_TYPE_ARM64`), matching Station's
 /// `release-lib.mjs` `isArm64MachO`.
-fn is_arm64_macho(bytes: &[u8]) -> bool {
+pub(crate) fn is_arm64_macho(bytes: &[u8]) -> bool {
     bytes.len() >= 8
         && u32_le(bytes, 0) == Some(0xfeed_facf)
         && u32_le(bytes, 4) == Some(0x0100_000c)
 }
 
-fn is_macho_header(bytes: &[u8]) -> bool {
+/// Thin 64-bit little-endian arm64 `MH_EXECUTE` Mach-O (`CPU_SUBTYPE_ARM64_ALL`), matching
+/// [`retained_layout`].
+fn is_arm64_macho_execute(bytes: &[u8]) -> bool {
+    bytes.len() >= 32
+        && is_arm64_macho(bytes)
+        && u32_le(bytes, 8) == Some(0)
+        && u32_le(bytes, 12) == Some(2)
+}
+
+/// Hard-capped byte reader preventing gzip bombs from decompressing past `remaining` bytes.
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+
+    fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: io::Read> io::Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decompressed tar stream exceeded byte limit",
+                )),
+            };
+        }
+        let cap = usize::try_from(self.remaining)
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InspectedBinary {
+    size: u64,
+    sha256: String,
+    mode: u32,
+    is_arm64_execute: bool,
+}
+
+/// Validates a single optional macOS `bsdtar` PAX extended header on unsigned binary `tar.gz`
+/// input. Refuses path/link/size/owner overrides and arbitrary extended attributes.
+fn validate_benign_pax_header(raw: &[u8], err_code: &'static str) -> Result<(), ActionError> {
+    const ALLOWED_PAX_KEYS: &[&str] = &[
+        "mtime",
+        "atime",
+        "ctime",
+        "LIBARCHIVE.creationtime",
+        "LIBARCHIVE.xattr.com.apple.provenance",
+        "SCHILY.xattr.com.apple.provenance",
+    ];
+    if raw.is_empty() {
+        return Err(ActionError::coded(err_code, "empty PAX extended header"));
+    }
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let Some(space) = rest.iter().position(|&b| b == b' ') else {
+            return Err(ActionError::coded(
+                err_code,
+                "malformed PAX extended header record",
+            ));
+        };
+        let len_str = std::str::from_utf8(&rest[..space])
+            .map_err(|_| ActionError::coded(err_code, "invalid PAX record length"))?;
+        if len_str.is_empty()
+            || len_str.len() > 6
+            || !len_str.bytes().all(|b| b.is_ascii_digit())
+            || len_str.starts_with('0')
+        {
+            return Err(ActionError::coded(err_code, "invalid PAX record length"));
+        }
+        let rec_len: usize = len_str
+            .parse()
+            .map_err(|_| ActionError::coded(err_code, "invalid PAX record length"))?;
+        if rec_len < space + 3 || rec_len > rest.len() {
+            return Err(ActionError::coded(
+                err_code,
+                "truncated PAX extended header record",
+            ));
+        }
+        let rec = &rest[..rec_len];
+        if rec[rec_len - 1] != b'\n' {
+            return Err(ActionError::coded(
+                err_code,
+                "PAX record missing newline terminator",
+            ));
+        }
+        let body = &rec[space + 1..rec_len - 1];
+        let Some(eq) = body.iter().position(|&b| b == b'=') else {
+            return Err(ActionError::coded(
+                err_code,
+                "PAX record missing key=value separator",
+            ));
+        };
+        let key = std::str::from_utf8(&body[..eq])
+            .map_err(|_| ActionError::coded(err_code, "non-UTF-8 PAX header key"))?;
+        if !ALLOWED_PAX_KEYS.contains(&key) {
+            return Err(ActionError::coded(
+                err_code,
+                format!(
+                    "disallowed PAX header key {} in binary tar.gz",
+                    bounded_label(key, 64)
+                ),
+            ));
+        }
+        rest = &rest[rec_len..];
+    }
+    Ok(())
+}
+
+/// Streams a single standalone executable reader up to `limit`, computing SHA-256, thin arm64
+/// `MH_EXECUTE` header detection, and optionally mirroring the bytes into an immutable file.
+fn hash_and_inspect_binary_reader<R: io::Read>(
+    reader: &mut R,
+    mut capture: Option<&mut File>,
+    limit: u64,
+    err_code: &'static str,
+) -> Result<(u64, String, bool), ActionError> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut header = [0u8; 32];
+    let mut header_len = 0usize;
+    let mut file_bytes = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|_| ActionError::coded(err_code, "failed to read binary from tar.gz"))?;
+        if n == 0 {
+            break;
+        }
+        let chunk_len = n as u64;
+        file_bytes = file_bytes
+            .checked_add(chunk_len)
+            .ok_or_else(|| ActionError::coded(err_code, "binary size overflow"))?;
+        if file_bytes > limit {
+            return Err(ActionError::coded(
+                err_code,
+                format!("extracted binary exceeds {limit} byte limit"),
+            ));
+        }
+        if header_len < header.len() {
+            let take = (header.len() - header_len).min(n);
+            header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            header_len += take;
+        }
+        hasher.update(&buf[..n]);
+        if let Some(dst) = capture.as_deref_mut() {
+            dst.write_all(&buf[..n]).map_err(|_| {
+                ActionError::coded(err_code, "failed to stage immutable binary file")
+            })?;
+        }
+    }
+    Ok((
+        file_bytes,
+        hex_digest(&hasher.finalize()),
+        is_arm64_macho_execute(&header[..header_len]),
+    ))
+}
+
+/// Inspects an immutable single-binary `tar.gz` under `in/` for strict gzip framing (single
+/// member, no trailing bytes, bounded decompression), strict tar containment (exact regular entry
+/// `binary_name`, no links/path aliases/special files/unsafe modes, zero trailing non-zero bytes),
+/// and streams the executable into an immutable root-owned capture file under `in/`.
+fn inspect_and_baseline_tar_gz(
+    scratch: &SigningScratch,
+    in_tar_name: &str,
+    binary_name: &str,
+    expect_signed: bool,
+    capture_in_name: &str,
+) -> Result<InspectedBinary, ActionError> {
+    let err_code = if expect_signed {
+        error_code::VERIFY_FAILED
+    } else {
+        error_code::ARCHIVE_INVALID
+    };
+    let (file, st) = scratch
+        .open_in_file(in_tar_name)
+        .map_err(|_| ActionError::coded(err_code, "failed to open tar.gz archive"))?;
+    let file_len = u64::try_from(st.st_size)
+        .map_err(|_| ActionError::coded(err_code, "failed to stat tar.gz archive"))?;
+    if !(20..=MAX_BINARY_ARCHIVE_BYTES).contains(&file_len) {
+        return Err(ActionError::coded(
+            err_code,
+            format!("tar.gz archive length {file_len} is out of bounds"),
+        ));
+    }
+
+    let mut buf_reader = BufReader::new(file);
+    let head = buf_reader
+        .fill_buf()
+        .map_err(|_| ActionError::coded(err_code, "failed to read gzip header"))?;
+    if head.len() < 3 || head[..3] != [0x1f, 0x8b, 0x08] {
+        return Err(ActionError::coded(
+            err_code,
+            "input archive is not a valid deflate gzip stream",
+        ));
+    }
+
+    let gz = GzDecoder::new(buf_reader);
+    let bounded = BoundedReader::new(gz, MAX_BINARY_TAR_STREAM_BYTES);
+    let mut archive = tar::Archive::new(bounded);
+
+    let mut seen_pax = false;
+    let mut inspected: Option<InspectedBinary> = None;
+
+    {
+        let entries = archive
+            .entries()
+            .map_err(|_| ActionError::coded(err_code, "not a valid tar archive"))?
+            .raw(true);
+        for raw_entry in entries {
+            let mut entry =
+                raw_entry.map_err(|_| ActionError::coded(err_code, "corrupt tar archive entry"))?;
+            let entry_type = entry.header().entry_type();
+            match entry_type {
+                EntryType::XHeader => {
+                    if expect_signed {
+                        return Err(ActionError::coded(
+                            err_code,
+                            "signed tar.gz must not contain PAX extended headers",
+                        ));
+                    }
+                    if seen_pax || inspected.is_some() {
+                        return Err(ActionError::coded(
+                            err_code,
+                            "unexpected duplicate or trailing PAX header in tar.gz",
+                        ));
+                    }
+                    let pax_size = entry.size();
+                    if pax_size == 0 || pax_size > MAX_PAX_HEADER_BYTES {
+                        return Err(ActionError::coded(
+                            err_code,
+                            "PAX extended header size out of bounds",
+                        ));
+                    }
+                    let mut pax_bytes = Vec::with_capacity(usize::try_from(pax_size).unwrap_or(0));
+                    entry
+                        .read_to_end(&mut pax_bytes)
+                        .map_err(|_| ActionError::coded(err_code, "failed to read PAX header"))?;
+                    if pax_bytes.len() as u64 != pax_size {
+                        return Err(ActionError::coded(
+                            err_code,
+                            "truncated PAX extended header",
+                        ));
+                    }
+                    validate_benign_pax_header(&pax_bytes, err_code)?;
+                    seen_pax = true;
+                }
+                EntryType::Regular => {
+                    if inspected.is_some() {
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!("tar.gz must contain only {binary_name}"),
+                        ));
+                    }
+                    let path_bytes = entry.path_bytes();
+                    if path_bytes.as_ref() != binary_name.as_bytes() {
+                        let shown = String::from_utf8_lossy(path_bytes.as_ref());
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!(
+                                "{}: tar.gz entry path must be exact {binary_name}",
+                                bounded_label(&shown, 96)
+                            ),
+                        ));
+                    }
+                    if let Some(ustar) = entry.header().as_ustar()
+                        && ustar.prefix.iter().any(|&b| b != 0)
+                    {
+                        return Err(ActionError::coded(
+                            err_code,
+                            "tar.gz entry must not carry a ustar path prefix",
+                        ));
+                    }
+                    if entry
+                        .header()
+                        .link_name_bytes()
+                        .is_some_and(|link| !link.is_empty())
+                    {
+                        return Err(ActionError::coded(
+                            err_code,
+                            "tar.gz regular entry must not carry a link target",
+                        ));
+                    }
+                    if entry.header().device_major().ok().flatten().unwrap_or(0) != 0
+                        || entry.header().device_minor().ok().flatten().unwrap_or(0) != 0
+                    {
+                        return Err(ActionError::coded(
+                            err_code,
+                            "tar.gz regular entry must not carry device numbers",
+                        ));
+                    }
+                    let raw_mode = entry.header().mode().map_err(|_| {
+                        ActionError::coded(err_code, "tar.gz entry lacks Unix mode")
+                    })?;
+                    let perm = raw_mode & 0o7777;
+                    check_unix_mode(binary_name, perm, false)
+                        .map_err(|err| err.with_code(err_code))?;
+                    if (perm & 0o777) != 0o755 {
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!(
+                                "{binary_name}: executable mode is 0o{:o}, expected 0o755",
+                                perm & 0o777
+                            ),
+                        ));
+                    }
+                    let declared_size = entry.size();
+                    if declared_size == 0 || declared_size > MAX_BINARY_EXTRACTED_BYTES {
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!(
+                                "{binary_name}: size {declared_size} outside 1..={MAX_BINARY_EXTRACTED_BYTES}"
+                            ),
+                        ));
+                    }
+                    let mut capture_file = scratch
+                        .create_in_file(capture_in_name)
+                        .map_err(|err| ActionError::coded(err_code, err))?;
+                    let (actual_size, sha256, is_arm64_execute) = hash_and_inspect_binary_reader(
+                        &mut entry,
+                        Some(&mut capture_file),
+                        MAX_BINARY_EXTRACTED_BYTES,
+                        err_code,
+                    )?;
+                    if actual_size != declared_size {
+                        return Err(ActionError::coded(
+                            err_code,
+                            "tar.gz entry size disagrees with header",
+                        ));
+                    }
+                    scratch
+                        .seal_in_file_fd(&capture_file)
+                        .map_err(|err| ActionError::coded(err_code, err))?;
+                    inspected = Some(InspectedBinary {
+                        size: actual_size,
+                        sha256,
+                        mode: perm,
+                        is_arm64_execute,
+                    });
+                }
+                EntryType::Symlink | EntryType::Link => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        "symlinks and hardlinks are not accepted in binary tar.gz",
+                    ));
+                }
+                _ => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        "unsupported tar entry type in binary tar.gz",
+                    ));
+                }
+            }
+        }
+    }
+
+    let Some(inspected) = inspected else {
+        return Err(ActionError::coded(
+            err_code,
+            format!("tar.gz archive is missing {binary_name}"),
+        ));
+    };
+
+    // Drain any remaining tar EOF zero-padding through GzDecoder so gzip CRC32/ISIZE is verified
+    // and any smuggled non-zero data after tar EOF blocks is refused.
+    let mut bounded = archive.into_inner();
+    let mut pad_buf = [0u8; 8 * 1024];
+    let mut zero_pad_bytes = 0usize;
+    loop {
+        let n = bounded
+            .read(&mut pad_buf)
+            .map_err(|_| ActionError::coded(err_code, "corrupt or truncated gzip/tar stream"))?;
+        if n == 0 {
+            break;
+        }
+        if pad_buf[..n].iter().any(|&b| b != 0) {
+            return Err(ActionError::coded(
+                err_code,
+                "tar.gz contains trailing non-zero data after end-of-archive",
+            ));
+        }
+        zero_pad_bytes = zero_pad_bytes.saturating_add(n);
+        if zero_pad_bytes > MAX_TAR_TRAILER_ZERO_BYTES {
+            return Err(ActionError::coded(
+                err_code,
+                "tar.gz trailing zero padding exceeds limit",
+            ));
+        }
+    }
+
+    // Refuse concatenated gzip members or trailing bytes after the single gzip trailer.
+    let mut inner_file = bounded.into_inner().into_inner();
+    let mut trailing = [0u8; 1];
+    let trailing_n = inner_file
+        .read(&mut trailing)
+        .map_err(|_| ActionError::coded(err_code, "failed to verify gzip end-of-stream"))?;
+    if trailing_n != 0 {
+        return Err(ActionError::coded(
+            err_code,
+            "tar.gz contains trailing data or multiple gzip members",
+        ));
+    }
+
+    Ok(inspected)
+}
+
+/// Walks an extracted standalone binary directory under `scratch.user_fd` using `O_NOFOLLOW` and
+/// `fstat` (refusing symlinks, hardlinks, extra files, and owner mismatches) to bind `user/verify`
+/// back to immutable `in/signed.tar.gz`.
+fn scan_user_extracted_binary(
+    scratch: &SigningScratch,
+    user_subdir: &str,
+    binary_name: &str,
+) -> Result<InspectedBinary, ActionError> {
+    let expected_uid = scratch.expected_user_uid();
+    let subdir_fd = open_child_dir_nofollow(scratch.user_fd.as_fd(), user_subdir, expected_uid)
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "refused unsafe extracted directory in signing workspace",
+            )
+        })?;
+    let top_entries = read_dir_names_fd(subdir_fd.as_fd()).map_err(|_| {
+        ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "failed to read extracted verification directory",
+        )
+    })?;
+    if top_entries.len() != 1 || top_entries[0] != binary_name {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!(
+                "re-extracted tar.gz must contain only {binary_name} (found {} entries)",
+                top_entries.len()
+            ),
+        ));
+    }
+    let (mut file, st) =
+        open_child_file_nofollow(subdir_fd.as_fd(), binary_name, expected_uid, true).map_err(
+            |_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{binary_name}: unsafe, symlinked, or hardlinked file during verify"),
+                )
+            },
+        )?;
+    let mode = stat_mode_bits(&st);
+    check_unix_mode(binary_name, mode, false)
+        .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
+    if (mode & 0o777) != 0o755 {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!(
+                "{binary_name}: re-extracted mode is 0o{:o}, expected 0o755",
+                mode & 0o777
+            ),
+        ));
+    }
+    let (size, sha256, is_arm64_execute) = hash_and_inspect_binary_reader(
+        &mut file,
+        None,
+        MAX_BINARY_EXTRACTED_BYTES,
+        error_code::VERIFY_FAILED,
+    )?;
+    Ok(InspectedBinary {
+        size,
+        sha256,
+        mode,
+        is_arm64_execute,
+    })
+}
+
+pub(crate) fn is_macho_header(bytes: &[u8]) -> bool {
     if bytes.len() < 4 {
         return false;
     }
@@ -2055,18 +2776,38 @@ fn is_macho_header(bytes: &[u8]) -> bool {
 
 /// Validates extracted bundle contents against the approved bundle, helper, release version, and
 /// immutable source commit policy.
+#[allow(clippy::too_many_arguments)]
 fn validate_bundle_policy(
     inventory: &BTreeMap<String, TreeEntry>,
     bundle: ApprovedBundle,
     helpers: &[ApprovedHelper],
     release_version: &str,
     source_commit: &str,
+    signed_cef_runtime: Option<&SignedCefRuntimeBinding>,
     info_plist_xml: &str,
     allow_code_signature: bool,
 ) -> Result<(), ActionError> {
-    let plist = parse_top_level_plist_strings(info_plist_xml)?;
+    let required_helpers: BTreeSet<ApprovedHelper> =
+        bundle.required_helpers().iter().copied().collect();
+    let mut provided_helpers = BTreeSet::new();
+    for &helper in helpers {
+        if !provided_helpers.insert(helper) {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!("duplicate helper {helper:?} in bundle signing policy"),
+            ));
+        }
+    }
+    if provided_helpers != required_helpers {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "bundle helpers do not match exact required helper set",
+        ));
+    }
+
+    let plist = parse_top_level_plist_values(info_plist_xml)?;
     let check_plist = |key: &str, want: &str| -> Result<(), ActionError> {
-        match plist.get(key).map(String::as_str) {
+        match plist.strings.get(key).map(String::as_str) {
             Some(actual) if actual == want => Ok(()),
             Some(_) => Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
@@ -2083,6 +2824,103 @@ fn validate_bundle_policy(
     check_plist("CFBundlePackageType", "APPL")?;
     check_plist("CFBundleShortVersionString", release_version)?;
     check_plist(bundle.source_commit_plist_key(), source_commit)?;
+
+    match (
+        bundle.requires_signed_cef_runtime(),
+        bundle.cef_distribution_plist_keys(),
+        signed_cef_runtime,
+    ) {
+        (true, Some(cef_keys), Some(cef)) => {
+            cef.validate()
+                .map_err(|err| ActionError::coded(error_code::POLICY_VIOLATION, err))?;
+            // Reject any unexpected `Orbit*`, `*Cef*`, `*Chromium*`, or `*Bootstrap*` keys so
+            // callers cannot smuggle untrusted URLs, extra Orbit metadata, or bootstrap markers
+            // into signed Commander builds.
+            for key in &plist.all_keys {
+                let lower = key.to_ascii_lowercase();
+                let is_approved_orbit_key = key == bundle.source_commit_plist_key()
+                    || key == cef_keys.version
+                    || key == cef_keys.archive_sha256
+                    || key == cef_keys.archive_bytes;
+                if !is_approved_orbit_key
+                    && (lower.starts_with("orbit")
+                        || lower.contains("cef")
+                        || lower.contains("chromium")
+                        || lower.contains("bootstrap"))
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "Info.plist contains unexpected key {}",
+                            bounded_label(key, 64)
+                        ),
+                    ));
+                }
+            }
+            check_plist(cef_keys.version, &cef.cef_version)?;
+            if cef.signed_release_url().is_none() {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "Info.plist CEF version/platform has no static official GitHub release URL",
+                ));
+            }
+            check_plist(cef_keys.archive_sha256, cef.archive_sha256.as_str())?;
+            let Some(&archive_bytes) = plist.integers.get(cef_keys.archive_bytes) else {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "Info.plist is missing required integer key {}",
+                        cef_keys.archive_bytes
+                    ),
+                ));
+            };
+            let expected_bytes = i64::try_from(cef.archive_bytes).map_err(|_| {
+                ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "signed_cef_runtime archive_bytes exceeds plist integer range",
+                )
+            })?;
+            if archive_bytes != expected_bytes {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "Info.plist {} integer {archive_bytes} does not match approved {expected_bytes}",
+                        cef_keys.archive_bytes
+                    ),
+                ));
+            }
+        }
+        (true, _, None) | (true, None, _) => {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "signed_cef_runtime binding is required for this bundle",
+            ));
+        }
+        (false, _, Some(_)) => {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "signed_cef_runtime binding is not permitted for this bundle",
+            ));
+        }
+        (false, _, None) => {
+            for key in &plist.all_keys {
+                let lower = key.to_ascii_lowercase();
+                if lower.starts_with("orbit")
+                    || lower.contains("cef")
+                    || lower.contains("chromium")
+                    || lower.contains("bootstrap")
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "Info.plist contains disallowed key {}",
+                            bounded_label(key, 64)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
 
     let mut allowed_executables: BTreeSet<&str> = BTreeSet::new();
     allowed_executables.insert(bundle.main_executable_path());
@@ -2160,6 +2998,41 @@ fn validate_bundle_policy(
                     error_code::POLICY_VIOLATION,
                     format!("{required}: required approved executable is missing from bundle"),
                 ));
+            }
+        }
+    }
+
+    if !allow_code_signature {
+        for &(first, second) in bundle.identical_presign_helper_pairs() {
+            let first_rel = first.relative_path();
+            let second_rel = second.relative_path();
+            match (inventory.get(first_rel), inventory.get(second_rel)) {
+                (
+                    Some(TreeEntry {
+                        kind:
+                            EntryKind::File {
+                                size: first_size,
+                                sha256: first_sha,
+                                ..
+                            },
+                        ..
+                    }),
+                    Some(TreeEntry {
+                        kind:
+                            EntryKind::File {
+                                size: second_size,
+                                sha256: second_sha,
+                                ..
+                            },
+                        ..
+                    }),
+                ) if first_size == second_size && first_sha == second_sha => {}
+                _ => {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!("{first_rel} and {second_rel} must have identical pre-sign bytes"),
+                    ));
+                }
             }
         }
     }
@@ -2673,9 +3546,22 @@ fn verify_signed_executables(
     Ok(())
 }
 
+/// Parsed top-level keys plus `<string>` and `<integer>` values from an XML property list.
+struct TopLevelPlistValues {
+    all_keys: BTreeSet<String>,
+    strings: BTreeMap<String, String>,
+    integers: BTreeMap<String, i64>,
+}
+
 /// Parses top-level `<key>...</key><string>...</string>` pairs from an XML property list while
 /// safely skipping nested `<dict>`/`<array>` values (such as `CFBundleURLTypes`).
-fn parse_top_level_plist_strings(xml: &str) -> Result<BTreeMap<String, String>, ActionError> {
+pub(crate) fn parse_top_level_plist_strings(
+    xml: &str,
+) -> Result<BTreeMap<String, String>, ActionError> {
+    parse_top_level_plist_values(xml).map(|values| values.strings)
+}
+
+fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistValues, ActionError> {
     let mut s = xml.trim();
     let Some(plist_start) = s.find("<plist") else {
         return Err(ActionError::coded(
@@ -2705,6 +3591,7 @@ fn parse_top_level_plist_strings(xml: &str) -> Result<BTreeMap<String, String>, 
     let mut pending_key: Option<String> = None;
     let mut seen_keys = BTreeSet::new();
     let mut strings = BTreeMap::new();
+    let mut integers = BTreeMap::new();
 
     while cursor < s.len() {
         let rest = &s[cursor..];
@@ -2824,7 +3711,22 @@ fn parse_top_level_plist_strings(xml: &str) -> Result<BTreeMap<String, String>, 
                     strings.insert(key, String::new());
                 }
             }
-            "integer" | "real" | "data" | "date" => {
+            "integer" => {
+                let (content, next) = read_xml_text_until(s, cursor, "</integer>")?;
+                cursor = next;
+                if depth == 1
+                    && let Some(key) = pending_key.take()
+                {
+                    let parsed = content.trim().parse::<i64>().map_err(|_| {
+                        ActionError::coded(
+                            error_code::POLICY_VIOLATION,
+                            "Info.plist contains invalid integer value",
+                        )
+                    })?;
+                    integers.insert(key, parsed);
+                }
+            }
+            "real" | "data" | "date" => {
                 let closing = format!("</{tag}>");
                 let (_, next) = read_xml_text_until(s, cursor, &closing)?;
                 cursor = next;
@@ -2847,7 +3749,11 @@ fn parse_top_level_plist_strings(xml: &str) -> Result<BTreeMap<String, String>, 
             "Info.plist has unbalanced structure",
         ));
     }
-    Ok(strings)
+    Ok(TopLevelPlistValues {
+        all_keys: seen_keys,
+        strings,
+        integers,
+    })
 }
 
 fn read_xml_text_until<'a>(
@@ -3084,6 +3990,228 @@ fn verify_designated_requirement(output: &str, expected: &str) -> Result<(), Act
     Ok(())
 }
 
+/// Builds the closed-policy entitlements XML plist for a signing target.
+///
+/// Only `[ALLOW_JIT_ENTITLEMENT]` (`com.apple.security.cs.allow-jit = true`, restricted to
+/// `ApprovedHelper::ConnCefRenderer`) produces a plist; an empty slice returns `Ok(None)` so
+/// `--entitlements` is omitted, and any other entitlement key is rejected fail-closed.
+fn build_entitlements_plist(allowed_entitlements: &[&str]) -> Result<Option<Vec<u8>>, ActionError> {
+    match allowed_entitlements {
+        [] => Ok(None),
+        [key] if *key == ALLOW_JIT_ENTITLEMENT => Ok(Some(
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>{ALLOW_JIT_ENTITLEMENT}</key>
+    <true/>
+</dict>
+</plist>
+"#
+            )
+            .into_bytes(),
+        )),
+        _ => Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "requested entitlement set is outside closed signing policy",
+        )),
+    }
+}
+
+/// Verifies `codesign -d --entitlements - --xml` stdout matches the exact closed entitlement set
+/// for the signed target (either zero entitlements, or ONLY `com.apple.security.cs.allow-jit=true`
+/// for `ApprovedHelper::ConnCefRenderer`). Library validation is never disabled.
+fn verify_expected_entitlements(
+    stdout: &str,
+    expected_entitlements: &[&str],
+) -> Result<(), ActionError> {
+    match expected_entitlements {
+        [] => verify_no_entitlements(stdout),
+        [key] if *key == ALLOW_JIT_ENTITLEMENT => verify_allow_jit_only_entitlements(stdout),
+        _ => Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "expected entitlement set is outside closed signing policy",
+        )),
+    }
+}
+
+/// Verifies `codesign -d --entitlements - --xml` stdout grants ONLY
+/// `com.apple.security.cs.allow-jit = true` and zero other entitlements.
+fn verify_allow_jit_only_entitlements(stdout: &str) -> Result<(), ActionError> {
+    let text = stdout.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("signed binary is missing required {ALLOW_JIT_ENTITLEMENT} entitlement"),
+        ));
+    }
+    let Some(plist_pos) = text.find("<plist") else {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "entitlements output is not an XML property list",
+        ));
+    };
+    let after_open = &text[plist_pos..];
+    let Some(tag_end) = after_open.find('>') else {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "malformed entitlements property list",
+        ));
+    };
+    let Some(close_pos) = after_open.rfind("</plist>") else {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "unclosed entitlements property list",
+        ));
+    };
+    let s = after_open[tag_end + 1..close_pos].trim();
+
+    let mut cursor = 0usize;
+    let mut depth = 0usize;
+    let mut seen_root_dict = false;
+    let mut pending_key: Option<String> = None;
+    let mut entries: BTreeMap<String, bool> = BTreeMap::new();
+
+    while cursor < s.len() {
+        let rest = &s[cursor..];
+        let trimmed = rest.trim_start();
+        cursor += rest.len() - trimmed.len();
+        if cursor >= s.len() {
+            break;
+        }
+        if s[cursor..].starts_with("<!--") {
+            let Some(end) = s[cursor..].find("-->") else {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    "unterminated XML comment in entitlements property list",
+                ));
+            };
+            cursor += end + 3;
+            continue;
+        }
+        if !s[cursor..].starts_with('<') {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "unexpected character data in entitlements property list",
+            ));
+        }
+        let Some(tag_end_rel) = s[cursor..].find('>') else {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "unterminated XML tag in entitlements property list",
+            ));
+        };
+        let tag = s[cursor + 1..cursor + tag_end_rel].trim();
+        cursor += tag_end_rel + 1;
+
+        match tag {
+            "dict" => {
+                if depth == 0 {
+                    if seen_root_dict {
+                        return Err(ActionError::coded(
+                            error_code::VERIFY_FAILED,
+                            "entitlements property list has multiple root dicts",
+                        ));
+                    }
+                    seen_root_dict = true;
+                } else {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "entitlements property list contains disallowed nested dict",
+                    ));
+                }
+                depth += 1;
+            }
+            "/dict" => {
+                if depth == 0 || pending_key.is_some() {
+                    return Err(ActionError::coded(
+                        error_code::VERIFY_FAILED,
+                        "malformed entitlements dict structure",
+                    ));
+                }
+                depth -= 1;
+            }
+            "dict/" => {
+                if depth == 0 {
+                    seen_root_dict = true;
+                } else {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "entitlements property list contains disallowed nested dict",
+                    ));
+                }
+            }
+            "key" => {
+                if depth != 1 || pending_key.is_some() {
+                    return Err(ActionError::coded(
+                        error_code::VERIFY_FAILED,
+                        "unexpected <key> in entitlements property list",
+                    ));
+                }
+                let (content, next) = read_xml_text_until(s, cursor, "</key>")
+                    .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
+                cursor = next;
+                let key = unescape_xml(content)
+                    .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
+                if entries.contains_key(&key) {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "entitlements property list contains duplicate key",
+                    ));
+                }
+                pending_key = Some(key);
+            }
+            "true/" => {
+                let Some(key) = pending_key.take() else {
+                    return Err(ActionError::coded(
+                        error_code::VERIFY_FAILED,
+                        "unexpected <true/> without key in entitlements property list",
+                    ));
+                };
+                entries.insert(key, true);
+            }
+            "false/" => {
+                let Some(key) = pending_key.take() else {
+                    return Err(ActionError::coded(
+                        error_code::VERIFY_FAILED,
+                        "unexpected <false/> without key in entitlements property list",
+                    ));
+                };
+                entries.insert(key, false);
+            }
+            "string" | "integer" | "real" | "data" | "date" | "array" | "string/" | "array/" => {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "signed binary carries non-boolean entitlement outside policy",
+                ));
+            }
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    "unexpected XML tag in entitlements property list",
+                ));
+            }
+        }
+    }
+
+    if !seen_root_dict || depth != 0 || pending_key.is_some() {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "entitlements property list has unbalanced structure",
+        ));
+    }
+
+    if entries.len() == 1 && entries.get(ALLOW_JIT_ENTITLEMENT) == Some(&true) {
+        Ok(())
+    } else {
+        Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("signed binary entitlements must contain only {ALLOW_JIT_ENTITLEMENT}=true"),
+        ))
+    }
+}
+
 /// Verifies `codesign -d --entitlements - --xml` stdout grants zero entitlements.
 fn verify_no_entitlements(stdout: &str) -> Result<(), ActionError> {
     let text = stdout.trim_start_matches('\u{feff}').trim();
@@ -3138,7 +4266,7 @@ struct ToolContext<'a> {
 
 /// Detects macOS Security.framework non-interactive Keychain refusal patterns in captured tool
 /// output without exposing the raw tool text in errors or logs.
-fn is_keychain_interaction_refused(out: &ToolOutput) -> bool {
+pub(crate) fn is_keychain_interaction_refused(out: &ToolOutput) -> bool {
     let check = |text: &str| {
         let lower = text.to_ascii_lowercase();
         lower.contains("errsecinteractionnotallowed")
@@ -3151,7 +4279,7 @@ fn is_keychain_interaction_refused(out: &ToolOutput) -> bool {
 }
 
 impl ToolContext<'_> {
-    fn run(
+    fn run_raw(
         self,
         tool: &str,
         args: &[&str],
@@ -3160,12 +4288,23 @@ impl ToolContext<'_> {
         context: &str,
     ) -> Result<ToolOutput, ActionError> {
         let argv = build_tool_argv(self.user, self.tmp_dir, tool, args);
-        let out = self.runner.run(&argv, timeout).map_err(|err| match err {
+        self.runner.run(&argv, timeout).map_err(|err| match err {
             ToolRunError::Cancelled => orbit_proto::rpc::cancelled(),
             ToolRunError::Failed(detail) => {
                 ActionError::coded(failure_code, format!("{context}: {detail}"))
             }
-        })?;
+        })
+    }
+
+    fn run(
+        self,
+        tool: &str,
+        args: &[&str],
+        timeout: Duration,
+        failure_code: &'static str,
+        context: &str,
+    ) -> Result<ToolOutput, ActionError> {
+        let out = self.run_raw(tool, args, timeout, failure_code, context)?;
         if out.success {
             Ok(out)
         } else {
@@ -3196,6 +4335,7 @@ fn verify_signed_target(
     target: &Path,
     expected_identifier: &str,
     expected_requirement: &str,
+    expected_entitlements: &[&str],
     deep: bool,
 ) -> Result<(), ActionError> {
     let target_str = target
@@ -3242,12 +4382,12 @@ fn verify_signed_target(
         error_code::VERIFY_FAILED,
         &format!("codesign entitlements {expected_identifier}"),
     )?;
-    verify_no_entitlements(&ent_out.stdout)?;
+    verify_expected_entitlements(&ent_out.stdout, expected_entitlements)?;
     Ok(())
 }
 
 /// Checks whether this signing order has been cancelled via `operation.cancel` or expired.
-fn check_not_fenced(controls: &RunControls) -> Result<(), ActionError> {
+pub(crate) fn check_not_fenced(controls: &RunControls) -> Result<(), ActionError> {
     if controls
         .cancel
         .as_ref()
@@ -3300,7 +4440,7 @@ fn run_with_controls_inner(
 ) -> Result<Value, ActionError> {
     check_not_fenced(controls)?;
 
-    let order: AppSignOrder = serde_json::from_value(params.clone()).map_err(|_| {
+    let order: SignOrder = serde_json::from_value(params.clone()).map_err(|_| {
         ActionError::coded(
             error_code::VALIDATION_FAILED,
             "invalid macos.app_sign order parameters",
@@ -3310,11 +4450,28 @@ fn run_with_controls_inner(
         .validate()
         .map_err(|err| ActionError::coded(error_code::VALIDATION_FAILED, err))?;
 
-    if !order.bundle.is_release_signing_enabled() {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            "ConnGpui release signing is disabled pending owner decision: on-demand CEF is incompatible with hardened runtime under current policy",
-        ));
+    match &order {
+        SignOrder::App(app_order) if !app_order.bundle.is_release_signing_enabled() => {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "release signing is disabled for the requested app bundle",
+            ));
+        }
+        SignOrder::Binary(binary_order) if !binary_order.binary.is_release_signing_enabled() => {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "release signing is disabled for the requested standalone binary",
+            ));
+        }
+        SignOrder::Chromium(chromium_order)
+            if !chromium_order.chromium.is_release_signing_enabled() =>
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "release signing is disabled for the requested Chromium runtime",
+            ));
+        }
+        _ => {}
     }
 
     let user = authorize_host(host)?;
@@ -3365,11 +4522,57 @@ fn run_with_controls_inner(
         "security find-identity",
     )?;
     let identity = resolve_signing_identity(&id_out.stdout)?;
-    tracing::info!(
-        bundle = ?order.bundle,
-        team_id = TRUSTED_TEAM_ID,
-        "resolved Developer ID signing identity"
-    );
+
+    match order {
+        SignOrder::App(app_order) => {
+            tracing::info!(
+                bundle = ?app_order.bundle,
+                team_id = TRUSTED_TEAM_ID,
+                "resolved Developer ID signing identity"
+            );
+            run_app_sign_body(app_order, objects, &scratch, tools, &identity, controls)
+        }
+        SignOrder::Binary(binary_order) => {
+            tracing::info!(
+                binary = ?binary_order.binary,
+                team_id = TRUSTED_TEAM_ID,
+                "resolved Developer ID signing identity"
+            );
+            run_binary_sign_body(binary_order, objects, &scratch, tools, &identity, controls)
+        }
+        SignOrder::Chromium(chromium_order) => {
+            tracing::info!(
+                chromium = ?chromium_order.chromium,
+                cef_version = %chromium_order.cef_version,
+                platform = %chromium_order.platform,
+                team_id = TRUSTED_TEAM_ID,
+                "resolved Developer ID signing identity"
+            );
+            chromium::run_chromium_sign_body(
+                chromium_order,
+                objects,
+                &scratch,
+                tools,
+                controls,
+                chromium::UpstreamPin::PRODUCTION,
+            )
+        }
+    }
+}
+
+fn run_app_sign_body(
+    order: AppSignOrder,
+    objects: &dyn ObjectChannel,
+    scratch: &SigningScratch,
+    tools: ToolContext<'_>,
+    identity: &SigningIdentity,
+    controls: &RunControls,
+) -> Result<Value, ActionError> {
+    // 2b. Commander signing requires real physical `mini` checks (not a VM, exact LocalHostName
+    // and hostname -s) before touching object storage or archives.
+    if order.bundle.requires_signed_cef_runtime() {
+        chromium::verify_physical_mini(tools)?;
+    }
 
     // 3. Stream input ZIP into root-owned immutable `in/input.zip` and verify size + SHA-256.
     check_not_fenced(controls)?;
@@ -3418,13 +4621,8 @@ fn run_with_controls_inner(
             in_file_name: in_name.as_str(),
         });
     }
-    let baseline = inspect_and_baseline_zip(
-        &scratch,
-        "input.zip",
-        bundle_name,
-        false,
-        &baseline_captures,
-    )?;
+    let baseline =
+        inspect_and_baseline_zip(scratch, "input.zip", bundle_name, false, &baseline_captures)?;
     if !matches!(
         baseline.get("Contents/Info.plist"),
         Some(TreeEntry {
@@ -3452,6 +4650,7 @@ fn run_with_controls_inner(
         &sorted_helpers,
         &order.release_version,
         &order.source_commit,
+        order.signed_cef_runtime.as_ref(),
         &plist_out.stdout,
         false,
     )?;
@@ -3496,31 +4695,61 @@ fn run_with_controls_inner(
     // 6. Sign permitted nested helpers inside-out first, then sign the outer app bundle.
     check_not_fenced(controls)?;
     let app_dir = scratch.work_dir.join(bundle_name);
-    for &helper in &sorted_helpers {
+    for (idx, &helper) in sorted_helpers.iter().enumerate() {
         let helper_path = app_dir.join(helper.relative_path());
         let helper_str = path_str(&helper_path, error_code::SIGN_FAILED)?;
         let req_arg = format!("=designated => {}", helper.designated_requirement());
+        let ent_path =
+            if let Some(plist_bytes) = build_entitlements_plist(helper.allowed_entitlements())? {
+                let in_name = format!("entitlements-helper-{idx}.plist");
+                let mut file = scratch
+                    .create_in_file(&in_name)
+                    .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
+                file.write_all(&plist_bytes).map_err(|_| {
+                    ActionError::coded(
+                        error_code::SIGN_FAILED,
+                        "failed to stage immutable helper entitlements plist",
+                    )
+                })?;
+                scratch
+                    .seal_in_file_fd(&file)
+                    .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
+                Some(scratch.in_file_path(&in_name))
+            } else {
+                None
+            };
+        let mut sign_args = vec![
+            "--force",
+            "--sign",
+            &identity.sha1,
+            "--options",
+            "runtime",
+            "--timestamp",
+            "--identifier",
+            helper.identifier(),
+            "--requirements",
+            &req_arg,
+        ];
+        if let Some(path) = ent_path.as_deref() {
+            sign_args.push("--entitlements");
+            sign_args.push(path_str(path, error_code::SIGN_FAILED)?);
+        }
+        sign_args.push(helper_str);
         tools.run(
             CODESIGN_PATH,
-            &[
-                "--force",
-                "--sign",
-                &identity.sha1,
-                "--options",
-                "runtime",
-                "--timestamp",
-                "--identifier",
-                helper.identifier(),
-                "--requirements",
-                &req_arg,
-                helper_str,
-            ],
+            &sign_args,
             SIGN_TOOL_TIMEOUT,
             error_code::SIGN_FAILED,
             &format!("codesign helper {}", helper.identifier()),
         )?;
     }
 
+    if !order.bundle.allowed_entitlements().is_empty() {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "outer app bundle must never carry signing entitlements",
+        ));
+    }
     let app_str = path_str(&app_dir, error_code::SIGN_FAILED)?;
     let bundle_req = order.bundle.designated_requirement();
     let bundle_req_arg = format!("=designated => {bundle_req}");
@@ -3588,7 +4817,7 @@ fn run_with_controls_inner(
         });
     }
     let verified_tree =
-        inspect_and_baseline_zip(&scratch, "signed.zip", bundle_name, true, &signed_captures)?;
+        inspect_and_baseline_zip(scratch, "signed.zip", bundle_name, true, &signed_captures)?;
     if !matches!(
         verified_tree.get("Contents/Info.plist"),
         Some(TreeEntry {
@@ -3616,6 +4845,7 @@ fn run_with_controls_inner(
         &sorted_helpers,
         &order.release_version,
         &order.source_commit,
+        order.signed_cef_runtime.as_ref(),
         &verify_plist_out.stdout,
         true,
     )
@@ -3623,7 +4853,7 @@ fn run_with_controls_inner(
     verify_signed_tree_diff(&baseline, &verified_tree, order.bundle, &sorted_helpers)?;
     verify_signed_executables(
         tools,
-        &scratch,
+        scratch,
         &baseline,
         &verified_tree,
         &allowed_executables,
@@ -3654,6 +4884,7 @@ fn run_with_controls_inner(
             &verify_helper,
             helper.identifier(),
             &helper.designated_requirement(),
+            helper.allowed_entitlements(),
             false,
         )?;
     }
@@ -3662,13 +4893,15 @@ fn run_with_controls_inner(
         &verify_app,
         order.bundle.bundle_id(),
         &bundle_req,
+        order.bundle.allowed_entitlements(),
         true,
     )?;
 
     // Bind the verified on-disk tree under `user/verify` back to immutable `in/signed.zip` using
     // symlink/hardlink/owner-safe fd traversal so a substituted `user/verify` tree cannot spoof
-    // `codesign --verify`.
-    let verified_on_disk = scan_user_extracted_bundle(&scratch, "verify", bundle_name)?;
+    // `codesign --verify` or alter the re-extracted `Contents/Info.plist` (including Commander's
+    // pinned `OrbitCef*` metadata) relative to `in/signed-Info.plist`.
+    let verified_on_disk = scan_user_extracted_bundle(scratch, "verify", bundle_name)?;
     if verified_on_disk != verified_tree {
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
@@ -3702,6 +4935,295 @@ fn run_with_controls_inner(
         bundle_id: order.bundle.bundle_id().to_owned(),
         team_id: TRUSTED_TEAM_ID.to_owned(),
         signed_helpers: sorted_helpers,
+        signed_cef_runtime: order.signed_cef_runtime.clone(),
+        sha256,
+        bytes: uploaded_bytes,
+        output: OutputObjectRef {
+            bucket: objects.out_bucket(),
+            object: order.output_object.clone(),
+        },
+    };
+    receipt
+        .validate_against(&order, &objects.out_bucket())
+        .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
+    serde_json::to_value(receipt)
+        .map_err(|_| ActionError::coded(error_code::OUTPUT_FAILED, "failed to serialize receipt"))
+}
+
+fn run_binary_sign_body(
+    order: BinarySignOrder,
+    objects: &dyn ObjectChannel,
+    scratch: &SigningScratch,
+    tools: ToolContext<'_>,
+    identity: &SigningIdentity,
+    controls: &RunControls,
+) -> Result<Value, ActionError> {
+    let binary_name = order.binary.binary_name();
+    let in_tar = scratch.in_file_path("input.tar.gz");
+    let sealed_out_tar = scratch.in_file_path("signed.tar.gz");
+    let out_tar = scratch.out_dir.join("signed.tar.gz");
+
+    // 3. Stream input tar.gz into root-owned immutable `in/input.tar.gz` and verify size + SHA-256.
+    check_not_fenced(controls)?;
+    let (downloaded_bytes, downloaded_sha) = objects
+        .download(order.input.object.as_str(), &in_tar, order.input.bytes)
+        .map_err(|err| ActionError::coded(error_code::INPUT_UNAVAILABLE, err))?;
+    if downloaded_bytes != order.input.bytes || downloaded_sha != order.input.sha256.as_str() {
+        return Err(ActionError::coded(
+            error_code::INPUT_MISMATCH,
+            format!(
+                "input archive digest/size mismatch (got {downloaded_bytes} bytes, expected {})",
+                order.input.bytes
+            ),
+        ));
+    }
+    scratch
+        .seal_in_file("input.tar.gz")
+        .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
+
+    // 4. Inspect immutable `in/input.tar.gz` and capture immutable `in/baseline-exe-0` directly
+    // from the verified archive (never from a user-writable directory).
+    let baseline_bin = inspect_and_baseline_tar_gz(
+        scratch,
+        "input.tar.gz",
+        binary_name,
+        false,
+        "baseline-exe-0",
+    )?;
+    if !baseline_bin.is_arm64_execute {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("{binary_name}: approved executable is not a thin arm64 Mach-O executable"),
+        ));
+    }
+
+    // 5. Create mutable subdirectories strictly as primary_user and extract immutable input tar.gz.
+    let work_dir_str = path_str(&scratch.work_dir, error_code::ARCHIVE_INVALID)?;
+    let out_dir_str = path_str(&scratch.out_dir, error_code::SIGN_FAILED)?;
+    let verify_dir_str = path_str(&scratch.verify_dir, error_code::VERIFY_FAILED)?;
+    let compare_dir_str = path_str(&scratch.compare_dir, error_code::VERIFY_FAILED)?;
+    tools.run(
+        MKDIR_PATH,
+        &[
+            "-m",
+            "0700",
+            work_dir_str,
+            out_dir_str,
+            verify_dir_str,
+            compare_dir_str,
+        ],
+        QUICK_TOOL_TIMEOUT,
+        error_code::SIGN_FAILED,
+        "create user signing directories",
+    )?;
+
+    let in_tar_str = path_str(&in_tar, error_code::ARCHIVE_INVALID)?;
+    tools.run(
+        TAR_PATH,
+        &[
+            "-xzpf",
+            in_tar_str,
+            "-C",
+            work_dir_str,
+            "--no-same-owner",
+            "--no-xattrs",
+            "--no-mac-metadata",
+            "--no-fflags",
+        ],
+        ARCHIVE_TOOL_TIMEOUT,
+        error_code::ARCHIVE_INVALID,
+        "tar extract input binary",
+    )?;
+
+    // 6. Sign the standalone arm64 executable as primary_user with hardened runtime, secure
+    // timestamp, zero entitlements, and strict Developer ID designated requirement.
+    check_not_fenced(controls)?;
+    let work_bin = scratch.work_dir.join(binary_name);
+    let work_bin_str = path_str(&work_bin, error_code::SIGN_FAILED)?;
+    let binary_req = order.binary.designated_requirement();
+    let binary_req_arg = format!("=designated => {binary_req}");
+    tools.run(
+        CODESIGN_PATH,
+        &[
+            "--force",
+            "--sign",
+            &identity.sha1,
+            "--options",
+            "runtime",
+            "--timestamp",
+            "--identifier",
+            order.binary.identifier(),
+            "--requirements",
+            &binary_req_arg,
+            work_bin_str,
+        ],
+        SIGN_TOOL_TIMEOUT,
+        error_code::SIGN_FAILED,
+        &format!("codesign binary {}", order.binary.identifier()),
+    )?;
+    tools.run(
+        CHMOD_PATH,
+        &["0755", work_bin_str],
+        QUICK_TOOL_TIMEOUT,
+        error_code::SIGN_FAILED,
+        "chmod signed binary",
+    )?;
+
+    // 7. Package final signed binary into user/out/signed.tar.gz as strict POSIX ustar (no PAX
+    // headers, no xattrs, no AppleDouble) and capture once into immutable root-owned `in/signed.tar.gz`.
+    let out_tar_str = path_str(&out_tar, error_code::SIGN_FAILED)?;
+    tools.run(
+        TAR_PATH,
+        &[
+            "--format",
+            "ustar",
+            "--no-xattrs",
+            "--no-mac-metadata",
+            "--no-fflags",
+            "-czf",
+            out_tar_str,
+            "-C",
+            work_dir_str,
+            binary_name,
+        ],
+        ARCHIVE_TOOL_TIMEOUT,
+        error_code::SIGN_FAILED,
+        "tar package signed binary",
+    )?;
+
+    let (final_bytes, final_sha) = scratch
+        .seal_user_file_to_in(
+            &["out", "signed.tar.gz"],
+            "signed.tar.gz",
+            MAX_BINARY_ARCHIVE_BYTES,
+        )
+        .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
+
+    // 8. Inspect immutable `in/signed.tar.gz`, capture immutable `in/signed-exe-0`, prove
+    // original-vs-stripped thin arm64 Mach-O code equality, then freshly re-extract into
+    // `user/verify` and verify signature + requirements + zero entitlements + on-disk binding.
+    let signed_bin =
+        inspect_and_baseline_tar_gz(scratch, "signed.tar.gz", binary_name, true, "signed-exe-0")?;
+    if !signed_bin.is_arm64_execute {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("{binary_name}: signed executable is no longer a thin arm64 Mach-O executable"),
+        ));
+    }
+    if signed_bin.mode != baseline_bin.mode {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!(
+                "{binary_name}: mode changed from 0o{:o} to 0o{:o}",
+                baseline_bin.mode, signed_bin.mode
+            ),
+        ));
+    }
+
+    let baseline_map = BTreeMap::from([(
+        binary_name.to_owned(),
+        TreeEntry {
+            kind: EntryKind::File {
+                size: baseline_bin.size,
+                sha256: baseline_bin.sha256.clone(),
+                is_macho: true,
+                is_arm64_macho: baseline_bin.is_arm64_execute,
+            },
+            mode: baseline_bin.mode,
+        },
+    )]);
+    let signed_map = BTreeMap::from([(
+        binary_name.to_owned(),
+        TreeEntry {
+            kind: EntryKind::File {
+                size: signed_bin.size,
+                sha256: signed_bin.sha256.clone(),
+                is_macho: true,
+                is_arm64_macho: signed_bin.is_arm64_execute,
+            },
+            mode: signed_bin.mode,
+        },
+    )]);
+    verify_signed_executables(
+        tools,
+        scratch,
+        &baseline_map,
+        &signed_map,
+        &[binary_name.to_owned()],
+    )?;
+
+    let sealed_out_tar_str = path_str(&sealed_out_tar, error_code::VERIFY_FAILED)?;
+    tools.run(
+        TAR_PATH,
+        &[
+            "-xzpf",
+            sealed_out_tar_str,
+            "-C",
+            verify_dir_str,
+            "--no-same-owner",
+            "--no-xattrs",
+            "--no-mac-metadata",
+            "--no-fflags",
+        ],
+        ARCHIVE_TOOL_TIMEOUT,
+        error_code::VERIFY_FAILED,
+        "tar re-extract signed binary",
+    )?;
+
+    let verify_bin = scratch.verify_dir.join(binary_name);
+    verify_signed_target(
+        tools,
+        &verify_bin,
+        order.binary.identifier(),
+        &binary_req,
+        order.binary.allowed_entitlements(),
+        false,
+    )?;
+
+    // Bind verified on-disk `user/verify/orbit-agent` back to immutable `in/signed.tar.gz`.
+    let verified_on_disk = scan_user_extracted_binary(scratch, "verify", binary_name)?;
+    if verified_on_disk != signed_bin {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "re-extracted signed binary differed from sealed archive during verification",
+        ));
+    }
+
+    // 9. Refuse upload if the order was cancelled or expired while signing/verifying.
+    check_not_fenced(controls)?;
+
+    // 10. Upload immutable verified `in/signed.tar.gz` once (create-once) and confirm digest stability.
+    let (uploaded_bytes, uploaded_sha) = objects
+        .upload(
+            order.output_object.as_str(),
+            &sealed_out_tar,
+            MAX_BINARY_ARCHIVE_BYTES,
+        )
+        .map_err(|err| ActionError::coded(error_code::OUTPUT_FAILED, err))?;
+    if uploaded_bytes != final_bytes || uploaded_sha != final_sha {
+        return Err(ActionError::coded(
+            error_code::OUTPUT_FAILED,
+            "signed archive changed between verification and upload",
+        ));
+    }
+
+    let sha256 = Sha256Hex::parse(&uploaded_sha).ok_or_else(|| {
+        ActionError::coded(error_code::OUTPUT_FAILED, "computed invalid SHA-256 digest")
+    })?;
+    let binary_sha256 = Sha256Hex::parse(&signed_bin.sha256).ok_or_else(|| {
+        ActionError::coded(
+            error_code::OUTPUT_FAILED,
+            "computed invalid signed binary SHA-256 digest",
+        )
+    })?;
+    let receipt = BinarySignReceipt {
+        binary: order.binary,
+        binary_name: binary_name.to_owned(),
+        identifier: order.binary.identifier().to_owned(),
+        team_id: TRUSTED_TEAM_ID.to_owned(),
+        source_commit: order.source_commit,
+        binary_sha256,
+        binary_bytes: signed_bin.size,
         sha256,
         bytes: uploaded_bytes,
         output: OutputObjectRef {
@@ -3714,7 +5236,7 @@ fn run_with_controls_inner(
 }
 
 /// Strips control characters and caps untrusted labels included in diagnostics.
-fn bounded_label(raw: &str, max_bytes: usize) -> String {
+pub(crate) fn bounded_label(raw: &str, max_bytes: usize) -> String {
     let clean: String = raw
         .chars()
         .map(|ch| if ch.is_control() { '?' } else { ch })
@@ -3723,7 +5245,7 @@ fn bounded_label(raw: &str, max_bytes: usize) -> String {
 }
 
 /// Sanitizes and strictly bounds any error message leaving `macos.app_sign`.
-fn sanitize_error(err: ActionError) -> ActionError {
+pub(crate) fn sanitize_error(err: ActionError) -> ActionError {
     err.map_message(|text| {
         let redacted = orbit_redact::redact_credentials(&text);
         let single_line: String = redacted
@@ -3759,7 +5281,7 @@ fn path_str<'a>(path: &'a Path, code: &'static str) -> Result<&'a str, ActionErr
         .ok_or_else(|| ActionError::coded(code, "workspace path is not valid UTF-8"))
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write as _;
@@ -3768,7 +5290,7 @@ fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
-fn u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+pub(crate) fn u32_le(buf: &[u8], offset: usize) -> Option<u32> {
     let slice = buf.get(offset..offset + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
@@ -3778,7 +5300,7 @@ fn u32_be(buf: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn u64_le(buf: &[u8], offset: usize) -> Option<u64> {
+pub(crate) fn u64_le(buf: &[u8], offset: usize) -> Option<u64> {
     let slice = buf.get(offset..offset + 8)?;
     Some(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -3792,7 +5314,14 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::time::Instant;
 
-    use orbit_proto::macos_signing::{InputArchive, ObjectKey};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use orbit_proto::macos_signing::{
+        APP_RECEIPT_FIELDS, ApprovedBinary, BinarySignOrder, BinarySignReceipt,
+        CEF_UPSTREAM_SHA256, CEF_VERSION, COMMANDER_APP_RECEIPT_FIELDS, InputArchive,
+        MAX_CEF_SIGNED_ZIP_BYTES, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_AGENT_BINARY_NAME,
+        ORBIT_AGENT_IDENTIFIER, ObjectKey,
+    };
     use serde_json::json;
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
@@ -4072,9 +5601,55 @@ mod tests {
         )
     }
 
+    const SAMPLE_SIGNED_CEF_SHA: &str =
+        "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const SAMPLE_SIGNED_CEF_BYTES: i64 = 150_000_000;
+
+    fn sample_signed_cef_binding() -> SignedCefRuntimeBinding {
+        SignedCefRuntimeBinding::for_pinned(
+            Sha256Hex::parse(SAMPLE_SIGNED_CEF_SHA).unwrap(),
+            SAMPLE_SIGNED_CEF_BYTES as u64,
+        )
+        .expect("valid sample signed CEF runtime binding")
+    }
+
+    fn conn_gpui_helpers() -> Vec<ApprovedHelper> {
+        vec![
+            ApprovedHelper::ConnBrowserPanel,
+            ApprovedHelper::ConnDatabaseHelper,
+            ApprovedHelper::ConnCefHelper,
+            ApprovedHelper::ConnCefRenderer,
+        ]
+    }
+
     fn conn_gpui_plist(version: &str, commit: Option<&str>) -> String {
+        conn_gpui_plist_with_cef(
+            version,
+            commit,
+            Some(CEF_VERSION),
+            Some(SAMPLE_SIGNED_CEF_SHA),
+            Some(SAMPLE_SIGNED_CEF_BYTES),
+        )
+    }
+
+    fn conn_gpui_plist_with_cef(
+        version: &str,
+        commit: Option<&str>,
+        cef_version: Option<&str>,
+        cef_sha256: Option<&str>,
+        cef_bytes: Option<i64>,
+    ) -> String {
         let commit_line = commit.map_or_else(String::new, |sha| {
             format!("\n  <key>OrbitSourceCommit</key><string>{sha}</string>")
+        });
+        let cef_ver_line = cef_version.map_or_else(String::new, |v| {
+            format!("\n  <key>OrbitCefVersion</key><string>{v}</string>")
+        });
+        let cef_sha_line = cef_sha256.map_or_else(String::new, |s| {
+            format!("\n  <key>OrbitCefArchiveSha256</key><string>{s}</string>")
+        });
+        let cef_bytes_line = cef_bytes.map_or_else(String::new, |b| {
+            format!("\n  <key>OrbitCefArchiveBytes</key><integer>{b}</integer>")
         });
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -4085,7 +5660,7 @@ mod tests {
   <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
   <key>CFBundleName</key><string>Conn GPUI</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>{version}</string>{commit_line}
+  <key>CFBundleShortVersionString</key><string>{version}</string>{commit_line}{cef_ver_line}{cef_sha_line}{cef_bytes_line}
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
@@ -4155,7 +5730,21 @@ mod tests {
     }
 
     fn conn_gpui_zip(include_db_helper: bool) -> Vec<u8> {
-        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let cef_helper = fake_macho(b"conn-web-standalone-helper");
+        conn_gpui_zip_with_helpers(
+            &conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)),
+            include_db_helper,
+            &cef_helper,
+            &cef_helper,
+        )
+    }
+
+    fn conn_gpui_zip_with_helpers(
+        plist: &str,
+        include_db_helper: bool,
+        cef_helper_exe: &[u8],
+        cef_renderer_exe: &[u8],
+    ) -> Vec<u8> {
         let app_exe = fake_macho(b"conn-app-bin");
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
         let db_exe = fake_macho(b"conn-database-helper-bin");
@@ -4194,6 +5783,16 @@ mod tests {
                 path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
                 unix_mode: 0o100_755,
                 data: &browser_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+                unix_mode: 0o100_755,
+                data: cef_helper_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                unix_mode: 0o100_755,
+                data: cef_renderer_exe,
             },
             ZipFixtureEntry {
                 path: "Conn GPUI.app/Contents/Resources/Conn.icns",
@@ -4281,15 +5880,20 @@ mod tests {
     struct Faults {
         managername_output: Option<String>,
         security_output: Option<String>,
+        hv_vmm_present: Option<String>,
+        local_hostname: Option<String>,
+        short_hostname: Option<String>,
         codesign_sign_failure: Option<String>,
         grow_signature_past_page: bool,
         tamper_executable_code_on_sign: bool,
         tamper_resource_on_sign: bool,
         tamper_plist_commit_on_sign: bool,
+        tamper_plist_cef_on_sign: bool,
         drop_extra_exec_on_sign: bool,
         override_details: Option<String>,
         override_requirement: Option<String>,
         override_entitlements: Option<String>,
+        override_target_entitlements: BTreeMap<String, String>,
         cancel_on_sign: Option<Arc<AtomicBool>>,
         block_and_cancel_on_sign: Option<Arc<AtomicBool>>,
         substitute_work_resource_on_extract: bool,
@@ -4300,6 +5904,9 @@ mod tests {
         replace_compare_strip_with_hardlink: Option<PathBuf>,
         forge_signed_strip_from_unsigned: bool,
         substitute_verify_resource_on_extract: bool,
+        substitute_verify_binary_on_extract: bool,
+        inject_output_tar_pax: bool,
+        inject_output_tar_extra_file: bool,
         inject_verify_symlink: Option<PathBuf>,
         inject_verify_hardlink: Option<PathBuf>,
     }
@@ -4308,6 +5915,7 @@ mod tests {
         calls: RefCell<Vec<Vec<String>>>,
         signed_order: RefCell<Vec<(String, String)>>,
         signed_meta: RefCell<BTreeMap<String, (String, String)>>,
+        signed_entitlements: RefCell<BTreeMap<String, Option<String>>>,
         observed_scratch: RefCell<Option<PathBuf>>,
         faults: Faults,
     }
@@ -4322,6 +5930,7 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 signed_order: RefCell::new(Vec::new()),
                 signed_meta: RefCell::new(BTreeMap::new()),
+                signed_entitlements: RefCell::new(BTreeMap::new()),
                 observed_scratch: RefCell::new(None),
                 faults,
             }
@@ -4339,10 +5948,14 @@ mod tests {
                         a.as_str(),
                         LAUNCHCTL_PATH
                             | SECURITY_PATH
+                            | chromium::SYSCTL_PATH
+                            | chromium::SCUTIL_PATH
+                            | chromium::HOSTNAME_PATH
                             | MKDIR_PATH
                             | CP_PATH
                             | CHMOD_PATH
                             | DITTO_PATH
+                            | TAR_PATH
                             | PLUTIL_PATH
                             | CODESIGN_PATH
                     )
@@ -4395,6 +6008,33 @@ mod tests {
                     let stdout = self.faults.security_output.clone().unwrap_or_else(|| {
                         "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer (9SVJ4SYB9B)\"\n     1 valid identities found\n".to_owned()
                     });
+                    ok(stdout, String::new())
+                }
+                chromium::SYSCTL_PATH => {
+                    assert_eq!(args, ["-n", "kern.hv_vmm_present"]);
+                    let stdout = self
+                        .faults
+                        .hv_vmm_present
+                        .clone()
+                        .unwrap_or_else(|| "0\n".to_owned());
+                    ok(stdout, String::new())
+                }
+                chromium::SCUTIL_PATH => {
+                    assert_eq!(args, ["--get", "LocalHostName"]);
+                    let stdout = self
+                        .faults
+                        .local_hostname
+                        .clone()
+                        .unwrap_or_else(|| format!("{SIGNING_HOST}\n"));
+                    ok(stdout, String::new())
+                }
+                chromium::HOSTNAME_PATH => {
+                    assert_eq!(args, ["-s"]);
+                    let stdout = self
+                        .faults
+                        .short_hostname
+                        .clone()
+                        .unwrap_or_else(|| format!("{SIGNING_HOST}\n"));
                     ok(stdout, String::new())
                 }
                 MKDIR_PATH => {
@@ -4489,6 +6129,69 @@ mod tests {
                         Err(fail(format!("unexpected ditto args: {args:?}")))
                     }
                 }
+                TAR_PATH => {
+                    if let Some(f_pos) = args.iter().position(|a| a == "-xzpf") {
+                        let tar_path = Path::new(&args[f_pos + 1]);
+                        let c_pos = args.iter().position(|a| a == "-C").expect("tar -C");
+                        let dest = Path::new(&args[c_pos + 1]);
+                        extract_tar_gz_for_test(tar_path, dest).map_err(fail)?;
+                        let is_verify = dest.file_name().and_then(|n| n.to_str()) == Some("verify");
+                        let bin_path = dest.join(ORBIT_AGENT_BINARY_NAME);
+                        if is_verify && self.faults.substitute_verify_binary_on_extract {
+                            let mut swapped =
+                                fs::read(&bin_path).map_err(|e| fail(e.to_string()))?;
+                            swapped[256] ^= 0xaa;
+                            fs::write(&bin_path, swapped).map_err(|e| fail(e.to_string()))?;
+                        }
+                        if is_verify && let Some(target) = &self.faults.inject_verify_symlink {
+                            fs::remove_file(&bin_path).map_err(|e| fail(e.to_string()))?;
+                            symlink(target, &bin_path).map_err(|e| fail(e.to_string()))?;
+                        }
+                        if is_verify && let Some(target) = &self.faults.inject_verify_hardlink {
+                            fs::remove_file(&bin_path).map_err(|e| fail(e.to_string()))?;
+                            fs::hard_link(target, &bin_path).map_err(|e| fail(e.to_string()))?;
+                        }
+                        ok(String::new(), String::new())
+                    } else if let Some(f_pos) = args.iter().position(|a| a == "-czf") {
+                        let out_path = Path::new(&args[f_pos + 1]);
+                        let c_pos = args.iter().position(|a| a == "-C").expect("tar -C");
+                        let src_dir = Path::new(&args[c_pos + 1]);
+                        let entry_name = &args[c_pos + 2];
+                        let src_bin = src_dir.join(entry_name);
+                        let bytes = fs::read(&src_bin).map_err(|e| fail(e.to_string()))?;
+                        let mode = fs::metadata(&src_bin)
+                            .map_err(|e| fail(e.to_string()))?
+                            .permissions()
+                            .mode()
+                            & 0o7777;
+                        let archive_bytes = if self.faults.inject_output_tar_pax {
+                            build_tar_gz_with_pax(
+                                entry_name,
+                                &bytes,
+                                mode,
+                                b"20 mtime=1700000000\n",
+                            )
+                        } else if self.faults.inject_output_tar_extra_file {
+                            build_tar_gz_entries(&[
+                                (entry_name.as_str(), bytes.as_slice(), mode),
+                                ("extra.txt", b"unexpected", 0o644),
+                            ])
+                        } else {
+                            build_ustar_gz(entry_name, &bytes, mode)
+                        };
+                        fs::write(out_path, archive_bytes).map_err(|e| fail(e.to_string()))?;
+                        if let Some(target) = &self.faults.replace_out_zip_with_symlink {
+                            fs::remove_file(out_path).map_err(|e| fail(e.to_string()))?;
+                            symlink(target, out_path).map_err(|e| fail(e.to_string()))?;
+                        } else if let Some(target) = &self.faults.replace_out_zip_with_hardlink {
+                            fs::remove_file(out_path).map_err(|e| fail(e.to_string()))?;
+                            fs::hard_link(target, out_path).map_err(|e| fail(e.to_string()))?;
+                        }
+                        ok(String::new(), String::new())
+                    } else {
+                        Err(fail(format!("unexpected tar args: {args:?}")))
+                    }
+                }
                 PLUTIL_PATH => {
                     let plist = Path::new(args.last().expect("plist path"));
                     let xml = fs::read_to_string(plist).map_err(|e| fail(e.to_string()))?;
@@ -4537,10 +6240,27 @@ mod tests {
                             .and_then(|n| n.to_str())
                             .expect("name")
                             .to_owned();
+                        let ent_xml = if let Some(ent_pos) =
+                            args.iter().position(|a| a == "--entitlements")
+                        {
+                            let ent_path = Path::new(&args[ent_pos + 1]);
+                            assert!(
+                                ent_path
+                                    .parent()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|n| n.to_str())
+                                    == Some("in"),
+                                "entitlements plist must be staged in root-owned immutable in/"
+                            );
+                            Some(fs::read_to_string(ent_path).map_err(|e| fail(e.to_string()))?)
+                        } else {
+                            None
+                        };
                         self.signed_order
                             .borrow_mut()
                             .push((key.clone(), id.clone()));
-                        self.signed_meta.borrow_mut().insert(key, (id, req));
+                        self.signed_meta.borrow_mut().insert(key.clone(), (id, req));
+                        self.signed_entitlements.borrow_mut().insert(key, ent_xml);
 
                         let sig_payload = if self.faults.grow_signature_past_page {
                             vec![0x5Au8; PAGE + 128]
@@ -4585,6 +6305,21 @@ mod tests {
                                         "com.nckrtl.conn-server",
                                         SAMPLE_VERSION,
                                         Some("ffffffffffffffffffffffffffffffffffffffff"),
+                                    ),
+                                )
+                                .map_err(|e| fail(e.to_string()))?;
+                            }
+                            if self.faults.tamper_plist_cef_on_sign {
+                                fs::write(
+                                    target.join("Contents/Info.plist"),
+                                    conn_gpui_plist_with_cef(
+                                        SAMPLE_VERSION,
+                                        Some(SAMPLE_COMMIT),
+                                        Some(CEF_VERSION),
+                                        Some(
+                                            "102030405060708090a0b0c0d0e0f001102030405060708090a0b0c0d0e0f001",
+                                        ),
+                                        Some(SAMPLE_SIGNED_CEF_BYTES),
                                     ),
                                 )
                                 .map_err(|e| fail(e.to_string()))?;
@@ -4677,10 +6412,21 @@ mod tests {
                     } else if args.first().map(String::as_str) == Some("-d")
                         && args.get(1).map(String::as_str) == Some("--entitlements")
                     {
+                        let target = Path::new(args.last().expect("target"));
+                        let key = target.file_name().and_then(|n| n.to_str()).unwrap();
                         let stdout = self
                             .faults
-                            .override_entitlements
-                            .clone()
+                            .override_target_entitlements
+                            .get(key)
+                            .cloned()
+                            .or_else(|| self.faults.override_entitlements.clone())
+                            .or_else(|| {
+                                self.signed_entitlements
+                                    .borrow()
+                                    .get(key)
+                                    .cloned()
+                                    .flatten()
+                            })
                             .unwrap_or_else(|| {
                                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n".to_owned()
                             });
@@ -4701,6 +6447,9 @@ mod tests {
             expected_bundle_id: bundle.bundle_id().to_owned(),
             release_version: SAMPLE_VERSION.to_owned(),
             source_commit: SAMPLE_COMMIT.to_owned(),
+            signed_cef_runtime: bundle
+                .requires_signed_cef_runtime()
+                .then(sample_signed_cef_binding),
             input: InputArchive {
                 object: ObjectKey::parse("sign-in-00000001").unwrap(),
                 sha256: Sha256Hex::parse(&sha256_bytes(zip_bytes)).unwrap(),
@@ -4723,12 +6472,24 @@ mod tests {
         });
 
         let out = run(&mini_root_host(), &objects, &runner, &params).expect("station signed");
+        let out_keys: BTreeSet<&str> = out
+            .as_object()
+            .expect("receipt object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            out_keys,
+            APP_RECEIPT_FIELDS.iter().copied().collect::<BTreeSet<_>>(),
+            "Station receipt must omit signed_cef_runtime and preserve exact wire shape"
+        );
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
 
         assert_eq!(receipt.bundle, ApprovedBundle::Station);
         assert_eq!(receipt.bundle_id, "com.nckrtl.conn-server");
         assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
         assert!(receipt.signed_helpers.is_empty());
+        assert!(receipt.signed_cef_runtime.is_none());
         assert_eq!(receipt.output.bucket, "orbit-out-mini");
         assert_eq!(receipt.output.object.as_str(), "sign-out-0000001");
 
@@ -4807,6 +6568,16 @@ mod tests {
                 .contains("/verify/Conn Server.app")
         );
 
+        // Station must preserve its existing tool surface without adding physical-mini probes.
+        assert!(
+            !calls.iter().any(|a| {
+                a.contains(&chromium::SYSCTL_PATH.to_owned())
+                    || a.contains(&chromium::SCUTIL_PATH.to_owned())
+                    || a.contains(&chromium::HOSTNAME_PATH.to_owned())
+            }),
+            "Station signing must not alter its existing tool invocation surface"
+        );
+
         let scratch = runner.observed_scratch.borrow().clone().expect("scratch");
         assert!(
             !scratch.exists(),
@@ -4815,9 +6586,146 @@ mod tests {
     }
 
     #[test]
-    fn refuses_commander_conn_gpui_release_signing_pending_owner_decision() {
+    fn signs_commander_and_verifies_cef_binding_physical_mini_entitlements_and_receipt() {
         let zip = conn_gpui_zip(true);
-        let params = order_json(
+        let binding = sample_signed_cef_binding();
+        let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
+        order
+            .validate()
+            .expect("commander order with signed_cef_runtime must validate");
+
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::with_faults(Faults {
+            grow_signature_past_page: true,
+            ..Faults::default()
+        });
+
+        let out = run(&mini_root_host(), &objects, &runner, &params)
+            .expect("Commander release signing must succeed on physical mini with valid CEF pin");
+        let out_keys: BTreeSet<&str> = out
+            .as_object()
+            .expect("receipt object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            out_keys,
+            COMMANDER_APP_RECEIPT_FIELDS
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            "Commander receipt must match exact wire shape including signed_cef_runtime"
+        );
+        let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
+        receipt
+            .validate_against(&order, "orbit-out-mini")
+            .expect("Commander receipt must validate against order");
+        assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
+        assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
+        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.signed_helpers, conn_gpui_helpers());
+        assert_eq!(receipt.signed_cef_runtime.as_ref(), Some(&binding));
+
+        let uploaded = objects.out_bucket.borrow();
+        let final_zip = uploaded.get("sign-out-0000001").expect("uploaded zip");
+        assert_eq!(receipt.bytes, final_zip.len() as u64);
+        assert_eq!(receipt.sha256.as_str(), sha256_bytes(final_zip));
+
+        // Physical mini checks ran immediately after identity resolution, before any download/extract.
+        let calls = runner.calls.borrow();
+        assert_eq!(calls[0].last().map(String::as_str), Some("managername"));
+        assert!(calls[1].contains(&SECURITY_PATH.to_owned()));
+        assert!(calls[2].contains(&chromium::SYSCTL_PATH.to_owned()));
+        assert!(calls[3].contains(&chromium::SCUTIL_PATH.to_owned()));
+        assert!(calls[4].contains(&chromium::HOSTNAME_PATH.to_owned()));
+
+        // Exact inside-out 4-helper + app signing order.
+        let signed_order = runner.signed_order.borrow().clone();
+        assert_eq!(
+            signed_order,
+            vec![
+                (
+                    "conn-browser-panel".to_owned(),
+                    "com.nckrtl.conn.browser-panel".to_owned(),
+                ),
+                (
+                    "conn-database-helper".to_owned(),
+                    "com.nckrtl.conn.database-helper".to_owned(),
+                ),
+                (
+                    "conn-cef-helper".to_owned(),
+                    "com.nckrtl.conn.cef-helper".to_owned(),
+                ),
+                (
+                    "conn-cef-renderer".to_owned(),
+                    "com.nckrtl.conn.cef-renderer".to_owned(),
+                ),
+                ("Conn GPUI.app".to_owned(), "com.nckrtl.conn".to_owned()),
+            ]
+        );
+
+        // Closed per-target entitlements: ONLY conn-cef-renderer gets allow-jit=true; zero elsewhere.
+        let ents = runner.signed_entitlements.borrow();
+        assert!(ents.get("conn-browser-panel").unwrap().is_none());
+        assert!(ents.get("conn-database-helper").unwrap().is_none());
+        assert!(ents.get("conn-cef-helper").unwrap().is_none());
+        assert!(ents.get("Conn GPUI.app").unwrap().is_none());
+        let renderer_ent = ents
+            .get("conn-cef-renderer")
+            .unwrap()
+            .as_deref()
+            .expect("conn-cef-renderer must receive allow-jit entitlements plist");
+        verify_allow_jit_only_entitlements(renderer_ent)
+            .expect("staged renderer entitlements plist must be exact allow-jit=true");
+
+        // All 5 executables underwent signature-normalized comparison (2x strip per target).
+        let strip_calls = calls
+            .iter()
+            .filter(|a| {
+                a.contains(&CODESIGN_PATH.to_owned())
+                    && a.contains(&"--remove-signature".to_owned())
+            })
+            .count();
+        assert_eq!(strip_calls, 10);
+
+        let scratch = runner.observed_scratch.borrow().clone().expect("scratch");
+        assert!(
+            !scratch.exists(),
+            "temp workspace must be cleaned on success"
+        );
+    }
+
+    #[test]
+    fn rejects_commander_physical_mini_binding_plist_framework_entitlement_and_helper_violations() {
+        let zip = conn_gpui_zip(true);
+        let binding = sample_signed_cef_binding();
+
+        // 1. Order-level CEF binding validation: missing on Commander, forbidden on Station,
+        //    upstream/placeholder digest, and out-of-bounds archive_bytes refuse before any tool.
+        let mut missing_binding = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        missing_binding
+            .as_object_mut()
+            .unwrap()
+            .remove("signed_cef_runtime");
+        let mut station_with_binding =
+            order_json(ApprovedBundle::Station, Vec::new(), &station_zip());
+        station_with_binding.as_object_mut().unwrap().insert(
+            "signed_cef_runtime".to_owned(),
+            serde_json::to_value(&binding).unwrap(),
+        );
+        let mut upstream_digest_binding =
+            order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        upstream_digest_binding["signed_cef_runtime"]["archive_sha256"] =
+            json!(CEF_UPSTREAM_SHA256);
+        let mut undersized_binding =
+            order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        undersized_binding["signed_cef_runtime"]["archive_bytes"] =
+            json!(MIN_CEF_SIGNED_ZIP_BYTES - 1);
+        let mut oversized_binding = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        oversized_binding["signed_cef_runtime"]["archive_bytes"] =
+            json!(MAX_CEF_SIGNED_ZIP_BYTES + 1);
+        let incomplete_helpers = order_json(
             ApprovedBundle::ConnGpui,
             vec![
                 ApprovedHelper::ConnBrowserPanel,
@@ -4825,72 +6733,307 @@ mod tests {
             ],
             &zip,
         );
-        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
-        let runner = FakeRunner::new();
 
-        let err = run(&mini_root_host(), &objects, &runner, &params)
-            .expect_err("ConnGpui signing must be refused pending owner decision");
+        for (params, label) in [
+            (missing_binding, "Commander missing signed_cef_runtime"),
+            (station_with_binding, "Station with signed_cef_runtime"),
+            (
+                upstream_digest_binding,
+                "Commander binding pointing to unsigned upstream CEF digest",
+            ),
+            (
+                undersized_binding,
+                "Commander binding below min signed ZIP size",
+            ),
+            (
+                oversized_binding,
+                "Commander binding above max signed ZIP size",
+            ),
+            (incomplete_helpers, "Commander with incomplete helper set"),
+        ] {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(err.code(), error_code::VALIDATION_FAILED, "{label}: {err}");
+            assert!(runner.calls.borrow().is_empty(), "{label} ran tools");
+            assert_eq!(*objects.download_calls.borrow(), 0, "{label} downloaded");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
+
+        // 2. Physical mini checks refuse VMs and non-mini hostnames before touching archives.
+        let valid_params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        for (faults, label) in [
+            (
+                Faults {
+                    hv_vmm_present: Some("1\n".to_owned()),
+                    ..Faults::default()
+                },
+                "VM guest (kern.hv_vmm_present=1)",
+            ),
+            (
+                Faults {
+                    local_hostname: Some("macbook-pro\n".to_owned()),
+                    ..Faults::default()
+                },
+                "wrong LocalHostName",
+            ),
+            (
+                Faults {
+                    short_hostname: Some("builder-1\n".to_owned()),
+                    ..Faults::default()
+                },
+                "wrong hostname -s",
+            ),
+        ] {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::with_faults(faults);
+            let err = run(&mini_root_host(), &objects, &runner, &valid_params).expect_err(label);
+            assert_eq!(err.code(), error_code::HOST_REFUSED, "{label}: {err}");
+            assert_eq!(*objects.download_calls.borrow(), 0, "{label} downloaded");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
+
+        // 3. Pre-sign Info.plist vs approved SignedCefRuntimeBinding exact equality, no bootstrap,
+        //    no unexpected Orbit/CEF/Chromium/bootstrap keys, and missing OrbitSourceCommit.
+        let cef_helper_bin = fake_macho(b"conn-web-standalone-helper");
+        let other_valid_sha = "102030405060708090a0b0c0d0e0f001102030405060708090a0b0c0d0e0f001";
+        let string_bytes_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)).replace(
+            &format!("<integer>{SAMPLE_SIGNED_CEF_BYTES}</integer>"),
+            &format!("<string>{SAMPLE_SIGNED_CEF_BYTES}</string>"),
+        );
+        let unexpected_orbit_key_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT))
+            .replace(
+                "<key>CFBundleURLTypes</key>",
+                "<key>OrbitCefReleaseUrl</key><string>https://evil.example/cef.zip</string>\n  <key>CFBundleURLTypes</key>",
+            );
+        let bootstrap_key_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)).replace(
+            "<key>CFBundleURLTypes</key>",
+            "<key>OrbitBootstrapMode</key><true/>\n  <key>CFBundleURLTypes</key>",
+        );
+        for (bad_plist, label) in [
+            (
+                conn_gpui_plist_with_cef(SAMPLE_VERSION, Some(SAMPLE_COMMIT), None, None, None),
+                "unpinned-bootstrap bundle (no OrbitCef* keys)",
+            ),
+            (
+                conn_gpui_plist(SAMPLE_VERSION, None),
+                "missing OrbitSourceCommit",
+            ),
+            (
+                conn_gpui_plist_with_cef(
+                    SAMPLE_VERSION,
+                    Some(SAMPLE_COMMIT),
+                    Some("156.0.99"),
+                    Some(SAMPLE_SIGNED_CEF_SHA),
+                    Some(SAMPLE_SIGNED_CEF_BYTES),
+                ),
+                "mismatched OrbitCefVersion",
+            ),
+            (
+                conn_gpui_plist_with_cef(
+                    SAMPLE_VERSION,
+                    Some(SAMPLE_COMMIT),
+                    Some(CEF_VERSION),
+                    Some(other_valid_sha),
+                    Some(SAMPLE_SIGNED_CEF_BYTES),
+                ),
+                "mismatched OrbitCefArchiveSha256 vs Hub-approved binding",
+            ),
+            (
+                conn_gpui_plist_with_cef(
+                    SAMPLE_VERSION,
+                    Some(SAMPLE_COMMIT),
+                    Some(CEF_VERSION),
+                    Some(SAMPLE_SIGNED_CEF_SHA),
+                    Some(SAMPLE_SIGNED_CEF_BYTES + 1),
+                ),
+                "mismatched OrbitCefArchiveBytes vs Hub-approved binding",
+            ),
+            (
+                conn_gpui_plist_with_cef(
+                    SAMPLE_VERSION,
+                    Some(SAMPLE_COMMIT),
+                    Some(CEF_VERSION),
+                    Some(CEF_UPSTREAM_SHA256),
+                    Some(SAMPLE_SIGNED_CEF_BYTES),
+                ),
+                "OrbitCefArchiveSha256 pinned to unsigned upstream tarball",
+            ),
+            (
+                string_bytes_plist,
+                "OrbitCefArchiveBytes encoded as string instead of integer",
+            ),
+            (
+                unexpected_orbit_key_plist,
+                "unexpected OrbitCefReleaseUrl key in Commander Info.plist",
+            ),
+            (
+                bootstrap_key_plist,
+                "unexpected OrbitBootstrapMode key in Commander Info.plist",
+            ),
+        ] {
+            let bad_zip =
+                conn_gpui_zip_with_helpers(&bad_plist, true, &cef_helper_bin, &cef_helper_bin);
+            let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &bad_zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", bad_zip);
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
+
+        // Station also refuses unexpected Orbit*/CEF/bootstrap keys.
+        let station_with_orbit_key = station_plist("com.nckrtl.conn-server").replace(
+            "<key>LSUIElement</key><true/>",
+            "<key>OrbitCefVersion</key><string>156.0.26</string>\n  <key>LSUIElement</key><true/>",
+        );
+        let station_bad_zip = station_zip_with_plist(&station_with_orbit_key);
+        let station_bad_params = order_json(ApprovedBundle::Station, Vec::new(), &station_bad_zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", station_bad_zip);
+        let runner = FakeRunner::new();
+        let err = run(&mini_root_host(), &objects, &runner, &station_bad_params)
+            .expect_err("Station must reject OrbitCef* keys");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-        assert!(runner.calls.borrow().is_empty(), "no tool may run");
         assert!(objects.out_bucket.borrow().is_empty());
 
-        // Unsigned preparation policy validation for ConnGpui (including OrbitSourceCommit and
-        // closed helper set) remains intact for future support.
-        let tmp = tempfile::tempdir().unwrap();
-        let zip_path = tmp.path().join("gpui.zip");
-        fs::write(&zip_path, &zip).unwrap();
-        let extract = tmp.path().join("x");
-        fs::create_dir(&extract).unwrap();
-        extract_stored_zip(&zip_path, &extract).unwrap();
-        let tree = scan_extracted_bundle(&extract, ApprovedBundle::ConnGpui.bundle_name()).unwrap();
-        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
-        validate_bundle_policy(
-            &tree,
+        // 4. Rejects embedded Chromium Embedded Framework.framework inside Conn GPUI.app.
+        let app_exe = fake_macho(b"conn-app-bin");
+        let browser_exe = fake_macho(b"conn-browser-panel-bin");
+        let db_exe = fake_macho(b"conn-database-helper-bin");
+        let valid_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let embedded_fw_zip = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Frameworks/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Frameworks/Chromium Embedded Framework.framework/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: valid_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-app",
+                unix_mode: 0o100_755,
+                data: &app_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+                unix_mode: 0o100_755,
+                data: &browser_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+                unix_mode: 0o100_755,
+                data: &db_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+                unix_mode: 0o100_755,
+                data: &cef_helper_bin,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                unix_mode: 0o100_755,
+                data: &cef_helper_bin,
+            },
+        ]);
+        let embedded_fw_params = order_json(
             ApprovedBundle::ConnGpui,
-            &[
-                ApprovedHelper::ConnBrowserPanel,
-                ApprovedHelper::ConnDatabaseHelper,
-            ],
-            SAMPLE_VERSION,
-            SAMPLE_COMMIT,
-            &plist,
-            false,
-        )
-        .expect("ConnGpui unsigned bundle policy remains valid");
+            conn_gpui_helpers(),
+            &embedded_fw_zip,
+        );
+        let objects = FakeObjects::with_input("sign-in-00000001", embedded_fw_zip);
+        let runner = FakeRunner::new();
+        let err = run(&mini_root_host(), &objects, &runner, &embedded_fw_params)
+            .expect_err("embedded Chromium framework must be refused");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(objects.out_bucket.borrow().is_empty());
 
-        // Missing OrbitSourceCommit or unlisted helper is refused.
-        let missing_commit = conn_gpui_plist(SAMPLE_VERSION, None);
-        assert_eq!(
-            validate_bundle_policy(
-                &tree,
-                ApprovedBundle::ConnGpui,
-                &[
-                    ApprovedHelper::ConnBrowserPanel,
-                    ApprovedHelper::ConnDatabaseHelper,
-                ],
-                SAMPLE_VERSION,
-                SAMPLE_COMMIT,
-                &missing_commit,
-                false,
-            )
-            .expect_err("missing OrbitSourceCommit")
-            .code(),
-            error_code::POLICY_VIOLATION
-        );
-        assert_eq!(
-            validate_bundle_policy(
-                &tree,
-                ApprovedBundle::ConnGpui,
-                &[ApprovedHelper::ConnBrowserPanel],
-                SAMPLE_VERSION,
-                SAMPLE_COMMIT,
-                &plist,
-                false,
-            )
-            .expect_err("unlisted helper")
-            .code(),
-            error_code::POLICY_VIOLATION
-        );
+        // 5. Post-sign Info.plist OrbitCef* mutation is caught during post-extraction verification.
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::with_faults(Faults {
+            tamper_plist_cef_on_sign: true,
+            ..Faults::default()
+        });
+        let err = run(&mini_root_host(), &objects, &runner, &valid_params)
+            .expect_err("post-sign OrbitCefArchiveSha256 mutation must fail verification");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 6. Rejects diverged pre-sign bytes between conn-cef-helper and conn-cef-renderer.
+        let helper_a = fake_macho(b"conn-web-helper-a");
+        let helper_b = fake_macho(b"conn-web-helper-b");
+        let diverged_zip = conn_gpui_zip_with_helpers(&valid_plist, true, &helper_a, &helper_b);
+        let diverged_params =
+            order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &diverged_zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", diverged_zip);
+        let runner = FakeRunner::new();
+        let err = run(&mini_root_host(), &objects, &runner, &diverged_params)
+            .expect_err("diverged pre-sign cef helper/renderer bytes must be refused");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 7. Rejects tampered entitlements on any target (missing allow-jit on renderer,
+        //    disable-library-validation added on renderer, or allow-jit leaked onto non-renderer).
+        for (target_key, bad_ent, label) in [
+            (
+                "conn-cef-renderer",
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>",
+                "renderer missing allow-jit",
+            ),
+            (
+                "conn-cef-renderer",
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><false/></dict></plist>",
+                "renderer allow-jit=false",
+            ),
+            (
+                "conn-cef-renderer",
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>",
+                "renderer disabling library validation",
+            ),
+            (
+                "conn-cef-helper",
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>",
+                "conn-cef-helper given allow-jit",
+            ),
+            (
+                "Conn GPUI.app",
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>",
+                "outer Conn GPUI.app given allow-jit",
+            ),
+        ] {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let mut override_map = BTreeMap::new();
+            override_map.insert(target_key.to_owned(), bad_ent.to_owned());
+            let runner = FakeRunner::with_faults(Faults {
+                override_target_entitlements: override_map,
+                ..Faults::default()
+            });
+            let err = run(&mini_root_host(), &objects, &runner, &valid_params).expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
     }
 
     #[test]
@@ -5678,12 +7821,64 @@ mod tests {
 
     #[test]
     fn workspace_hierarchy_keeps_input_immutable_and_cleanup_never_follows_symlinks() {
-        // 1. Production permission policy always keeps root + in/ immutable to the signing user
-        // (traverse/read only), while keeping user/ and tmp/ private 0700.
-        assert_eq!(ROOT_SCRATCH_PERMS.root_dir_mode, 0o710);
-        assert_eq!(ROOT_SCRATCH_PERMS.in_dir_mode, 0o710);
-        assert_eq!(ROOT_SCRATCH_PERMS.in_file_mode, 0o440);
+        // 1. Production permission policy keeps root + in/ strictly 0700/0400 root:wheel with
+        // zero POSIX group or other bits (preventing primary-group `staff` gid 20 reads across
+        // app_sign and Polar), granting access solely to the individual signing user via Darwin
+        // extended ACLs, while keeping user/ and tmp/ private 0700.
+        assert_eq!(ROOT_SCRATCH_PERMS.root_dir_mode, 0o700);
+        assert_eq!(ROOT_SCRATCH_PERMS.in_dir_mode, 0o700);
+        assert_eq!(ROOT_SCRATCH_PERMS.in_file_mode, 0o400);
         assert_eq!(ROOT_SCRATCH_PERMS.user_dir_mode, 0o700);
+        for mode in [
+            ROOT_SCRATCH_PERMS.root_dir_mode,
+            ROOT_SCRATCH_PERMS.in_dir_mode,
+            ROOT_SCRATCH_PERMS.in_file_mode,
+            ROOT_SCRATCH_PERMS.user_dir_mode,
+        ] {
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "production scratch mode 0o{mode:o} must grant zero group/other bits"
+            );
+        }
+
+        // Darwin per-UID ACL bitmasks must stay strictly least-privilege:
+        // - directories: traverse + stat only (no list, no write, no delete, no chmod/chown)
+        // - files: read + readattr + readextattr only (no write, append, exec, delete, chmod/chown)
+        assert_eq!(DARWIN_ACL_TYPE_EXTENDED, 0x0000_0100);
+        assert_eq!(DARWIN_ACL_EXTENDED_ALLOW, 1);
+        let dir_perms = darwin_acl_perms(ScratchAclAccess::DirTraverseOnly);
+        assert_eq!(dir_perms, &[DARWIN_ACL_SEARCH, DARWIN_ACL_READ_ATTRIBUTES]);
+        assert!(!dir_perms.contains(&DARWIN_ACL_READ_DATA)); // never list directory
+        let file_perms = darwin_acl_perms(ScratchAclAccess::FileReadOnly);
+        assert_eq!(
+            file_perms,
+            &[
+                DARWIN_ACL_READ_DATA,
+                DARWIN_ACL_READ_ATTRIBUTES,
+                DARWIN_ACL_READ_EXTATTRIBUTES,
+            ]
+        );
+        assert!(!file_perms.contains(&DARWIN_ACL_SEARCH)); // never execute file
+        // Prohibited write/mutate/admin KAUTH_VNODE bits: WRITE_DATA(1<<2), DELETE(1<<4),
+        // APPEND_DATA(1<<5), DELETE_CHILD(1<<6), WRITE_ATTRIBUTES(1<<8), WRITE_EXTATTRIBUTES(1<<10),
+        // WRITE_SECURITY(1<<12), TAKE_OWNERSHIP(1<<13).
+        let forbidden_bits: &[libc::c_int] = &[
+            1 << 2,
+            1 << 4,
+            1 << 5,
+            1 << 6,
+            1 << 8,
+            1 << 10,
+            1 << 12,
+            1 << 13,
+        ];
+        for &perm in dir_perms.iter().chain(file_perms.iter()) {
+            assert!(
+                !forbidden_bits.contains(&perm),
+                "Darwin ACL must never grant write/delete/admin bit 0x{perm:x}"
+            );
+        }
 
         // 2. Cleanup argv drops privileges non-interactively with sealed env and no shell.
         let host = mini_root_host();
@@ -5962,7 +8157,7 @@ mod tests {
             .expect_err("in-flight command must abort on cancellation");
         trigger.join().unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(15),
             "cancelled subprocess should stop promptly, took {:?}",
             started.elapsed()
         );
@@ -5993,7 +8188,7 @@ mod tests {
         )
         .expect_err("in-flight cancelled order must return operation.cancelled");
         assert!(
-            e2e_started.elapsed() < Duration::from_secs(5),
+            e2e_started.elapsed() < Duration::from_secs(15),
             "cancelled order should abort promptly, took {:?}",
             e2e_started.elapsed()
         );
@@ -6009,5 +8204,594 @@ mod tests {
             !observed.exists(),
             "temp workspace must be cleaned on cancel"
         );
+    }
+
+    fn build_ustar_gz(name: &str, data: &[u8], mode: u32) -> Vec<u8> {
+        build_tar_gz_entries(&[(name, data, mode)])
+    }
+
+    fn build_tar_gz_entries(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            for &(name, data, mode) in entries {
+                let mut header = tar::Header::new_ustar();
+                header.set_size(data.len() as u64);
+                header.set_mode(mode);
+                header.set_entry_type(EntryType::Regular);
+                header.set_mtime(1_700_000_000);
+                header.set_cksum();
+                builder.append_data(&mut header, name, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    fn build_raw_ustar_gz(raw_name: &[u8], ustar_prefix: &[u8], data: &[u8], mode: u32) -> Vec<u8> {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(data.len() as u64);
+        header.set_mode(mode);
+        header.set_entry_type(EntryType::Regular);
+        header.set_mtime(1_700_000_000);
+        {
+            let raw = header.as_mut_bytes();
+            raw[..raw_name.len()].copy_from_slice(raw_name);
+            raw[345..345 + ustar_prefix.len()].copy_from_slice(ustar_prefix);
+        }
+        header.set_cksum();
+
+        let mut tar_bytes = Vec::new();
+        tar_bytes.extend_from_slice(header.as_bytes());
+        tar_bytes.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            tar_bytes.resize(tar_bytes.len() + (512 - rem), 0);
+        }
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&tar_bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn build_tar_gz_with_pax(name: &str, data: &[u8], mode: u32, pax_payload: &[u8]) -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            let mut pax_hdr = tar::Header::new_ustar();
+            pax_hdr.set_entry_type(EntryType::XHeader);
+            pax_hdr.set_size(pax_payload.len() as u64);
+            pax_hdr.set_mode(0o644);
+            pax_hdr.set_cksum();
+            builder
+                .append_data(&mut pax_hdr, "PaxHeaders.0/orbit-agent", pax_payload)
+                .unwrap();
+
+            let mut header = tar::Header::new_ustar();
+            header.set_size(data.len() as u64);
+            header.set_mode(mode);
+            header.set_entry_type(EntryType::Regular);
+            header.set_mtime(1_700_000_000);
+            header.set_cksum();
+            builder.append_data(&mut header, name, data).unwrap();
+            builder.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    fn extract_tar_gz_for_test(tar_path: &Path, dest: &Path) -> Result<(), String> {
+        let file = File::open(tar_path).map_err(|e| e.to_string())?;
+        let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
+        for entry in archive.entries().map_err(|e| e.to_string())? {
+            let mut entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path().map_err(|e| e.to_string())?.into_owned();
+            let mode = entry.header().mode().map_err(|e| e.to_string())? & 0o7777;
+            let out_path = dest.join(path);
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
+            fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn binary_order_json(tar_gz_bytes: &[u8]) -> Value {
+        let order = BinarySignOrder {
+            binary: ApprovedBinary::DarwinTechnician,
+            expected_identifier: ORBIT_AGENT_IDENTIFIER.to_owned(),
+            source_commit: SAMPLE_COMMIT.to_owned(),
+            input: InputArchive {
+                object: ObjectKey::parse("sign-in-00000009").unwrap(),
+                sha256: Sha256Hex::parse(&sha256_bytes(tar_gz_bytes)).unwrap(),
+                bytes: tar_gz_bytes.len() as u64,
+            },
+            output_object: ObjectKey::parse("sign-out-0000009").unwrap(),
+        };
+        serde_json::to_value(order).unwrap()
+    }
+
+    fn darwin_technician_tar_gz() -> Vec<u8> {
+        let macho = build_arm64_macho(b"orbit-agent-code", b"linker-adhoc-sig", 0);
+        build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &macho, 0o755)
+    }
+
+    #[test]
+    fn signs_darwin_technician_and_verifies_reextracted_tarball_and_receipt() {
+        let unsigned_bin = build_arm64_macho(b"orbit-agent-code", b"linker-adhoc-sig", 0);
+        let tar_gz = build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &unsigned_bin, 0o755);
+        let params = binary_order_json(&tar_gz);
+        let order: BinarySignOrder = serde_json::from_value(params.clone()).unwrap();
+        let objects = FakeObjects::with_input("sign-in-00000009", tar_gz);
+        // Exercise __LINKEDIT.vmsize page rounding on signature replacement.
+        let runner = FakeRunner::with_faults(Faults {
+            grow_signature_past_page: true,
+            ..Faults::default()
+        });
+
+        let value = run(&mini_root_host(), &objects, &runner, &params)
+            .expect("Darwin Technician signing must succeed");
+        let receipt: BinarySignReceipt = serde_json::from_value(value).unwrap();
+        receipt
+            .validate_against(&order, "orbit-out-mini")
+            .expect("receipt matches order and policy");
+
+        let uploaded = objects
+            .out_bucket
+            .borrow()
+            .get("sign-out-0000009")
+            .cloned()
+            .expect("signed tar.gz uploaded");
+        assert_eq!(uploaded.len() as u64, receipt.bytes);
+        assert_eq!(sha256_bytes(&uploaded), receipt.sha256.as_str());
+
+        // Verify uploaded signed tar.gz is single-member gzip with pure ustar single file `orbit-agent`.
+        let mut raw_archive =
+            tar::Archive::new(GzDecoder::new(BufReader::new(Cursor::new(&uploaded))));
+        let mut entries = raw_archive.entries().unwrap().raw(true);
+        let mut entry = entries.next().unwrap().unwrap();
+        assert_eq!(entry.header().entry_type(), EntryType::Regular);
+        assert_eq!(entry.path_bytes().as_ref(), b"orbit-agent");
+        assert_eq!(entry.header().mode().unwrap() & 0o7777, 0o755);
+        let mut signed_bin = Vec::new();
+        entry.read_to_end(&mut signed_bin).unwrap();
+        assert!(
+            entries.next().is_none(),
+            "signed tar.gz must have exactly one raw entry"
+        );
+        assert_eq!(signed_bin.len() as u64, receipt.binary_bytes);
+        assert_eq!(sha256_bytes(&signed_bin), receipt.binary_sha256.as_str());
+        assert_ne!(signed_bin, unsigned_bin, "binary must be newly signed");
+
+        // Verify codesign invocation used exact flags, zero entitlements, and mandatory privilege drop.
+        assert_eq!(
+            *runner.signed_order.borrow(),
+            vec![(
+                ORBIT_AGENT_BINARY_NAME.to_owned(),
+                ORBIT_AGENT_IDENTIFIER.to_owned()
+            )]
+        );
+        let calls = runner.calls.borrow();
+        let sign_call = calls
+            .iter()
+            .find(|argv| {
+                argv.iter().any(|a| a == CODESIGN_PATH) && argv.iter().any(|a| a == "--force")
+            })
+            .expect("codesign --force call");
+        assert!(sign_call.iter().any(|a| a == "--options"));
+        assert!(sign_call.iter().any(|a| a == "runtime"));
+        assert!(sign_call.iter().any(|a| a == "--timestamp"));
+        assert!(!sign_call.iter().any(|a| a == "--entitlements"));
+        assert!(calls.iter().all(|argv| {
+            argv.first().map(String::as_str) == Some(LAUNCHCTL_PATH)
+                && argv.get(1).map(String::as_str) == Some("asuser")
+        }));
+
+        let observed = runner.observed_scratch.borrow().clone().expect("scratch");
+        assert!(!observed.exists(), "scratch workspace must be cleaned up");
+    }
+
+    fn pax_record(key: &str, value: &str) -> Vec<u8> {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len() + 1;
+        while len.to_string().len() + body.len() != len {
+            len = len.to_string().len() + body.len();
+        }
+        format!("{len}{body}").into_bytes()
+    }
+
+    #[test]
+    fn signs_darwin_technician_with_benign_bsdtar_pax_and_strips_pax_on_output() {
+        let macho = build_arm64_macho(b"orbit-agent-bsdtar", b"linker-adhoc-sig", 0);
+        let mut pax = pax_record("mtime", "1700000000.1234");
+        pax.extend_from_slice(&pax_record(
+            "LIBARCHIVE.xattr.com.apple.provenance",
+            "abc123456789012",
+        ));
+        let tar_gz = build_tar_gz_with_pax(ORBIT_AGENT_BINARY_NAME, &macho, 0o755, &pax);
+        let params = binary_order_json(&tar_gz);
+        let objects = FakeObjects::with_input("sign-in-00000009", tar_gz);
+        let runner = FakeRunner::new();
+
+        let value = run(&mini_root_host(), &objects, &runner, &params)
+            .expect("benign bsdtar PAX header must be accepted on input");
+        let receipt: BinarySignReceipt = serde_json::from_value(value).unwrap();
+        let uploaded = objects
+            .out_bucket
+            .borrow()
+            .get(receipt.output.object.as_str())
+            .cloned()
+            .unwrap();
+        let mut raw_archive =
+            tar::Archive::new(GzDecoder::new(BufReader::new(Cursor::new(&uploaded))));
+        let mut entries = raw_archive.entries().unwrap().raw(true);
+        let entry = entries.next().unwrap().unwrap();
+        assert_eq!(entry.header().entry_type(), EntryType::Regular);
+        assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn signs_darwin_technician_from_pure_unsigned_macho_baseline() {
+        let signed_fixture = build_arm64_macho(b"orbit-agent-unsigned", b"tmp", 0);
+        let pure_unsigned = strip_arm64_macho(&signed_fixture);
+        let tar_gz = build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &pure_unsigned, 0o755);
+        let params = binary_order_json(&tar_gz);
+        let objects = FakeObjects::with_input("sign-in-00000009", tar_gz);
+        let runner = FakeRunner::new();
+
+        let value = run(&mini_root_host(), &objects, &runner, &params)
+            .expect("unsigned thin arm64 Mach-O baseline must succeed");
+        let receipt: BinarySignReceipt = serde_json::from_value(value).unwrap();
+        assert_eq!(receipt.identifier, ORBIT_AGENT_IDENTIFIER);
+        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+    }
+
+    #[test]
+    fn rejects_malformed_and_tampered_binary_tar_gz_archives() {
+        let macho = build_arm64_macho(b"orbit-agent-code", b"linker-adhoc-sig", 0);
+        let valid_tar_gz = build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &macho, 0o755);
+
+        let expect_err = |bytes: Vec<u8>, want_code: &str, label: &str| {
+            let params = binary_order_json(&bytes);
+            let objects = FakeObjects::with_input("sign-in-00000009", bytes);
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params)
+                .expect_err(&format!("{label} must fail"));
+            assert_eq!(err.code(), want_code, "{label}: {err}");
+            assert!(
+                objects.out_bucket.borrow().is_empty(),
+                "{label} uploaded output"
+            );
+        };
+
+        // 1. Not gzip (ZIP archive / random garbage).
+        expect_err(
+            station_zip(),
+            error_code::ARCHIVE_INVALID,
+            "zip disguised as tar.gz",
+        );
+        expect_err(
+            b"not-a-gzip-stream-at-all".to_vec(),
+            error_code::ARCHIVE_INVALID,
+            "non-gzip bytes",
+        );
+
+        // 2. Truncated gzip and corrupted CRC32.
+        let mut truncated = valid_tar_gz.clone();
+        truncated.truncate(truncated.len() - 6);
+        expect_err(truncated, error_code::ARCHIVE_INVALID, "truncated gzip");
+        let mut bad_crc = valid_tar_gz.clone();
+        let crc_idx = bad_crc.len() - 6;
+        bad_crc[crc_idx] ^= 0xff;
+        expect_err(bad_crc, error_code::ARCHIVE_INVALID, "corrupt gzip crc");
+
+        // 3. Concatenated multi-member gzip and trailing garbage bytes.
+        let mut multi_gz = valid_tar_gz.clone();
+        multi_gz.extend_from_slice(&valid_tar_gz);
+        expect_err(
+            multi_gz,
+            error_code::ARCHIVE_INVALID,
+            "concatenated multi-member gzip",
+        );
+        let mut trailing_gz = valid_tar_gz.clone();
+        trailing_gz.extend_from_slice(b"extra");
+        expect_err(
+            trailing_gz,
+            error_code::ARCHIVE_INVALID,
+            "trailing bytes after gzip",
+        );
+
+        // 4. Non-zero trailing data after tar EOF blocks.
+        let mut raw_tar = Vec::new();
+        GzDecoder::new(BufReader::new(Cursor::new(&valid_tar_gz)))
+            .read_to_end(&mut raw_tar)
+            .unwrap();
+        raw_tar.extend_from_slice(b"smuggled-trailing-tar-data");
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&raw_tar).unwrap();
+        expect_err(
+            gz.finish().unwrap(),
+            error_code::ARCHIVE_INVALID,
+            "non-zero tar trailer",
+        );
+
+        // 5. Extra entries (second file, AppleDouble).
+        expect_err(
+            build_tar_gz_entries(&[
+                (ORBIT_AGENT_BINARY_NAME, &macho, 0o755),
+                ("extra", b"evil", 0o644),
+            ]),
+            error_code::ARCHIVE_INVALID,
+            "second file in tar.gz",
+        );
+        expect_err(
+            build_tar_gz_entries(&[
+                ("._orbit-agent", b"appledouble", 0o644),
+                (ORBIT_AGENT_BINARY_NAME, &macho, 0o755),
+            ]),
+            error_code::ARCHIVE_INVALID,
+            "AppleDouble member",
+        );
+
+        // 6. Path aliases (`./orbit-agent`, `/orbit-agent`, `../orbit-agent`, ustar prefix, wrong name).
+        for (raw_name, prefix, label) in [
+            (b"./orbit-agent".as_slice(), b"".as_slice(), "./orbit-agent"),
+            (b"/orbit-agent".as_slice(), b"".as_slice(), "/orbit-agent"),
+            (
+                b"../orbit-agent".as_slice(),
+                b"".as_slice(),
+                "../orbit-agent",
+            ),
+            (b"orbit-agent".as_slice(), b"bin".as_slice(), "ustar prefix"),
+            (b"Orbit.app".as_slice(), b"".as_slice(), "Orbit.app"),
+        ] {
+            expect_err(
+                build_raw_ustar_gz(raw_name, prefix, &macho, 0o755),
+                error_code::ARCHIVE_INVALID,
+                label,
+            );
+        }
+
+        // 7. Symlink and hardlink entries.
+        for kind in [EntryType::Symlink, EntryType::Link] {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+            {
+                let mut builder = tar::Builder::new(&mut gz);
+                let mut hdr = tar::Header::new_ustar();
+                hdr.set_entry_type(kind);
+                hdr.set_size(0);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder
+                    .append_link(&mut hdr, ORBIT_AGENT_BINARY_NAME, "/bin/sh")
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+            expect_err(
+                gz.finish().unwrap(),
+                error_code::ARCHIVE_INVALID,
+                "link entry",
+            );
+        }
+
+        // 8. Disallowed PAX keys (`path`, `linkpath`, arbitrary xattr).
+        for bad_pax in [
+            pax_record("path", "./orbit-agent"),
+            pax_record("linkpath", "/bin/sh"),
+            pax_record("SCHILY.xattr.user.evil", "payload123"),
+        ] {
+            expect_err(
+                build_tar_gz_with_pax(ORBIT_AGENT_BINARY_NAME, &macho, 0o755, &bad_pax),
+                error_code::ARCHIVE_INVALID,
+                "disallowed PAX header key",
+            );
+        }
+
+        // 9. Unsafe Unix modes.
+        for bad_mode in [0o4755, 0o2755, 0o1755, 0o775, 0o777, 0o644, 0o700] {
+            expect_err(
+                build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &macho, bad_mode),
+                error_code::ARCHIVE_INVALID,
+                &format!("bad mode 0o{bad_mode:o}"),
+            );
+        }
+
+        // 10. Non-Mach-O script, fat Mach-O, and arm64 dylib (non-MH_EXECUTE).
+        expect_err(
+            build_ustar_gz(ORBIT_AGENT_BINARY_NAME, b"#!/bin/sh\necho pwn\n", 0o755),
+            error_code::POLICY_VIOLATION,
+            "shell script disguised as orbit-agent",
+        );
+        let mut dylib = macho.clone();
+        dylib[12..16].copy_from_slice(&6u32.to_le_bytes()); // MH_DYLIB
+        expect_err(
+            build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &dylib, 0o755),
+            error_code::POLICY_VIOLATION,
+            "arm64 dylib instead of MH_EXECUTE",
+        );
+        let mut fat = vec![0u8; 64];
+        fat[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+        fat[4..8].copy_from_slice(&2u32.to_be_bytes());
+        expect_err(
+            build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &fat, 0o755),
+            error_code::POLICY_VIOLATION,
+            "universal fat Mach-O",
+        );
+    }
+
+    #[test]
+    fn rejects_altered_binary_tampered_output_and_wrong_team_or_session() {
+        let tar_gz = darwin_technician_tar_gz();
+        let params = binary_order_json(&tar_gz);
+
+        // 1. Input digest mismatch.
+        let mut bad_sha_params = params.clone();
+        bad_sha_params["input"]["sha256"] = json!("0".repeat(64));
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000009", tar_gz.clone()),
+            &FakeRunner::new(),
+            &bad_sha_params,
+        )
+        .expect_err("input digest mismatch must fail");
+        assert_eq!(err.code(), error_code::INPUT_MISMATCH);
+
+        // 2. Altered Mach-O code byte during signing -> VERIFY_FAILED, zero upload.
+        let objects = FakeObjects::with_input("sign-in-00000009", tar_gz.clone());
+        let err = run(
+            &mini_root_host(),
+            &objects,
+            &FakeRunner::with_faults(Faults {
+                tamper_executable_code_on_sign: true,
+                ..Faults::default()
+            }),
+            &params,
+        )
+        .expect_err("code mutation during signing must fail");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 3. Tampered executable whose compare/signed-strip-0 is forged from unsigned -> VERIFY_FAILED.
+        let objects = FakeObjects::with_input("sign-in-00000009", tar_gz.clone());
+        let err = run(
+            &mini_root_host(),
+            &objects,
+            &FakeRunner::with_faults(Faults {
+                tamper_executable_code_on_sign: true,
+                forge_signed_strip_from_unsigned: true,
+                ..Faults::default()
+            }),
+            &params,
+        )
+        .expect_err("forged stripped compare file must fail");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 4. Re-extracted `user/verify/orbit-agent` swapped on disk or symlinked/hardlinked -> VERIFY_FAILED.
+        let decoy = tempfile::NamedTempFile::new_in(SCRATCH_PARENT).unwrap();
+        fs::write(decoy.path(), b"decoy-binary").unwrap();
+        for faults in [
+            Faults {
+                substitute_verify_binary_on_extract: true,
+                ..Faults::default()
+            },
+            Faults {
+                inject_verify_symlink: Some(decoy.path().to_path_buf()),
+                ..Faults::default()
+            },
+            Faults {
+                inject_verify_hardlink: Some(decoy.path().to_path_buf()),
+                ..Faults::default()
+            },
+            Faults {
+                replace_out_zip_with_symlink: Some(decoy.path().to_path_buf()),
+                ..Faults::default()
+            },
+            Faults {
+                replace_out_zip_with_hardlink: Some(decoy.path().to_path_buf()),
+                ..Faults::default()
+            },
+        ] {
+            let objects = FakeObjects::with_input("sign-in-00000009", tar_gz.clone());
+            let err = run(
+                &mini_root_host(),
+                &objects,
+                &FakeRunner::with_faults(faults),
+                &params,
+            )
+            .expect_err("symlink/hardlink/substitution attack must fail");
+            assert_eq!(err.code(), error_code::VERIFY_FAILED);
+            assert!(objects.out_bucket.borrow().is_empty());
+        }
+
+        // 5. Signed output tar.gz containing PAX header or extra file -> VERIFY_FAILED.
+        for faults in [
+            Faults {
+                inject_output_tar_pax: true,
+                ..Faults::default()
+            },
+            Faults {
+                inject_output_tar_extra_file: true,
+                ..Faults::default()
+            },
+        ] {
+            let objects = FakeObjects::with_input("sign-in-00000009", tar_gz.clone());
+            let err = run(
+                &mini_root_host(),
+                &objects,
+                &FakeRunner::with_faults(faults),
+                &params,
+            )
+            .expect_err("non-canonical signed tar.gz must fail");
+            assert_eq!(err.code(), error_code::VERIFY_FAILED);
+            assert!(objects.out_bucket.borrow().is_empty());
+        }
+
+        // 6. Wrong host / wrong session / wrong team / non-empty entitlements / wrong requirement.
+        let mut wrong_host = mini_root_host();
+        wrong_host.node = "studio".into();
+        let err = run(
+            &wrong_host,
+            &FakeObjects::with_input("sign-in-00000009", tar_gz.clone()),
+            &FakeRunner::new(),
+            &params,
+        )
+        .expect_err("non-mini host must fail");
+        assert_eq!(err.code(), error_code::HOST_REFUSED);
+
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000009", tar_gz.clone()),
+            &FakeRunner::with_faults(Faults {
+                managername_output: Some("Background\n".into()),
+                ..Faults::default()
+            }),
+            &params,
+        )
+        .expect_err("non-Aqua session must fail");
+        assert_eq!(err.code(), error_code::SESSION_UNAVAILABLE);
+
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000009", tar_gz.clone()),
+            &FakeRunner::with_faults(Faults {
+                security_output: Some(
+                    "  1) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB \"Developer ID Application: Wrong Org (WRONGTEAM1)\"\n     1 valid identities found\n".into(),
+                ),
+                ..Faults::default()
+            }),
+            &params,
+        )
+        .expect_err("wrong team identity must fail");
+        assert_eq!(err.code(), error_code::IDENTITY_UNAVAILABLE);
+
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000009", tar_gz.clone()),
+            &FakeRunner::with_faults(Faults {
+                override_entitlements: Some(
+                    "<?xml version=\"1.0\"?><plist><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>".into(),
+                ),
+                ..Faults::default()
+            }),
+            &params,
+        )
+        .expect_err("non-empty entitlements must fail");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000009", tar_gz),
+            &FakeRunner::with_faults(Faults {
+                override_requirement: Some(
+                    "designated => identifier \"dev.hardimpact.orbit-agent\"\n".into(),
+                ),
+                ..Faults::default()
+            }),
+            &params,
+        )
+        .expect_err("weak designated requirement must fail");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
     }
 }

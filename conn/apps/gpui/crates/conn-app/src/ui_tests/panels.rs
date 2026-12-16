@@ -1579,6 +1579,7 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            profile_origins: None,
             settings: None,
             order: None,
             capabilities: vec!["api.send".to_owned()],
@@ -2324,6 +2325,7 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
     std::fs::write(
         addon_dir.join("conn-panel.json"),
         r#"{ "id": "mcp-addon", "name": "MCP", "entry": "dist/index.html",
+             "capabilities": ["api.send"],
              "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ] }"#,
     )
     .expect("manifest");
@@ -2674,11 +2676,11 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
     });
 }
 
-/// Without a bundled `mcp-addon` on disk, a profile-synced panel claiming `mcp-addon` must never
-/// receive legacy `mcp_connect` / `mcp_call` actions or cause `mcp.json` writes.
+/// A profile registration under `mcp-addon` that does not enable the bridge never receives legacy
+/// `mcp_connect` / `mcp_call` actions or causes `mcp.json` writes.
 #[cfg(feature = "panel-mcp")]
 #[gpui_kit::test]
-fn legacy_mcp_actions_refuse_profile_synced_mcp_addon_without_bundle(cx: &mut TestAppContext) {
+fn legacy_mcp_actions_refuse_an_mcp_addon_registration_without_the_bridge(cx: &mut TestAppContext) {
     let temp = tempfile::TempDir::new().expect("tempdir");
     let store_file = temp.path().join("mcp.json");
     let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels"));
@@ -2803,14 +2805,14 @@ fn legacy_mcp_actions_refuse_profile_synced_mcp_addon_without_bundle(cx: &mut Te
                 && resp
                     .error
                     .as_deref()
-                    .is_some_and(|e| e.contains("replaced by a profile panel")),
+                    .is_some_and(|e| e.contains("does not hold the bridge")),
             "{req_id}: {resp:?}"
         );
     }
 
     assert!(
         !store_file.exists(),
-        "mcp.json must not be created when mcp-addon is replaced by a profile panel"
+        "mcp.json must not be created for an mcp-addon registration without the bridge"
     );
     cx.read(|cx| {
         let panel = app.read(cx).right_panel_for_test().read(cx);
@@ -2841,7 +2843,7 @@ fn orbit_profile_panels_appear_in_surface_menu_and_panel_list_tools(cx: &mut Tes
         json!([{
             "id":"orbit", "driver":"orbit", "name":"Orbit", "icon":"orbit",
             "url":"https://orbit-panel.test", "previewUrl":"http://127.0.0.1:5199",
-            "needsProject":false, "orbitProject":"orbit-panel","capabilities":["orbit.gateway"],
+            "needsProject":false, "orbitProject":"orbit-panel","capabilities":["api.send"],
             "tools":[{"name":"orbit_navigate","description":"Navigate Orbit","inputSchema":{"type":"object"}}]
         }]),
     );
@@ -3600,10 +3602,11 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            profile_origins: None,
             settings: None,
             order: None,
             capabilities: vec![
-                "orbit.gateway".to_owned(),
+                "api.send".to_owned(),
                 "conn.events.orbit_tasks".to_owned(),
                 "conn.host.actions".to_owned(),
             ],
@@ -3720,6 +3723,7 @@ fn pull_request_tab_routing_and_pending_command_transitions(cx: &mut TestAppCont
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            profile_origins: None,
             settings: None,
             order: None,
             capabilities: vec![
@@ -3833,6 +3837,7 @@ fn make_test_pr_addon(root: &std::path::Path) -> crate::panels::addons::PanelAdd
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            profile_origins: None,
             settings: None,
             order: None,
             capabilities: vec![

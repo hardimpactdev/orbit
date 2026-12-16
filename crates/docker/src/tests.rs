@@ -139,3 +139,59 @@ fn confined_process_requests_its_hook_and_resolver_and_drops_raw_network_access(
             .is_none()
     );
 }
+
+#[test]
+fn healthcheck_command_overrides_docker_test_while_inheriting_image_timing() {
+    let body = create_body(Spec {
+        image: "ghcr.io/google/cadvisor@sha256:763aecf1c32c2be8a1a75f9abfc2fc461005c9dbbaa39cb356b354aac1296dbe".into(),
+        command: Some(vec![
+            "--listen_ip=10.44.0.3".into(),
+            "--port=19102".into(),
+        ]),
+        host_network: true,
+        host_inspection: Some(HostInspection::Cgroups),
+        restart: Restart::UnlessStopped,
+        healthcheck_command: Some(vec![
+            "wget".into(),
+            "-q".into(),
+            "-O".into(),
+            "/dev/null".into(),
+            "http://10.44.0.3:19102/healthz".into(),
+        ]),
+        ..Default::default()
+    })
+    .expect("cadvisor container spec");
+    let wire = serde_json::to_value(body).expect("Docker request JSON");
+    assert_eq!(
+        wire["Healthcheck"],
+        serde_json::json!({
+            "Test": [
+                "CMD",
+                "wget",
+                "-q",
+                "-O",
+                "/dev/null",
+                "http://10.44.0.3:19102/healthz"
+            ]
+        })
+    );
+    assert_eq!(wire["HostConfig"]["NetworkMode"], "host");
+    assert_eq!(wire["HostConfig"]["CgroupnsMode"], "host");
+
+    let plain = serde_json::to_value(create_body(Spec::default()).expect("plain spec"))
+        .expect("plain JSON");
+    assert!(plain.get("Healthcheck").is_none(), "{plain}");
+
+    for bad in [
+        vec![],
+        vec!["../wget".into()],
+        vec!["wget".into(), "bad\narg".into()],
+    ] {
+        let error = create_body(Spec {
+            healthcheck_command: Some(bad),
+            ..Default::default()
+        })
+        .expect_err("invalid healthcheck command should be refused");
+        assert_eq!(error.code, "docker.input_invalid");
+    }
+}

@@ -515,10 +515,25 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
         creates[0].params["startup"]["command"][1],
         "--web.listen-address=10.44.0.11:19100"
     );
+    assert!(
+        creates[0].params["startup"]
+            .get("healthcheck_command")
+            .is_none()
+    );
     assert_eq!(creates[1].params["startup"]["host_inspection"], "cgroups");
     assert_eq!(
         creates[1].params["startup"]["command"][0],
         "--listen_ip=10.44.0.11"
+    );
+    assert_eq!(
+        creates[1].params["startup"]["healthcheck_command"],
+        json!([
+            "wget",
+            "-q",
+            "-O",
+            "/dev/null",
+            "http://10.44.0.11:19102/healthz"
+        ])
     );
     let process = creates[0].params["process_id"].as_i64().unwrap();
     app.request(Method::PATCH, format!("/api/v1/processes/{process}"))
@@ -1572,5 +1587,297 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
         .await
         .assert_json_path("data.exporters.0.mode", "external");
     discover().await.assert_exact_json(&groups);
+    server.abort();
+}
+
+fn testing_cadvisor_reconcile() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let updates = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| match kind {
+            action::PROCESS_CREATE => Ok(json!({"state": "running"})),
+            action::PROCESS_UPDATE => {
+                if updates.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(orbit_proto::ActionError::coded(
+                        "process.upgrade_rolled_back",
+                        "Docker's health check is unhealthy",
+                    ));
+                }
+                Ok(json!({"outcome": "applied", "state": "running"}))
+            }
+            rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+            action::METRICS_EXPORTER_CONVERGE => Ok(json!({
+                "docker_available": true,
+                "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+            })),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+#[laravel::test(app = testing_cadvisor_reconcile)]
+async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_idempotently(
+    app: Application,
+) {
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let (port, server) = start_exporter("text/plain").await;
+
+    // Seed an unrelated Docker process on the same node to prove reconciliation is scoped.
+    let unrelated = app
+        .post("/api/v1/processes")
+        .json(json!({
+            "target_type": "node",
+            "target_id": EXPORTER,
+            "name": "unrelated-cache",
+            "runtime": "docker",
+            "image": format!("redis@sha256:{}", "b".repeat(64)),
+        }))
+        .await;
+    unrelated.assert_status(202);
+    settled(&app, &unrelated.json()["data"], "process.create").await;
+
+    let put = || {
+        app.request(Method::PUT, EXPORTERS)
+            .json(json!({"port": port}))
+    };
+    let initial = put().await;
+    initial.assert_status(202);
+    settled(&app, &initial.json()["data"], "metrics.exporter_enable").await;
+
+    // Rewrite the stored cAdvisor process spec to the pre-fix shape (no healthcheck_command).
+    let owner = db::processes::Owner::Node(EXPORTER.into());
+    let cadvisor = db::processes::list_processes(&owner, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name.starts_with("metrics-cadvisor-"))
+        .expect("managed cadvisor process");
+    let mut legacy_spec = cadvisor.spec.clone();
+    legacy_spec["startup"]
+        .as_object_mut()
+        .unwrap()
+        .remove("healthcheck_command");
+    db::processes::set_spec(cadvisor.id, &legacy_spec, Utc::now())
+        .await
+        .unwrap();
+
+    // Public process:update remains blocked for extension-managed host-inspection processes.
+    app.request(Method::PATCH, format!("/api/v1/processes/{}", cadvisor.id))
+        .json(json!({"image": cadvisor.spec["image"]}))
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "process.extension_managed");
+
+    let expected_healthcheck = json!([
+        "wget",
+        "-q",
+        "-O",
+        "/dev/null",
+        "http://127.0.0.1:19102/healthz"
+    ]);
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+
+    // Automatic post-converge hook preserves an already active running legacy cAdvisor as-is.
+    let before_auto = agent.runs().len();
+    orbit_gateway_core::extensions::node_converged(EXPORTER).await;
+    let auto_runs = &agent.runs()[before_auto..];
+    assert!(
+        auto_runs
+            .iter()
+            .any(|run| run.node == EXPORTER && run.kind == action::METRICS_EXPORTER_CONVERGE),
+        "auto_enroll should still converge the native host exporter: {auto_runs:?}"
+    );
+    assert!(
+        !auto_runs.iter().any(|run| matches!(
+            run.kind.as_str(),
+            action::PROCESS_UPDATE | action::PROCESS_CREATE | action::PROCESS_DESTROY
+        )),
+        "auto_enroll must not update, recreate, or destroy a running cAdvisor: {auto_runs:?}"
+    );
+    let after_auto = db::processes::get_process(cadvisor.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_auto.status, "active");
+    assert_eq!(after_auto.spec, legacy_spec);
+    assert!(
+        after_auto.spec["startup"]
+            .get("healthcheck_command")
+            .is_none()
+    );
+
+    let before = agent.runs().len();
+
+    // Negative: first explicit enable update rolls back -> operation fails, stored spec keeps legacy shape.
+    let rolled_back = put().await;
+    rolled_back.assert_status(202);
+    assert_eq!(
+        outcome(&app, &rolled_back.json()["data"], "metrics.exporter_enable").await,
+        OperationStatus::Failed
+    );
+    let after_rollback = db::processes::get_process(cadvisor.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_rollback.status, "active");
+    assert!(
+        after_rollback.spec["startup"]
+            .get("healthcheck_command")
+            .is_none()
+    );
+
+    // Positive: explicit host enable applies in-place to the same Process ID with private /healthz.
+    let applied = put().await;
+    applied.assert_status(202);
+    settled(&app, &applied.json()["data"], "metrics.exporter_enable").await;
+    let updated = db::processes::get_process(cadvisor.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        updated.spec["startup"]["healthcheck_command"],
+        expected_healthcheck
+    );
+
+    let runs = agent.runs();
+    let recent = &runs[before..];
+    let process_updates: Vec<_> = recent
+        .iter()
+        .filter(|run| run.kind == action::PROCESS_UPDATE)
+        .collect();
+    assert_eq!(process_updates.len(), 2);
+    for run in &process_updates {
+        assert_eq!(run.node, EXPORTER);
+        assert_eq!(run.params["process_id"], json!(cadvisor.id));
+        assert_eq!(
+            run.params["startup"]["healthcheck_command"],
+            expected_healthcheck
+        );
+    }
+    assert!(!recent.iter().any(|run| matches!(
+        run.kind.as_str(),
+        action::PROCESS_CREATE | action::PROCESS_DESTROY
+    )));
+
+    // Idempotence: a subsequent explicit host enable does not recreate or update cAdvisor again.
+    let after_apply = agent.runs().len();
+    let repeat = put().await;
+    repeat.assert_status(202);
+    settled(&app, &repeat.json()["data"], "metrics.exporter_enable").await;
+    let repeat_runs = &agent.runs()[after_apply..];
+    assert!(
+        !repeat_runs.iter().any(|run| matches!(
+            run.kind.as_str(),
+            action::PROCESS_UPDATE | action::PROCESS_CREATE | action::PROCESS_DESTROY
+        )),
+        "converged cadvisor must not be recreated or updated again: {repeat_runs:?}"
+    );
+
+    // Explicit docker-mode enable also reconciles a running legacy cAdvisor in-place and is idempotent.
+    let put_docker = || {
+        app.request(Method::PUT, EXPORTERS)
+            .json(json!({"mode": "docker"}))
+    };
+    let switched = put_docker().await;
+    switched.assert_status(202);
+    settled(&app, &switched.json()["data"], "metrics.exporter_enable").await;
+    db::processes::set_spec(cadvisor.id, &legacy_spec, Utc::now())
+        .await
+        .unwrap();
+
+    let before_docker_reconcile = agent.runs().len();
+    let docker_reconciled = put_docker().await;
+    docker_reconciled.assert_status(202);
+    settled(
+        &app,
+        &docker_reconciled.json()["data"],
+        "metrics.exporter_enable",
+    )
+    .await;
+    let docker_runs = &agent.runs()[before_docker_reconcile..];
+    let docker_updates: Vec<_> = docker_runs
+        .iter()
+        .filter(|run| run.kind == action::PROCESS_UPDATE)
+        .collect();
+    assert_eq!(docker_updates.len(), 1);
+    assert_eq!(docker_updates[0].node, EXPORTER);
+    assert_eq!(docker_updates[0].params["process_id"], json!(cadvisor.id));
+    assert_eq!(
+        docker_updates[0].params["startup"]["healthcheck_command"],
+        expected_healthcheck
+    );
+    assert!(!docker_runs.iter().any(|run| matches!(
+        run.kind.as_str(),
+        action::PROCESS_CREATE | action::PROCESS_DESTROY
+    )));
+    assert_eq!(
+        db::processes::get_process(cadvisor.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .spec["startup"]["healthcheck_command"],
+        expected_healthcheck
+    );
+
+    let after_docker_reconcile = agent.runs().len();
+    let docker_repeat = put_docker().await;
+    docker_repeat.assert_status(202);
+    settled(
+        &app,
+        &docker_repeat.json()["data"],
+        "metrics.exporter_enable",
+    )
+    .await;
+    let docker_repeat_runs = &agent.runs()[after_docker_reconcile..];
+    assert!(
+        !docker_repeat_runs.iter().any(|run| matches!(
+            run.kind.as_str(),
+            action::PROCESS_UPDATE | action::PROCESS_CREATE | action::PROCESS_DESTROY
+        )),
+        "converged docker-mode cadvisor must not be recreated or updated again: {docker_repeat_runs:?}"
+    );
+
+    // Automatic repair via node_converged recreates a failed cAdvisor with the private /healthz probe.
+    let back_to_host = put().await;
+    back_to_host.assert_status(202);
+    settled(
+        &app,
+        &back_to_host.json()["data"],
+        "metrics.exporter_enable",
+    )
+    .await;
+    db::processes::set_state(cadvisor.id, "failed", None, None, Utc::now())
+        .await
+        .unwrap();
+    let before_repair = agent.runs().len();
+    orbit_gateway_core::extensions::node_converged(EXPORTER).await;
+    let repair_runs = &agent.runs()[before_repair..];
+    assert!(
+        repair_runs
+            .iter()
+            .any(|run| run.kind == action::PROCESS_DESTROY
+                && run.params["process_id"] == json!(cadvisor.id))
+    );
+    assert!(
+        repair_runs
+            .iter()
+            .any(|run| run.kind == action::PROCESS_CREATE
+                && run.params["startup"]["healthcheck_command"] == expected_healthcheck)
+    );
+    let repaired = db::processes::list_processes(&owner, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name.starts_with("metrics-cadvisor-"))
+        .expect("repaired cadvisor process");
+    assert_ne!(repaired.id, cadvisor.id);
+    assert_eq!(repaired.status, "active");
+    assert_eq!(
+        repaired.spec["startup"]["healthcheck_command"],
+        expected_healthcheck
+    );
     server.abort();
 }

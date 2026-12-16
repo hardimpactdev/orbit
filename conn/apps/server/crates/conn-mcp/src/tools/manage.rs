@@ -362,6 +362,10 @@ pub(super) async fn configure(cx: &Cx<'_>, args: &Args) -> ToolResult {
     cx.writes_threads(&[str_arg(args, "threadId")]).await?;
     let selection = threads::normalize_selection(selection.clone());
     let (id, projection) = read_thread(cx, args).await?;
+    if before_first_prompt(&projection) {
+        check_idle_effort(threads::check_codex_effort(cx, &selection))?;
+        check_idle_effort(threads::check_claude_ranked_effort(cx, &selection))?;
+    }
     let kind = if projection["thread"]["providerInstanceId"] == selection["instanceId"] {
         "thread.model-selection.set"
     } else {
@@ -374,6 +378,33 @@ pub(super) async fn configure(cx: &Cx<'_>, args: &Args) -> ToolResult {
         }))
         .await?;
     Ok(json!({ "sequence": sequence }))
+}
+
+/// Whether a thread has done no work yet: it is not a delegated child, and has no messages,
+/// no runs and no provider session. Without a session the engine applies a selection change
+/// at the next turn without asking the provider (`Engine::plan_selection`), so this is the
+/// only check an idle thread's new effort meets before its first prompt.
+fn before_first_prompt(projection: &Value) -> bool {
+    let empty = |key: &str| projection[key].as_array().is_none_or(Vec::is_empty);
+    !projection["thread"]["delegatedFrom"].is_object()
+        && empty("messages")
+        && empty("runs")
+        && empty("providerSessions")
+}
+
+/// A launch effort check's refusal for a caller's new selection on an idle thread, Codex or
+/// Claude (a ranked effort only). The selection's instance is checked, so a switch to another
+/// instance is too. A refusal comes before dispatch, so the saved selection stays as it was.
+fn check_idle_effort(checked: Result<(), ToolError>) -> Result<(), ToolError> {
+    checked.map_err(|error| match error {
+        ToolError::Failure { code, message } => fail(
+            code,
+            format!(
+                "{message} The thread keeps its saved selection, unchanged; call conn_thread_configure again with a listed effort."
+            ),
+        ),
+        other => other,
+    })
 }
 
 /// `conn_thread_transfer` (`toolkits/thread/handlers.ts`): `status` reads the thread's context

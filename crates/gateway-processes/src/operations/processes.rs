@@ -248,7 +248,7 @@ pub fn docker_update_params(previous: &Process, candidate: &Process) -> Value {
 /// Whether changing `previous` to `candidate` alters any field the node agent applies to the unit
 /// or container. Gateway-only fields (`restart_on_deploy`, `health_check`, `tool`, and similar)
 /// need no node contact when the Process is already `active`.
-fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
+pub(crate) fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
     if previous.runtime == "docker" {
         let normalize = |spec: &Map<String, Value>| {
             let mut m = crate::api::processes::docker::agent_spec(spec);

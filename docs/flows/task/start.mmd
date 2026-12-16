@@ -19,18 +19,15 @@ sequenceDiagram
   participant GH as GitHub<br/>task pull request
   C->>G: task:start<br/>POST /api/v1/tasks/{task}/start
   %%> Request:
-  %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "allowed_models": [...], "max_requests": n, "destination": { "node": "<Linux node>" } }`
-  %%> - `destination` is the optional typed Linux destination of an interactive web task's copy; omitted, the copy goes to the node of the Project's `default` (local placement)
+  %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "allowed_models": [...], "max_requests": n }`
   %%> - MCP: `tools/call` `task-start` with `{ "task": <id>, ... }`
   Note over G: Authenticate and check the task<br/>switch · top-level · startable · task lock
   %%> Checks:
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid body (`422 validation_failed`)
-  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, is `running`/`reviewing` with its Instance, or is `waiting_for_review` flagged `needs_attention` `publish_failed` (`409 tasks.not_ready`)
-  %%> - no other start, cancel, complete, publication or merge step holds the task (`409 extension.busy`)
+  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, is `running`/`reviewing` with its Instance, or is `waiting_for_review` flagged `needs_attention` `publish_failed` (`409 tasks.not_ready`); a `running` or `reviewing` task in a correction round from `task:request-changes` resumes that round with the same feedback and prior candidate, never with a release
+  %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
   %%> - a task whose Project or own configuration names a macOS runner node: the node exists (`422 validation.failed`), is a macOS node (`422 validation.failed`, `details.node`), and is online (`503 node.unavailable`); the runner holds a `vm_template` (`422 validation.failed`) and the Project holds a `default_branch` (`422 validation.failed`, `project`), the base the VM's checkout branches from
   %%> - an interactive task (`mode: interactive`) with a macOS runner (its own or its Project's) always starts on it and never falls back to a Linux Instance; without one, it starts on Linux only when its Project is web-serving (any type but `laravel-package` and `node-package`), else `422 tasks.macos_runner_required`
-  %%> - `destination` is refused for an automated task, a task with a macOS runner, or a malformed object (`422 validation.failed`, `details.field` `destination`); it names a node, never a path, address or Cluster
-  %%> - once a start recorded a destination on the task's reservation, a start that names another node is refused (`409 tasks.destination_conflict`, `details.node` names the recorded one): a retry never switches nodes; omitting it reuses the recorded one
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else admitted
@@ -49,11 +46,10 @@ sequenceDiagram
         G--xC: Operation failed<br/>tasks.publish_failed
       end
     else todo, or running or reviewing with its Instance
-      G->>D: Reserve the task's Instance name and record the request<br/>task_instances · start_requested_at · placement
+      G->>D: Reserve the task's Instance name and record the request<br/>task_instances · start_requested_at
       %%> What it does:
       %%> - reserves one `task-{id}-{uuid}` name on the first start; every later start, resumed start and retry reuses it, so the task and all its subtasks share one copy
       %%> - records that a start was requested before it asks for the copy, so a signal that comes between the refusal and the recorded wait still finds the task
-      %%> - an interactive Linux start also records its placement on the reservation in the same transaction: the destination node (the default's own node when none was named) and the source default's Instance ID; every later start, resumed start and retry uses this record, never the request or the Project's current state
       alt macOS runner
         G->>D: Admit against the host's VM slots<br/>max_concurrent_vms · held slots · FIFO queue
         %%> What it does:
@@ -129,25 +125,20 @@ sequenceDiagram
           end
         end
       else Linux runner (default)
-        opt interactive web task
-          G->>D: Read the recorded placement<br/>destination node · source default
-          %%> What it does:
-          %%> - when the Project's `default` is no longer the recorded source Instance (a promotion or rollback made another Instance the default), the start fails `409 tasks.destination_stale` before any copy is asked for; it is not retried and never moves to the new default or another node: cancel the task and start a new one
-          %%> - core rechecks the same source when it creates the copy (`instance.default_changed`), which the start reports as `tasks.destination_stale` too, so a promotion between this read and the copy never clones the new default
-          %%> - the preview domain is `{reserved name}.{private suffix}` (such as `task-42-<uuid>.orbit`): the stable reserved name under the Gateway's configured private suffix, so it is the same on every retry and no other task can derive it
-        end
-        G->>I: Clone the Project's default<br/>restricted copy · reserved name · interactive web: destination node · private preview domain
+        G->>I: Clone the Project's default<br/>restricted copy · dynamic Linux placement · reserved name · interactive web: private preview domain
         %%> What it does:
-        %%> - an automated task, or an interactive one without a recorded destination node other than the default's, clones on the default's node as before
-        %%> - an interactive web task sends core's `instance.create` its recorded destination node and the private preview `domain`; core alone validates placement (see `instance/create`): the default's own node, or a node holding a current enabled verified ready replica of the recorded default in the default's Cluster (generation, version, readiness and Cluster rechecked); it never falls back to another node
-        %%> - core reserves the preview as the copy's own `pending` private `app` Route in the same transaction as the Instance, bound to it, and publishes it in the create's `route` phase; a domain another Route holds is refused `409 route.domain_conflict` and no other name is tried
-        alt default is refreshing, failed or catching up, or the destination's replica is refreshing
+        %%> - an interactive Linux task's copy is placed exactly like any other Linux task copy: it counts against `task_slots`, needs the `task_instances` opt-in, and waits in the same FIFO queue; the start names no node
+        %%> - an interactive web task also sends the private preview `domain` `{reserved name}.{private suffix}` (such as `task-42-<uuid>.orbit`): the stable reserved name under the Gateway's configured private suffix, so it is the same on every retry and no other task can derive it; core reserves it as the copy's own `pending` private `app` Route on the node it placed the copy on, in the same transaction as the Instance, and publishes it in the create's `route` phase; a domain another Route holds is refused `409 route.domain_conflict` and no other name is tried
+        %%> - a start first requested with no Instance under its reserved name runs atomic dynamic Linux placement inside core's write transaction across `{ default.node } U { enabled same-cluster replicas }`, counting all awake `creating`, `active`, and `destroying` non-default, non-staged-default, non-previous-default development copies against each opted-in node's `task_slots` and picking the lowest-utilization ready node (see `instance/create`); when other Linux task starts are already waiting in the FIFO queue, a fresh requested start enqueues behind them and wakes the drain worker immediately so it never jumps ahead of older waiters while still admitting without cross-project head-of-line blocking
+        %%> - a start that a restart interrupted after core created the copy (on the default node or a replica node) but before the task recorded `instance_id` sends the same request again; core finds the restricted copy under the reserved name and places it from its record, never moving it across nodes even after `instance:promote`, settings changes, or filled slots (a `failed` pinned copy still enforces its pinned node's readiness and `task_slots` ceiling, waiting `429 instance.task_capacity_reached` while keeping its pin; see `instance/create`)
+        %%> - that retry keeps the copy's Instance ID, Project, branch, source, node, `root`, `agent_home_files` and succeeded `instance.create`: core replays that Operation, sends no second create order, and the task binds it once and starts one implementer
+        %%> - a waiting start with no created copy resumes as before, and a task already bound to its Instance keeps it; the Tasks Start request is unchanged
+        alt default is refreshing, failed or catching up
           I--xG: 409 instance.default_seed_in_flight
           G->>D: Record the wait<br/>waiting code · message · since · start policy
           %%> What it does:
           %%> - stores the refusal and the requested `allowed_models`/`max_requests` on the reservation; `task:show` and `task:list` show it as `start_waiting`, and a `task.updated` live event goes out
           %%> - the task stays `todo`; `task:update` refuses `409 tasks.provisioning` while the reservation exists
-          %%> - `details.reason` `replica_refreshing` means the recorded destination's replica is enabled and its refresh (`instance.replica`) runs; the start keeps its destination node and waits for that refresh to end
           G-->>C: Operation succeeded<br/>result.waiting · code · message
           %%> Result:
           %%> - `tasks.provision` ends and the task lock goes: nothing the task holds blocks the default's deploy, and the copy is never taken from a stale seed
@@ -155,33 +146,48 @@ sequenceDiagram
           opt copy admission may have reopened
             I-)G: Copy admission may have reopened<br/>Project · after the change commits
             %%> What it does:
-            %%> - core sends this typed signal after the change commits, and only for a Project's `default`: its `instance.create` or `instance.deploy` ended (succeeded or failed); an `instance.replica` refresh of it ended (succeeded or failed); the public result of its automatic deployment's tick changed (for example `deploying` to `up_to_date` or `gate_pending`); or its automatic deployment was turned on or off or its merge check changed; or `instance:promote` made another Instance the default (a promotion or a rollback)
+            %%> - core sends this typed signal after the change commits, and only for a Project's `default`: its `instance.create` or `instance.deploy` ended (succeeded or failed); the public result of its automatic deployment's tick changed (for example `deploying` to `up_to_date` or `gate_pending`); or its automatic deployment was turned on or off or its merge check changed; or `instance:promote` made another Instance the default (a promotion or a rollback)
             %%> - the signal only says admission may have changed; the clone admission decides, so a failed refresh or a seed behind the branch keeps the task waiting
             %%> - at Gateway start the extension resumes every requested start once, so a wait that outlived a restart, or a start a restart interrupted, still resumes
             G->>D: Waits for the task lock<br/>still todo · start still requested
             %%> What it does:
             %%> - one resume runs per task; a signal that comes while it runs makes it read the task again once the current attempt ends
             %%> - a task cancelled meanwhile has no reservation any more, and a start that went through or failed for good has no request; both are skipped
-            G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy and placement
+            G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
             %%> What it does:
-            %%> - a refusal of `instance.default_seed_in_flight` records the wait again; any other refusal or failure clears the request, flags `needs_attention` with reason `start_failed` and is not retried
+            %%> - a refusal of `instance.default_seed_in_flight` or `instance.task_capacity_reached` records the wait again; any other refusal or failure clears the request, flags `needs_attention` with reason `start_failed` and is not retried
             %%> - the resumed `tasks.provision` records the same result as a requested start: `waiting` when it parks again, `task_id` and `instance_id` once the copy is ready
             %%> - when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`, not `start_failed`
+          end
+        else every opted-in Linux node is full, offline or waiting on a ready replica
+          I--xG: 429 instance.task_capacity_reached
+          G->>D: Queue the start in Linux FIFO order<br/>waiting code · message · since · start policy · queued_at
+          %%> What it does:
+          %%> - stores `waiting_code: instance.task_capacity_reached` with `host = NULL` and preserves the original `queued_at` (`COALESCE(queued_at, now)`) across requeues, retries and restarts; `task:show` and `task:list` expose `start_waiting` with 1-based FIFO `position`, and a `task.updated` live event goes out
+          %%> - the task stays `todo`; `task:cancel` removes the waiting entry cleanly
+          G-->>C: Operation succeeded<br/>result.waiting · instance.task_capacity_reached
+          opt Linux task capacity or readiness changed
+            I-)G: Linux task capacity changed<br/>post-commit · event-driven Notify · zero timers
+            %%> What it does:
+            %%> - fired strictly post-commit when an Instance is destroyed (`idb::delete`), sleeps (`awake` to `asleep` via explicit, auto, or agent-reported sleep), transitions from a counted state (`creating`, `active`, or `destroying`) to an uncounted state such as `failed` (failed or interrupted create or destroy), or transfers to another node (`instance:transfer`); when a replica verification publishes; when a Linux `app-dev` node comes online; when `task_instances` or `task_slots` changes; when default admission reopens; or on Gateway startup (`reconcile_runtime`)
+            G->>D: Drain waiting Linux starts in FIFO order<br/>queued_at ASC · task_id ASC · no head-of-line blocking
+            %%> What it does:
+            %%> - one `tokio::sync::Notify` worker drains queued Linux starts sequentially across admission so FIFO order holds without waiting on container builds; a task whose Project still hits `instance.task_capacity_reached` or `instance.default_seed_in_flight` keeps its `queued_at` and lets later tasks for other Projects admit in the same pass
+            G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
           end
         else clone admitted
           I-->>G: Instance ID · instance.create Operation
           G->>I: Wait for the copy<br/>instance.create · 2 h
           alt copy fails
             I--xG: Operation failed
-            G->>D: Clear the request and any wait<br/>reservation and placement kept for a retried start or cancel
+            G->>D: Clear the request and any wait<br/>reservation kept for a retried start or cancel
             %%> What it does:
-            %%> - a replica that expired between admission and the create (`instance.replica_invalid`, `instance.replica_conflict`) or a preview Route the node refused fails the create; core's rollback withdraws the copy's `pending` Route with the copy, so no preview outlives a failed create
-            %%> - a retried start creates the same reserved name on the same recorded node, or refuses; it never makes a second copy
+            %%> - a preview Route the node refused fails the create too; core's rollback withdraws the copy's `pending` Route with the copy, so no preview outlives a failed create
             G--xC: Operation failed<br/>tasks.instance_operation_failed
           else copy succeeds
-            G->>D: Apply the task model guard and mark running<br/>instance_id · running · started_at · wait cleared · interactive web: preview url
+            G->>D: Apply the task model guard and mark running<br/>instance_id · running · started_at · wait cleared
             %%> What it does:
-            %%> - an interactive web task records `interactive.preview` (`url` `https://{reserved name}.{private suffix}`, `node`) only now, when the create succeeded and its Route is `active`; the copy is restricted, so the task gets no GitHub credentials
+            %%> - an interactive web task shows `interactive.preview` (`url` `https://{reserved name}.{private suffix}`, `node` the copy runs on) only once the create succeeded and its Route is `active`; the copy is restricted, so the task gets no GitHub credentials
             G->>G: Start the implementer agent<br/>Conn Server turn
             G-->>C: Operation succeeded<br/>result.instance_id · interactive web: result.preview_url
           end
@@ -190,10 +196,9 @@ sequenceDiagram
           G->>D: Clear the request and any wait
           G--xC: Operation failed<br/>refusal code and message
           %%> Errors:
-          %%> - core clone refusals such as `instance.default_missing`, `instance.default_elsewhere` or `instance.host_unavailable` fail `tasks.provision` and are not retried
-          %%> - for a recorded destination, `instance.default_elsewhere` names why the node holds no usable replica in `details.reason`: `missing`, `disabled`, `cluster` (the node left the default's Cluster), `stale` (behind the default's seed with no refresh running, or its last refresh failed), `invalid` or `offline`; none of these waits, unlike a refresh in progress
-          %%> - `409 route.domain_conflict` (another Route holds the preview domain) fails the start: no copy and no Route were made, and no other domain is tried
-          %%> - the reservation and recorded placement stay, so a retried start asks for the same node, and `task:cancel` cleans up only what this task owns
+          %%> - core clone refusals such as `instance.no_eligible_task_node` (zero opted-in Linux candidate nodes), `instance.default_missing`, `instance.default_elsewhere` or `instance.host_unavailable` fail `tasks.provision` at once and are not queued or retried
+          %%> - `409 route.domain_conflict` (another Route holds an interactive web task's preview domain) fails the start: no copy and no Route were made, and no other domain is tried
+          %%> - an Instance under the reserved name that is not this task's restricted copy, or whose recorded placement differs, is refused `409 instance.placement_conflict` (`instance.removal_conflict` while it is destroyed); the start never falls back to the new default
         end
       end
     end

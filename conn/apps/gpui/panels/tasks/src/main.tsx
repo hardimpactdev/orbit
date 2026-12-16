@@ -5,9 +5,20 @@ import "./index.css";
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
-  createRoot(rootEl).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
+  // Dev-only fixture with every status indicator (`?fixture=status`); production builds drop it.
+  if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("fixture") === "status") {
+    void import("./dev/StatusFixture").then(({ StatusFixture }) => {
+      createRoot(rootEl).render(
+        <StrictMode>
+          <StatusFixture />
+        </StrictMode>,
+      );
+    });
+  } else {
+    createRoot(rootEl).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+  }
 }

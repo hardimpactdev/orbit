@@ -1,0 +1,555 @@
+# Bounded opt-in GitHub Actions Scale Set single-job proof (public organization and pinned
+# private repository scopes; `POST /api/v1/ci/scaleset/proof`, Operation `ci.scaleset_proof`).
+command: ci:scaleset:proof
+chart: ci/scaleset-proof
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refuses-unapproved-targets-and-invalid-fields
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/ci/scaleset/proof refuses unapproved organization, installation ID, repository, or repository ID with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/proof rejects unknown/secret input fields with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/proof returns 404 not_found for an unknown node"
+      - "POST /api/v1/ci/scaleset/proof returns 409 github.app_missing when no GitHub App is configured"
+    summary: Validate Scale Set proof target pinning, secret-free input rejection, unknown node 404, and missing GitHub App 409 without external GitHub calls.
+    act:
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: app-dev
+            scale_set_name: orbit-ci-proof-badorg
+            organization: other-org
+            installation_id: 164772419
+            repository: hardimpactdev/orbit
+            repository_id: 1486801149
+            workflow_path: .github/workflows/ci-scaleset-proof.yml
+            git_ref: refs/heads/ci-scaleset-sabre
+            head_sha: "9f633bb01234567890abcdef1234567890abcdef"
+            run_id: 1001
+            run_attempt: 1
+            job_name: synthetic-proof-job
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: app-dev
+            scale_set_name: orbit-ci-proof-secret
+            workflow_path: .github/workflows/ci-scaleset-proof.yml
+            git_ref: refs/heads/ci-scaleset-sabre
+            head_sha: "9f633bb01234567890abcdef1234567890abcdef"
+            run_id: 1001
+            run_attempt: 1
+            job_name: synthetic-proof-job
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            jit_config: should-be-rejected
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: no-such-node
+            scale_set_name: orbit-ci-proof-missing
+            workflow_path: .github/workflows/ci-scaleset-proof.yml
+            git_ref: refs/heads/ci-scaleset-sabre
+            head_sha: "9f633bb01234567890abcdef1234567890abcdef"
+            run_id: 1001
+            run_attempt: 1
+            job_name: synthetic-proof-job
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 404
+            code: not_found
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: app-dev
+            scale_set_name: orbit-ci-proof-noapp
+            workflow_path: .github/workflows/ci-scaleset-proof.yml
+            git_ref: refs/heads/ci-scaleset-sabre
+            head_sha: "9f633bb01234567890abcdef1234567890abcdef"
+            run_id: 1001
+            run_attempt: 1
+            job_name: synthetic-proof-job
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 409
+            code: github.app_missing
+            request: none
+    expect: []
+
+  - id: refuses-private-scope-wrong-pins-and-omissions
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/ci/scaleset/proof restricts private repository scope to node sabre and rejects non-sabre nodes with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/proof refuses omitted organization, installation_id, repository_id, or job_id in private repository scope with 422 validation.failed (no silent defaults)"
+      - "POST /api/v1/ci/scaleset/proof refuses private pin drift on repository, repository_id, scale_set_name, workflow_path, git_ref, head_sha, job_name, run_attempt, or non-positive job_id with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/proof rejects unknown/secret input fields on private repository requests with 422 validation.failed"
+    summary: Validate fail-closed private repository pin checks, explicit field requirements, and secret-free input rejection with zero Operations or external GitHub calls.
+    act:
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: app-dev
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1486801149
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/other-private-repo
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-wrong
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/other.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/other
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: other-job
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 2
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 0
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: sabre
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 1
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            jit_config: should-be-rejected
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: refuses-private-scope-without-gateway-grant
+    batch: no-grant
+    exclusive: true
+    covers:
+      - "POST /api/v1/ci/scaleset/proof from a peer without Gateway authority returns 403 node_access.required with no Operation"
+    summary: An ungranted WireGuard peer (app-prod in no-grant) cannot admit a private Scale Set proof request and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          as: app-prod
+          body:
+            node: app-dev
+            scale_set_name: orbit-ci-sabre-6ca419be
+            organization: hardimpactdev
+            installation_id: 164772419
+            repository: hardimpactdev/orbit-ci-sabre-proof-20261215
+            repository_id: 1498393018
+            workflow_path: .github/workflows/orbit-sabre-proof.yml
+            git_ref: refs/heads/main
+            head_sha: "7f53dbc7aafed29125647916abdd3726c6df9efc"
+            run_id: 900001
+            run_attempt: 2
+            job_name: sabre-proof-6ca419be
+            job_id: 800001
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: refuses-private-scope-mismatched-github-app-synthetic
+    batch: enrolled-nodes
+    exclusive: true
+    pending: >-
+      Synthetic fixture proof requires an isolated Gateway with an enrolled online Linux app-dev node named sabre,
+      a configured synthetic GitHub App whose app_id differs from pinned 5011494, and loopback ORBIT_GITHUB_API_URL
+      (never production or api.github.com); the default 3-guest fan-out clone enrolls app-dev/app-prod with no GitHub App.
+      Offline synthetic coverage runs in crates/gateway/src/api/scaleset_tests.rs.
+    covers:
+      - "POST /api/v1/ci/scaleset/proof returns 409 scaleset.not_authorized when the configured GitHub App ID does not match pinned App 5011494 for private repository scope"
+    summary: Verify private repository scope refuses admission with 409 scaleset.not_authorized on GitHub App ID mismatch without starting an Operation or contacting GitHub.
+    act: []
+    expect: []
+
+  - id: private-scope-synthetic-end-to-end-and-verified-teardown
+    batch: enrolled-nodes
+    exclusive: true
+    pending: >-
+      Positive synthetic proof requires an isolated loopback synthetic GitHub and Actions Service server
+      (ORBIT_GITHUB_API_URL, never api.github.com or production), an enrolled synthetic sabre Linux app-dev node
+      with verified runner image and seal key, and synthetic GitHub App 5011494 credentials; never dispatch a live
+      CI request in automatic Swamp runs. Offline synthetic end-to-end coverage runs in
+      crates/gateway/src/api/scaleset_tests.rs.
+    covers:
+      - "Private repository scope verifies GET /repos/{owner}/{repo}/installation, mints independent repository_ids-scoped administration: write and actions: read tokens, checks live private visibility, and exchanges repo registration-token via RemoteAuth with repo web URL"
+      - "Private repository scope enforces full-batch queue correlation (both positive runnerRequestId and direct JobAssigned with explicit runnerRequestId 0 plus valid non-nil jobId UUID, rejecting negative IDs, missing fields, zero JobAvailable, unrelated zeros, and switched identities), exact REST workflow/repository/actor/event/single-job/sole-label checks, pre-dispatch live visibility re-check, zero acquirejobs calls on direct assignment, nullable runner_request_id persistence, and sealed ci.scaleset_run dispatch"
+      - "Private repository scope requires full-batch JobStarted/JobCompleted identity consistency and JobCompleted succeeded plus GitHub REST job completion (completed/success), and verifies owned session, owned ephemeral runner absence, and owned Scale Set absence on teardown"
+    summary: Prove the positive pinned private repository single-job flow end to end against an isolated synthetic GitHub/Actions fixture with verified container and Hub teardown.
+    act: []
+    expect: []
+
+  - id: private-scope-quarantine-and-restart-recovery-synthetic
+    batch: enrolled-nodes
+    exclusive: true
+    pending: >-
+      Synthetic quarantine and Hub restart recovery proof requires an isolated loopback synthetic GitHub and Actions
+      Service fixture (ORBIT_GITHUB_API_URL, never production), an enrolled synthetic sabre node, and controlled
+      Gateway restart injection; never run against production. Offline synthetic coverage runs in
+      crates/gateway/src/api/scaleset_tests.rs.
+    covers:
+      - "Private repository scope quarantines single-proof admission across restarts (409 ci.scaleset_quarantined, no blanket override) on unverified Hub or Technician cleanup"
+      - "Hub restart recovery validates durable private target pins and live private visibility, authenticates with repo-only admin tokens, verifies owned runner and Scale Set absence without replay or JIT re-minting, and returns scaleset.interrupted_recovered only when both sides verify clean"
+    summary: Prove fail-closed private-scope teardown quarantine and Gateway restart recovery without replay against an isolated synthetic fixture.
+    act: []
+    expect: []

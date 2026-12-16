@@ -48,8 +48,10 @@ serde_json.workspace = true
 sha2.workspace = true
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 tempfile.workspace = true
 data-encoding = "2"
+ed25519-dalek = { version = "2", default-features = false }
 hmac.workspace = true
 nkeys.workspace = true
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
@@ -84,6 +86,9 @@ orbit-ext-probe-dependent = { path = "../ext-probe-dependent" }
 toml = "0.8"
 # Captures every log line in the .env value test.
 tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+orbit-incus = { path = "../incus", features = ["test-util"] }
 
 [build-dependencies]
 serde_json.workspace = true

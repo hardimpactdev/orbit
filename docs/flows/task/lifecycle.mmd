@@ -2,6 +2,7 @@ sequenceDiagram
   %% kind: tasks.lifecycle
   %% internal: `tasks.lifecycle` names the whole journey of one task across its commands and Gateway reactions; it is not an Operation, HTTP endpoint or MCP tool. Each step names the chart that owns its detail: `task/update`, `task/start`, `task/publish-and-merge`, `task/complete` and `task/cancel`
   %% not built yet: every approved task publishes its ready pull request at once (no `pr_mode`, no `review_before_pr`); today a task in the default `review_before_pr` mode reaches `waiting_for_review` without a pull request, and `task:complete` opens the pull request and destroys the Instance in the same Operation
+  %% not built yet: `task:request-changes` (see `task/request-changes`) acts only on today's `review_before_pr` hold, shown below as an optional step before publication; it leaves with `pr_mode` when every approval publishes at once
   %% not built yet: completion on merge and cancellation on a pull request closed without merging; today the merged webhook only records `merged_at` (and only while Factory is on), a closed unmerged pull request is ignored, and the task stays `waiting_for_review` until someone calls `task:complete` or `task:cancel`
   %% not built yet: removing the unused `failed` status, so `completed` and `cancelled` are a task's only ends; today `failed` is still a stored status in the `Task` schema and the `status` filter of `task:list`, though no step moves a task to it
   %% not built yet: folding the `factory` extension into `tasks`, so the tasks extension owns every reaction to its own open pull request, with `auto_merge` and `maintenance` kept as separate per-Project settings (see `task/publish-and-merge`)
@@ -70,7 +71,7 @@ sequenceDiagram
   C->>G: task:start<br/>tasks.provision · see task/start
   G->>I: Create the task Instance<br/>restricted copy of the default · or macOS VM
   %%> What it does:
-  %%> - an interactive task without a macOS runner on a web-serving Project gets a restricted copy on the default's node or on a named Linux `destination` holding a ready replica, with a private HTTPS preview of the copy (see `task/start`)
+  %%> - an interactive task without a macOS runner on a web-serving Project gets a restricted copy that core places like any Linux task copy (`task_slots`, `task_instances`, FIFO queue), with a private HTTPS preview of the copy (see `task/start`)
   %%> - a start that must wait (the default is refreshing, or the macOS host has no free VM slot) keeps the task in `todo` with `start_waiting` and resumes on its own
   I-->>G: Instance active
   G->>D: Apply the model guard and mark running<br/>instance_id · started_at
@@ -98,7 +99,19 @@ sequenceDiagram
   end
   %%> What it does:
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start`
-  G->>D: Mark waiting_for_review<br/>approved commit
+  G->>D: Mark waiting_for_review<br/>approved commit · review_approval_id
+  opt today's review_before_pr hold only: request changes before publication
+    C->>G: task:request-changes<br/>tasks.request_changes · see task/request-changes
+    %%> What it does:
+    %%> - an authorized caller names the current `review_approval_id` from `task:show` and sends exact feedback; the Gateway revokes that approval at once and keeps the task, its copy, branch and history
+    G->>I: One parent correction round<br/>implementer · tasks.check · fresh independent reviewer
+    %%> What it does:
+    %%> - the round covers the whole combined candidate; completed subtasks stay completed and nothing publishes
+    G->>D: Hold the new approval<br/>waiting_for_review · new review_approval_id
+    %%> Result:
+    %%> - the new candidate waits for a separate explicit decision: `task:complete` (which publishes a held approval today), `task:cancel` or another `task:request-changes`
+    %%> - once every approval publishes at once, no approval is held, and this step and `task:request-changes` no longer exist
+  end
   G->>GH: Open the ready pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
   %%> What it does:
   %%> - publishes the reviewed commit through the Gateway's GitHub App and marks the pull request ready for review; the task Instance stays alive

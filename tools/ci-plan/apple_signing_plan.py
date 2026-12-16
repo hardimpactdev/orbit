@@ -1,0 +1,267 @@
+"""Plan affected Apple signing-input targets for trusted green main pushes in ci.yml.
+
+    python3 tools/ci-plan/apple_signing_plan.py <base>
+    python3 tools/ci-plan/apple_signing_plan.py --paths <path>...
+
+Wraps `release_selection.py` so `.github/workflows/ci.yml` builds, attests, and verifies
+unsigned Apple signing inputs ONLY for products affected by a push to protected `main` on
+`hardimpactdev/orbit`, without adding local imports to `plan.py` (whose `PLANNER_MODULES`
+set is copied onto Orbit nodes by `crates/agent/src/executor/instance/fleet/runtime.rs`).
+
+Targets and signing posture:
+- `station-darwin-arm64`: production automatic signing enabled (Agent Station, Conn Server.app).
+- `technician-darwin-arm64`: production automatic signing enabled (Darwin Technician, orbit-agent),
+  reusing the exact `.tar.gz` built by `ci.yml`'s `release-agent-darwin` job (no rebuild).
+- `commander-darwin-arm64`: eligible-only production automatic signing enabled (Commander Desktop,
+  Conn GPUI.app). ONLY verified official unsigned builds (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
+  the approved matching signed CEF release tuple (`cef_pin_status == "pinned"`) execute
+  `Authorize pinned Commander signing input` and upload
+  `apple-signing-verified-commander-darwin-arm64-<run_id>-<run_attempt>`;
+  `unpinned-bootstrap` builds never authorize signing and never upload a verified artifact.
+- `commander-ios-arm64` (`apple_deliver_polar`): positive authorization marker in `Required checks`
+  only (iOS is signed privately on physical `nick` after guest tests; never signed on CI).
+- Pinned Chromium runtime (`apple_deliver_chromium`): positive authorization marker in
+  `Required checks` only when `conn/apps/gpui/scripts/chromium-pin.json` is added or its pinned
+  CEF values change (independent GitHub release asset `cef-<ver>-g<rev>` / `conn-cef-macos-arm64.zip`,
+  no per-app repacking or CI signing).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+import plan
+import release_selection as rs
+
+CANONICAL_REPOSITORY = "hardimpactdev/orbit"
+PROTECTED_REF = "refs/heads/main"
+CALLER_WORKFLOW = ".github/workflows/ci.yml"
+SIGNER_WORKFLOW = ".github/workflows/apple-signing-inputs.yml"
+CALLER_JOB_NAME = "Apple signing inputs"
+POLAR_OUTPUT_KEY = "apple_deliver_polar"
+POLAR_AUTHORIZE_JOB_NAME = "Required checks"
+POLAR_AUTHORIZE_STEP_NAME = "Authorize verified Polar build"
+
+CHROMIUM_PIN_PATH = "conn/apps/gpui/scripts/chromium-pin.json"
+CHROMIUM_PIN_KEYS = ("cef_version", "platform", "upstream_sha256", "upstream_bytes")
+CHROMIUM_PLATFORM = "macosarm64"
+CHROMIUM_OUTPUT_KEY = "apple_deliver_chromium"
+CHROMIUM_AUTHORIZE_JOB_NAME = "Required checks"
+CHROMIUM_AUTHORIZE_STEP_NAME = "Authorize pinned Chromium runtime"
+CHROMIUM_RELEASE_ASSET_NAME = "conn-cef-macos-arm64.zip"
+COMMANDER_AUTHORIZE_STEP_NAME = "Authorize pinned Commander signing input"
+COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME = "Record unpinned Commander bootstrap readiness"
+CEF_VERSION_RE = re.compile(
+    r"^(?P<ver>\d+\.\d+\.\d+)\+g(?P<rev>[0-9a-f]{7,})\+chromium-\d+\.\d+\.\d+\.\d+$"
+)
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Canonical Hub correlation contract for workflow-side Apple signing inputs.
+# Final verified artifacts are uploaded ONLY by their isolated, pinned, no-checkout verify jobs
+# AFTER `gh attestation verify` and archive/manifest invariants succeed.
+TARGETS = {
+    rs.STATION_DARWIN: {
+        "output_key": "apple_sign_station",
+        "signing_enabled": True,
+        "stage_artifact_prefix": "apple-signing-stage-station-darwin-arm64",
+        "verified_artifact_prefix": "apple-signing-verified-station-darwin-arm64",
+        "build_job": f"{CALLER_JOB_NAME} / Build Station unsigned (macos-arm64)",
+        "attest_job": f"{CALLER_JOB_NAME} / Attest Station unsigned provenance",
+        "verify_job": f"{CALLER_JOB_NAME} / Verify Station unsigned provenance",
+        "verify_steps": (
+            "Verify Station provenance and manifest",
+            "Upload verified Station signing input",
+            "Confirm verified Station artifact record",
+        ),
+    },
+    rs.TECHNICIAN_DARWIN: {
+        "output_key": "apple_sign_technician",
+        "signing_enabled": True,
+        "stage_artifact_prefix": "release-orbit-agent-darwin-arm64-attempt",
+        "verified_artifact_prefix": "apple-signing-verified-technician-darwin-arm64",
+        "build_job": "Build orbit-agent for macOS",
+        "attest_job": f"{CALLER_JOB_NAME} / Attest Darwin Technician provenance",
+        "verify_job": f"{CALLER_JOB_NAME} / Verify Darwin Technician provenance",
+        "verify_steps": (
+            "Verify Darwin Technician provenance and archive",
+            "Upload verified Darwin Technician signing input",
+            "Confirm verified Darwin Technician artifact record",
+        ),
+    },
+    rs.COMMANDER_MACOS: {
+        "output_key": "apple_sign_commander",
+        "signing_enabled": True,
+        "stage_artifact_prefix": "apple-signing-stage-commander-darwin-arm64",
+        "verified_artifact_prefix": "apple-signing-verified-commander-darwin-arm64",
+        "build_job": f"{CALLER_JOB_NAME} / Build Commander unsigned (macos-arm64)",
+        "attest_job": f"{CALLER_JOB_NAME} / Attest Commander unsigned provenance",
+        "verify_job": f"{CALLER_JOB_NAME} / Verify Commander unsigned provenance",
+        "verify_steps": (
+            "Verify Commander provenance and bundle",
+            COMMANDER_AUTHORIZE_STEP_NAME,
+            "Upload verified Commander signing input",
+            "Confirm verified Commander artifact record",
+        ),
+        "unpinned_bootstrap_step": COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
+    },
+}
+
+
+def verified_artifact_name(target: str, run_id: int | str, run_attempt: int | str) -> str:
+    prefix = TARGETS[target]["verified_artifact_prefix"]
+    return f"{prefix}-{run_id}-{run_attempt}"
+
+
+def chromium_release_tag(cef_version: str) -> str:
+    match = CEF_VERSION_RE.fullmatch(cef_version)
+    if not match:
+        raise ValueError(f"invalid CEF version {cef_version!r}")
+    return f"cef-{match.group('ver')}-g{match.group('rev')}"
+
+
+def parse_chromium_pin(text: str) -> dict[str, str | int]:
+    """Validate `conn/apps/gpui/scripts/chromium-pin.json` strictly: exact 4 keys, exact types."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: invalid JSON: {error}") from error
+    if not isinstance(data, dict) or set(data) != set(CHROMIUM_PIN_KEYS):
+        raise ValueError(
+            f"{CHROMIUM_PIN_PATH}: expected exact keys {list(CHROMIUM_PIN_KEYS)}, "
+            f"got {sorted(data) if isinstance(data, dict) else type(data).__name__}"
+        )
+    cef_version = data["cef_version"]
+    platform = data["platform"]
+    upstream_sha256 = data["upstream_sha256"]
+    upstream_bytes = data["upstream_bytes"]
+    if not isinstance(cef_version, str) or not CEF_VERSION_RE.fullmatch(cef_version):
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: invalid cef_version {cef_version!r}")
+    if platform != CHROMIUM_PLATFORM:
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: platform must be {CHROMIUM_PLATFORM!r}, got {platform!r}")
+    if not isinstance(upstream_sha256, str) or not SHA256_RE.fullmatch(upstream_sha256):
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: upstream_sha256 must be 64 lowercase hex chars")
+    if type(upstream_bytes) is not int or upstream_bytes <= 0:
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: upstream_bytes must be a positive integer")
+    return {
+        "cef_version": cef_version,
+        "platform": platform,
+        "upstream_sha256": upstream_sha256,
+        "upstream_bytes": upstream_bytes,
+    }
+
+
+def chromium_pin_changed(root: Path, paths: list[str], *, base: str | None = None) -> bool:
+    """True ONLY when `conn/apps/gpui/scripts/chromium-pin.json` is added or its pinned values change."""
+    if CHROMIUM_PIN_PATH not in paths:
+        return False
+    pin_file = root / CHROMIUM_PIN_PATH
+    if not pin_file.exists() or pin_file.is_symlink() or not pin_file.is_file():
+        return False
+    current = parse_chromium_pin(pin_file.read_text(encoding="utf-8"))
+    if base is None:
+        return True
+    old_text = rs.git_show(root, base, CHROMIUM_PIN_PATH)
+    if old_text is None:
+        return True
+    try:
+        previous = parse_chromium_pin(old_text)
+    except ValueError:
+        return True
+    return current != previous
+
+
+ZERO_SHA = re.compile(r"^0+$")
+
+
+def empty_outputs() -> dict[str, bool]:
+    return {
+        **{spec["output_key"]: False for spec in TARGETS.values()},
+        POLAR_OUTPUT_KEY: False,
+        CHROMIUM_OUTPUT_KEY: False,
+    }
+
+
+def is_eligible_main_push(*, event: str, ref: str, repository: str, base: str | None) -> bool:
+    """Only a non-empty push to refs/heads/main on hardimpactdev/orbit with a real base commit."""
+    if event != "push" or ref != PROTECTED_REF or repository != CANONICAL_REPOSITORY:
+        return False
+    return bool(base and not ZERO_SHA.fullmatch(base))
+
+
+def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> tuple[dict[str, bool], list[str]]:
+    """Map changed paths to the three Apple signing-input booleans using `release_selection.select`.
+
+    - `station-darwin-arm64` runs when `release_selection` selects it.
+    - `technician-darwin-arm64` runs when `release_selection` selects it AND `plan.py`'s
+      `current_releases` includes it (guaranteeing `release-agent-darwin` built the `.tar.gz`
+      in this same CI run with no duplicate build).
+    - `commander-darwin-arm64` runs when `release_selection` selects it; eligible for Hub
+      automatic signing ONLY when `verify-commander` confirms `cef_pin_status == "pinned"`
+      (matching signed CEF release tuple) and executes `Authorize pinned Commander signing input` +
+      verified upload (`unpinned-bootstrap` builds never upload a verified artifact and are never
+      eligible).
+    - `commander-ios-arm64` (`apple_deliver_polar`) is true when `release_selection` selects it
+      (authorizes the positive marker step in `Required checks`; no CI iOS signing or workflow).
+    - `apple_deliver_chromium` is true ONLY when `conn/apps/gpui/scripts/chromium-pin.json` is
+      added or its pinned CEF values change (authorizes the positive marker step in
+      `Required checks`; independent GitHub release asset, never packed per-app).
+
+    Uncertainties for unrelated or unmapped paths (such as `apps/macos/` or exporter-only edits)
+    are returned as diagnostics and never fabricate signing inputs or break `main` CI.
+    """
+    if not paths:
+        return empty_outputs(), []
+    chromium_changed = chromium_pin_changed(root, paths, base=base)
+    answer = rs.select(root, paths, base=base)
+    artifacts = set(answer["artifacts"])
+    current_releases = set(answer["current_releases"])
+    selected = {
+        "apple_sign_station": rs.STATION_DARWIN in artifacts,
+        "apple_sign_technician": (
+            rs.TECHNICIAN_DARWIN in artifacts and rs.TECHNICIAN_DARWIN in current_releases
+        ),
+        "apple_sign_commander": rs.COMMANDER_MACOS in artifacts,
+        POLAR_OUTPUT_KEY: rs.COMMANDER_IOS in artifacts,
+        CHROMIUM_OUTPUT_KEY: chromium_changed,
+    }
+    return selected, list(answer["uncertainties"])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("base", nargs="?", help="base commit SHA to diff against HEAD")
+    parser.add_argument("--paths", nargs="+", help="explicit changed paths (local testing)")
+    parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", "push"))
+    parser.add_argument("--ref", default=os.environ.get("GITHUB_REF", PROTECTED_REF))
+    parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", CANONICAL_REPOSITORY))
+    args = parser.parse_args(argv)
+
+    root = Path(plan.run("git", "rev-parse", "--show-toplevel").decode().strip()).resolve()
+    if args.paths is not None:
+        if not (args.event == "push" and args.ref == PROTECTED_REF and args.repository == CANONICAL_REPOSITORY):
+            outputs, uncertainties = empty_outputs(), []
+        else:
+            outputs, uncertainties = select_targets(root, list(args.paths), base=args.base)
+    else:
+        if not is_eligible_main_push(
+            event=args.event, ref=args.ref, repository=args.repository, base=args.base
+        ):
+            outputs, uncertainties = empty_outputs(), []
+        else:
+            changed = sorted(plan.changed_paths(root, args.base))
+            outputs, uncertainties = select_targets(root, changed, base=args.base)
+
+    for note in uncertainties:
+        print(f"apple-signing-plan note (non-blocking): {note}", file=sys.stderr)
+    for key, value in outputs.items():
+        print(f"{key}={json.dumps(value)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

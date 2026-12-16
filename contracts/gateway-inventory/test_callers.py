@@ -179,11 +179,11 @@ class Mutations(unittest.TestCase):
 
     def test_a_new_panel_capability_grant(self):
         self.add("conn/apps/gpui/panels/notes/conn-panel.json",
-                 '{"id": "notes", "capabilities": ["orbit.gateway"]}\n')
-        self.edit(MANIFEST, '"capabilities": ["orbit.gateway"]',
-                  '"capabilities": ["orbit.gateway"], "also": ["orbit.gateway"]')
+                 '{"id": "notes", "capabilities": ["api.send"]}\n')
+        self.edit(MANIFEST, '"capabilities": ["api.send"]',
+                  '"capabilities": ["api.send"], "also": ["api.send"]')
         found = problems(self.tmp)
-        self.assertIn("undocumented Gateway call: * orbit.gateway at "
+        self.assertIn("undocumented Gateway call: * api.send at "
                       "conn/apps/gpui/panels/notes/conn-panel.json:1", found)
         self.assertTrue(any(f.startswith(f"{MANIFEST} has 2 capability sites") for f in found), found)
 
@@ -350,7 +350,7 @@ class Regressions(Mutations):
         found = problems(self.tmp)
         self.assertIn("stale caller row: GET /api/v1/conn/panels (conn-orbit) not found in "
                       f"{PANELS} fn list_panels", found)
-        self.assertIn(f"undocumented Gateway call: GET /api/v1/conn/panels at {PANELS}:187", found)
+        self.assertIn(f"undocumented Gateway call: GET /api/v1/conn/panels at {PANELS}:197", found)
         self.assertIn("classification broken: OrbitProfileClient::list_panels "
                       f"({PANELS}) no longer holds; add a caller row", found)
 
@@ -359,7 +359,7 @@ class Regressions(Mutations):
                   "        let request = GatewayRequest::get(\"/panels\");\n"
                   "        let _again = GatewayRequest::get(\"/panels\");")
         self.assertEqual(problems(self.tmp), [
-            f"{PANELS} has 2 gateway-request sites GET /api/v1/conn/panels (lines 187, 188), "
+            f"{PANELS} has 2 gateway-request sites GET /api/v1/conn/panels (lines 197, 198), "
             "its row names 1: document the new one"])
 
     def test_a_swift_component_chain_and_a_late_http_method(self):
