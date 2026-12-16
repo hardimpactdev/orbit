@@ -31,7 +31,10 @@ pub use cdp::{
     CdpEventListener, CdpHandle, CdpReply, DialogChangeListener, FileChooserInfo, JsDialogInfo,
 };
 pub use frame::{DEFAULT_FRAME_RATE, MAX_FRAME_RATE, frame_rate_for_refresh_interval};
-pub use load_error::{LoadError, net_error_name};
+pub use load_error::{
+    LoadError, LoadOutcome, LoadReport, LoadSignal, LoadStamp, PageFailure, PageLoadState,
+    is_http_error, net_error_name,
+};
 pub use popup::NewTabRequest;
 pub use profile::{BrowserProfile, PANEL_PROFILE_PREFIX, ProfileStatus, panel_profile_dir};
 pub use trace::{LOG_PATH as TRACE_LOG_PATH, trace};
@@ -1102,6 +1105,17 @@ impl BrowserView {
     pub fn on_load_end(&self, callback: impl Fn(&str, i32) + Send + Sync + 'static) {
         #[cfg(target_os = "macos")]
         self.inner.on_load_end(callback);
+        #[cfg(not(target_os = "macos"))]
+        let _ = callback;
+    }
+
+    /// Registers a callback invoked when any frame's navigation fails, before or after it
+    /// commits, with Chromium's error and whether it was the main frame. Cancelled or replaced
+    /// navigations (`ERR_ABORTED`) are reported too; [`PageLoadState`] ignores them and
+    /// sub-frames. Runs on a CEF thread.
+    pub fn on_load_error(&self, callback: impl Fn(&LoadError, bool) + Send + Sync + 'static) {
+        #[cfg(target_os = "macos")]
+        self.inner.on_load_error(callback);
         #[cfg(not(target_os = "macos"))]
         let _ = callback;
     }

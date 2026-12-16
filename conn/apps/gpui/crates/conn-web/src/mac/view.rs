@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 type FrameCallback = Arc<dyn Fn() + Send + Sync>;
 type LoadEndCallback = Arc<dyn Fn(&str, i32) + Send + Sync>;
 type LoadStartCallback = Arc<dyn Fn(&str) + Send + Sync>;
+type LoadErrorCallback = Arc<dyn Fn(&LoadError, bool) + Send + Sync>;
 type DocumentStartCallback = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 type ConsoleMessageCallback = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// The page's address and its icon as PNG bytes.
@@ -127,6 +128,8 @@ struct Shared {
     on_frame: Mutex<Option<FrameCallback>>,
     on_load_end: Mutex<Option<LoadEndCallback>>,
     on_load_start: Mutex<Option<LoadStartCallback>>,
+    /// A navigation of any frame failed, before or after it committed: `(error, main_frame)`.
+    on_load_error: Mutex<Option<LoadErrorCallback>>,
     /// The main frame's address changed: a load, or a same-document `pushState` or hash change.
     on_address_change: Mutex<Option<LoadStartCallback>>,
     /// Makes the script that runs in each new main-frame document at once (`on_document_start`).
@@ -354,6 +357,7 @@ impl MacBrowserView {
             on_frame: Mutex::new(None),
             on_load_end: Mutex::new(None),
             on_load_start: Mutex::new(None),
+            on_load_error: Mutex::new(None),
             on_address_change: Mutex::new(None),
             on_document_start: Mutex::new(None),
             toolbar_response: Arc::new(Mutex::new(None)),
@@ -593,6 +597,15 @@ impl MacBrowserView {
 
     pub(crate) fn on_load_end(&self, callback: impl Fn(&str, i32) + Send + Sync + 'static) {
         if let Ok(mut slot) = self.shared.on_load_end.lock() {
+            *slot = Some(Arc::new(callback));
+        }
+    }
+
+    pub(crate) fn on_load_error(
+        &self,
+        callback: impl Fn(&LoadError, bool) + Send + Sync + 'static,
+    ) {
+        if let Ok(mut slot) = self.shared.on_load_error.lock() {
             *slot = Some(Arc::new(callback));
         }
     }
@@ -938,6 +951,9 @@ impl MacBrowserView {
             slot.take();
         }
         if let Ok(mut slot) = self.shared.on_load_end.lock() {
+            slot.take();
+        }
+        if let Ok(mut slot) = self.shared.on_load_error.lock() {
             slot.take();
         }
         if let Ok(mut slot) = self.shared.on_address_change.lock() {
@@ -2002,9 +2018,19 @@ wrap_load_handler! {
                 load_error::net_error_name(code),
                 self.shared.since_load()
             ));
+            let failure = LoadError { url, code, text };
+            let callback = self
+                .shared
+                .on_load_error
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(callback) = callback {
+                callback(&failure, main);
+            }
             if main && code != load_error::ERR_ABORTED {
                 if let Ok(mut error) = self.shared.load_error.lock() {
-                    *error = Some(LoadError { url, code, text });
+                    *error = Some(failure);
                 }
                 self.shared.notify_page_state();
             }
