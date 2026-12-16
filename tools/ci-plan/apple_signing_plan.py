@@ -12,8 +12,13 @@ Targets and signing posture:
 - `station-darwin-arm64`: production automatic signing enabled (Agent Station, Conn Server.app).
 - `technician-darwin-arm64`: production automatic signing enabled (Darwin Technician, orbit-agent),
   reusing the exact `.tar.gz` built by `ci.yml`'s `release-agent-darwin` job (no rebuild).
-- `commander-darwin-arm64`: packaged separately for signing-readiness only; automatic signing
-  remains gated on Chromium/CEF (`ApprovedBundle::ConnGpui.is_release_signing_enabled() == false`).
+- `commander-darwin-arm64`: verified eligible pinned signing input (Commander Desktop,
+  Conn GPUI.app); Hub signing activation remains gated (`signing_enabled: False`) pending real
+  same-team Mini-signed Mac end-to-end guest proof. ONLY verified official unsigned builds
+  (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying the approved matching signed CEF release tuple
+  (`cef_pin_status == "pinned"`) execute `Authorize pinned Commander signing input` and upload
+  `apple-signing-verified-commander-darwin-arm64-<run_id>-<run_attempt>`;
+  `unpinned-bootstrap` builds never authorize signing and never upload a verified artifact.
 - `commander-ios-arm64` (`apple_deliver_polar`): positive authorization marker in `Required checks`
   only (iOS is signed privately on physical `nick` after guest tests; never signed on CI).
 - Pinned Chromium runtime (`apple_deliver_chromium`): positive authorization marker in
@@ -50,6 +55,8 @@ CHROMIUM_OUTPUT_KEY = "apple_deliver_chromium"
 CHROMIUM_AUTHORIZE_JOB_NAME = "Required checks"
 CHROMIUM_AUTHORIZE_STEP_NAME = "Authorize pinned Chromium runtime"
 CHROMIUM_RELEASE_ASSET_NAME = "conn-cef-macos-arm64.zip"
+COMMANDER_AUTHORIZE_STEP_NAME = "Authorize pinned Commander signing input"
+COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME = "Record unpinned Commander bootstrap readiness"
 CEF_VERSION_RE = re.compile(
     r"^(?P<ver>\d+\.\d+\.\d+)\+g(?P<rev>[0-9a-f]{7,})\+chromium-\d+\.\d+\.\d+\.\d+$"
 )
@@ -97,9 +104,11 @@ TARGETS = {
         "verify_job": f"{CALLER_JOB_NAME} / Verify Commander unsigned provenance",
         "verify_steps": (
             "Verify Commander provenance and bundle",
+            COMMANDER_AUTHORIZE_STEP_NAME,
             "Upload verified Commander signing input",
             "Confirm verified Commander artifact record",
         ),
+        "unpinned_bootstrap_step": COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
     },
 }
 
@@ -192,7 +201,12 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
     - `technician-darwin-arm64` runs when `release_selection` selects it AND `plan.py`'s
       `current_releases` includes it (guaranteeing `release-agent-darwin` built the `.tar.gz`
       in this same CI run with no duplicate build).
-    - `commander-darwin-arm64` runs when `release_selection` selects it (signing-readiness only).
+    - `commander-darwin-arm64` runs when `release_selection` selects it; produces a verified
+      eligible pinned signing input ONLY when `verify-commander` confirms `cef_pin_status == "pinned"`
+      (matching signed CEF release tuple) and executes `Authorize pinned Commander signing input` +
+      verified upload (`unpinned-bootstrap` builds never upload a verified artifact and are never
+      eligible). Hub signing activation remains gated (`signing_enabled: False`) pending real
+      same-team Mac end-to-end guest proof.
     - `commander-ios-arm64` (`apple_deliver_polar`) is true when `release_selection` selects it
       (authorizes the positive marker step in `Required checks`; no CI iOS signing or workflow).
     - `apple_deliver_chromium` is true ONLY when `conn/apps/gpui/scripts/chromium-pin.json` is

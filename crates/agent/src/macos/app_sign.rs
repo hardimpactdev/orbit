@@ -377,25 +377,30 @@ impl ObjectChannel for JetStreamObjectChannel {
 
 /// Permission policy for the root-owned signing scratch hierarchy.
 ///
-/// Production always uses `ROOT_SCRATCH_PERMS`: root owns the workspace root and `in/` (`0o710`
-/// root:`gid`) and seals every input/baseline/output artifact `0o440` root:`gid` so `primary_user`
-/// has read/traverse only and can never `chmod` or replace approved bytes.
+/// Production always uses `ROOT_SCRATCH_PERMS`: root owns the workspace root and `in/` as
+/// `0o700 root:wheel` and seals every input/baseline/entitlements/output artifact as
+/// `0o400 root:wheel` (zero POSIX group or other bits, so other local macOS `staff` (`gid 20`)
+/// accounts can never traverse `root_dir`, traverse `in/`, or read staged inputs/evidence).
+/// On Darwin, an individual-UID extended ACL (`ACL_TYPE_EXTENDED`, resolved via
+/// `mbr_uid_to_uuid(signing_user.uid)`) grants ONLY `signing_user` traverse-only access on
+/// `root_dir` and `in/` and read-only access on sealed `in/*` files while keeping root ownership
+/// and immutability intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScratchPermissions {
-    /// Mode for the root-owned workspace root (`0o710` root:`gid`).
+    /// Mode for the root-owned workspace root (`0o700` `root:wheel` + signing-user traverse ACL).
     root_dir_mode: u32,
-    /// Mode for the root-owned immutable input/baseline directory (`0o710` root:`gid`).
+    /// Mode for the root-owned immutable input/baseline directory (`0o700` `root:wheel` + signing-user traverse ACL).
     in_dir_mode: u32,
-    /// Mode for immutable files in `in/` (`0o440` root:`gid`).
+    /// Mode for immutable files in `in/` (`0o400` `root:wheel` + signing-user read ACL).
     in_file_mode: u32,
     /// Mode for private directories owned by the signing user (`0o700` `uid`:`gid`).
     user_dir_mode: u32,
 }
 
 const ROOT_SCRATCH_PERMS: ScratchPermissions = ScratchPermissions {
-    root_dir_mode: 0o710,
-    in_dir_mode: 0o710,
-    in_file_mode: 0o440,
+    root_dir_mode: 0o700,
+    in_dir_mode: 0o700,
+    in_file_mode: 0o400,
     user_dir_mode: 0o700,
 };
 
@@ -406,6 +411,178 @@ const TEST_SIMULATED_SCRATCH_PERMS: ScratchPermissions = ScratchPermissions {
     in_file_mode: 0o400,
     user_dir_mode: 0o700,
 };
+
+/// Darwin `<sys/acl.h>` / XNU `bsd/sys/kauth.h` extended ACL constants (ABI-frozen since macOS 10.4).
+const DARWIN_ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+const DARWIN_ACL_EXTENDED_ALLOW: libc::c_int = 1;
+const DARWIN_ACL_READ_DATA: libc::c_int = 1 << 1; // 0x0002 (KAUTH_VNODE_READ_DATA)
+const DARWIN_ACL_SEARCH: libc::c_int = 1 << 3; // 0x0008 (KAUTH_VNODE_SEARCH)
+const DARWIN_ACL_READ_ATTRIBUTES: libc::c_int = 1 << 7; // 0x0080 (KAUTH_VNODE_READ_ATTRIBUTES)
+const DARWIN_ACL_READ_EXTATTRIBUTES: libc::c_int = 1 << 9; // 0x0200 (KAUTH_VNODE_READ_EXTATTRIBUTES)
+
+/// Least-privilege Darwin extended ACL grant applied exclusively to `signing_user.uid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScratchAclAccess {
+    /// Traverse + stat only on root-owned directories (`root_dir`, `in/`): grants `search` and
+    /// `readattr` (no directory listing, no file/dir creation, no delete, no `chmod`/ACL write).
+    DirTraverseOnly,
+    /// Read-only on root-owned immutable files (`in/*`): grants `read`, `readattr`, and
+    /// `readextattr` (no write, append, execute, delete, or `chmod`/ACL write).
+    FileReadOnly,
+}
+
+const fn darwin_acl_perms(access: ScratchAclAccess) -> &'static [libc::c_int] {
+    match access {
+        ScratchAclAccess::DirTraverseOnly => &[DARWIN_ACL_SEARCH, DARWIN_ACL_READ_ATTRIBUTES],
+        ScratchAclAccess::FileReadOnly => &[
+            DARWIN_ACL_READ_DATA,
+            DARWIN_ACL_READ_ATTRIBUTES,
+            DARWIN_ACL_READ_EXTATTRIBUTES,
+        ],
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod darwin_acl {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::fd::{AsRawFd as _, BorrowedFd};
+    use std::ptr::{self, NonNull};
+
+    use super::{
+        DARWIN_ACL_EXTENDED_ALLOW, DARWIN_ACL_TYPE_EXTENDED, ScratchAclAccess, darwin_acl_perms,
+    };
+
+    // Darwin `<sys/acl.h>` and `<membership.h>` symbols live in `libSystem.B.dylib`, linked by
+    // default into every macOS binary.
+    unsafe extern "C" {
+        fn mbr_uid_to_uuid(id: libc::uid_t, uu: *mut u8) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> *mut c_void;
+        fn acl_free(obj_p: *mut c_void) -> libc::c_int;
+        fn acl_create_entry(acl_p: *mut *mut c_void, entry_p: *mut *mut c_void) -> libc::c_int;
+        fn acl_set_tag_type(entry_d: *mut c_void, tag_type: libc::c_int) -> libc::c_int;
+        fn acl_set_qualifier(entry_d: *mut c_void, tag_qualifier_p: *const c_void) -> libc::c_int;
+        fn acl_get_permset(entry_d: *mut c_void, permset_p: *mut *mut c_void) -> libc::c_int;
+        fn acl_clear_perms(permset_d: *mut c_void) -> libc::c_int;
+        fn acl_add_perm(permset_d: *mut c_void, perm: libc::c_int) -> libc::c_int;
+        fn acl_set_permset(entry_d: *mut c_void, permset_d: *mut c_void) -> libc::c_int;
+        fn acl_set_fd_np(fd: libc::c_int, acl: *mut c_void, acl_type: libc::c_int) -> libc::c_int;
+    }
+
+    struct OwnedAcl(NonNull<c_void>);
+
+    impl Drop for OwnedAcl {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was allocated by `acl_init` / `acl_create_entry` and is freed once here.
+            unsafe {
+                let _ = acl_free(self.0.as_ptr());
+            }
+        }
+    }
+
+    pub(super) fn grant_user_fd_acl(
+        fd: BorrowedFd<'_>,
+        uid: u32,
+        access: ScratchAclAccess,
+    ) -> io::Result<()> {
+        let mut uuid = [0u8; 16];
+        // SAFETY: `uuid` is a writable 16-byte `uuid_t` buffer required by `mbr_uid_to_uuid`.
+        let rc = unsafe { mbr_uid_to_uuid(uid, uuid.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+
+        // SAFETY: `acl_init(1)` allocates a fresh Darwin ACL buffer for 1 entry.
+        let mut raw_acl = unsafe { acl_init(1) };
+        let Some(non_null) = NonNull::new(raw_acl) else {
+            return Err(io::Error::last_os_error());
+        };
+        let mut acl = OwnedAcl(non_null);
+
+        let mut entry: *mut c_void = ptr::null_mut();
+        // SAFETY: `raw_acl` is a valid `acl_t`; `acl_create_entry` updates `raw_acl` if reallocated.
+        let rc = unsafe { acl_create_entry(&raw mut raw_acl, &raw mut entry) };
+        if let Some(updated) = NonNull::new(raw_acl) {
+            acl.0 = updated;
+        }
+        if rc != 0 || entry.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: `entry` is a valid `acl_entry_t` inside `acl.0`.
+        if unsafe { acl_set_tag_type(entry, DARWIN_ACL_EXTENDED_ALLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `uuid` is a valid 16-byte `uuid_t` copied by `acl_set_qualifier`.
+        if unsafe { acl_set_qualifier(entry, uuid.as_ptr().cast()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut permset: *mut c_void = ptr::null_mut();
+        // SAFETY: `entry` is a valid `acl_entry_t`; `acl_get_permset` writes its permset handle.
+        if unsafe { acl_get_permset(entry, &raw mut permset) } != 0 || permset.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `permset` is a valid `acl_permset_t` owned by `entry`.
+        if unsafe { acl_clear_perms(permset) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for &perm in darwin_acl_perms(access) {
+            // SAFETY: `permset` is a valid `acl_permset_t` and `perm` is a Darwin `acl_perm_t`.
+            if unsafe { acl_add_perm(permset, perm) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // SAFETY: `entry` and `permset` are valid handles from `acl.0`.
+        if unsafe { acl_set_permset(entry, permset) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a valid open descriptor and `acl.0` is a complete Darwin extended ACL.
+        if unsafe { acl_set_fd_np(fd.as_raw_fd(), acl.0.as_ptr(), DARWIN_ACL_TYPE_EXTENDED) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_fd_acl(fd: BorrowedFd<'_>) -> io::Result<()> {
+        // SAFETY: `acl_init(0)` allocates a valid empty Darwin ACL buffer.
+        let raw_acl = unsafe { acl_init(0) };
+        let Some(non_null) = NonNull::new(raw_acl) else {
+            return Err(io::Error::last_os_error());
+        };
+        let acl = OwnedAcl(non_null);
+        // SAFETY: `fd` is a valid open descriptor and `acl.0` is a valid empty Darwin extended ACL.
+        if unsafe { acl_set_fd_np(fd.as_raw_fd(), acl.0.as_ptr(), DARWIN_ACL_TYPE_EXTENDED) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+fn grant_signing_user_fd_acl(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] fd: BorrowedFd<'_>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] uid: u32,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] access: ScratchAclAccess,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        darwin_acl::grant_user_fd_acl(fd, uid, access)
+            .map_err(|_| "failed to set per-user Darwin ACL on signing workspace".to_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("production SigningScratch per-user ACL isolation requires macOS (Darwin)".to_owned())
+    }
+}
+
+fn clear_signing_user_fd_acl(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] fd: BorrowedFd<'_>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = darwin_acl::clear_fd_acl(fd);
+    }
+}
 
 struct DirStream(NonNull<libc::DIR>);
 
@@ -799,8 +976,9 @@ fn run_cleanup_as_user(user: &SigningUser, tool: &str, args: &[&str]) {
 }
 
 /// Private per-order temporary directory tree, split into an immutable root-owned `in/` hierarchy
-/// (`0o710` root:`gid`, files `0o440` root:`gid`) and isolated `primary_user`-owned `user/` +
-/// `tmp/` directories (`0o700` `uid`:`gid`).
+/// (`0o700 root:wheel` dirs, `0o400 root:wheel` files, with Darwin per-UID extended ACLs granting
+/// traverse/read exclusively to `signing_user.uid` and zero primary-group `staff` access) and
+/// isolated `primary_user`-owned `user/` + `tmp/` directories (`0o700` `uid`:`gid`).
 ///
 /// In production builds, the service must run as actual effective UID 0 with a distinct non-root
 /// `signing_user`, and root never performs writes, copies, `chmod`, or recursive deletes inside
@@ -907,7 +1085,24 @@ impl SigningScratch {
             }
 
             fchmod_fd(root_fd.as_fd(), perms.root_dir_mode)
-                .map_err(|_| "failed to set traversal mode on signing workspace root".to_owned())?;
+                .map_err(|_| "failed to set mode on signing workspace root".to_owned())?;
+
+            #[cfg(not(test))]
+            {
+                grant_signing_user_fd_acl(
+                    root_fd.as_fd(),
+                    signing_user.uid,
+                    ScratchAclAccess::DirTraverseOnly,
+                )?;
+            }
+            #[cfg(test)]
+            if !simulate_unprivileged_fs {
+                grant_signing_user_fd_acl(
+                    root_fd.as_fd(),
+                    signing_user.uid,
+                    ScratchAclAccess::DirTraverseOnly,
+                )?;
+            }
 
             let in_dir = root_path.join("in");
             let user_dir = root_path.join("user");
@@ -975,19 +1170,32 @@ impl SigningScratch {
             .map_err(|_| "failed to sync immutable workspace file".to_owned())?;
         #[cfg(not(test))]
         {
-            fchown_fd(file.as_fd(), None, Some(self.signing_user.gid))
-                .map_err(|_| "failed to set group on immutable workspace file".to_owned())?;
-            fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode)
-                .map_err(|_| "failed to set read-only mode on immutable workspace file".to_owned())
+            fchown_fd(file.as_fd(), Some(0), Some(0)).map_err(|_| {
+                "failed to set root:wheel owner on immutable workspace file".to_owned()
+            })?;
+            fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode).map_err(|_| {
+                "failed to set read-only mode on immutable workspace file".to_owned()
+            })?;
+            grant_signing_user_fd_acl(
+                file.as_fd(),
+                self.signing_user.uid,
+                ScratchAclAccess::FileReadOnly,
+            )
         }
         #[cfg(test)]
         {
             if !self.simulate_unprivileged_fs {
-                fchown_fd(file.as_fd(), None, Some(self.signing_user.gid))
-                    .map_err(|_| "failed to set group on immutable workspace file".to_owned())?;
+                fchown_fd(file.as_fd(), Some(0), Some(0)).map_err(|_| {
+                    "failed to set root:wheel owner on immutable workspace file".to_owned()
+                })?;
                 fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode).map_err(|_| {
                     "failed to set read-only mode on immutable workspace file".to_owned()
-                })
+                })?;
+                grant_signing_user_fd_acl(
+                    file.as_fd(),
+                    self.signing_user.uid,
+                    ScratchAclAccess::FileReadOnly,
+                )
             } else {
                 fchmod_fd(file.as_fd(), TEST_SIMULATED_SCRATCH_PERMS.in_file_mode).map_err(|_| {
                     "failed to set read-only mode on immutable workspace file".to_owned()
@@ -1115,14 +1323,16 @@ fn apply_root_scratch_ownership(
     tmp_fd: BorrowedFd<'_>,
     signing_user: &SigningUser,
 ) -> Result<(), String> {
-    fchown_fd(in_fd, None, Some(signing_user.gid))
-        .map_err(|_| "failed to set group on signing input directory".to_owned())?;
+    fchown_fd(in_fd, Some(0), Some(0))
+        .map_err(|_| "failed to set root:wheel owner on signing input directory".to_owned())?;
+    grant_signing_user_fd_acl(in_fd, signing_user.uid, ScratchAclAccess::DirTraverseOnly)?;
     fchown_fd(user_fd, Some(signing_user.uid), Some(signing_user.gid))
         .map_err(|_| "failed to set owner on signing user directory".to_owned())?;
     fchown_fd(tmp_fd, Some(signing_user.uid), Some(signing_user.gid))
         .map_err(|_| "failed to set owner on signing temp directory".to_owned())?;
-    fchown_fd(root_fd, None, Some(signing_user.gid))
-        .map_err(|_| "failed to set group on signing workspace root".to_owned())
+    fchown_fd(root_fd, Some(0), Some(0))
+        .map_err(|_| "failed to set root:wheel owner on signing workspace root".to_owned())?;
+    Ok(())
 }
 
 impl SigningScratch {
@@ -1142,7 +1352,9 @@ impl SigningScratch {
         if user_removed && tmp_removed {
             let _ = fs::remove_dir(&self.root_path);
         } else {
-            // Never recurse as root into non-empty user-owned directories; lock down root_fd.
+            // Never recurse as root into non-empty user-owned directories; lock down root_fd and
+            // revoke the per-user traversal ACL so the abandoned scratch is inaccessible.
+            clear_signing_user_fd_acl(self.root_fd.as_fd());
             let _ = fchown_fd(self.root_fd.as_fd(), Some(0), Some(0));
             let _ = fchmod_fd(self.root_fd.as_fd(), 0o700);
             tracing::warn!(
@@ -7372,12 +7584,64 @@ mod tests {
 
     #[test]
     fn workspace_hierarchy_keeps_input_immutable_and_cleanup_never_follows_symlinks() {
-        // 1. Production permission policy always keeps root + in/ immutable to the signing user
-        // (traverse/read only), while keeping user/ and tmp/ private 0700.
-        assert_eq!(ROOT_SCRATCH_PERMS.root_dir_mode, 0o710);
-        assert_eq!(ROOT_SCRATCH_PERMS.in_dir_mode, 0o710);
-        assert_eq!(ROOT_SCRATCH_PERMS.in_file_mode, 0o440);
+        // 1. Production permission policy keeps root + in/ strictly 0700/0400 root:wheel with
+        // zero POSIX group or other bits (preventing primary-group `staff` gid 20 reads across
+        // app_sign and Polar), granting access solely to the individual signing user via Darwin
+        // extended ACLs, while keeping user/ and tmp/ private 0700.
+        assert_eq!(ROOT_SCRATCH_PERMS.root_dir_mode, 0o700);
+        assert_eq!(ROOT_SCRATCH_PERMS.in_dir_mode, 0o700);
+        assert_eq!(ROOT_SCRATCH_PERMS.in_file_mode, 0o400);
         assert_eq!(ROOT_SCRATCH_PERMS.user_dir_mode, 0o700);
+        for mode in [
+            ROOT_SCRATCH_PERMS.root_dir_mode,
+            ROOT_SCRATCH_PERMS.in_dir_mode,
+            ROOT_SCRATCH_PERMS.in_file_mode,
+            ROOT_SCRATCH_PERMS.user_dir_mode,
+        ] {
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "production scratch mode 0o{mode:o} must grant zero group/other bits"
+            );
+        }
+
+        // Darwin per-UID ACL bitmasks must stay strictly least-privilege:
+        // - directories: traverse + stat only (no list, no write, no delete, no chmod/chown)
+        // - files: read + readattr + readextattr only (no write, append, exec, delete, chmod/chown)
+        assert_eq!(DARWIN_ACL_TYPE_EXTENDED, 0x0000_0100);
+        assert_eq!(DARWIN_ACL_EXTENDED_ALLOW, 1);
+        let dir_perms = darwin_acl_perms(ScratchAclAccess::DirTraverseOnly);
+        assert_eq!(dir_perms, &[DARWIN_ACL_SEARCH, DARWIN_ACL_READ_ATTRIBUTES]);
+        assert!(!dir_perms.contains(&DARWIN_ACL_READ_DATA)); // never list directory
+        let file_perms = darwin_acl_perms(ScratchAclAccess::FileReadOnly);
+        assert_eq!(
+            file_perms,
+            &[
+                DARWIN_ACL_READ_DATA,
+                DARWIN_ACL_READ_ATTRIBUTES,
+                DARWIN_ACL_READ_EXTATTRIBUTES,
+            ]
+        );
+        assert!(!file_perms.contains(&DARWIN_ACL_SEARCH)); // never execute file
+        // Prohibited write/mutate/admin KAUTH_VNODE bits: WRITE_DATA(1<<2), DELETE(1<<4),
+        // APPEND_DATA(1<<5), DELETE_CHILD(1<<6), WRITE_ATTRIBUTES(1<<8), WRITE_EXTATTRIBUTES(1<<10),
+        // WRITE_SECURITY(1<<12), TAKE_OWNERSHIP(1<<13).
+        let forbidden_bits: &[libc::c_int] = &[
+            1 << 2,
+            1 << 4,
+            1 << 5,
+            1 << 6,
+            1 << 8,
+            1 << 10,
+            1 << 12,
+            1 << 13,
+        ];
+        for &perm in dir_perms.iter().chain(file_perms.iter()) {
+            assert!(
+                !forbidden_bits.contains(&perm),
+                "Darwin ACL must never grant write/delete/admin bit 0x{perm:x}"
+            );
+        }
 
         // 2. Cleanup argv drops privileges non-interactively with sealed env and no shell.
         let host = mini_root_host();

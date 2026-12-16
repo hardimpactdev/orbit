@@ -239,6 +239,22 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(asp.TARGETS[rs.STATION_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.TECHNICIAN_DARWIN]["signing_enabled"])
         self.assertFalse(asp.TARGETS[rs.COMMANDER_MACOS]["signing_enabled"])
+        self.assertEqual(
+            asp.COMMANDER_AUTHORIZE_STEP_NAME,
+            "Authorize pinned Commander signing input",
+        )
+        self.assertEqual(
+            asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
+            "Record unpinned Commander bootstrap readiness",
+        )
+        self.assertIn(
+            asp.COMMANDER_AUTHORIZE_STEP_NAME,
+            asp.TARGETS[rs.COMMANDER_MACOS]["verify_steps"],
+        )
+        self.assertEqual(
+            asp.TARGETS[rs.COMMANDER_MACOS]["unpinned_bootstrap_step"],
+            asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
+        )
         self.assertEqual(asp.POLAR_OUTPUT_KEY, "apple_deliver_polar")
         self.assertEqual(asp.POLAR_AUTHORIZE_JOB_NAME, "Required checks")
         self.assertEqual(asp.POLAR_AUTHORIZE_STEP_NAME, "Authorize verified Polar build")

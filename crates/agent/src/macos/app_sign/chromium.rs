@@ -1,7 +1,7 @@
 //! Standalone Chromium (CEF) runtime signing execution on physical `mini`.
 //!
 //! Invokes the embedded trusted `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` staged
-//! root-owned immutable (`0440 root:gid`) under `/Library/Developer/CommandLineTools/usr/bin/python3 -I`
+//! root-owned immutable (`0400 root:wheel` + signing-user-only Darwin ACL) under `/Library/Developer/CommandLineTools/usr/bin/python3 -I`
 //! as the unprivileged active console `primary_user`, then independently inspects the sealed signed
 //! ZIP, verifies the script receipt against the sealed ZIP bytes, freshly re-extracts and runs
 //! `codesign` verification (team `9SVJ4SYB9B`, hardened runtime, secure timestamp, strict
