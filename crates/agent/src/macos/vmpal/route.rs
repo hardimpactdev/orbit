@@ -443,7 +443,17 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
         };
         format!("{code}: cannot listen on {at}: {e}")
     };
+    // A test hands over the socket it has held on `at` since it chose the port, so no other socket can take the
+    // endpoint first (`fake::claim`). It carries `SO_REUSEADDR` again, as a fresh socket would, so the probe passes it by.
+    #[cfg(test)]
+    let claimed = fake::take_claim(at);
     unclaimed_wildcard(at.port())?;
+    #[cfg(test)]
+    if let Some(socket) = claimed {
+        #[cfg(target_os = "linux")]
+        socket.set_reuseaddr(false).map_err(refuse)?;
+        return Ok(socket);
+    }
     let socket = TcpSocket::new_v4().map_err(refuse)?;
     socket.set_reuseaddr(true).map_err(refuse)?;
     socket.bind(at.into()).map_err(refuse)?;
@@ -574,9 +584,127 @@ pub(crate) mod fake {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use super::*;
+
+    /// Sockets tests bound on private endpoints, each waiting for the route that binds its address.
+    static CLAIMS: Mutex<Vec<(SocketAddrV4, TcpSocket)>> = Mutex::new(Vec::new());
+
+    /// How many loopback ports a test's setup tries before it gives up on finding one that is also free on the private
+    /// address.
+    const CLAIM_ATTEMPTS: usize = 5;
+
+    /// Takes the socket a test claimed on exactly `at`, if one waits there, with `SO_REUSEADDR` set as the route's own
+    /// bind sets it.
+    pub(super) fn take_claim(at: SocketAddrV4) -> Option<TcpSocket> {
+        let mut claims = CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = claims.iter().position(|(claimed, _)| *claimed == at)?;
+        let socket = claims.swap_remove(index).1;
+        socket
+            .set_reuseaddr(true)
+            .expect("SO_REUSEADDR on a claimed socket");
+        Some(socket)
+    }
+
+    /// A private endpoint a test holds for the route under test. The route's next bind of [`Claim::at`] takes the socket;
+    /// until then no other socket, in this process or another, can bind the endpoint. Dropping an unused claim releases it.
+    pub(crate) struct Claim {
+        pub(crate) at: SocketAddrV4,
+    }
+
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            drop(take_claim(self.at));
+        }
+    }
+
+    /// Binds `at` as the route binds an endpoint, and holds the socket for the route's next bind of the address. Port
+    /// `0` claims a port the system picks.
+    ///
+    /// # Errors
+    /// Another socket holds `at` (`AddrInUse`), or the socket cannot be made.
+    pub(crate) fn claim(at: SocketAddrV4) -> std::io::Result<Claim> {
+        let socket = TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(at.into())?;
+        // As `bind` does: Linux lets a second `SO_REUSEADDR` socket bind beside one that does not listen yet.
+        #[cfg(target_os = "linux")]
+        socket.set_reuseaddr(false)?;
+        let std::net::SocketAddr::V4(at) = socket.local_addr()? else {
+            unreachable!("an IPv4 socket")
+        };
+        CLAIMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((at, socket));
+        Ok(Claim { at })
+    }
+
+    /// Starts a loopback holder with `start` and claims its port on `listen` for the route under test, once `before` has
+    /// checked the unclaimed endpoint. When another socket already holds that port on `listen`, the holder is dropped and
+    /// a new one started: only the test's own setup repeats, never the code under test.
+    pub(crate) fn claimed<T>(
+        listen: Ipv4Addr,
+        mut start: impl FnMut() -> T,
+        port: impl Fn(&T) -> u16,
+        before: impl Fn(SocketAddrV4),
+    ) -> (T, Claim) {
+        for _ in 0..CLAIM_ATTEMPTS {
+            let holder = start();
+            let at = SocketAddrV4::new(listen, port(&holder));
+            before(at);
+            match claim(at) {
+                Ok(claim) => return (holder, claim),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("cannot claim {at}: {e}"),
+            }
+        }
+        panic!("no loopback port was also free on {listen} in {CLAIM_ATTEMPTS} attempts");
+    }
+
+    /// A fake guest on a loopback port that the test also holds on `listen` for the route under test.
+    pub(crate) fn claimed_guest(
+        listen: Ipv4Addr,
+        environment: &str,
+        tokens: &[&str],
+    ) -> (FakeGuest, Claim) {
+        claimed(
+            listen,
+            || FakeGuest::start(environment, tokens),
+            |guest| guest.forward.port(),
+            |_| {},
+        )
+    }
+
+    /// Runs a test's `attempt` again, from its own setup, while one of its own binds of a port it had to leave unbound
+    /// meets another socket (`AddrInUse`). Any other error, and every failed assertion, ends the test.
+    pub(crate) fn retry_taken_port(mut attempt: impl FnMut() -> std::io::Result<()>) {
+        for _ in 0..CLAIM_ATTEMPTS {
+            match attempt() {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    eprintln!(
+                        "another socket took a port the test chose ({e}); its setup starts again"
+                    );
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("another socket took the test's port in {CLAIM_ATTEMPTS} attempts");
+    }
+
+    /// A port nothing holds on loopback or on `listen` now, for a test that must leave it unbound for a while.
+    pub(crate) fn unbound_port(listen: Ipv4Addr) -> u16 {
+        for _ in 0..CLAIM_ATTEMPTS {
+            let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+            let port = held.local_addr().expect("address").port();
+            if TcpListener::bind((listen, port)).is_ok() {
+                return port;
+            }
+        }
+        panic!("no loopback port was also free on {listen} in {CLAIM_ATTEMPTS} attempts");
+    }
 
     /// A private, non-loopback IPv4 address of this host that stands in for the Orbit tunnel address, with its
     /// interface. Loopback cannot stand in: VMPal's forward holds `127.0.0.1` on the same port.
@@ -630,8 +758,18 @@ pub(crate) mod fake {
             environment: &str,
             tokens: &[&str],
         ) -> Self {
-            let listener =
-                bind_released(SocketAddrV4::new(addr, port)).expect("bind the fake guest");
+            Self::try_start_on(addr, port, environment, tokens).expect("bind the fake guest")
+        }
+
+        /// As [`FakeGuest::start_on`], for a test that chose `port` earlier and must start again when another socket
+        /// took it meanwhile.
+        pub(crate) fn try_start_on(
+            addr: Ipv4Addr,
+            port: u16,
+            environment: &str,
+            tokens: &[&str],
+        ) -> std::io::Result<Self> {
+            let listener = bind_released(SocketAddrV4::new(addr, port))?;
             let std::net::SocketAddr::V4(forward) = listener.local_addr().expect("address") else {
                 unreachable!()
             };
@@ -654,12 +792,12 @@ pub(crate) mod fake {
                     std::thread::spawn(move || answer(stream, &environment, &shared));
                 }
             });
-            Self {
+            Ok(Self {
                 forward,
                 sessions,
                 stopped,
                 accepting: Some(accepting),
-            }
+            })
         }
 
         /// Stops accepting: the forward refuses new connections once this returns.
@@ -891,11 +1029,15 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest = FakeGuest::start("env-7", &[TOKEN]);
-        let at = SocketAddrV4::new(listen, guest.forward.port());
-        let routes = routes_for(listen);
         // Before the route opens, the advertised address refuses the connection, as in pilot 67.
-        assert!(refused(at));
+        let (_guest, claim) = claimed(
+            listen,
+            || FakeGuest::start("env-7", &[TOKEN]),
+            |guest| guest.forward.port(),
+            |at| assert!(refused(at)),
+        );
+        let at = claim.at;
+        let routes = routes_for(listen);
         routes.open(7, at).unwrap();
         assert_eq!(routes.at(7), Some(at));
         assert_eq!(
@@ -922,8 +1064,8 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest = FakeGuest::start("env-7", &[TOKEN]);
-        let at = SocketAddrV4::new(listen, guest.forward.port());
+        let (_guest, claim) = claimed_guest(listen, "env-7", &[TOKEN]);
+        let at = claim.at;
         let routes = routes_for(listen);
         routes.hold(7, at).unwrap();
         assert!(!routes.active(7));
@@ -949,8 +1091,8 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest = FakeGuest::start("env-7", &[TOKEN, "token-other"]);
-        let at = SocketAddrV4::new(listen, guest.forward.port());
+        let (guest, claim) = claimed_guest(listen, "env-7", &[TOKEN, "token-other"]);
+        let at = claim.at;
         let routes = routes_for(listen);
         routes.open(7, at).unwrap();
         assert_eq!(status(at, "/api/threads", None), 401);
@@ -977,8 +1119,9 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest = FakeGuest::start("env-8", &[TOKEN]);
-        let at = SocketAddrV4::new(listen, guest.forward.port());
+        // Only Instance 8's endpoint is claimed for the route; the endpoints held below stay with their holders.
+        let (_guest, claim) = claimed_guest(listen, "env-8", &[TOKEN]);
+        let at = claim.at;
         let routes = routes_for(listen);
         routes.open(8, at).unwrap();
         let error = routes.open(7, at).unwrap_err();
@@ -1023,10 +1166,9 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let mut first = FakeGuest::start("env-7", &[TOKEN]);
-        let second = FakeGuest::start("env-8", &[TOKEN]);
-        let at7 = SocketAddrV4::new(listen, first.forward.port());
-        let at8 = SocketAddrV4::new(listen, second.forward.port());
+        let (mut first, claim7) = claimed_guest(listen, "env-7", &[TOKEN]);
+        let (_second, claim8) = claimed_guest(listen, "env-8", &[TOKEN]);
+        let (at7, at8) = (claim7.at, claim8.at);
         let routes = routes_for(listen);
         routes.open(7, at7).unwrap();
         routes.open(8, at8).unwrap();
@@ -1070,31 +1212,34 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        // A port nothing holds yet: the guest is still booting.
-        let port = StdListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let at = SocketAddrV4::new(listen, port);
-        let routes = routes_for(listen);
-        assert!(routes.recover(7, at, "env-7").is_err());
-        assert_eq!(routes.at(7), None);
-        assert!(refused(at), "no route to a forward that does not answer");
+        // The port must stay unbound while the guest boots, so another socket may take it meanwhile: then the test
+        // starts again on a new port.
+        retry_taken_port(|| {
+            // A port nothing holds yet: the guest is still booting.
+            let port = unbound_port(listen);
+            let at = SocketAddrV4::new(listen, port);
+            let routes = routes_for(listen);
+            assert!(routes.recover(7, at, "env-7").is_err());
+            assert_eq!(routes.at(7), None);
+            assert!(refused(at), "no route to a forward that does not answer");
 
-        // Another server on the forward is not the recorded one: the route stays shut.
-        let stranger = FakeGuest::start_on(Ipv4Addr::LOCALHOST, port, "env-other", &[TOKEN]);
-        let error = routes.recover(7, at, "env-7").unwrap_err();
-        assert!(error.starts_with("conn.environment_mismatch"), "{error}");
-        assert!(refused(at));
-        drop(stranger);
+            // Another server on the forward is not the recorded one: the route stays shut.
+            let stranger =
+                FakeGuest::try_start_on(Ipv4Addr::LOCALHOST, port, "env-other", &[TOKEN])?;
+            let error = routes.recover(7, at, "env-7").unwrap_err();
+            assert!(error.starts_with("conn.environment_mismatch"), "{error}");
+            assert!(refused(at));
+            drop(stranger);
 
-        let _guest = FakeGuest::start_on(Ipv4Addr::LOCALHOST, port, "env-7", &[TOKEN]);
-        routes.recover(7, at, "env-7").unwrap();
-        assert_eq!(routes.instances(), [7]);
-        assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
-        routes.close(7);
-        assert!(routes.instances().is_empty());
+            let _guest = FakeGuest::try_start_on(Ipv4Addr::LOCALHOST, port, "env-7", &[TOKEN])?;
+            let _claim = claim(at)?;
+            routes.recover(7, at, "env-7").unwrap();
+            assert_eq!(routes.instances(), [7]);
+            assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
+            routes.close(7);
+            assert!(routes.instances().is_empty());
+            Ok(())
+        });
     }
 
     #[test]
@@ -1160,8 +1305,8 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest = FakeGuest::start("env-7", &[TOKEN]);
-        let at = SocketAddrV4::new(listen, guest.forward.port());
+        let (_guest, claim) = claimed_guest(listen, "env-7", &[TOKEN]);
+        let at = claim.at;
         let up = Arc::new(AtomicBool::new(true));
         let routes = Routes::new(Box::new({
             let up = Arc::clone(&up);
@@ -1260,10 +1405,9 @@ mod tests {
         assert!(routes.revalidate().is_empty());
         assert_eq!(admit.batch_calls.load(Ordering::SeqCst), 0);
 
-        let guest7 = FakeGuest::start("env-7", &[TOKEN]);
-        let guest8 = FakeGuest::start("env-8", &[TOKEN]);
-        let at7 = SocketAddrV4::new(addr_a, guest7.forward.port());
-        let at8 = SocketAddrV4::new(addr_b, guest8.forward.port());
+        let (_guest7, claim7) = claimed_guest(addr_a, "env-7", &[TOKEN]);
+        let (_guest8, claim8) = claimed_guest(addr_b, "env-8", &[TOKEN]);
+        let (at7, at8) = (claim7.at, claim8.at);
         routes.open(7, at7).unwrap();
         routes.open(8, at8).unwrap();
 
@@ -1301,10 +1445,9 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest_old = FakeGuest::start("env-old", &[TOKEN]);
-        let guest_new = FakeGuest::start("env-new", &[TOKEN]);
-        let at_old = SocketAddrV4::new(listen, guest_old.forward.port());
-        let at_new = SocketAddrV4::new(listen, guest_new.forward.port());
+        let (_guest_old, claim_old) = claimed_guest(listen, "env-old", &[TOKEN]);
+        let (_guest_new, claim_new) = claimed_guest(listen, "env-new", &[TOKEN]);
+        let (at_old, at_new) = (claim_old.at, claim_new.at);
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
