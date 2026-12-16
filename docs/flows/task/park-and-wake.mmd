@@ -1,0 +1,117 @@
+sequenceDiagram
+  %% kind: tasks.park_and_wake
+  %% internal: `tasks.park_and_wake` names the tasks extension's own reactions that put a waiting task's Instance to sleep and wake it before work resumes; it is not a public API command, HTTP endpoint or MCP tool. It uses core's `instance.sleep` and `instance.wake` Operations (see `instance/sleep` and `instance/wake`) and adds no endpoint
+  %% not built yet: the whole reaction, decided by the owner on 2026-12-16: a task whose agents are finished and that is only waiting must not hold room on its node; today a Linux task Instance stays awake from `task:start` until it is destroyed, and the tasks extension never sleeps it
+  %% not built yet: waking before a step; today publication (`tasks.sync`, `tasks.publish`, `tasks.pr_ready` refuse `tasks.instance_unavailable`), the Project check (`instance.check_unavailable`) and agent turns and usage readings (`conn.instance_unavailable`) all refuse a sleeping Instance without waking it, and a turn sent to one ends as `needs_attention` `turn_failed`
+  %% not built yet: `parked_at` on `task:show` and `task:list`, the `needs_attention` reason `wake_failed` and the Operation error `tasks.instance_wake_failed`
+  %% not built yet: core's task liveness guard on `instance.sleep` (listed in `instance/sleep`), so the agent's idle sweep and `instance:sleep` never sleep a task Instance; only this reaction does, under the task lock
+  autonumber
+  %% lane C icon=terminal pill=trigger tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=workflow pill=core tone=green
+  %% lane T icon=server pill=instance tone=amber
+  participant C as Trigger<br/>publication · GitHub event · task:start · task end
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Instance family<br/>instance.sleep · instance.wake · instance.destroy
+  participant T as Task Instance<br/>Conn Server · agents · checkout
+  Note over G,T: Linux task Instances only<br/>a macOS task VM never parks and keeps its slot
+  %%> Not covered:
+  %%> - a macOS task VM cannot sleep (core refuses `instance.sleep` with `node.unsupported_platform`), so it keeps running and holds its host's VM slot from admission until the VM is destroyed (see `task/slot-release`); an interactive task always runs on a macOS VM
+  %%> - a task flagged `needs_attention` before its pull request is published (`agent_question`, `approval`, `turn_failed`, `missing_receipt`, `check_failed`, `publish_failed`) stays awake, so the operator can answer the agent in Conn or retry
+  %%> - a task whose approval is held unpublished in today's `review_before_pr` mode stays awake (see `task/request-changes`)
+  opt park: the task reached a point where it only waits
+    C->>G: The task may be only waiting<br/>pull request ready · round pushed · ci_failed · merge round refused
+    %%> What it does:
+    %%> - the extension looks at parking after each step that can leave a task only waiting: a publication or republication recorded (see `task/publish-and-merge`), a third red CI round flagged `ci_failed`, a merge round refused because its base was already tried, and a wake whose step turned out to have nothing left to do
+    %%> - at Gateway start it looks once at every open Linux task; it never parks on a timer and never polls
+    G->>D: Take the task lock and read the task<br/>status · publication · turns · checks · Operations
+    Note over G: Check that the task is only waiting<br/>published · agents settled · nothing running
+    %%> Checks:
+    %%> - the task is a top-level `waiting_for_review` task, its pull request is open and ready, the published head is the task's approved commit, and no `merged_at` is recorded
+    %%> - its Instance is a Linux task Instance that is `active` and awake
+    %%> - no agent turn is pending (sent but not acknowledged by Conn) or accepted and not yet settled, and no agent question or approval waits for an answer
+    %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight or ended without a known outcome
+    %%> - no round waits to start: no fixup subtask in `todo`, no red CI round recorded and not yet run, no merge base fetched and not yet worked
+    %%> - the task is not flagged for a reason raised before publication; after publication, a `ci_failed` hold still parks
+    %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock and keeps it until the sleep ends
+    alt work is pending or something runs
+      G->>D: Leave the Instance awake<br/>nothing recorded
+      %%> What it does:
+      %%> - whatever runs ends at a step that looks at parking again
+    else only waiting
+      G->>T: Take a last usage reading<br/>every agent of the task
+      %%> What it does:
+      %%> - usage is read while the Instance is still awake, so completing or cancelling a parked task needs no wake to read it
+      G->>I: Put the Instance to sleep<br/>instance.sleep · asked for by tasks
+      I->>T: Freeze the container<br/>or stop it when its memory does not fit in swap
+      %%> What it does:
+      %%> - the checkout, the task branch and `.git/orbit/receipts` stay on disk; a container that is stopped instead of frozen loses its running Conn threads, which the next round handles (see the wake below)
+      alt asleep
+        I-->>G: Operation succeeded<br/>power asleep
+        G->>D: Record the park<br/>parked_at · status stays waiting_for_review
+        G-)C: task.updated live event<br/>Instance asleep
+        %%> Result:
+        %%> - `task:show` and `task:list` show the task `waiting_for_review` with its Instance asleep since `parked_at`; the node's memory and CPU go back to other Instances
+        %%> - the task lock goes once the park is recorded
+      else sleep refused or failed
+        I--xG: 409 instance.lifecycle_busy · Operation failed
+        G->>D: Leave the Instance awake<br/>no needs_attention
+        %%> What it does:
+        %%> - a sleep that does not happen is not a problem for the task: it waits awake, as it does today; core already wakes a container it could not fully put to sleep (`instance.container_sleep_incomplete`)
+        %%> - the next point where the task only waits, or the next Gateway start, tries again; no retry timer runs
+      end
+    end
+  end
+  opt wake: a step needs the task's Instance
+    C->>G: A step that needs the Instance<br/>fixup or merge round · correction · task:start · check · republication
+    %%> What it does:
+    %%> - trusted review feedback, a merge conflict and red CI start a round (see `task/publish-and-merge`); `task:start` resumes, retries or republishes (see `task/start`); a Project check, an export for publication and every agent turn need the Instance awake
+    %%> - the step holds the task lock, so no park starts while it runs; a step that arrives during a park waits for the lock, then wakes the Instance the park just put to sleep
+    G->>D: Read the Instance's power<br/>awake · asleep
+    alt Instance awake
+      G->>T: Go on with the step<br/>no wake needed
+    else Instance asleep
+      G->>I: Wake the Instance and wait for the wake<br/>instance.wake · held by the step
+      I->>T: Thaw or boot the container<br/>routes back · Conn Server starts
+      G->>T: Wait until the Instance is ready<br/>active · awake · Conn Server answers
+      %%> Checks:
+      %%> - ready means the wake Operation succeeded and the Instance's Conn Server answers the Gateway again, so the step's first turn, check or export is not refused
+      %%> - the wait ends with the wake Operation or with the Conn Server's answer, within the wake's own ready time; no polling loop
+      alt ready
+        G->>D: Clear the park<br/>parked_at cleared · task.updated
+        G->>T: Go on with the step<br/>round · check · export · turn
+        %%> What it does:
+        %%> - when the sleep had stopped the container, the agents' Conn threads are gone: the round's turn starts a new thread for the same agent, with the round's prompt and the earlier receipts in `.git/orbit/receipts`
+        %%> - once the step ends with the task only waiting again, the park above runs again
+      else wake fails or the Instance is not ready in time
+        I--xG: Wake failed · not ready · instance.lifecycle_busy
+        G->>D: Flag needs_attention<br/>wake_failed · the wake's error · step kept
+        %%> What it does:
+        %%> - the step does not start, so no turn is sent to a sleeping Instance and the task never ends a round as an unexplained `turn_failed`
+        %%> - the step stays recorded: a fixup subtask stays `todo`, a merge base is not marked tried and a red CI round is not counted; `task:start` on the flagged task wakes the Instance again and resumes the step
+        G--xC: Operation failed<br/>tasks.instance_wake_failed
+        %%> Errors:
+        %%> - a caller's own command (`task:start`) fails with `tasks.instance_wake_failed` and the wake's message; a GitHub event has no caller, so the flag and a `task.updated` live event are all it leaves
+      end
+    end
+  end
+  opt finish: the task ends while its Instance is parked
+    C->>G: Pull request merged or closed<br/>task:cancel · task:complete
+    G->>I: Destroy the Instance as it is<br/>instance.destroy · tasks does not wake it
+    %%> What it does:
+    %%> - no check runs and no agent works on a parked task, so nothing needs cancelling inside it; its last usage reading was taken when it parked
+    %%> - core's destroy wakes a sleeping Instance first only when the Project has teardown steps to run in it (see `instance/destroy`); otherwise it removes the frozen or stopped container directly
+    alt Instance gone
+      I-->>G: Operation succeeded
+      G->>D: Mark completed or cancelled<br/>as in task/complete and task/cancel
+    else destroy fails
+      I--xG: Operation failed<br/>including a failed wake for teardown steps
+      G->>D: Keep the status<br/>as today · see task/complete and task/cancel
+      %%> Errors:
+      %%> - after a merge the task keeps `merged_at` and is flagged `cleanup_failed`, and `task:complete` retries; a failed `task:cancel` fails back to its caller, who repeats it
+    end
+  end
+  %%> Result:
+  %%> - a Gateway restart loses nothing: at start each open Linux task that is only waiting with its Instance awake parks, and a step the restart interrupted resumes as its own chart says, waking the Instance first when it sleeps

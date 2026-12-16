@@ -71,6 +71,12 @@ Two per-Project settings on [`project:update`](/api/project/update) add autonomy
 
 <div className="flow-at" data-chart="task/publish-and-merge"></div>
 
+### A waiting task gives its room back
+
+Once a Linux task only waits, for CI, a review, a merge, a `ci_failed` hold or a conflict, with no agent turn unsettled, no check running and no publication in flight, the Gateway puts its Instance to sleep. The task stays `waiting_for_review` and keeps its checkout, branch and receipts. Before any step that needs the Instance again, the Gateway wakes it and waits until it is ready; a wake that fails flags the task `needs_attention` with reason `wake_failed`, and [`task:start`](/api/task/start) retries it. Completion and cancellation remove a sleeping Instance without waking it, except to run the Project's teardown steps. A macOS task VM cannot sleep and keeps its slot, and a task flagged before publication stays awake. This behavior is being built.
+
+<div className="flow-at" data-chart="task/park-and-wake"></div>
+
 <Note>
 Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, conflict checks on a push to the default branch, completing the task when its pull request merges, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds also need the Factory extension on, and merge-conflict rounds need its `auto_merge` setting.
 </Note>

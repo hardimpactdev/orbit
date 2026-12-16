@@ -3,6 +3,7 @@ sequenceDiagram
   %% kind: tasks.provision
   %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
   %% not built yet: `task:start` on a `waiting_for_review` task flagged `needs_attention` `publish_failed` retries the publication; today `task:start` refuses it `409 tasks.not_ready`, and the flag's message points to `task:complete`
+  %% not built yet: waking a parked task Instance before a publication retry or a resumed round, and `task:start` on a `waiting_for_review` task flagged `needs_attention` `wake_failed` (see `task/park-and-wake`); today every step refuses a sleeping Instance, and a resumed turn sent to one ends as `turn_failed`
   %% not built yet: stage 3 builds the macOS runner code; `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and `docs/flows/node/update.mmd` (`max_concurrent_vms` validation and the wake signal) now define the core and agent contracts it implements
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -24,7 +25,7 @@ sequenceDiagram
   Note over G: Authenticate and check the task<br/>switch · top-level · startable · task lock
   %%> Checks:
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid body (`422 validation_failed`)
-  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, is `running`/`reviewing` with its Instance, or is `waiting_for_review` flagged `needs_attention` `publish_failed` (`409 tasks.not_ready`); a `running` or `reviewing` task in a correction round from `task:request-changes` resumes that round with the same feedback and prior candidate, never with a release
+  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, is `running`/`reviewing` with its Instance, or is `waiting_for_review` flagged `needs_attention` `publish_failed` or `wake_failed` (`409 tasks.not_ready`); a `running` or `reviewing` task in a correction round from `task:request-changes` resumes that round with the same feedback and prior candidate, never with a release
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
   %%> - a task whose Project or own configuration names a macOS runner node: the node exists (`422 validation.failed`), is a macOS node (`422 validation.failed`, `details.node`), and is online (`503 node.unavailable`); the runner holds a `vm_template` (`422 validation.failed`) and the Project holds a `default_branch` (`422 validation.failed`, `project`), the base the VM's checkout branches from
   %%> - an interactive task (`mode: interactive`) requires a macOS runner (`422 tasks.macos_runner_required`) and never falls back to a Linux Instance
@@ -32,7 +33,24 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else admitted
     G-->>C: 202 Accepted<br/>tasks.provision · or tasks.sync for a publication retry
-    alt waiting_for_review flagged publish_failed
+    alt waiting_for_review flagged wake_failed
+      G->>I: Wake the parked Instance and wait until it is ready<br/>instance.wake · see task/park-and-wake
+      alt ready
+        I-->>G: Instance awake<br/>Conn Server answers
+        G->>D: Clear the flag and the park<br/>attention cleared · parked_at cleared
+        G->>G: Start the round the wake held back<br/>fixup · merge · red CI · see task/publish-and-merge
+        G-->>C: Operation succeeded
+      else wake fails again
+        I--xG: Wake failed · not ready · instance.lifecycle_busy
+        G->>D: Keep needs_attention<br/>wake_failed · the wake's error · round kept
+        G--xC: Operation failed<br/>tasks.instance_wake_failed
+      end
+    else waiting_for_review flagged publish_failed
+      opt the task's Instance sleeps
+        G->>I: Wake it and wait until it is ready<br/>instance.wake · see task/park-and-wake
+        %%> Errors:
+        %%> - a wake that fails flags `needs_attention` `wake_failed` and fails the Operation with `tasks.instance_wake_failed`; nothing is exported or pushed
+      end
       G->>GH: Retry the publication<br/>tasks.sync · tasks.publish · tasks.pr_ready · see task/publish-and-merge
       %%> What it does:
       %%> - the task keeps its Instance and approved commit; the retry exports the same commit, pushes it to the task's branch and opens or updates its pull request, under the task lock, as the first publication does
@@ -50,6 +68,7 @@ sequenceDiagram
       %%> What it does:
       %%> - reserves one `task-{id}-{uuid}` name on the first start; every later start, resumed start and retry reuses it, so the task and all its subtasks share one copy
       %%> - records that a start was requested before it asks for the copy, so a signal that comes between the refusal and the recorded wait still finds the task
+      %%> - a `running` or `reviewing` task whose Instance sleeps (it was woken for a round that a Gateway restart interrupted, or something else put it to sleep) is woken and waited on before the turn is resent; a wake that fails flags `needs_attention` `wake_failed` and fails with `tasks.instance_wake_failed` instead of sending a turn (see `task/park-and-wake`)
       alt macOS runner
         G->>D: Admit against the host's VM slots<br/>max_concurrent_vms · held slots · FIFO queue
         %%> What it does:

@@ -9,6 +9,7 @@ sequenceDiagram
   %% not built yet: conflict detection on a `push` to the default branch, with or without `auto_merge`; today GitHub's `push` only wakes automatic deployment, and only Factory's auto-merge admission reads `mergeable: false`
   %% not built yet: the new `needs_attention` reason `cleanup_failed` when the teardown after a merge fails; today a merge only records `merged_at` and nothing is torn down
   %% not built yet: `task:start` on a `waiting_for_review` task flagged `publish_failed` retries the publication (see `task/start`); today the flag's message says "Use task:complete to retry it", and `task:complete` publishes the approved commit before it destroys the Instance
+  %% not built yet: parking the Instance once the task only waits and waking it before a round (see `task/park-and-wake`); today the Instance stays awake while the pull request is open, and a round that finds it asleep ends as `needs_attention` `turn_failed`
   autonumber
   %% lane I icon=server pill=instance tone=amber
   %% lane G icon=gateway pill=reacts tone=blue
@@ -45,9 +46,19 @@ sequenceDiagram
       %%> - the merge queue touches only pull requests the Orbit GitHub App opened (`tasks.pr_merge.outside_author`) on the task's branch (`tasks.pr_merge.outside_task`), open and ready (`tasks.pr_merge.not_ready`), whose head has an approved review receipt (`tasks.pr_merge.review_required`) and green CI (`tasks.pr_merge.ci_not_green`); a pending fixup round blocks it
     end
   end
-  Note over G,GH: Pull request open · Instance alive<br/>task waiting_for_review until merge or close
+  Note over G,GH: Pull request open · Instance kept<br/>task waiting_for_review until merge or close
   %%> What it does:
   %%> - opening the pull request never completes the task or destroys its Instance: CI can still fail, a reviewer can request changes and the default branch can move
+  opt only waiting · Linux task Instance
+    G->>I: Park the task Instance<br/>instance.sleep · see task/park-and-wake
+    %%> Checks:
+    %%> - the pull request is open and ready with the approved commit as its head, no agent turn is pending or still unsettled, no check runs, no publication step is in flight and no round waits to start
+    %%> What it does:
+    %%> - the Instance sleeps and gives its room on the node back; the task stays `waiting_for_review` with `parked_at`, and its checkout and receipts stay on disk
+    %%> - a sleep that is refused or fails leaves the Instance awake, as today, without flagging the task
+    %%> Not covered:
+    %%> - a macOS task VM cannot sleep and keeps its slot (see `task/slot-release`); a task flagged `needs_attention` before publication stays awake
+  end
   loop while the pull request is open
     alt trusted review feedback
       GH-)G: Changes requested · /fix comment<br/>pull_request_review · review comment · issue_comment
@@ -77,16 +88,28 @@ sequenceDiagram
         G->>D: Flag needs_attention<br/>ci_failed · Instance kept
         %%> What it does:
         %%> - no more rounds start; the operator reads the checks, then answers in Conn, retries, or cancels the task
+        %%> - the task now only waits, so its Instance parks (see `task/park-and-wake`)
       end
     end
     opt a fixup round started<br/>every branch except the third red round
-      G->>I: Fixup round in the same Instance<br/>implementer · tasks.check · reviewer
+      G->>I: Wake a parked Instance and wait until it is ready<br/>instance.wake · see task/park-and-wake
       %%> What it does:
-      %%> - the implementer gets the feedback, the base to merge, or the failing checks; its delivery runs the Project check, and the reviewer reviews the new commit, as in the first round
-      %%> - the task shows `running` while the implementer works and `reviewing` while the reviewer works; the pull request stays open
-      I-->>G: Approved review receipt<br/>new commit
-      G->>GH: Push the new commit to the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
-      G->>D: Mark waiting_for_review<br/>publication updated · fixup subtask completed
+      %%> - an Instance that is still awake needs no wake; a parked one is woken, and the round waits until its Conn Server answers
+      alt wake fails or the Instance is not ready
+        I--xG: Wake failed
+        G->>D: Flag needs_attention<br/>wake_failed · round kept · no turn sent
+        %%> What it does:
+        %%> - the round does not start: the fixup subtask stays `todo`, a merge base is not marked tried and a red CI round is not counted; `task:start` wakes the Instance again and starts the round
+      else Instance awake and ready
+        G->>I: Fixup round in the same Instance<br/>implementer · tasks.check · reviewer
+        %%> What it does:
+        %%> - the implementer gets the feedback, the base to merge, or the failing checks; its delivery runs the Project check, and the reviewer reviews the new commit, as in the first round
+        %%> - the task shows `running` while the implementer works and `reviewing` while the reviewer works; the pull request stays open
+        I-->>G: Approved review receipt<br/>new commit
+        G->>GH: Push the new commit to the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
+        G->>D: Mark waiting_for_review<br/>publication updated · fixup subtask completed
+        G->>I: Park the task Instance again<br/>when only waiting · see task/park-and-wake
+      end
     end
   end
   alt pull request merged
@@ -95,9 +118,10 @@ sequenceDiagram
     %%> - the merged pull request is the one this task published; the Gateway waits for the task lock, so a running publication or fixup step ends first
     %%> - a merge is final even while a fixup round runs: the round's work dies with the Instance
     G->>D: Record merged_at
-    G->>I: Destroy the task Instance and model guard<br/>instance.destroy
+    G->>I: Destroy the task Instance and model guard<br/>instance.destroy · a parked Instance is not woken
     %%> What it does:
     %%> - takes a last usage reading for every agent, then destroys the Instance; core's destroy removes the task's AI Router key, so the model guard goes with it
+    %%> - a parked Instance was read when it parked and is destroyed asleep; core's destroy wakes it only to run the Project's teardown steps (see `task/park-and-wake`)
     alt Instance destroyed
       I-->>G: Instance gone
       G->>D: Mark completed<br/>ended_at · workflow stopped · reservation and slot released
@@ -110,7 +134,7 @@ sequenceDiagram
     end
   else pull request closed without merging
     GH-)G: pull_request closed · not merged
-    G->>I: Destroy the task Instance and model guard<br/>same teardown as task:cancel
+    G->>I: Destroy the task Instance and model guard<br/>same teardown as task:cancel · a parked Instance is not woken
     G->>D: Mark cancelled<br/>ended_at · open subtasks cancelled · slot released
     %%> What it does:
     %%> - reopening the pull request later does not restart the task; create a new task for the work
