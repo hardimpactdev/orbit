@@ -49,7 +49,7 @@ export const CLOSEUP_DEFINITIONS = [
   {
     id: 'arrowheads',
     title: 'Arrowheads',
-    note: 'Cross (9x9, 1.8px) matches; filled differs (sequence 9x10 sharp vs flowchart equilateral side 10 rounded); sequence has open async (-)), flowchart has circle (--o) (2x zoom)',
+    note: 'All chart types share src/arrows.ts primitives: filled equilateral side 10 (r=1.5), cross 9×9 (1.8px), sequence open 60° side 10 (-)), flowchart circle r=4 (--o) (2x zoom)',
     seqViewBox: [200, 116, 156, 108],
     fcSource: 'flowchart LR\n  A1[A] -->|filled| B1[B]\n  A2[A] --o|circle| B2[B]\n  A3[A] --x|cross| B3[B]',
     fcViewBox: [132, 32, 96, 176],
@@ -380,9 +380,9 @@ export function renderMatchTable(container, { seqWrap, fcWrap, closeupRefs, flow
   const seqLife = seqSvg?.querySelector('.life');
   const seqFrame = seqSvg?.querySelector('.frame');
   const seqEpill = seqSvg?.querySelector('.epill');
-  const seqFilledHead = seqFixSvg?.querySelector('path[d*=" z"]');
-  const seqOpenHead = seqFixSvg?.querySelector('.open');
-  const seqCrossHead = seqFixSvg?.querySelector('.x');
+  const seqFilledHead = seqFixSvg?.querySelector('.fc-head-arrow');
+  const seqOpenHead = seqFixSvg?.querySelector('.fc-head-open');
+  const seqCrossHead = seqFixSvg?.querySelector('.fc-head-cross');
 
   const fcShape = fcCardSvg?.querySelector('.fc-shape') || fcSvg?.querySelector('.fc-shape');
   const fcLbl = fcSvg?.querySelector('.fc-lbl:not(.fc-lbl-strong)') || fcCardSvg?.querySelector('.fc-lbl');
@@ -559,10 +559,10 @@ export function renderMatchTable(container, { seqWrap, fcWrap, closeupRefs, flow
     {
       group: 'Edges & Arrowheads',
       property: 'Filled arrowhead',
-      seq: `${measurePathSpan(seqFilledHead) || '9×10'} filled triangle`,
+      seq: describeRoundedArrowhead(seqFilledHead, 1.5),
       fc: describeRoundedArrowhead(fcArrowHead, flowchartOptions?.arrowheadRadius ?? 1.5),
-      status: 'differs',
-      note: 'Nick asked for equilateral rounded arrowheads on flowcharts and state diagrams',
+      status: (flowchartOptions?.arrowheadRadius ?? 1.5) === 1.5 ? 'aligned' : 'differs',
+      note: 'All chart types (sequence, flowchart, state) use the shared arrow module (src/arrows.ts)',
     },
     {
       group: 'Edges & Arrowheads',
@@ -570,15 +570,15 @@ export function renderMatchTable(container, { seqWrap, fcWrap, closeupRefs, flow
       seq: `${measurePathSpan(seqCrossHead) || '9×9'}, stroke ${pxNum(cs(seqCrossHead, 'stroke-width'))}, round cap`,
       fc: `${measurePathSpan(fcCrossHead) || '9×9'}, stroke ${pxNum(cs(fcCrossHead, 'stroke-width'))}, round cap`,
       status: cs(seqCrossHead, 'stroke-width') === cs(fcCrossHead, 'stroke-width') ? 'aligned' : 'differs',
-      note: 'Read from live .x and .fc-head-cross elements',
+      note: 'All chart types use the shared arrow module (src/arrows.ts); 9×9 cross, 1.8px stroke, round cap',
     },
     {
       group: 'Edges & Arrowheads',
-      property: 'Secondary head (open vs circle)',
-      seq: `${measurePathSpan(seqOpenHead) || '9×10'} open chevron, stroke ${pxNum(cs(seqOpenHead, 'stroke-width'))}`,
+      property: 'Open / circle head (-), --o)',
+      seq: `side 10 60° open chevron (${measurePathSpan(seqOpenHead) || '8.7×10'}), stroke ${pxNum(cs(seqOpenHead, 'stroke-width'))}`,
       fc: `r=${fcCircleHead?.getAttribute('r') || '4'} circle, stroke ${pxNum(cs(fcCircleHead, 'stroke-width'))}, fill --canvas`,
-      status: 'differs',
-      note: 'Sequence uses -) open async head; Mermaid flowcharts define --o circle heads with the same 1.6px stroke',
+      status: 'aligned',
+      note: 'All chart types use the shared arrow module (src/arrows.ts); sequence uses the open chevron (-)) and flowcharts use the circle (--o), both at 1.6px stroke',
     },
     {
       group: 'Pills & Frames',

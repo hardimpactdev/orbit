@@ -1,10 +1,14 @@
 import { renderSequenceDiagramSvg } from './src/index.ts';
 import {
+  CIRCLE_HEAD_RADIUS,
+  CROSS_HEAD_HALF,
   DEFAULT_ARROWHEAD_RADIUS,
   DEFAULT_ARROWHEAD_SIDE,
   arrowheadTrim,
   buildRoundedArrowheadPath,
+  edgeHeadTrim,
   edgeTargetOutwardOffset,
+  renderEdgeHead,
 } from './src/arrows.ts';
 import { renderFlowchartSvg } from './src/flowchart-renderer.ts';
 import { nodeFillStyle } from './src/flowchart-shapes.ts';
@@ -414,6 +418,67 @@ function buildArrowheadPreviewTarget(spec) {
   };
 }
 
+function buildPrimitivePreviewSvg(primitive, chartKind, radius, flat) {
+  const vw = 24;
+  const vh = 22;
+  const zoom = 6;
+  const rawTip = { x: 16, y: 11 };
+  const dir = { x: 1, y: 0 };
+  const isSeq = chartKind === 'sequence';
+  const isOld = chartKind === 'old';
+  const nodeStyle = !isSeq && flat ? 'flat' : 'elevated';
+  const target = isSeq
+    ? { box: { x: 16, y: -4, width: 10, height: 30 }, shape: 'rect' }
+    : { box: { x: 16, y: -6, width: 14, height: 34 }, shape: 'rect', linesCount: 1 };
+  const color = primitive === 'cross' ? 'var(--red)' : 'var(--muted)';
+  const edgeCls = isSeq ? 'edge' : 'fc-edge';
+  const bgSvg = isSeq
+    ? `<rect class="canvas" width="${vw}" height="${vh}"/><rect class="lane" x="-6" y="-6" width="38" height="34" rx="10"/><line class="life" x1="21" y1="0" x2="21" y2="${vh}"/>`
+    : `<rect class="canvas" width="${vw}" height="${vh}"/>`;
+  const shapeSvg = isSeq
+    ? `<rect class="act" x="16" y="-4" width="10" height="30" rx="3" style="fill:color-mix(in srgb,var(--blue) 22%,var(--card));stroke:color-mix(in srgb,var(--blue) 60%,transparent)"/>`
+    : chartKind === 'state'
+      ? `<rect class="fc-shape fc-toned" x="16" y="-6" width="14" height="34" rx="10"${nodeFillStyle('blue')}/>`
+      : `<rect class="fc-shape" x="16" y="-6" width="14" height="34" rx="10"/>`;
+
+  let edgeSvg;
+  let headSvg;
+  let layers;
+  if (isOld) {
+    const trim = primitive === 'arrow' ? 7 : primitive === 'circle' ? CIRCLE_HEAD_RADIUS * 2 : 0;
+    edgeSvg = `<path class="fc-edge" d="M0,11 L${rawTip.x - trim},11" style="stroke:${color}"/>`;
+    if (primitive === 'arrow') {
+      headSvg = `<polygon class="fc-head-arrow" points="16,11 7,16 7,6" style="fill:${color}"/>`;
+    } else if (primitive === 'open') {
+      headSvg = `<path class="open" d="M7,6 L16,11 L7,16" style="stroke:${color}"/>`;
+    } else if (primitive === 'cross') {
+      const r = CROSS_HEAD_HALF;
+      headSvg = `<path class="x" d="M${16 - r},${11 - r} l${r * 2},${r * 2} m0,-${r * 2} l-${r * 2},${r * 2}" style="stroke:${color}"/>`;
+    } else {
+      headSvg = `<circle class="fc-head-circle" cx="${16 - CIRCLE_HEAD_RADIUS}" cy="11" r="${CIRCLE_HEAD_RADIUS}" style="stroke:${color}"/>`;
+    }
+    layers = edgeSvg + headSvg + shapeSvg;
+  } else {
+    const headRadius = isSeq ? DEFAULT_ARROWHEAD_RADIUS : radius;
+    const offset = edgeTargetOutwardOffset(target, rawTip, dir, nodeStyle);
+    const tip = { x: rawTip.x - offset, y: rawTip.y };
+    const trim = edgeHeadTrim(primitive, dir, headRadius);
+    edgeSvg = `<path class="${edgeCls}" d="M0,11 L${tip.x - trim},11" style="stroke:${color}"/>`;
+    headSvg = renderEdgeHead(primitive, tip, { x: tip.x - 1, y: tip.y }, color, headRadius);
+    layers = edgeSvg + shapeSvg + headSvg;
+  }
+
+  const cls = `fc-svg ah-preview-svg${!isSeq && flat ? ' fc-flat' : ''}`;
+  const label = `${chartKind} ${primitive} arrowhead`;
+  return (
+    `<svg class="${cls}" viewBox="0 0 ${vw} ${vh}" width="${vw * zoom}" height="${vh * zoom}" ` +
+    `style="width:${vw * zoom}px;height:${vh * zoom}px;max-width:none;" role="img" aria-label="${label}">` +
+    bgSvg +
+    layers +
+    `</svg>`
+  );
+}
+
 function buildArrowheadPreviewSvg(spec, mode, radius, flat) {
   const vw = 24;
   const vh = 22;
@@ -493,6 +558,50 @@ function renderArrowheadShowcase(opts) {
     { label: 'Dark', cls: 'ah-band dark ah-dark' },
   ];
 
+  const seqCap = radius === DEFAULT_ARROWHEAD_RADIUS ? 'Sequence' : `Sequence (r=${DEFAULT_ARROWHEAD_RADIUS})`;
+  const primitiveSpecs = [
+    {
+      kind: 'arrow',
+      label: `Filled (->> / -->) · side ${DEFAULT_ARROWHEAD_SIDE}, r=${radius}`,
+      cols: [
+        { chart: 'old', caption: 'Old sharp 9×10' },
+        { chart: 'sequence', caption: seqCap },
+        { chart: 'flowchart', caption: 'Flowchart' },
+        { chart: 'state', caption: 'State' },
+      ],
+    },
+    {
+      kind: 'open',
+      label: `Open (-)) · 60°, side ${DEFAULT_ARROWHEAD_SIDE}, 1.6px`,
+      cols: [
+        { chart: 'old', caption: 'Old 9×10 open' },
+        { chart: 'sequence', caption: 'Sequence' },
+        { chart: 'flowchart', caption: 'Flowchart (shared)' },
+        { chart: 'state', caption: 'State (shared)' },
+      ],
+    },
+    {
+      kind: 'cross',
+      label: 'Cross (-x / --x) · 9×9, 1.8px',
+      cols: [
+        { chart: 'old', caption: 'Old 9×9 cross' },
+        { chart: 'sequence', caption: 'Sequence' },
+        { chart: 'flowchart', caption: 'Flowchart' },
+        { chart: 'state', caption: 'State (shared)' },
+      ],
+    },
+    {
+      kind: 'circle',
+      label: `Circle (--o) · r=${CIRCLE_HEAD_RADIUS}, 1.6px`,
+      cols: [
+        { chart: 'old', caption: 'Old r=4 circle' },
+        { chart: 'sequence', caption: 'Sequence (shared)' },
+        { chart: 'flowchart', caption: 'Flowchart' },
+        { chart: 'state', caption: 'State (shared)' },
+      ],
+    },
+  ];
+
   const wrap = document.createElement('div');
   wrap.className = 'ah-themes';
   for (const theme of themes) {
@@ -502,6 +611,36 @@ function renderArrowheadShowcase(opts) {
     title.className = 'ah-band-title';
     title.textContent = theme.label;
     band.append(title);
+
+    const primSub = document.createElement('div');
+    primSub.className = 'ah-sub-title';
+    primSub.textContent = 'Shared primitives across chart types (src/arrows.ts)';
+    const primGrid = document.createElement('div');
+    primGrid.className = 'ah-prim-grid';
+    for (const pSpec of primitiveSpecs) {
+      const cell = document.createElement('div');
+      cell.className = 'ah-dir-cell';
+      const lbl = document.createElement('div');
+      lbl.className = 'ah-dir-label';
+      lbl.textContent = pSpec.label;
+      const pair = document.createElement('div');
+      pair.className = 'ah-pair';
+      for (const col of pSpec.cols) {
+        const item = document.createElement('div');
+        item.className = 'ah-item';
+        const svgHost = document.createElement('div');
+        svgHost.className = 'flow ah-preview-wrap';
+        svgHost.innerHTML = buildPrimitivePreviewSvg(pSpec.kind, col.chart, radius, flat);
+        const cap = document.createElement('span');
+        cap.className = 'ah-item-label';
+        cap.textContent = col.caption;
+        item.append(svgHost, cap);
+        pair.append(item);
+      }
+      cell.append(lbl, pair);
+      primGrid.append(cell);
+    }
+    band.append(primSub, primGrid);
 
     for (const group of groups) {
       const sub = document.createElement('div');

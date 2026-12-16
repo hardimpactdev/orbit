@@ -859,8 +859,15 @@
       margin: 0 0 6px;
     }
 
-    .ah-dir-grid + .ah-sub-title {
+    .ah-dir-grid + .ah-sub-title,
+    .ah-prim-grid + .ah-sub-title {
       margin-top: 12px;
+    }
+
+    .ah-prim-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(620px, 100%), 1fr));
+      gap: 10px;
     }
 
     .ah-dir-grid {
@@ -1003,7 +1010,7 @@
         <div class="card-header">
           <div>
             <h3>Arrowheads</h3>
-            <p class="desc">Old sharp 9×10, previous rounded (tip under the border), and fixed rounded (outer stroke edge, above the border) at 6× zoom, in light and dark.</p>
+            <p class="desc">Old heads alongside the shared primitives (filled, open, cross, circle) from <code>src/arrows.ts</code> on sequence, flowchart, and state charts, plus target and direction checks at 6× zoom, in light and dark.</p>
           </div>
           <span class="card-tag" id="arrowhead-compare-meta">6× zoom · r=1.5</span>
         </div>
