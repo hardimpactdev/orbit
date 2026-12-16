@@ -1540,11 +1540,14 @@ pub(crate) struct SidebarAgents<'a> {
 }
 
 impl<'a> SidebarAgents<'a> {
-    pub(crate) fn new<'p>(
+    pub(crate) fn from_subagents<'p, I>(
         shell: &'a ShellState,
-        projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+        subagents: impl Fn(&str) -> I,
         offline: Offline<'a>,
-    ) -> Self {
+    ) -> Self
+    where
+        I: IntoIterator<Item = &'p conn_state::SubagentRecord>,
+    {
         use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind;
         use conn_state::thread_details::ThreadAgentState;
 
@@ -1553,7 +1556,11 @@ impl<'a> SidebarAgents<'a> {
             .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none())
             .filter_map(|child| {
                 let parent = shell.agent_parent_id(child)?;
-                let state = ThreadAgentState::for_child(child, projection(parent));
+                let state = if ThreadAgentState::needs_parent_record(child) {
+                    ThreadAgentState::for_child_records(child, subagents(parent))
+                } else {
+                    ThreadAgentState::from_shell(child.status)
+                };
                 let working = (state == ThreadAgentState::Running
                     || (state == ThreadAgentState::Idle
                         && matches!(child.activity_run_status, Some(Some(_)))))
@@ -1579,13 +1586,11 @@ impl<'a> SidebarAgents<'a> {
             };
             let has_working_child = || {
                 working_for.contains(child.id.as_str())
-                    || projection(&child.id).is_some_and(|thread| {
-                        thread.current_subagents().any(|record| {
-                            ThreadAgentState::from_item(record.status) == ThreadAgentState::Running
-                                && record.remote_child.as_ref().is_some_and(|(_, remote_id)| {
-                                    shell.find_thread(remote_id).is_none()
-                                })
-                        })
+                    || subagents(&child.id).into_iter().any(|record| {
+                        ThreadAgentState::from_item(record.status) == ThreadAgentState::Running
+                            && record.remote_child.as_ref().is_some_and(|(_, remote_id)| {
+                                shell.find_thread(remote_id).is_none()
+                            })
                     })
             };
             let status = if can_wait && has_working_child() {

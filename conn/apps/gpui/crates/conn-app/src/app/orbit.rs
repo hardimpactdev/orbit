@@ -193,12 +193,13 @@ impl ConnApp {
         match outcome {
             Ok(result) => {
                 let profile_id = result.node.profile.as_ref().map(|profile| profile.id);
+                let profile_was_known = self.orbit.panel_profile_known();
                 let effects =
                     self.orbit
                         .apply_fetch(result, self.tokens.appearance, allow_theme_adopt);
                 self.orbit_tasks.set_orbit_profile_id(profile_id);
                 self.sync_linked_environments(cx);
-                if effects.panels_changed {
+                if effects.panels_changed || !profile_was_known {
                     self.reload_panel_addons(cx);
                 }
                 if let Some(reduce) = effects.reduce_transparency {

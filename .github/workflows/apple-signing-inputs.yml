@@ -116,7 +116,8 @@ jobs:
       && github.event.pull_request.user.id == 331678173
       && github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
-      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && (github.triggering_actor == 'orbit-nckrtl[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)
@@ -1083,7 +1084,8 @@ jobs:
       && github.event.pull_request.user.id == 331678173
       && github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
-      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && (github.triggering_actor == 'orbit-nckrtl[bot]'
+      || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)

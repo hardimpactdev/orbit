@@ -1040,6 +1040,8 @@ pub struct WebPanelHost {
     test_page: Option<Arc<dyn Cdp>>,
     #[cfg(any(test, feature = "test-support"))]
     invoked_tools_for_test: Vec<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    reloads_for_test: usize,
     _surface_sub: Subscription,
     bridge: Option<WebBridge>,
     attach_bridge_credentials: bool,
@@ -1300,6 +1302,7 @@ impl WebPanelHost {
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
         let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
         let ax_id = format!("web-panel-{}", config.id);
+        let panel_id = config.id.clone();
         let annotator_id = format!("web-panel.{}.{}", config.id, cx.entity_id().as_u64());
         let label = config.label;
         let preview_title = format!("{label} (panel)");
@@ -1312,8 +1315,10 @@ impl WebPanelHost {
         let bootstrap_prefix = webmcp_console_prefix.clone();
         let bootstrap_invoke_key = webmcp_invoke_key.clone();
         let surface = cx.new(|cx| {
+            // Every host of this panel id shares the panel's own profile; no other page uses it.
             let mut surface = IsolatedSurface::new_url(
                 surface_url,
+                conn_web::BrowserProfile::panel(panel_id),
                 ax_id,
                 label.clone(),
                 card_clip,
@@ -1395,6 +1400,8 @@ impl WebPanelHost {
             test_page,
             #[cfg(any(test, feature = "test-support"))]
             invoked_tools_for_test: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            reloads_for_test: 0,
             surface,
             _surface_sub: surface_sub,
             bridge,
@@ -1725,6 +1732,18 @@ impl WebPanelHost {
         &self.invoked_tools_for_test
     }
 
+    /// Stands in for the page posting a WebMCP message (`webmcp:tools_changed`, `webmcp:reset`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn webmcp_message_for_test(&mut self, value: &Value, cx: &mut Context<'_, Self>) {
+        self.handle_surface_message(value, cx);
+    }
+
+    /// How often [`Self::reload`] reloaded the page.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reloads_for_test(&self) -> usize {
+        self.reloads_for_test
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn page_loaded_for_test(&self, cx: &mut Context<'_, Self>) {
         let url = self.target_url.clone();
@@ -1887,6 +1906,12 @@ impl WebPanelHost {
         }
     }
 
+    /// Whether the panel's page is shown.
+    #[must_use]
+    pub fn is_visible(&self, cx: &gpui_kit::App) -> bool {
+        self.surface.read(cx).is_visible()
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         #[cfg(feature = "panel-mcp")]
         if let Some(bridge) = &self.bridge {
@@ -1901,6 +1926,10 @@ impl WebPanelHost {
 
     /// Reloads the web panel's current page and re-pushes theme/context once it finishes loading.
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.reloads_for_test += 1;
+        }
         self.page_loaded = false;
         self.live_tools = None;
         self.surface.read(cx).reload_page();
@@ -2222,6 +2251,87 @@ impl Render for WebPanelHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panel whose own browser profile cannot be made shows why, and no view is asked for in
+    /// any other profile, the shared Browser profile included. Chromium is a stand-in here: it
+    /// fails each profile it is asked to open, as a profile folder that cannot be created does.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_panel_whose_profile_cannot_open_shows_the_failure_and_opens_no_shared_view() {
+        use crate::isolated_surface::TestViewOpener;
+        use conn_web::{BrowserProfile, WebError};
+        use gpui_kit::test::TestWindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let asked = Rc::new(RefCell::new(Vec::<BrowserProfile>::new()));
+        let recorder = asked.clone();
+        let mut ctx = crate::shots::context();
+        let tokens = crate::shots::tokens_for("dark-ocean");
+        ctx.update(|cx| {
+            cx.set_global(TestViewOpener(Rc::new(move |profile| {
+                recorder.borrow_mut().push(profile.clone());
+                Err(WebError::Profile("the disk is read-only".to_owned()))
+            })));
+        });
+        let host_tokens = tokens.clone();
+        let (window, host) = crate::shots::open(&mut ctx, &tokens, (480.0, 320.0), move |w, cx| {
+            let config = WebPanelConfig {
+                id: "probe".to_owned(),
+                label: "Probe".to_owned(),
+                external_url: Some("http://127.0.0.1:5199".to_owned()),
+                is_preview_route: false,
+                static_root: None,
+                capabilities: Vec::new(),
+                registered_origins: HashSet::new(),
+                requests_store: None,
+            };
+            let context = WebPanelContext {
+                #[cfg(feature = "panel-api")]
+                requests_scope: None,
+                owner_key: "env:thread".to_owned(),
+                thread_id: Some("thread".to_owned()),
+                project_id: None,
+                workspace_root: None,
+                settings: None,
+                mcp: Default::default(),
+            };
+            WebPanelHost::new(
+                config,
+                host_tokens,
+                context,
+                conn_ui::chrome::CardClip::default(),
+                w,
+                cx,
+            )
+        });
+        for _ in 0..3 {
+            ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+                .expect("render");
+        }
+
+        assert_eq!(
+            *asked.borrow(),
+            vec![BrowserProfile::panel("probe")],
+            "one view was asked for, in the panel's own profile only"
+        );
+        let (surface_reason, host_reason, has_view) = ctx.update(|cx| {
+            let host = host.read(cx);
+            let surface = host.surface.read(cx);
+            (
+                surface.unavailable_reason(),
+                host.page_unavailable_reason(cx),
+                surface.has_view(),
+            )
+        });
+        assert!(!has_view, "no view opened");
+        let reason = surface_reason.expect("the panel says why it is empty");
+        assert!(
+            reason.contains("private browser storage") && reason.contains("the disk is read-only"),
+            "{reason}"
+        );
+        assert_eq!(host_reason.as_deref(), Some(reason.as_str()));
+    }
 
     #[test]
     fn tool_error_notices_reach_only_the_local_panel_and_carry_no_details() {
@@ -2686,6 +2796,7 @@ mc.registerTool({{
             entry_rel_path: None,
             synced: false,
             bundled: false,
+            placeholder: None,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -2752,6 +2863,7 @@ mc.registerTool({{
             entry_rel_path: None,
             synced: true,
             bundled: false,
+            placeholder: None,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -3047,6 +3159,7 @@ mc.registerTool({{
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
             bundled: false,
+            placeholder: None,
         };
         let static_cfg = WebPanelConfig::for_addon(&local_static);
         assert!(!static_cfg.is_preview_route);
@@ -3576,6 +3689,7 @@ mc.registerTool({{
                 entry_rel_path: Some("dist/index.html".to_owned()),
                 synced: false,
                 bundled,
+                placeholder: None,
             }
         };
         for (why, addon) in [

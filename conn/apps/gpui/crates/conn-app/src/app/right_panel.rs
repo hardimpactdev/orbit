@@ -394,10 +394,16 @@ impl ConnApp {
         &mut self,
         cx: &mut Context<'_, Self>,
     ) -> std::sync::Arc<[crate::panels::addons::PanelAddon]> {
-        let mut addons = crate::panels::addons::load_profile_addons(
-            self.orbit.profile_panel_section().as_ref(),
-            &self.orbit.profile_panels,
-        );
+        use crate::panels::addons::{ProfilePanels, load_panel_catalog};
+        let section = self.orbit.profile_panel_section();
+        let mut addons = load_panel_catalog(if self.orbit.panel_profile_known() {
+            ProfilePanels::Known {
+                section: section.as_ref(),
+                descriptors: &self.orbit.profile_panels,
+            }
+        } else {
+            ProfilePanels::NotLoaded
+        });
         self.panel_route_overrides.retain(|id, _| {
             addons
                 .iter()
@@ -943,13 +949,14 @@ impl ConnApp {
         let mut tabs: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER
             .into_iter()
             .filter(crate::panels::is_tab_enabled)
+            .filter(|tab| !crate::panels::tab_hidden_by_profile(tab, &self.panel_addons))
             .filter(|tab| match tab {
                 RightPanelTab::Browser | RightPanelTab::Tasks => true,
                 _ => thread,
             })
             .collect();
         for addon in self.panel_addons.iter() {
-            if !has_project && addon.manifest.needs_project {
+            if addon.is_hidden() || (!has_project && addon.manifest.needs_project) {
                 continue;
             }
             if addon.manifest.needs_project && !thread {
@@ -1035,6 +1042,9 @@ pub(crate) fn resolve_menu_shortcut_tab(
     addons: &[crate::panels::addons::PanelAddon],
 ) -> Option<RightPanelTab> {
     let tab = RightPanelTab::from_menu_shortcut(key)?;
+    if crate::panels::tab_hidden_by_profile(&tab, addons) {
+        return None;
+    }
     if tab == RightPanelTab::Api {
         return crate::panels::api_client_addon(addons)
             .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));

@@ -542,6 +542,7 @@ fn swapping(b: &Box_, version: &str) -> InstallRecord {
         outcome: InstallOutcome::Swapping,
         error: None,
         error_code: None,
+        busy_reason: None,
         at: Utc::now(),
     };
     write_json(&record_path(&b.node.state), &record).unwrap();
@@ -970,6 +971,7 @@ fn seed_post_step1_mac_node() -> (Box_, Vec<u8>, String) {
             outcome: InstallOutcome::Installed,
             error: None,
             error_code: None,
+            busy_reason: None,
             at: Utc::now(),
         },
     )
@@ -1321,6 +1323,7 @@ fn macos_fixed_path_restart_and_interruption_recovery() {
             outcome: InstallOutcome::Swapping,
             error: None,
             error_code: None,
+            busy_reason: None,
             at: Utc::now(),
         },
     )
@@ -1376,6 +1379,7 @@ fn macos_fixed_path_restart_and_interruption_recovery() {
             outcome: InstallOutcome::Swapping,
             error: None,
             error_code: None,
+            busy_reason: None,
             at: Utc::now(),
         },
     )
@@ -1411,6 +1415,7 @@ fn macos_fixed_path_restart_and_interruption_recovery() {
             outcome: InstallOutcome::Swapping,
             error: None,
             error_code: None,
+            busy_reason: None,
             at: Utc::now(),
         },
     )

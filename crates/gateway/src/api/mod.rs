@@ -39,6 +39,8 @@ mod conn_tests;
 #[cfg(test)]
 mod idempotency_tests;
 #[cfg(test)]
+mod resolve_tests;
+#[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
 mod scaleset_macos_tests;

@@ -50,6 +50,9 @@ name = "cef_smoke"
 [[example]]
 name = "ensure_cef"
 
+[[example]]
+name = "cef_profile_isolation"
+
 [[test]]
 name = "early_malloc_zone"
 harness = false

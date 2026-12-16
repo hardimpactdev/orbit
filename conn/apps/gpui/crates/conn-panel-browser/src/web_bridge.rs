@@ -2246,6 +2246,7 @@ mod tests {
             platforms: Vec::new(),
             // During rollout, rows may declare both `api.send` and the retired `orbit.gateway`.
             capabilities: vec![CAPABILITY_API_SEND.to_owned(), "orbit.gateway".to_owned()],
+            webmcp: false,
             tools: Vec::new(),
         };
         let addon = addon_from_orbit_panel(&descriptor).expect("orbit profile panel");
