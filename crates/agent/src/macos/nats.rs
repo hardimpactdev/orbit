@@ -689,7 +689,14 @@ fn dispatch_order_with(
         },
         action::METRICS_EXPORTER_CONVERGE | action::METRICS_EXPORTER_REMOVE => {
             let result = if kind == action::METRICS_EXPORTER_CONVERGE {
-                metrics::converge(ctx, params)
+                if ctx.awaiting_fixed_path {
+                    Err(ActionError::coded(
+                        "tool.agent_migration_pending",
+                        "metrics exporter converge is deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
+                    ))
+                } else {
+                    metrics::converge(ctx, params)
+                }
             } else {
                 metrics::remove(params)
             };
@@ -1634,7 +1641,6 @@ mod tests {
         assert_eq!(tools[2]["error_code"], "tool.invalid");
     }
 
-    /// A swap whose receipt was never stored is abandoned: its plan file goes and the record says why.
     #[test]
     fn transient_legacy_path_defers_brew_observation_and_writes() {
         let mut c = ctx();
@@ -1678,6 +1684,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn transient_legacy_path_defers_metrics_exporter_converge_but_keeps_remove() {
+        let mut c = ctx();
+        c.runtime_version = Some("S1".into());
+        c.awaiting_fixed_path = true;
+
+        let converge = dispatch_order(&c, action::METRICS_EXPORTER_CONVERGE, &json!({}));
+        assert!(!converge.ok);
+        assert!(
+            converge
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("tool.agent_migration_pending:"),
+            "unexpected error: {:?}",
+            converge.error
+        );
+
+        // Removal still reaches `metrics::remove` without hitting the migration deferral guard.
+        let remove = dispatch_order(
+            &c,
+            action::METRICS_EXPORTER_REMOVE,
+            &json!({"unexpected": true}),
+        );
+        assert!(!remove.ok);
+        assert!(
+            remove
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("validation.failed:"),
+            "removal should reach metrics::remove validation, got {:?}",
+            remove.error
+        );
+    }
+
+    /// A swap whose receipt was never stored is abandoned: its plan file goes and the record says why.
     #[test]
     fn an_unstarted_swap_is_abandoned_when_dropped() {
         let dir = tempfile::tempdir().unwrap();
