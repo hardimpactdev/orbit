@@ -1,0 +1,1827 @@
+//! Hub-internal durable orchestration for automated Conn iOS Polar delivery on physical Mac `nick`.
+//!
+//! Invoked strictly from enabled, adopted, unpaused Gateway release automation when no Gateway
+//! self-update or fleet rollout is active. Uses existing `operations`, `operation_steps`,
+//! `operation_idempotency_keys`, and `activities` tables with zero new public endpoints or MCP
+//! tools:
+//!
+//! - One durable logical release Operation per `auto:commander-ios-arm64:<commit>`.
+//! - Agent retains unsigned/signed artifact bytes on `nick`; Hub sends typed sealed
+//!   `macos.polar_release` orders (`phase = "prepare"` then `phase = "deliver"`) via
+//!   `operations::send_order_receipt` with stable `step_order_id` names.
+//! - Revalidates GitHub canonical `refs/heads/main` eligibility, non-supersession, automation
+//!   gate, and fresh deployed `nick` agent readiness before dispatching `prepare` and before
+//!   dispatching `deliver`.
+//! - Releases the Polar lock between attempts during bounded offline/transient backoff, wakes on
+//!   scheduled backoff timers and immediately when `nick` returns online or updates its agent.
+//! - Keeps the exact same stable order ID on uncertain replay (timeout / restart / transport
+//!   error); advances to a fresh numbered step (`prepare-<n>` / `deliver-<n>`) ONLY on a settled
+//!   transient failure (`polar.unavailable`, `polar.busy`, `polar.session_unavailable`).
+//! - Never silently re-signs or retries permanent failures, and never blocks or pauses Gateway
+//!   or fleet release automation.
+
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use chrono::Utc;
+use orbit_gateway_core::db::{
+    self, Operation,
+    activities::{self, NewActivity},
+    idempotency::{self as idb, NewRecord},
+    tools,
+};
+use orbit_gateway_core::locks::{Key, ResourceKind};
+use orbit_gateway_core::macos_signing::hub_caller;
+use orbit_gateway_core::operations::{self, JobError, JobResult, Resumed, kinds};
+use orbit_proto::action;
+use orbit_proto::macos_signing::{Sha256Hex, is_valid_source_commit};
+use orbit_proto::polar_release::{
+    DeliveryStatus, POLAR_HOST, PolarOrder, PolarReceipt, error_code, release_id_for_commit,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{Notify, watch};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::github::GitHubError;
+use crate::github::release::polar::{
+    PolarDiscovery, PolarInspection, PolarRevalidation, PolarVerificationError,
+    VerifiedPolarRelease,
+};
+
+/// Audit command recorded in `activities` for Polar release automation events.
+pub(crate) const AUDIT_COMMAND: &str = "gateway:auto-polar:reconcile";
+
+/// Audit path recorded alongside [`AUDIT_COMMAND`].
+const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+
+/// Bounded retry delay when GitHub Polar authorization inspection fails transiently under
+/// webhook-driven release automation.
+pub(crate) const INSPECT_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Error code settled when a strictly newer verified Polar commit supersedes an open older one.
+pub(crate) const ERROR_SUPERSEDED: &str = "polar.superseded";
+
+/// Error code settled when `nick` returns a malformed or mismatched Polar receipt.
+pub(crate) const ERROR_BAD_RECEIPT: &str = "polar.bad_receipt";
+
+/// Step key recorded in `operation_steps` once `phase = "prepare"` succeeds.
+const STEP_PREPARED: &str = "prepared";
+
+/// Step key recorded in `operation_steps` once `phase = "deliver"` succeeds.
+const STEP_DELIVERED: &str = "delivered";
+
+/// Error code returned by `nick`'s `at_most_once` journal when an order started and the agent
+/// restarted before storing a receipt.
+const AGENT_INTERRUPTED_CODE: &str = orbit_gateway_core::operations::interrupt::CODE;
+
+/// Step key bounding `deliver` worker-ledger recovery after an agent-reported
+/// `operation.interrupted` receipt to at most one recovery probe.
+const STEP_DELIVER_INTERRUPTED_RECOVERY: &str = "deliver-interrupted-recovery";
+
+/// Process-local wake signal so an open Polar release job in backoff rechecks immediately when
+/// automation sees a newer commit or resumes.
+static POLAR_WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
+
+pub(crate) fn polar_wake() -> &'static Arc<Notify> {
+    POLAR_WAKE.get_or_init(|| Arc::new(Notify::new()))
+}
+
+/// Exclusive in-process lock key held ONLY while a Polar order is actively dispatched to `nick`.
+///
+/// Uses `ResourceKind::MacosSigning` scoped to `"nick"`, disjoint from `mini` (`SIGNING_HOST`).
+/// Claimed atomically together with [`polar_node_lock_key`] during active phase dispatch and
+/// released immediately between attempts so `nick` can update its agent between phases/retries
+/// without ever interrupting an in-flight build or delivery.
+#[must_use]
+pub(crate) fn polar_lock_key() -> Key {
+    Key::new(ResourceKind::MacosSigning, POLAR_HOST)
+}
+
+/// Exclusive `Node` lock key for `nick` claimed atomically alongside [`polar_lock_key`] only
+/// during active `prepare` / `deliver` dispatch so fleet `tool.update` never restarts `nick`'s
+/// agent mid-phase while still allowing unrelated fleet work and `mini` signing to proceed.
+#[must_use]
+pub(crate) fn polar_node_lock_key() -> Key {
+    Key::new(ResourceKind::Node, POLAR_HOST)
+}
+
+/// Canonical durable idempotency key for one logical Polar release (`auto:commander-ios-arm64:<commit>`).
+#[must_use]
+pub(crate) fn idempotency_key(source_commit: &str) -> String {
+    format!("auto:commander-ios-arm64:{source_commit}")
+}
+
+/// Bounded backoff and retry limits for offline/transient Polar delivery waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PolarBackoff {
+    /// Initial delay after the first transient or offline wait.
+    pub initial: Duration,
+    /// Maximum capped delay between scheduled wake probes.
+    pub max: Duration,
+    /// Maximum settled transient attempts (`polar.unavailable`, `polar.busy`,
+    /// `polar.session_unavailable`) permitted per phase before settling failed.
+    pub max_transient_attempts: u32,
+    /// Maximum consecutive uncertain transport/timeout replays per step before settling failed.
+    pub max_uncertain_replays: u32,
+}
+
+impl Default for PolarBackoff {
+    fn default() -> Self {
+        Self {
+            initial: Duration::from_secs(30),
+            max: Duration::from_secs(15 * 60),
+            max_transient_attempts: 288,
+            max_uncertain_replays: 16,
+        }
+    }
+}
+
+impl PolarBackoff {
+    /// Computes bounded exponential backoff delay for `wait_index` (`0` -> `initial`, doubling up
+    /// to `max`).
+    #[must_use]
+    pub(crate) fn delay_for(self, wait_index: u32) -> Duration {
+        let factor = 1_u32.checked_shl(wait_index.min(10)).unwrap_or(u32::MAX);
+        self.initial.saturating_mul(factor).min(self.max)
+    }
+}
+
+/// Typed durable Operation input stored in `operations.params` for `macos.polar_release`.
+///
+/// Contains only canonical CI provenance metadata and zero paths, secrets, or personal data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PolarOperationInput {
+    pub release_id: String,
+    pub source_commit: String,
+    pub ci_run_id: u64,
+    pub ci_run_attempt: u32,
+    pub checks_verdict_job_id: i64,
+    pub required_checks_job_id: i64,
+    pub idempotency_key: String,
+    pub target_agent_sha: Option<String>,
+}
+
+impl PolarOperationInput {
+    pub(crate) fn from_candidate(
+        candidate: &VerifiedPolarRelease,
+        target_agent_sha: Option<String>,
+    ) -> Result<Self, String> {
+        let release_id = release_id_for_commit(&candidate.source_commit).ok_or_else(|| {
+            "source_commit must be a 40-character lowercase hexadecimal Git SHA".to_owned()
+        })?;
+        let input = Self {
+            release_id,
+            source_commit: candidate.source_commit.clone(),
+            ci_run_id: candidate.run_id,
+            ci_run_attempt: candidate.run_attempt,
+            checks_verdict_job_id: candidate.checks_verdict_job_id,
+            required_checks_job_id: candidate.required_checks_job_id,
+            idempotency_key: idempotency_key(&candidate.source_commit),
+            target_agent_sha,
+        };
+        input.validate()?;
+        Ok(input)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !is_valid_source_commit(&self.source_commit) {
+            return Err(
+                "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+            );
+        }
+        let expected_release = format!("polar-{}", self.source_commit);
+        if self.release_id != expected_release {
+            return Err(format!(
+                "release_id {:?} must match {expected_release:?}",
+                self.release_id
+            ));
+        }
+        if self.ci_run_id == 0 || self.ci_run_attempt == 0 {
+            return Err("ci_run_id and ci_run_attempt must be positive".into());
+        }
+        let expected_key = idempotency_key(&self.source_commit);
+        if self.idempotency_key != expected_key {
+            return Err(format!(
+                "idempotency_key {:?} must match {expected_key:?}",
+                self.idempotency_key
+            ));
+        }
+        if let Some(sha) = self.target_agent_sha.as_deref()
+            && !is_valid_source_commit(sha)
+        {
+            return Err("target_agent_sha must be a 40-character lowercase hex SHA".into());
+        }
+        Ok(())
+    }
+}
+
+/// Durable summary of a validated `phase = "prepare"` receipt stored in `operation_steps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedStepRecord {
+    release_id: String,
+    source_commit: String,
+    marketing_version: String,
+    build_number: String,
+    unsigned_sha256: Sha256Hex,
+    evidence_sha256: Sha256Hex,
+    unsigned_bytes: u64,
+    attempt: u32,
+}
+
+/// Durable summary of a validated `phase = "deliver"` receipt stored in `operation_steps` and
+/// returned as the settled `macos.polar_release` Operation result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeliveredStepRecord {
+    pub release_id: String,
+    pub source_commit: String,
+    pub ci_run_id: u64,
+    pub ci_run_attempt: u32,
+    pub marketing_version: String,
+    pub build_number: String,
+    pub unsigned_sha256: Sha256Hex,
+    pub evidence_sha256: Sha256Hex,
+    pub unsigned_bytes: u64,
+    pub status: DeliveryStatus,
+    pub signed_sha256: Option<Sha256Hex>,
+    pub app_launched: bool,
+    pub attempt: u32,
+}
+
+/// Readiness posture of physical macOS host `nick` before dispatching a Polar phase order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PolarHostReadiness {
+    /// `nick` is registered, online, idle, and running the fresh deployed agent build.
+    Ready,
+    /// `nick` is not registered in this fleet.
+    NotRegistered,
+    /// `nick` is not a managed macOS agent node.
+    HostRefused(String),
+    /// `nick` is offline or has not yet reported its seal key.
+    Offline(String),
+    /// `nick` currently has an active node operation (e.g. `tool.update`).
+    BusyNode,
+    /// `nick` currently holds the scoped Polar lock.
+    BusyPolar,
+    /// `nick` is running an unmanaged or older `orbit-agent` build that must update first.
+    AgentOutdated(String),
+}
+
+/// Checks whether physical macOS host `nick` is ready to receive a sealed `macos.polar_release`
+/// order without racing an agent update or dispatching to an older agent build.
+pub(crate) async fn check_polar_host_ready(
+    gateway: &AppState,
+    expected_agent_sha: Option<&str>,
+) -> db::Result<PolarHostReadiness> {
+    let Some(node) = db::get_node(POLAR_HOST).await? else {
+        return Ok(PolarHostReadiness::NotRegistered);
+    };
+    if node.platform != "macos" || !node.agent {
+        return Ok(PolarHostReadiness::HostRefused(format!(
+            "approved Polar host {POLAR_HOST} is not a managed macOS agent node"
+        )));
+    }
+    if node.seal_key.is_none() || !gateway.presence.is_online(POLAR_HOST) {
+        return Ok(PolarHostReadiness::Offline(format!(
+            "Polar host {POLAR_HOST} is offline or unkeyed"
+        )));
+    }
+    if gateway.locks.held(&polar_node_lock_key())
+        || db::has_running_node_operation(POLAR_HOST).await?
+    {
+        return Ok(PolarHostReadiness::BusyNode);
+    }
+    if gateway.locks.held(&polar_lock_key()) {
+        return Ok(PolarHostReadiness::BusyPolar);
+    }
+
+    let heartbeat = gateway.presence.online_heartbeat(POLAR_HOST);
+    let running_sha = heartbeat
+        .as_ref()
+        .and_then(|hb| hb.runtime_version.as_deref())
+        .filter(|sha| is_valid_source_commit(sha));
+    let tool = tools::find(POLAR_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
+
+    let Some(running) = running_sha else {
+        return Ok(PolarHostReadiness::AgentOutdated(format!(
+            "waiting for {POLAR_HOST} to report a deployed orbit-agent release runtime_version"
+        )));
+    };
+    let Some(tool) = tool else {
+        return Ok(PolarHostReadiness::AgentOutdated(format!(
+            "waiting for {POLAR_HOST} managed orbit-agent tool registration"
+        )));
+    };
+    let tool_converged = tool.release.is_some()
+        && tool.installed_version.as_deref() == Some(running)
+        && tool.desired_version.as_deref() == Some(running);
+    if !tool_converged {
+        return Ok(PolarHostReadiness::AgentOutdated(format!(
+            "waiting for {POLAR_HOST} orbit-agent tool convergence (running={running}, installed={:?}, desired={:?})",
+            tool.installed_version, tool.desired_version
+        )));
+    }
+    if let Some(expected) = expected_agent_sha
+        && running != expected
+    {
+        return Ok(PolarHostReadiness::AgentOutdated(format!(
+            "waiting for {POLAR_HOST} orbit-agent update to {expected} (running={running})"
+        )));
+    }
+
+    Ok(PolarHostReadiness::Ready)
+}
+
+/// Outcome of one non-blocking Polar reconciliation pass inside `automation::tick`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PolarReconcileOutcome {
+    /// Nothing needed starting, or candidate is already running/settled/ineligible.
+    Idle,
+    /// Admitted and started a durable background `macos.polar_release` Operation.
+    Started(Uuid),
+    /// GitHub inspection failed transiently; recheck no later than `deadline`.
+    RetryAfter(tokio::time::Instant),
+}
+
+/// Reconciles automated Conn iOS Polar delivery inside the enabled, adopted, unpaused release
+/// automation loop without ever blocking Gateway releases, fleet rollouts, or `mini` signing.
+///
+/// Admits at most one durable `macos.polar_release` Operation per `auto:commander-ios-arm64:<commit>`
+/// and spawns its background recovery/delivery loop.
+pub(crate) async fn reconcile<G, GF>(
+    gateway: &AppState,
+    target_agent_sha: Option<&str>,
+    inspection: &PolarInspection,
+    mut gate_open: G,
+) -> db::Result<PolarReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+{
+    if !gate_open().await? {
+        return Ok(PolarReconcileOutcome::Idle);
+    }
+
+    let candidate = match &inspection.discovery {
+        PolarDiscovery::None => return Ok(PolarReconcileOutcome::Idle),
+        PolarDiscovery::Rejected(err) => {
+            record_rejection_if_new(err).await?;
+            return Ok(PolarReconcileOutcome::Idle);
+        }
+        PolarDiscovery::Candidate(candidate) => candidate,
+    };
+
+    let hub = match hub_caller(gateway).await {
+        Ok(caller) => caller,
+        Err(err) => {
+            record_audit_if_new(
+                candidate,
+                &idempotency_key(&candidate.source_commit),
+                "failed",
+                "failed",
+                Some(err.code()),
+                Some(&err.to_string()),
+                None,
+            )
+            .await?;
+            return Ok(PolarReconcileOutcome::Idle);
+        }
+    };
+
+    let key = idempotency_key(&candidate.source_commit);
+    if let Some(existing) =
+        idb::find(&hub.idempotency_scope, action::MACOS_POLAR_RELEASE, &key).await?
+    {
+        if let Some(op) = db::get_operation(existing.operation_id).await?
+            && op.status.is_open()
+        {
+            polar_wake().notify_one();
+        }
+        return Ok(PolarReconcileOutcome::Idle);
+    }
+
+    if let Some(newer) =
+        newer_or_equal_delivered_on_main(inspection, &candidate.source_commit).await?
+    {
+        record_audit_if_new(
+            candidate,
+            &key,
+            "superseded",
+            "succeeded",
+            Some(ERROR_SUPERSEDED),
+            Some(&format!(
+                "skipping older Polar commit {} because {newer} was already delivered",
+                candidate.source_commit
+            )),
+            None,
+        )
+        .await?;
+        return Ok(PolarReconcileOutcome::Idle);
+    }
+
+    let Some(node) = db::get_node(POLAR_HOST).await? else {
+        return Ok(PolarReconcileOutcome::Idle);
+    };
+    if node.platform != "macos" || !node.agent {
+        record_audit_if_new(
+            candidate,
+            &key,
+            "failed",
+            "failed",
+            Some(error_code::HOST_REFUSED),
+            Some("approved Polar host nick is not a managed macOS agent node"),
+            None,
+        )
+        .await?;
+        return Ok(PolarReconcileOutcome::Idle);
+    }
+
+    let input =
+        match PolarOperationInput::from_candidate(candidate, target_agent_sha.map(str::to_owned)) {
+            Ok(input) => input,
+            Err(msg) => {
+                record_audit_if_new(
+                    candidate,
+                    &key,
+                    "failed",
+                    "failed",
+                    Some(error_code::VALIDATION_FAILED),
+                    Some(&msg),
+                    None,
+                )
+                .await?;
+                return Ok(PolarReconcileOutcome::Idle);
+            }
+        };
+
+    if !gate_open().await? {
+        return Ok(PolarReconcileOutcome::Idle);
+    }
+
+    let input_json = serde_json::to_value(&input)
+        .map_err(|err| laravel::Error::msg(format!("serialize PolarOperationInput: {err}")))?;
+    let fingerprint = format!("polar:{}", candidate.source_commit);
+
+    let admitted = db::transaction(async |_| {
+        if idb::find(&hub.idempotency_scope, action::MACOS_POLAR_RELEASE, &key)
+            .await?
+            .is_some()
+        {
+            return Ok(AdmissionOutcome::AlreadyExists);
+        }
+        if newer_or_equal_delivered_on_main(inspection, &candidate.source_commit)
+            .await?
+            .is_some()
+        {
+            return Ok(AdmissionOutcome::AlreadyExists);
+        }
+        if open_polar_operation().await?.is_some() {
+            return Ok(AdmissionOutcome::OtherOpen);
+        }
+
+        let op = operations::record(POLAR_HOST, kinds::MACOS_POLAR_RELEASE, input_json).await?;
+        idb::store(
+            &NewRecord {
+                caller: &hub.idempotency_scope,
+                scope: action::MACOS_POLAR_RELEASE,
+                key: &key,
+                fingerprint: &fingerprint,
+                secret_verifier: None,
+                operation_id: op.id,
+            },
+            Utc::now(),
+        )
+        .await?;
+        Ok(AdmissionOutcome::Admitted(Box::new(op)))
+    })
+    .await?;
+
+    match admitted {
+        AdmissionOutcome::AlreadyExists => Ok(PolarReconcileOutcome::Idle),
+        AdmissionOutcome::OtherOpen => {
+            // Wake the currently open older Polar operation so it revalidates and yields cleanly.
+            polar_wake().notify_one();
+            Ok(PolarReconcileOutcome::Idle)
+        }
+        AdmissionOutcome::Admitted(op) => {
+            let op = *op;
+            let op_id = op.id;
+            operations::run(gateway, op, move |state| {
+                run_polar_operation_live(state, op_id, input)
+            });
+            Ok(PolarReconcileOutcome::Started(op_id))
+        }
+    }
+}
+
+enum AdmissionOutcome {
+    Admitted(Box<Operation>),
+    AlreadyExists,
+    OtherOpen,
+}
+
+/// Resumes a running durable `macos.polar_release` Operation after a Gateway restart.
+///
+/// Called from `crates/gateway/src/operations.rs::resumable`. Holds no permanent lock across
+/// backoff intervals; each phase dispatch claims [`polar_lock_key`] only while active.
+pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
+    if op.node != POLAR_HOST {
+        return None;
+    }
+    let input: PolarOperationInput = serde_json::from_value(op.input.clone()).ok()?;
+    input.validate().ok()?;
+    let state = state.clone();
+    let op_id = op.id;
+    let job: operations::Job = Box::pin(run_polar_operation_live(state, op_id, input));
+    Some(Resumed::from(job))
+}
+
+/// Checks whether Gateway release automation is currently enabled, unpaused, and idle (no active
+/// Gateway self-update or running fleet rollout).
+pub(crate) async fn is_automation_open() -> db::Result<bool> {
+    let row = db::sql("SELECT enabled, pause FROM gateway_release_automation WHERE id = 1")?
+        .select_one()
+        .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let enabled = row.try_get::<i64>(0)? != 0;
+    let pause: Option<String> = row.try_get(1)?;
+    if !enabled || pause.is_some() {
+        return Ok(false);
+    }
+    if super::records::active().await? {
+        return Ok(false);
+    }
+    let fleet_status: Option<String> =
+        db::sql("SELECT json_extract(latest, '$.status') FROM gateway_fleet_rollout WHERE id = 1")?
+            .select_one()
+            .await?
+            .map(|row| row.try_get::<Option<String>>(0))
+            .transpose()?
+            .flatten();
+    Ok(fleet_status.as_deref() != Some("running"))
+}
+
+/// Live entry point for a `macos.polar_release` durable Operation (both fresh start and restart
+/// recovery).
+async fn run_polar_operation_live(
+    gateway: AppState,
+    operation_id: Uuid,
+    input: PolarOperationInput,
+) -> JobResult {
+    let service = super::service().await.map_err(|err| {
+        JobError::coded(
+            error_code::UNAVAILABLE,
+            format!("gateway release service unavailable: {err}"),
+        )
+    })?;
+    let settings = service.settings.clone();
+    let source = service.source.clone();
+    let api = gateway.github_api.clone();
+
+    run_polar_operation(
+        gateway,
+        operation_id,
+        input,
+        PolarBackoff::default(),
+        move || {
+            let settings = settings.clone();
+            async move { Ok(settings.current().is_ok() && is_automation_open().await?) }
+        },
+        move |commit, run_id, run_attempt| {
+            let source = source.clone();
+            let api = api.clone();
+            async move {
+                tokio::time::timeout(
+                    crate::github::release::CHECK_TIMEOUT,
+                    source.revalidate_polar_release(&api, &commit, run_id, run_attempt),
+                )
+                .await
+                .unwrap_or(Err(GitHubError::Unavailable))
+            }
+        },
+    )
+    .await
+}
+
+/// Core durable two-phase Polar release state machine (`prepare` -> `deliver`).
+///
+/// Injectable `gate_open`, `revalidate`, and `backoff` allow deterministic offline testing of
+/// gating, supersession, transient retry with fresh numbered steps, uncertain replay with stable
+/// order IDs, restart recovery, and permanent failure refusal.
+pub(crate) async fn run_polar_operation<G, GF, R, RF>(
+    gateway: AppState,
+    operation_id: Uuid,
+    input: PolarOperationInput,
+    backoff: PolarBackoff,
+    mut gate_open: G,
+    mut revalidate: R,
+) -> JobResult
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    R: FnMut(String, u64, u32) -> RF + Send,
+    RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+{
+    if let Err(msg) = input.validate() {
+        return Err(JobError::coded(error_code::VALIDATION_FAILED, msg));
+    }
+
+    // If `deliver` already completed before a crash right before `finish_operation`, replay it.
+    if let Some(done) = operations::load_step(STEP_DELIVERED)
+        .await
+        .map_err(|err| JobError::coded("polar.db_error", err))?
+    {
+        return Ok(done);
+    }
+
+    let mut presence_rx = gateway.presence.changes();
+
+    // Phase 1: Prepare (skipped cleanly on resume if `prepared` step is already recorded).
+    let prepared = match operations::load_step(STEP_PREPARED)
+        .await
+        .map_err(|err| JobError::coded("polar.db_error", err))?
+    {
+        Some(value) => serde_json::from_value::<PreparedStepRecord>(value).map_err(|err| {
+            JobError::coded(
+                error_code::EVIDENCE_INVALID,
+                format!("corrupt stored prepared step: {err}"),
+            )
+        })?,
+        None => {
+            run_prepare_phase(
+                &gateway,
+                operation_id,
+                &input,
+                backoff,
+                &mut presence_rx,
+                &mut gate_open,
+                &mut revalidate,
+            )
+            .await?
+        }
+    };
+
+    // Phase 2: Deliver (always revalidates GitHub eligibility, non-supersession, automation gate,
+    // and nick readiness before every dispatch).
+    let delivered = run_deliver_phase(
+        &gateway,
+        operation_id,
+        &input,
+        &prepared,
+        backoff,
+        &mut presence_rx,
+        &mut gate_open,
+        &mut revalidate,
+    )
+    .await?;
+
+    let result_value = serde_json::to_value(&delivered)
+        .map_err(|err| JobError::coded(ERROR_BAD_RECEIPT, format!("encode Polar result: {err}")))?;
+    operations::record_step(STEP_DELIVERED, &result_value)
+        .await
+        .map_err(|err| JobError::coded("polar.db_error", err))?;
+
+    if let Err(err) = record_delivery_success(operation_id, &input, &delivered).await {
+        tracing::warn!(%err, id = %operation_id, "record Polar delivery success activity");
+    }
+
+    Ok(result_value)
+}
+
+async fn run_prepare_phase<G, GF, R, RF>(
+    gateway: &AppState,
+    operation_id: Uuid,
+    input: &PolarOperationInput,
+    backoff: PolarBackoff,
+    presence_rx: &mut watch::Receiver<u64>,
+    gate_open: &mut G,
+    revalidate: &mut R,
+) -> Result<PreparedStepRecord, JobError>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    R: FnMut(String, u64, u32) -> RF + Send,
+    RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+{
+    let mut wait_index: u32 = 0;
+    let mut uncertain_replays: u32 = 0;
+
+    loop {
+        let attempt = next_phase_attempt("prepare").await?;
+        if attempt >= backoff.max_transient_attempts {
+            return Err(fail_and_audit(
+                operation_id,
+                input,
+                error_code::UNAVAILABLE,
+                format!(
+                    "Polar prepare exceeded maximum transient attempts ({})",
+                    backoff.max_transient_attempts
+                ),
+            )
+            .await);
+        }
+
+        if !check_gate_and_eligibility(
+            gateway,
+            operation_id,
+            input,
+            backoff,
+            &mut wait_index,
+            presence_rx,
+            gate_open,
+            revalidate,
+        )
+        .await?
+        {
+            continue;
+        }
+
+        let Some(claim) = acquire_nick_for_dispatch(
+            gateway,
+            operation_id,
+            input,
+            backoff,
+            &mut wait_index,
+            presence_rx,
+        )
+        .await?
+        else {
+            continue;
+        };
+
+        let order = PolarOrder::Prepare {
+            release_id: input.release_id.clone(),
+            source_commit: input.source_commit.clone(),
+            ci_run_id: input.ci_run_id,
+            ci_run_attempt: input.ci_run_attempt,
+        };
+        if let Err(msg) = order.validate() {
+            drop(claim);
+            return Err(
+                fail_and_audit(operation_id, input, error_code::VALIDATION_FAILED, msg).await,
+            );
+        }
+
+        let step_name = format!("prepare-{attempt}");
+        let reply = send_polar_step(gateway, &step_name, &order).await;
+        // Release the Polar lock immediately before any backoff, audit, or next phase check.
+        drop(claim);
+
+        match reply {
+            Ok(action_result) if action_result.ok => {
+                let receipt: PolarReceipt =
+                    serde_json::from_value(action_result.output).map_err(|err| {
+                        JobError::coded(
+                            ERROR_BAD_RECEIPT,
+                            format!("malformed Polar prepare receipt: {err}"),
+                        )
+                    })?;
+                if let Err(msg) = receipt.validate_against(&order) {
+                    return Err(fail_and_audit(operation_id, input, ERROR_BAD_RECEIPT, msg).await);
+                }
+                let PolarReceipt::Prepared {
+                    release_id,
+                    source_commit,
+                    marketing_version,
+                    build_number,
+                    unsigned_sha256,
+                    evidence_sha256,
+                    unsigned_bytes,
+                } = receipt
+                else {
+                    return Err(fail_and_audit(
+                        operation_id,
+                        input,
+                        ERROR_BAD_RECEIPT,
+                        "expected prepared receipt for prepare order".into(),
+                    )
+                    .await);
+                };
+
+                let record = PreparedStepRecord {
+                    release_id,
+                    source_commit,
+                    marketing_version,
+                    build_number,
+                    unsigned_sha256,
+                    evidence_sha256,
+                    unsigned_bytes,
+                    attempt,
+                };
+                let value = serde_json::to_value(&record).map_err(|err| {
+                    JobError::coded(ERROR_BAD_RECEIPT, format!("encode prepared step: {err}"))
+                })?;
+                operations::record_step(STEP_PREPARED, &value)
+                    .await
+                    .map_err(|err| JobError::coded("polar.db_error", err))?;
+
+                tracing::info!(
+                    id = %operation_id,
+                    commit = %input.source_commit,
+                    build = %record.build_number,
+                    version = %record.marketing_version,
+                    attempt,
+                    "completed Polar prepare phase on nick"
+                );
+                return Ok(record);
+            }
+            Ok(action_result) => {
+                let code = action_result
+                    .error_code
+                    .as_deref()
+                    .unwrap_or(orbit_proto::ACTION_FAILED);
+                let msg = action_result
+                    .error
+                    .as_deref()
+                    .unwrap_or("Polar prepare phase failed");
+                if code == orbit_proto::rpc::CANCELLED {
+                    return Err(orbit_proto::rpc::cancelled());
+                }
+                if error_code::is_transient(code) || code == AGENT_INTERRUPTED_CODE {
+                    record_settled_transient("prepare", attempt, code).await?;
+                    uncertain_replays = 0;
+                    let delay = backoff.delay_for(wait_index);
+                    wait_index = wait_index.saturating_add(1);
+                    tracing::info!(
+                        id = %operation_id,
+                        commit = %input.source_commit,
+                        attempt,
+                        error_code = code,
+                        delay_secs = delay.as_secs(),
+                        "Polar prepare settled with retryable error; advancing step after backoff"
+                    );
+                    let _ = record_operation_transient(operation_id, input, code, msg).await;
+                    wait_for_retry_or_return(gateway, delay, presence_rx, code == error_code::BUSY)
+                        .await?;
+                    continue;
+                }
+                return Err(fail_and_audit(operation_id, input, code, msg.to_owned()).await);
+            }
+            Err(err) => {
+                if err.code() == orbit_proto::rpc::CANCELLED
+                    || err.code() == "operation.order_id_invalid"
+                {
+                    return Err(err);
+                }
+                // Uncertain outcome (timeout/transport): do NOT advance step number so replay uses
+                // the exact same stable order ID against nick's journal.
+                uncertain_replays = uncertain_replays.saturating_add(1);
+                if uncertain_replays > backoff.max_uncertain_replays {
+                    return Err(fail_and_audit(
+                        operation_id,
+                        input,
+                        err.code(),
+                        format!(
+                            "Polar prepare uncertain replay limit ({}) exceeded: {}",
+                            backoff.max_uncertain_replays,
+                            err.message()
+                        ),
+                    )
+                    .await);
+                }
+                let delay = backoff.delay_for(wait_index);
+                wait_index = wait_index.saturating_add(1);
+                tracing::warn!(
+                    id = %operation_id,
+                    commit = %input.source_commit,
+                    attempt,
+                    replay = uncertain_replays,
+                    error_code = err.code(),
+                    delay_secs = delay.as_secs(),
+                    "Polar prepare outcome uncertain; replaying same stable order ID after backoff"
+                );
+                let _ = record_operation_transient(operation_id, input, err.code(), err.message())
+                    .await;
+                wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal phase runner threading prepared record, gate, revalidation, and presence watcher"
+)]
+async fn run_deliver_phase<G, GF, R, RF>(
+    gateway: &AppState,
+    operation_id: Uuid,
+    input: &PolarOperationInput,
+    prepared: &PreparedStepRecord,
+    backoff: PolarBackoff,
+    presence_rx: &mut watch::Receiver<u64>,
+    gate_open: &mut G,
+    revalidate: &mut R,
+) -> Result<DeliveredStepRecord, JobError>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    R: FnMut(String, u64, u32) -> RF + Send,
+    RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+{
+    let mut wait_index: u32 = 0;
+    let mut uncertain_replays: u32 = 0;
+
+    loop {
+        let attempt = next_phase_attempt("deliver").await?;
+        if attempt >= backoff.max_transient_attempts {
+            return Err(fail_and_audit(
+                operation_id,
+                input,
+                error_code::UNAVAILABLE,
+                format!(
+                    "Polar deliver exceeded maximum transient attempts ({})",
+                    backoff.max_transient_attempts
+                ),
+            )
+            .await);
+        }
+
+        // Always revalidate automation gate, GitHub eligibility, and non-supersession before deliver.
+        if !check_gate_and_eligibility(
+            gateway,
+            operation_id,
+            input,
+            backoff,
+            &mut wait_index,
+            presence_rx,
+            gate_open,
+            revalidate,
+        )
+        .await?
+        {
+            continue;
+        }
+
+        let Some(claim) = acquire_nick_for_dispatch(
+            gateway,
+            operation_id,
+            input,
+            backoff,
+            &mut wait_index,
+            presence_rx,
+        )
+        .await?
+        else {
+            continue;
+        };
+
+        let order = PolarOrder::Deliver {
+            release_id: input.release_id.clone(),
+            source_commit: input.source_commit.clone(),
+            ci_run_id: input.ci_run_id,
+            ci_run_attempt: input.ci_run_attempt,
+            build_number: prepared.build_number.clone(),
+            unsigned_sha256: prepared.unsigned_sha256.clone(),
+            evidence_sha256: prepared.evidence_sha256.clone(),
+        };
+        if let Err(msg) = order.validate() {
+            drop(claim);
+            return Err(
+                fail_and_audit(operation_id, input, error_code::VALIDATION_FAILED, msg).await,
+            );
+        }
+
+        let step_name = format!("deliver-{attempt}");
+        let reply = send_polar_step(gateway, &step_name, &order).await;
+        // Release the Polar lock immediately before any backoff or settlement.
+        drop(claim);
+
+        match reply {
+            Ok(action_result) if action_result.ok => {
+                let receipt: PolarReceipt =
+                    serde_json::from_value(action_result.output).map_err(|err| {
+                        JobError::coded(
+                            ERROR_BAD_RECEIPT,
+                            format!("malformed Polar deliver receipt: {err}"),
+                        )
+                    })?;
+                if let Err(msg) = receipt.validate_against(&order) {
+                    return Err(fail_and_audit(operation_id, input, ERROR_BAD_RECEIPT, msg).await);
+                }
+                let PolarReceipt::Delivered {
+                    release_id,
+                    source_commit,
+                    marketing_version,
+                    build_number,
+                    unsigned_sha256,
+                    status,
+                    signed_sha256,
+                    app_launched,
+                } = receipt
+                else {
+                    return Err(fail_and_audit(
+                        operation_id,
+                        input,
+                        ERROR_BAD_RECEIPT,
+                        "expected delivered receipt for deliver order".into(),
+                    )
+                    .await);
+                };
+                if marketing_version != prepared.marketing_version
+                    || build_number != prepared.build_number
+                    || unsigned_sha256 != prepared.unsigned_sha256
+                    || app_launched
+                {
+                    return Err(fail_and_audit(
+                        operation_id,
+                        input,
+                        ERROR_BAD_RECEIPT,
+                        "deliver receipt metadata disagreed with prepared Polar release".into(),
+                    )
+                    .await);
+                }
+
+                let delivered = DeliveredStepRecord {
+                    release_id,
+                    source_commit,
+                    ci_run_id: input.ci_run_id,
+                    ci_run_attempt: input.ci_run_attempt,
+                    marketing_version,
+                    build_number,
+                    unsigned_sha256,
+                    evidence_sha256: prepared.evidence_sha256.clone(),
+                    unsigned_bytes: prepared.unsigned_bytes,
+                    status,
+                    signed_sha256,
+                    app_launched,
+                    attempt,
+                };
+                tracing::info!(
+                    id = %operation_id,
+                    commit = %input.source_commit,
+                    build = %delivered.build_number,
+                    version = %delivered.marketing_version,
+                    status = %delivered.status,
+                    attempt,
+                    "completed Polar deliver phase on nick"
+                );
+                return Ok(delivered);
+            }
+            Ok(action_result) => {
+                let code = action_result
+                    .error_code
+                    .as_deref()
+                    .unwrap_or(orbit_proto::ACTION_FAILED);
+                let msg = action_result
+                    .error
+                    .as_deref()
+                    .unwrap_or("Polar deliver phase failed");
+                if code == orbit_proto::rpc::CANCELLED {
+                    return Err(orbit_proto::rpc::cancelled());
+                }
+                if error_code::is_transient(code) {
+                    record_settled_transient("deliver", attempt, code).await?;
+                    uncertain_replays = 0;
+                    let delay = backoff.delay_for(wait_index);
+                    wait_index = wait_index.saturating_add(1);
+                    tracing::info!(
+                        id = %operation_id,
+                        commit = %input.source_commit,
+                        attempt,
+                        error_code = code,
+                        delay_secs = delay.as_secs(),
+                        "Polar deliver settled with transient error; advancing step after backoff"
+                    );
+                    let _ = record_operation_transient(operation_id, input, code, msg).await;
+                    wait_for_retry_or_return(gateway, delay, presence_rx, code == error_code::BUSY)
+                        .await?;
+                    continue;
+                }
+                if code == AGENT_INTERRUPTED_CODE {
+                    // Agent journaled `operation.interrupted` after restarting mid-deliver.
+                    // Allow at most ONE bounded recovery step through nick's worker ledger:
+                    // nick replays `AlreadyInstalled` when confirmed or fails closed with
+                    // `polar.deliver_failed` on ambiguous state (never blindly re-signing).
+                    let already_recovered =
+                        operations::load_step(STEP_DELIVER_INTERRUPTED_RECOVERY)
+                            .await
+                            .map_err(|err| JobError::coded("polar.db_error", err))?
+                            .is_some();
+                    if already_recovered {
+                        return Err(fail_and_audit(
+                            operation_id,
+                            input,
+                            error_code::DELIVER_FAILED,
+                            "Polar deliver was interrupted again during worker-ledger recovery; refusing further automatic retries".into(),
+                        )
+                        .await);
+                    }
+                    operations::record_step(
+                        STEP_DELIVER_INTERRUPTED_RECOVERY,
+                        &json!({
+                            "from_attempt": attempt,
+                            "at": Utc::now(),
+                        }),
+                    )
+                    .await
+                    .map_err(|err| JobError::coded("polar.db_error", err))?;
+                    record_settled_transient("deliver", attempt, code).await?;
+                    uncertain_replays = 0;
+                    let delay = backoff.delay_for(wait_index);
+                    wait_index = wait_index.saturating_add(1);
+                    tracing::warn!(
+                        id = %operation_id,
+                        commit = %input.source_commit,
+                        attempt,
+                        delay_secs = delay.as_secs(),
+                        "Polar deliver interrupted on nick; scheduling single worker-ledger recovery step after backoff"
+                    );
+                    let _ = record_operation_transient(operation_id, input, code, msg).await;
+                    wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+                    continue;
+                }
+                // Permanent failure (including polar.deliver_failed / policy / evidence): never
+                // silently re-sign or retry.
+                return Err(fail_and_audit(operation_id, input, code, msg.to_owned()).await);
+            }
+            Err(err) => {
+                if err.code() == orbit_proto::rpc::CANCELLED
+                    || err.code() == "operation.order_id_invalid"
+                {
+                    return Err(err);
+                }
+                // Uncertain outcome (timeout/transport): NEVER increment step number; replay exact
+                // same stable order ID so nick's journal replays or refuses ambiguous re-signing.
+                uncertain_replays = uncertain_replays.saturating_add(1);
+                if uncertain_replays > backoff.max_uncertain_replays {
+                    return Err(fail_and_audit(
+                        operation_id,
+                        input,
+                        err.code(),
+                        format!(
+                            "Polar deliver uncertain replay limit ({}) exceeded: {}",
+                            backoff.max_uncertain_replays,
+                            err.message()
+                        ),
+                    )
+                    .await);
+                }
+                let delay = backoff.delay_for(wait_index);
+                wait_index = wait_index.saturating_add(1);
+                tracing::warn!(
+                    id = %operation_id,
+                    commit = %input.source_commit,
+                    attempt,
+                    replay = uncertain_replays,
+                    error_code = err.code(),
+                    delay_secs = delay.as_secs(),
+                    "Polar deliver outcome uncertain; replaying same stable order ID after backoff"
+                );
+                let _ = record_operation_transient(operation_id, input, err.code(), err.message())
+                    .await;
+                wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+            }
+        }
+    }
+}
+
+/// Checks automation gate and GitHub revalidation before a phase dispatch.
+///
+/// Returns `Ok(true)` when eligible to proceed, `Ok(false)` after sleeping a bounded backoff
+/// interval (when automation is paused/disabled or GitHub is transiently unreachable), or `Err`
+/// when permanently ineligible or superseded.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared pre-dispatch gate and GitHub revalidation helper"
+)]
+async fn check_gate_and_eligibility<G, GF, R, RF>(
+    gateway: &AppState,
+    operation_id: Uuid,
+    input: &PolarOperationInput,
+    backoff: PolarBackoff,
+    wait_index: &mut u32,
+    presence_rx: &mut watch::Receiver<u64>,
+    gate_open: &mut G,
+    revalidate: &mut R,
+) -> Result<bool, JobError>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    R: FnMut(String, u64, u32) -> RF + Send,
+    RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+{
+    let open = gate_open()
+        .await
+        .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?;
+    if !open {
+        let delay = backoff.delay_for(*wait_index);
+        *wait_index = wait_index.saturating_add(1);
+        wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+        return Ok(false);
+    }
+
+    match revalidate(
+        input.source_commit.clone(),
+        input.ci_run_id,
+        input.ci_run_attempt,
+    )
+    .await
+    {
+        Ok(PolarRevalidation::Eligible(inspection)) => {
+            if let Some(newer) = newer_or_equal_delivered_on_main(&inspection, &input.source_commit)
+                .await
+                .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?
+            {
+                let msg = format!(
+                    "Polar commit {} was superseded by already-delivered commit {newer}",
+                    input.source_commit
+                );
+                super::automation::wake().await;
+                return Err(fail_and_audit(operation_id, input, ERROR_SUPERSEDED, msg).await);
+            }
+            Ok(true)
+        }
+        Ok(PolarRevalidation::Superseded { newer_commit, .. }) => {
+            let msg = format!(
+                "Polar commit {} was superseded by newer verified commit {newer_commit}",
+                input.source_commit
+            );
+            super::automation::wake().await;
+            Err(fail_and_audit(operation_id, input, ERROR_SUPERSEDED, msg).await)
+        }
+        Ok(PolarRevalidation::Ineligible { code, message }) => {
+            Err(fail_and_audit(operation_id, input, code, message).await)
+        }
+        Err(GitHubError::Invalid(what)) => Err(fail_and_audit(
+            operation_id,
+            input,
+            error_code::POLICY_VIOLATION,
+            format!("invalid Polar revalidation configuration: {what}"),
+        )
+        .await),
+        Err(err) => {
+            let delay = backoff.delay_for(*wait_index);
+            *wait_index = wait_index.saturating_add(1);
+            tracing::warn!(
+                id = %operation_id,
+                commit = %input.source_commit,
+                %err,
+                delay_secs = delay.as_secs(),
+                "transient GitHub failure revalidating Polar eligibility; backing off"
+            );
+            wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+            Ok(false)
+        }
+    }
+}
+
+/// Verifies `nick` readiness and atomically claims both [`polar_lock_key`] and
+/// [`polar_node_lock_key`] (`Node:nick`) for one active phase dispatch.
+///
+/// Holding `Node:nick` alongside `polar_lock_key` prevents fleet `tool.update` from restarting
+/// `nick`'s agent mid-build or mid-deliver while leaving unrelated nodes and `mini` signing
+/// unblocked. Callers drop the returned claim immediately after the phase order returns so locks
+/// are never held across backoff intervals or phase transitions (preventing self-deadlock with
+/// [`check_polar_host_ready`]).
+///
+/// Returns `Ok(Some(claim))` when ready, `Ok(None)` after waiting with locks released when `nick`
+/// is offline/busy/outdated, or `Err` on permanent host refusal.
+async fn acquire_nick_for_dispatch(
+    gateway: &AppState,
+    operation_id: Uuid,
+    input: &PolarOperationInput,
+    backoff: PolarBackoff,
+    wait_index: &mut u32,
+    presence_rx: &mut watch::Receiver<u64>,
+) -> Result<Option<orbit_gateway_core::locks::Claim>, JobError> {
+    let expected_agent = effective_target_agent_sha(input)
+        .await
+        .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?;
+    match check_polar_host_ready(gateway, expected_agent.as_deref())
+        .await
+        .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?
+    {
+        PolarHostReadiness::Ready => {
+            match gateway
+                .locks
+                .try_claim([polar_lock_key(), polar_node_lock_key()])
+            {
+                Ok(claim) => {
+                    // Close the TOCTOU window between readiness and lock acquisition against any
+                    // database-recorded node operation on `nick`.
+                    let node_op_running = db::has_running_node_operation(POLAR_HOST)
+                        .await
+                        .map_err(|err| {
+                            JobError::coded("polar.db_error", operations::db_err(err))
+                        })?;
+                    if node_op_running {
+                        drop(claim);
+                        let delay = backoff.delay_for(*wait_index);
+                        *wait_index = wait_index.saturating_add(1);
+                        wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
+                        return Ok(None);
+                    }
+                    Ok(Some(claim))
+                }
+                Err(_) => {
+                    let delay = backoff.delay_for(*wait_index);
+                    *wait_index = wait_index.saturating_add(1);
+                    wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
+                    Ok(None)
+                }
+            }
+        }
+        PolarHostReadiness::NotRegistered => Err(fail_and_audit(
+            operation_id,
+            input,
+            error_code::HOST_REFUSED,
+            format!("approved Polar host {POLAR_HOST} is no longer registered"),
+        )
+        .await),
+        PolarHostReadiness::HostRefused(msg) => {
+            Err(fail_and_audit(operation_id, input, error_code::HOST_REFUSED, msg).await)
+        }
+        PolarHostReadiness::Offline(msg) => {
+            let delay = backoff.delay_for(*wait_index);
+            *wait_index = wait_index.saturating_add(1);
+            let _ = record_operation_transient(operation_id, input, "node.offline", &msg).await;
+            wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+            Ok(None)
+        }
+        PolarHostReadiness::AgentOutdated(msg) => {
+            let delay = backoff.delay_for(*wait_index);
+            *wait_index = wait_index.saturating_add(1);
+            let _ =
+                record_operation_transient(operation_id, input, "polar.agent_outdated", &msg).await;
+            wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
+            Ok(None)
+        }
+        PolarHostReadiness::BusyNode | PolarHostReadiness::BusyPolar => {
+            let delay = backoff.delay_for(*wait_index);
+            *wait_index = wait_index.saturating_add(1);
+            wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Sends one typed sealed [`PolarOrder`] to `nick` using its deterministic step order ID
+/// (`<operation>.macos.polar-release.<step>`), preserving the distinction between uncertain
+/// transport/timeout errors (`Err`) and settled agent receipts (`Ok(ActionResult)`).
+async fn send_polar_step(
+    gateway: &AppState,
+    step: &str,
+    order: &PolarOrder,
+) -> Result<orbit_proto::ActionResult, JobError> {
+    let params = serde_json::to_value(order).map_err(|err| {
+        JobError::coded(
+            error_code::VALIDATION_FAILED,
+            format!("serialize PolarOrder: {err}"),
+        )
+    })?;
+    let order_id = operations::step_order_id(action::MACOS_POLAR_RELEASE, step);
+    operations::send_order_receipt(
+        gateway,
+        POLAR_HOST,
+        action::MACOS_POLAR_RELEASE,
+        params,
+        order_id,
+    )
+    .await
+}
+
+/// Scans `operation_steps` for prior settled transient failures of `phase` (`prepare` or
+/// `deliver`) and returns the next active attempt number `n`.
+///
+/// Uncertain outcomes never write a settled-transient marker, so replay keeps the same `n` and
+/// therefore the exact same stable order ID.
+async fn next_phase_attempt(phase: &str) -> Result<u32, JobError> {
+    let mut attempt: u32 = 0;
+    loop {
+        let marker = format!("{phase}-settled-transient-{attempt}");
+        let settled = operations::load_step(&marker)
+            .await
+            .map_err(|err| JobError::coded("polar.db_error", err))?;
+        if settled.is_none() {
+            return Ok(attempt);
+        }
+        attempt = attempt
+            .checked_add(1)
+            .ok_or_else(|| JobError::coded(error_code::UNAVAILABLE, "attempt counter overflow"))?;
+    }
+}
+
+async fn record_settled_transient(phase: &str, attempt: u32, code: &str) -> Result<(), JobError> {
+    let marker = format!("{phase}-settled-transient-{attempt}");
+    operations::record_step(
+        &marker,
+        &json!({
+            "code": code,
+            "at": Utc::now(),
+        }),
+    )
+    .await
+    .map_err(|err| JobError::coded("polar.db_error", err))
+}
+
+/// Waits up to `delay` with NO Polar locks held, waking immediately if `nick` transitions online
+/// or updates its `runtime_version`, if a watched lock releases, if `polar_wake()` fires, or if
+/// the Operation is cancelled.
+async fn wait_for_retry_or_return(
+    gateway: &AppState,
+    delay: Duration,
+    presence_rx: &mut watch::Receiver<u64>,
+    watch_locks: bool,
+) -> Result<(), JobError> {
+    let was_online = gateway.presence.is_online(POLAR_HOST);
+    let prev_runtime = gateway
+        .presence
+        .online_heartbeat(POLAR_HOST)
+        .and_then(|hb| hb.runtime_version);
+    let mut lock_releases = watch_locks.then(|| gateway.locks.releases(Some(delay)));
+
+    operations::cancel::wait(async {
+        let timer = tokio::time::sleep(delay);
+        tokio::pin!(timer);
+
+        loop {
+            tokio::select! {
+                () = &mut timer => return Ok(()),
+                () = polar_wake().notified() => return Ok(()),
+                changed = presence_rx.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    let now_online = gateway.presence.is_online(POLAR_HOST);
+                    let now_runtime = gateway
+                        .presence
+                        .online_heartbeat(POLAR_HOST)
+                        .and_then(|hb| hb.runtime_version);
+                    if (now_online && !was_online) || (now_online && now_runtime != prev_runtime) {
+                        return Ok(());
+                    }
+                }
+                released = async {
+                    match lock_releases.as_mut() {
+                        Some(r) => r.next().await,
+                        None => std::future::pending::<bool>().await,
+                    }
+                } => {
+                    if !released {
+                        return Ok(());
+                    }
+                    if !gateway.locks.held(&polar_node_lock_key())
+                        && !gateway.locks.held(&polar_lock_key())
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    })
+    .await
+}
+
+async fn effective_target_agent_sha(input: &PolarOperationInput) -> db::Result<Option<String>> {
+    let latest: Option<String> =
+        db::sql("SELECT last_rolled_out_agent_sha FROM gateway_fleet_rollout WHERE id = 1")?
+            .select_one()
+            .await?
+            .map(|row| row.try_get::<Option<String>>(0))
+            .transpose()?
+            .flatten();
+    Ok(latest
+        .filter(|sha| is_valid_source_commit(sha))
+        .or_else(|| input.target_agent_sha.clone()))
+}
+
+async fn open_polar_operation() -> db::Result<Option<Uuid>> {
+    let id: Option<String> = db::sql(
+        "SELECT id FROM operations
+         WHERE kind = ?1 AND status IN ('queued', 'running')
+         ORDER BY rowid DESC LIMIT 1",
+    )?
+    .bind(kinds::MACOS_POLAR_RELEASE)
+    .scalar()
+    .await?;
+    Ok(id.and_then(|s| s.parse().ok()))
+}
+
+/// Returns a previously succeeded Polar commit if it equals or descends from `candidate_commit` on
+/// `inspection.main_commits`, preventing any older commit from superseding a newer delivered build.
+async fn newer_or_equal_delivered_on_main(
+    inspection: &PolarInspection,
+    candidate_commit: &str,
+) -> db::Result<Option<String>> {
+    let rows = db::sql(
+        "SELECT json_extract(params, '$.source_commit')
+         FROM operations
+         WHERE kind = ?1 AND status = 'succeeded'
+         ORDER BY rowid DESC LIMIT 64",
+    )?
+    .bind(kinds::MACOS_POLAR_RELEASE)
+    .select()
+    .await?;
+    for row in rows {
+        let Some(delivered): Option<String> = row.try_get(0)? else {
+            continue;
+        };
+        if delivered == candidate_commit
+            || inspection.is_same_or_descendant_on_main(&delivered, candidate_commit)
+        {
+            return Ok(Some(delivered));
+        }
+    }
+    Ok(None)
+}
+
+async fn fail_and_audit(
+    operation_id: Uuid,
+    input: &PolarOperationInput,
+    code: &str,
+    message: String,
+) -> JobError {
+    let redacted = orbit_redact::redact_credentials(&message);
+    tracing::warn!(
+        id = %operation_id,
+        commit = %input.source_commit,
+        run_id = input.ci_run_id,
+        run_attempt = input.ci_run_attempt,
+        error_code = code,
+        message = %redacted,
+        "Polar release settled without delivery"
+    );
+    let outcome = if code == ERROR_SUPERSEDED {
+        "superseded"
+    } else {
+        "failed"
+    };
+    let _ = activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "failed",
+        http_status: None,
+        error_code: Some(code.to_owned()),
+        message: Some(redacted.clone()),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(POLAR_HOST.into()),
+        target_type: Some("polar_release".into()),
+        target_id: Some(input.release_id.clone()),
+        operation_id: Some(operation_id.to_string()),
+        duration_ms: 0,
+        properties: json!({
+            "release_id": input.release_id,
+            "source_commit": input.source_commit,
+            "idempotency_key": input.idempotency_key,
+            "ci_run_id": input.ci_run_id,
+            "ci_run_attempt": input.ci_run_attempt,
+            "checks_verdict_job_id": input.checks_verdict_job_id,
+            "required_checks_job_id": input.required_checks_job_id,
+            "outcome": outcome,
+        }),
+        created_at: Utc::now(),
+    })
+    .await;
+    JobError::coded(code, redacted)
+}
+
+async fn record_delivery_success(
+    operation_id: Uuid,
+    input: &PolarOperationInput,
+    delivered: &DeliveredStepRecord,
+) -> db::Result<()> {
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "succeeded",
+        http_status: Some(200),
+        error_code: None,
+        message: None,
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(POLAR_HOST.into()),
+        target_type: Some("polar_release".into()),
+        target_id: Some(input.release_id.clone()),
+        operation_id: Some(operation_id.to_string()),
+        duration_ms: 0,
+        properties: json!({
+            "release_id": delivered.release_id,
+            "source_commit": delivered.source_commit,
+            "idempotency_key": input.idempotency_key,
+            "ci_run_id": delivered.ci_run_id,
+            "ci_run_attempt": delivered.ci_run_attempt,
+            "checks_verdict_job_id": input.checks_verdict_job_id,
+            "required_checks_job_id": input.required_checks_job_id,
+            "marketing_version": delivered.marketing_version,
+            "build_number": delivered.build_number,
+            "unsigned_sha256": delivered.unsigned_sha256.as_str(),
+            "evidence_sha256": delivered.evidence_sha256.as_str(),
+            "unsigned_bytes": delivered.unsigned_bytes,
+            "status": delivered.status.as_str(),
+            "signed_sha256": delivered.signed_sha256.as_ref().map(Sha256Hex::as_str),
+            "app_launched": delivered.app_launched,
+            "outcome": "delivered",
+        }),
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+async fn record_operation_transient(
+    operation_id: Uuid,
+    input: &PolarOperationInput,
+    code: &str,
+    message: &str,
+) -> db::Result<()> {
+    let existing: Option<i64> = db::sql(
+        "SELECT 1 FROM activities
+         WHERE command = ?1
+           AND target_type = 'polar_release'
+           AND target_id = ?2
+           AND operation_id = ?3
+           AND coalesce(error_code, '') = ?4
+           AND json_extract(properties, '$.outcome') = 'transient'
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&input.release_id)
+    .bind(operation_id.to_string())
+    .bind(code)
+    .scalar()
+    .await?;
+    if existing.is_some() {
+        return Ok(());
+    }
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "failed",
+        http_status: None,
+        error_code: Some(code.to_owned()),
+        message: Some(orbit_redact::redact_credentials(message)),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(POLAR_HOST.into()),
+        target_type: Some("polar_release".into()),
+        target_id: Some(input.release_id.clone()),
+        operation_id: Some(operation_id.to_string()),
+        duration_ms: 0,
+        properties: json!({
+            "release_id": input.release_id,
+            "source_commit": input.source_commit,
+            "idempotency_key": input.idempotency_key,
+            "ci_run_id": input.ci_run_id,
+            "ci_run_attempt": input.ci_run_attempt,
+            "outcome": "transient",
+        }),
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+async fn record_rejection_if_new(error: &PolarVerificationError) -> db::Result<()> {
+    let target_id = format!(
+        "polar-{}",
+        error.source_commit.as_deref().unwrap_or("unknown")
+    );
+    let existing: Option<i64> = db::sql(
+        "SELECT 1 FROM activities
+         WHERE command = ?1
+           AND target_type = 'polar_release'
+           AND target_id = ?2
+           AND error_code = ?3
+           AND coalesce(json_extract(properties, '$.ci_run_id'), -1) = ?4
+           AND coalesce(json_extract(properties, '$.ci_run_attempt'), -1) = ?5
+           AND json_extract(properties, '$.outcome') = 'rejected'
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&target_id)
+    .bind(error.code)
+    .bind(
+        error
+            .run_id
+            .and_then(|id| i64::try_from(id).ok())
+            .unwrap_or(-1),
+    )
+    .bind(error.run_attempt.map(i64::from).unwrap_or(-1))
+    .scalar()
+    .await?;
+    if existing.is_some() {
+        return Ok(());
+    }
+
+    tracing::warn!(
+        commit = error.source_commit.as_deref().unwrap_or("unknown"),
+        run_id = error.run_id,
+        run_attempt = error.run_attempt,
+        error_code = error.code,
+        message = %error.message,
+        "rejected CI Polar candidate during provenance verification"
+    );
+
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "failed",
+        http_status: Some(422),
+        error_code: Some(error.code.to_owned()),
+        message: Some(orbit_redact::redact_credentials(&error.message)),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(POLAR_HOST.into()),
+        target_type: Some("polar_release".into()),
+        target_id: Some(target_id),
+        operation_id: None,
+        duration_ms: 0,
+        properties: json!({
+            "source_commit": error.source_commit,
+            "ci_run_id": error.run_id,
+            "ci_run_attempt": error.run_attempt,
+            "outcome": "rejected",
+        }),
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+async fn record_audit_if_new(
+    candidate: &VerifiedPolarRelease,
+    key: &str,
+    outcome: &'static str,
+    status: &'static str,
+    code: Option<&str>,
+    message: Option<&str>,
+    operation_id: Option<Uuid>,
+) -> db::Result<()> {
+    let target_id = format!("polar-{}", candidate.source_commit);
+    let existing: Option<i64> = db::sql(
+        "SELECT 1 FROM activities
+         WHERE command = ?1
+           AND target_type = 'polar_release'
+           AND target_id = ?2
+           AND coalesce(error_code, '') = ?3
+           AND json_extract(properties, '$.ci_run_id') = ?4
+           AND json_extract(properties, '$.ci_run_attempt') = ?5
+           AND json_extract(properties, '$.outcome') = ?6
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&target_id)
+    .bind(code.unwrap_or(""))
+    .bind(i64::try_from(candidate.run_id).unwrap_or(i64::MAX))
+    .bind(i64::from(candidate.run_attempt))
+    .bind(outcome)
+    .scalar()
+    .await?;
+    if existing.is_some() {
+        return Ok(());
+    }
+
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status,
+        http_status: None,
+        error_code: code.map(str::to_owned),
+        message: message.map(orbit_redact::redact_credentials),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(POLAR_HOST.into()),
+        target_type: Some("polar_release".into()),
+        target_id: Some(target_id),
+        operation_id: operation_id.map(|id| id.to_string()),
+        duration_ms: 0,
+        properties: json!({
+            "repository": candidate.repository,
+            "repository_id": candidate.repository_id,
+            "source_commit": candidate.source_commit,
+            "idempotency_key": key,
+            "workflow_path": candidate.workflow_path,
+            "ci_run_id": candidate.run_id,
+            "ci_run_number": candidate.run_number,
+            "ci_run_attempt": candidate.run_attempt,
+            "checks_verdict_job_id": candidate.checks_verdict_job_id,
+            "required_checks_job_id": candidate.required_checks_job_id,
+            "outcome": outcome,
+        }),
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "polar_tests.rs"]
+mod tests;

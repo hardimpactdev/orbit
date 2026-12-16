@@ -1,64 +1,160 @@
-//! CEF helper subprocess entry point on macOS.
+//! CEF helper subprocess entry points on macOS.
 //!
-//! When CEF launches a renderer, GPU, network, or utility subprocess, it
-//! re-executes the helper bundle binary with a `--type=<kind>` flag. Calling
-//! [`maybe_run_subprocess`] at the top of `main()` intercepts those invocations
-//! before GPUI or any application state initializes.
+//! - Official signed builds launch flat standalone helpers staged in
+//!   `Conn GPUI.app/Contents/MacOS/` (`conn-cef-helper` with zero entitlements,
+//!   `conn-cef-renderer` with `allow-jit` only), entering through
+//!   [`run_standalone_helper`].
+//! - Development builds continue to re-exec the host binary inside ad-hoc
+//!   helper `.app` bundles, entering through [`maybe_run_subprocess`].
+//!
+//! Neither path calls `cef::library_loader::LibraryLoader::new` (whose relative
+//! bundle lookup panics for external/flat helpers); both load the framework
+//! binary directly through [`super::loader_support::cef_load_library`].
 
+use crate::WebError;
 use crate::archive::Layout;
-use cef::{args::Args, library_loader::LibraryLoader, sandbox::Sandbox, *};
+use crate::official::{
+    self, HelperBinaryRole, MacCodesignVerifier, OfficialCacheLayout, OfficialPolicy,
+    ReuseHashMode, RuntimeMode, ZipBounds,
+};
+use cef::{args::Args, *};
 use std::ffi::CString;
+use std::path::Path;
 
-/// If this process was launched as a CEF helper subprocess (`--type=...`),
-/// loads the CEF framework, runs `cef_execute_process`, and returns `Some(exit_code)`.
-/// Otherwise returns `None`.
+/// Entry point for the standalone `conn-cef-helper` / `conn-cef-renderer` binary.
+///
+/// Enforces:
+/// 1. Early malloc-zone registration verified at `malloc_zones[0]`.
+/// 2. Executable filename role (`conn-cef-helper` vs `conn-cef-renderer`) and
+///    matching `--type=<kind>` flag.
+/// 3. Valid official `Contents/Info.plist` metadata (`OrbitCefVersion`,
+///    `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) with no env overrides or
+///    dev fallback.
+/// 4. Developer ID signature verification of this helper executable and of the
+///    cached external framework + nested dylibs + notices BEFORE `dlopen`.
+/// 5. Direct framework load via `loader_support::cef_load_library`, `api_hash`,
+///    and `execute_process`.
+pub(crate) fn run_standalone_helper() -> i32 {
+    match run_standalone_helper_inner() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("conn-cef-helper: {err}");
+            1
+        }
+    }
+}
+
+fn run_standalone_helper_inner() -> Result<i32, WebError> {
+    if !super::early_zone::is_verified_at_slot_zero() {
+        return Err(WebError::Runtime(format!(
+            "refusing helper CEF dlopen: early malloc-zone registration was not verified at malloc_zones[0] (status={:?})",
+            super::early_zone::status()
+        )));
+    }
+
+    let exe = std::env::current_exe().map_err(|err| {
+        WebError::Runtime(format!("failed to resolve helper executable path: {err}"))
+    })?;
+    let role = HelperBinaryRole::from_exe_path(&exe)?;
+    let _process_type = official::validate_helper_process_args(role, std::env::args())?;
+
+    let mode = official::resolve_runtime_mode_for_exe(
+        &exe,
+        official::COMPILED_OFFICIAL_RELEASE,
+        ZipBounds::PRODUCTION,
+    )?;
+    let RuntimeMode::Official(config) = mode else {
+        return Err(WebError::Integrity(
+            "standalone CEF helper requires an official signed Commander bundle".into(),
+        ));
+    };
+
+    let verifier = MacCodesignVerifier;
+    official::verify_staged_helper_binary(&exe, role, &verifier)?;
+
+    let layout = OfficialCacheLayout::default_system()?;
+    official::verify_cached_official_slot(
+        &layout,
+        &config,
+        OfficialPolicy::PRODUCTION,
+        &verifier,
+        ReuseHashMode::SignatureBound,
+    )?;
+
+    run_execute_process(&layout.framework_binary(&config))
+}
+
+/// If this process was launched as a dev CEF helper subprocess (`--type=...`),
+/// loads the dev CEF framework directly via `loader_support::cef_load_library`,
+/// runs `cef_execute_process`, and returns `Some(exit_code)`. Otherwise returns
+/// `None`.
+///
+/// In official release mode, `conn-app` itself must never act as a CEF helper
+/// subprocess (official helpers are the dedicated `conn-cef-helper` and
+/// `conn-cef-renderer` binaries); any `--type=...` invocation fails closed.
 pub(crate) fn maybe_run_subprocess() -> Option<i32> {
     if !std::env::args().any(|arg| arg.starts_with("--type=")) {
         return None;
     }
 
-    let args = Args::new();
-    let sandboxed = !std::env::args().any(|arg| arg == "--no-sandbox");
-    let sandbox = sandboxed.then(|| {
-        let mut sandbox = Sandbox::new();
-        sandbox.initialize(args.as_main_args());
-        sandbox
-    });
+    match official::resolve_current_runtime_mode() {
+        Ok(RuntimeMode::Dev) => {}
+        Ok(RuntimeMode::Official(_)) => {
+            eprintln!(
+                "conn-web: refusing subprocess execution inside main official app binary; use conn-cef-helper / conn-cef-renderer"
+            );
+            return Some(1);
+        }
+        Err(err) => {
+            eprintln!(
+                "conn-web: refusing subprocess execution with invalid official metadata: {err}"
+            );
+            return Some(1);
+        }
+    }
 
-    if !load_framework_for_helper() {
-        eprintln!("conn-web helper: failed to load Chromium Embedded Framework");
+    if !super::early_zone::is_verified_at_slot_zero() {
+        let _ = super::early_zone::register_early_malloc_zone();
+    }
+
+    let Ok(root) = Layout::default_root() else {
+        eprintln!("conn-web helper: failed to resolve dev CEF root directory");
         return Some(1);
+    };
+    let framework_binary = Layout::new(root).framework_binary();
+    match run_execute_process(&framework_binary) {
+        Ok(code) => Some(code),
+        Err(err) => {
+            eprintln!("conn-web helper: {err}");
+            Some(1)
+        }
+    }
+}
+
+/// Loads `framework_binary` directly via `loader_support::cef_load_library`,
+/// verifies the CEF API hash, and executes the subprocess.
+fn run_execute_process(framework_binary: &Path) -> Result<i32, WebError> {
+    let binary_cstr =
+        CString::new(framework_binary.to_string_lossy().into_owned()).map_err(|_| {
+            WebError::Runtime("CEF framework path contains an interior NUL byte".into())
+        })?;
+
+    // SAFETY: `binary_cstr` is a valid NUL-terminated CString alive through the call.
+    if unsafe { super::loader_support::cef_load_library(binary_cstr.as_ptr()) } != 1 {
+        let detail = super::loader_support::last_load_error()
+            .unwrap_or_else(|| "unknown dlopen error".to_owned());
+        return Err(WebError::Runtime(format!(
+            "failed to load Chromium Embedded Framework from {}: {detail}",
+            framework_binary.display()
+        )));
     }
 
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    let args = Args::new();
     let code = execute_process(
         Some(args.as_main_args()),
         None::<&mut App>,
         std::ptr::null_mut(),
     );
-    drop(sandbox);
-    Some(code)
-}
-
-fn load_framework_for_helper() -> bool {
-    if let Ok(exe) = std::env::current_exe() {
-        let loader = LibraryLoader::new(&exe, true);
-        if loader.load() {
-            // Keep the framework loaded for the lifetime of the helper process.
-            std::mem::forget(loader);
-            return true;
-        }
-    }
-
-    // Fallback: locate the framework via the configured install layout.
-    if let Ok(root) = Layout::default_root() {
-        let binary = Layout::new(root).framework_binary();
-        if let Ok(path) = CString::new(binary.to_string_lossy().into_owned()) {
-            // SAFETY: `path` is a valid NUL-terminated CString alive through the call.
-            if unsafe { super::loader_support::cef_load_library(path.as_ptr()) } == 1 {
-                return true;
-            }
-        }
-    }
-    false
+    Ok(code)
 }

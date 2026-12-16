@@ -8,6 +8,7 @@ pub mod host;
 pub mod ipc;
 mod metrics;
 pub mod nats;
+pub(crate) mod polar_release;
 // Native macOS CI Scale Set runner: compiled on macOS and tested offline, kept disabled with no activation path.
 mod scaleset;
 pub mod sync;

@@ -53,6 +53,7 @@ jobs:
       conn_core: ${{ steps.plan.outputs.conn_core }}
       conn_core_packages: ${{ steps.plan.outputs.conn_core_packages }}
       conn_gpui_macos: ${{ steps.plan.outputs.conn_gpui_macos }}
+      conn_gpui_scripts: ${{ steps.plan.outputs.conn_gpui_scripts }}
       conn_gateway_api: ${{ steps.plan.outputs.conn_gateway_api }}
       conn_contracts: ${{ steps.plan.outputs.conn_contracts }}
       conn_typescript: ${{ steps.plan.outputs.conn_typescript }}
@@ -79,6 +80,12 @@ jobs:
       releases: ${{ steps.plan.outputs.releases }}
       gateway_changed: ${{ steps.plan.outputs.gateway_changed }}
       agent_changed: ${{ steps.plan.outputs.agent_changed }}
+      apple_sign_station: ${{ steps.apple_signing_plan.outputs.apple_sign_station }}
+      apple_sign_technician: ${{ steps.apple_signing_plan.outputs.apple_sign_technician }}
+      apple_sign_commander: ${{ steps.apple_signing_plan.outputs.apple_sign_commander }}
+      apple_deliver_polar: ${{ steps.apple_signing_plan.outputs.apple_deliver_polar }}
+      apple_deliver_chromium: ${{ steps.apple_signing_plan.outputs.apple_deliver_chromium }}
+      run_attempt: ${{ steps.apple_signing_plan.outputs.run_attempt }}
       publish: ${{ steps.plan.outputs.publish }}
       proved: ${{ steps.plan.outputs.proved }}
       tree: ${{ steps.plan.outputs.tree }}
@@ -131,6 +138,19 @@ jobs:
             python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" >> "$GITHUB_OUTPUT"
           else
             echo "proved=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Plan Apple signing inputs
+        id: apple_signing_plan
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          RUSTUP_AUTO_INSTALL: "1"
+        run: |
+          set -euo pipefail
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" | tee -a "$GITHUB_OUTPUT"
+          else
+            printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
 
   rust:
@@ -551,6 +571,7 @@ jobs:
       core: ${{ needs.plan.outputs.conn_core == 'true' }}
       core_packages: ${{ needs.plan.outputs.conn_core_packages }}
       macos: ${{ needs.plan.outputs.conn_gpui_macos == 'true' }}
+      scripts: ${{ needs.plan.outputs.conn_gpui_scripts == 'true' }}
       cold: ${{ needs.plan.outputs.clean == 'true' }}
 
   conn-server-checks:
@@ -606,18 +627,24 @@ jobs:
     needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      run_attempt: ${{ steps.verify_checks.outputs.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: tools/ci-plan
       - name: Verify every check
+        id: verify_checks
         env:
           NEEDS: ${{ toJSON(needs) }}
           SELECTED: ${{ needs.plan.outputs.selected }}
           PROVED: ${{ needs.plan.outputs.proved }}
           EVENT: ${{ github.event_name }}
-        run: python3 tools/ci-plan/gate.py --checks
+        run: |
+          set -euo pipefail
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          python3 tools/ci-plan/gate.py --checks
 
   release-binaries:
     name: Build ${{ matrix.binary }}
@@ -629,6 +656,8 @@ jobs:
       && needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      run_attempt: ${{ steps.build.outputs.run_attempt }}
     strategy:
       fail-fast: false
       matrix:
@@ -644,11 +673,13 @@ jobs:
           shared-key: release-${{ matrix.binary }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and verify the release asset
+        id: build
         env:
           BINARY: ${{ matrix.binary }}
           ORBIT_GATEWAY_BUILD_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           cargo build --locked --release -p "$BINARY" --bin "$BINARY"
           mkdir assets
           asset="$BINARY-$GITHUB_SHA-linux-x86_64"
@@ -668,7 +699,7 @@ jobs:
           sha256sum "$asset" > "$asset.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.binary }}
+          name: release-${{ matrix.binary }}-attempt-${{ github.run_attempt }}
           path: assets/
           if-no-files-found: error
           retention-days: 7
@@ -683,6 +714,8 @@ jobs:
       && needs.plan.outputs.publish == 'true'
     runs-on: xcode-27
     timeout-minutes: 45
+    outputs:
+      run_attempt: ${{ steps.build.outputs.run_attempt }}
     steps:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
@@ -702,8 +735,10 @@ jobs:
           shared-key: release-orbit-agent-darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and verify the release asset
+        id: build
         run: |
           set -euo pipefail
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           cargo build --locked --release -p orbit-agent --bin orbit-agent
           # Apple silicon refuses an unsigned binary. The linker signs ad hoc; sign again only if it did not.
           codesign --verify target/release/orbit-agent || codesign --force --sign - target/release/orbit-agent
@@ -714,7 +749,7 @@ jobs:
           (cd assets && shasum -a 256 "$asset" > "$asset.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-orbit-agent-darwin-arm64
+          name: release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}
           path: assets/
           if-no-files-found: error
           retention-days: 7
@@ -734,12 +769,28 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require same run attempt for release artifacts
+        env:
+          BINARIES_ATTEMPT: ${{ needs.release-binaries.outputs.run_attempt }}
+          DARWIN_ATTEMPT: ${{ needs.release-agent-darwin.outputs.run_attempt }}
+          AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
+        run: |
+          set -euo pipefail
+          if [[ "$BINARIES_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]] || [[ "$AGENT_CHANGED" == "true" && "$DARWIN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused in Publish main builds (release-binaries attempt '${BINARIES_ATTEMPT:-missing}', release-agent-darwin attempt '${DARWIN_ATTEMPT:-skipped}', current attempt '$GITHUB_RUN_ATTEMPT'). Immutable per-attempt release artifacts cannot be promoted across attempts. Run a full workflow rerun ('Re-run all jobs') to rebuild and publish in one attempt."
+            echo "::error::$msg"
+            {
+              echo "### Partial Workflow Rerun Refused"
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
+          pattern: release-*-attempt-${{ github.run_attempt }}
           path: assets/
       - name: Upload the commit assets to builds-main
         env:
@@ -747,10 +798,34 @@ jobs:
           BINARIES: ${{ needs.plan.outputs.releases }}
         run: python3 tools/ci-plan/github.py publish assets "$GITHUB_SHA" "$BINARIES"
 
+  apple-signing-inputs:
+    name: Apple signing inputs
+    needs: [plan, verdict, release-agent-darwin]
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit'
+      && needs.plan.result == 'success' && needs.verdict.result == 'success'
+      && (needs.plan.outputs.apple_sign_station == 'true'
+      || (needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true')
+      || needs.plan.outputs.apple_sign_commander == 'true')
+      && ((needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success')
+      || ((needs.plan.outputs.apple_sign_technician != 'true' || needs.plan.outputs.agent_changed != 'true' || needs.plan.outputs.publish != 'true') && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')))
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/apple-signing-inputs.yml
+    with:
+      station: ${{ needs.plan.outputs.apple_sign_station == 'true' }}
+      technician: ${{ needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success' }}
+      commander: ${{ needs.plan.outputs.apple_sign_commander == 'true' }}
+      technician_build_attempt: ${{ needs.release-agent-darwin.outputs.run_attempt || '' }}
+
   required:
     name: Required checks
     if: always()
-    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish]
+    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -760,17 +835,53 @@ jobs:
           sparse-checkout: tools/ci-plan
       # Every selected job succeeded and every other job was skipped: a failed, cancelled,
       # skipped or absent selected job fails, and so does a job that ran unselected. Checks
-      # verdict must have passed, and the release jobs ran exactly when a main push needs them.
+      # verdict must have passed, and the release and Apple signing-input jobs ran exactly when
+      # a main push needs them, all in the same run attempt (partial reruns fail closed).
       - name: Verify every stage
         env:
           NEEDS: ${{ toJSON(needs) }}
           SELECTED: ${{ needs.plan.outputs.selected }}
           PROVED: ${{ needs.plan.outputs.proved }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          PLAN_ATTEMPT: ${{ needs.plan.outputs.run_attempt }}
+          VERDICT_ATTEMPT: ${{ needs.verdict.outputs.run_attempt }}
           GATEWAY_CHANGED: ${{ needs.plan.outputs.gateway_changed }}
           AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
           PUBLISH: ${{ needs.plan.outputs.publish }}
+          APPLE_SIGN_STATION: ${{ needs.plan.outputs.apple_sign_station }}
+          APPLE_SIGN_TECHNICIAN: ${{ needs.plan.outputs.apple_sign_technician }}
+          APPLE_SIGN_COMMANDER: ${{ needs.plan.outputs.apple_sign_commander }}
+          APPLE_DELIVER_POLAR: ${{ needs.plan.outputs.apple_deliver_polar }}
+          APPLE_DELIVER_CHROMIUM: ${{ needs.plan.outputs.apple_deliver_chromium }}
+          APPLE_SIGNING_STATION_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.station_attempt }}
+          APPLE_SIGNING_TECHNICIAN_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.technician_attempt }}
+          APPLE_SIGNING_COMMANDER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.commander_attempt }}
         run: python3 tools/ci-plan/gate.py
+      - name: Authorize verified Polar build
+        if: >-
+          success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && github.repository == 'hardimpactdev/orbit'
+          && needs.plan.result == 'success' && needs.verdict.result == 'success'
+          && needs.plan.outputs.run_attempt == format('{0}', github.run_attempt)
+          && needs.verdict.outputs.run_attempt == format('{0}', github.run_attempt)
+          && needs.plan.outputs.apple_deliver_polar == 'true'
+        run: |
+          set -euo pipefail
+          echo "Authorized verified Polar (commander-ios-arm64) build for $GITHUB_REPOSITORY@$GITHUB_SHA (run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT)"
+      - name: Authorize pinned Chromium runtime
+        if: >-
+          success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && github.repository == 'hardimpactdev/orbit'
+          && needs.plan.result == 'success' && needs.verdict.result == 'success'
+          && needs.plan.outputs.run_attempt == format('{0}', github.run_attempt)
+          && needs.verdict.outputs.run_attempt == format('{0}', github.run_attempt)
+          && needs.plan.outputs.apple_deliver_chromium == 'true'
+        run: |
+          set -euo pipefail
+          echo "Authorized pinned Chromium runtime (macosarm64) for $GITHUB_REPOSITORY@$GITHUB_SHA (run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT)"
       - name: Record the tested trees
         if: >-
           github.event_name == 'merge_group' ||

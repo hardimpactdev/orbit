@@ -68,6 +68,7 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 | 10 minutes | `database_user.create` |
 | 15 minutes | `database_server.create` |
 | 16 minutes 30 seconds | `macos.app_sign` (600-second signing budget, two 180-second transfers, and 30-second delivery margin; see [macOS release signing](/concepts/macos-release-signing)) |
+| 18 minutes 30 seconds (`deliver`) or 2 hours 3 minutes 30 seconds (`prepare`) | `macos.polar_release` (15-minute `deliver` or 120-minute `prepare` phase budget plus 3-minute cleanup margin and 30-second delivery margin) |
 | 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |
 | 30 minutes | `node.setup`, `role.add`, `role.remove`, `node.converge`, `tool.*`, `project.source`, `instance.rollback`, `instance.transfer_restore`, `process.install_instance_definitions` |
 | 90 minutes | `instance.create`, `instance.setup`, `instance.deploy`, `instance.destroy` (each runs a step list: up to 900 seconds a step and 3,600 seconds a list) |
@@ -130,7 +131,7 @@ An Operation moves through three states:
 | `succeeded` | timestamp | `null` | Completed cleanly; inspect `result` for structured output. |
 | `failed` | timestamp | `null` | Ended with an error or interruption; inspect `error` for why it stopped. |
 
-Stopping `orbit-gateway` does not wait for Operation jobs to drain. When the Gateway starts again, startup recovery inspects every `running` Operation record in its database before serving new work. Only the five long jobs resume. Every other Operation is short: it ends `failed`, and its caller runs it again.
+Stopping `orbit-gateway` does not wait for Operation jobs to drain. When the Gateway starts again, startup recovery inspects every `running` Operation record in its database before serving new work. Only the durable Operations listed below resume. Every other Operation is short: it ends `failed`, and its caller runs it again.
 
 ### Durable Operations
 
@@ -143,6 +144,7 @@ These kinds resume after Gateway downtime:
 | `instance.deploy` | The Instance, its Project, the commit in `input` and the recorded deploy steps. |
 | `instance.transfer` | The transfer plan in `input` and each recorded forward or rollback step. |
 | `node.converge` | Its nodes and roles in `input`, its recorded `plan` step and the nodes' live state. |
+| `macos.polar_release` | Its verified GitHub CI release in `input`, its recorded `prepared`, transient-attempt, and `deliver-interrupted-recovery` steps, and `nick`'s results journal and local Polar ledger. |
 
 A resumed job works as follows:
 
@@ -154,6 +156,7 @@ A resumed job works as follows:
    - `node.add` records `bootstrap` (storing the issued NATS key and the step record in one transaction only after SSH bootstrap succeeds) and `setup` (`node.setup`), and tracks each role (`active` vs. unapplied) under its own step ID (`<operation>.role.add.<role>`). When it resumes, it skips finished phases—no second SSH bootstrap and no NATS key rotation once bootstrap is recorded—waits for a presence put carrying the node's seal key after the key was stored, waits for any in-flight `node.setup` or `role.add` order, and continues from the next unapplied role while keeping its original enrollment deadline (`created_at` plus the wait timeout).
    - `node.converge` records each node's plan as its `plan` step before it sends orders, and assigns step-keyed order IDs (`<operation>.node.converge.node-<i>` and `<operation>.tool.converge.node-<i>`) up front in node order. A plan holds role names and Tool IDs, never a secret. If interrupted before the plan was recorded, the resumed job plans from the node states the Gateway read from the node state bucket at start.
    - `instance.create` sends its database attachments in its order, read again from the database records, so a resumed create resends the same order and the node continues it.
+   - `macos.polar_release` is an internal Gateway release automation Operation targeting physical macOS host `nick` with no public HTTP endpoint or MCP tool. It records one durable Operation per `auto:commander-ios-arm64:<commit>` and sends sealed `prepare` and `deliver` orders under step-keyed IDs (`<operation>.macos.polar-release.prepare-<n>` and `<operation>.macos.polar-release.deliver-<n>`). Before each phase it revalidates release automation controls, canonical `hardimpactdev/orbit` `main` CI authorization, non-supersession, and `nick` agent readiness, holding `MacosSigning:nick` and `Node:nick` only while an order is in flight and releasing both between attempts. Uncertain timeouts or restarts replay the same order ID against `nick`'s results journal; only settled transient errors (`polar.unavailable`, `polar.busy`, `polar.session_unavailable`) or agent `operation.interrupted` advance to a fresh numbered step, with `deliver` capped at one worker-ledger recovery probe so ambiguous deliveries fail closed without re-signing.
 6. **A rollback finishes as a rollback.** `instance.create` and `instance.transfer` record each forward step and each rollback step. If the Gateway stops during a rollback, the resumed Operation finishes the rollback and ends `failed`; it never runs the forward steps again.
 
 ### Short Operations

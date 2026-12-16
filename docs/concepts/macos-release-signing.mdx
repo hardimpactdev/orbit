@@ -1,20 +1,20 @@
 ---
 title: "macOS release signing"
-description: "How the Hub authorizes, dispatches, verifies, and cleans up macOS application release signing on mini."
+description: "How the Hub authorizes, dispatches, verifies, retains, and recovers macOS release signing on mini."
 ---
 
-Orbit signs approved macOS application release bundles through the internal `macos.app_sign` Operation, dispatched from the Hub to the `mini` signing Node over sealed JetStream orders and temporary object channels.
+Orbit signs approved macOS release artifacts through the internal `macos.app_sign` Operation, dispatched from the Hub to the `mini` signing Node over sealed JetStream orders and temporary object channels.
 
 <div className="flow-at" data-chart="gateway/macos-app-sign"></div>
 
 ## Call boundary and approval
 
-General release signing remains internal to trusted Hub Rust orchestration only (`orbit_gateway_core::macos_signing` and `gateway_release::macos_signing`). Orbit does not expose a public HTTP endpoint, an MCP tool, a generic `node:action` passthrough, or a general CI signing command because the Hub does not yet hold a live release manifest or approval gate for arbitrary HTTP-submitted release bindings.
+General release signing stays internal to trusted Hub Rust orchestration only (`orbit_gateway_core::macos_signing` and `gateway_release::macos_signing`). Orbit does not expose a public HTTP endpoint, an MCP tool, a generic `node:action` passthrough, or a CI signing command. Signing credentials never leave `mini` and never exist on CI.
 
 Every core signing call requires both of the following:
 
 - **Hub control-plane authority.** The caller must resolve to the serving Gateway Node or a Node holding an active `gateway` role, matching its registered canonical WireGuard identity. Ordinary peers, operator devices, CI runners (even with `node_access` grants to the Gateway or `mini`), and `mini` itself are refused by core signing with `403 macos_signing.caller_forbidden`.
-- **An immutable `ApprovedRelease` binding.** Callers must pass a validated binding naming the closed target, the sole approved repository (`hardimpactdev/orbit`), a semantic `release_version`, a 40-character lowercase `source_commit`, and a mandatory `expected_input_sha256` digest of the unsigned `.app` ZIP. Callers cannot pick arbitrary nodes, teams, certificate identities, bundle identifiers, helpers, entitlements, or signing flags.
+- **An immutable `ApprovedArtifact` binding.** Callers pass a validated `ApprovedRelease` (`.app` bundle ZIP), `ApprovedBinaryRelease` (standalone arm64 `orbit-agent` `tar.gz`), or `ApprovedChromiumRelease` (pinned upstream CEF `macosarm64_minimal.tar.bz2`) naming the closed target, the sole approved repository (`hardimpactdev/orbit`), a 40-character lowercase `source_commit`, a semantic `release_version` for `.app` bundles, and a mandatory `expected_input_sha256` digest of the unsigned archive. Callers cannot pick arbitrary nodes, teams, certificate identities, bundle or binary identifiers, helpers, entitlements, or signing flags.
 
 ### Private one-time operator proof route
 
@@ -27,42 +27,93 @@ Control-plane authority and operator proof authority stay separate:
 - **Browser and host refusal.** Requests must pass normal WireGuard peer resolution (including fail-closed `ORBIT_TRUSTED_PROXIES` forwarding for `https://gateway.orbit`), carry an allowed `Host`, and omit all browser `Origin` and `Sec-Fetch-*` headers (`403 peer.origin_forbidden`).
 - **Proof-specific detached Ed25519 operator approval.** Before reading any body bytes, the Hub verifies a strict detached Ed25519 signature (`ed25519-dalek` `verify_strict`) in `X-Orbit-Proof-Signature` (standard Base64 of 64 bytes) against the pinned one-time public verification key (`73eccd782df56d84d13eb1fe113af862b0a8436394a9766725b5e75595649baa`) over canonical domain-separated approval bytes binding the method, fixed route, caller, repository, target, bundle, bundle ID, team ID, version, commit, exact byte length, unsigned SHA-256, and `X-Orbit-Proof-Timestamp` (ASCII Unix seconds, valid for at most 300 seconds in the past and 30 seconds in the future). The private signing key never enters the repository or Hub.
 - **No caller parameters and exact pre-dispatch verification.** Query parameters, caller-supplied `Idempotency-Key` headers, and non-`application/zip` `Content-Type` values are rejected with `422 validation.failed`. The raw ZIP body is read with a strict `19,667,715`-byte cap and verified for `PK\x03\x04`, exact length, and constant-time SHA-256 before the Hub dispatches `macos.app_sign` internally as the serving Hub under one server-owned one-use idempotency key.
-- **Hard expiry and one-shot guarantee.** The proof route expires permanently at `2026-12-18T17:00:00Z` (`410 macos_signing.proof_expired`). Both hard proof expiry and approval timestamp freshness are verified before reading the request body and re-verified immediately after body verification before dispatch. A durable SQLite `operations` guard backs the server-owned idempotency key so the proof remains one-shot across restarts and even if an idempotency row is absent. Every response sets `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`. If the response is lost after dispatch, the Hub completes cleanup and settles the Operation without retaining the ZIP; repeating the call returns `410 macos_signing.artifact_not_retained` with `operation_id` and the verified `receipt`, never a re-sign or arbitrary retry.
+- **Hard expiry and one-shot guarantee.** The proof route expires permanently at `2026-12-18T17:00:00Z` (`410 macos_signing.proof_expired`). Both hard proof expiry and approval timestamp freshness are verified before reading the request body and re-verified immediately after body verification before dispatch. A durable SQLite `operations` guard backs the server-owned idempotency key so the proof remains one-shot across restarts and even if an idempotency row is absent. Every response sets `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`. If the response is lost after dispatch, the Hub completes cleanup and settles the Operation without retaining the ZIP; repeating the call returns `410 macos_signing.artifact_not_retained` with `operation_id` and the verified `receipt`, never a re-sign or arbitrary retry. Automatic Hub signing explicitly refuses the `0.7.7` proof commit and unsigned digest.
 
 ### Operable targets
 
 Policy is compiled statically for team `9SVJ4SYB9B`, certificate class `Developer ID Application` (Apple Developer ID CA OID `1.2.840.113635.100.6.2.6` and leaf OID `1.2.840.113635.100.6.1.13`), hardened runtime, secure timestamp, and zero entitlements on Node `mini`.
 
-| Target | Bundle | Bundle ID | Source commit plist key | Release signing status |
+| Target | Artifact | Signing identifier | Archive format | Release signing status |
 | --- | --- | --- | --- | --- |
-| `AgentStation` | `Conn Server.app` | `com.nckrtl.conn-server` | `ConnServerCommit` | Operable. Sole release target enabled for signing. |
-| `Commander` | `Conn GPUI.app` | `com.nckrtl.conn` | `OrbitSourceCommit` | Refused (`422 macos_signing.policy_violation`) pending owner decision. |
+| `AgentStation` | `Conn Server.app` (`ConnServerCommit` plist key) | `com.nckrtl.conn-server` | `.zip` (max 512 MiB) | Operable. Enabled for automatic Hub release signing. |
+| `DarwinTechnician` | Standalone arm64 `orbit-agent` | `dev.hardimpact.orbit-agent` | Single-file ustar `0755` `.tar.gz` (max 256 MiB) | Operable. Enabled for automatic Hub release signing. |
+| `CefFrameworkArm64` | Pinned Chromium (CEF) runtime (`conn-cef-<version>-macosarm64/` with `Chromium Embedded Framework.framework/` and notices) | `org.cef.framework` | Upstream `.tar.bz2` input -> signed `.zip` output (max 256 MiB ZIP, 512 MiB extracted) | Operable. Enabled for automatic Hub signing and dedicated tag publication (`cef-156.0.26-g8ea0c73` / `conn-cef-macos-arm64.zip`). |
+| `Commander` | `Conn GPUI.app` (`OrbitSourceCommit` plist key) | `com.nckrtl.conn` | `.zip` | Refused (`422 macos_signing.policy_violation`) pending CEF proof. |
 
-Commander's on-demand CEF framework is incompatible with hardened runtime under Orbit's no-entitlements signing policy. Orbit keeps the `Commander` (`ConnGpui`) schema intact to preserve unsigned packaging preparation without weakening entitlements or library validation, and explicitly refuses release signing execution until an owner decision settles the policy.
+Commander's on-demand CEF framework is incompatible with hardened runtime under Orbit's no-entitlements signing policy. Orbit keeps the `Commander` (`ConnGpui`) schema intact to preserve unsigned packaging preparation without weakening entitlements or library validation, and refuses release signing execution until its CEF proof settles the policy.
+
+## Automatic release signing
+
+Automatic Hub signing for Agent Station, Darwin Technician, and the pinned Chromium (CEF) runtime runs inside the existing Gateway release automation loop (`gateway_release::automation`) only when automation is enabled, adopted, unpaused, and idle. It never runs in parallel with a Gateway self-update or a fleet rollout, adds no new background service or feature flag, and does not change autoswap behavior. Station and Darwin Technician are never published publicly and always run first in an isolated step so Chromium failures never block Station, Darwin Technician, Polar, or main Gateway and fleet releases. Signing errors are recorded truthfully in `activities` (`gateway:auto-signing:reconcile` and `gateway:auto-chromium:reconcile`) and never pause main Gateway or fleet release automation.
+
+### Pinned Chromium runtime signing and publication
+
+The standalone Chromium (CEF) runtime is signed once per pinned `(CEF_VERSION, CEF_PLATFORM)` independent of Conn or Orbit application commits:
+
+- **CI authorization marker and pin check.** Automation walks strictly along first-parent `refs/heads/main` history (at most three pages, using `O(log N)` lookup so 2-parent merge-queue merges are selected accurately even when deployed after newer commits, without scanning unrelated commits) to locate the exact first-parent push commit where `conn/apps/gpui/scripts/chromium-pin.json` transitioned to the compiled-in `CEF_*` constants, and verifies a unique successful `'Authorize pinned Chromium runtime'` step strictly after `'Verify every stage'` inside hosted `Required checks` and `Checks verdict` in the latest `(run_id, run_attempt)` of `.github/workflows/ci.yml`.
+- **Direct pinned upstream download and fresh-mini signing.** Before spending a key or downloading upstream, the Hub enforces the same fresh-heartbeat `mini` readiness check as Darwin Technician (`runtime_version` proven on `refs/heads/main` as the marker commit or a safe descendant, matching `confirmed_agent_binary()` when recorded, never relying on `node.version` such as `"0.1.0"`). The Hub downloads the exact pinned `.tar.bz2` directly from the official CEF CDN with zero credentials, verifies `BZh` magic, exact byte length, and constant-time SHA-256, and dispatches `SignOrder::Chromium` (`ApprovedChromiumRelease::new(source_commit)`) under durable key `auto:chromium:<64-char sha256(CEF_VERSION + NUL + CEF_PLATFORM)>`. `mini` runs the embedded `mini_sign_chromium_runtime.py` via root-owned `/Library/Developer/CommandLineTools/usr/bin/python3 -I` (3.9.6) with Library Validation enabled and zero entitlements, producing strictly `conn-cef-<version>-macosarm64/` (`Chromium Embedded Framework.framework/` and `notices/{LICENSE.txt,CREDITS.html,README.txt}`).
+- **Narrow single-repo publication and public verification.** After private retention succeeds, the Hub inspects `CEF_RELEASE_TAG` (`cef-156.0.26-g8ea0c73`) with a read token first. If the single asset (`conn-cef-macos-arm64.zip`, no `.sha256` sidecar) is missing (including crash recovery after signing already settled), the Hub loads and verifies the retained signed ZIP without re-signing on `mini`, mints a separate single-repo `contents: write`-only GitHub App token for `hardimpactdev/orbit` (verifying no extra write permissions, zeroized after use, never forwarded across redirects or logged), creates the release with `prerelease: true` and `make_latest: "false"`, and uploads `conn-cef-macos-arm64.zip`. Existing GitHub assets are never overwritten or reuploaded. The Hub always verifies the unauthenticated HTTPS public download (`https://github.com/hardimpactdev/orbit/releases/download/cef-156.0.26-g8ea0c73/conn-cef-macos-arm64.zip`) byte-for-byte against the retained signed ZIP, fails closed on any mismatch (`macos_signing.published_asset_mismatch`), and persists the verified trusted digest in `activities` and `<ORBIT_DB_dir>/macos-signing-retained/chromium-<pin_hash>.json` (`0600`) for consumer use. Subsequent ticks return `Idle` with zero GitHub API calls.
+
+### Polar iOS release automation
+
+Automated Commander iOS releases run inside the same adopted, enabled, unpaused release automation loop through the durable internal `macos.polar_release` Operation targeting `nick`. Like Chromium signing, Polar reconciliation runs in its own isolated phase so Polar errors never block or pause Agent Station, Darwin Technician, Chromium, or Gateway and fleet releases. See [Operations](/concepts/operations#durable-operations) for `macos.polar_release` resume rules.
+
+<div className="flow-at" data-chart="gateway/polar-release"></div>
+
+### CI provenance and archive binding
+
+Before downloading any bytes, the Hub verifies GitHub Actions provenance using narrowly scoped read-only GitHub App tokens (`contents: read` and `checks: read` for `refs/heads/main` commit history, and `actions: read` for workflow runs, jobs, and artifacts). A candidate is admitted only when every condition holds:
+
+- **Trusted repository and main ancestry.** The workflow run belongs to `hardimpactdev/orbit` (same `repository.id` and `head_repository`), executes `.github/workflows/ci.yml` on `event == "push"` with `head_branch == "main"`, and its commit appears on the first-parent `refs/heads/main` chain. Pull requests, forks, tags, other branches, and manual dispatches are ignored or refused.
+- **Latest run and latest attempt only.** Only the latest successful push run and its latest `run_attempt` are eligible; stale reruns or earlier attempts are refused.
+- **Exact positive GitHub-hosted jobs in causal order.** Because the repository is public with a protected merge queue, the Hub independently verifies positive success of `Checks verdict`, the target build job, the attestation job, the isolated no-checkout verification job (including all three verification steps inside it), and `Required checks` in the same `(run_id, run_attempt)`, all on GitHub-hosted runners and in causal timestamp order.
+- **Immutable verified artifact only.** The Hub consumes only `apple-signing-verified-station-darwin-arm64-<run_id>-<run_attempt>` or `apple-signing-verified-technician-darwin-arm64-<run_id>-<run_attempt>` (never staging artifacts), verifying non-expired state, immutable `sha256:` digest, matching `workflow_run`, and upload timestamps inside `[verify_job.started_at, verify_job.completed_at]`.
+- **Safe bounded download and strict inner binding.** Artifact downloads follow only HTTPS redirects with all GitHub authorization headers stripped, verify the exact outer ZIP size and SHA-256 digest into a private `0700` staging directory, reject path traversal, symlinks, extra entries, and ZIP bombs, bind every Agent Station manifest field (`schema: 1`, `kind`, `tag: null`, `version`, `commit`, `repository`, `run.{id,attempt}`, `zip.{name,sha256,bytes}`, `bundle.*`, no `_CodeSignature` or symlinks), and verify every Darwin Technician tarball is a gzip-compressed conventional `ustar` archive containing strictly one regular `0755` root-level `orbit-agent` binary.
+
+### Fleet readiness before signing
+
+Before downloading or spending a fresh one-use signing key, the Hub verifies `mini`'s live fleet posture:
+
+- **Agent Station** keeps existing readiness checks: `mini` must be a registered managed macOS agent with a seal key, a fresh online heartbeat, no active `Swapping` state, and no active `Node` or `MacosSigning` lock.
+- **Darwin Technician** never relies on `node.version` or `heartbeat.version` (which report `"0.1.0"` on macOS nodes) and never falls back to stale `tool.installed_version`. Admission requires a fresh online heartbeat reporting a 40-character commit SHA in `runtime_version` proven on `refs/heads/main` to be `source_commit` (and any newer green published Darwin Technician release) or a safe descendant, no active `updating` or `installing` Tool state, and a `heartbeat.sha256` matching `tool.confirmed_agent_binary()` when recorded. While `mini` is offline, swapping, or running an older Technician binary, the Hub defers without spending a key and wakes automatically via `Presence::changes()` as soon as `mini`'s presence posture changes.
 
 ## Execution, claims, and cleanup
 
-Before staging bytes, the Hub verifies caller authority, policy, idempotency state, `mini` readiness (registered managed macOS agent with a seal key and online presence), and exclusive lock availability on `mini`.
+Before staging bytes, the Hub verifies caller authority, policy, idempotency state, `mini` readiness, and exclusive lock availability on `mini`.
 
-1. The Hub verifies the `PK\x03\x04` local ZIP header, streams the unsigned ZIP into `orbit-in-mini`, enforces the 512 MiB cap, and checks the computed SHA-256 against `expected_input_sha256` in constant time. Any failure or disconnect during staging removes the staged object and sends no order.
-2. The Hub records the `macos.app_sign` Operation and `Idempotency-Key` atomically in SQLite. Neither the sealed `AppSignOrder` nor SQLite ever stores raw archive bytes.
+1. The Hub verifies the archive header (`PK\x03\x04` for `.app` ZIPs or `\x1f\x8b` for Darwin Technician `tar.gz`), streams the unsigned archive into `orbit-in-mini`, enforces the target size cap (512 MiB for `.app` ZIPs, 256 MiB for Darwin Technician `tar.gz`), and checks the computed SHA-256 against `expected_input_sha256` in constant time. Any failure or disconnect during staging removes the staged object and sends no order.
+2. The Hub records the `macos.app_sign` Operation and `Idempotency-Key` atomically in SQLite. Neither the sealed `SignOrder` nor SQLite ever stores raw archive bytes.
 3. Ownership of both the exclusive `mini` claim and the `Idempotency-Key` claim transfers into the spawned Operation task. Dropping the caller future on disconnect detaches the wait without releasing either claim early, so no second caller can race `mini` or the key while `mini` is still signing.
-4. `mini` executes the order under the active logged-in unprivileged `primary_user` session, signs with hardened runtime and no entitlements, re-extracts and verifies the signature, designated requirement, `CFBundleShortVersionString`, and source commit plist entry, uploads the signed ZIP to `orbit-out-mini`, and returns a typed `AppSignReceipt`.
-5. The Hub validates every field of the receipt against static policy and the sent order, reads and verifies the signed ZIP's node ownership, size, SHA-256, and ZIP header from `orbit-out-mini`, deletes both temporary objects from `orbit-in-mini` and `orbit-out-mini`, settles the Operation in SQLite, and releases both claims. If the caller disconnected before completion, the Hub drops the in-memory signed archive buffer immediately after settlement.
+4. `mini` executes the order under the active logged-in unprivileged `primary_user` session, signs with hardened runtime and zero entitlements, re-extracts and verifies the signature, strict designated requirement, zero entitlements, and bundle or Mach-O integrity, uploads the signed archive to `orbit-out-mini`, and returns a typed `AppSignReceipt` or `BinarySignReceipt`.
+5. The Hub validates every field of the receipt against static policy and the sent order, reads and verifies the signed archive's node ownership, size, SHA-256, and header from `orbit-out-mini`, persists the retained output in private storage when called in retained mode before settling `succeeded`, deletes both temporary objects from `orbit-in-mini` and `orbit-out-mini`, settles the Operation in SQLite, and releases both claims.
 
 ## Retention, idempotency, and retry
 
-The Hub never retains signed ZIP bytes after delivering them to the original caller. Repeated calls with the same `(caller, Idempotency-Key)` never return HTTP `200 OK` JSON and never re-dispatch work to `mini`:
+Core signing provides two delivery modes over the same authorization, policy, locking, and transfer pipeline:
 
-| Prior state for key | Result | HTTP status | Error code |
-| --- | --- | --- | --- |
-| Same key currently in flight | Rejected immediately (no blocking wait) | `409 Conflict` | `operation.in_progress` |
-| Recorded Operation `queued` or `running` | Rejected without re-dispatch | `409 Conflict` | `operation.in_progress` |
-| Recorded Operation `failed` or `cancelled` | Returns stored failure details | Original status | Original error code |
-| Recorded Operation `succeeded` (ZIP consumed) | Explicitly refused; includes `operation_id` and receipt metadata | `410 Gone` | `macos_signing.artifact_not_retained` |
-| Key reused with different target, version, commit, or ZIP | Rejected without touching `mini` | `409 Conflict` | `operation.idempotency_conflict` |
+- **Ephemeral one-shot signing (`sign_release`, `sign_artifact`).** The Hub never retains signed bytes on disk after delivering them to the caller. Repeating a succeeded `Idempotency-Key` fails closed with `410 macos_signing.artifact_not_retained`.
+- **Durably retained signing (`sign_artifact_retained`).** Used by automatic Hub signing. Before settling the Operation as `succeeded`, the Hub writes the verified signed archive (`signed.zip` or `signed.tar.gz`), `.sha256` sidecar, and authenticated `binding.json` under `<ORBIT_DB_dir>/macos-signing-retained/<operation_id>/` with `0700` directories and `0600` files, after verifying every ancestor directory from `/` against symlinks, foreign ownership, and unsafe group or world write bits.
 
-To retry after a failure, or to produce a fresh signed ZIP if the original output was lost after a `succeeded` run, allocate a new `Idempotency-Key`.
+Automatic signing keys strictly by `(product, source_commit)` (`auto:agent-station:<commit>` and `auto:darwin-technician:<commit>`), recording precise CI provenance (`run_id`, `run_attempt`, job IDs, `artifact_id`, `artifact_digest_sha256`, and `input_sha256`) in `activities` outside the key. If the same commit produces identical unsigned bytes again (or after a Hub restart following a lost reply), the Hub cryptographically re-verifies the retained files on disk and returns `RetainedOutcome::Replayed` without dispatching a second order to `mini`. If changed unsigned bytes arrive for the same `(product, source_commit)`, the Hub refuses with `409 operation.idempotency_conflict`, never dispatches to `mini`, and leaves prior retained outputs untouched.
+
+| Prior state for key | Ephemeral mode | Retained mode (automatic Hub signing) |
+| --- | --- | --- |
+| Same key currently in flight | `409 operation.in_progress` | `409 operation.in_progress` (automation waits for lock release) |
+| Recorded Operation `queued` or `running` | `409 operation.in_progress` | `409 operation.in_progress` (automation waits for lock release) |
+| Recorded Operation `failed` or `cancelled` | Original error code and status | Terminal unless failed strictly with `session_unavailable` or `identity_unavailable` (see below) |
+| Recorded Operation `succeeded` | `410 macos_signing.artifact_not_retained` | Re-verifies retained files and returns `RetainedOutcome::Replayed`; fails closed if missing or tampered |
+| Key reused with different target, version, commit, or bytes | `409 operation.idempotency_conflict` | `409 operation.idempotency_conflict` across primary and recovery slots |
+
+### Environmental recovery for offline login or locked keychain
+
+When `mini`'s `primary_user` console session is logged out (`macos_signing.session_unavailable`) or the login keychain is locked (`macos_signing.identity_unavailable`), `orbit-agent` refuses the order strictly before `codesign` runs. Because GitHub webhook mode disables the periodic 5-minute release-automation timer, leaving these refusals on a terminal one-use key would silently lose automatic signing after an unattended reboot or screen lock.
+
+Automatic signing handles these two deterministic pre-signing refusals with bounded recovery:
+
+- **Bounded recovery slots and capped backoff.** The Hub schedules automatic wakeups in `automation::run` (racing `sleep_until(deadline)` against `mini` presence changes and `release.wake`, so recovery fires even when webhooks are configured) and advances strictly through bounded slots `auto:<target>:<commit>:r1`..`:r48` on a `5m`, `15m`, `30m`, then `60m` schedule (~46 hours total).
+- **Strict input binding across every slot.** Before advancing to `:r{k}`, the Hub verifies that every prior slot `0..k` exists in SQLite, settled strictly with `macos_signing.session_unavailable` or `macos_signing.identity_unavailable`, and bound the exact same `(policy, source_commit, input_sha256, input_bytes, release_version)`. Any changed bytes immediately fail closed with `409 operation.idempotency_conflict` without allocating a recovery slot.
+- **Terminal errors never allocate recovery slots.** Any non-environmental failure (including `operation.timed_out`, `operation.interrupted`, `operation.cancelled`, `macos_signing.sign_failed`, `macos_signing.verify_failed`, or `macos_signing.output_mismatch`) remains strictly terminal so an ambiguous or lost signing reply can never sign twice.
+- **Truthful audit trail and budget exhaustion.** Every deferred attempt writes a `gateway:auto-signing:reconcile` activity row with `outcome = "recoverable"`, `operation_id`, `attempt`, and `next_retry_at`. If all 48 recovery attempts are exhausted, the Hub records a terminal `failed` activity with `recovery_exhausted = true` and stops retrying until a new release commit arrives.
 
 ## Failure modes and error codes
 
@@ -72,39 +123,44 @@ Every failure maps to a stable machine-readable code and canonical non-2xx HTTP 
 | --- | --- | --- |
 | `macos_signing.caller_forbidden` | `403` | Caller lacks Hub control-plane authority, is not verified operator node `nick` with active grants on the proof route, or presented a missing, expired, or invalid Ed25519 approval signature. |
 | `macos_signing.proof_expired` | `410` | The one-time Agent Station `0.7.7` proof window (`2026-12-18T17:00:00Z`) has expired. |
-| `macos_signing.policy_violation` | `422` | Unapproved repository, unsupported or disabled target (such as `Commander`), or bundle policy violation. |
+| `macos_signing.policy_violation` | `422` | Unapproved repository, unsupported or disabled target (such as `Commander`), prior `0.7.7` proof commit in automation, or bundle policy violation. |
 | `validation.failed` | `422` | Invalid `release_version`, `source_commit`, `Idempotency-Key`, or output path collision. |
 | `macos_signing.host_refused` | `422` | Signing Node is not `mini` or is not a managed macOS agent Node. |
-| `macos_signing.archive_invalid` | `422` | Empty, oversized, symlinked, non-regular, or non-ZIP input archive. |
-| `macos_signing.input_mismatch` | `422` | Computed unsigned ZIP SHA-256 did not match mandatory `expected_input_sha256` or `mini` observed a mismatch. |
+| `macos_signing.archive_invalid` | `422` | Empty, oversized, symlinked, non-regular, non-ZIP, or non-ustar/non-`0755` `tar.gz` input archive. |
+| `macos_signing.input_mismatch` | `422` | Computed unsigned archive SHA-256 did not match mandatory `expected_input_sha256` or `mini` observed a mismatch. |
 | `operation.target_busy` | `409` | Another `macos.app_sign` run is already holding `mini`. |
 | `operation.in_progress` | `409` | Same `(caller, Idempotency-Key)` is already in flight, queued, or running. |
-| `operation.idempotency_conflict` | `409` | Same `Idempotency-Key` was reused with different release metadata or unsigned ZIP bytes. |
+| `operation.idempotency_conflict` | `409` | Same `Idempotency-Key` (or recovery slot chain) was reused with different release metadata or unsigned archive bytes. |
 | `operation.cancelled` | `409` | Signing Operation was cancelled before completion. |
-| `macos_signing.artifact_not_retained` | `410` | Prior signing for this key succeeded and its signed ZIP was already consumed. |
-| `node.not_found`, `node.offline` | `503` | `mini` is unregistered, has no seal key, or is offline. |
-| `macos_signing.session_unavailable`, `macos_signing.identity_unavailable` | `503` | Active `primary_user` console session or unambiguous team `9SVJ4SYB9B` Developer ID identity is unavailable on `mini`. |
-| `operation.timed_out` | `504` | Input staging, repeat hashing, `mini` signing order, or signed ZIP download exceeded its timeout budget. |
-| `macos_signing.input_unavailable`, `macos_signing.output_unavailable`, `macos_signing.output_failed` | `502` | JetStream object channel read/write or local file write failed. |
+| `macos_signing.artifact_not_retained` | `410` | Prior ephemeral signing for this key succeeded and its signed archive was already consumed. |
+| `node.not_found`, `node.offline` | `503` | `mini` is unregistered, has no seal key, or has no fresh online heartbeat. |
+| `macos_signing.signer_outdated`, `macos_signing.signer_updating` | `503` | `mini` is swapping/updating or has not yet reported a fresh Technician `runtime_version` and confirmed digest matching the target commit or a safe descendant on `main`. |
+| `macos_signing.session_unavailable`, `macos_signing.identity_unavailable` | `503` | Active `primary_user` console session or unambiguous team `9SVJ4SYB9B` Developer ID identity is unavailable on `mini` (eligible for bounded automatic recovery). |
+| `operation.timed_out` | `504` | Input staging, repeat hashing, `mini` signing order, or signed output download exceeded its timeout budget. |
+| `macos_signing.input_unavailable`, `macos_signing.output_unavailable`, `macos_signing.output_failed` | `502` | JetStream object channel read/write, CI artifact download, or local retention write failed. |
 | `macos_signing.sign_failed`, `macos_signing.verify_failed` | `502` | `codesign`, `ditto`, or post-signing verification failed on `mini`. |
-| `macos_signing.bad_receipt`, `macos_signing.output_mismatch` | `502` | Agent receipt failed static policy checks or signed ZIP bytes did not match receipt size, SHA-256, or ZIP header. |
+| `macos_signing.bad_receipt`, `macos_signing.output_mismatch` | `502` | Agent receipt failed static policy checks, signed archive bytes disagreed with receipt or format, or retained storage failed symlink/ownership/permission verification. |
 
 ## Limits and operational boundaries
 
 | Limit | Value |
 | --- | --- |
-| Maximum compressed ZIP size (input or output) | 512 MiB |
-| Maximum total extracted size across archive entries | 1 GiB |
-| Maximum archive entry count | 32,768 |
+| Maximum compressed `.app` ZIP size (input or output) | 512 MiB |
+| Maximum total extracted size across `.app` ZIP entries | 1 GiB |
+| Maximum `.app` ZIP archive entry count | 32,768 |
+| Maximum Darwin Technician `tar.gz` size (compressed or extracted) | 256 MiB (single regular `0755` `orbit-agent` entry) |
+| Maximum pinned Chromium runtime size | 256 MiB upstream `.tar.bz2` input; 256 MiB signed `.zip` output; 512 MiB extracted; 2,048 archive entries |
 | Concurrency on `mini` | 1 signing Operation at a time |
 | Transfer timeout (per Hub or agent upload/download) | 180 seconds |
 | Agent signing work budget (`ACTION_TIMEOUT`) | 600 seconds |
 | Gateway `macos.app_sign` order timeout | 990 seconds (600 s signing + 2 x 180 s transfers + 30 s margin) |
 | Spawned Hub Operation total timeout | 1,170 seconds (990 s order + 180 s Hub output download) |
+| Automatic environmental recovery schedule (`session_unavailable` / `identity_unavailable`) | `5m`, `15m`, `30m`, then `60m` capped; up to 48 retries (~46 hours) |
+| Private retention and staging storage | `<ORBIT_DB_dir>/macos-signing-retained` and `<ORBIT_DB_dir>/macos-signing-staging` (`0700` dirs, `0600` files, all ancestors checked) |
 | Private proof HTTP route timeout | 1,770 seconds (180 s body read + 180 s input staging + 180 s out-bucket setup + 1,170 s operation + 30 s cleanup + 30 s margin) |
 | Private proof Ed25519 approval freshness | At most 300 seconds old and at most 30 seconds ahead of Hub UTC clock |
 | Private proof hard expiry | `2026-12-18T17:00:00Z` |
 | Cleanup delete bound per temporary object | 15 seconds (bucket TTL expires any leftover after 24 hours) |
 | `Idempotency-Key` format | 1 to 128 ASCII chars from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-` |
 
-Because `macos.app_sign` is not a public HTTP or MCP endpoint and is not listed in `docs/openapi.json`, it has no public OpenAPI Swamp proof spec; behavior is verified through deterministic Rust unit and Gateway release-layer tests. See [Operations](/concepts/operations) for shared JetStream order sealing, journal, and timeout rules, and [Automatic releases and fleet rollouts](/concepts/fleet-releases) for Gateway and Agent fleet rollouts.
+Because `macos.app_sign` is not a public HTTP or MCP endpoint and is not listed in `docs/openapi.json`, it has no public OpenAPI Swamp proof spec; behavior is verified through deterministic Rust unit, GitHub provenance, and Gateway release-automation tests. See [Operations](/concepts/operations) for shared JetStream order sealing, journal, and timeout rules, and [Automatic releases and fleet rollouts](/concepts/fleet-releases) for Gateway and Agent fleet rollouts.

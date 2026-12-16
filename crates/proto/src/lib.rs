@@ -41,6 +41,7 @@ pub mod metrics;
 pub mod nested_fleet;
 pub mod object;
 pub mod pki;
+pub mod polar_release;
 pub mod production;
 pub mod replica;
 pub mod role_settings;
@@ -605,9 +606,15 @@ pub mod action {
     /// ([`super::scaleset::RunAssignment`]: Linux Incus [`super::scaleset::RunRequest`] or native
     /// macOS [`super::scaleset::MacosRunRequest`]), then verifies cleanup.
     pub const CI_SCALESET_RUN: &str = "ci.scaleset_run";
-    /// Signs one Gateway-approved macOS `.app` ZIP on `mini` via shared JetStream object channels
-    /// ([`super::macos_signing::AppSignOrder`] -> [`super::macos_signing::AppSignReceipt`]).
+    /// Signs one Gateway-approved macOS release artifact on `mini` via shared JetStream object
+    /// channels ([`super::macos_signing::SignOrder`] -> [`super::macos_signing::SignReceipt`]:
+    /// `.app` ZIP via [`super::macos_signing::AppSignOrder`] or standalone arm64 binary `tar.gz`
+    /// via [`super::macos_signing::BinarySignOrder`]).
     pub const MACOS_APP_SIGN: &str = "macos.app_sign";
+    /// Runs one Hub-approved Conn iOS Polar release phase (`prepare` or `deliver`) on physical
+    /// signing host `nick` ([`super::polar_release::PolarOrder`] ->
+    /// [`super::polar_release::PolarReceipt`]).
+    pub const MACOS_POLAR_RELEASE: &str = "macos.polar_release";
 
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
@@ -702,6 +709,7 @@ pub mod action {
         INSTANCE_SPLIT_WORKER_CUTOVER,
         CI_SCALESET_RUN,
         MACOS_APP_SIGN,
+        MACOS_POLAR_RELEASE,
     ];
 }
 

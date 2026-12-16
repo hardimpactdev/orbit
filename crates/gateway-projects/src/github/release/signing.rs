@@ -1,0 +1,3563 @@
+//! Fail-closed GitHub CI provenance verification and bounded artifact download for automated
+//! Hub macOS release signing (Agent Station and Darwin Technician only).
+//!
+//! Aligns strictly with `.github/workflows/ci.yml`, `.github/workflows/apple-signing-inputs.yml`,
+//! and `tools/ci-plan/apple_signing_plan.py`:
+//! - Only a completed, successful latest run and latest attempt of `.github/workflows/ci.yml`
+//!   triggered by a `push` to protected `refs/heads/main` on `hardimpactdev/orbit`.
+//! - Only commits on the current first-parent `refs/heads/main` ancestry.
+//! - Independent positive verification of `Checks verdict`, `Required checks`, the hosted macOS
+//!   producer job, the isolated no-checkout attestation job, and the isolated no-checkout
+//!   verification job (including its exact required `verify_steps`) in the SAME `(run_id,
+//!   run_attempt)`.
+//! - Consumes ONLY the final verified artifact `apple-signing-verified-<target>-<run_id>-<run_attempt>`
+//!   uploaded by the isolated verification job (never `apple-signing-stage-*` or `release-*`),
+//!   with non-expired status, immutable `sha256:` digest, exact `workflow_run` binding, and
+//!   timestamps bounded within `verify_job.started_at..=verify_job.completed_at`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use data_encoding::HEXLOWER;
+use laravel::http::client::reqwest::Method;
+use orbit_gateway_core::api::constant_time_eq;
+use orbit_gateway_core::macos_signing::APPROVED_REPOSITORY;
+use orbit_proto::macos_signing::{MAX_ARCHIVE_BYTES, MAX_BINARY_ARCHIVE_BYTES, Sha256Hex};
+use reqwest::{Client, Response, StatusCode, Url, header};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncWriteExt as _;
+use zeroize::Zeroizing;
+
+use super::super::checks::{RequiredCheckState, check_runs, valid_sha};
+use super::super::repository::{CANDIDATES, Commit};
+use super::super::{GitHubError, PAGE_SIZE, PAGES, Result, ok_json, request, send};
+use super::{BRANCH, Settings, token};
+
+/// Canonical workflow path permitted to produce automated Apple signing inputs.
+pub const SIGNING_WORKFLOW_PATH: &str = ".github/workflows/ci.yml";
+
+/// Workflow filename segment used for GitHub's `/actions/workflows/{id}/runs` API.
+const SIGNING_WORKFLOW_FILE: &str = "ci.yml";
+
+/// Job name for the complete check verdict gate in `.github/workflows/ci.yml`.
+pub const CHECKS_VERDICT_JOB_NAME: &str = "Checks verdict";
+
+/// Job name for the required checks gate in `.github/workflows/ci.yml`.
+pub const REQUIRED_CHECKS_JOB_NAME: &str = "Required checks";
+
+/// Overhead allowance above the inner payload cap for outer GitHub Actions ZIP framing and
+/// metadata files (1 MiB).
+const OUTER_ZIP_OVERHEAD_BYTES: u64 = 1024 * 1024;
+
+/// Allowed GitHub-hosted runner labels for macOS unsigned build jobs.
+const HOSTED_MACOS_LABELS: &[&str] = &["xcode-27"];
+
+/// Allowed GitHub-hosted runner labels for isolated Linux gate/attest/verify jobs.
+const HOSTED_LINUX_LABELS: &[&str] = &["ubuntu-24.04"];
+
+/// Closed set of Orbit products enabled for production automatic Hub signing.
+///
+/// Commander (`Conn GPUI.app`) is intentionally omitted until its Chromium/CEF signing decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SigningProduct {
+    /// Agent Station (`Conn Server.app`, `.zip`).
+    AgentStation,
+    /// Darwin Technician standalone arm64 `orbit-agent` (`.tar.gz`).
+    DarwinTechnician,
+}
+
+/// Static CI workflow correlation contract for one [`SigningProduct`], matching
+/// `tools/ci-plan/apple_signing_plan.py` and `.github/workflows/apple-signing-inputs.yml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProductContract {
+    /// Stable product identifier used in keys, audit logs, and diagnostics.
+    pub id: &'static str,
+    /// Prefix of the final verified artifact (`<prefix>-<run_id>-<run_attempt>`), uploaded ONLY
+    /// by `verify_job`.
+    pub verified_artifact_prefix: &'static str,
+    /// Prefix of any internal staging artifact (never consumed by Hub; used only to detect
+    /// incomplete signing intent for Station).
+    pub stage_artifact_prefix: Option<&'static str>,
+    /// Exact job name in `.github/workflows/ci.yml` that builds the unsigned payload on a hosted Mac.
+    pub build_job: &'static str,
+    /// Exact job name in `.github/workflows/ci.yml` that attests provenance for the unsigned input.
+    pub attest_job: &'static str,
+    /// Exact isolated no-checkout hosted job name that cryptographically verifies the attestation
+    /// and uploads the final verified artifact.
+    pub verify_job: &'static str,
+    /// Exact step names that must all succeed inside `verify_job`.
+    pub verify_steps: &'static [&'static str],
+    /// Whether `build_job` itself is unique to the new signing workflow (true for Station; false
+    /// for Darwin Technician because `Build orbit-agent for macOS` also ran historically).
+    pub build_job_implies_signing_intent: bool,
+    /// Maximum outer GitHub Actions artifact ZIP size in bytes.
+    pub max_outer_zip_bytes: u64,
+    /// Maximum inner unsigned archive size in bytes enforced by `orbit_proto::macos_signing`.
+    pub max_inner_payload_bytes: u64,
+}
+
+impl ProductContract {
+    /// Exact GitHub Actions verified artifact name bound to `(run_id, run_attempt)`.
+    #[must_use]
+    pub fn verified_artifact_name(&self, run_id: i64, run_attempt: u32) -> String {
+        format!("{}-{run_id}-{run_attempt}", self.verified_artifact_prefix)
+    }
+}
+
+const AGENT_STATION_CONTRACT: ProductContract = ProductContract {
+    id: "agent-station",
+    verified_artifact_prefix: "apple-signing-verified-station-darwin-arm64",
+    stage_artifact_prefix: Some("apple-signing-stage-station-darwin-arm64"),
+    build_job: "Apple signing inputs / Build Station unsigned (macos-arm64)",
+    attest_job: "Apple signing inputs / Attest Station unsigned provenance",
+    verify_job: "Apple signing inputs / Verify Station unsigned provenance",
+    verify_steps: &[
+        "Verify Station provenance and manifest",
+        "Upload verified Station signing input",
+        "Confirm verified Station artifact record",
+    ],
+    build_job_implies_signing_intent: true,
+    max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
+    max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
+};
+
+const DARWIN_TECHNICIAN_CONTRACT: ProductContract = ProductContract {
+    id: "darwin-technician",
+    verified_artifact_prefix: "apple-signing-verified-technician-darwin-arm64",
+    // `release-orbit-agent-darwin-arm64` also exists on historical commits predating
+    // `apple-signing-inputs.yml`, so only signing-specific jobs/artifacts imply signing intent.
+    stage_artifact_prefix: None,
+    build_job: "Build orbit-agent for macOS",
+    attest_job: "Apple signing inputs / Attest Darwin Technician provenance",
+    verify_job: "Apple signing inputs / Verify Darwin Technician provenance",
+    verify_steps: &[
+        "Verify Darwin Technician provenance and archive",
+        "Upload verified Darwin Technician signing input",
+        "Confirm verified Darwin Technician artifact record",
+    ],
+    build_job_implies_signing_intent: false,
+    max_outer_zip_bytes: MAX_BINARY_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
+    max_inner_payload_bytes: MAX_BINARY_ARCHIVE_BYTES,
+};
+
+impl SigningProduct {
+    /// All closed products eligible for production automatic Hub signing, in deterministic order.
+    pub const ALL: [Self; 2] = [Self::AgentStation, Self::DarwinTechnician];
+
+    /// Static CI correlation contract for this product.
+    #[must_use]
+    pub const fn contract(self) -> &'static ProductContract {
+        match self {
+            Self::AgentStation => &AGENT_STATION_CONTRACT,
+            Self::DarwinTechnician => &DARWIN_TECHNICIAN_CONTRACT,
+        }
+    }
+
+    /// Stable machine-readable product identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        self.contract().id
+    }
+}
+
+/// Verified immutable GitHub Actions signing-input candidate with full CI provenance evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCiSigningInput {
+    pub product: SigningProduct,
+    pub repository: String,
+    pub repository_id: i64,
+    pub source_commit: String,
+    pub workflow_path: String,
+    pub run_id: i64,
+    pub run_number: i64,
+    pub run_attempt: u32,
+    pub producer_job_id: i64,
+    pub producer_job_name: String,
+    pub attest_job_id: i64,
+    pub attest_job_name: String,
+    pub verify_job_id: i64,
+    pub verify_job_name: String,
+    pub checks_verdict_job_id: i64,
+    pub required_checks_job_id: i64,
+    pub artifact_id: i64,
+    pub artifact_name: String,
+    pub artifact_size_bytes: u64,
+    pub artifact_digest_sha256: Sha256Hex,
+    pub artifact_created_at: DateTime<Utc>,
+    pub artifact_updated_at: DateTime<Utc>,
+}
+
+/// Truthful verification refusal for a detected signing-input candidate or repository boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningVerificationError {
+    pub code: &'static str,
+    pub source_commit: Option<String>,
+    pub run_id: Option<i64>,
+    pub run_attempt: Option<u32>,
+    pub artifact_id: Option<i64>,
+    pub message: String,
+}
+
+impl std::fmt::Display for SigningVerificationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for SigningVerificationError {}
+
+/// Outcome of inspecting current `refs/heads/main` history for one [`SigningProduct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProductDiscovery {
+    /// No commit in the bounded `main` history window produced signing inputs for this product.
+    None,
+    /// Latest verified immutable CI signing input ready for bounded download and Hub signing.
+    Candidate(VerifiedCiSigningInput),
+    /// A signing candidate failed provenance, job, run/attempt, or artifact verification.
+    Rejected(SigningVerificationError),
+}
+
+/// Combined per-product signing discovery snapshot from one `refs/heads/main` inspection pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningInspection {
+    pub branch_head: String,
+    /// Ordered first-parent commits on `refs/heads/main`, newest first (`[0] == branch_head`).
+    /// Used to prove whether `mini`'s running Technician revision equals or descends from a
+    /// verified Darwin Technician commit on protected `main`.
+    pub main_commits: Vec<String>,
+    pub agent_station: ProductDiscovery,
+    pub darwin_technician: ProductDiscovery,
+}
+
+impl SigningInspection {
+    /// Returns the discovery result for `product`.
+    #[must_use]
+    pub const fn get(&self, product: SigningProduct) -> &ProductDiscovery {
+        match product {
+            SigningProduct::AgentStation => &self.agent_station,
+            SigningProduct::DarwinTechnician => &self.darwin_technician,
+        }
+    }
+
+    /// Returns `true` when `running_sha` is proven on `self.main_commits` to equal or descend from
+    /// `required_sha` (i.e. appears at an equal or newer first-parent index on protected `main`).
+    #[must_use]
+    pub fn is_same_or_descendant_on_main(&self, running_sha: &str, required_sha: &str) -> bool {
+        let running_pos = self.main_commits.iter().position(|sha| sha == running_sha);
+        let required_pos = self.main_commits.iter().position(|sha| sha == required_sha);
+        matches!((running_pos, required_pos), (Some(run_idx), Some(req_idx)) if run_idx <= req_idx)
+    }
+}
+
+/// Verified outer GitHub Actions artifact ZIP downloaded into a private temporary file.
+#[derive(Debug)]
+pub struct DownloadedArtifactZip {
+    pub file: tempfile::NamedTempFile,
+    pub bytes: u64,
+    pub sha256: Sha256Hex,
+}
+
+/// Failure while downloading and verifying an immutable GitHub Actions artifact ZIP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactDownloadError {
+    /// Transient GitHub or network unavailability; safe to retry.
+    Unavailable(String),
+    /// Redirect, size bound, or immutable SHA-256 digest check failed closed.
+    Integrity { code: &'static str, message: String },
+}
+
+impl std::fmt::Display for ArtifactDownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(msg) => f.write_str(msg),
+            Self::Integrity { code, message } => write!(f, "{code}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ArtifactDownloadError {}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RunRepository {
+    id: i64,
+    full_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WorkflowRunsPage {
+    #[serde(default)]
+    total_count: usize,
+    #[serde(default)]
+    workflow_runs: Vec<WorkflowRun>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WorkflowRun {
+    id: i64,
+    run_number: i64,
+    run_attempt: u32,
+    path: String,
+    event: String,
+    head_branch: Option<String>,
+    head_sha: String,
+    status: String,
+    conclusion: Option<String>,
+    created_at: DateTime<Utc>,
+    repository: RunRepository,
+    head_repository: Option<RunRepository>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WorkflowJobsPage {
+    #[serde(default)]
+    total_count: usize,
+    #[serde(default)]
+    jobs: Vec<WorkflowJob>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WorkflowStep {
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WorkflowJob {
+    id: i64,
+    run_id: i64,
+    run_attempt: u32,
+    head_sha: String,
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+    started_at: Option<DateTime<Utc>>,
+    completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    runner_group_name: Option<String>,
+    #[serde(default)]
+    steps: Vec<WorkflowStep>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ArtifactsPage {
+    #[serde(default)]
+    total_count: usize,
+    #[serde(default)]
+    artifacts: Vec<WorkflowArtifact>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ArtifactWorkflowRun {
+    id: i64,
+    repository_id: i64,
+    head_repository_id: i64,
+    head_branch: Option<String>,
+    head_sha: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WorkflowArtifact {
+    id: i64,
+    name: String,
+    size_in_bytes: u64,
+    expired: bool,
+    digest: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+    workflow_run: Option<ArtifactWorkflowRun>,
+}
+
+/// Bounded memoization capacity for immutable completed `(run_id, run_attempt)` runs recording
+/// per-product signing intent `(agent_station, darwin_technician)` so repeated wakes skip
+/// unrelated completed commits without extra GitHub API calls while ALWAYS re-reading any
+/// candidate needed for dispatch fresh from GitHub.
+const MAX_RUN_INTENT_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RunIntentAttemptKey {
+    api: String,
+    repository: String,
+    head_sha: String,
+    run_id: i64,
+    run_attempt: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunIntentFlags {
+    station: bool,
+    technician: bool,
+}
+
+#[derive(Default)]
+struct RunIntentAttemptCache {
+    order: VecDeque<RunIntentAttemptKey>,
+    entries: HashMap<RunIntentAttemptKey, RunIntentFlags>,
+}
+
+impl RunIntentAttemptCache {
+    fn get(&self, key: &RunIntentAttemptKey) -> Option<RunIntentFlags> {
+        self.entries.get(key).copied()
+    }
+
+    fn insert(&mut self, key: RunIntentAttemptKey, flags: RunIntentFlags) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = flags;
+            return;
+        }
+        if self.entries.len() >= MAX_RUN_INTENT_CACHE_ENTRIES
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, flags);
+    }
+}
+
+static RUN_INTENT_CACHE: LazyLock<Mutex<RunIntentAttemptCache>> =
+    LazyLock::new(|| Mutex::new(RunIntentAttemptCache::default()));
+
+#[derive(Debug, Clone, Copy)]
+struct ListedRunSummary {
+    run_number: i64,
+    run_id: i64,
+    run_attempt: u32,
+    completed: bool,
+    run_count: usize,
+}
+
+/// Durable settled watermark for one product on `refs/heads/main`, allowing `inspect_signing_inputs_since`
+/// to stop walking older commits once it reaches known settled history while still detecting newer
+/// runs or attempts on the settled commit itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningWatermark {
+    pub source_commit: String,
+    pub run_id: i64,
+    pub run_attempt: u32,
+}
+
+/// Optional per-product settled watermarks supplied from Hub SQLite state so wakes do not re-scan
+/// 20 commits x 5 GitHub calls on every tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SigningSettledWatermarks {
+    pub agent_station: Option<SigningWatermark>,
+    pub darwin_technician: Option<SigningWatermark>,
+}
+
+impl SigningSettledWatermarks {
+    fn for_product(&self, product: SigningProduct) -> Option<&SigningWatermark> {
+        match product {
+            SigningProduct::AgentStation => self.agent_station.as_ref(),
+            SigningProduct::DarwinTechnician => self.darwin_technician.as_ref(),
+        }
+    }
+}
+
+impl Settings {
+    /// Inspects current protected `refs/heads/main` first-parent history on `hardimpactdev/orbit`
+    /// for the latest verified immutable CI signing inputs for Agent Station and Darwin Technician.
+    ///
+    /// Uses two narrowly scoped repository read tokens:
+    /// - `contents: read` + `checks: read` for `refs/heads/main` first-parent history and check runs
+    /// - `actions: read` for `.github/workflows/ci.yml` runs, attempts, jobs, and artifacts
+    pub async fn inspect_signing_inputs(&self, api: &str) -> Result<SigningInspection> {
+        self.inspect_signing_inputs_since(api, &SigningSettledWatermarks::default())
+            .await
+    }
+
+    /// Like [`Self::inspect_signing_inputs`], stopping each product's scan once it reaches its
+    /// settled [`SigningWatermark`] on `refs/heads/main` (unless a strictly newer run or attempt
+    /// exists on the watermark commit itself) and skipping immutable completed no-intent attempts
+    /// via bounded memoization, while always performing a fresh authoritative re-read on any
+    /// candidate returned for dispatch.
+    pub async fn inspect_signing_inputs_since(
+        &self,
+        api: &str,
+        watermarks: &SigningSettledWatermarks,
+    ) -> Result<SigningInspection> {
+        if !self.matches_repository(APPROVED_REPOSITORY) {
+            return Err(GitHubError::Invalid("signing repository"));
+        }
+        let contents_checks_token =
+            Zeroizing::new(token(self, api, &["contents", "checks"]).await?);
+        let actions_token = Zeroizing::new(token(self, api, &["actions"]).await?);
+        let source = SigningSource {
+            settings: self,
+            api,
+            contents_checks_token: &contents_checks_token,
+            actions_token: &actions_token,
+        };
+        source.inspect(watermarks, Utc::now()).await
+    }
+
+    /// Downloads one verified GitHub Actions artifact ZIP into a private temporary file in
+    /// `directory` using a narrowly scoped `actions: read` token, safe HTTPS-only unauthenticated
+    /// redirect handling, strict byte-size caps, and constant-time SHA-256 verification against
+    /// GitHub's immutable artifact digest.
+    pub async fn download_signing_artifact_zip(
+        &self,
+        api: &str,
+        candidate: &VerifiedCiSigningInput,
+        directory: &Path,
+    ) -> std::result::Result<DownloadedArtifactZip, ArtifactDownloadError> {
+        if !self.matches_repository(APPROVED_REPOSITORY)
+            || !candidate
+                .repository
+                .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+        {
+            return Err(ArtifactDownloadError::Integrity {
+                code: "macos_signing.policy_violation",
+                message: "refusing signing artifact download for unapproved repository".into(),
+            });
+        }
+        let expected_name = candidate
+            .product
+            .contract()
+            .verified_artifact_name(candidate.run_id, candidate.run_attempt);
+        if candidate.artifact_name != expected_name {
+            return Err(ArtifactDownloadError::Integrity {
+                code: "macos_signing.ci_artifact_provenance_mismatch",
+                message: format!(
+                    "signing artifact name {:?} does not match expected verified artifact {expected_name:?}",
+                    candidate.artifact_name
+                ),
+            });
+        }
+        if candidate.artifact_id <= 0
+            || candidate.artifact_size_bytes == 0
+            || candidate.artifact_size_bytes > candidate.product.contract().max_outer_zip_bytes
+        {
+            return Err(ArtifactDownloadError::Integrity {
+                code: "macos_signing.archive_invalid",
+                message: "signing artifact ID or declared byte size is out of bounds".into(),
+            });
+        }
+
+        let actions_token =
+            Zeroizing::new(token(self, api, &["actions"]).await.map_err(|err| {
+                ArtifactDownloadError::Unavailable(format!(
+                    "mint actions:read token for artifact download: {err}"
+                ))
+            })?);
+        download_artifact_zip_with_token(
+            api,
+            &self.repository.path(),
+            actions_token.as_str(),
+            candidate,
+            directory,
+        )
+        .await
+    }
+}
+
+struct SigningSource<'a> {
+    settings: &'a Settings,
+    api: &'a str,
+    contents_checks_token: &'a str,
+    actions_token: &'a str,
+}
+
+impl SigningSource<'_> {
+    async fn inspect(
+        &self,
+        watermarks: &SigningSettledWatermarks,
+        now: DateTime<Utc>,
+    ) -> Result<SigningInspection> {
+        let commits = self.first_parent_main_commits().await?;
+        let branch_head = commits.first().ok_or(GitHubError::Unavailable)?.clone();
+
+        // Single bulk read of recent `ci.yml` main pushes so unbuilt commits and already-settled
+        // watermarks cost zero per-commit API calls.
+        let recent_runs = self.list_main_push_runs().await?;
+        let mut latest_listed_by_commit: HashMap<String, ListedRunSummary> = HashMap::new();
+        for run in &recent_runs {
+            let sha = run.head_sha.to_ascii_lowercase();
+            if !valid_sha(&sha) || !is_canonical_ci_main_push(run, &sha) {
+                continue;
+            }
+            let completed = run.status == "completed";
+            latest_listed_by_commit
+                .entry(sha)
+                .and_modify(|cur| {
+                    cur.run_count = cur.run_count.saturating_add(1);
+                    if (run.run_number, run.id, run.run_attempt)
+                        > (cur.run_number, cur.run_id, cur.run_attempt)
+                    {
+                        cur.run_number = run.run_number;
+                        cur.run_id = run.id;
+                        cur.run_attempt = run.run_attempt;
+                        cur.completed = completed;
+                    }
+                })
+                .or_insert(ListedRunSummary {
+                    run_number: run.run_number,
+                    run_id: run.id,
+                    run_attempt: run.run_attempt,
+                    completed,
+                    run_count: 1,
+                });
+        }
+
+        let mut station: Option<ProductDiscovery> = None;
+        let mut technician: Option<ProductDiscovery> = None;
+        let mut station_done = false;
+        let mut technician_done = false;
+        let repo_path = self.settings.repository.path();
+
+        for sha in &commits {
+            if (station.is_some() || station_done) && (technician.is_some() || technician_done) {
+                break;
+            }
+
+            let listed_summary = latest_listed_by_commit.get(sha).copied();
+            let check_watermark = |product: SigningProduct, done: &mut bool| -> bool {
+                if *done {
+                    return false;
+                }
+                if let Some(wm) = watermarks.for_product(product)
+                    && wm.source_commit == *sha
+                {
+                    // Stop walking older commits past this settled watermark in all cases.
+                    *done = true;
+                    // Only inspect this settled commit itself if bulk `recent_runs` reveals a
+                    // strictly newer run or attempt (e.g. rerun / conflict check).
+                    return listed_summary.is_some_and(|listed| {
+                        (listed.run_id, listed.run_attempt) > (wm.run_id, wm.run_attempt)
+                    });
+                }
+                true
+            };
+
+            let need_station = station.is_none()
+                && check_watermark(SigningProduct::AgentStation, &mut station_done);
+            let need_technician = technician.is_none()
+                && check_watermark(SigningProduct::DarwinTechnician, &mut technician_done);
+
+            if !need_station && !need_technician {
+                continue;
+            }
+            let Some(listed) = listed_summary else {
+                continue;
+            };
+
+            // Bounded memoization strictly for unambiguous completed `(run_id, run_attempt)` runs
+            // already proven to have no active signing intent for any product we still need.
+            // Any new run or attempt misses the cache automatically, and any commit with active
+            // signing intent for a needed product ALWAYS undergoes a fresh authoritative re-read
+            // below before returning a candidate for dispatch.
+            let cache_key = RunIntentAttemptKey {
+                api: self.api.to_owned(),
+                repository: repo_path.clone(),
+                head_sha: sha.clone(),
+                run_id: listed.run_id,
+                run_attempt: listed.run_attempt,
+            };
+            if listed.run_count == 1
+                && listed.completed
+                && let Some(cached) = RUN_INTENT_CACHE
+                    .lock()
+                    .ok()
+                    .and_then(|cache| cache.get(&cache_key))
+                && !((need_station && cached.station) || (need_technician && cached.technician))
+            {
+                continue;
+            }
+
+            let runs_for_commit = self.list_commit_main_push_runs(sha).await?;
+            let valid_runs: Vec<WorkflowRun> = runs_for_commit
+                .into_iter()
+                .filter(|run| is_canonical_ci_main_push(run, sha))
+                .collect();
+            if valid_runs.is_empty() {
+                continue;
+            }
+
+            let latest_run = match select_latest_run(&valid_runs, sha) {
+                Ok(run) => run,
+                Err(err) => {
+                    // Fail closed per product if any run for this commit showed signing activity.
+                    let (saw_station, saw_tech) = self.runs_signing_activity(&valid_runs).await?;
+                    if saw_station && need_station {
+                        station = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if saw_tech && need_technician {
+                        technician = Some(ProductDiscovery::Rejected(err));
+                    }
+                    continue;
+                }
+            };
+
+            // Fetch authoritative run summary and latest attempt directly so a newer attempt can
+            // never be missed or bypassed by a stale list snapshot.
+            let latest_attempt = match self
+                .fetch_authoritative_latest_attempt(latest_run, sha)
+                .await
+            {
+                Ok(run) => run,
+                Err(AuthoritativeAttemptError::Transport(err)) => return Err(err),
+                Err(AuthoritativeAttemptError::Rejected(err)) => {
+                    let (saw_station, saw_tech) = self
+                        .run_signing_activity(latest_run.id, latest_run.run_attempt)
+                        .await?;
+                    if saw_station && need_station {
+                        station = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if saw_tech && need_technician {
+                        technician = Some(ProductDiscovery::Rejected(err));
+                    }
+                    continue;
+                }
+            };
+
+            let jobs = self
+                .list_attempt_jobs(latest_attempt.id, latest_attempt.run_attempt)
+                .await?;
+            let artifacts = self.list_run_artifacts(latest_attempt.id).await?;
+
+            let any_station_intent =
+                has_product_signing_intent(SigningProduct::AgentStation, &jobs, &artifacts);
+            let any_technician_intent =
+                has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts);
+
+            if valid_runs.len() == 1
+                && latest_attempt.status == "completed"
+                && let Ok(mut cache) = RUN_INTENT_CACHE.lock()
+            {
+                cache.insert(
+                    RunIntentAttemptKey {
+                        api: self.api.to_owned(),
+                        repository: repo_path.clone(),
+                        head_sha: sha.clone(),
+                        run_id: latest_attempt.id,
+                        run_attempt: latest_attempt.run_attempt,
+                    },
+                    RunIntentFlags {
+                        station: any_station_intent,
+                        technician: any_technician_intent,
+                    },
+                );
+            }
+
+            let station_intent = need_station && any_station_intent;
+            let technician_intent = need_technician && any_technician_intent;
+            if !station_intent && !technician_intent {
+                continue;
+            }
+
+            // Verify Required checks check-run on this exact commit (never sufficient alone;
+            // exact jobs inside the same run/attempt are verified independently below).
+            let check_runs_list = check_runs(
+                self.api,
+                self.contents_checks_token,
+                &self.settings.repository,
+                sha,
+                &self.settings.check,
+            )
+            .await?;
+            let required_check_passed =
+                RequiredCheckState::of(&check_runs_list, sha, &self.settings.check)
+                    == RequiredCheckState::Passed;
+
+            if station_intent {
+                station = Some(verify_product_in_run(
+                    SigningProduct::AgentStation,
+                    &latest_attempt,
+                    sha,
+                    required_check_passed,
+                    &jobs,
+                    &artifacts,
+                    now,
+                ));
+            }
+            if technician_intent {
+                technician = Some(verify_product_in_run(
+                    SigningProduct::DarwinTechnician,
+                    &latest_attempt,
+                    sha,
+                    required_check_passed,
+                    &jobs,
+                    &artifacts,
+                    now,
+                ));
+            }
+        }
+
+        Ok(SigningInspection {
+            branch_head,
+            main_commits: commits,
+            agent_station: station.unwrap_or(ProductDiscovery::None),
+            darwin_technician: technician.unwrap_or(ProductDiscovery::None),
+        })
+    }
+
+    async fn first_parent_main_commits(&self) -> Result<Vec<String>> {
+        let mut rows = self.commits_page(&format!("refs/heads/{BRANCH}")).await?;
+        let head = rows.first().ok_or(GitHubError::Unavailable)?.sha.clone();
+        if !valid_sha(&head) {
+            return Err(GitHubError::Unavailable);
+        }
+        let mut at = head;
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+
+        for page_num in 1..=PAGES {
+            if rows.len() > PAGE_SIZE || rows.first().is_none_or(|row| row.sha != at) {
+                return Err(GitHubError::Unavailable);
+            }
+            let mut parents = HashMap::new();
+            for row in rows {
+                if !valid_sha(&row.sha)
+                    || row.parents.iter().any(|parent| !valid_sha(&parent.sha))
+                    || parents
+                        .insert(row.sha, row.parents.into_iter().next())
+                        .is_some()
+                {
+                    return Err(GitHubError::Unavailable);
+                }
+            }
+            while let Some(parent) = parents.remove(&at) {
+                if !seen.insert(at.clone()) {
+                    return Err(GitHubError::Unavailable);
+                }
+                ordered.push(at.clone());
+                if ordered.len() == CANDIDATES {
+                    return Ok(ordered);
+                }
+                let Some(parent) = parent else {
+                    return Ok(ordered);
+                };
+                at = parent.sha;
+            }
+            if page_num == PAGES {
+                break;
+            }
+            rows = self.commits_page(&at).await?;
+        }
+        Ok(ordered)
+    }
+
+    async fn commits_page(&self, start: &str) -> Result<Vec<Commit>> {
+        let path = format!("{}/commits", self.settings.repository.path());
+        let reply = send(
+            request(Method::GET, self.api, &path)
+                .token(self.contents_checks_token)
+                .query([("sha", start)])
+                .query([("per_page", PAGE_SIZE)]),
+        )
+        .await?;
+        serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)
+    }
+
+    async fn list_main_push_runs(&self) -> Result<Vec<WorkflowRun>> {
+        let path = format!(
+            "{}/actions/workflows/{SIGNING_WORKFLOW_FILE}/runs",
+            self.settings.repository.path()
+        );
+        let reply = send(
+            request(Method::GET, self.api, &path)
+                .token(self.actions_token)
+                .query([("event", "push"), ("branch", BRANCH)])
+                .query([("per_page", PAGE_SIZE)]),
+        )
+        .await?;
+        let page: WorkflowRunsPage =
+            serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)?;
+        if page.workflow_runs.len() > PAGE_SIZE {
+            return Err(GitHubError::Unavailable);
+        }
+        Ok(page.workflow_runs)
+    }
+
+    async fn list_commit_main_push_runs(&self, sha: &str) -> Result<Vec<WorkflowRun>> {
+        let path = format!(
+            "{}/actions/workflows/{SIGNING_WORKFLOW_FILE}/runs",
+            self.settings.repository.path()
+        );
+        let reply = send(
+            request(Method::GET, self.api, &path)
+                .token(self.actions_token)
+                .query([("head_sha", sha), ("event", "push"), ("branch", BRANCH)])
+                .query([("per_page", PAGE_SIZE)]),
+        )
+        .await?;
+        let page: WorkflowRunsPage =
+            serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)?;
+        if page.workflow_runs.len() > PAGE_SIZE || page.total_count > page.workflow_runs.len() {
+            return Err(GitHubError::Unavailable);
+        }
+        Ok(page.workflow_runs)
+    }
+
+    async fn fetch_authoritative_latest_attempt(
+        &self,
+        listed: &WorkflowRun,
+        sha: &str,
+    ) -> std::result::Result<WorkflowRun, AuthoritativeAttemptError> {
+        let run_path = format!(
+            "{}/actions/runs/{}",
+            self.settings.repository.path(),
+            listed.id
+        );
+        let run_reply = send(request(Method::GET, self.api, &run_path).token(self.actions_token))
+            .await
+            .map_err(AuthoritativeAttemptError::Transport)?;
+        let current: WorkflowRun = serde_json::from_value(
+            ok_json(&run_reply).map_err(AuthoritativeAttemptError::Transport)?,
+        )
+        .map_err(|_| AuthoritativeAttemptError::Transport(GitHubError::Unavailable))?;
+
+        if current.id != listed.id
+            || current.run_number != listed.run_number
+            || !is_canonical_ci_main_push(&current, sha)
+        {
+            return Err(AuthoritativeAttemptError::Rejected(
+                SigningVerificationError {
+                    code: "macos_signing.ci_provenance_mismatch",
+                    source_commit: Some(sha.to_owned()),
+                    run_id: Some(listed.id),
+                    run_attempt: Some(listed.run_attempt),
+                    artifact_id: None,
+                    message:
+                        "authoritative workflow run metadata disagreed with listed ci.yml main push"
+                            .into(),
+                },
+            ));
+        }
+        if current.run_attempt == 0 || current.run_attempt < listed.run_attempt {
+            return Err(AuthoritativeAttemptError::Rejected(
+                SigningVerificationError {
+                    code: "macos_signing.ci_stale_attempt",
+                    source_commit: Some(sha.to_owned()),
+                    run_id: Some(current.id),
+                    run_attempt: Some(current.run_attempt),
+                    artifact_id: None,
+                    message: "workflow run reported invalid or regressed run_attempt".into(),
+                },
+            ));
+        }
+
+        let attempt_path = format!(
+            "{}/actions/runs/{}/attempts/{}",
+            self.settings.repository.path(),
+            current.id,
+            current.run_attempt
+        );
+        let attempt_reply =
+            send(request(Method::GET, self.api, &attempt_path).token(self.actions_token))
+                .await
+                .map_err(AuthoritativeAttemptError::Transport)?;
+        let attempt: WorkflowRun = serde_json::from_value(
+            ok_json(&attempt_reply).map_err(AuthoritativeAttemptError::Transport)?,
+        )
+        .map_err(|_| AuthoritativeAttemptError::Transport(GitHubError::Unavailable))?;
+
+        if attempt.id != current.id
+            || attempt.run_number != current.run_number
+            || attempt.run_attempt != current.run_attempt
+            || !is_canonical_ci_main_push(&attempt, sha)
+        {
+            return Err(AuthoritativeAttemptError::Rejected(
+                SigningVerificationError {
+                    code: "macos_signing.ci_provenance_mismatch",
+                    source_commit: Some(sha.to_owned()),
+                    run_id: Some(current.id),
+                    run_attempt: Some(current.run_attempt),
+                    artifact_id: None,
+                    message:
+                        "workflow run attempt metadata disagreed with authoritative ci.yml main push"
+                            .into(),
+                },
+            ));
+        }
+        if attempt.status != "completed" || attempt.conclusion.as_deref() != Some("success") {
+            return Err(AuthoritativeAttemptError::Rejected(
+                SigningVerificationError {
+                    code: "macos_signing.ci_run_unsuccessful",
+                    source_commit: Some(sha.to_owned()),
+                    run_id: Some(attempt.id),
+                    run_attempt: Some(attempt.run_attempt),
+                    artifact_id: None,
+                    message: format!(
+                        "latest ci.yml run {} attempt {} is not completed/success (status={:?}, conclusion={:?})",
+                        attempt.id, attempt.run_attempt, attempt.status, attempt.conclusion
+                    ),
+                },
+            ));
+        }
+        Ok(attempt)
+    }
+
+    async fn list_attempt_jobs(&self, run_id: i64, run_attempt: u32) -> Result<Vec<WorkflowJob>> {
+        let path = format!(
+            "{}/actions/runs/{run_id}/attempts/{run_attempt}/jobs",
+            self.settings.repository.path()
+        );
+        let mut all = Vec::new();
+        let mut total = None;
+        for page in 1..=PAGES {
+            let reply = send(
+                request(Method::GET, self.api, &path)
+                    .token(self.actions_token)
+                    .query([("per_page", PAGE_SIZE), ("page", page)]),
+            )
+            .await?;
+            let body: WorkflowJobsPage =
+                serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)?;
+            if body.jobs.len() > PAGE_SIZE {
+                return Err(GitHubError::Unavailable);
+            }
+            if total.is_some_and(|t| t != body.total_count) {
+                return Err(GitHubError::Unavailable);
+            }
+            total = Some(body.total_count);
+            let received = body.jobs.len();
+            all.extend(body.jobs);
+            if all.len() > body.total_count {
+                return Err(GitHubError::Unavailable);
+            }
+            if all.len() == body.total_count {
+                return Ok(all);
+            }
+            if received == 0 {
+                return Err(GitHubError::Unavailable);
+            }
+        }
+        Err(GitHubError::Unavailable)
+    }
+
+    async fn list_run_artifacts(&self, run_id: i64) -> Result<Vec<WorkflowArtifact>> {
+        let path = format!(
+            "{}/actions/runs/{run_id}/artifacts",
+            self.settings.repository.path()
+        );
+        let mut all = Vec::new();
+        let mut total = None;
+        for page in 1..=PAGES {
+            let reply = send(
+                request(Method::GET, self.api, &path)
+                    .token(self.actions_token)
+                    .query([("per_page", PAGE_SIZE), ("page", page)]),
+            )
+            .await?;
+            let body: ArtifactsPage =
+                serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)?;
+            if body.artifacts.len() > PAGE_SIZE {
+                return Err(GitHubError::Unavailable);
+            }
+            if total.is_some_and(|t| t != body.total_count) {
+                return Err(GitHubError::Unavailable);
+            }
+            total = Some(body.total_count);
+            let received = body.artifacts.len();
+            all.extend(body.artifacts);
+            if all.len() > body.total_count {
+                return Err(GitHubError::Unavailable);
+            }
+            if all.len() == body.total_count {
+                return Ok(all);
+            }
+            if received == 0 {
+                return Err(GitHubError::Unavailable);
+            }
+        }
+        Err(GitHubError::Unavailable)
+    }
+
+    async fn runs_signing_activity(&self, runs: &[WorkflowRun]) -> Result<(bool, bool)> {
+        let mut saw_station = false;
+        let mut saw_tech = false;
+        for run in runs {
+            let (st, dt) = self.run_signing_activity(run.id, run.run_attempt).await?;
+            saw_station |= st;
+            saw_tech |= dt;
+            if saw_station && saw_tech {
+                break;
+            }
+        }
+        Ok((saw_station, saw_tech))
+    }
+
+    async fn run_signing_activity(&self, run_id: i64, run_attempt: u32) -> Result<(bool, bool)> {
+        let artifacts = self.list_run_artifacts(run_id).await?;
+        let jobs = if run_attempt > 0 {
+            self.list_attempt_jobs(run_id, run_attempt).await?
+        } else {
+            Vec::new()
+        };
+        Ok((
+            has_product_signing_intent(SigningProduct::AgentStation, &jobs, &artifacts),
+            has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts),
+        ))
+    }
+}
+
+enum AuthoritativeAttemptError {
+    Transport(GitHubError),
+    Rejected(SigningVerificationError),
+}
+
+fn is_canonical_ci_main_push(run: &WorkflowRun, expected_sha: &str) -> bool {
+    if run.id <= 0 || run.run_number <= 0 || run.run_attempt == 0 {
+        return false;
+    }
+    if run.path != SIGNING_WORKFLOW_PATH
+        || run.event != "push"
+        || run.head_branch.as_deref() != Some(BRANCH)
+        || !run.head_sha.eq_ignore_ascii_case(expected_sha)
+    {
+        return false;
+    }
+    if run.repository.id <= 0
+        || !run
+            .repository
+            .full_name
+            .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+    {
+        return false;
+    }
+    let Some(head_repo) = &run.head_repository else {
+        return false;
+    };
+    head_repo.id == run.repository.id
+        && head_repo
+            .full_name
+            .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+}
+
+fn select_latest_run<'a>(
+    runs: &'a [WorkflowRun],
+    sha: &str,
+) -> std::result::Result<&'a WorkflowRun, SigningVerificationError> {
+    let mut best: Option<&WorkflowRun> = None;
+    for run in runs {
+        best = match best {
+            None => Some(run),
+            Some(current) => {
+                if (run.run_number, run.id) > (current.run_number, current.id) {
+                    Some(run)
+                } else {
+                    Some(current)
+                }
+            }
+        };
+    }
+    let latest = best.ok_or_else(|| SigningVerificationError {
+        code: "macos_signing.ci_run_missing",
+        source_commit: Some(sha.to_owned()),
+        run_id: None,
+        run_attempt: None,
+        artifact_id: None,
+        message: "no canonical ci.yml main push run found for commit".into(),
+    })?;
+
+    // Reject if another run on the same commit has a strictly newer timestamp despite a lower
+    // run_number/id (ambiguous ordering).
+    if runs
+        .iter()
+        .any(|other| other.id != latest.id && other.created_at > latest.created_at)
+    {
+        return Err(SigningVerificationError {
+            code: "macos_signing.ci_run_ambiguous",
+            source_commit: Some(sha.to_owned()),
+            run_id: Some(latest.id),
+            run_attempt: Some(latest.run_attempt),
+            artifact_id: None,
+            message:
+                "multiple ci.yml main push runs have inconsistent ordering; refusing ambiguity"
+                    .into(),
+        });
+    }
+    if latest.status != "completed" || latest.conclusion.as_deref() != Some("success") {
+        return Err(SigningVerificationError {
+            code: "macos_signing.ci_run_unsuccessful",
+            source_commit: Some(sha.to_owned()),
+            run_id: Some(latest.id),
+            run_attempt: Some(latest.run_attempt),
+            artifact_id: None,
+            message: format!(
+                "latest ci.yml main push run {} attempt {} is not completed/success (status={:?}, conclusion={:?})",
+                latest.id, latest.run_attempt, latest.status, latest.conclusion
+            ),
+        });
+    }
+    Ok(latest)
+}
+
+fn has_product_signing_intent(
+    product: SigningProduct,
+    jobs: &[WorkflowJob],
+    artifacts: &[WorkflowArtifact],
+) -> bool {
+    let contract = product.contract();
+    let verified_prefix = format!("{}-", contract.verified_artifact_prefix);
+    let stage_prefix = contract
+        .stage_artifact_prefix
+        .map(|prefix| format!("{prefix}-"));
+    if artifacts.iter().any(|artifact| {
+        artifact.name == contract.verified_artifact_prefix
+            || artifact.name.starts_with(&verified_prefix)
+            || stage_prefix
+                .as_deref()
+                .is_some_and(|prefix| artifact.name.starts_with(prefix))
+    }) {
+        return true;
+    }
+    jobs.iter().any(|job| {
+        (job.name == contract.attest_job
+            || job.name == contract.verify_job
+            || (contract.build_job_implies_signing_intent && job.name == contract.build_job))
+            && !(job.status == "completed" && job.conclusion.as_deref() == Some("skipped"))
+    })
+}
+
+fn verify_product_in_run(
+    product: SigningProduct,
+    run: &WorkflowRun,
+    sha: &str,
+    required_check_passed: bool,
+    jobs: &[WorkflowJob],
+    artifacts: &[WorkflowArtifact],
+    now: DateTime<Utc>,
+) -> ProductDiscovery {
+    let contract = product.contract();
+    let reject = |code: &'static str, artifact_id: Option<i64>, message: String| {
+        ProductDiscovery::Rejected(SigningVerificationError {
+            code,
+            source_commit: Some(sha.to_owned()),
+            run_id: Some(run.id),
+            run_attempt: Some(run.run_attempt),
+            artifact_id,
+            message,
+        })
+    };
+
+    if !required_check_passed {
+        return reject(
+            "macos_signing.ci_checks_unverified",
+            None,
+            format!(
+                "GitHub Actions check run {:?} did not pass cleanly on commit {sha}",
+                REQUIRED_CHECKS_JOB_NAME
+            ),
+        );
+    }
+
+    let checks_verdict = match verify_unique_hosted_job(
+        jobs,
+        run,
+        sha,
+        CHECKS_VERDICT_JOB_NAME,
+        HOSTED_LINUX_LABELS,
+        &[],
+    ) {
+        Ok(job) => job,
+        Err(err) => return ProductDiscovery::Rejected(err),
+    };
+    let required_checks = match verify_unique_hosted_job(
+        jobs,
+        run,
+        sha,
+        REQUIRED_CHECKS_JOB_NAME,
+        HOSTED_LINUX_LABELS,
+        &[],
+    ) {
+        Ok(job) => job,
+        Err(err) => return ProductDiscovery::Rejected(err),
+    };
+    let build_job = match verify_unique_hosted_job(
+        jobs,
+        run,
+        sha,
+        contract.build_job,
+        HOSTED_MACOS_LABELS,
+        &[],
+    ) {
+        Ok(job) => job,
+        Err(err) => return ProductDiscovery::Rejected(err),
+    };
+    let attest_job = match verify_unique_hosted_job(
+        jobs,
+        run,
+        sha,
+        contract.attest_job,
+        HOSTED_LINUX_LABELS,
+        &[],
+    ) {
+        Ok(job) => job,
+        Err(err) => return ProductDiscovery::Rejected(err),
+    };
+    let verify_job = match verify_unique_hosted_job(
+        jobs,
+        run,
+        sha,
+        contract.verify_job,
+        HOSTED_LINUX_LABELS,
+        contract.verify_steps,
+    ) {
+        Ok(job) => job,
+        Err(err) => return ProductDiscovery::Rejected(err),
+    };
+
+    // Enforce strict causal ordering within the same run/attempt:
+    // Checks verdict -> build_job -> attest_job -> verify_job -> Required checks.
+    if build_job.started_at < checks_verdict.completed_at {
+        return reject(
+            "macos_signing.ci_job_order_invalid",
+            None,
+            format!(
+                "producer job {:?} started before {:?} completed",
+                contract.build_job, CHECKS_VERDICT_JOB_NAME
+            ),
+        );
+    }
+    if attest_job.started_at < build_job.completed_at {
+        return reject(
+            "macos_signing.ci_job_order_invalid",
+            None,
+            format!(
+                "attestation job {:?} started before producer job {:?} completed",
+                contract.attest_job, contract.build_job
+            ),
+        );
+    }
+    if verify_job.started_at < attest_job.completed_at {
+        return reject(
+            "macos_signing.ci_job_order_invalid",
+            None,
+            format!(
+                "verification job {:?} started before attestation job {:?} completed",
+                contract.verify_job, contract.attest_job
+            ),
+        );
+    }
+    if required_checks.completed_at < verify_job.completed_at {
+        return reject(
+            "macos_signing.ci_job_order_invalid",
+            None,
+            format!(
+                "gate job {:?} completed before verification job {:?} finished",
+                REQUIRED_CHECKS_JOB_NAME, contract.verify_job
+            ),
+        );
+    }
+
+    // Consume ONLY the final verified artifact `apple-signing-verified-<target>-<run_id>-<run_attempt>`.
+    // Never fall back to staging artifacts or artifacts from another run/attempt.
+    let expected_artifact_name = contract.verified_artifact_name(run.id, run.run_attempt);
+    let matching_artifacts: Vec<&WorkflowArtifact> = artifacts
+        .iter()
+        .filter(|artifact| artifact.name == expected_artifact_name)
+        .collect();
+    let artifact = match matching_artifacts.as_slice() {
+        [] => {
+            return reject(
+                "macos_signing.ci_artifact_missing",
+                None,
+                format!(
+                    "expected verified signing artifact {expected_artifact_name:?} missing from ci.yml run {} attempt {}",
+                    run.id, run.run_attempt
+                ),
+            );
+        }
+        [single] => *single,
+        _ => {
+            return reject(
+                "macos_signing.ci_artifact_ambiguous",
+                None,
+                format!(
+                    "{} artifacts named {expected_artifact_name:?} exist in ci.yml run {}; refusing ambiguity",
+                    matching_artifacts.len(),
+                    run.id
+                ),
+            );
+        }
+    };
+
+    if artifact.id <= 0 {
+        return reject(
+            "macos_signing.ci_artifact_invalid",
+            Some(artifact.id),
+            "signing artifact has non-positive GitHub artifact ID".into(),
+        );
+    }
+    if artifact.expired || artifact.expires_at.is_some_and(|expires| expires <= now) {
+        return reject(
+            "macos_signing.ci_artifact_expired",
+            Some(artifact.id),
+            format!(
+                "signing artifact {} ({:?}) is expired",
+                artifact.id, artifact.name
+            ),
+        );
+    }
+    if artifact.size_in_bytes == 0 || artifact.size_in_bytes > contract.max_outer_zip_bytes {
+        return reject(
+            "macos_signing.archive_invalid",
+            Some(artifact.id),
+            format!(
+                "signing artifact {} size {} is outside 1..={}",
+                artifact.id, artifact.size_in_bytes, contract.max_outer_zip_bytes
+            ),
+        );
+    }
+
+    let Some(artifact_digest_sha256) = artifact
+        .digest
+        .as_deref()
+        .and_then(|raw| raw.strip_prefix("sha256:"))
+        .and_then(Sha256Hex::parse)
+    else {
+        return reject(
+            "macos_signing.ci_artifact_digest_missing",
+            Some(artifact.id),
+            format!(
+                "signing artifact {} ({:?}) lacks a valid immutable sha256 digest",
+                artifact.id, artifact.name
+            ),
+        );
+    };
+
+    let Some(wr) = &artifact.workflow_run else {
+        return reject(
+            "macos_signing.ci_artifact_provenance_mismatch",
+            Some(artifact.id),
+            "signing artifact metadata omitted workflow_run binding".into(),
+        );
+    };
+    if wr.id != run.id
+        || wr.repository_id != run.repository.id
+        || wr.head_repository_id != run.repository.id
+        || wr.head_branch.as_deref() != Some(BRANCH)
+        || !wr.head_sha.eq_ignore_ascii_case(sha)
+    {
+        return reject(
+            "macos_signing.ci_artifact_provenance_mismatch",
+            Some(artifact.id),
+            "signing artifact workflow_run binding does not match verified ci.yml main push".into(),
+        );
+    }
+
+    // Final verified artifacts are uploaded ONLY by the isolated `verify_job` AFTER
+    // `gh attestation verify` succeeds, so timestamps must lie strictly within
+    // `[verify_job.started_at, verify_job.completed_at]` (blocks pre-verify spoof & post-verify
+    // substitution).
+    if artifact.created_at < verify_job.started_at
+        || artifact.updated_at < artifact.created_at
+        || artifact.created_at > verify_job.completed_at
+        || artifact.updated_at > verify_job.completed_at
+    {
+        return reject(
+            "macos_signing.ci_post_verify_substitution",
+            Some(artifact.id),
+            format!(
+                "verified signing artifact {} timestamps ({} .. {}) fall outside verification job window ({} .. {})",
+                artifact.id,
+                artifact.created_at,
+                artifact.updated_at,
+                verify_job.started_at,
+                verify_job.completed_at
+            ),
+        );
+    }
+
+    ProductDiscovery::Candidate(VerifiedCiSigningInput {
+        product,
+        repository: APPROVED_REPOSITORY.to_owned(),
+        repository_id: run.repository.id,
+        source_commit: sha.to_owned(),
+        workflow_path: SIGNING_WORKFLOW_PATH.to_owned(),
+        run_id: run.id,
+        run_number: run.run_number,
+        run_attempt: run.run_attempt,
+        producer_job_id: build_job.id,
+        producer_job_name: contract.build_job.to_owned(),
+        attest_job_id: attest_job.id,
+        attest_job_name: contract.attest_job.to_owned(),
+        verify_job_id: verify_job.id,
+        verify_job_name: contract.verify_job.to_owned(),
+        checks_verdict_job_id: checks_verdict.id,
+        required_checks_job_id: required_checks.id,
+        artifact_id: artifact.id,
+        artifact_name: artifact.name.clone(),
+        artifact_size_bytes: artifact.size_in_bytes,
+        artifact_digest_sha256,
+        artifact_created_at: artifact.created_at,
+        artifact_updated_at: artifact.updated_at,
+    })
+}
+
+struct VerifiedJobTiming {
+    id: i64,
+    started_at: DateTime<Utc>,
+    completed_at: DateTime<Utc>,
+}
+
+fn verify_unique_hosted_job(
+    jobs: &[WorkflowJob],
+    run: &WorkflowRun,
+    sha: &str,
+    expected_name: &str,
+    allowed_hosted_labels: &[&str],
+    required_steps: &[&str],
+) -> std::result::Result<VerifiedJobTiming, SigningVerificationError> {
+    let err = |code: &'static str, message: String| SigningVerificationError {
+        code,
+        source_commit: Some(sha.to_owned()),
+        run_id: Some(run.id),
+        run_attempt: Some(run.run_attempt),
+        artifact_id: None,
+        message,
+    };
+
+    let matches: Vec<&WorkflowJob> = jobs
+        .iter()
+        .filter(|job| job.name == expected_name)
+        .collect();
+    let job = match matches.as_slice() {
+        [] => {
+            return Err(err(
+                "macos_signing.ci_job_missing",
+                format!(
+                    "required job {expected_name:?} missing from ci.yml run {} attempt {}",
+                    run.id, run.run_attempt
+                ),
+            ));
+        }
+        [single] => *single,
+        _ => {
+            return Err(err(
+                "macos_signing.ci_job_ambiguous",
+                format!(
+                    "{} jobs matched required name {expected_name:?} in run {} attempt {}",
+                    matches.len(),
+                    run.id,
+                    run.run_attempt
+                ),
+            ));
+        }
+    };
+
+    if job.id <= 0
+        || job.run_id != run.id
+        || job.run_attempt != run.run_attempt
+        || !job.head_sha.eq_ignore_ascii_case(sha)
+    {
+        return Err(err(
+            "macos_signing.ci_job_provenance_mismatch",
+            format!(
+                "job {expected_name:?} metadata disagrees with run {} attempt {} commit {sha}",
+                run.id, run.run_attempt
+            ),
+        ));
+    }
+    if job.status != "completed" || job.conclusion.as_deref() != Some("success") {
+        return Err(err(
+            "macos_signing.ci_job_unsuccessful",
+            format!(
+                "required job {expected_name:?} did not succeed (status={:?}, conclusion={:?})",
+                job.status, job.conclusion
+            ),
+        ));
+    }
+    let (Some(started_at), Some(completed_at)) = (job.started_at, job.completed_at) else {
+        return Err(err(
+            "macos_signing.ci_job_timestamps_missing",
+            format!("required job {expected_name:?} omitted started_at or completed_at"),
+        ));
+    };
+    if completed_at < started_at {
+        return Err(err(
+            "macos_signing.ci_job_order_invalid",
+            format!("required job {expected_name:?} completed_at precedes started_at"),
+        ));
+    }
+    if !is_trusted_hosted_runner(job, allowed_hosted_labels) {
+        return Err(err(
+            "macos_signing.ci_runner_untrusted",
+            format!(
+                "required job {expected_name:?} did not run on an approved GitHub-hosted runner (labels={:?})",
+                job.labels
+            ),
+        ));
+    }
+
+    for &step_name in required_steps {
+        let matched_steps: Vec<&WorkflowStep> = job
+            .steps
+            .iter()
+            .filter(|step| step.name == step_name)
+            .collect();
+        match matched_steps.as_slice() {
+            [step]
+                if step.status == "completed" && step.conclusion.as_deref() == Some("success") => {}
+            [] => {
+                return Err(err(
+                    "macos_signing.ci_verify_step_missing",
+                    format!(
+                        "required verification step {step_name:?} missing from job {expected_name:?}"
+                    ),
+                ));
+            }
+            [_] => {
+                return Err(err(
+                    "macos_signing.ci_verify_step_unsuccessful",
+                    format!(
+                        "required verification step {step_name:?} in job {expected_name:?} did not succeed"
+                    ),
+                ));
+            }
+            _ => {
+                return Err(err(
+                    "macos_signing.ci_verify_step_ambiguous",
+                    format!("duplicate verification step {step_name:?} in job {expected_name:?}"),
+                ));
+            }
+        }
+    }
+
+    Ok(VerifiedJobTiming {
+        id: job.id,
+        started_at,
+        completed_at,
+    })
+}
+
+fn is_trusted_hosted_runner(job: &WorkflowJob, allowed_labels: &[&str]) -> bool {
+    if job.labels.is_empty() {
+        return false;
+    }
+    if job
+        .labels
+        .iter()
+        .any(|label| !allowed_labels.contains(&label.as_str()))
+    {
+        return false;
+    }
+    if let Some(group) = job.runner_group_name.as_deref()
+        && !group.eq_ignore_ascii_case("GitHub Actions")
+    {
+        return false;
+    }
+    true
+}
+
+async fn download_artifact_zip_with_token(
+    api: &str,
+    repo_path: &str,
+    actions_token: &str,
+    candidate: &VerifiedCiSigningInput,
+    directory: &Path,
+) -> std::result::Result<DownloadedArtifactZip, ArtifactDownloadError> {
+    // Hardened client refuses automatic redirects so the `actions: read` bearer token never leaves
+    // GitHub's REST API host.
+    let client = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(30))
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|_| ArtifactDownloadError::Unavailable("build hardened HTTP client".into()))?;
+
+    let url = format!(
+        "{}{}/actions/artifacts/{}/zip",
+        api.trim_end_matches('/'),
+        repo_path,
+        candidate.artifact_id
+    );
+    let initial = client
+        .request(Method::GET, url)
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .header(header::USER_AGENT, "orbit-gateway")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .bearer_auth(actions_token)
+        .send()
+        .await
+        .map_err(|_| {
+            ArtifactDownloadError::Unavailable("request GitHub artifact download".into())
+        })?;
+
+    let mut response = follow_artifact_redirect(&client, initial).await?;
+    let max_bytes = candidate
+        .artifact_size_bytes
+        .min(candidate.product.contract().max_outer_zip_bytes);
+
+    if let Some(declared_len) = response.content_length()
+        && (declared_len == 0 || declared_len != candidate.artifact_size_bytes)
+    {
+        return Err(ArtifactDownloadError::Integrity {
+            code: "macos_signing.input_mismatch",
+            message: format!(
+                "artifact download Content-Length {declared_len} does not match expected {} bytes",
+                candidate.artifact_size_bytes
+            ),
+        });
+    }
+
+    let file = tempfile::NamedTempFile::new_in(directory).map_err(|err| {
+        ArtifactDownloadError::Unavailable(format!("create private artifact temp file: {err}"))
+    })?;
+    let mut out = tokio::fs::File::from_std(file.reopen().map_err(|err| {
+        ArtifactDownloadError::Unavailable(format!("reopen private artifact temp file: {err}"))
+    })?);
+
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ArtifactDownloadError::Unavailable("stream GitHub artifact ZIP".into()))?
+    {
+        written = written.saturating_add(chunk.len() as u64);
+        if written > max_bytes {
+            return Err(ArtifactDownloadError::Integrity {
+                code: "macos_signing.archive_invalid",
+                message: format!("downloaded artifact ZIP exceeded bound of {max_bytes} bytes"),
+            });
+        }
+        hasher.update(&chunk);
+        out.write_all(&chunk).await.map_err(|err| {
+            ArtifactDownloadError::Unavailable(format!("write downloaded artifact ZIP: {err}"))
+        })?;
+    }
+    out.flush().await.map_err(|err| {
+        ArtifactDownloadError::Unavailable(format!("flush downloaded artifact ZIP: {err}"))
+    })?;
+    drop(out);
+
+    if written == 0 || written != candidate.artifact_size_bytes {
+        return Err(ArtifactDownloadError::Integrity {
+            code: "macos_signing.input_mismatch",
+            message: format!(
+                "downloaded artifact ZIP length {written} did not match expected {} bytes",
+                candidate.artifact_size_bytes
+            ),
+        });
+    }
+
+    let actual_hex = HEXLOWER.encode(&hasher.finalize());
+    if !constant_time_eq(
+        actual_hex.as_bytes(),
+        candidate.artifact_digest_sha256.as_str().as_bytes(),
+    ) {
+        return Err(ArtifactDownloadError::Integrity {
+            code: "macos_signing.input_mismatch",
+            message: format!(
+                "downloaded artifact ZIP SHA-256 {actual_hex} did not match GitHub digest {}",
+                candidate.artifact_digest_sha256
+            ),
+        });
+    }
+    let sha256 = Sha256Hex::parse(&actual_hex).ok_or_else(|| ArtifactDownloadError::Integrity {
+        code: "macos_signing.input_mismatch",
+        message: "computed artifact SHA-256 was invalid".into(),
+    })?;
+
+    Ok(DownloadedArtifactZip {
+        file,
+        bytes: written,
+        sha256,
+    })
+}
+
+async fn follow_artifact_redirect(
+    client: &Client,
+    response: Response,
+) -> std::result::Result<Response, ArtifactDownloadError> {
+    let response = if matches!(
+        response.status(),
+        StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT
+    ) {
+        let request = artifact_storage_request(client, response.headers()).ok_or_else(|| {
+            ArtifactDownloadError::Integrity {
+                code: "macos_signing.ci_redirect_refused",
+                message: "GitHub artifact download redirect was not a safe HTTPS storage URL"
+                    .into(),
+            }
+        })?;
+        request.send().await.map_err(|_| {
+            ArtifactDownloadError::Unavailable("download artifact from signed storage URL".into())
+        })?
+    } else if response.status().is_redirection() {
+        return Err(ArtifactDownloadError::Integrity {
+            code: "macos_signing.ci_redirect_refused",
+            message: format!(
+                "unexpected redirect status {} from GitHub artifact download",
+                response.status().as_u16()
+            ),
+        });
+    } else {
+        response
+    };
+
+    if response.status() == StatusCode::OK {
+        Ok(response)
+    } else if response.status().is_redirection() {
+        Err(ArtifactDownloadError::Integrity {
+            code: "macos_signing.ci_redirect_refused",
+            message: "refusing chained redirect on GitHub artifact storage download".into(),
+        })
+    } else {
+        Err(ArtifactDownloadError::Unavailable(format!(
+            "GitHub artifact download returned HTTP {}",
+            response.status().as_u16()
+        )))
+    }
+}
+
+/// Builds a fresh unauthenticated HTTPS-only storage request from a GitHub artifact redirect
+/// `Location` header. Never copies the `Authorization` header.
+fn artifact_storage_request(
+    client: &Client,
+    headers: &header::HeaderMap,
+) -> Option<reqwest::RequestBuilder> {
+    let destination = Url::parse(headers.get(header::LOCATION)?.to_str().ok()?).ok()?;
+    if destination.scheme() != "https"
+        || !destination.username().is_empty()
+        || destination.password().is_some()
+        || destination.host_str().is_none()
+    {
+        return None;
+    }
+    Some(client.get(destination))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, extract::Query, routing::get};
+    use chrono::TimeDelta;
+    use serde_json::{Value, json};
+
+    const COMMIT_A: &str = "1111111111111111111111111111111111111111";
+    const COMMIT_B: &str = "2222222222222222222222222222222222222222";
+    const SIDE_COMMIT: &str = "3333333333333333333333333333333333333333";
+    const REPO_ID: i64 = 1_486_801_149;
+
+    fn sample_digest(byte: u8) -> String {
+        format!("sha256:{}", format!("{byte:02x}").repeat(32))
+    }
+
+    fn base_time() -> DateTime<Utc> {
+        Utc::now() - TimeDelta::minutes(10)
+    }
+
+    fn make_run(id: i64, run_number: i64, attempt: u32, sha: &str) -> Value {
+        json!({
+            "id": id,
+            "run_number": run_number,
+            "run_attempt": attempt,
+            "path": SIGNING_WORKFLOW_PATH,
+            "event": "push",
+            "head_branch": "main",
+            "head_sha": sha,
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": base_time().to_rfc3339(),
+            "repository": {"id": REPO_ID, "full_name": "hardimpactdev/orbit"},
+            "head_repository": {"id": REPO_ID, "full_name": "hardimpactdev/orbit"}
+        })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "test fixture builder")]
+    fn make_job(
+        id: i64,
+        run_id: i64,
+        attempt: u32,
+        sha: &str,
+        name: &str,
+        label: &str,
+        start_secs: i64,
+        end_secs: i64,
+        steps: &[&str],
+    ) -> Value {
+        let t0 = base_time();
+        let step_rows: Vec<Value> = steps
+            .iter()
+            .map(|step| {
+                json!({
+                    "name": step,
+                    "status": "completed",
+                    "conclusion": "success"
+                })
+            })
+            .collect();
+        json!({
+            "id": id,
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "head_sha": sha,
+            "name": name,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": (t0 + TimeDelta::seconds(start_secs)).to_rfc3339(),
+            "completed_at": (t0 + TimeDelta::seconds(end_secs)).to_rfc3339(),
+            "labels": [label],
+            "runner_group_name": "GitHub Actions",
+            "steps": step_rows
+        })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "test fixture builder")]
+    fn make_artifact(
+        id: i64,
+        run_id: i64,
+        sha: &str,
+        name: &str,
+        size: u64,
+        digest: &str,
+        created_secs: i64,
+        updated_secs: i64,
+    ) -> Value {
+        let t0 = base_time();
+        json!({
+            "id": id,
+            "name": name,
+            "size_in_bytes": size,
+            "expired": false,
+            "digest": digest,
+            "created_at": (t0 + TimeDelta::seconds(created_secs)).to_rfc3339(),
+            "updated_at": (t0 + TimeDelta::seconds(updated_secs)).to_rfc3339(),
+            "expires_at": (Utc::now() + TimeDelta::days(7)).to_rfc3339(),
+            "workflow_run": {
+                "id": run_id,
+                "repository_id": REPO_ID,
+                "head_repository_id": REPO_ID,
+                "head_branch": "main",
+                "head_sha": sha
+            }
+        })
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn redirect_request_is_https_only_and_strips_authorization(_app: laravel::Application) {
+        #[expect(clippy::disallowed_methods, reason = "unit test request builder")]
+        let client = Client::new();
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer ghs_actions_secret"),
+        );
+        headers.insert(
+            header::LOCATION,
+            header::HeaderValue::from_static(
+                "https://pipelinesghubeus26.actions.githubusercontent.com/artifact.zip?sig=abc",
+            ),
+        );
+        let req = artifact_storage_request(&client, &headers)
+            .expect("valid https redirect")
+            .build()
+            .expect("build request");
+        assert!(!req.headers().contains_key(header::AUTHORIZATION));
+
+        for bad in [
+            "http://storage.example/artifact.zip",
+            "https://user:pass@storage.example/artifact.zip",
+            "file:///etc/passwd",
+        ] {
+            headers.insert(
+                header::LOCATION,
+                header::HeaderValue::from_str(bad).unwrap(),
+            );
+            assert!(
+                artifact_storage_request(&client, &headers).is_none(),
+                "must refuse unsafe redirect {bad}"
+            );
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn discovers_verified_station_and_technician_candidates_and_rejects_defects(
+        _app: laravel::Application,
+    ) {
+        let run_id = 5001;
+        let run = make_run(run_id, 42, 1, COMMIT_A);
+        let jobs = vec![
+            make_job(
+                10,
+                run_id,
+                1,
+                COMMIT_A,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                11,
+                run_id,
+                1,
+                COMMIT_A,
+                AGENT_STATION_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                30,
+                &[],
+            ),
+            make_job(
+                12,
+                run_id,
+                1,
+                COMMIT_A,
+                AGENT_STATION_CONTRACT.attest_job,
+                "ubuntu-24.04",
+                30,
+                40,
+                &[],
+            ),
+            make_job(
+                13,
+                run_id,
+                1,
+                COMMIT_A,
+                AGENT_STATION_CONTRACT.verify_job,
+                "ubuntu-24.04",
+                40,
+                50,
+                AGENT_STATION_CONTRACT.verify_steps,
+            ),
+            make_job(
+                21,
+                run_id,
+                1,
+                COMMIT_A,
+                DARWIN_TECHNICIAN_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                35,
+                &[],
+            ),
+            make_job(
+                22,
+                run_id,
+                1,
+                COMMIT_A,
+                DARWIN_TECHNICIAN_CONTRACT.attest_job,
+                "ubuntu-24.04",
+                35,
+                45,
+                &[],
+            ),
+            make_job(
+                23,
+                run_id,
+                1,
+                COMMIT_A,
+                DARWIN_TECHNICIAN_CONTRACT.verify_job,
+                "ubuntu-24.04",
+                45,
+                55,
+                DARWIN_TECHNICIAN_CONTRACT.verify_steps,
+            ),
+            make_job(
+                99,
+                run_id,
+                1,
+                COMMIT_A,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                55,
+                60,
+                &[],
+            ),
+        ];
+        let artifacts = vec![
+            // Staging artifacts must be ignored in favor of the verified artifact.
+            make_artifact(
+                801,
+                run_id,
+                COMMIT_A,
+                "apple-signing-stage-station-darwin-arm64-5001-1",
+                4096,
+                &sample_digest(0x11),
+                29,
+                29,
+            ),
+            make_artifact(
+                802,
+                run_id,
+                COMMIT_A,
+                "release-orbit-agent-darwin-arm64",
+                2048,
+                &sample_digest(0x22),
+                34,
+                34,
+            ),
+            make_artifact(
+                901,
+                run_id,
+                COMMIT_A,
+                &AGENT_STATION_CONTRACT.verified_artifact_name(run_id, 1),
+                4096,
+                &sample_digest(0xaa),
+                45,
+                46,
+            ),
+            make_artifact(
+                902,
+                run_id,
+                COMMIT_A,
+                &DARWIN_TECHNICIAN_CONTRACT.verified_artifact_name(run_id, 1),
+                2048,
+                &sample_digest(0xbb),
+                50,
+                51,
+            ),
+        ];
+
+        let run_clone = run.clone();
+        let jobs_clone = jobs.clone();
+        let artifacts_clone = artifacts.clone();
+        let routes = Router::new()
+            .route(
+                "/repos/hardimpactdev/orbit/commits",
+                get(async || {
+                    Json(json!([
+                        {"sha": COMMIT_A, "parents": [{"sha": COMMIT_B}, {"sha": SIDE_COMMIT}]},
+                        {"sha": SIDE_COMMIT, "parents": [{"sha": COMMIT_B}]},
+                        {"sha": COMMIT_B, "parents": []}
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/workflows/ci.yml/runs",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let run_val = run_clone.clone();
+                    async move {
+                        if let Some(sha) = q.get("head_sha")
+                            && sha != COMMIT_A
+                        {
+                            return Json(json!({"total_count": 0, "workflow_runs": []}));
+                        }
+                        Json(json!({"total_count": 1, "workflow_runs": [run_val]}))
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/5001",
+                get({
+                    let run_val = run.clone();
+                    move || async move { Json(run_val.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/5001/attempts/1",
+                get({
+                    let run_val = run.clone();
+                    move || async move { Json(run_val.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/5001/attempts/1/jobs",
+                get(move || {
+                    let jobs_val = jobs_clone.clone();
+                    async move { Json(json!({"total_count": jobs_val.len(), "jobs": jobs_val})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/5001/artifacts",
+                get(move || {
+                    let artifacts_val = artifacts_clone.clone();
+                    async move {
+                        Json(
+                            json!({"total_count": artifacts_val.len(), "artifacts": artifacts_val}),
+                        )
+                    }
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_A}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_A,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let source = SigningSource {
+            settings: &settings,
+            api: &api,
+            contents_checks_token: "cc-token",
+            actions_token: "actions-token",
+        };
+        let inspection = source
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(inspection.branch_head, COMMIT_A);
+        let ProductDiscovery::Candidate(station) = inspection.agent_station else {
+            panic!("expected station candidate: {:?}", inspection.agent_station);
+        };
+        assert_eq!(station.artifact_id, 901);
+        assert_eq!(
+            station.artifact_name,
+            "apple-signing-verified-station-darwin-arm64-5001-1"
+        );
+        let ProductDiscovery::Candidate(tech) = inspection.darwin_technician else {
+            panic!(
+                "expected technician candidate: {:?}",
+                inspection.darwin_technician
+            );
+        };
+        assert_eq!(tech.artifact_id, 902);
+        assert_eq!(
+            tech.artifact_name,
+            "apple-signing-verified-technician-darwin-arm64-5001-1"
+        );
+
+        let parsed_run: WorkflowRun = serde_json::from_value(run.clone()).unwrap();
+        let parsed_jobs: Vec<WorkflowJob> = serde_json::from_value(json!(jobs)).unwrap();
+        let parsed_artifacts: Vec<WorkflowArtifact> =
+            serde_json::from_value(json!(artifacts)).unwrap();
+
+        // Negative: post-verify artifact substitution must be rejected.
+        let mut post_verify = parsed_artifacts.clone();
+        post_verify[2].updated_at = base_time() + TimeDelta::seconds(51);
+        let res = verify_product_in_run(
+            SigningProduct::AgentStation,
+            &parsed_run,
+            COMMIT_A,
+            true,
+            &parsed_jobs,
+            &post_verify,
+            Utc::now(),
+        );
+        assert!(matches!(
+            res,
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_post_verify_substitution"
+        ));
+
+        // Negative: pre-verify artifact creation (before verify_job started) must be rejected.
+        let mut pre_verify = parsed_artifacts.clone();
+        pre_verify[2].created_at = base_time() + TimeDelta::seconds(39);
+        let res = verify_product_in_run(
+            SigningProduct::AgentStation,
+            &parsed_run,
+            COMMIT_A,
+            true,
+            &parsed_jobs,
+            &pre_verify,
+            Utc::now(),
+        );
+        assert!(matches!(
+            res,
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_post_verify_substitution"
+        ));
+
+        // Negative: missing verify step must be rejected even if job status says success.
+        let mut missing_step_jobs = parsed_jobs.clone();
+        missing_step_jobs[3].steps.pop();
+        let res = verify_product_in_run(
+            SigningProduct::AgentStation,
+            &parsed_run,
+            COMMIT_A,
+            true,
+            &missing_step_jobs,
+            &parsed_artifacts,
+            Utc::now(),
+        );
+        assert!(matches!(
+            res,
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_verify_step_missing"
+        ));
+
+        // Negative: self-hosted runner on producer/verifier must be rejected.
+        let mut self_hosted_jobs = parsed_jobs.clone();
+        self_hosted_jobs[1].labels = vec!["self-hosted".into(), "orbit-mini-vm".into()];
+        let res = verify_product_in_run(
+            SigningProduct::AgentStation,
+            &parsed_run,
+            COMMIT_A,
+            true,
+            &self_hosted_jobs,
+            &parsed_artifacts,
+            Utc::now(),
+        );
+        assert!(matches!(
+            res,
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_runner_untrusted"
+        ));
+
+        // Negative: expired artifact must be rejected.
+        let mut expired_artifacts = parsed_artifacts.clone();
+        expired_artifacts[2].expired = true;
+        let res = verify_product_in_run(
+            SigningProduct::AgentStation,
+            &parsed_run,
+            COMMIT_A,
+            true,
+            &parsed_jobs,
+            &expired_artifacts,
+            Utc::now(),
+        );
+        assert!(matches!(
+            res,
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_artifact_expired"
+        ));
+
+        // Negative: fork / non-push / non-main runs are never canonical.
+        for mutate in [
+            |r: &mut WorkflowRun| r.event = "pull_request".into(),
+            |r: &mut WorkflowRun| r.event = "workflow_dispatch".into(),
+            |r: &mut WorkflowRun| r.head_branch = Some("feature".into()),
+            |r: &mut WorkflowRun| r.path = ".github/workflows/other.yml".into(),
+            |r: &mut WorkflowRun| {
+                r.head_repository = Some(RunRepository {
+                    id: 999,
+                    full_name: "attacker/orbit".into(),
+                });
+            },
+            |r: &mut WorkflowRun| r.head_repository = None,
+        ] {
+            let mut bad_run = parsed_run.clone();
+            mutate(&mut bad_run);
+            assert!(!is_canonical_ci_main_push(&bad_run, COMMIT_A));
+        }
+
+        // Negative: only latest run is allowed (failed newer run rejects older green run).
+        let old_green = parsed_run.clone();
+        let mut newer_failed = parsed_run.clone();
+        newer_failed.id = 5002;
+        newer_failed.run_number = 43;
+        newer_failed.created_at = base_time() + TimeDelta::seconds(120);
+        newer_failed.conclusion = Some("failure".into());
+        assert!(matches!(
+            select_latest_run(&[old_green, newer_failed], COMMIT_A),
+            Err(err) if err.code == "macos_signing.ci_run_unsuccessful"
+        ));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn inspect_and_download_enforces_narrow_token_scopes_and_immutable_digest(
+        _app: laravel::Application,
+    ) {
+        use axum::routing::post;
+        use orbit_gateway_test_support::github::{TEST_KEY, store_app};
+        use std::sync::{Arc, Mutex};
+
+        store_app(TEST_KEY).await;
+        let requested_scopes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let scopes_cb = Arc::clone(&requested_scopes);
+        let zip_payload: Vec<u8> = b"PK\x03\x04verified-outer-zip-bytes".to_vec();
+        let zip_digest = format!("sha256:{}", HEXLOWER.encode(&Sha256::digest(&zip_payload)));
+        let run_id = 6001;
+        let run = make_run(run_id, 50, 1, COMMIT_A);
+        let jobs = vec![
+            make_job(
+                10,
+                run_id,
+                1,
+                COMMIT_A,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                11,
+                run_id,
+                1,
+                COMMIT_A,
+                AGENT_STATION_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                30,
+                &[],
+            ),
+            make_job(
+                12,
+                run_id,
+                1,
+                COMMIT_A,
+                AGENT_STATION_CONTRACT.attest_job,
+                "ubuntu-24.04",
+                30,
+                40,
+                &[],
+            ),
+            make_job(
+                13,
+                run_id,
+                1,
+                COMMIT_A,
+                AGENT_STATION_CONTRACT.verify_job,
+                "ubuntu-24.04",
+                40,
+                50,
+                AGENT_STATION_CONTRACT.verify_steps,
+            ),
+            make_job(
+                99,
+                run_id,
+                1,
+                COMMIT_A,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                50,
+                60,
+                &[],
+            ),
+        ];
+        let artifacts = vec![make_artifact(
+            9901,
+            run_id,
+            COMMIT_A,
+            &AGENT_STATION_CONTRACT.verified_artifact_name(run_id, 1),
+            zip_payload.len() as u64,
+            &zip_digest,
+            45,
+            46,
+        )];
+
+        let payload_good = zip_payload.clone();
+        let routes = Router::new()
+            .route(
+                "/repos/hardimpactdev/orbit/installation",
+                get(async || Json(json!({"id": 7}))),
+            )
+            .route(
+                "/app/installations/7/access_tokens",
+                post(move |Json(body): Json<Value>| {
+                    let scopes = Arc::clone(&scopes_cb);
+                    async move {
+                        scopes.lock().expect("scopes lock").push(body.clone());
+                        Json(json!({
+                            "token": "ghs_scoped_fixture",
+                            "permissions": body["permissions"],
+                            "expires_at": (Utc::now() + TimeDelta::minutes(55)).to_rfc3339()
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/commits",
+                get(async || {
+                    Json(json!([
+                        {"sha": COMMIT_A, "parents": [{"sha": COMMIT_B}]},
+                        {"sha": COMMIT_B, "parents": []}
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/workflows/ci.yml/runs",
+                get({
+                    let run_val = run.clone();
+                    move || async move {
+                        Json(json!({"total_count": 1, "workflow_runs": [run_val.clone()]}))
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/6001",
+                get({
+                    let run_val = run.clone();
+                    move || async move { Json(run_val.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/6001/attempts/1",
+                get({
+                    let run_val = run.clone();
+                    move || async move { Json(run_val.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/6001/attempts/1/jobs",
+                get({
+                    let jobs_val = jobs.clone();
+                    move || async move {
+                        Json(json!({"total_count": jobs_val.len(), "jobs": jobs_val.clone()}))
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/6001/artifacts",
+                get({
+                    let art_val = artifacts.clone();
+                    move || async move {
+                        Json(json!({"total_count": art_val.len(), "artifacts": art_val.clone()}))
+                    }
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_A}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_A,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/artifacts/9901/zip",
+                get(move || {
+                    let bytes = payload_good.clone();
+                    async move { bytes }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/artifacts/9902/zip",
+                get(async || b"PK\x03\x04tampered-outer-zip-byte!".to_vec()),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let inspection = settings.inspect_signing_inputs(&api).await.unwrap();
+        assert!(inspection.is_same_or_descendant_on_main(COMMIT_A, COMMIT_B));
+        assert!(inspection.is_same_or_descendant_on_main(COMMIT_A, COMMIT_A));
+        assert!(!inspection.is_same_or_descendant_on_main(COMMIT_B, COMMIT_A));
+        let ProductDiscovery::Candidate(cand) = inspection.agent_station else {
+            panic!("expected verified station candidate");
+        };
+        assert_eq!(inspection.darwin_technician, ProductDiscovery::None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let dl = settings
+            .download_signing_artifact_zip(&api, &cand, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(dl.bytes, zip_payload.len() as u64);
+        assert_eq!(dl.sha256, cand.artifact_digest_sha256);
+
+        // Tampered download bytes with same length must fail closed on digest check.
+        let mut tampered = cand.clone();
+        tampered.artifact_id = 9902;
+        let err = settings
+            .download_signing_artifact_zip(&api, &tampered, dir.path())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ArtifactDownloadError::Integrity {
+                code: "macos_signing.input_mismatch",
+                ..
+            }
+        ));
+
+        // Verify exact narrowly scoped read-only tokens requested on `orbit` only.
+        {
+            let scopes = requested_scopes.lock().unwrap();
+            assert_eq!(scopes.len(), 4);
+            assert_eq!(
+                scopes[0],
+                json!({"repositories": ["orbit"], "permissions": {"contents": "read", "checks": "read"}})
+            );
+            assert_eq!(
+                scopes[1],
+                json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
+            );
+            assert_eq!(
+                scopes[2],
+                json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
+            );
+            assert_eq!(
+                scopes[3],
+                json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
+            );
+        }
+
+        // Non-approved repository must be refused before any GitHub call.
+        let other = Settings::new("other/repo", REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        assert_eq!(
+            other.inspect_signing_inputs(&api).await.unwrap_err(),
+            GitHubError::Invalid("signing repository")
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rejects_stale_attempt_and_ignores_historical_build_without_signing_jobs(
+        _app: laravel::Application,
+    ) {
+        let run_id = 7001;
+        let listed_run = make_run(run_id, 60, 1, COMMIT_A);
+        let mut latest_attempt = make_run(run_id, 60, 2, COMMIT_A);
+        latest_attempt["status"] = json!("completed");
+        latest_attempt["conclusion"] = json!("failure");
+        let jobs = vec![make_job(
+            12,
+            run_id,
+            1,
+            COMMIT_A,
+            AGENT_STATION_CONTRACT.verify_job,
+            "ubuntu-24.04",
+            40,
+            50,
+            AGENT_STATION_CONTRACT.verify_steps,
+        )];
+        let hist_run = make_run(7002, 59, 1, COMMIT_B);
+        let hist_jobs = vec![
+            make_job(
+                30,
+                7002,
+                1,
+                COMMIT_B,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                31,
+                7002,
+                1,
+                COMMIT_B,
+                DARWIN_TECHNICIAN_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                30,
+                &[],
+            ),
+            make_job(
+                32,
+                7002,
+                1,
+                COMMIT_B,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                30,
+                40,
+                &[],
+            ),
+        ];
+
+        let listed_clone = listed_run.clone();
+        let latest_clone = latest_attempt.clone();
+        let hist_clone = hist_run.clone();
+        let routes = Router::new()
+            .route(
+                "/repos/hardimpactdev/orbit/commits",
+                get(async || {
+                    Json(json!([
+                        {"sha": COMMIT_A, "parents": [{"sha": COMMIT_B}]},
+                        {"sha": COMMIT_B, "parents": []}
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/workflows/ci.yml/runs",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let r1 = listed_clone.clone();
+                    let r2 = hist_clone.clone();
+                    async move {
+                        match q.get("head_sha").map(String::as_str) {
+                            Some(COMMIT_A) => {
+                                Json(json!({"total_count": 1, "workflow_runs": [r1]}))
+                            }
+                            Some(COMMIT_B) => {
+                                Json(json!({"total_count": 1, "workflow_runs": [r2]}))
+                            }
+                            _ => Json(json!({"total_count": 2, "workflow_runs": [r1, r2]})),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/7001",
+                get({
+                    let r = latest_clone.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/7001/attempts/2",
+                get({
+                    let r = latest_clone.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/7001/attempts/1/jobs",
+                get({
+                    let j = jobs.clone();
+                    move || async move { Json(json!({"total_count": j.len(), "jobs": j.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/7001/artifacts",
+                get(async || Json(json!({"total_count": 0, "artifacts": []}))),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/7002",
+                get({
+                    let r = hist_run.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/7002/attempts/1",
+                get({
+                    let r = hist_run.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/7002/attempts/1/jobs",
+                get({
+                    let j = hist_jobs.clone();
+                    move || async move { Json(json!({"total_count": j.len(), "jobs": j.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/7002/artifacts",
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "artifacts": [make_artifact(
+                            8801,
+                            7002,
+                            COMMIT_B,
+                            "release-orbit-agent-darwin-arm64",
+                            1024,
+                            &sample_digest(0xcc),
+                            25,
+                            25
+                        )]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let source = SigningSource {
+            settings: &settings,
+            api: &api,
+            contents_checks_token: "cc-token",
+            actions_token: "actions-token",
+        };
+        let inspection = source
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .unwrap();
+        // Attempt 1 succeeded in the list, but authoritative attempt 2 failed -> Station rejected!
+        assert!(matches!(
+            inspection.agent_station,
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_run_unsuccessful"
+        ));
+        // Historical COMMIT_B only had `Build orbit-agent for macOS` + `release-orbit-agent-darwin-arm64`
+        // without any signing jobs/verified artifacts -> ignored cleanly as None!
+        assert_eq!(inspection.darwin_technician, ProductDiscovery::None);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn ignores_skipped_inactive_target_jobs_and_discovers_older_active_product(
+        _app: laravel::Application,
+    ) {
+        let mut skipped_station_build = make_job(
+            21,
+            8001,
+            1,
+            COMMIT_A,
+            AGENT_STATION_CONTRACT.build_job,
+            "xcode-27",
+            10,
+            10,
+            &[],
+        );
+        skipped_station_build["conclusion"] = json!("skipped");
+        let mut skipped_station_attest = make_job(
+            22,
+            8001,
+            1,
+            COMMIT_A,
+            AGENT_STATION_CONTRACT.attest_job,
+            "ubuntu-24.04",
+            10,
+            10,
+            &[],
+        );
+        skipped_station_attest["conclusion"] = json!("skipped");
+        let mut skipped_station_verify = make_job(
+            23,
+            8001,
+            1,
+            COMMIT_A,
+            AGENT_STATION_CONTRACT.verify_job,
+            "ubuntu-24.04",
+            10,
+            10,
+            &[],
+        );
+        skipped_station_verify["conclusion"] = json!("skipped");
+
+        // Newer COMMIT_A built & verified Darwin Technician, while GitHub emitted completed/skipped
+        // Station signing jobs because Station did not change on COMMIT_A.
+        let run_a = make_run(8001, 70, 1, COMMIT_A);
+        let jobs_a = vec![
+            make_job(
+                10,
+                8001,
+                1,
+                COMMIT_A,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                11,
+                8001,
+                1,
+                COMMIT_A,
+                DARWIN_TECHNICIAN_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                30,
+                &[],
+            ),
+            make_job(
+                12,
+                8001,
+                1,
+                COMMIT_A,
+                DARWIN_TECHNICIAN_CONTRACT.attest_job,
+                "ubuntu-24.04",
+                30,
+                40,
+                &[],
+            ),
+            make_job(
+                13,
+                8001,
+                1,
+                COMMIT_A,
+                DARWIN_TECHNICIAN_CONTRACT.verify_job,
+                "ubuntu-24.04",
+                40,
+                50,
+                DARWIN_TECHNICIAN_CONTRACT.verify_steps,
+            ),
+            skipped_station_build,
+            skipped_station_attest,
+            skipped_station_verify,
+            make_job(
+                19,
+                8001,
+                1,
+                COMMIT_A,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                50,
+                60,
+                &[],
+            ),
+        ];
+        let artifacts_a = vec![make_artifact(
+            9101,
+            8001,
+            COMMIT_A,
+            &DARWIN_TECHNICIAN_CONTRACT.verified_artifact_name(8001, 1),
+            2048,
+            &sample_digest(0xaa),
+            45,
+            46,
+        )];
+
+        // Older COMMIT_B built & verified Agent Station, with skipped Darwin Technician jobs.
+        let mut skipped_tech_verify = make_job(
+            35,
+            8000,
+            1,
+            COMMIT_B,
+            DARWIN_TECHNICIAN_CONTRACT.verify_job,
+            "ubuntu-24.04",
+            10,
+            10,
+            &[],
+        );
+        skipped_tech_verify["conclusion"] = json!("skipped");
+        let run_b = make_run(8000, 69, 1, COMMIT_B);
+        let jobs_b = vec![
+            make_job(
+                30,
+                8000,
+                1,
+                COMMIT_B,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                31,
+                8000,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                30,
+                &[],
+            ),
+            make_job(
+                32,
+                8000,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.attest_job,
+                "ubuntu-24.04",
+                30,
+                40,
+                &[],
+            ),
+            make_job(
+                33,
+                8000,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.verify_job,
+                "ubuntu-24.04",
+                40,
+                50,
+                AGENT_STATION_CONTRACT.verify_steps,
+            ),
+            skipped_tech_verify,
+            make_job(
+                39,
+                8000,
+                1,
+                COMMIT_B,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                50,
+                60,
+                &[],
+            ),
+        ];
+        let artifacts_b = vec![make_artifact(
+            9100,
+            8000,
+            COMMIT_B,
+            &AGENT_STATION_CONTRACT.verified_artifact_name(8000, 1),
+            4096,
+            &sample_digest(0xbb),
+            45,
+            46,
+        )];
+
+        let routes = Router::new()
+            .route(
+                "/repos/hardimpactdev/orbit/commits",
+                get(async || {
+                    Json(json!([
+                        {"sha": COMMIT_A, "parents": [{"sha": COMMIT_B}]},
+                        {"sha": COMMIT_B, "parents": []}
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/workflows/ci.yml/runs",
+                get({
+                    let ra = run_a.clone();
+                    let rb = run_b.clone();
+                    move |Query(q): Query<HashMap<String, String>>| {
+                        let ra = ra.clone();
+                        let rb = rb.clone();
+                        async move {
+                            match q.get("head_sha").map(String::as_str) {
+                                Some(COMMIT_A) => {
+                                    Json(json!({"total_count": 1, "workflow_runs": [ra]}))
+                                }
+                                Some(COMMIT_B) => {
+                                    Json(json!({"total_count": 1, "workflow_runs": [rb]}))
+                                }
+                                _ => Json(json!({"total_count": 2, "workflow_runs": [ra, rb]})),
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8001",
+                get({
+                    let r = run_a.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8001/attempts/1",
+                get({
+                    let r = run_a.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8001/attempts/1/jobs",
+                get({
+                    let j = jobs_a.clone();
+                    move || async move { Json(json!({"total_count": j.len(), "jobs": j.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8001/artifacts",
+                get({
+                    let a = artifacts_a.clone();
+                    move || async move {
+                        Json(json!({"total_count": a.len(), "artifacts": a.clone()}))
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8000",
+                get({
+                    let r = run_b.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8000/attempts/1",
+                get({
+                    let r = run_b.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8000/attempts/1/jobs",
+                get({
+                    let j = jobs_b.clone();
+                    move || async move { Json(json!({"total_count": j.len(), "jobs": j.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8000/artifacts",
+                get({
+                    let a = artifacts_b.clone();
+                    move || async move {
+                        Json(json!({"total_count": a.len(), "artifacts": a.clone()}))
+                    }
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_A}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_A,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_B}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_B,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let source = SigningSource {
+            settings: &settings,
+            api: &api,
+            contents_checks_token: "cc-token",
+            actions_token: "actions-token",
+        };
+        let inspection = source
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .unwrap();
+
+        // Skipped Station jobs on newer COMMIT_A MUST NOT hide active Station on older COMMIT_B!
+        match inspection.darwin_technician {
+            ProductDiscovery::Candidate(tech) => {
+                assert_eq!(tech.source_commit, COMMIT_A);
+                assert_eq!(tech.run_id, 8001);
+                assert_eq!(tech.artifact_id, 9101);
+            }
+            other => panic!("expected Technician candidate from COMMIT_A, got {other:?}"),
+        }
+        match inspection.agent_station {
+            ProductDiscovery::Candidate(station) => {
+                assert_eq!(station.source_commit, COMMIT_B);
+                assert_eq!(station.run_id, 8000);
+                assert_eq!(station.artifact_id, 9100);
+            }
+            other => panic!("expected Station candidate from older COMMIT_B, got {other:?}"),
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn watermarks_and_intent_memoization_bound_api_calls_and_re_read_candidates_fresh(
+        _app: laravel::Application,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+        const COMMIT_C: &str = "3333333333333333333333333333333333333333";
+        let per_commit_calls = Arc::new(AtomicUsize::new(0));
+        let tech_attempt = Arc::new(AtomicU32::new(1));
+
+        // History: COMMIT_C (unrelated docs push, no signing intent) -> COMMIT_A (Technician only)
+        // -> COMMIT_B (Station only).
+        let run_c = make_run(9003, 83, 1, COMMIT_C);
+        let jobs_c = vec![
+            make_job(
+                1,
+                9003,
+                1,
+                COMMIT_C,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                5,
+                &[],
+            ),
+            make_job(
+                2,
+                9003,
+                1,
+                COMMIT_C,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                5,
+                10,
+                &[],
+            ),
+        ];
+
+        let make_tech_jobs = |attempt: u32| {
+            vec![
+                make_job(
+                    10,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    CHECKS_VERDICT_JOB_NAME,
+                    "ubuntu-24.04",
+                    0,
+                    10,
+                    &[],
+                ),
+                make_job(
+                    11,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    DARWIN_TECHNICIAN_CONTRACT.build_job,
+                    "xcode-27",
+                    10,
+                    30,
+                    &[],
+                ),
+                make_job(
+                    12,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    DARWIN_TECHNICIAN_CONTRACT.attest_job,
+                    "ubuntu-24.04",
+                    30,
+                    40,
+                    &[],
+                ),
+                make_job(
+                    13,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    DARWIN_TECHNICIAN_CONTRACT.verify_job,
+                    "ubuntu-24.04",
+                    40,
+                    50,
+                    DARWIN_TECHNICIAN_CONTRACT.verify_steps,
+                ),
+                make_job(
+                    19,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    REQUIRED_CHECKS_JOB_NAME,
+                    "ubuntu-24.04",
+                    50,
+                    60,
+                    &[],
+                ),
+            ]
+        };
+
+        let run_b = make_run(9001, 81, 1, COMMIT_B);
+        let jobs_b = vec![
+            make_job(
+                30,
+                9001,
+                1,
+                COMMIT_B,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                31,
+                9001,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                30,
+                &[],
+            ),
+            make_job(
+                32,
+                9001,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.attest_job,
+                "ubuntu-24.04",
+                30,
+                40,
+                &[],
+            ),
+            make_job(
+                33,
+                9001,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.verify_job,
+                "ubuntu-24.04",
+                40,
+                50,
+                AGENT_STATION_CONTRACT.verify_steps,
+            ),
+            make_job(
+                39,
+                9001,
+                1,
+                COMMIT_B,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                50,
+                60,
+                &[],
+            ),
+        ];
+        let artifacts_b = vec![make_artifact(
+            9901,
+            9001,
+            COMMIT_B,
+            &AGENT_STATION_CONTRACT.verified_artifact_name(9001, 1),
+            4096,
+            &sample_digest(0xdd),
+            45,
+            46,
+        )];
+
+        let calls_runs = Arc::clone(&per_commit_calls);
+        let calls_9003 = Arc::clone(&per_commit_calls);
+        let calls_9002 = Arc::clone(&per_commit_calls);
+        let calls_9001 = Arc::clone(&per_commit_calls);
+        let ta_list = Arc::clone(&tech_attempt);
+        let ta_run = Arc::clone(&tech_attempt);
+        let ta_att = Arc::clone(&tech_attempt);
+        let ta_jobs = Arc::clone(&tech_attempt);
+        let ta_arts = Arc::clone(&tech_attempt);
+
+        let routes = Router::new()
+            .route(
+                "/repos/hardimpactdev/orbit/commits",
+                get(async || {
+                    Json(json!([
+                        {"sha": COMMIT_C, "parents": [{"sha": COMMIT_A}]},
+                        {"sha": COMMIT_A, "parents": [{"sha": COMMIT_B}]},
+                        {"sha": COMMIT_B, "parents": []}
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/workflows/ci.yml/runs",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let rc = run_c.clone();
+                    let ra = make_run(9002, 82, ta_list.load(Ordering::SeqCst), COMMIT_A);
+                    let rb = run_b.clone();
+                    let calls = Arc::clone(&calls_runs);
+                    async move {
+                        if let Some(sha) = q.get("head_sha").map(String::as_str) {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            return match sha {
+                                COMMIT_C => Json(json!({"total_count": 1, "workflow_runs": [rc]})),
+                                COMMIT_A => Json(json!({"total_count": 1, "workflow_runs": [ra]})),
+                                COMMIT_B => Json(json!({"total_count": 1, "workflow_runs": [rb]})),
+                                _ => Json(json!({"total_count": 0, "workflow_runs": []})),
+                            };
+                        }
+                        Json(json!({"total_count": 3, "workflow_runs": [rc, ra, rb]}))
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9003",
+                get({
+                    let rc = make_run(9003, 83, 1, COMMIT_C);
+                    let calls = Arc::clone(&calls_9003);
+                    move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let rc = rc.clone();
+                        async move { Json(rc) }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9003/attempts/1",
+                get({
+                    let rc = make_run(9003, 83, 1, COMMIT_C);
+                    move || async move { Json(rc.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9003/attempts/1/jobs",
+                get({
+                    let jc = jobs_c.clone();
+                    move || async move { Json(json!({"total_count": jc.len(), "jobs": jc.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9003/artifacts",
+                get(async || Json(json!({"total_count": 0, "artifacts": []}))),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9002",
+                get(move || {
+                    calls_9002.fetch_add(1, Ordering::SeqCst);
+                    let ra = make_run(9002, 82, ta_run.load(Ordering::SeqCst), COMMIT_A);
+                    async move { Json(ra) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9002/attempts/{attempt}",
+                get(move || {
+                    let ra = make_run(9002, 82, ta_att.load(Ordering::SeqCst), COMMIT_A);
+                    async move { Json(ra) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9002/attempts/{attempt}/jobs",
+                get(move || {
+                    let jobs = make_tech_jobs(ta_jobs.load(Ordering::SeqCst));
+                    async move { Json(json!({"total_count": jobs.len(), "jobs": jobs})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9002/artifacts",
+                get(move || {
+                    let attempt = ta_arts.load(Ordering::SeqCst);
+                    let art = make_artifact(
+                        9900 + i64::from(attempt),
+                        9002,
+                        COMMIT_A,
+                        &DARWIN_TECHNICIAN_CONTRACT.verified_artifact_name(9002, attempt),
+                        2048,
+                        &sample_digest(0xe0 + attempt as u8),
+                        45,
+                        46,
+                    );
+                    async move { Json(json!({"total_count": 1, "artifacts": [art]})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9001",
+                get({
+                    let rb = make_run(9001, 81, 1, COMMIT_B);
+                    let calls = Arc::clone(&calls_9001);
+                    move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let rb = rb.clone();
+                        async move { Json(rb) }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9001/attempts/1",
+                get({
+                    let rb = make_run(9001, 81, 1, COMMIT_B);
+                    move || async move { Json(rb.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9001/attempts/1/jobs",
+                get({
+                    let jb = jobs_b.clone();
+                    move || async move { Json(json!({"total_count": jb.len(), "jobs": jb.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9001/artifacts",
+                get({
+                    let ab = artifacts_b.clone();
+                    move || async move {
+                        Json(json!({"total_count": ab.len(), "artifacts": ab.clone()}))
+                    }
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_A}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_A,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_B}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_B,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let source = SigningSource {
+            settings: &settings,
+            api: &api,
+            contents_checks_token: "cc-token",
+            actions_token: "actions-token",
+        };
+
+        // 1. Initial scan with no watermarks inspects C, A, B and discovers both candidates.
+        let first = source
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            matches!(first.darwin_technician, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A)
+        );
+        assert!(
+            matches!(first.agent_station, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
+        );
+        assert!(per_commit_calls.load(Ordering::SeqCst) >= 6);
+
+        // 2. Steady-state wake with settled watermarks on A (Technician) and B (Station):
+        //    C is memoized as no-intent, A & B stop at settled watermarks -> ZERO per-commit calls!
+        per_commit_calls.store(0, Ordering::SeqCst);
+        let watermarks = SigningSettledWatermarks {
+            agent_station: Some(SigningWatermark {
+                source_commit: COMMIT_B.into(),
+                run_id: 9001,
+                run_attempt: 1,
+            }),
+            darwin_technician: Some(SigningWatermark {
+                source_commit: COMMIT_A.into(),
+                run_id: 9002,
+                run_attempt: 1,
+            }),
+        };
+        let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
+        assert_eq!(steady.agent_station, ProductDiscovery::None);
+        assert_eq!(steady.darwin_technician, ProductDiscovery::None);
+        assert_eq!(
+            per_commit_calls.load(Ordering::SeqCst),
+            0,
+            "steady-state wake with settled watermarks + memoized no-intent head must make zero per-commit calls"
+        );
+
+        // 3. Unsettled Station (watermark None) + settled Technician on A:
+        //    C (no intent) and A (Technician-only, Station=false) are both skipped from cache,
+        //    while Station candidate on B is STILL freshly re-read from GitHub before dispatch!
+        per_commit_calls.store(0, Ordering::SeqCst);
+        let partial_wm = SigningSettledWatermarks {
+            agent_station: None,
+            darwin_technician: watermarks.darwin_technician.clone(),
+        };
+        let partial = source.inspect(&partial_wm, Utc::now()).await.unwrap();
+        assert_eq!(partial.darwin_technician, ProductDiscovery::None);
+        assert!(
+            matches!(partial.agent_station, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
+        );
+        assert_eq!(
+            per_commit_calls.load(Ordering::SeqCst),
+            2,
+            "only the unsettled candidate B should be re-read fresh (head_sha list + authoritative run)"
+        );
+
+        // 4. Strictly newer run_attempt=2 on settled watermark commit A STILL triggers fresh read!
+        per_commit_calls.store(0, Ordering::SeqCst);
+        tech_attempt.store(2, Ordering::SeqCst);
+        let rerun = source.inspect(&watermarks, Utc::now()).await.unwrap();
+        assert_eq!(rerun.agent_station, ProductDiscovery::None);
+        match rerun.darwin_technician {
+            ProductDiscovery::Candidate(cand) => {
+                assert_eq!(cand.source_commit, COMMIT_A);
+                assert_eq!(cand.run_id, 9002);
+                assert_eq!(cand.run_attempt, 2);
+                assert_eq!(cand.artifact_id, 9902);
+            }
+            other => {
+                panic!("expected fresh Technician rerun candidate on attempt 2, got {other:?}")
+            }
+        }
+        assert_eq!(
+            per_commit_calls.load(Ordering::SeqCst),
+            2,
+            "only watermark commit A with newer attempt=2 should be inspected"
+        );
+    }
+}

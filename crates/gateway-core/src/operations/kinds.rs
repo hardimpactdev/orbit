@@ -21,6 +21,8 @@ pub const GATEWAY_RELEASE: &str = "gateway.release";
 pub const CI_SCALESET_PROOF: &str = "ci.scaleset_proof";
 /// Hub-authorized macOS `.app` release signing on `mini`.
 pub const MACOS_APP_SIGN: &str = orbit_proto::action::MACOS_APP_SIGN;
+/// Hub-authorized Conn iOS Polar release (`prepare` / `deliver`) on physical macOS node `nick`.
+pub const MACOS_POLAR_RELEASE: &str = orbit_proto::action::MACOS_POLAR_RELEASE;
 /// `websocket:app:rotate`: holds the Instances it rolls the new credentials out to ([`websocket_rotate_keys`]).
 pub const WEBSOCKET_APP_ROTATE: &str = "websocket.app_rotate";
 /// The `node` an Operation over several nodes records; no node can have this name.

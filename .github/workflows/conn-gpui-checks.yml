@@ -25,6 +25,10 @@ on:
         description: Check the GPUI desktop workspace on macOS
         type: boolean
         default: true
+      scripts:
+        description: Run GPUI packaging and Chromium Python script tests offline on Linux
+        type: boolean
+        default: true
       cold:
         description: Skip cache restore
         type: boolean
@@ -399,11 +403,40 @@ jobs:
           [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe Mini VM work directory: $work_root" >&2; exit 1; }
           rm -rf -- "$work_root"
 
+  scripts:
+    name: GPUI packaging and Chromium script tests
+    if: github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: conn/apps/gpui/panels/tasks/package.json
+
+      - name: Chromium runtime and Mini signing script tests
+        run: |
+          set -euo pipefail
+          test -f conn/apps/gpui/scripts/test_chromium_runtime.py
+          test -f conn/apps/gpui/scripts/test_mini_sign_chromium_runtime.py
+          python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_chromium_runtime.py' -v
+          python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_mini_sign_chromium_runtime.py' -v
+
+      - name: Bundle assembly script tests
+        run: |
+          set -euo pipefail
+          CONN_BUN="$(command -v bun)" conn/apps/gpui/scripts/test-bundle-app.sh
+
   # The caller sees one result for this workflow. Each requested job must have run and passed.
   checks:
     name: Conn GPUI checks
     if: always()
-    needs: [core, macos]
+    needs: [core, macos, scripts]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -411,9 +444,12 @@ jobs:
         env:
           CORE: ${{ needs.core.result }}
           MACOS: ${{ needs.macos.result }}
+          SCRIPTS: ${{ needs.scripts.result }}
           WANT_CORE: ${{ github.event_name == 'workflow_dispatch' || inputs.core }}
           WANT_MACOS: ${{ github.event_name == 'workflow_dispatch' || inputs.macos }}
+          WANT_SCRIPTS: ${{ github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos }}
         run: |
           set -eu
           if [ "$WANT_CORE" = true ]; then test "$CORE" = success; else test "$CORE" = skipped; fi
           if [ "$WANT_MACOS" = true ]; then test "$MACOS" = success; else test "$MACOS" = skipped; fi
+          if [ "$WANT_SCRIPTS" = true ]; then test "$SCRIPTS" = success; else test "$SCRIPTS" = skipped; fi
