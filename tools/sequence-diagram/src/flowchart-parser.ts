@@ -1903,7 +1903,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       }
 
       // Otherwise parse node(s), standalone metadata statement (`e1@{...}` / `sg1@{ view: collapsed }`), or edge chain
-      const scanner = new LineScanner(stmt, lineNo);
+      const scanner: LineScanner = new LineScanner(stmt, lineNo);
       const activeSubgraph = subgraphStack.at(-1)?.sg ?? null;
 
       let leftGroup = scanner.readNodeGroup();
