@@ -92,7 +92,7 @@ The Gateway reads the App subscriptions at startup and every five minutes. It al
 
 Call `PUT /api/v1/github/app/webhook` with a `domain` that resolves to the ingress Node. The managed Route forwards only `/api/v1/github/webhook` over HTTPS to the Gateway's WireGuard address. GitHub receives the URL and signing secret by default.
 
-For an existing App, subscribe to **Push**, **Check suite**, **Check run**, **Commit status**, and **Release** in its GitHub settings and install it on the deployment and release repositories. A new App registered with a webhook already requests these events.
+For an existing App, subscribe to **Push**, **Check suite**, **Check run**, **Commit status**, **Release**, and **Pull request** in its GitHub settings and install it on the deployment and release repositories. Orbit records that a task's pull request merged only from a `pull_request` event, so task insights stay empty without it. A new App registered with a webhook already requests these events. [`github:app:show`](/api/github/app-show) lists any of the six that GitHub does not report in `missing_events`.
 
 | Field | Required | Behavior |
 | --- | --- | --- |

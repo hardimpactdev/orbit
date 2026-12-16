@@ -240,6 +240,28 @@ impl Drop for Hold {
     }
 }
 
+/// Keeps an already-started SDK host alive across a `function()` -> `open()` sequence (for
+/// example, `resolveSettings` followed immediately by launching a Claude query) so the host is
+/// not stopped and cold-booted twice. Dropping it releases the hold; call [`Self::release`] to
+/// also stop the host immediately if it ended up idle.
+pub struct HelperHold {
+    helper: Helper,
+    hold: Option<Hold>,
+}
+
+impl std::fmt::Debug for HelperHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperHold").finish_non_exhaustive()
+    }
+}
+
+impl HelperHold {
+    pub async fn release(mut self) {
+        self.hold.take();
+        self.helper.stop_if_idle().await;
+    }
+}
+
 impl Helper {
     pub fn new(command: HelperCommand, instance_id: &str, driver: HostDriver) -> Self {
         Self {
@@ -270,6 +292,18 @@ impl Helper {
     /// The helper's pid while it runs.
     pub fn pid(&self) -> Option<u32> {
         self.inner.lock().running.as_ref().map(|r| r.process.pid)
+    }
+
+    /// Acquires a hold without starting the helper. While held, `function()` leaves a started
+    /// helper running so a follow-up `open()` reuses the same process instead of cold-booting a
+    /// second time.
+    #[must_use]
+    pub fn hold(&self) -> HelperHold {
+        self.inner.lock().holds += 1;
+        HelperHold {
+            helper: self.clone(),
+            hold: Some(Hold(self.inner.clone())),
+        }
     }
 
     /// Opens a query with this option object. `extra` holds the open command's other fields
@@ -1185,6 +1219,73 @@ exec sleep 30
         );
         helper.stop_if_idle().await;
         assert_eq!(helper.pid(), None, "an idle helper stops");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn helper_hold_reuses_same_host_across_function_and_open() {
+        let dir = std::env::temp_dir().join(format!("conn-host-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("host.mjs");
+        std::fs::write(
+            &fake,
+            r#"import { createInterface } from "node:readline";
+process.stdout.write(JSON.stringify({ ch: "host", t: "ready", protocol: 1 }) + "\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.t === "fn") {
+    process.stdout.write(JSON.stringify({ ch: "reply", id: cmd.id, ok: true, value: 7 }) + "\n");
+  } else if (cmd.t === "abort") {
+    process.stdout.write(JSON.stringify({ ch: "sdk", sessionId: cmd.sessionId, t: "end" }) + "\n");
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+"#,
+        )
+        .unwrap();
+        let helper = Helper::new(
+            HelperCommand::from_path(&fake),
+            "claudeAgent",
+            plain_driver("claude"),
+        );
+        let hold = helper.hold();
+        let value = helper
+            .function("resolveSettings", json!([]), None, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(value, json!(7));
+        let pid_after_fn = helper.pid();
+        assert!(pid_after_fn.is_some(), "hold must keep the host alive");
+
+        let mut query = helper.open(json!({}), json!({})).unwrap();
+        let mut events = query.take_events().unwrap();
+        assert_eq!(
+            helper.pid(),
+            pid_after_fn,
+            "open() must reuse the warm host instead of spawning a second one"
+        );
+        hold.release().await;
+        assert_eq!(
+            helper.pid(),
+            pid_after_fn,
+            "open query keeps the host running after hold release"
+        );
+        query.handle().abort().await;
+        assert!(matches!(events.recv().await, Some(QueryEvent::End(_))));
+        helper.stop_if_idle().await;
+        assert_eq!(helper.pid(), None);
+
+        // When no query was opened, releasing the hold shuts the host down.
+        let idle_hold = helper.hold();
+        let _ = helper
+            .function("resolveSettings", json!([]), None, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(helper.pid().is_some());
+        idle_hold.release().await;
+        assert_eq!(helper.pid(), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -205,19 +205,27 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult
             return Vec::new();
         };
         let (i, first) = apply_node(first).await;
-        let rest = if first.is_ok() {
-            join_all(changes.map(&apply_node)).await
-        } else {
-            changes
-                .map(|(j, _)| {
-                    let error = JobError::from(format!(
-                        "not converged: the agent change failed on node {} first",
-                        targets[i].node
-                    ))
-                    .with_code("node.converge_held");
-                    (j, Err(error))
-                })
-                .collect()
+        let rest = match &first {
+            Ok(_) => join_all(changes.map(&apply_node)).await,
+            Err(cause) => {
+                // The hold names the first node's outcome in this Operation, and nothing else.
+                let held_by = json!({
+                    "node": targets[i].node,
+                    "error_code": cause.code(),
+                    "busy_reason": busy_reason(cause),
+                });
+                changes
+                    .map(|(j, _)| {
+                        let error = JobError::from(format!(
+                            "not converged: the agent change failed on node {} first",
+                            targets[i].node
+                        ))
+                        .with_code(HELD)
+                        .with_details(json!({"held_by": held_by}));
+                        (j, Err(error))
+                    })
+                    .collect()
+            }
         };
         std::iter::once((i, first)).chain(rest).collect()
     };
@@ -229,18 +237,23 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult
         results[i] = Some(out);
     }
     let mut nodes = Map::new();
+    let mut converged = Vec::new();
     let mut failures = Vec::new();
     for (target, result) in targets.iter().zip(results) {
         match result.expect("every target has a result") {
             Ok(out) => {
+                converged.push(target.node.clone());
                 nodes.insert(target.node.clone(), out);
             }
-            Err(err) => failures.push(err.map_message(|text| format!("{}: {text}", target.node))),
+            Err(err) => {
+                nodes.insert(target.node.clone(), failed_outcome(&err));
+                failures.push(err.map_message(|text| format!("{}: {text}", target.node)));
+            }
         }
     }
     join_all(
-        nodes
-            .keys()
+        converged
+            .iter()
             .map(|node| orbit_gateway_core::extensions::node_converged(node)),
     )
     .await;
@@ -250,12 +263,71 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult
             .map(JobError::message)
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(first.clone().map_message(|_| detail));
+        // Every node's outcome stays in the result, so a caller never reads one code for all.
+        return Err(first.clone().map_message(|_| detail).with_details(json!({
+            "nodes": nodes,
+            "duration_ms": started.elapsed().as_millis() as u64,
+        })));
     }
     Ok(json!({
         "nodes": nodes,
         "duration_ms": started.elapsed().as_millis() as u64,
     }))
+}
+
+/// The code of a node that waited for a first agent change that failed.
+const HELD: &str = "node.converge_held";
+
+/// What kept a node's agent swap from starting, when that busy swap was the node's only failure
+/// (`tools::converge_tools` reports it so).
+fn busy_reason(error: &JobError) -> Option<&str> {
+    if error.code() != tools::AGENT_UPDATE_BUSY {
+        return None;
+    }
+    error.details()?.get("busy_reason")?.as_str()
+}
+
+/// A failed node's entry in `result.nodes`: its code, a busy swap's reason, the Tools' answer, and
+/// for a held node the outcome of the node that held it.
+fn failed_outcome(error: &JobError) -> Value {
+    let details = error.details();
+    if error.code() == HELD {
+        return json!({
+            "status": "held",
+            "error_code": HELD,
+            "held_by": details.and_then(|d| d.get("held_by")),
+        });
+    }
+    let mut out = json!({"status": "failed", "error_code": error.code()});
+    if let Some(reason) = busy_reason(error) {
+        out["busy_reason"] = json!(reason);
+    }
+    if let Some(tools) = details.and_then(|d| d.get("tools")) {
+        out["tools"] = structured(tools);
+    }
+    out
+}
+
+/// Each Tool's and apt repository's structured outcome from a `tool.converge` answer, without the
+/// agent's free text.
+fn structured(answer: &Value) -> Value {
+    let pick = |items: &Value, keys: &[&str]| -> Vec<Value> {
+        items
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                keys.iter()
+                    .filter_map(|key| item.get(*key).map(|v| ((*key).to_owned(), v.clone())))
+                    .collect::<Map<_, _>>()
+                    .into()
+            })
+            .collect()
+    };
+    json!({
+        "tools": pick(&answer["tools"], &["id", "status", "outcome", "error_code", "busy_reason"]),
+        "repositories": pick(&answer["repositories"], &["name", "status", "error_code"]),
+    })
 }
 
 /// The ids of a node's orders.

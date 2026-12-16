@@ -351,6 +351,7 @@ async fn agent_converge_holds_other_nodes_after_a_canary_rollback(app: Applicati
         outcome: InstallOutcome::RolledBack,
         error: Some("new binary did not stay running".into()),
         error_code: Some("tool.agent_health_check_failed".into()),
+        busy_reason: None,
         at: Utc::now(),
     });
     put_heartbeat(&state, &canary).await;

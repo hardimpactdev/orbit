@@ -19,6 +19,9 @@ mod production;
 mod promote;
 mod rename;
 pub mod replicas;
+mod resolve;
+#[cfg(test)]
+mod resolve_tests;
 pub mod setup;
 pub use orbit_gateway_projects::api::projects::setup_steps;
 pub use orbit_gateway_projects::api::projects::teardown_steps;
@@ -56,6 +59,11 @@ use super::projects::rules::{self, Errors, ProjectType};
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("instance:list", "/instances", list);
     route.post("instance:create", "/instances", create);
+    // The literal path comes before the numeric Instance routes, so `resolve` is never an Instance ID.
+    route.defined(
+        &orbit_gateway_operations::instance_resolve::OPERATION,
+        resolve::resolve,
+    );
     route.get("instance:show", "/instances/{instance}", show);
     route.delete("instance:destroy", "/instances/{instance}", destroy);
     route.post("instance:deploy", "/instances/{instance}/deploy", deploy);

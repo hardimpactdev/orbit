@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% command: instance:resolve
+  %% kind: instance.resolve
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Resolve a domain to its Instance<br/>GET /api/v1/instances/resolve?domain=HOST
+  %%> Request:
+  %%> - `GET /api/v1/instances/resolve` with the required query parameter `domain`, the exact host name a browser shows (for example `ludix.test`)
+  %%> - MCP: `tools/call instance-resolve` with the required argument `domain`; the tool is read-only
+  %%> - the literal path `resolve` is this operation; `GET /api/v1/instances/{instance}` keeps numeric Instance IDs for `instance:show`
+  Note over G: Authenticate request and check domain<br/>WireGuard peer · origin · domain
+  %%> Guards:
+  %%> - requires WireGuard peer identity, an allowed browser origin and node access, the same as every Instance read (`403`); these refusals do not depend on `domain`
+  %%> - `domain` must be present once and be a host name of at least two labels (letters, digits and `-`), with no scheme, port, path or wildcard, at most 253 characters, the rule `route:create` uses (`422 validation.failed`)
+  %%> - the Gateway trims and lowercases `domain`, as `route:create` does, and matches only that exact name
+  alt valid domain
+    G->>D: Read the Route and its Instance<br/>routes · instances
+    %%> What it does:
+    %%> - reads the one Route whose `domain` equals the name; Route domains are unique, so there is at most one
+    %%> - the Route must be `active`, name an `instance_id`, and sit on the node that Instance lives on; a `pending`, `failed` or `removing` Route, or a custom proxy Route, does not serve an Instance
+    %%> - the Instance must be `active`; `creating`, `failed` and `destroying` Instances serve nothing
+    %%> - the Instance's Project must serve web pages; an Instance of a package Project serves no host name
+    %%> - only the Route decides: the name the Instance's Route binds resolves even when it differs from the Instance's `domain` field, for example after `route:update` renamed the Route
+    %%> - checks the caller's access to that Instance now, with the rule `instance:show` uses (grants to its node and to its worker node when it has one, or Gateway authority)
+    %%> Not included:
+    %%> - no suffix, wildcard, parent-domain or Instance-name guess; `instances.domain` alone never matches
+    %%> - no wake, node contact, Operation, JetStream order or RPC, and no cache: each read uses the records as they are now
+    D-->>G: Route and Instance rows
+    alt one active Instance the caller may read
+      G-->>C: 200 Instance ID<br/>data.instance_id
+      %%> Result:
+      %%> - `{"data":{"instance_id":263}}` and nothing else: no node, Project, Route or other Instance field
+      %%> - an `asleep` Instance answers `200` with its ID and stays asleep
+      %%> - the answer gives no lasting authority; each later call is checked again
+      %%> Activity:
+      %%> - Activity records `instance:resolve` with the method and the literal path `/api/v1/instances/resolve`, sampled once per 60 seconds per command, caller and path; it never keeps `domain`
+    else no match, unsafe match or no access
+      G--xC: 404 not_found<br/>same reply for every case
+      %%> Errors:
+      %%> - `404 not_found` when no Route has the name, the Route or Instance is not active, the Route's node differs from the Instance's, or the caller has no access to the Instance
+      %%> - the reply is the same in each case, so it never shows that another tenant's Instance serves the name
+      %%> Activity:
+      %%> - every refusal is recorded with its error code and the literal path; never `domain`
+    end
+  else refused or failed
+    G--xC: Error reply<br/>403 · 422 · 500
+    %%> Errors:
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`): unknown WireGuard peer, forbidden browser origin, or a caller with no node access at all
+    %%> - `422 validation.failed`: `domain` is missing, repeated or not a host name
+    %%> - `500 internal`: internal database error
+    %%> Activity:
+    %%> - every refusal is recorded with its error code and the literal path; never `domain`
+  end

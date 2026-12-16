@@ -71,10 +71,9 @@ Of the 104 rows, 74 give 78 call records and 30 make no call. Ten of those 30 tr
 
 - **Allowlist arms (18)** are permissions, not calls. Each one is a call that conn-orbit may send.
 - **Uses (60)** are the calls that code makes: 59 in shipped code, and 1 that only tests run (`GET /api/v1/conn/panels`, which the allowlist also refuses).
-- **Supported uses (48)** reach 30 distinct served operationIds. Conn reaches 26 of them. Orbit's own clients reach 4: the macOS app's `node-whoami` and `node-self-enroll`, and the agent's `gateway-status` and `node-show`. The agent's two go to a nested fleet's inner Gateway (`local`).
+- **Supported uses (49)** reach 31 distinct served operationIds. Conn reaches 27 of them, the Desktop toolbar's `GET /api/v1/instances/resolve?domain=` (`instance-resolve`) among them. Orbit's own clients reach 4: the macOS app's `node-whoami` and `node-self-enroll`, and the agent's `gateway-status` and `node-show`. The agent's two go to a nested fleet's inner Gateway (`local`).
 - **Retirement candidates (8)**, all under `/api/v1/conn`: POST `managed/{realtime,authority,introspect,ack,attention}`, POST `environments/{env}/pairings`, GET `environments/{env}/pairings/{id}` and POST `environments/{env}/threads`. Seven are release 2214 GAP ids. `managed/attention` has no id.
 - **Deferred (2):** the iPhone's PUT `me/push-device` and DELETE `me/push-device/{device_id}`. The DELETE runs only from PushRegistration's sign-out path. No root disconnect UI calls it.
-- **Repair (1):** the Desktop toolbar's `GET /api/v1/instances/resolve?domain=`, for Phase 2.
 - **Test-only (1):** `GET /api/v1/conn/panels`.
 - **Classified non-calls:** the native attention sender is inactive (it returns `None`), and `list_panels` is test-only.
 
