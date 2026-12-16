@@ -3708,3 +3708,848 @@ async fn commander_and_station_receipt_validation_enforce_exact_signed_cef_prese
     assert_eq!(err.code(), error_code::BAD_RECEIPT);
     assert_eq!(agent.stored_object_count(), 0);
 }
+
+#[laravel::test(app = crate::testing::testing)]
+async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_signature_and_boundaries(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("tech-lookup-store");
+
+    // Sign and durably retain Darwin Technician for SAMPLE_COMMIT.
+    let req = sample_technician_request("auto:darwin-technician:lookup-valid");
+    let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &store)
+        .await
+        .expect("retained technician signing succeeds");
+    assert_eq!(agent.runs().len(), 1);
+
+    // Take `mini` offline to prove lookup is strictly local, read-only, and never re-signs.
+    s.presence.forget(SIGNING_HOST);
+
+    let found = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .expect("lookup succeeds")
+        .expect("confirmed retained Darwin Technician found");
+    assert_eq!(found.operation_id(), retained.signed.operation.id);
+    assert_eq!(found.policy().id, "darwin-technician");
+    assert_eq!(found.repository(), APPROVED_REPOSITORY);
+    assert_eq!(found.source_commit(), SAMPLE_COMMIT);
+
+    // Signed archive digest & size bind the verified tar.gz bytes, distinct from the extracted
+    // signed orbit-agent Mach-O binary digest & size.
+    assert_eq!(found.archive(), SIGNED_TAR_GZ);
+    assert_eq!(found.archive_bytes(), SIGNED_TAR_GZ.len() as u64);
+    assert_eq!(found.archive_sha256(), &sha256_hex(SIGNED_TAR_GZ));
+    assert_eq!(found.binary_bytes(), SIGNED_AGENT_BIN.len() as u64);
+    assert_eq!(found.binary_sha256(), &sha256_hex(SIGNED_AGENT_BIN));
+    assert_ne!(found.archive_sha256(), found.binary_sha256());
+
+    // Static policy binds team, identifier, binary name, certificate class, OIDs, and DR.
+    let policy = found.policy();
+    assert_eq!(policy.binary, ApprovedBinary::DarwinTechnician);
+    assert_eq!(policy.binary_name(), "orbit-agent");
+    assert_eq!(policy.identifier(), "dev.hardimpact.orbit-agent");
+    assert_eq!(policy.team_id, TRUSTED_TEAM_ID);
+    assert_eq!(policy.certificate_class, APPROVED_CERTIFICATE_CLASS);
+    assert_eq!(policy.developer_id_ca_oid, APPROVED_DEVELOPER_ID_CA_OID);
+    assert_eq!(
+        policy.developer_id_application_oid,
+        APPROVED_DEVELOPER_ID_APPLICATION_OID
+    );
+    assert_eq!(
+        policy.designated_requirement(),
+        BinaryTarget::DarwinTechnician
+            .policy()
+            .designated_requirement()
+    );
+
+    // Debug output must expose neither private storage paths nor raw archive bytes.
+    let debug_str = format!("{found:?}");
+    assert!(
+        !debug_str.contains(&store.display().to_string()),
+        "Debug output must not expose private storage root path: {debug_str}"
+    );
+    assert!(
+        !debug_str.contains("signed-orbit-agent-darwin-arm64"),
+        "Debug output must not dump raw archive bytes: {debug_str}"
+    );
+    assert_eq!(found.into_archive(), SIGNED_TAR_GZ);
+    assert_eq!(agent.runs().len(), 1, "lookup must never dispatch to mini");
+
+    // Unauthorized caller (non-control-plane peer) is refused with 403.
+    let non_hub = Caller {
+        node: SIGNING_HOST.into(),
+        idempotency_scope: "10.44.0.20 2026-01-01".into(),
+    };
+    let err = lookup_retained_darwin_technician(&s, &non_hub, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::CALLER_FORBIDDEN);
+    assert_eq!(err.http_status(), StatusCode::FORBIDDEN);
+
+    // Malformed source SHAs and unsafe storage_root paths fail validation.
+    for bad_commit in ["", "0123456789abcdef", &"A".repeat(40), &"z".repeat(40)] {
+        let err = lookup_retained_darwin_technician(&s, &caller, bad_commit, &store)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), error_code::VALIDATION_FAILED);
+    }
+    let err =
+        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, Path::new("relative/store"))
+            .await
+            .unwrap_err();
+    assert_eq!(err.code(), error_code::VALIDATION_FAILED);
+    let err =
+        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, Path::new("/tmp/../store"))
+            .await
+            .unwrap_err();
+    assert_eq!(err.code(), error_code::VALIDATION_FAILED);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_missing_success(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let nonexistent_store = temp.path().join("never-created-store");
+
+    // 1. Empty DB -> Ok(None) and never creates storage_root.
+    let none = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &nonexistent_store)
+        .await
+        .expect("empty lookup succeeds");
+    assert!(none.is_none());
+    assert!(
+        !nonexistent_store.exists(),
+        "read-only lookup must not create storage_root"
+    );
+
+    // 2. Different products (AgentStation + Chromium) retained on SAMPLE_COMMIT -> Ok(None).
+    let store = temp.path().join("mixed-product-store");
+    sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_station_artifact_request("station-same-commit"),
+        UNSIGNED_ZIP,
+        &store,
+    )
+    .await
+    .expect("station retained signing");
+    sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(SAMPLE_COMMIT, "chromium-same-commit"),
+        UNSIGNED_CEF_TAR_BZ2,
+        &store,
+    )
+    .await
+    .expect("chromium retained signing");
+    assert!(
+        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect("lookup with other products succeeds")
+            .is_none(),
+        "AgentStation and Chromium retained outputs must not satisfy Darwin Technician lookup"
+    );
+
+    // 3. Retained Darwin Technician on OTHER_COMMIT does not match SAMPLE_COMMIT.
+    let other_commit_req = SignArtifactRequest::new(
+        ApprovedBinaryRelease::new(
+            BinaryTarget::DarwinTechnician,
+            APPROVED_REPOSITORY,
+            OTHER_COMMIT,
+            sha256_hex(UNSIGNED_TAR_GZ),
+        )
+        .expect("other commit"),
+        "tech-other-commit",
+    )
+    .expect("req");
+    let other_retained =
+        sign_artifact_retained_bytes(&s, &caller, other_commit_req, UNSIGNED_TAR_GZ, &store)
+            .await
+            .expect("other commit signing");
+    assert!(
+        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect("lookup different commit")
+            .is_none()
+    );
+    let found_other = lookup_retained_darwin_technician(&s, &caller, OTHER_COMMIT, &store)
+        .await
+        .expect("lookup matching other commit")
+        .expect("other commit found");
+    assert_eq!(
+        found_other.operation_id(),
+        other_retained.signed.operation.id
+    );
+    assert_eq!(found_other.source_commit(), OTHER_COMMIT);
+
+    // 4. Non-succeeded Darwin Technician records (queued, running, cancelled, failed) -> Ok(None).
+    let insert_unconfirmed = |status: &'static str, error_code: Option<&'static str>| {
+        let params = json!({
+            "policy": "darwin-technician",
+            "binary": "darwin_technician",
+            "binary_name": "orbit-agent",
+            "identifier": "dev.hardimpact.orbit-agent",
+            "team_id": TRUSTED_TEAM_ID,
+            "repository": APPROVED_REPOSITORY,
+            "source_commit": SAMPLE_COMMIT,
+            "retained": true,
+            "input": {
+                "object": "sign-in-unconfirmed1",
+                "sha256": sha256_hex(UNSIGNED_TAR_GZ),
+                "bytes": UNSIGNED_TAR_GZ.len(),
+            },
+            "output_object": "sign-out-unconfirmed1",
+        });
+        async move {
+            let id = Uuid::new_v4();
+            db::sql(
+                "INSERT INTO operations (id, node, kind, params, status, error_code, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .expect("prepare insert")
+            .bind(id.to_string())
+            .bind(SIGNING_HOST)
+            .bind(action::MACOS_APP_SIGN)
+            .bind(params.to_string())
+            .bind(status)
+            .bind(error_code)
+            .bind(db::ts(Utc::now()))
+            .statement()
+            .await
+            .expect("insert unconfirmed op");
+            id
+        }
+    };
+    insert_unconfirmed("queued", None).await;
+    insert_unconfirmed("running", None).await;
+    insert_unconfirmed("cancelled", Some(orbit_proto::rpc::CANCELLED)).await;
+    insert_unconfirmed("failed", Some(error_code::SIGN_FAILED)).await;
+    insert_unconfirmed("failed", Some(error_code::SESSION_UNAVAILABLE)).await;
+    assert!(
+        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect("unconfirmed ops return None")
+            .is_none()
+    );
+
+    // 5. Ephemeral-only succeeded Darwin Technician (never retained) fails closed with 410.
+    let commit_ephemeral = "1111111111111111111111111111111111111111";
+    let eph_req = SignArtifactRequest::new(
+        ApprovedBinaryRelease::new(
+            BinaryTarget::DarwinTechnician,
+            APPROVED_REPOSITORY,
+            commit_ephemeral,
+            sha256_hex(UNSIGNED_TAR_GZ),
+        )
+        .expect("ephemeral release"),
+        "tech-ephemeral-only",
+    )
+    .expect("req");
+    let eph_signed = sign_artifact_bytes(&s, &caller, eph_req, UNSIGNED_TAR_GZ)
+        .await
+        .expect("ephemeral signing");
+    let err = lookup_retained_darwin_technician(&s, &caller, commit_ephemeral, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::ARTIFACT_NOT_RETAINED);
+    assert_eq!(err.http_status(), StatusCode::GONE);
+    let SignError::BinaryArtifactNotRetained { operation, .. } = err else {
+        panic!("expected BinaryArtifactNotRetained");
+    };
+    assert_eq!(operation.id, eph_signed.operation.id);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recovery(
+    app: Application,
+) {
+    let attempt = Arc::new(Mutex::new(0u32));
+    let attempt_for_cb = Arc::clone(&attempt);
+    let agent = make_unified_agent(move |agent, node, order| {
+        let SignOrder::Binary(bin) = order else {
+            panic!("expected BinarySignOrder");
+        };
+        let mut count = attempt_for_cb.lock().expect("attempt lock");
+        *count += 1;
+        match *count {
+            1 => Err(ActionError::coded(
+                error_code::SESSION_UNAVAILABLE,
+                "primary_user GUI session logged out",
+            )),
+            2 => Err(ActionError::coded(
+                error_code::IDENTITY_UNAVAILABLE,
+                "login keychain locked",
+            )),
+            _ => {
+                let out_bucket = object::out_bucket("orbit", node);
+                agent.put_object(
+                    &out_bucket,
+                    bin.output_object.as_str(),
+                    SIGNED_TAR_GZ.to_vec(),
+                );
+                Ok(serde_json::to_value(BinarySignReceipt {
+                    binary: bin.binary,
+                    binary_name: bin.binary.binary_name().into(),
+                    identifier: bin.expected_identifier.clone(),
+                    team_id: TRUSTED_TEAM_ID.into(),
+                    source_commit: bin.source_commit.clone(),
+                    binary_sha256: sha256_hex(SIGNED_AGENT_BIN),
+                    binary_bytes: SIGNED_AGENT_BIN.len() as u64,
+                    sha256: sha256_hex(SIGNED_TAR_GZ),
+                    bytes: SIGNED_TAR_GZ.len() as u64,
+                    output: OutputObjectRef {
+                        bucket: out_bucket,
+                        object: bin.output_object.clone(),
+                    },
+                })
+                .expect("serialize receipt"))
+            }
+        }
+    });
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("recovery-lookup-store");
+
+    // 1. Environmental recovery across bounded slots: slot 0 -> session_unavailable,
+    //    slot :r1 -> identity_unavailable, slot :r2 -> succeeded & retained.
+    let key0 = format!("auto:darwin-technician:{SAMPLE_COMMIT}");
+    let key1 = format!("{key0}:r1");
+    let key2 = format!("{key0}:r2");
+
+    let err0 = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_technician_request(&key0),
+        UNSIGNED_TAR_GZ,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err0.code(), error_code::SESSION_UNAVAILABLE);
+
+    let err1 = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_technician_request(&key1),
+        UNSIGNED_TAR_GZ,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err1.code(), error_code::IDENTITY_UNAVAILABLE);
+
+    // Before slot :r2 succeeds, lookup returns Ok(None).
+    assert!(
+        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect("lookup before recovery succeeds")
+            .is_none()
+    );
+
+    let recovered_slot = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_technician_request(&key2),
+        UNSIGNED_TAR_GZ,
+        &store,
+    )
+    .await
+    .expect("slot :r2 succeeds and retains");
+    assert_eq!(recovered_slot.outcome, RetainedOutcome::Signed);
+
+    // Take `mini` offline and verify lookup finds the confirmed :r2 retained output.
+    s.presence.forget(SIGNING_HOST);
+    let found = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .expect("lookup after environmental recovery succeeds")
+        .expect("confirmed :r2 retained artifact found");
+    assert_eq!(found.operation_id(), recovered_slot.signed.operation.id);
+    assert_eq!(found.archive(), SIGNED_TAR_GZ);
+    assert_eq!(found.archive_sha256(), &sha256_hex(SIGNED_TAR_GZ));
+    assert_eq!(found.binary_sha256(), &sha256_hex(SIGNED_AGENT_BIN));
+
+    // 2. Crash-interrupted retained recovery: while unreconciled (`status = 'failed'`,
+    //    `retained_pending = true`), read-only lookup MUST treat it as unconfirmed (Ok(None))
+    //    and MUST NOT mutate SQLite; once `sign_artifact_retained_bytes` reconciles it to
+    //    `Status::Succeeded`, lookup returns the verified artifact.
+    let op_id = recovered_slot.signed.operation.id;
+    let mut pending_result = recovered_slot
+        .signed
+        .operation
+        .result
+        .clone()
+        .expect("settled result");
+    let map = pending_result.as_object_mut().expect("result object");
+    map.remove("retained");
+    map.insert("retained_pending".into(), Value::Bool(true));
+    db::sql(
+        "UPDATE operations
+         SET status = 'failed',
+             result = ?1,
+             error_code = ?2,
+             error = ?3
+         WHERE id = ?4",
+    )
+    .expect("prepare interrupted state")
+    .bind(pending_result.to_string())
+    .bind(operations::interrupt::CODE)
+    .bind(operations::interrupt::ERROR)
+    .bind(op_id.to_string())
+    .update()
+    .await
+    .expect("apply interrupted state");
+
+    assert!(
+        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect("unreconciled retained_pending returns None")
+            .is_none(),
+        "unreconciled retained_pending operation must not be treated as confirmed"
+    );
+    assert_eq!(
+        db::get_operation(op_id).await.unwrap().unwrap().status,
+        Status::Failed,
+        "read-only lookup must not mutate SQLite"
+    );
+
+    let reconciled = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_technician_request(&key2),
+        UNSIGNED_TAR_GZ,
+        &store,
+    )
+    .await
+    .expect("same-input retained replay reconciles interrupted op");
+    assert_eq!(reconciled.outcome, RetainedOutcome::Replayed);
+    assert_eq!(reconciled.signed.operation.status, Status::Succeeded);
+
+    let after_reconcile = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .expect("lookup after crash reconciliation succeeds")
+        .expect("reconciled artifact found");
+    assert_eq!(after_reconcile.operation_id(), op_id);
+    assert_eq!(after_reconcile.archive(), SIGNED_TAR_GZ);
+    assert_eq!(
+        after_reconcile.binary_sha256(),
+        &sha256_hex(SIGNED_AGENT_BIN)
+    );
+    assert_eq!(agent.runs().len(), 3, "no extra signing dispatched to mini");
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and_bad_records(
+    app: Application,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("corrupt-lookup-store");
+
+    let req = sample_technician_request("auto:darwin-technician:corrupt-check");
+    let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &store)
+        .await
+        .expect("initial retained signing");
+    let op_id = retained.signed.operation.id;
+    let orig_artifact = std::fs::read(&retained.retained.artifact).expect("read artifact");
+    let orig_checksum = std::fs::read(&retained.retained.checksum).expect("read checksum");
+    let orig_binding = std::fs::read(&retained.retained.binding).expect("read binding");
+    let orig_op = db::get_operation(op_id).await.unwrap().unwrap();
+    let orig_result = orig_op.result.clone().expect("result");
+
+    let restore_disk = || {
+        let _ = std::fs::remove_dir_all(&retained.retained.directory);
+        std::fs::create_dir_all(&retained.retained.directory).expect("mkdir");
+        std::fs::set_permissions(
+            &retained.retained.directory,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("chmod dir");
+        for (path, data) in [
+            (&retained.retained.artifact, &orig_artifact),
+            (&retained.retained.checksum, &orig_checksum),
+            (&retained.retained.binding, &orig_binding),
+        ] {
+            std::fs::write(path, data).expect("write");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod file");
+        }
+    };
+
+    // 1. Single-byte corruption in signed.tar.gz (same byte length) -> OUTPUT_MISMATCH.
+    let mut flipped = orig_artifact.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    std::fs::write(&retained.retained.artifact, &flipped).expect("corrupt artifact byte");
+    std::fs::set_permissions(
+        &retained.retained.artifact,
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .expect("chmod 0600");
+    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore_disk();
+
+    // 2. Corrupted .sha256 sidecar -> OUTPUT_MISMATCH.
+    std::fs::write(
+        &retained.retained.checksum,
+        format!("{}  signed.tar.gz\n", "0".repeat(64)),
+    )
+    .expect("corrupt checksum");
+    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore_disk();
+
+    // 3. Tampered binding.json (altered binary_sha256) -> OUTPUT_MISMATCH.
+    let mut bad_binding: Value = serde_json::from_slice(&orig_binding).expect("parse binding");
+    bad_binding["receipt"]["binary_sha256"] = json!("a".repeat(64));
+    std::fs::write(
+        &retained.retained.binding,
+        serde_json::to_vec_pretty(&bad_binding).expect("encode binding"),
+    )
+    .expect("write bad binding");
+    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore_disk();
+
+    // 4. Loose permissions (0644) and symlinked artifact -> OUTPUT_MISMATCH.
+    std::fs::set_permissions(
+        &retained.retained.artifact,
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .expect("chmod 0644");
+    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore_disk();
+
+    let external_file = temp.path().join("external.tar.gz");
+    std::fs::write(&external_file, &orig_artifact).expect("write external");
+    std::fs::remove_file(&retained.retained.artifact).expect("rm artifact");
+    std::os::unix::fs::symlink(&external_file, &retained.retained.artifact).expect("symlink");
+    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore_disk();
+
+    // 5. Missing retained directory -> OUTPUT_UNAVAILABLE without leaking storage_root path.
+    std::fs::remove_dir_all(&retained.retained.directory).expect("remove op dir");
+    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_UNAVAILABLE);
+    assert!(
+        !err.to_string().contains(&store.display().to_string()),
+        "error message must not leak storage_root path: {err}"
+    );
+    restore_disk();
+
+    // 6. Corrupted SQLite operation/receipt records: wrong product, mismatched commit, wrong team,
+    //    wrong identifier, archive digest == binary digest, and signed == unsigned input digest.
+    let bad_results: Vec<(&str, Value)> = vec![
+        ("wrong result policy", {
+            let mut v = orig_result.clone();
+            v["policy"] = json!("agent-station");
+            v
+        }),
+        ("mismatched result source_commit", {
+            let mut v = orig_result.clone();
+            v["source_commit"] = json!(OTHER_COMMIT);
+            v
+        }),
+        ("wrong receipt team_id", {
+            let mut v = orig_result.clone();
+            v["receipt"]["team_id"] = json!("EVILTEAM00");
+            v
+        }),
+        ("wrong receipt identifier", {
+            let mut v = orig_result.clone();
+            v["receipt"]["identifier"] = json!("com.evil.agent");
+            v
+        }),
+        ("binary_sha256 equals archive sha256", {
+            let mut v = orig_result.clone();
+            v["receipt"]["binary_sha256"] = v["receipt"]["sha256"].clone();
+            v
+        }),
+        ("signed archive sha256 equals unsigned input sha256", {
+            let mut v = orig_result.clone();
+            v["receipt"]["sha256"] = json!(sha256_hex(UNSIGNED_TAR_GZ));
+            v
+        }),
+    ];
+    for (label, mutated) in bad_results {
+        db::sql("UPDATE operations SET result = ?1 WHERE id = ?2")
+            .expect("prepare update")
+            .bind(mutated.to_string())
+            .bind(op_id.to_string())
+            .update()
+            .await
+            .expect("update result");
+        let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect_err(label);
+        assert_eq!(err.code(), error_code::BAD_RECEIPT, "case: {label}");
+    }
+    db::sql("UPDATE operations SET result = ?1 WHERE id = ?2")
+        .expect("restore result")
+        .bind(orig_result.to_string())
+        .bind(op_id.to_string())
+        .update()
+        .await
+        .expect("restore result");
+
+    // 7. Corrupted idempotency fingerprint -> BAD_RECEIPT.
+    let orig_rec = idb::find_by_operation(op_id)
+        .await
+        .expect("find idempotency")
+        .pop()
+        .expect("record exists");
+    db::sql("UPDATE operation_idempotency_keys SET fingerprint = ?1 WHERE operation_id = ?2")
+        .expect("tamper fingerprint")
+        .bind("f".repeat(64))
+        .bind(op_id.to_string())
+        .update()
+        .await
+        .expect("update fingerprint");
+    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::BAD_RECEIPT);
+
+    // Restoring original fingerprint restores valid lookup.
+    db::sql("UPDATE operation_idempotency_keys SET fingerprint = ?1 WHERE operation_id = ?2")
+        .expect("restore fingerprint")
+        .bind(&orig_rec.fingerprint)
+        .bind(op_id.to_string())
+        .update()
+        .await
+        .expect("restore fingerprint");
+    assert!(
+        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect("restored lookup succeeds")
+            .is_some()
+    );
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_source_commit(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("conflict-lookup-store");
+
+    // Baseline confirmed retained Darwin Technician for SAMPLE_COMMIT.
+    let retained_1 = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_technician_request("auto:darwin-technician:conflict-1"),
+        UNSIGNED_TAR_GZ,
+        &store,
+    )
+    .await
+    .expect("first retained signing");
+    assert!(
+        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect("baseline lookup")
+            .is_some()
+    );
+
+    // 1. In-progress (`running` or `queued`) sibling for the same commit -> retryable InProgress.
+    for status in ["running", "queued"] {
+        let active_id = Uuid::new_v4();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .expect("insert active sibling")
+        .bind(active_id.to_string())
+        .bind(SIGNING_HOST)
+        .bind(action::MACOS_APP_SIGN)
+        .bind(retained_1.signed.operation.input.to_string())
+        .bind(status)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .expect("insert active");
+        let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "operation.in_progress", "status={status}");
+        assert!(
+            matches!(
+                err,
+                SignError::InProgress {
+                    operation_id: Some(id),
+                    ..
+                } if id == active_id
+            ),
+            "expected SignError::InProgress({active_id}) for {status}, got {err:?}"
+        );
+        db::sql("DELETE FROM operations WHERE id = ?1")
+            .expect("cleanup active")
+            .bind(active_id.to_string())
+            .update()
+            .await
+            .expect("delete active");
+    }
+
+    // 2. Non-authoritative failed/cancelled siblings (no retained/receipt metadata) are ignored
+    //    when a fully verified unique `Status::Succeeded` retained operation exists.
+    let mut diff_params = retained_1.signed.operation.input.clone();
+    diff_params["input"]["sha256"] = json!("b".repeat(64));
+    for (status, err_code, params) in [
+        (
+            "failed",
+            error_code::SIGN_FAILED,
+            retained_1.signed.operation.input.clone(),
+        ),
+        (
+            "cancelled",
+            orbit_proto::rpc::CANCELLED,
+            retained_1.signed.operation.input.clone(),
+        ),
+        ("failed", error_code::SESSION_UNAVAILABLE, diff_params),
+    ] {
+        let non_auth_id = Uuid::new_v4();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'prior failed attempt', ?7)",
+        )
+        .expect("insert non-authoritative sibling")
+        .bind(non_auth_id.to_string())
+        .bind(SIGNING_HOST)
+        .bind(action::MACOS_APP_SIGN)
+        .bind(params.to_string())
+        .bind(status)
+        .bind(err_code)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .expect("insert non-authoritative");
+        let found = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect("non-authoritative failed sibling must be ignored")
+            .expect("unique verified succeeded record returned");
+        assert_eq!(found.operation_id(), retained_1.signed.operation.id);
+        db::sql("DELETE FROM operations WHERE id = ?1")
+            .expect("cleanup non-authoritative")
+            .bind(non_auth_id.to_string())
+            .update()
+            .await
+            .expect("delete non-authoritative");
+    }
+
+    // 3. Ambiguous failed sibling carrying recoverable `retained_pending` or receipt metadata
+    //    fails closed with IdempotencyConflict.
+    let mut pending_result = retained_1
+        .signed
+        .operation
+        .result
+        .clone()
+        .expect("retained result");
+    let obj = pending_result.as_object_mut().expect("result object");
+    obj.remove("retained");
+    obj.insert("retained_pending".into(), json!(true));
+    let ambiguous_id = Uuid::new_v4();
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, result, error_code, error, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, ?7, ?8)",
+    )
+    .expect("insert ambiguous recoverable sibling")
+    .bind(ambiguous_id.to_string())
+    .bind(SIGNING_HOST)
+    .bind(action::MACOS_APP_SIGN)
+    .bind(retained_1.signed.operation.input.to_string())
+    .bind(pending_result.to_string())
+    .bind(operations::interrupt::CODE)
+    .bind(operations::interrupt::ERROR)
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .expect("insert ambiguous");
+    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "operation.idempotency_conflict");
+    db::sql("DELETE FROM operations WHERE id = ?1")
+        .expect("cleanup ambiguous")
+        .bind(ambiguous_id.to_string())
+        .update()
+        .await
+        .expect("delete ambiguous");
+
+    // 4. Two `Status::Succeeded` retained Darwin Technician operations for the same commit ->
+    //    IdempotencyConflict.
+    let other_unsigned = b"\x1f\x8b\x08\x00second-unsigned-orbit-agent-darwin-arm64-tar-gz";
+    let req_2 = SignArtifactRequest::new(
+        ApprovedBinaryRelease::new(
+            BinaryTarget::DarwinTechnician,
+            APPROVED_REPOSITORY,
+            SAMPLE_COMMIT,
+            sha256_hex(other_unsigned),
+        )
+        .expect("second release"),
+        "auto:darwin-technician:conflict-2",
+    )
+    .expect("second req");
+    sign_artifact_retained_bytes(&s, &caller, req_2, other_unsigned, &store)
+        .await
+        .expect("second retained signing succeeds under separate key");
+
+    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "operation.idempotency_conflict");
+    assert_eq!(err.http_status(), StatusCode::CONFLICT);
+}

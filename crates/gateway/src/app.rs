@@ -367,6 +367,13 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         resolve_bootstrap_agent: Some(|state| {
             Box::pin(crate::gateway_release::agent_assets::ensure_bootstrap_agent(state))
         }),
+        verify_darwin_agent_pin: Some(|state, desired_version, release| {
+            Box::pin(crate::gateway_release::agent_assets::verify_darwin_pin(
+                state,
+                desired_version,
+                release,
+            ))
+        }),
         refresh_cluster_routes: Some(|state, members| {
             Box::pin(operations::clusters::refresh_routes(state, members))
         }),

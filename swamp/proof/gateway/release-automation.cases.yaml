@@ -63,3 +63,12 @@ cases:
             request: none
             json:
               - {path: data, len: 0}
+      - api:
+          method: GET
+          path: activities
+          query: {command: "gateway:auto-release:macos-fixed-path"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 0}

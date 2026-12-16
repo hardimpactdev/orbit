@@ -9,9 +9,22 @@ use sha2::Sha256;
 use crate::db::tools::Release;
 
 pub const DOWNLOAD_ROUTE: &str = "/gateway/agent-assets/{commit}/download";
+/// Error code returned when a verified retained signed Darwin agent asset is not ready
+/// (missing, not retained, or failed integrity verification).
+pub const DARWIN_ASSET_NOT_READY: &str = "gateway.agent_asset_not_ready";
 const PATH: &str = "/api/v1/gateway/agent-assets/";
 // Agent installations run last in tool.converge, which allows up to 30 minutes.
 const TTL_SECS: i64 = 35 * 60;
+
+/// Confirmed signed Darwin Technician pin metadata bound to a retained Hub signing artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDarwinPin {
+    pub commit: String,
+    pub release: Release,
+    pub archive_bytes: u64,
+    pub binary_sha256: String,
+    pub binary_bytes: u64,
+}
 
 /// A build target for a published Orbit binary.
 ///
@@ -120,25 +133,46 @@ impl AssetOrigin {
     /// Whether `url` is one of this origin's agent-asset downloads as a Tool pin stores it: no
     /// login or fragment, and at most one query parameter, a known `platform`.
     pub fn owns_pin(&self, url: &str) -> bool {
-        let Ok(url) = Url::parse(url) else {
-            return false;
-        };
-        url.fragment().is_none()
-            && url.query().is_none_or(|query| {
-                query
-                    .strip_prefix("platform=")
-                    .and_then(Platform::parse)
-                    .is_some()
-            })
-            && self.asset(&url).is_some()
+        self.pin_target(url).is_some()
     }
 
-    pub fn sign(&self, pin: &Release) -> anyhow::Result<Release> {
+    /// Returns `(commit, platform)` when `url` is one of this origin's stored agent-asset pins:
+    /// no login or fragment, and at most one query parameter, a known `platform`.
+    pub fn pin_target(&self, url: &str) -> Option<(String, Platform)> {
+        let parsed = Url::parse(url).ok()?;
+        let valid_query = parsed.query().is_none_or(|query| {
+            query
+                .strip_prefix("platform=")
+                .and_then(Platform::parse)
+                .is_some()
+        });
+        if parsed.fragment().is_some() || !valid_query {
+            return None;
+        }
+        let (commit, platform) = self.asset(&parsed)?;
+        Some((commit.to_owned(), platform))
+    }
+
+    /// Mints a short-lived signed download URL for `pin`.
+    ///
+    /// Linux grants keep their original wire format; Darwin grants bind `platform` and the target
+    /// `node` into both the query string and HMAC signature.
+    pub fn sign(&self, pin: &Release, node: &str) -> anyhow::Result<Release> {
         let mut release = pin.clone();
         let url = Url::parse(&pin.url)?;
         let (commit, platform) = self
             .asset(&url)
             .ok_or_else(|| anyhow::anyhow!("invalid agent asset URL"))?;
+        let bound_node = match platform {
+            Platform::LinuxX86_64 => None,
+            Platform::DarwinArm64 => {
+                anyhow::ensure!(
+                    crate::api::valid_node_name(node),
+                    "invalid target node for darwin agent asset grant"
+                );
+                Some(node)
+            }
+        };
         let config = laravel::config();
         let key = config
             .app
@@ -149,14 +183,21 @@ impl AssetOrigin {
             key,
             commit,
             platform,
+            bound_node,
             &pin.sha256,
             chrono::Utc::now().timestamp(),
         )?;
         let mut url = self.url(commit, platform);
-        url.query_pairs_mut()
-            .append_pair("expires", &grant.expires.to_string())
-            .append_pair("sha256", &grant.sha256)
-            .append_pair("signature", &grant.signature);
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(bound_node) = &grant.node {
+                pairs.append_pair("node", bound_node);
+            }
+            pairs
+                .append_pair("expires", &grant.expires.to_string())
+                .append_pair("sha256", &grant.sha256)
+                .append_pair("signature", &grant.signature);
+        }
         release.url = url.into();
         Ok(release)
     }
@@ -170,18 +211,25 @@ fn download_commit(url: &Url) -> Option<&str> {
 
 /// Whether `url` is an agent-asset download pin of the Gateway's own configured origin.
 pub fn is_own_pin_url(url: &str) -> bool {
-    AssetOrigin::configured().is_some_and(|origin| origin.owns_pin(url))
+    own_pin_target(url).is_some()
+}
+
+/// Returns `(commit, platform)` when `url` is an agent-asset download pin of the Gateway's own
+/// configured origin.
+pub fn own_pin_target(url: &str) -> Option<(String, Platform)> {
+    AssetOrigin::configured().and_then(|origin| origin.pin_target(url))
 }
 
 /// Keep signed URLs out of durable Tool state and mint a fresh grant at dispatch.
-/// A stored pin keeps its platform, so a renewal signs for the same build.
+/// A stored pin keeps its platform, so a renewal signs for the same build and binds Darwin grants
+/// to `node`.
 /// URLs for external release providers continue through the existing Tool contract.
-pub fn for_order(release: &Release) -> anyhow::Result<Release> {
+pub fn for_order(release: &Release, node: &str) -> anyhow::Result<Release> {
     if let Some(origin) = AssetOrigin::configured()
         && let Ok(url) = Url::parse(&release.url)
         && origin.asset(&url).is_some()
     {
-        return origin.sign(release);
+        return origin.sign(release, node);
     }
     Ok(release.clone())
 }
@@ -191,6 +239,8 @@ pub fn for_order(release: &Release) -> anyhow::Result<Release> {
 pub struct Grant {
     #[serde(default)]
     pub platform: Platform,
+    #[serde(default)]
+    pub node: Option<String>,
     expires: i64,
     pub sha256: String,
     signature: String,
@@ -201,43 +251,76 @@ impl Grant {
         key: &str,
         commit: &str,
         platform: Platform,
+        node: Option<&str>,
         sha256: &str,
         now: i64,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(hex(sha256, 64), "invalid agent asset checksum");
+        if platform == Platform::DarwinArm64 {
+            anyhow::ensure!(
+                node.is_some_and(crate::api::valid_node_name),
+                "darwin agent asset grant requires a valid node name"
+            );
+        } else if let Some(node) = node {
+            anyhow::ensure!(
+                crate::api::valid_node_name(node),
+                "invalid node name in agent asset grant"
+            );
+        }
         let expires = now + TTL_SECS;
         let signature = URL_SAFE_NO_PAD.encode(
-            mac(key, commit, platform, sha256, expires)
+            mac(key, commit, platform, node, sha256, expires)
                 .finalize()
                 .into_bytes(),
         );
         Ok(Self {
             platform,
+            node: node.map(str::to_owned),
             expires,
             sha256: sha256.into(),
             signature,
         })
     }
 
-    pub fn valid(&self, commit: &str) -> bool {
+    pub fn valid_for_caller(&self, commit: &str, caller_node: &str) -> bool {
         let config = laravel::config();
         config
             .app
             .key
             .iter()
             .chain(&config.app.previous_keys)
-            .any(|key| self.verify(key, commit, chrono::Utc::now().timestamp()))
+            .any(|key| self.verify(key, commit, caller_node, chrono::Utc::now().timestamp()))
     }
 
-    fn verify(&self, key: &str, commit: &str, now: i64) -> bool {
-        hex(commit, 40)
+    fn verify(&self, key: &str, commit: &str, caller_node: &str, now: i64) -> bool {
+        let node_ok = match (self.platform, self.node.as_deref()) {
+            (Platform::DarwinArm64, Some(node)) => {
+                crate::api::valid_node_name(node)
+                    && crate::api::constant_time_eq(node.as_bytes(), caller_node.as_bytes())
+            }
+            (Platform::DarwinArm64, None) => false,
+            (Platform::LinuxX86_64, Some(node)) => {
+                crate::api::valid_node_name(node)
+                    && crate::api::constant_time_eq(node.as_bytes(), caller_node.as_bytes())
+            }
+            (Platform::LinuxX86_64, None) => true,
+        };
+        node_ok
+            && hex(commit, 40)
             && hex(&self.sha256, 64)
             && (now..=now + TTL_SECS).contains(&self.expires)
             && self.signature.len() == 43
             && URL_SAFE_NO_PAD.decode(&self.signature).is_ok_and(|tag| {
-                mac(key, commit, self.platform, &self.sha256, self.expires)
-                    .verify_slice(&tag)
-                    .is_ok()
+                mac(
+                    key,
+                    commit,
+                    self.platform,
+                    self.node.as_deref(),
+                    &self.sha256,
+                    self.expires,
+                )
+                .verify_slice(&tag)
+                .is_ok()
             })
     }
 }
@@ -249,12 +332,23 @@ fn hex(value: &str, len: usize) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Linux grants keep their original message; other platforms bind the platform too.
-fn mac(key: &str, commit: &str, platform: Platform, digest: &str, expires: i64) -> Hmac<Sha256> {
+/// Linux grants without a node binding keep their original message; other platforms and
+/// node-bound grants bind platform and node too.
+fn mac(
+    key: &str,
+    commit: &str,
+    platform: Platform,
+    node: Option<&str>,
+    digest: &str,
+    expires: i64,
+) -> Hmac<Sha256> {
     let mut mac = Hmac::new_from_slice(key.as_bytes()).expect("HMAC permits keys of any length");
     mac.update(format!("orbit-agent-download\n{commit}\n{digest}\n{expires}").as_bytes());
     if let Some(platform) = platform.query() {
         mac.update(format!("\n{platform}").as_bytes());
+    }
+    if let Some(node) = node {
+        mac.update(format!("\nnode={node}").as_bytes());
     }
     mac
 }
@@ -272,20 +366,27 @@ mod tests {
     #[test]
     fn download_grants_bind_commit_digest_and_expiration() {
         let commit = commit();
-        let mut grant =
-            Grant::new(KEY, &commit, Platform::LinuxX86_64, &"b".repeat(64), 100).unwrap();
-        assert!(grant.verify(KEY, &commit, 100 + TTL_SECS));
-        assert!(!grant.verify(KEY, &commit, 101 + TTL_SECS));
-        assert!(!grant.verify("wrong key", &commit, 100));
-        assert!(!grant.verify(KEY, &"c".repeat(40), 100));
+        let mut grant = Grant::new(
+            KEY,
+            &commit,
+            Platform::LinuxX86_64,
+            None,
+            &"b".repeat(64),
+            100,
+        )
+        .unwrap();
+        assert!(grant.verify(KEY, &commit, "prod1", 100 + TTL_SECS));
+        assert!(!grant.verify(KEY, &commit, "prod1", 101 + TTL_SECS));
+        assert!(!grant.verify("wrong key", &commit, "prod1", 100));
+        assert!(!grant.verify(KEY, &"c".repeat(40), "prod1", 100));
         grant.sha256 = "d".repeat(64);
-        assert!(!grant.verify(KEY, &commit, 100));
+        assert!(!grant.verify(KEY, &commit, "prod1", 100));
     }
 
     #[test]
     fn linux_grants_keep_their_original_signature() {
         let (commit, digest) = (commit(), "b".repeat(64));
-        let grant = Grant::new(KEY, &commit, Platform::LinuxX86_64, &digest, 100).unwrap();
+        let grant = Grant::new(KEY, &commit, Platform::LinuxX86_64, None, &digest, 100).unwrap();
         let mut legacy = Hmac::<Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
         legacy.update(
             format!(
@@ -301,33 +402,68 @@ mod tests {
     }
 
     #[test]
-    fn download_grants_bind_the_platform() {
+    fn download_grants_bind_the_platform_and_node_for_darwin() {
         let commit = commit();
-        let mut grant =
-            Grant::new(KEY, &commit, Platform::DarwinArm64, &"b".repeat(64), 100).unwrap();
-        assert!(grant.verify(KEY, &commit, 100));
+        assert!(
+            Grant::new(
+                KEY,
+                &commit,
+                Platform::DarwinArm64,
+                None,
+                &"b".repeat(64),
+                100
+            )
+            .is_err()
+        );
+        let mut grant = Grant::new(
+            KEY,
+            &commit,
+            Platform::DarwinArm64,
+            Some("nick"),
+            &"b".repeat(64),
+            100,
+        )
+        .unwrap();
+        assert!(grant.verify(KEY, &commit, "nick", 100));
+        assert!(!grant.verify(KEY, &commit, "mini", 100));
+        grant.node = None;
+        assert!(!grant.verify(KEY, &commit, "nick", 100));
+        grant.node = Some("nick".into());
         grant.platform = Platform::LinuxX86_64;
-        assert!(!grant.verify(KEY, &commit, 100));
-        let mut grant =
-            Grant::new(KEY, &commit, Platform::LinuxX86_64, &"b".repeat(64), 100).unwrap();
+        assert!(!grant.verify(KEY, &commit, "nick", 100));
+        let mut grant = Grant::new(
+            KEY,
+            &commit,
+            Platform::LinuxX86_64,
+            None,
+            &"b".repeat(64),
+            100,
+        )
+        .unwrap();
         grant.platform = Platform::DarwinArm64;
-        assert!(!grant.verify(KEY, &commit, 100));
+        assert!(!grant.verify(KEY, &commit, "nick", 100));
     }
 
     #[test]
-    fn grants_parse_an_optional_platform() {
-        let parse = |platform: Option<&str>| {
+    fn grants_parse_an_optional_platform_and_node() {
+        let parse = |platform: Option<&str>, node: Option<&str>| {
             let mut query =
                 serde_json::json!({"expires": 1, "sha256": "b".repeat(64), "signature": "x"});
             if let Some(platform) = platform {
                 query["platform"] = platform.into();
             }
+            if let Some(node) = node {
+                query["node"] = node.into();
+            }
             serde_json::from_value::<Grant>(query)
         };
-        assert_eq!(parse(None).unwrap().platform, Platform::LinuxX86_64);
-        let darwin = parse(Some("darwin-arm64")).unwrap();
+        let linux = parse(None, None).unwrap();
+        assert_eq!(linux.platform, Platform::LinuxX86_64);
+        assert_eq!(linux.node, None);
+        let darwin = parse(Some("darwin-arm64"), Some("nick")).unwrap();
         assert_eq!(darwin.platform, Platform::DarwinArm64);
-        assert!(parse(Some("windows")).is_err());
+        assert_eq!(darwin.node.as_deref(), Some("nick"));
+        assert!(parse(Some("windows"), None).is_err());
     }
 
     #[test]

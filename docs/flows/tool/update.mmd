@@ -17,7 +17,7 @@ sequenceDiagram
   Note over GW: Validate and record<br/>Tool: updating · tool.update
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), positive integer `tool` and known fields (`422 validation_failed`)
-  %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`)
+  %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`); on macOS `agent` requires a 40-char commit SHA and the Gateway's verified retained signed `darwin-arm64` pin (`409 gateway.agent_asset_not_ready`, `502 gateway.agent_asset_unavailable`, `503 gateway.agent_assets_disabled`)
   %%> - Orbit owns an installed package (`409 tool.state_invalid`) and no other Operation holds the node (`409 node.busy`)
   %%> - apt and release Tools run on Linux; the agent Tool runs on Linux and macOS (`422 tool.manager_unsupported`)
   %%> Result:
@@ -25,7 +25,7 @@ sequenceDiagram
   %%> Reserved packages:
   %%> - a package a role installs or the host needs is never updated (`409 tool.package_role_owned`, `409 tool.package_protected`); `desired_version` stays inside the Tool's constraint (`422 tool.version_constraint_blocked`)
   alt refused
-    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500 · 502 · 503
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     GW->>A: Publish tool.update order<br/>orbit.agent.{node}.orders
@@ -44,6 +44,7 @@ sequenceDiagram
       N-->>GW: Heartbeat<br/>install.id · outcome · runtime_version
       %%> What it does:
       %%> - the Gateway waits up to 120 s for the heartbeat that reports this swap
+      %%> - on macOS, dispatch re-verifies the retained signed archive, mints a node-bound `darwin-arm64` download grant, and requires the reported `binary_sha256` to match the verified signed executable digest distinct from the tarball digest (`tool.agent_runtime_drift` on mismatch)
       %%> - `installed` at the desired version succeeds; `rolled_back`, `rollback_failed`, a wrong version or no heartbeat fails
     end
     alt update succeeds
