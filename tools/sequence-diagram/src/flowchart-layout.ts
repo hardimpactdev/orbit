@@ -71,8 +71,18 @@ export function parseMarkdownSpans(text: string, baseBold = false): TextSpan[] {
     }
     // __bold__ (only on non-intraword boundaries)
     if (text.startsWith('__', i) && !isWordChar(text[i - 1])) {
-      const end = text.indexOf('__', i + 2);
-      if (end > i + 2 && !isWordChar(text[end + 2])) {
+      let search = i + 2;
+      let end = -1;
+      while (search < text.length) {
+        const idx = text.indexOf('__', search);
+        if (idx === -1) break;
+        if (idx > i + 2 && !isWordChar(text[idx + 2])) {
+          end = idx;
+          break;
+        }
+        search = idx + 2;
+      }
+      if (end > i + 2) {
         flushPlain();
         spans.push({ text: text.slice(i + 2, end), bold: true, italic: false });
         i = end + 2;
@@ -91,8 +101,18 @@ export function parseMarkdownSpans(text: string, baseBold = false): TextSpan[] {
     }
     // _italic_ (only on non-intraword boundaries so snake_case stays intact)
     if (text[i] === '_' && text[i + 1] !== '_' && text[i + 1] !== ' ' && !isWordChar(text[i - 1])) {
-      const end = text.indexOf('_', i + 1);
-      if (end > i + 1 && text[end - 1] !== ' ' && !isWordChar(text[end + 1])) {
+      let search = i + 1;
+      let end = -1;
+      while (search < text.length) {
+        const idx = text.indexOf('_', search);
+        if (idx === -1) break;
+        if (idx > i + 1 && text[idx - 1] !== ' ' && !isWordChar(text[idx + 1])) {
+          end = idx;
+          break;
+        }
+        search = idx + 1;
+      }
+      if (end > i + 1) {
         flushPlain();
         spans.push({ text: text.slice(i + 1, end), bold: baseBold, italic: true });
         i = end + 1;
@@ -162,7 +182,10 @@ function wrapFormattedParagraph(
     }
     if (tokW <= limit) {
       if (cur.length > 0 && tok.spaceBefore) {
-        cur.push({ text: ' ', bold: tok.bold, italic: tok.italic });
+        const prev = cur.at(-1)!;
+        const spBold = prev.bold && tok.bold;
+        const spItalic = prev.italic && tok.italic;
+        cur.push({ text: ' ', bold: spBold, italic: spItalic });
         curW += spaceW;
       }
       cur.push({ text: tok.text, bold: tok.bold, italic: tok.italic });

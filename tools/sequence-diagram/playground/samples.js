@@ -147,6 +147,44 @@ flowchart LR
   end`,
   },
   {
+    id: 'edge-ids-curves',
+    title: 'Named Edge IDs, Per-Edge Curve Routing & Edge Classes',
+    description:
+      'Edges with IDs (e1@-->), per-edge curve metadata (linear/step/stepBefore/stepAfter vs basis/cardinal/monotoneX), and class styling applied directly to edges.',
+    source: `flowchart LR
+  A[Client] e1@-->|basis curve| B[Gateway]
+  A e2@-->|step ortho| C[Fallback]
+  B e3@-->|cardinal| D[Worker]
+  C e4@-->|linear| D
+  D e5@-->|monotoneX| E([Done])
+
+  e1@{ curve: basis }
+  e2@{ curve: stepBefore }
+  e3@{ curve: cardinal }
+  e4@{ curve: linear }
+  e5@{ curve: monotoneX }
+
+  classDef primary stroke:#3b82f6
+  classDef warn stroke:#f59e0b
+  class e1,e3 primary
+  class e2 warn`,
+  },
+  {
+    id: 'markdown-labels',
+    title: 'Markdown Strings in Node, Edge & Subgraph Labels',
+    description:
+      'Backtick-quoted markdown strings with bold, italic, auto-wrapping, real line breaks, preserved snake_case identifiers, and strict HTML escaping.',
+    source: `flowchart TD
+  subgraph md_sg ["\`**Release** _Pipeline_ (snake_case_ok)\`"]
+    A["\`**Build** artifact with *auto-wrapping*
+Second real line keeps snake_case_id intact\`"]
+    B["\`Run ***full_suite_check*** and verify _tool_version_
+Literal <b>HTML</b> is always escaped\`"]
+    A -->|"\`**fast** _path_\`"| B
+    B -->|"\`exit_code_0 *ok*\`"| C(["\`**Shipped**\`"])
+  end`,
+  },
+  {
     id: 'directions-suite',
     title: 'All 5 Flow Directions (TD, TB, BT, LR, RL)',
     description: 'The exact same graph rendered in every Mermaid flowchart direction.',

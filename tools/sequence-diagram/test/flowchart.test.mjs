@@ -929,3 +929,104 @@ test('parses and renders all 53 Mermaid v11+ named shapes, aliases, classic reus
     }
   }
 });
+
+test('supports named edge IDs, per-edge curve mapping, and class styling on edges', () => {
+  const src = `flowchart LR
+    A[One] e1@-->|l1| B[Two]
+    A e2@-->|l2| C[Three]
+    B e3@-->|l3| D[Four]
+    C e4@-->|l4| D
+    D e5@--> E[Five]
+    D e6@--> F[Six]
+    e1@{ curve: linear }
+    e2@{ curve: step }
+    e3@{ curve: stepBefore }
+    e4@{ curve: stepAfter }
+    e5@{ curve: basis }
+    e6@{ curve: monotoneX }
+    classDef hi stroke:#3b82f6
+    classDef err stroke:#ef4444
+    class e1,e5 hi
+    class e2 err`;
+
+  const parsed = parseFlowchart(src);
+  const byId = new Map(parsed.edges.map((e) => [e.id, e]));
+  assert.equal(byId.get('e1').curve, 'orthogonal');
+  assert.equal(byId.get('e2').curve, 'orthogonal');
+  assert.equal(byId.get('e3').curve, 'orthogonal');
+  assert.equal(byId.get('e4').curve, 'orthogonal');
+  assert.equal(byId.get('e5').curve, 'curved');
+  assert.equal(byId.get('e6').curve, 'curved');
+  assert.deepEqual(byId.get('e1').classes, ['hi']);
+  assert.deepEqual(byId.get('e5').classes, ['hi']);
+  assert.deepEqual(byId.get('e2').classes, ['err']);
+
+  // Verify remaining Mermaid curve names map to curved
+  for (const curve of ['bumpX', 'bumpY', 'cardinal', 'catmullRom', 'monotoneY', 'natural']) {
+    const p = parseFlowchart(`flowchart TD\n  A e1@--> B\n  e1@{ curve: ${curve} }`);
+    assert.equal(p.edges[0].curve, 'curved', `curve ${curve} should map to curved`);
+  }
+
+  // Verify layout & renderer honour per-edge routing and classDef tone
+  const laid = layoutFlowchart(parsed, { colorMode: 'classDef', edgeStyle: 'orthogonal' });
+  const laidById = new Map(laid.edges.map((re) => [re.edge.id, re]));
+  assert.equal(laidById.get('e1').routing, 'orthogonal');
+  assert.equal(laidById.get('e5').routing, 'curved');
+  assert.equal(laidById.get('e1').tone, 'blue');
+  assert.equal(laidById.get('e2').tone, 'red');
+
+  const rendered = renderFlowchartSvg(src, { colorMode: 'classDef', edgeStyle: 'orthogonal' });
+  assert.match(rendered.svg, /data-edge-id="e1" data-routing="orthogonal"/);
+  assert.match(rendered.svg, /data-edge-id="e5" data-routing="curved"/);
+
+  // Unknown curve and unknown edge ID fail with line numbers
+  assert.throws(
+    () => parseFlowchart('flowchart TD\n  A e1@--> B\n  e1@{ curve: zigzag }'),
+    /Line 3:.*Unknown curve "zigzag"/i
+  );
+  assert.throws(
+    () => parseFlowchart('flowchart TD\n  A --> B\n  missing@{ curve: basis }'),
+    /Line 3:.*Edge "missing" not found/i
+  );
+});
+
+test('supports markdown strings with bold/italic, wrapping, real line breaks, snake_case preservation, and HTML escaping', () => {
+  const src = `flowchart TD
+    subgraph sg1 ["\`**Deploy** _Stage_ for snake_case_app\`"]
+      A["\`**Bold** and *italic* and _emph with snake_case_var_ and ***both***
+Second real line with plain_snake_case_name and very long description that should automatically wrap across lines without overflowing\`"]
+      B["\`<script>alert(1)</script> <b>raw</b>\`"]
+      A -->|"\`**ok** _via_ fast_path_v2\`"| B
+    end`;
+
+  const parsed = parseFlowchart(src);
+  assert.equal(parsed.subgraphs[0].titleIsMarkdown, true);
+  assert.equal(parsed.nodes[0].isMarkdown, true);
+  assert.equal(parsed.edges[0].isMarkdown, true);
+
+  const laid = layoutFlowchart(parsed);
+  assertLayoutInvariants(laid, 'markdown-test');
+  const nodeA = laid.nodes.find((n) => n.node.id === 'A');
+  assert.ok(nodeA.lines.length >= 3, `expected real line break + auto-wrap, got ${nodeA.lines.length} lines`);
+
+  // snake_case must NOT turn italic
+  const allSpans = nodeA.formattedLines.flat();
+  const snakeSpan = allSpans.find((sp) => sp.text.includes('plain_snake_case_name'));
+  assert.ok(snakeSpan, 'expected plain_snake_case_name span');
+  assert.equal(snakeSpan.italic, false, 'plain_snake_case_name must not be italic');
+
+  // _emph with snake_case_var_ SHOULD be italic and preserve underscores
+  const emphSpan = allSpans.find((sp) => sp.text.includes('emph') || sp.text.includes('snake_case_var'));
+  assert.ok(emphSpan && emphSpan.italic, '_emph with snake_case_var_ should be italic');
+
+  const out = renderFlowchartSvg(src);
+  assert.ok(out.svg.includes('<tspan class="fc-md-b">Bold</tspan>'));
+  assert.ok(out.svg.includes('<tspan class="fc-md-i">italic</tspan>'));
+  assert.ok(out.svg.includes('<tspan class="fc-md-bi">both</tspan>'));
+  assert.ok(out.svg.includes('<tspan class="fc-md-i">Stage</tspan>'));
+  assert.ok(out.svg.includes('<tspan class="fc-md-i">via</tspan>'));
+  assert.ok(!out.svg.includes('<script>'), 'markdown HTML must be escaped');
+  assert.ok(!out.svg.includes('<b>raw</b>'), 'markdown HTML tags must be escaped');
+  assert.ok(out.svg.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(out.svg.includes('&lt;b&gt;raw&lt;/b&gt;'));
+});

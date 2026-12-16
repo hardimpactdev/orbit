@@ -2,7 +2,7 @@ import { decode, esc } from './renderer.ts';
 import { parseFlowchart } from './flowchart-parser.ts';
 import { layoutFlowchart } from './flowchart-layout.ts';
 import { renderNodeShape, toneVar } from './flowchart-shapes.ts';
-import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
+import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, FormattedLine, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
 
 let patternCounter = 0;
 
@@ -14,26 +14,44 @@ function fmt(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, '');
 }
 
+function renderFormattedLine(spans: FormattedLine, baseBold: boolean): string {
+  if (spans.length === 1 && !spans[0]!.italic && spans[0]!.bold === baseBold) {
+    return esc(decode(spans[0]!.text));
+  }
+  return spans
+    .map((sp) => {
+      const content = esc(decode(sp.text));
+      const needsBold = sp.bold && !baseBold;
+      if (needsBold && sp.italic) return `<tspan class="fc-md-bi">${content}</tspan>`;
+      if (needsBold) return `<tspan class="fc-md-b">${content}</tspan>`;
+      if (sp.italic) return `<tspan class="fc-md-i">${content}</tspan>`;
+      return content;
+    })
+    .join('');
+}
+
 function renderNodeText(ln: LayoutNode): string {
-  const { x, y, width: w, height: h, lines, node, decisionKind, textBox } = ln;
+  const { x, y, width: w, height: h, lines, formattedLines, node, decisionKind, textBox } = ln;
   if (lines.length === 0) return '';
   const lineH = 17.5;
   const textX = textBox ? textBox.x + textBox.width / 2 : x + w / 2;
   const textCy = textBox ? textBox.y + textBox.height / 2 : y + h / 2;
   const totalH = lines.length * lineH;
   const startY = textCy - totalH / 2 + 13;
-  const cls = decisionKind !== null || node.shape === 'stadium' ? 'fc-lbl fc-lbl-strong' : 'fc-lbl';
+  const baseBold = decisionKind !== null || node.shape === 'stadium';
+  const cls = baseBold ? 'fc-lbl fc-lbl-strong' : 'fc-lbl';
 
   return lines
-    .map(
-      (line, idx) =>
-        `<text class="${cls}" x="${fmt(textX)}" y="${fmt(startY + idx * lineH)}" text-anchor="middle">${esc(decode(line))}</text>`
-    )
+    .map((line, idx) => {
+      const fl = formattedLines[idx];
+      const inner = fl ? renderFormattedLine(fl, baseBold) : esc(decode(line));
+      return `<text class="${cls}" x="${fmt(textX)}" y="${fmt(startY + idx * lineH)}" text-anchor="middle">${inner}</text>`;
+    })
     .join('');
 }
 
 function renderSubgraph(ls: LayoutSubgraph): string {
-  const { x, y, width: w, height: h, titleLines, depth, subgraph } = ls;
+  const { x, y, width: w, height: h, titleLines, titleFormattedLines, depth, subgraph } = ls;
   const cls = depth > 1 ? 'fc-sg fc-sg-nested' : 'fc-sg';
   const parts: string[] = [
     `<g class="fc-subgraph" data-subgraph="${escAttr(subgraph.id)}">`,
@@ -41,8 +59,10 @@ function renderSubgraph(ls: LayoutSubgraph): string {
   ];
   if (titleLines.length > 0) {
     titleLines.forEach((line, i) => {
+      const fl = titleFormattedLines[i];
+      const inner = fl ? renderFormattedLine(fl, true) : esc(decode(line));
       parts.push(
-        `<text class="fc-sg-title" x="${fmt(x + 14)}" y="${fmt(y + 21 + i * 15)}">${esc(decode(line))}</text>`
+        `<text class="fc-sg-title" x="${fmt(x + 14)}" y="${fmt(y + 21 + i * 15)}">${inner}</text>`
       );
     });
   }
@@ -176,14 +196,16 @@ function renderEdge(
     drawPts[lastIdx] = trimEndpoint(drawPts[lastIdx - 1]!, drawPts[lastIdx]!, endTrim);
   }
 
-  const d = edgeStyle === 'curved' ? buildCurvedPath(drawPts) : buildOrthogonalPath(drawPts);
+  const effectiveRouting: EdgeRoutingStyle = re.routing ?? edgeStyle;
+  const d = effectiveRouting === 'curved' ? buildCurvedPath(drawPts) : buildOrthogonalPath(drawPts);
   const cls =
     'fc-edge' +
     (edge.lineStyle === 'dotted' ? ' fc-dotted' : '') +
     (edge.lineStyle === 'thick' ? ' fc-thick' : '');
+  const idAttr = edge.id ? ` data-edge-id="${escAttr(edge.id)}"` : '';
 
   const pathParts: string[] = [
-    `<g class="fc-edge-group" data-edge="${edge.index}">`,
+    `<g class="fc-edge-group" data-edge="${edge.index}"${idAttr} data-routing="${effectiveRouting}">`,
     `<path class="${cls}" d="${d}" style="stroke:${strokeColor}"/>`,
   ];
 
@@ -199,7 +221,7 @@ function renderEdge(
 
   let labelSvg = '';
   if (re.label) {
-    const { x, y, width: lw, height: lh, lines } = re.label;
+    const { x, y, width: lw, height: lh, lines, formattedLines } = re.label;
     const isSolid = tone !== null && outcomeLabelStyle === 'solid';
     const pillBg = isSolid ? toneVar(tone) : canvasMode === 'transparent' ? 'var(--card)' : 'var(--canvas)';
     const borderCol = isSolid
@@ -215,12 +237,14 @@ function renderEdge(
     const rx = lines.length > 1 ? 8 : lh / 2;
 
     const lParts: string[] = [
-      `<g class="fc-elbl-group" data-edge="${edge.index}"${tone ? ` data-tone="${tone}"` : ''}>`,
+      `<g class="fc-elbl-group" data-edge="${edge.index}"${idAttr}${tone ? ` data-tone="${tone}"` : ''}>`,
       `<rect class="${pillCls}" x="${fmt(x - lw / 2)}" y="${fmt(y - lh / 2)}" width="${fmt(lw)}" height="${fmt(lh)}" rx="${fmt(rx)}" style="fill:${pillBg};stroke:${borderCol}"/>`,
     ];
     lines.forEach((line, idx) => {
+      const fl = formattedLines[idx];
+      const inner = fl ? renderFormattedLine(fl, true) : esc(decode(line));
       lParts.push(
-        `<text class="${lblCls}" x="${fmt(x)}" y="${fmt(textStartY + idx * lineH)}" text-anchor="middle"${lblStyle}>${esc(decode(line))}</text>`
+        `<text class="${lblCls}" x="${fmt(x)}" y="${fmt(textStartY + idx * lineH)}" text-anchor="middle"${lblStyle}>${inner}</text>`
       );
     });
     lParts.push('</g>');
