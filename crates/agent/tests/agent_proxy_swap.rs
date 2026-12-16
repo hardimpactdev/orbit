@@ -152,6 +152,8 @@ impl Host for RealProxyHost {
             pid: self.agent_pid,
             runtime_version: Some(version),
             sent_at: Utc::now(),
+            sha256: None,
+            exe: None,
         })
     }
 
@@ -247,6 +249,11 @@ fn real_proxy_follows_agent_upgrade_and_serves_on_new_binary() {
         previous: "v1".into(),
         unit: AGENT_UNIT.into(),
         state,
+        target_mode: runtime::ActivationMode::Versioned,
+        previous_mode: runtime::ActivationMode::Versioned,
+        target_binary_sha256: None,
+        previous_binary_sha256: None,
+        recovery_version: None,
     };
 
     let mut host = RealProxyHost::new(plan.clone(), listen, &["v1", "v2"]);
@@ -303,6 +310,11 @@ fn real_proxy_failure_rolls_back_agent_and_restores_previous_proxy() {
         previous: "v1".into(),
         unit: AGENT_UNIT.into(),
         state,
+        target_mode: runtime::ActivationMode::Versioned,
+        previous_mode: runtime::ActivationMode::Versioned,
+        target_binary_sha256: None,
+        previous_binary_sha256: None,
+        recovery_version: None,
     };
 
     let mut host = RealProxyHost::new(plan.clone(), listen, &["v1", "v2"]);
@@ -355,6 +367,11 @@ fn real_agent_failure_rolls_back_without_disrupting_live_proxy() {
         previous: "v1".into(),
         unit: AGENT_UNIT.into(),
         state,
+        target_mode: runtime::ActivationMode::Versioned,
+        previous_mode: runtime::ActivationMode::Versioned,
+        target_binary_sha256: None,
+        previous_binary_sha256: None,
+        recovery_version: None,
     };
 
     // Only `v1` agent is healthy; `v2` agent fails its health check.

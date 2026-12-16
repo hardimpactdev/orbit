@@ -111,6 +111,8 @@ pub async fn run(js: async_nats::jetstream::Context, subject: String, facts: Fac
                     pid: std::process::id(),
                     runtime_version: facts.runtime_version.clone(),
                     sent_at: hb.sent_at,
+                    sha256: facts.sha256.clone(),
+                    exe: None,
                 };
                 if let Err(err) =
                     agent_install::write_json(&agent_install::health_path(&facts.state), &health)

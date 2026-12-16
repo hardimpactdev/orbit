@@ -135,12 +135,15 @@ fn builds_the_pin_next_to_the_running_version_and_flips_nothing() {
     let (bytes, sha) = tarball("v2 binary");
     *fake.tarball.borrow_mut() = Some(bytes);
     let staged = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), no_check);
-    assert_eq!(
+    assert!(matches!(
         staged,
         Ok(Staged::Ready {
-            previous: "v1".into()
-        })
-    );
+            ref previous,
+            previous_mode: runtime::ActivationMode::Versioned,
+            target_mode: runtime::ActivationMode::Versioned,
+            ..
+        }) if previous == "v1"
+    ));
     assert_eq!(
         fs::read_to_string(runtime::agent(b.root(), "v2")).unwrap(),
         "v2 binary"
@@ -375,6 +378,11 @@ fn a_prepared_swap_is_taken_once() {
         previous: "v1".into(),
         unit: "orbit-agent.service".into(),
         state: "/var/lib/orbit/agent".into(),
+        target_mode: runtime::ActivationMode::Versioned,
+        previous_mode: runtime::ActivationMode::Versioned,
+        target_binary_sha256: None,
+        previous_binary_sha256: None,
+        recovery_version: None,
     };
     PENDING.with(|p| *p.borrow_mut() = Some(plan.clone()));
     assert_eq!(take_pending(), Some(plan));
@@ -389,6 +397,11 @@ fn plan_for(b: &Box_, version: &str) -> swap::Plan {
         previous: "v1".into(),
         unit: b.node.unit.clone(),
         state: b.node.state.clone(),
+        target_mode: runtime::ActivationMode::Versioned,
+        previous_mode: runtime::ActivationMode::Versioned,
+        target_binary_sha256: None,
+        previous_binary_sha256: None,
+        recovery_version: None,
     }
 }
 
@@ -626,12 +639,15 @@ fn macos_signature_policy_gates_new_candidates_before_activation() {
             macos_signature::test_support::valid_runner(binary, ""),
         )
     });
-    assert_eq!(
+    assert!(matches!(
         staged,
         Ok(Staged::Ready {
-            previous: "v1".into()
-        })
-    );
+            ref previous,
+            previous_mode: runtime::ActivationMode::Versioned,
+            target_mode: runtime::ActivationMode::Versioned,
+            ..
+        }) if previous == "v1"
+    ));
     assert_eq!(only_entries(b.root()), ["current", "v1", "v2"]);
     assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
     assert_eq!(
@@ -670,12 +686,15 @@ fn existing_adhoc_predecessor_stays_unchanged_and_remains_rollback_target_on_fir
             macos_signature::test_support::valid_runner(binary, ""),
         )
     });
-    assert_eq!(
+    assert!(matches!(
         staged,
         Ok(Staged::Ready {
-            previous: "v1".into()
-        })
-    );
+            ref previous,
+            previous_mode: runtime::ActivationMode::Versioned,
+            target_mode: runtime::ActivationMode::Versioned,
+            ..
+        }) if previous == "v1"
+    ));
 
     // 3. When v2 fails its health check during swap, rollback restores ad-hoc predecessor v1.
     struct FirstFailureHost {
@@ -711,6 +730,8 @@ fn existing_adhoc_predecessor_stays_unchanged_and_remains_rollback_target_on_fir
                 pid: self.pid,
                 runtime_version: Some(version),
                 sent_at: Utc::now(),
+                sha256: None,
+                exe: None,
             })
         }
         fn now(&self) -> Instant {
@@ -738,4 +759,833 @@ fn existing_adhoc_predecessor_stays_unchanged_and_remains_rollback_target_on_fir
     );
     assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
     assert_eq!(host.restarts, ["v2", "v1"]);
+}
+
+/// A fake macOS launchd host for fixed-path (`live`) and legacy version-path swap tests.
+struct FixedLiveHost {
+    root: PathBuf,
+    start: std::time::Instant,
+    elapsed: Duration,
+    pid: u32,
+    running: Option<runtime::RunningBinary>,
+    running_exe: Option<PathBuf>,
+    running_sha256: Option<String>,
+    /// Versions whose binary starts and publishes heartbeats cleanly.
+    good: Vec<String>,
+    /// If true, `live` activation starts fail (simulating a broken fixed-path boot).
+    live_boot_fails: bool,
+    /// If set, overrides the executable path reported by `proc_pidpath` on restart.
+    override_exe: Option<PathBuf>,
+    /// If set, overrides the digest reported in `Health.sha256`.
+    override_health_sha256: Option<String>,
+    /// If set, overrides the executable path reported in `Health.exe`.
+    override_health_exe: Option<PathBuf>,
+    /// If true, `restart` fails to replace the running PID.
+    pid_stays_same: bool,
+    /// Versions whose fixed-path signature verification passes.
+    signed_versions: Vec<String>,
+    running_exes: Vec<PathBuf>,
+    restarts: Vec<String>,
+}
+
+impl FixedLiveHost {
+    fn new(root: &Path, initial: runtime::RunningBinary, good: &[&str], signed: &[&str]) -> Self {
+        let initial_exe = match &initial {
+            runtime::RunningBinary::Live { .. } => runtime::live_agent(root),
+            runtime::RunningBinary::Versioned { version } => runtime::agent(root, version),
+        };
+        let initial_sha = runtime::sha256_file(&initial_exe).ok();
+        Self {
+            root: root.to_path_buf(),
+            start: std::time::Instant::now(),
+            elapsed: Duration::ZERO,
+            pid: 200,
+            running: Some(initial),
+            running_exe: Some(initial_exe),
+            running_sha256: initial_sha,
+            good: good.iter().map(|s| (*s).to_owned()).collect(),
+            live_boot_fails: false,
+            override_exe: None,
+            override_health_sha256: None,
+            override_health_exe: None,
+            pid_stays_same: false,
+            signed_versions: signed.iter().map(|s| (*s).to_owned()).collect(),
+            running_exes: Vec::new(),
+            restarts: Vec::new(),
+        }
+    }
+}
+
+impl swap::Host for FixedLiveHost {
+    fn restart(&mut self, _unit: &str) -> bool {
+        let current = runtime::current(&self.root).unwrap().unwrap();
+        self.restarts.push(current.clone());
+        if !self.pid_stays_same {
+            self.pid += 1;
+        }
+        let target = self.root.join("current").join(runtime::AGENT);
+        let resolved = runtime::inspect_running(&self.root, &target);
+        let healthy = match &resolved {
+            Some(runtime::RunningBinary::Live { version }) => {
+                !self.live_boot_fails && self.good.contains(version)
+            }
+            Some(runtime::RunningBinary::Versioned { version }) => self.good.contains(version),
+            None => false,
+        };
+        if healthy {
+            let exe = fs::canonicalize(&target).unwrap_or(target);
+            self.running_sha256 = runtime::sha256_file(&exe).ok();
+            self.running_exe = Some(exe);
+            self.running = resolved;
+        } else {
+            self.running = None;
+            self.running_exe = None;
+            self.running_sha256 = None;
+        }
+        true
+    }
+
+    fn main_pid(&mut self, _unit: &str) -> Option<u32> {
+        if self.running.is_none() {
+            self.pid += 1;
+        }
+        Some(self.pid)
+    }
+
+    fn active(&mut self, _unit: &str) -> bool {
+        self.running.is_some()
+    }
+
+    fn exe(&mut self, _pid: u32) -> Option<PathBuf> {
+        self.override_exe
+            .clone()
+            .or_else(|| self.running_exe.clone())
+    }
+
+    fn health(&mut self) -> Option<Health> {
+        let running = self.running.as_ref()?;
+        Some(Health {
+            pid: self.pid,
+            runtime_version: Some(running.version().to_owned()),
+            sent_at: Utc::now(),
+            sha256: self
+                .override_health_sha256
+                .clone()
+                .or_else(|| self.running_sha256.clone()),
+            exe: self
+                .override_health_exe
+                .clone()
+                .or_else(|| self.running_exe.clone()),
+        })
+    }
+
+    fn running_exes(&mut self) -> io::Result<Vec<PathBuf>> {
+        let mut exes = self.running_exes.clone();
+        if let Some(exe) = &self.running_exe {
+            exes.push(exe.clone());
+        }
+        Ok(exes)
+    }
+
+    fn verify_fixed_binary(&mut self, binary: &Path) -> Result<(), ToolError> {
+        let body = fs::read_to_string(binary).unwrap_or_default();
+        if self.signed_versions.iter().any(|tag| body.contains(tag)) {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        } else {
+            macos_signature::verify_binary_with(binary, |_| {
+                macos_signature::test_support::fail(
+                    3,
+                    "test-requirement: code failed to satisfy specified code requirement(s)",
+                )
+            })
+        }
+    }
+
+    fn now(&self) -> std::time::Instant {
+        self.start + self.elapsed
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        self.elapsed += duration;
+    }
+}
+
+fn plan_from_staged(node: &Node, version: &str, staged: Staged) -> swap::Plan {
+    let Staged::Ready {
+        previous,
+        previous_mode,
+        target_mode,
+        target_binary_sha256,
+        previous_binary_sha256,
+        recovery_version,
+    } = staged
+    else {
+        panic!("expected Staged::Ready, got {staged:?}");
+    };
+    swap::Plan {
+        id: Uuid::new_v4(),
+        root: node.runtime.clone(),
+        version: version.into(),
+        previous,
+        unit: node.unit.clone(),
+        state: node.state.clone(),
+        target_mode,
+        previous_mode,
+        target_binary_sha256: Some(target_binary_sha256),
+        previous_binary_sha256,
+        recovery_version,
+    }
+}
+
+fn seed_post_step1_mac_node() -> (Box_, Vec<u8>, String) {
+    let b = Box_::new();
+    fs::create_dir_all(&b.node.state).unwrap();
+    // Pre-migration ad-hoc version 112da45a remains on disk alongside newly landed signed S1.
+    let legacy_src = b.root().join(".112da45a");
+    fs::write(&legacy_src, "legacy adhoc 112da45a").unwrap();
+    runtime::build(b.root(), "112da45a", &legacy_src, &[]).unwrap();
+
+    let (s1_bytes, s1_tar_sha) = tarball("signed S1 binary");
+    let s1_src = b.root().join(".S1");
+    fs::write(&s1_src, "signed S1 binary").unwrap();
+    runtime::build(
+        b.root(),
+        "S1",
+        &s1_src,
+        &[(VERSION_MARKER, "S1"), (SHA256_MARKER, &s1_tar_sha)],
+    )
+    .unwrap();
+    // Old 112da45a helper flipped `current -> S1` and recorded `previous: "112da45a"`.
+    runtime::flip(b.root(), "S1").unwrap();
+    let _ = fs::remove_dir_all(b.root().join("v1"));
+    write_json(
+        &record_path(&b.node.state),
+        &InstallRecord {
+            id: Uuid::new_v4(),
+            version: "S1".into(),
+            previous: "112da45a".into(),
+            outcome: InstallOutcome::Installed,
+            error: None,
+            error_code: None,
+            at: Utc::now(),
+        },
+    )
+    .unwrap();
+    (b, s1_bytes, s1_tar_sha)
+}
+
+#[test]
+fn macos_fixed_path_two_step_migration_preserves_pre_migration_recovery_and_is_idempotent() {
+    let (b, s1_bytes, s1_tar_sha) = seed_post_step1_mac_node();
+    let s1_exe = runtime::agent(b.root(), "S1");
+    assert!(
+        runtime::awaiting_fixed_path(b.root(), &s1_exe),
+        "transient signed agent at version path must defer brew privacy work"
+    );
+
+    // Step 2: second same-SHA same-signed-pin tool.update activates the verified fixed path.
+    let fake = Fake::default();
+    *fake.tarball.borrow_mut() = Some(s1_bytes);
+    let staged = prepare_with_mode(
+        &fake,
+        &b.node,
+        &s1_exe,
+        &tool("S1", &s1_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        &staged,
+        Staged::Ready {
+            previous,
+            previous_mode: runtime::ActivationMode::Versioned,
+            target_mode: runtime::ActivationMode::FixedLive,
+            recovery_version: Some(recovery),
+            ..
+        } if previous == "S1" && recovery == "112da45a"
+    ));
+
+    let plan = plan_from_staged(&b.node, "S1", staged);
+    let mut host = FixedLiveHost::new(
+        b.root(),
+        runtime::RunningBinary::Versioned {
+            version: "S1".into(),
+        },
+        &["S1"],
+        &["signed S1"],
+    );
+    let record = swap::run(&plan, &mut host);
+    assert_eq!(record.outcome, InstallOutcome::Installed, "{record:?}");
+    assert_eq!(
+        runtime::current(b.root()).unwrap().as_deref(),
+        Some(runtime::LIVE)
+    );
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
+    assert!(
+        b.root().join("112da45a").is_dir(),
+        "pre-migration recovery version must stay"
+    );
+    assert!(
+        b.root().join("S1").is_dir(),
+        "immutable S1 version copy must stay"
+    );
+    assert!(runtime::live_dir(b.root()).is_dir());
+    assert!(
+        !runtime::awaiting_fixed_path(b.root(), &runtime::live_agent(b.root())),
+        "fixed-path agent must resume normal brew observation"
+    );
+
+    // Step 3: repeating the same pin while running from `/opt/orbit-agent/live/bin/orbit-agent` is
+    // idempotent and downloads nothing.
+    *fake.downloads.borrow_mut() = 0;
+    let repeat = prepare_with_mode(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &tool("S1", &s1_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |_| panic!("idempotent unchanged check must not re-verify or download"),
+    );
+    assert_eq!(
+        repeat,
+        Ok(Staged::Unchanged {
+            version: "S1".into()
+        })
+    );
+    assert_eq!(*fake.downloads.borrow(), 0);
+}
+
+#[test]
+fn macos_fixed_path_migration_step2_failure_rolls_back_to_version_path() {
+    let (b, s1_bytes, s1_tar_sha) = seed_post_step1_mac_node();
+    let s1_exe = runtime::agent(b.root(), "S1");
+    let fake = Fake::default();
+    *fake.tarball.borrow_mut() = Some(s1_bytes);
+    let staged = prepare_with_mode(
+        &fake,
+        &b.node,
+        &s1_exe,
+        &tool("S1", &s1_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+    )
+    .unwrap();
+    let plan = plan_from_staged(&b.node, "S1", staged);
+    let mut host = FixedLiveHost::new(
+        b.root(),
+        runtime::RunningBinary::Versioned {
+            version: "S1".into(),
+        },
+        &["S1"],
+        &["signed S1"],
+    );
+    host.live_boot_fails = true;
+
+    let record = swap::run(&plan, &mut host);
+    assert_eq!(record.outcome, InstallOutcome::RolledBack, "{record:?}");
+    assert_eq!(
+        record.error_code.as_deref(),
+        Some("tool.agent_health_check_failed")
+    );
+    assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("S1"));
+    assert_eq!(host.restarts, ["live", "S1"]);
+    assert!(b.root().join("112da45a").is_dir());
+    assert!(b.root().join("S1").is_dir());
+}
+
+#[test]
+fn macos_fixed_path_second_real_version_swap_replaces_inode_and_prunes_safely() {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (b, s1_bytes, s1_tar_sha) = seed_post_step1_mac_node();
+    // Seed an extra version still used by another process, and complete Step 2 onto S1 in live.
+    let v0_src = b.root().join(".v0-running");
+    fs::write(&v0_src, "running helper").unwrap();
+    runtime::build(b.root(), "v0-running", &v0_src, &[]).unwrap();
+
+    let fake = Fake::default();
+    *fake.tarball.borrow_mut() = Some(s1_bytes);
+    let step2 = prepare_with_mode(
+        &fake,
+        &b.node,
+        &runtime::agent(b.root(), "S1"),
+        &tool("S1", &s1_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+    )
+    .unwrap();
+    let mut host = FixedLiveHost::new(
+        b.root(),
+        runtime::RunningBinary::Versioned {
+            version: "S1".into(),
+        },
+        &["S1", "S2"],
+        &["signed S1", "signed S2"],
+    );
+    assert_eq!(
+        swap::run(&plan_from_staged(&b.node, "S1", step2), &mut host).outcome,
+        InstallOutcome::Installed
+    );
+
+    // Hold open an fd to live/bin/orbit-agent before upgrading S1 -> S2 to prove no in-place write.
+    let mut old_fd = fs::File::open(runtime::live_agent(b.root())).unwrap();
+    let old_ino = old_fd.metadata().unwrap().ino();
+
+    let (s2_bytes, s2_tar_sha) = tarball("signed S2 binary");
+    *fake.tarball.borrow_mut() = Some(s2_bytes);
+    let staged_s2 = prepare_with_mode(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &tool("S2", &s2_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+    )
+    .unwrap();
+    // Preparing S2 must not touch live or current before swap starts.
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
+
+    host.running_exes
+        .push(runtime::agent(b.root(), "v0-running"));
+    let record = swap::run(&plan_from_staged(&b.node, "S2", staged_s2), &mut host);
+    assert_eq!(record.outcome, InstallOutcome::Installed, "{record:?}");
+    assert_eq!(
+        runtime::current(b.root()).unwrap().as_deref(),
+        Some(runtime::LIVE)
+    );
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S2"));
+    assert_eq!(
+        runtime::live_marker(b.root(), SHA256_MARKER).as_deref(),
+        Some(s2_tar_sha.as_str())
+    );
+    let new_ino = fs::symlink_metadata(runtime::live_agent(b.root()))
+        .unwrap()
+        .ino();
+    assert_ne!(old_ino, new_ino, "live binary must be replaced via rename");
+    let mut old_content = String::new();
+    old_fd.read_to_string(&mut old_content).unwrap();
+    assert_eq!(old_content, "signed S1 binary");
+    assert!(runtime::live_dir(b.root()).is_dir());
+    assert!(b.root().join("S2").is_dir(), "active S2 kept");
+    assert!(b.root().join("S1").is_dir(), "previous rollback S1 kept");
+    assert!(b.root().join("v0-running").is_dir(), "running exe kept");
+    assert!(
+        !b.root().join("112da45a").exists(),
+        "superseded unused pre-migration version pruned after S2 succeeded"
+    );
+}
+
+#[test]
+fn macos_fixed_path_failure_rolls_back_to_live_previous_and_blocks_unsigned_downgrade() {
+    let (b, s1_bytes, s1_tar_sha) = seed_post_step1_mac_node();
+    let fake = Fake::default();
+    *fake.tarball.borrow_mut() = Some(s1_bytes);
+    let step2 = prepare_with_mode(
+        &fake,
+        &b.node,
+        &runtime::agent(b.root(), "S1"),
+        &tool("S1", &s1_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+    )
+    .unwrap();
+    let mut host = FixedLiveHost::new(
+        b.root(),
+        runtime::RunningBinary::Versioned {
+            version: "S1".into(),
+        },
+        &["S1"],
+        &["signed S1", "signed S2"],
+    );
+    assert_eq!(
+        swap::run(&plan_from_staged(&b.node, "S1", step2), &mut host).outcome,
+        InstallOutcome::Installed
+    );
+
+    // S2 fails health check -> rollback restores S1 inside `/opt/orbit-agent/live/bin/orbit-agent`.
+    let (s2_bytes, s2_tar_sha) = tarball("signed S2 binary");
+    *fake.tarball.borrow_mut() = Some(s2_bytes);
+    let staged_s2 = prepare_with_mode(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &tool("S2", &s2_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+    )
+    .unwrap();
+    let record = swap::run(&plan_from_staged(&b.node, "S2", staged_s2), &mut host);
+    assert_eq!(record.outcome, InstallOutcome::RolledBack, "{record:?}");
+    assert_eq!(
+        runtime::current(b.root()).unwrap().as_deref(),
+        Some(runtime::LIVE)
+    );
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
+    assert_eq!(
+        fs::read_to_string(runtime::live_agent(b.root())).unwrap(),
+        "signed S1 binary"
+    );
+    assert!(
+        b.root().join("112da45a").is_dir(),
+        "rollback must not prune"
+    );
+
+    // Unsigned downgrade is refused both during prepare and if directly attempted by swap.
+    let (unsigned_bytes, unsigned_sha) = tarball("unsigned downgrade");
+    *fake.tarball.borrow_mut() = Some(unsigned_bytes);
+    let err = prepare_with_mode(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &tool("v0-unsigned", &unsigned_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(binary, |_| {
+                macos_signature::test_support::fail(3, "unsigned")
+            })
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, macos_signature::SIGNATURE_INVALID);
+
+    let bad_plan = swap::Plan {
+        id: Uuid::new_v4(),
+        root: b.root().to_path_buf(),
+        version: "112da45a".into(),
+        previous: "S1".into(),
+        unit: b.node.unit.clone(),
+        state: b.node.state.clone(),
+        target_mode: runtime::ActivationMode::FixedLive,
+        previous_mode: runtime::ActivationMode::FixedLive,
+        target_binary_sha256: runtime::sha256_file(&runtime::agent(b.root(), "112da45a")).ok(),
+        previous_binary_sha256: runtime::sha256_file(&runtime::agent(b.root(), "S1")).ok(),
+        recovery_version: None,
+    };
+    let bad_swap = swap::run(&bad_plan, &mut host);
+    assert_eq!(bad_swap.outcome, InstallOutcome::RolledBack);
+    assert_eq!(
+        bad_swap.error_code.as_deref(),
+        Some(macos_signature::SIGNATURE_INVALID)
+    );
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
+}
+
+#[test]
+fn macos_fixed_path_restart_and_interruption_recovery() {
+    let (b, _, s1_tar_sha) = seed_post_step1_mac_node();
+    let s1_exe = runtime::agent(b.root(), "S1");
+
+    // 1. Interrupted Step 2 (S1 -> S1) that rebooted before `current -> live` must settle
+    //    `RolledBack`, never `Installed`.
+    write_json(
+        &record_path(&b.node.state),
+        &InstallRecord {
+            id: Uuid::new_v4(),
+            version: "S1".into(),
+            previous: "S1".into(),
+            outcome: InstallOutcome::Swapping,
+            error: None,
+            error_code: None,
+            at: Utc::now(),
+        },
+    )
+    .unwrap();
+    let settled = recover_with_mode(
+        &b.node,
+        Some(&s1_exe),
+        runtime::ActivationMode::FixedLive,
+        |_| Ok(()),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(settled.outcome, InstallOutcome::RolledBack);
+    assert_eq!(settled.error_code.as_deref(), Some(INTERRUPTED));
+    assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("S1"));
+
+    // 2. Activate S1 into live and verify normal restart resolves `RunningBinary::Live { S1 }`.
+    runtime::activate_live(b.root(), "S1", None, |_| Ok(())).unwrap();
+    assert_eq!(
+        runtime::inspect_running(b.root(), &b.root().join("current").join(runtime::AGENT)),
+        Some(runtime::RunningBinary::Live {
+            version: "S1".into()
+        })
+    );
+
+    // 3. Interrupted S1 -> S2 where power failed right after renaming live/bin/orbit-agent to S2
+    //    and before updating live/.orbit-version: recovery reconciles markers and settles Installed.
+    let s2_src = b.root().join(".S2");
+    fs::write(&s2_src, "signed S2 binary").unwrap();
+    runtime::build(
+        b.root(),
+        "S2",
+        &s2_src,
+        &[(VERSION_MARKER, "S2"), (SHA256_MARKER, &"2".repeat(64))],
+    )
+    .unwrap();
+    let staged_s2 = runtime::live_dir(b.root()).join("bin/.orbit-agent.crash.stage");
+    fs::write(&staged_s2, "signed S2 binary").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&staged_s2, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&staged_s2, runtime::live_agent(b.root())).unwrap();
+    // Marker still lags at S1 while binary on disk is S2.
+    assert_eq!(
+        runtime::live_marker(b.root(), VERSION_MARKER).as_deref(),
+        Some("S1")
+    );
+    write_json(
+        &record_path(&b.node.state),
+        &InstallRecord {
+            id: Uuid::new_v4(),
+            version: "S2".into(),
+            previous: "S1".into(),
+            outcome: InstallOutcome::Swapping,
+            error: None,
+            error_code: None,
+            at: Utc::now(),
+        },
+    )
+    .unwrap();
+    let recovered = recover_with_mode(
+        &b.node,
+        Some(&runtime::live_agent(b.root())),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(recovered.outcome, InstallOutcome::Installed);
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S2"));
+    assert_eq!(
+        runtime::live_marker(b.root(), SHA256_MARKER).as_deref(),
+        Some("2".repeat(64).as_str())
+    );
+
+    // 4. Interrupted S2 -> S3 where live was never updated (reboots still on S2) settles RolledBack.
+    let _ = s1_tar_sha;
+    write_json(
+        &record_path(&b.node.state),
+        &InstallRecord {
+            id: Uuid::new_v4(),
+            version: "S3".into(),
+            previous: "S2".into(),
+            outcome: InstallOutcome::Swapping,
+            error: None,
+            error_code: None,
+            at: Utc::now(),
+        },
+    )
+    .unwrap();
+    let rolled = recover_with_mode(
+        &b.node,
+        Some(&runtime::live_agent(b.root())),
+        runtime::ActivationMode::FixedLive,
+        |_| Ok(()),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(rolled.outcome, InstallOutcome::RolledBack);
+    assert_eq!(rolled.error_code.as_deref(), Some(INTERRUPTED));
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S2"));
+}
+
+#[test]
+fn macos_fixed_path_rejects_wrong_signed_digest_wrong_path_and_reserved_aliases() {
+    let (b, _, s1_tar_sha) = seed_post_step1_mac_node();
+    let s1_exe = runtime::agent(b.root(), "S1");
+    let fake = Fake::default();
+
+    // 1. Wrong signed binary digest on disk vs pinned tarball is refused before swap.
+    let (other_s1_bytes, other_s1_tar_sha) = tarball("different signed S1 bytes");
+    fs::write(
+        b.root().join("S1/.orbit-sha256"),
+        format!("{other_s1_tar_sha}\n"),
+    )
+    .unwrap();
+    *fake.tarball.borrow_mut() = Some(other_s1_bytes);
+    let err = prepare_with_mode(
+        &fake,
+        &b.node,
+        &s1_exe,
+        &tool("S1", &other_s1_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.agent_version_conflict");
+
+    // Restore S1 marker and activate S1 into live cleanly.
+    fs::write(b.root().join("S1/.orbit-sha256"), format!("{s1_tar_sha}\n")).unwrap();
+    runtime::activate_live(b.root(), "S1", None, |_| Ok(())).unwrap();
+
+    // 2. Reserved names and symlink aliases to `live` are refused before downloading.
+    for reserved in ["live", "LIVE", "Live", "current", "CURRENT"] {
+        let err = prepare_with_mode(
+            &fake,
+            &b.node,
+            &runtime::live_agent(b.root()),
+            &tool(reserved, &"a".repeat(64)),
+            runtime::ActivationMode::FixedLive,
+            no_check,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "tool.release_invalid", "{reserved}");
+    }
+    std::os::unix::fs::symlink(runtime::LIVE, b.root().join("live-alias")).unwrap();
+    let err = prepare_with_mode(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &tool("live-alias", &"a".repeat(64)),
+        runtime::ActivationMode::FixedLive,
+        no_check,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.agent_version_conflict");
+
+    // 3. Stage S2 cleanly, then verify swap rejects wrong running path, wrong health digest, or
+    //    unchanged PID across restart and rolls back cleanly to S1 in live.
+    let (s2_bytes, s2_tar_sha) = tarball("signed S2 binary");
+    *fake.tarball.borrow_mut() = Some(s2_bytes);
+    let staged = prepare_with_mode(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &tool("S2", &s2_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+    )
+    .unwrap();
+    let plan = plan_from_staged(&b.node, "S2", staged);
+
+    // 3a. Wrong running executable path (reports version folder instead of `/live/bin/orbit-agent`).
+    let mut wrong_path = FixedLiveHost::new(
+        b.root(),
+        runtime::RunningBinary::Live {
+            version: "S1".into(),
+        },
+        &["S1", "S2"],
+        &["signed S1", "signed S2"],
+    );
+    wrong_path.override_exe = Some(runtime::agent(b.root(), "S2"));
+    let res = swap::run(&plan, &mut wrong_path);
+    assert_ne!(res.outcome, InstallOutcome::Installed);
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
+
+    // 3b. Wrong binary digest reported in Health.sha256.
+    let mut wrong_digest = FixedLiveHost::new(
+        b.root(),
+        runtime::RunningBinary::Live {
+            version: "S1".into(),
+        },
+        &["S1", "S2"],
+        &["signed S1", "signed S2"],
+    );
+    wrong_digest.override_health_sha256 = Some("f".repeat(64));
+    let res = swap::run(&plan, &mut wrong_digest);
+    assert_ne!(res.outcome, InstallOutcome::Installed);
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
+
+    // 3c. PID does not change on restart (old binary still in memory).
+    let mut same_pid = FixedLiveHost::new(
+        b.root(),
+        runtime::RunningBinary::Live {
+            version: "S1".into(),
+        },
+        &["S1", "S2"],
+        &["signed S1", "signed S2"],
+    );
+    same_pid.pid_stays_same = true;
+    let res = swap::run(&plan, &mut same_pid);
+    assert_ne!(res.outcome, InstallOutcome::Installed);
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
+}
+
+#[test]
+fn linux_versioned_mode_preserved_and_never_uses_live() {
+    let b = Box_::new();
+    let fake = Fake::default();
+    let (v2_bytes, v2_sha) = tarball("linux v2 binary");
+    *fake.tarball.borrow_mut() = Some(v2_bytes);
+    let staged = prepare_with_mode(
+        &fake,
+        &b.node,
+        &b.exe(),
+        &tool("v2", &v2_sha),
+        runtime::ActivationMode::Versioned,
+        no_check,
+    )
+    .unwrap();
+    assert!(matches!(
+        &staged,
+        Staged::Ready {
+            previous,
+            previous_mode: runtime::ActivationMode::Versioned,
+            target_mode: runtime::ActivationMode::Versioned,
+            ..
+        } if previous == "v1"
+    ));
+    assert!(!runtime::live_dir(b.root()).exists());
+
+    // Versioned mode (Linux) refuses an agent running from `live`.
+    runtime::activate_live(b.root(), "v1", None, |_| Ok(())).unwrap();
+    let err = prepare_with_mode(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &tool("v2", &v2_sha),
+        runtime::ActivationMode::Versioned,
+        no_check,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.agent_not_in_runtime");
 }

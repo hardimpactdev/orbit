@@ -86,6 +86,10 @@ pub(super) fn swap_running(node: &Node) -> bool {
     print(&node.swap_unit).is_some_and(|service| service.running())
 }
 
+/// macOS activates verified Developer ID binaries at the fixed `/opt/orbit-agent/live/bin/orbit-agent`
+/// path while keeping `current -> live` stable for the LaunchDaemon plist.
+pub(super) const ACTIVATION_MODE: runtime::ActivationMode = runtime::ActivationMode::FixedLive;
+
 /// Requires a valid Apple Developer ID Application signature matching the Darwin Technician
 /// signing policy on the unpacked binary before it is built into the runtime folder.
 pub(super) fn verify_binary(binary: &Path) -> Result<(), ToolError> {
@@ -330,6 +334,10 @@ impl Host for LaunchdHost {
         Ok(all_pids()?.into_iter().filter_map(pid_path).collect())
     }
 
+    fn verify_fixed_binary(&mut self, binary: &Path) -> Result<(), ToolError> {
+        verify_binary(binary)
+    }
+
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -448,6 +456,11 @@ mod tests {
             previous: "v1".into(),
             unit: node.unit.clone(),
             state: state.clone(),
+            target_mode: runtime::ActivationMode::FixedLive,
+            previous_mode: runtime::ActivationMode::FixedLive,
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
         };
         let log = Path::new("/Library/Logs/Orbit/agent-install-swap.log");
         let plist = swap_plist(&node, &plan, log);
