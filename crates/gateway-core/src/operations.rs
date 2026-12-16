@@ -973,6 +973,8 @@ pub async fn send_order(
         .into_result()
 }
 
+pub use cancel::OrderReceiptOutcome;
+
 /// Sends one action as order `id` ([`step_order_id`]) and returns the full [`orbit_proto::ActionResult`]
 /// receipt, preserving structured failure evidence in `output` when `ok` is `false`.
 pub async fn send_order_receipt(
@@ -982,6 +984,23 @@ pub async fn send_order_receipt(
     params: Value,
     id: String,
 ) -> Result<orbit_proto::ActionResult, JobError> {
+    match send_order_receipt_outcome(state, node, kind, params, id).await? {
+        OrderReceiptOutcome::Receipt(receipt) => Ok(receipt),
+        OrderReceiptOutcome::FencedPreStart => Err(rpc::cancelled()),
+    }
+}
+
+/// Sends one action as order `id` ([`step_order_id`]) and returns [`OrderReceiptOutcome`],
+/// preserving the distinction between a delivered receipt and a Technician-proven pre-start fence
+/// (`CancelOrderReply::Fenced`). Order timeouts, transport failures, and dropped waiters return
+/// `Err` and are never reported as [`OrderReceiptOutcome::FencedPreStart`].
+pub async fn send_order_receipt_outcome(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: Value,
+    id: String,
+) -> Result<OrderReceiptOutcome, JobError> {
     let mut params = ZeroizingParams(params);
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
     if !orbit_proto::is_order_id(&id) {
@@ -1015,7 +1034,67 @@ pub async fn send_order_receipt(
     // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
     drop(params);
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
-    Box::pin(cancel::send(&state.bus, node, &recipient, &order, timeout)).await
+    Box::pin(cancel::send_outcome(
+        &state.bus, node, &recipient, &order, timeout,
+    ))
+    .await
+}
+
+/// Waits up to `timeout` for a receipt of an already-dispatched `order_id` on `node` without
+/// publishing or replaying any order.
+pub async fn wait_order_receipt(
+    state: &AppState,
+    node: &str,
+    order_id: &str,
+    timeout: Duration,
+) -> Result<orbit_proto::ActionResult, JobError> {
+    if !orbit_proto::is_order_id(order_id) {
+        return Err(JobError::coded(
+            "operation.order_id_invalid",
+            format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
+        ));
+    }
+    state.bus.wait_receipt(node, order_id, timeout).await
+}
+
+/// Recalls a finished order's authoritative result from the Technician's durable journal without
+/// ever executing or replaying the action. Sends an already-expired, secret-free empty-params
+/// order under the exact persisted `(order_id, kind)` so the agent's journal answers stored
+/// results directly and refuses execution if no journal entry exists.
+pub async fn recall_order_journal(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    order_id: &str,
+    timeout: Duration,
+) -> Result<orbit_proto::ActionResult, JobError> {
+    if !orbit_proto::is_order_id(order_id) {
+        return Err(JobError::coded(
+            "operation.order_id_invalid",
+            format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
+        ));
+    }
+    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
+        None => return Err(format!("node {node} not found").into()),
+        Some(None) => {
+            return Err(format!(
+                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+            )
+            .into());
+        }
+        Some(Some(key)) => key,
+    };
+    let expired_at = Utc::now() - chrono::Duration::seconds(60);
+    let probe = Order::sealed(
+        order_id.to_owned(),
+        kind.to_owned(),
+        node,
+        &serde_json::json!({}),
+        expired_at,
+        &recipient,
+    )
+    .map_err(|err| format!("seal journal recall probe for node {node}: {err}"))?;
+    state.bus.send(node, &probe, timeout).await
 }
 
 #[cfg(test)]

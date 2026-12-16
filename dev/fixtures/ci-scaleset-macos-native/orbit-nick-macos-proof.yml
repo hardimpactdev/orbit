@@ -8,9 +8,15 @@
 # - Manual `workflow_dispatch` only (no `push`, `pull_request`, `schedule`, or `workflow_call`)
 # - Zero `GITHUB_TOKEN` permissions (`permissions: {}`)
 # - No secrets, no `actions/checkout`, no third-party actions, and no external network traffic
-# - Uses the repository's dedicated unique `orbit-ci-nick-*` label
-# - Runs a real local Swift/Xcode compile on Apple Silicon with a bounded overlap window so two
-#   concurrent jobs demonstrably overlap on `nick` while the third waits for a verified free slot.
+# - Uses THREE distinct unique `orbit-ci-nick-*` labels (`-a`, `-b`, `-c`), one per approved job:
+#   real GitHub Actions JIT configurations bind to a Scale Set rather than a specific
+#   `runnerRequestId`, so each approved job label owns its own isolated single-job Scale Set while
+#   sharing `nick`'s host-wide cap of 2 concurrent slots.
+# - Runs a real local Swift/Xcode compile on Apple Silicon with a bounded overlap window long
+#   enough (`default: 45s`, max `120s`) for two concurrent jobs to demonstrably overlap on `nick`
+#   while the third job waits FIFO for a verified clean slot.
+# - Trust boundary: both slots on `nick` share `ci-runner` (UID 503), so all writers to every
+#   allowlisted private repository must be mutually trusted.
 
 name: Orbit Nick Native macOS Proof
 
@@ -18,9 +24,9 @@ on:
   workflow_dispatch:
     inputs:
       overlap_seconds:
-        description: "Bounded local overlap hold in seconds after Swift compile (1-30)"
+        description: "Bounded local overlap hold in seconds after Swift compile (1-120)"
         required: false
-        default: "10"
+        default: "45"
         type: string
 
 permissions: {}
@@ -28,8 +34,8 @@ permissions: {}
 jobs:
   macos-swift-a:
     name: macos-swift-a
-    runs-on: orbit-ci-nick-macos-proof
-    timeout-minutes: 5
+    runs-on: orbit-ci-nick-macos-proof-a
+    timeout-minutes: 10
     steps:
       - name: Compile and run self-contained Swift binary (slot A)
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
@@ -37,7 +43,7 @@ jobs:
           OVERLAP_SECONDS: ${{ inputs.overlap_seconds }}
         run: |
           START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          echo "job=macos-swift-a start_utc=${START_UTC} uid=$(id -u) user=$(id -un) arch=$(uname -m)"
+          echo "job=macos-swift-a label=orbit-ci-nick-macos-proof-a start_utc=${START_UTC} uid=$(id -u) user=$(id -un) arch=$(uname -m)"
           echo "temp=${RUNNER_TEMP} home=${HOME}"
           xcodebuild -version
           swiftc --version
@@ -72,9 +78,9 @@ jobs:
           swiftc -O "${WORK_DIR}/main.swift" -o "${WORK_DIR}/orbit-swift-proof"
           "${WORK_DIR}/orbit-swift-proof"
 
-          HOLD="${OVERLAP_SECONDS:-10}"
-          if ! [[ "${HOLD}" =~ ^[0-9]+$ ]] || [ "${HOLD}" -lt 1 ] || [ "${HOLD}" -gt 30 ]; then
-            HOLD=10
+          HOLD="${OVERLAP_SECONDS:-45}"
+          if ! [[ "${HOLD}" =~ ^[0-9]+$ ]] || [ "${HOLD}" -lt 1 ] || [ "${HOLD}" -gt 120 ]; then
+            HOLD=45
           fi
           sleep "${HOLD}"
           END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -82,8 +88,8 @@ jobs:
 
   macos-swift-b:
     name: macos-swift-b
-    runs-on: orbit-ci-nick-macos-proof
-    timeout-minutes: 5
+    runs-on: orbit-ci-nick-macos-proof-b
+    timeout-minutes: 10
     steps:
       - name: Compile and run self-contained Swift binary (slot B)
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
@@ -91,7 +97,7 @@ jobs:
           OVERLAP_SECONDS: ${{ inputs.overlap_seconds }}
         run: |
           START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          echo "job=macos-swift-b start_utc=${START_UTC} uid=$(id -u) user=$(id -un) arch=$(uname -m)"
+          echo "job=macos-swift-b label=orbit-ci-nick-macos-proof-b start_utc=${START_UTC} uid=$(id -u) user=$(id -un) arch=$(uname -m)"
           echo "temp=${RUNNER_TEMP} home=${HOME}"
           xcodebuild -version
           swiftc --version
@@ -126,9 +132,9 @@ jobs:
           swiftc -O "${WORK_DIR}/main.swift" -o "${WORK_DIR}/orbit-swift-proof"
           "${WORK_DIR}/orbit-swift-proof"
 
-          HOLD="${OVERLAP_SECONDS:-10}"
-          if ! [[ "${HOLD}" =~ ^[0-9]+$ ]] || [ "${HOLD}" -lt 1 ] || [ "${HOLD}" -gt 30 ]; then
-            HOLD=10
+          HOLD="${OVERLAP_SECONDS:-45}"
+          if ! [[ "${HOLD}" =~ ^[0-9]+$ ]] || [ "${HOLD}" -lt 1 ] || [ "${HOLD}" -gt 120 ]; then
+            HOLD=45
           fi
           sleep "${HOLD}"
           END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -136,14 +142,14 @@ jobs:
 
   macos-swift-c:
     name: macos-swift-c
-    runs-on: orbit-ci-nick-macos-proof
-    timeout-minutes: 5
+    runs-on: orbit-ci-nick-macos-proof-c
+    timeout-minutes: 10
     steps:
-      - name: Compile and run self-contained Swift binary (waits for verified free slot)
+      - name: Compile and run self-contained Swift binary (waits FIFO for verified free slot)
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
           START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          echo "job=macos-swift-c start_utc=${START_UTC} uid=$(id -u) user=$(id -un) arch=$(uname -m)"
+          echo "job=macos-swift-c label=orbit-ci-nick-macos-proof-c start_utc=${START_UTC} uid=$(id -u) user=$(id -un) arch=$(uname -m)"
           echo "temp=${RUNNER_TEMP} home=${HOME}"
           xcodebuild -version
           swiftc --version

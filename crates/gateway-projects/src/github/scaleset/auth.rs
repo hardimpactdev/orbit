@@ -480,6 +480,11 @@ fn validate_private_repo_metadata(
             "approved private proof repository is archived or disabled".into(),
         ));
     }
+    if repo["fork"].as_bool() == Some(true) {
+        return Err(ScaleSetError::NotAuthorized(
+            "forked repositories are not permitted for private Scale Set execution".into(),
+        ));
+    }
     Ok(())
 }
 

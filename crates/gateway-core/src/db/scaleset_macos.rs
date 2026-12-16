@@ -1,5 +1,5 @@
-//! Durable, strictly non-secret ownership, host-wide 2-slot reservation, and quarantine records
-//! for opt-in private native macOS GitHub Actions Scale Set workloads
+//! Durable, strictly non-secret ownership, host-wide 2-slot reservation, per-label exclusivity,
+//! and quarantine records for opt-in private native macOS GitHub Actions Scale Set workloads
 //! (`ci.scaleset_macos_native`).
 
 use chrono::{DateTime, Utc};
@@ -9,7 +9,8 @@ use uuid::Uuid;
 use super::{Result, sql, time, ts};
 use crate::scaleset_macos::MACOS_NATIVE_HOST_SLOT_COUNT;
 
-/// Durable lifecycle phase of one Hub-owned repository Scale Set incarnation for `macos_native`.
+/// Durable lifecycle phase of one Hub-owned single-job repository Scale Set incarnation for
+/// `macos_native`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetPhase {
     CreatingScaleSet,
@@ -182,6 +183,7 @@ pub struct AssignmentRecord {
     pub job_id: i64,
     pub scale_set_id: Option<i64>,
     pub runner_request_id: Option<i64>,
+    pub queue_job_id: Option<String>,
     pub runner_name: Option<String>,
     pub runner_id: Option<i64>,
     pub order_id: Option<String>,
@@ -238,9 +240,9 @@ macro_rules! assignment_columns {
         "operation_id, run_id, node, host_slot, set_record_id, organization, organization_id, \
          installation_id, repository, repository_id, scale_set_name, runner_group_id, \
          workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, \
-         scale_set_id, runner_request_id, runner_name, runner_id, order_id, technician_slot, \
-         phase, hub_cleanup_verified, technician_cleanup_verified, quarantine_reason, \
-         created_at, updated_at"
+         scale_set_id, runner_request_id, queue_job_id, runner_name, runner_id, order_id, \
+         technician_slot, phase, hub_cleanup_verified, technician_cleanup_verified, \
+         quarantine_reason, created_at, updated_at"
     };
 }
 
@@ -303,7 +305,7 @@ fn decode_assignment(r: &Row) -> Result<AssignmentRecord> {
             "invalid run_attempt {run_attempt_raw} in ci_scaleset_macos_assignments"
         ))
     })?;
-    let phase_raw: String = r.try_get(25)?;
+    let phase_raw: String = r.try_get(26)?;
     let phase = AssignmentPhase::parse(&phase_raw).ok_or_else(|| {
         laravel::Error::msg(format!("unknown macos assignment phase {phase_raw:?}"))
     })?;
@@ -329,16 +331,17 @@ fn decode_assignment(r: &Row) -> Result<AssignmentRecord> {
         job_id: r.try_get(18)?,
         scale_set_id: r.try_get(19)?,
         runner_request_id: r.try_get(20)?,
-        runner_name: r.try_get(21)?,
-        runner_id: r.try_get(22)?,
-        order_id: r.try_get(23)?,
-        technician_slot: r.try_get(24)?,
+        queue_job_id: r.try_get(21)?,
+        runner_name: r.try_get(22)?,
+        runner_id: r.try_get(23)?,
+        order_id: r.try_get(24)?,
+        technician_slot: r.try_get(25)?,
         phase,
-        hub_cleanup_verified: r.try_get::<i64>(26)? != 0,
-        technician_cleanup_verified: r.try_get::<i64>(27)? != 0,
-        quarantine_reason: r.try_get(28)?,
-        created_at: time(r, 29)?,
-        updated_at: time(r, 30)?,
+        hub_cleanup_verified: r.try_get::<i64>(27)? != 0,
+        technician_cleanup_verified: r.try_get::<i64>(28)? != 0,
+        quarantine_reason: r.try_get(29)?,
+        created_at: time(r, 30)?,
+        updated_at: time(r, 31)?,
     })
 }
 
@@ -378,19 +381,15 @@ pub async fn host_slot_occupancy(node: &str) -> Result<HostSlotOccupancy> {
     })
 }
 
-/// Returns the non-cleaned Scale Set record for `(repository_id, scale_set_name)`, if any.
-pub async fn active_or_quarantined_set(
-    repository_id: i64,
-    scale_set_name: &str,
-) -> Result<Option<SetRecord>> {
+/// Returns the non-cleaned Scale Set record for `scale_set_name`, if any.
+pub async fn active_or_quarantined_set_by_label(scale_set_name: &str) -> Result<Option<SetRecord>> {
     sql(concat!(
         "SELECT ",
         set_columns!(),
         " FROM ci_scaleset_macos_sets
-          WHERE repository_id = ?1 AND scale_set_name = ?2 AND phase != 'cleaned'
+          WHERE scale_set_name = ?1 AND phase != 'cleaned'
           LIMIT 1"
     ))?
-    .bind(repository_id)
     .bind(scale_set_name)
     .select_one()
     .await?
@@ -412,6 +411,21 @@ pub async fn get_set(id: Uuid) -> Result<Option<SetRecord>> {
     .as_ref()
     .map(decode_set)
     .transpose()
+}
+
+/// Lists all quarantined Scale Set incarnations on `node` (oldest first).
+pub async fn list_quarantined_sets(node: &str) -> Result<Vec<SetRecord>> {
+    let rows = sql(concat!(
+        "SELECT ",
+        set_columns!(),
+        " FROM ci_scaleset_macos_sets
+          WHERE node = ?1 AND phase = 'quarantined'
+          ORDER BY created_at ASC, rowid ASC"
+    ))?
+    .bind(node)
+    .select()
+    .await?;
+    rows.iter().map(decode_set).collect()
 }
 
 /// Inserts a new `creating_scale_set` record BEFORE calling `POST /runnerscalesets`.
@@ -509,6 +523,25 @@ pub async fn mark_set_quarantined(id: Uuid, reason: &str, now: DateTime<Utc>) ->
     Ok(())
 }
 
+/// Checks whether a non-cleaned assignment already owns `scale_set_name`.
+pub async fn find_active_or_quarantined_by_label(
+    scale_set_name: &str,
+) -> Result<Option<AssignmentRecord>> {
+    sql(concat!(
+        "SELECT ",
+        assignment_columns!(),
+        " FROM ci_scaleset_macos_assignments
+          WHERE scale_set_name = ?1 AND phase != 'cleaned'
+          LIMIT 1"
+    ))?
+    .bind(scale_set_name)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(decode_assignment)
+    .transpose()
+}
+
 /// Checks whether a non-cleaned assignment already exists for the exact job ID or job name in the
 /// same repository run attempt.
 pub async fn find_duplicate_active_job(
@@ -541,34 +574,19 @@ pub async fn find_duplicate_active_job(
     .transpose()
 }
 
-/// Looks up an active (non-cleaned, non-quarantined) Hub-admitted assignment matching a Scale Set
-/// queue message's `(repository_id, scale_set_name, workflow_run_id, job_name)`.
-pub async fn find_active_assignment_for_message(
-    repository_id: i64,
-    scale_set_name: &str,
-    workflow_run_id: i64,
-    job_name: &str,
-) -> Result<Option<AssignmentRecord>> {
-    sql(concat!(
+/// Lists all quarantined assignments on `node` (oldest first).
+pub async fn list_quarantined_assignments(node: &str) -> Result<Vec<AssignmentRecord>> {
+    let rows = sql(concat!(
         "SELECT ",
         assignment_columns!(),
         " FROM ci_scaleset_macos_assignments
-          WHERE repository_id = ?1
-            AND scale_set_name = ?2
-            AND workflow_run_id = ?3
-            AND job_name = ?4
-            AND phase NOT IN ('cleaned', 'quarantined')
-          LIMIT 1"
+          WHERE node = ?1 AND phase = 'quarantined'
+          ORDER BY created_at ASC, rowid ASC"
     ))?
-    .bind(repository_id)
-    .bind(scale_set_name)
-    .bind(workflow_run_id)
-    .bind(job_name)
-    .select_one()
-    .await?
-    .as_ref()
-    .map(decode_assignment)
-    .transpose()
+    .bind(node)
+    .select()
+    .await?;
+    rows.iter().map(decode_assignment).collect()
 }
 
 /// Returns the durable assignment record for `operation_id`.
@@ -666,7 +684,7 @@ pub async fn try_claim_host_slot(
     let Some(free_slot) = occupancy.free_slot else {
         return Ok(SlotClaimOutcome::Wait);
     };
-    // Preserve FIFO fairness across waiting assignments on the same host.
+    // Preserve strict host-wide FIFO fairness across waiting assignments.
     let next_waiter: Option<String> = sql("SELECT operation_id FROM ci_scaleset_macos_assignments
          WHERE node = ?1 AND host_slot IS NULL AND phase = 'waiting_slot'
          ORDER BY created_at ASC, rowid ASC
@@ -696,18 +714,33 @@ pub async fn try_claim_host_slot(
     }
 }
 
-/// Links an assignment to its Hub-owned Scale Set incarnation and numeric GitHub Scale Set ID.
-pub async fn bind_assignment_set(
+/// Links an assignment to its Hub-owned Scale Set incarnation BEFORE calling `create_scale_set`.
+pub async fn bind_assignment_set_intent(
     operation_id: Uuid,
     set_record_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE ci_scaleset_macos_assignments
+         SET set_record_id = ?2, updated_at = ?3
+         WHERE operation_id = ?1")?
+    .bind(operation_id.to_string())
+    .bind(set_record_id.to_string())
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// Persists the numeric GitHub Scale Set ID on an assignment immediately after creation.
+pub async fn bind_assignment_scale_set_id(
+    operation_id: Uuid,
     scale_set_id: i64,
     now: DateTime<Utc>,
 ) -> Result<()> {
     sql("UPDATE ci_scaleset_macos_assignments
-         SET set_record_id = ?2, scale_set_id = ?3, updated_at = ?4
+         SET scale_set_id = ?2, updated_at = ?3
          WHERE operation_id = ?1")?
     .bind(operation_id.to_string())
-    .bind(set_record_id.to_string())
     .bind(scale_set_id)
     .bind(ts(now))
     .update()
@@ -715,18 +748,41 @@ pub async fn bind_assignment_set(
     Ok(())
 }
 
-/// Persists the correlated `runner_request_id` before calling `acquirejobs`.
+/// Persists the correlated positive `runner_request_id` (and optional `queue_job_id`) BEFORE
+/// calling `acquirejobs`.
 pub async fn record_acquiring_job(
     operation_id: Uuid,
     runner_request_id: i64,
+    queue_job_id: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<()> {
     sql("UPDATE ci_scaleset_macos_assignments
-         SET runner_request_id = ?2, phase = ?3, updated_at = ?4
+         SET runner_request_id = ?2, queue_job_id = ?3, phase = ?4, updated_at = ?5
          WHERE operation_id = ?1")?
     .bind(operation_id.to_string())
     .bind(runner_request_id)
+    .bind(queue_job_id)
     .bind(AssignmentPhase::AcquiringJob.as_str())
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// Persists a direct `JobAssigned` identity (positive or `NULL` for direct `0 + UUID`) without
+/// entering `AcquiringJob`.
+pub async fn record_direct_assigned_job(
+    operation_id: Uuid,
+    runner_request_id: Option<i64>,
+    queue_job_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE ci_scaleset_macos_assignments
+         SET runner_request_id = ?2, queue_job_id = ?3, updated_at = ?4
+         WHERE operation_id = ?1")?
+    .bind(operation_id.to_string())
+    .bind(runner_request_id)
+    .bind(queue_job_id)
     .bind(ts(now))
     .update()
     .await?;
@@ -840,7 +896,7 @@ pub async fn set_assignment_phase(
     Ok(())
 }
 
-/// Marks the assignment cleaned on BOTH Hub and Technician, releasing its `host_slot`.
+/// Marks the assignment cleaned on BOTH Hub and Technician, releasing its `host_slot` and label.
 pub async fn mark_assignment_cleaned(operation_id: Uuid, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE ci_scaleset_macos_assignments
          SET phase = ?2, hub_cleanup_verified = 1, technician_cleanup_verified = 1,
@@ -855,7 +911,7 @@ pub async fn mark_assignment_cleaned(operation_id: Uuid, now: DateTime<Utc>) -> 
 }
 
 /// Quarantines an assignment whose outcome or cleanup verification is ambiguous or failed, keeping
-/// its `host_slot` blocked across restarts.
+/// its `host_slot` and label blocked across restarts.
 pub async fn mark_assignment_quarantined(
     operation_id: Uuid,
     hub_cleanup_verified: bool,
@@ -879,17 +935,32 @@ pub async fn mark_assignment_quarantined(
     Ok(())
 }
 
-/// Counts other non-cleaned assignments (excluding `operation_id`) referencing `set_record_id`.
-pub async fn count_other_active_assignments_for_set(
+/// Counts ALL other non-cleaned assignments (excluding `operation_id`, INCLUDING quarantined)
+/// referencing `set_record_id`. Callers MUST fail closed on `Err` and never tear down a Scale Set
+/// when this count is non-zero or unreadable.
+pub async fn count_other_non_cleaned_assignments_for_set(
     set_record_id: Uuid,
     exclude_operation_id: Uuid,
 ) -> Result<i64> {
     let row = sql("SELECT COUNT(*) FROM ci_scaleset_macos_assignments
          WHERE set_record_id = ?1
            AND operation_id != ?2
-           AND phase NOT IN ('cleaned', 'quarantined')")?
+           AND phase != 'cleaned'")?
     .bind(set_record_id.to_string())
     .bind(exclude_operation_id.to_string())
+    .select_one()
+    .await?;
+    match row {
+        Some(r) => Ok(r.try_get(0)?),
+        None => Ok(0),
+    }
+}
+
+/// Counts ALL non-cleaned assignments referencing `set_record_id`.
+pub async fn count_non_cleaned_assignments_for_set(set_record_id: Uuid) -> Result<i64> {
+    let row = sql("SELECT COUNT(*) FROM ci_scaleset_macos_assignments
+         WHERE set_record_id = ?1 AND phase != 'cleaned'")?
+    .bind(set_record_id.to_string())
     .select_one()
     .await?;
     match row {

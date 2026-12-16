@@ -312,6 +312,15 @@ pub fn serve(
             crate::api::github::spawn_webhook_catchup((*state).clone());
             laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
             operations::resume(&state).await?;
+            let macos_hub = app
+                .resolve::<orbit_gateway_projects::github::scaleset::MacosScaleSetHub>()
+                .await?;
+            laravel::task::spawn(
+                orbit_gateway_projects::github::scaleset::reconcile_quarantined_macos_on_startup(
+                    (*state).clone(),
+                    (*macos_hub).clone(),
+                ),
+            );
             // Only after resume has restored the seed holds of every running copy.
             laravel::task::spawn(orbit_gateway_instances::operations::replicas::recover(
                 (*state).clone(),
@@ -1482,7 +1491,8 @@ mod tests {
             let op0 = Uuid::new_v4();
             let op1 = Uuid::new_v4();
             let op_dup_slot = Uuid::new_v4();
-            for op in [op0, op1, op_dup_slot] {
+            let op_dup_label = Uuid::new_v4();
+            for op in [op0, op1, op_dup_slot, op_dup_label] {
                 db::sql(
                     "INSERT INTO operations (id, node, kind, params, status, created_at)
                      VALUES (?1, 'nick', 'ci.scaleset_macos_native', '{}', 'running', '2026-12-15T18:00:00Z')",
@@ -1497,6 +1507,7 @@ mod tests {
             let rec = |operation_id: Uuid,
                        run_id: &'static str,
                        host_slot: Option<u8>,
+                       scale_set_name: &'static str,
                        job_name: &'static str,
                        job_id: i64| mdb::NewAssignmentRecord {
                 operation_id,
@@ -1508,7 +1519,7 @@ mod tests {
                 installation_id: 164_772_419,
                 repository: "hardimpactdev/orbit-ci-nick-proof",
                 repository_id: 1_500_000_001,
-                scale_set_name: "orbit-ci-nick-macos-proof",
+                scale_set_name,
                 runner_group_id: 1,
                 workflow_path: ".github/workflows/orbit-nick-macos-proof.yml",
                 git_ref: "refs/heads/main",
@@ -1519,19 +1530,53 @@ mod tests {
                 job_id,
             };
 
-            mdb::insert_assignment(&rec(op0, "nick-0", Some(0), "job-a", 1), now)
-                .await
-                .unwrap();
-            mdb::insert_assignment(&rec(op1, "nick-1", Some(1), "job-b", 2), now)
-                .await
-                .unwrap();
+            mdb::insert_assignment(
+                &rec(op0, "nick-0", Some(0), "orbit-ci-nick-macos-proof-a", "job-a", 1),
+                now,
+            )
+            .await
+            .unwrap();
+            mdb::insert_assignment(
+                &rec(op1, "nick-1", Some(1), "orbit-ci-nick-macos-proof-b", "job-b", 2),
+                now,
+            )
+            .await
+            .unwrap();
+            // Same-label collision on a distinct job must fail SQLite partial unique index.
+            let label_err = mdb::insert_assignment(
+                &rec(
+                    op_dup_label,
+                    "nick-dup-label",
+                    None,
+                    "orbit-ci-nick-macos-proof-a",
+                    "job-d",
+                    4,
+                ),
+                now,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(label_err.contains("UNIQUE constraint failed"), "{label_err}");
+
             mdb::mark_assignment_quarantined(op0, false, false, "unverified slot 0", now)
                 .await
                 .unwrap();
-            let err = mdb::insert_assignment(&rec(op_dup_slot, "nick-2", Some(0), "job-c", 3), now)
-                .await
-                .unwrap_err()
-                .to_string();
+            // Distinct label targeting quarantined slot 0 must fail SQLite host-slot unique index.
+            let err = mdb::insert_assignment(
+                &rec(
+                    op_dup_slot,
+                    "nick-2",
+                    Some(0),
+                    "orbit-ci-nick-macos-proof-c",
+                    "job-c",
+                    3,
+                ),
+                now,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(err.contains("UNIQUE constraint failed"), "{err}");
 
             migrate().await.unwrap();

@@ -162,6 +162,45 @@ pub struct RunnerInfo {
     pub name: String,
     #[serde(default)]
     pub runner_scale_set_id: Option<i64>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub busy: Option<bool>,
+    #[serde(default)]
+    pub assigned_request: Option<Value>,
+}
+
+impl RunnerInfo {
+    /// Returns whether GitHub currently reports this runner as busy or online.
+    #[must_use]
+    pub fn is_busy_or_online(&self) -> bool {
+        self.busy == Some(true)
+            || self.assigned_request.is_some()
+            || self
+                .status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("online"))
+    }
+}
+
+/// Classification of a Scale Set queue poll error distinguishing genuinely transient upstream
+/// failures (HTTP 429, 5xx, or transport failures) from fatal protocol/auth/4xx errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollMessageError {
+    /// HTTP 429, 5xx, or network/transport failure safe to retry boundedly without advancing the
+    /// message cursor.
+    Transient(ScaleSetError),
+    /// Malformed payload, protocol error, untrusted URL, or non-retryable 4xx failure.
+    Fatal(ScaleSetError),
+}
+
+impl PollMessageError {
+    #[must_use]
+    pub fn into_scale_set_error(self) -> ScaleSetError {
+        match self {
+            Self::Transient(err) | Self::Fatal(err) => err,
+        }
+    }
 }
 
 /// Result of `generatejitconfig`: runner metadata plus redacted one-use [`JitConfig`].
@@ -420,22 +459,37 @@ impl ScaleSetClient {
         session_id: &str,
         owner_name: &str,
     ) -> Result<ScaleSetSession, ScaleSetError> {
-        let mut url = self.endpoint(&format!(
-            "/_apis/runtime/runnerscalesets/{scale_set_id}/sessions/{session_id}"
-        ))?;
+        self.refresh_session_classified(scale_set_id, session_id, owner_name)
+            .await
+            .map_err(PollMessageError::into_scale_set_error)
+    }
+
+    async fn refresh_session_classified(
+        &self,
+        scale_set_id: i64,
+        session_id: &str,
+        owner_name: &str,
+    ) -> Result<ScaleSetSession, PollMessageError> {
+        let mut url = self
+            .endpoint(&format!(
+                "/_apis/runtime/runnerscalesets/{scale_set_id}/sessions/{session_id}"
+            ))
+            .map_err(PollMessageError::Fatal)?;
         url.query_pairs_mut()
             .append_pair("api-version", API_VERSION);
-        let (status, body) = send_bounded_secret(
+        let (status, body) = send_bounded_secret_classified(
             self.admin_request(Method::PATCH, url, READ_TIMEOUT),
             "refresh scale set session",
         )
         .await?;
         if status != 200 {
-            return Err(ScaleSetError::UpstreamUnavailable(format!(
+            let err = ScaleSetError::UpstreamUnavailable(format!(
                 "refresh scale set session failed (HTTP {status})"
-            )));
+            ));
+            return Err(classify_http_status_error(status, err));
         }
         self.parse_session(&body, owner_name)
+            .map_err(PollMessageError::Fatal)
     }
 
     fn parse_session(
@@ -511,20 +565,46 @@ impl ScaleSetClient {
         max_capacity: u32,
         timeout: Duration,
     ) -> Result<Option<ScaleSetMessage>, ScaleSetError> {
+        self.get_message_classified(
+            scale_set_id,
+            session,
+            last_message_id,
+            max_capacity,
+            timeout,
+        )
+        .await
+        .map_err(PollMessageError::into_scale_set_error)
+    }
+
+    /// Like [`Self::get_message`], preserving whether an upstream failure is genuinely transient
+    /// (HTTP 429, 5xx, or transport error) vs fatal (malformed payload, protocol violation, or
+    /// non-retryable 4xx).
+    pub async fn get_message_classified(
+        &self,
+        scale_set_id: i64,
+        session: &mut ScaleSetSession,
+        last_message_id: i64,
+        max_capacity: u32,
+        timeout: Duration,
+    ) -> Result<Option<ScaleSetMessage>, PollMessageError> {
         match self
             .get_message_once(session, last_message_id, max_capacity, timeout)
             .await
         {
             Ok(msg) => Ok(msg),
-            Err(SessionCallError::TokenExpired) => {
+            Err(PollSessionError::TokenExpired) => {
                 *session = self
-                    .refresh_session(scale_set_id, &session.session_id, &session.owner_name)
+                    .refresh_session_classified(
+                        scale_set_id,
+                        &session.session_id,
+                        &session.owner_name,
+                    )
                     .await?;
                 self.get_message_once(session, last_message_id, max_capacity, timeout)
                     .await
-                    .map_err(SessionCallError::into_scale_set_error)
+                    .map_err(PollSessionError::into_poll_error)
             }
-            Err(other) => Err(other.into_scale_set_error()),
+            Err(other) => Err(other.into_poll_error()),
         }
     }
 
@@ -534,7 +614,7 @@ impl ScaleSetClient {
         last_message_id: i64,
         max_capacity: u32,
         timeout: Duration,
-    ) -> Result<Option<ScaleSetMessage>, SessionCallError> {
+    ) -> Result<Option<ScaleSetMessage>, PollSessionError> {
         let mut url = session.message_queue_url.clone();
         if last_message_id > 0 {
             let existing: Vec<(String, String)> = url
@@ -557,31 +637,35 @@ impl ScaleSetClient {
             .header("Accept", ACCEPT_SCALESET)
             .header(HEADER_SCALESET_MAX_CAPACITY, max_capacity.to_string())
             .user_agent(USER_AGENT);
-        let (status, body) = match send_bounded_allow_timeout(req, "get scale set message")
-            .await
-            .map_err(SessionCallError::Other)?
-        {
-            Some(pair) => pair,
-            None => return Ok(None),
-        };
+        let (status, body) =
+            match send_bounded_allow_timeout_classified(req, "get scale set message")
+                .await
+                .map_err(PollSessionError::Poll)?
+            {
+                Some(pair) => pair,
+                None => return Ok(None),
+            };
         if status == 202 {
             return Ok(None);
         }
         if status == 401 {
-            return Err(SessionCallError::TokenExpired);
+            return Err(PollSessionError::TokenExpired);
         }
         if status != 200 {
-            return Err(SessionCallError::Other(ScaleSetError::UpstreamUnavailable(
-                format!("get scale set message failed (HTTP {status})"),
+            let err = ScaleSetError::UpstreamUnavailable(format!(
+                "get scale set message failed (HTTP {status})"
+            ));
+            return Err(PollSessionError::Poll(classify_http_status_error(
+                status, err,
             )));
         }
         let raw: RawMessage = serde_json::from_slice(trim_bom(&body)).map_err(|_| {
-            SessionCallError::Other(ScaleSetError::UpstreamUnavailable(
+            PollSessionError::Poll(PollMessageError::Fatal(ScaleSetError::UpstreamUnavailable(
                 "malformed scale set message".into(),
-            ))
+            )))
         })?;
-        let jobs =
-            parse_job_messages(&raw.message_type, &raw.body).map_err(SessionCallError::Other)?;
+        let jobs = parse_job_messages(&raw.message_type, &raw.body)
+            .map_err(|err| PollSessionError::Poll(PollMessageError::Fatal(err)))?;
         Ok(Some(ScaleSetMessage {
             message_id: raw.message_id,
             message_type: raw.message_type,
@@ -648,6 +732,12 @@ impl ScaleSetClient {
         session: &mut ScaleSetSession,
         runner_request_id: i64,
     ) -> Result<(), ScaleSetError> {
+        if runner_request_id <= 0 {
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "refusing acquirejobs for non-positive runnerRequestId (runnerRequestId={})",
+                runner_request_id_category(runner_request_id)
+            )));
+        }
         match self
             .acquire_job_once(scale_set_id, session, runner_request_id)
             .await
@@ -881,10 +971,126 @@ impl SessionCallError {
     }
 }
 
+enum PollSessionError {
+    TokenExpired,
+    Poll(PollMessageError),
+}
+
+impl PollSessionError {
+    fn into_poll_error(self) -> PollMessageError {
+        match self {
+            Self::TokenExpired => PollMessageError::Fatal(ScaleSetError::UpstreamUnavailable(
+                "scale set session message queue token expired".into(),
+            )),
+            Self::Poll(err) => err,
+        }
+    }
+}
+
+fn classify_http_status_error(status: u16, err: ScaleSetError) -> PollMessageError {
+    if status == 429 || (500..600).contains(&status) {
+        PollMessageError::Transient(err)
+    } else {
+        PollMessageError::Fatal(err)
+    }
+}
+
+/// Safe static category for an inner Scale Set job `messageType` (never echoes untrusted input).
+#[must_use]
+pub(crate) fn message_type_category(raw: &str) -> &'static str {
+    match raw {
+        "JobAvailable" => "JobAvailable",
+        "JobAssigned" => "JobAssigned",
+        "JobStarted" => "JobStarted",
+        "JobCompleted" => "JobCompleted",
+        "" => "missing",
+        _ => "unknown",
+    }
+}
+
+/// Safe static category for a numeric `runnerRequestId` (never echoes arbitrary upstream values).
+#[must_use]
+pub(crate) fn runner_request_id_category(id: i64) -> &'static str {
+    match id.cmp(&0) {
+        std::cmp::Ordering::Less => "negative",
+        std::cmp::Ordering::Equal => "zero",
+        std::cmp::Ordering::Greater => "positive",
+    }
+}
+
+/// Parses a canonical hyphenated non-nil UUID from a queue `jobId` string.
+#[must_use]
+pub(crate) fn parse_non_nil_queue_uuid(raw: &str) -> Option<Uuid> {
+    if raw.is_empty() || raw != raw.trim() {
+        return None;
+    }
+    let parsed = Uuid::parse_str(raw).ok()?;
+    if parsed.is_nil() {
+        return None;
+    }
+    if parsed.hyphenated().to_string().eq_ignore_ascii_case(raw) {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+/// Safe static category for a queue `jobId` string (never echoes untrusted raw values).
+#[must_use]
+pub(crate) fn queue_job_id_category(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "missing";
+    }
+    if raw != trimmed {
+        return "malformed";
+    }
+    match Uuid::parse_str(raw) {
+        Ok(uuid) if uuid.is_nil() => "nil_uuid",
+        Ok(uuid) if uuid.hyphenated().to_string().eq_ignore_ascii_case(raw) => "valid_uuid",
+        Ok(_) | Err(_) => "non_uuid",
+    }
+}
+
+fn message_type_json_category(item: &Value) -> &'static str {
+    match item.get("messageType") {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::String(s)) => message_type_category(s),
+        Some(_) => "non_string",
+    }
+}
+
+fn runner_request_id_json_category(item: &Value) -> &'static str {
+    match item.get("runnerRequestId") {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(id) => runner_request_id_category(id),
+            None => "non_integer",
+        },
+        Some(_) => "non_numeric",
+    }
+}
+
+fn job_id_json_category(item: &Value) -> &'static str {
+    match item.get("jobId") {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::String(s)) => queue_job_id_category(s),
+        Some(_) => "non_string",
+    }
+}
+
 fn parse_job_messages(message_type: &str, body: &str) -> Result<Vec<JobMessage>, ScaleSetError> {
     if message_type != "RunnerScaleSetJobMessages" {
+        let envelope_cat = if message_type.trim().is_empty() {
+            "missing"
+        } else {
+            "unknown"
+        };
         return Err(ScaleSetError::UpstreamUnavailable(format!(
-            "unsupported scale set message type: {message_type}"
+            "unsupported scale set envelope messageType (messageType={envelope_cat})"
         )));
     }
     if body.trim().is_empty() {
@@ -895,8 +1101,13 @@ fn parse_job_messages(message_type: &str, body: &str) -> Result<Vec<JobMessage>,
     })?;
     let mut parsed = Vec::with_capacity(items.len());
     for item in items {
+        let msg_type_cat = message_type_json_category(&item);
+        let req_id_cat = runner_request_id_json_category(&item);
+        let job_id_cat = job_id_json_category(&item);
         let base: JobMessageBase = serde_json::from_value(item).map_err(|_| {
-            ScaleSetError::UpstreamUnavailable("malformed job message entry".into())
+            ScaleSetError::UpstreamUnavailable(format!(
+                "malformed job message entry (messageType={msg_type_cat}, runnerRequestId={req_id_cat}, jobId={job_id_cat})"
+            ))
         })?;
         parsed.push(JobMessage::from_base(base));
     }
@@ -920,24 +1131,39 @@ pub(crate) async fn send_bounded_secret(
     Ok((status, Zeroizing::new(body)))
 }
 
-async fn send_bounded(req: PendingRequest, label: &str) -> Result<(u16, Vec<u8>), ScaleSetError> {
-    send_bounded_inner(req, label, false)
+async fn send_bounded_secret_classified(
+    req: PendingRequest,
+    label: &str,
+) -> Result<(u16, Zeroizing<Vec<u8>>), PollMessageError> {
+    let (status, body) = send_bounded_inner_classified(req, label, false)
         .await?
+        .ok_or_else(|| {
+            PollMessageError::Transient(ScaleSetError::UpstreamUnavailable(format!(
+                "{label}: request timed out"
+            )))
+        })?;
+    Ok((status, Zeroizing::new(body)))
+}
+
+async fn send_bounded(req: PendingRequest, label: &str) -> Result<(u16, Vec<u8>), ScaleSetError> {
+    send_bounded_inner_classified(req, label, false)
+        .await
+        .map_err(PollMessageError::into_scale_set_error)?
         .ok_or_else(|| ScaleSetError::UpstreamUnavailable(format!("{label}: request timed out")))
 }
 
-async fn send_bounded_allow_timeout(
+async fn send_bounded_allow_timeout_classified(
     req: PendingRequest,
     label: &str,
-) -> Result<Option<(u16, Vec<u8>)>, ScaleSetError> {
-    send_bounded_inner(req, label, true).await
+) -> Result<Option<(u16, Vec<u8>)>, PollMessageError> {
+    send_bounded_inner_classified(req, label, true).await
 }
 
-async fn send_bounded_inner(
+async fn send_bounded_inner_classified(
     req: PendingRequest,
     label: &str,
     allow_timeout: bool,
-) -> Result<Option<(u16, Vec<u8>)>, ScaleSetError> {
+) -> Result<Option<(u16, Vec<u8>)>, PollMessageError> {
     let response = match req.stream().await {
         Ok(res) => res,
         Err(err) if allow_timeout && err.is_timeout() => return Ok(None),
@@ -947,9 +1173,9 @@ async fn send_bounded_inner(
                 op = label,
                 "Scale Set request failed"
             );
-            return Err(ScaleSetError::UpstreamUnavailable(format!(
-                "{label}: request failed"
-            )));
+            return Err(PollMessageError::Transient(
+                ScaleSetError::UpstreamUnavailable(format!("{label}: request failed")),
+            ));
         }
     };
     let status = response.status().as_u16();
@@ -958,6 +1184,10 @@ async fn send_bounded_inner(
         .and_then(|v| v.parse().ok());
     let body = orbit_http::read_bounded_stream(length, response.chunks(), BODY_LIMIT)
         .await
-        .map_err(|_| ScaleSetError::UpstreamUnavailable(format!("{label}: body exceeded limit")))?;
+        .map_err(|_| {
+            PollMessageError::Fatal(ScaleSetError::UpstreamUnavailable(format!(
+                "{label}: body exceeded limit"
+            )))
+        })?;
     Ok(Some((status, body)))
 }

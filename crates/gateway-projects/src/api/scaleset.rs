@@ -47,7 +47,8 @@ use crate::github::scaleset::{
     PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_NODE, PRIVATE_PROOF_ORGANIZATION,
     PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_REPOSITORY_NAME, PRIVATE_PROOF_RUN_ATTEMPT,
     PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH, PrivateRepoTarget, ProofConfig,
-    ScaleSetScope, pinned_private_proof_repository_id, run_macos_assignment, run_proof,
+    ScaleSetScope, pinned_private_proof_repository_id, reconcile_quarantined_macos_state,
+    run_macos_assignment, run_proof,
 };
 
 /// Operation kind recorded in SQLite for `ci:scaleset:proof`.
@@ -336,6 +337,18 @@ async fn start_macos_native(
         "teardown_timeout_seconds": validated.teardown_timeout.as_secs(),
     });
 
+    // Verified quarantine recovery pre-admission: short-circuits with zero NATS/GitHub calls when
+    // no quarantined records exist; clears quarantine ONLY when both Technician and Hub cleanup
+    // positively verify.
+    reconcile_quarantined_macos_state(
+        &state,
+        &hub,
+        &node.name,
+        Some(&validated.approved_job.scale_set_name),
+    )
+    .await
+    .map_err(|err| ApiError::conflict("scaleset.state_error", err.to_string()))?;
+
     let op_claim = db::transaction(async |_| {
         let occupancy = mdb::host_slot_occupancy(&node.name).await?;
         if occupancy.quarantined_slots >= MACOS_NATIVE_HOST_SLOT_COUNT {
@@ -347,23 +360,40 @@ async fn start_macos_native(
                 ),
             )));
         }
-        if let Some(existing_set) = mdb::active_or_quarantined_set(
-            validated.approved_job.target.repository_id,
-            &validated.approved_job.scale_set_name,
-        )
-        .await?
-            && existing_set.phase == mdb::SetPhase::Quarantined
+        let existing_set =
+            mdb::active_or_quarantined_set_by_label(&validated.approved_job.scale_set_name).await?;
+        if let Some(ref set_rec) = existing_set
+            && set_rec.phase == mdb::SetPhase::Quarantined
         {
             return Ok(Err(ApiError::conflict(
                 "ci.scaleset_quarantined",
                 format!(
                     "Previous Scale Set {} for {} is quarantined pending verified cleanup: {}",
-                    existing_set.scale_set_name,
-                    existing_set.repository,
-                    existing_set
+                    set_rec.scale_set_name,
+                    set_rec.repository,
+                    set_rec
                         .quarantine_reason
                         .as_deref()
                         .unwrap_or("ambiguous teardown")
+                ),
+            )));
+        }
+        let existing_label =
+            mdb::find_active_or_quarantined_by_label(&validated.approved_job.scale_set_name)
+                .await?;
+        if let Some(ref assign_rec) = existing_label
+            && assign_rec.phase == mdb::AssignmentPhase::Quarantined
+        {
+            return Ok(Err(ApiError::conflict(
+                "ci.scaleset_quarantined",
+                format!(
+                    "Previous assignment {} for label {} is quarantined pending verified cleanup: {}",
+                    assign_rec.run_id,
+                    assign_rec.scale_set_name,
+                    assign_rec
+                        .quarantine_reason
+                        .as_deref()
+                        .unwrap_or("ambiguous cleanup")
                 ),
             )));
         }
@@ -381,6 +411,24 @@ async fn start_macos_native(
                 format!(
                     "Workflow job {} (id {}) in run {} attempt {} is already tracked by assignment {}.",
                     dup.job_name, dup.job_id, dup.workflow_run_id, dup.run_attempt, dup.run_id
+                ),
+            )));
+        }
+        if let Some(ref assign_rec) = existing_label {
+            return Ok(Err(ApiError::conflict(
+                "ci.scaleset_busy",
+                format!(
+                    "Scale Set label {} is already in use by active assignment {} (single-job per label).",
+                    assign_rec.scale_set_name, assign_rec.run_id
+                ),
+            )));
+        }
+        if let Some(ref set_rec) = existing_set {
+            return Ok(Err(ApiError::conflict(
+                "ci.scaleset_busy",
+                format!(
+                    "Scale Set {} is still active or tearing down ({:?}); retry after cleanup settles.",
+                    set_rec.scale_set_name, set_rec.phase
                 ),
             )));
         }

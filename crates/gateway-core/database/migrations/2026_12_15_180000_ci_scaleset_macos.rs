@@ -1,10 +1,13 @@
 use laravel::db::Transaction;
 
-/// Durable, strictly non-secret ownership, host-wide 2-slot reservation, and quarantine tables for
-/// opt-in private native macOS GitHub Actions Scale Set workloads (`ci.scaleset_macos_native`).
+/// Durable, strictly non-secret ownership, host-wide 2-slot reservation, per-label exclusivity,
+/// and quarantine tables for opt-in private native macOS GitHub Actions Scale Set workloads
+/// (`ci.scaleset_macos_native`).
 ///
 /// Enforces at the SQLite level across restarts:
-/// - At most 1 active or quarantined Hub-owned Scale Set per `(repository_id, scale_set_name)`.
+/// - At most 1 active or quarantined Hub-owned Scale Set per `scale_set_name`.
+/// - At most 1 active or quarantined assignment per `scale_set_name` (preventing live same-label
+///   collisions because real GitHub JIT configs bind to a Scale Set rather than a `runnerRequestId`).
 /// - At most 1 active or quarantined assignment per `(node, host_slot)` for `host_slot IN (0, 1)`,
 ///   implementing the host-wide hard cap of 2 concurrent slots across all projects without VM
 ///   dependencies.
@@ -31,7 +34,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             updated_at TEXT NOT NULL
         )",
         "CREATE UNIQUE INDEX idx_ci_scaleset_macos_sets_active
-         ON ci_scaleset_macos_sets (repository_id, scale_set_name)
+         ON ci_scaleset_macos_sets (scale_set_name)
          WHERE phase != 'cleaned'",
         "CREATE TABLE ci_scaleset_macos_assignments (
             operation_id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE,
@@ -55,6 +58,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             job_id INTEGER NOT NULL,
             scale_set_id INTEGER,
             runner_request_id INTEGER,
+            queue_job_id TEXT,
             runner_name TEXT,
             runner_id INTEGER,
             order_id TEXT,
@@ -69,6 +73,9 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         "CREATE UNIQUE INDEX idx_ci_scaleset_macos_active_slot
          ON ci_scaleset_macos_assignments (node, host_slot)
          WHERE host_slot IS NOT NULL AND phase != 'cleaned'",
+        "CREATE UNIQUE INDEX idx_ci_scaleset_macos_active_label
+         ON ci_scaleset_macos_assignments (scale_set_name)
+         WHERE phase != 'cleaned'",
         "CREATE UNIQUE INDEX idx_ci_scaleset_macos_active_job
          ON ci_scaleset_macos_assignments (repository_id, workflow_run_id, run_attempt, job_id)
          WHERE phase != 'cleaned'",
