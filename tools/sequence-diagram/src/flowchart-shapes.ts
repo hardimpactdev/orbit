@@ -2,7 +2,7 @@ import { icon } from './icons.ts';
 import { esc } from './renderer.ts';
 import type { IconForm, LayoutNode, OrbitIconName, OrbitTone } from './flowchart-types.ts';
 
-function fmt(n: number): string {
+export function fmt(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, '');
 }
 

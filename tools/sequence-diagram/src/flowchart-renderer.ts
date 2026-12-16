@@ -1,17 +1,13 @@
 import { decode, esc } from './renderer.ts';
 import { parseFlowchart } from './flowchart-parser.ts';
 import { layoutFlowchart } from './flowchart-layout.ts';
-import { renderNodeShape, renderOrbitIconChip, toneVar } from './flowchart-shapes.ts';
+import { fmt, renderNodeShape, renderOrbitIconChip, toneVar } from './flowchart-shapes.ts';
 import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, FormattedLine, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
 
 let patternCounter = 0;
 
 function escAttr(s: string): string {
   return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
-
-function fmt(n: number): string {
-  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, '');
 }
 
 function renderFormattedLine(spans: FormattedLine, baseBold: boolean): string {

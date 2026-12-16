@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Build a standalone classic script using Node 24's type erasure. The four
-// modules share one closure, in dependency order, with no external imports.
+// Build a standalone classic script using Node 24's type erasure. The modules
+// share one closure, in dependency order, with no external imports.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { join } from 'node:path';
@@ -9,7 +9,16 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const targets = ['docs'];
-const modules = ['icons', 'parser', 'renderer', 'panel'];
+const modules = [
+  'icons',
+  'parser',
+  'renderer',
+  'panel',
+  'flowchart-shapes',
+  'flowchart-parser',
+  'flowchart-layout',
+  'flowchart-renderer',
+];
 
 function source(name) {
   return readFileSync(new URL(`./src/${name}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -17,7 +26,7 @@ function source(name) {
 
 function compile(name) {
   const js = stripTypeScriptTypes(source(`${name}.ts`))
-    .replace(/^import \{ [\w, ]+ \} from '\.\/\w+\.ts';$/gm, '')
+    .replace(/^import \{ [\w, ]+ \} from '\.\/[\w-]+\.ts';$/gm, '')
     .replace(/^export (?=const |function )/gm, '')
     .replace(/[ \t]+$/gm, '')
     .trim();
@@ -35,9 +44,12 @@ const api = Object.freeze({
   ARROWS: Object.freeze(ARROWS),
   ICONS: Object.freeze(ICON_NAMES),
   LIMITS: DEFAULT_LIMITS,
+  FLOWCHART_LIMITS: DEFAULT_FLOWCHART_LIMITS,
   parse: parseSequenceDiagram,
   renderSvg: renderSequenceDiagramSvg,
   createChart: createSequenceDiagramElement,
+  parseFlowchart,
+  renderFlowchartSvg,
 });
 globalThis.OrbitSequenceDiagram = api;
 const ready = globalThis.__orbitSequenceDiagramReady;
@@ -46,7 +58,7 @@ if (Array.isArray(ready)) {
 }
 })();
 `;
-  const css = source('flow.css');
+  const css = `${source('flow.css').trimEnd()}\n\n${source('flowchart.css').trimEnd()}\n`;
   if (/<\/script/i.test(js) || /<\/style/i.test(css)) throw new Error('Unsafe inline asset');
   new Script(js, { filename: 'sequence-diagram.js' });
   return { 'sequence-diagram.js': js, 'flow.css': css };

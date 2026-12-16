@@ -1,3 +1,4 @@
+import { utf8ByteLength } from './parser.ts';
 import type { ClassDefStyle, EdgeHead, EdgeLineStyle, EdgeRoutingStyle, FlowchartConfig, FlowchartDirection, FlowchartLimits, FlowEdge, FlowNode, FlowSubgraph, IconForm, MediaLabelPos, NodeMediaSpec, NodeShape, OrbitIconName, OrbitTone, ParsedFlowchart } from './flowchart-types.ts';
 
 export const DEFAULT_FLOWCHART_LIMITS: Readonly<FlowchartLimits> = Object.freeze({
@@ -325,13 +326,6 @@ const NAMED_COLORS: Record<string, [number, number, number]> = {
   white: [255, 255, 255],
   black: [17, 24, 39],
 };
-
-function utf8ByteLength(value: string): number {
-  if (typeof TextEncoder === 'function') {
-    return new TextEncoder().encode(value).length;
-  }
-  return value.length;
-}
 
 function parseCssColor(raw: string): [number, number, number] | null {
   const s = raw.trim().toLowerCase();
