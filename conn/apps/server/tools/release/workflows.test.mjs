@@ -1,7 +1,7 @@
 // Pull request jobs run on GitHub-hosted runners (with seven reviewed self-hosted macOS CI
-// opt-in exceptions: ci.yml macos-agent on orbit-mini-vm, plus ci.yml release-agent-darwin,
-// macos-ipc.yml swift, conn-gpui-checks.yml macos, conn-ios-checks.yml apple, and
-// apple-signing-inputs.yml build-station/build-commander on orbit-nick):
+// opt-in exceptions, all on orbit-nick behind ORBIT_NICK_CI_ENABLED: ci.yml macos-agent and
+// release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos, conn-ios-checks.yml
+// apple, and apple-signing-inputs.yml build-station/build-commander):
 // node --test tools/release/workflows.test.mjs
 // Reads every workflow of the repository that holds this folder (Orbit's .github and the Conn
 // tree's own .github, or Conn's alone in nckrtl/conn). The signer's prerequisites (README.md)
@@ -109,11 +109,10 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
 
   const callable = (job) => `name: x\non:\n  workflow_call:\n  workflow_dispatch:\njobs:\n${job}`;
   for (const reviewed of reviewedList) {
-    const isMiniVm = reviewed.runsOn.includes("'orbit-mini-vm'");
-    const flagVar = isMiniVm ? "ORBIT_MINI_VM_ENABLED" : "ORBIT_NICK_CI_ENABLED";
-    const otherFlagVar = isMiniVm ? "ORBIT_NICK_CI_ENABLED" : "ORBIT_MINI_VM_ENABLED";
-    const runnerLabel = isMiniVm ? "orbit-mini-vm" : "orbit-nick";
-    const otherRunnerLabel = isMiniVm ? "orbit-nick" : "orbit-mini-vm";
+    const flagVar = "ORBIT_NICK_CI_ENABLED";
+    const otherFlagVar = "ORBIT_MINI_VM_ENABLED";
+    const runnerLabel = "orbit-nick";
+    const otherRunnerLabel = "orbit-mini-vm";
     NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false, reviewed.workflow);
     const makeDoc = (jobName = reviewed.job, expr = reviewed.runsOn) =>
       (reviewed.allowWorkflowCall ? callable : workflow)(`  ${jobName}:\n    runs-on: ${expr}\n`);
@@ -231,14 +230,15 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  * The only jobs allowed on a runner that is not GitHub-hosted:
  * - Orbit's nightly Core YAML job (schedule and manual runs on main, an isolated task runner that
  *   is not the signing Mac, contents: read only);
- * - The seven reviewed macOS CI/build opt-in jobs under `REVIEWED_PR_SELF_HOSTED_RUNS_ON`:
- *   - `.github/workflows/ci.yml` `macos-agent` (`ORBIT_MINI_VM_ENABLED` -> `orbit-mini-vm`),
- *   - `.github/workflows/ci.yml` `release-agent-darwin` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
- *   - `.github/workflows/macos-ipc.yml` `swift` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
- *   - `.github/workflows/conn-gpui-checks.yml` `macos` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
- *   - `.github/workflows/conn-ios-checks.yml` `apple` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
- *   - `.github/workflows/apple-signing-inputs.yml` `build-station` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
- *   - `.github/workflows/apple-signing-inputs.yml` `build-commander` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`).
+ * - The seven reviewed macOS CI/build opt-in jobs under `REVIEWED_PR_SELF_HOSTED_RUNS_ON`
+ *   (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
+ *   - `.github/workflows/ci.yml` `macos-agent`,
+ *   - `.github/workflows/ci.yml` `release-agent-darwin`,
+ *   - `.github/workflows/macos-ipc.yml` `swift`,
+ *   - `.github/workflows/conn-gpui-checks.yml` `macos`,
+ *   - `.github/workflows/conn-ios-checks.yml` `apple`,
+ *   - `.github/workflows/apple-signing-inputs.yml` `build-station`,
+ *   - `.github/workflows/apple-signing-inputs.yml` `build-commander`.
  * None runs on the signing Mac, none uses secrets, and no workflow names `conn-mac-release`.
  * `conn-server-release.yml`, attest/verify jobs, and all Linux jobs stay GitHub-hosted for every event.
  */

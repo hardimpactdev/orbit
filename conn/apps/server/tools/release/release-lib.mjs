@@ -1081,14 +1081,15 @@ function selfHostedMacRunsOn(flagVar, runnerLabel) {
 }
 
 /**
- * The seven reviewed non-hosted `runs-on` exceptions for macOS CI/build jobs:
- * - `.github/workflows/ci.yml` `macos-agent` (`ORBIT_MINI_VM_ENABLED` -> `orbit-mini-vm`)
- * - `.github/workflows/ci.yml` `release-agent-darwin` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
- * - `.github/workflows/macos-ipc.yml` `swift` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
- * - `.github/workflows/conn-gpui-checks.yml` `macos` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
- * - `.github/workflows/conn-ios-checks.yml` `apple` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
- * - `.github/workflows/apple-signing-inputs.yml` `build-station` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
- * - `.github/workflows/apple-signing-inputs.yml` `build-commander` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
+ * The seven reviewed non-hosted `runs-on` exceptions for macOS CI/build jobs (all routed via
+ * `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
+ * - `.github/workflows/ci.yml` `macos-agent`
+ * - `.github/workflows/ci.yml` `release-agent-darwin`
+ * - `.github/workflows/macos-ipc.yml` `swift`
+ * - `.github/workflows/conn-gpui-checks.yml` `macos`
+ * - `.github/workflows/conn-ios-checks.yml` `apple`
+ * - `.github/workflows/apple-signing-inputs.yml` `build-station`
+ * - `.github/workflows/apple-signing-inputs.yml` `build-commander`
  * Each routes to its fixed self-hosted runner label only under its exact expression on
  * `hardimpactdev/orbit` for trusted human same-repo PRs, same-repo PRs authored and triggered by
  * the official `orbit-nckrtl[bot]` GitHub App user ID 331678173, human pushes to `main`, or
@@ -1103,7 +1104,7 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/ci.yml",
     job: "macos-agent",
     allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
   }),
   Object.freeze({
     workflow: ".github/workflows/ci.yml",
@@ -1205,8 +1206,7 @@ export function hostedRunsOn(runsOn) {
 /**
  * Problems of one workflow file: every job that a `pull_request` or `pull_request_target` event
  * can start must run on a GitHub-hosted runner, same-repository pull requests included, except the
- * three reviewed `orbit-mini-vm` opt-in routing expressions (`REVIEWED_PR_SELF_HOSTED_RUNS_ON`:
- * `ci.yml` `macos-agent`, `conn-gpui-checks.yml` `macos`, and `conn-ios-checks.yml` `apple`, none
+ * seven reviewed `orbit-nick` opt-in routing expressions (`REVIEWED_PR_SELF_HOSTED_RUNS_ON`, none
  * of which is ever counted as GitHub-hosted). A reusable workflow (`workflow_call`) counts as one
  * a pull request can start. A job that calls a reusable workflow of this repository's
  * `.github/workflows` is checked through that file; any other `uses:` is refused. A job whose
