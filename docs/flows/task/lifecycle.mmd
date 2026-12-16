@@ -7,6 +7,7 @@ sequenceDiagram
   %% not built yet: removing the unused `failed` status, so `completed` and `cancelled` are a task's only ends; today `failed` is still a stored status in the `Task` schema and the `status` filter of `task:list`, though no step moves a task to it
   %% not built yet: folding the `factory` extension into `tasks`, so the tasks extension owns every reaction to its own open pull request, with `auto_merge` and `maintenance` kept as separate per-Project settings (see `task/publish-and-merge`)
   %% not built yet: `task:cancel` closes an open pull request on GitHub (see `task/cancel`); today it leaves the pull request open
+  %% not built yet: the review round guard (task #138 looped 68 times between its implementer and its reviewer on 2026-12-16): a delivery that names the commit the reviewer last rejected is refused as a failed check, and the third `changes_requested` on one piece of work stops the loop with the new attention reason `review_limit` instead of queuing a fourth implementer turn
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -85,19 +86,58 @@ sequenceDiagram
   loop each subtask in position order, or the task's own deliverables
     G->>I: Implementer agent turn<br/>running
     I-->>G: Delivery receipt<br/>candidate commit
-    G->>I: Run the Project check<br/>tasks.check
-    %%> What it does:
-    %%> - a failed check sends the output back to the implementer; after three consecutive failed repairs the task needs attention with reason `check_failed`
-    G->>I: Reviewer agent turn<br/>reviewing
-    I-->>G: Review receipt<br/>verdict on the checked commit
-    alt changes requested
-      G->>D: Back to running<br/>blocking findings to the implementer
-    else approved
-      G->>D: Mark the subtask completed<br/>next subtask, if any
+    %% not built yet: the unchanged candidate refusal; today the check accepts a delivery whose candidate is the clean HEAD the reviewer just rejected (`crates/agent/src/executor/instance/check.rs` only requires candidate = HEAD and a clean tree), and only a fix-up or a correction refuses an unchanged commit (`crates/ext-tasks/src/check.rs`)
+    alt delivery names the commit the reviewer last rejected on this work
+      Note over G: Refuse without running the check<br/>nothing changed since the review
+      %%> What it does:
+      %%> - refuses the delivery the same way a fix-up or a correction that names an unchanged commit is refused: a failed `tasks.check` with the reason "Nothing changed since the review. Deliver a new commit that addresses the findings."
+      %%> - the refusal counts as a failed check: the implementer gets the reason and the reviewer's last findings again, and the next failed check after three repairs in a row flags `needs_attention` with reason `check_failed`
+      %%> - it is not a review round: the round count below does not change
+      G->>I: Back to the implementer<br/>reason · last findings · failed check counted
+    else a new commit
+      G->>I: Run the Project check<br/>tasks.check
+      %%> What it does:
+      %%> - a failed check sends the output back to the implementer; after three consecutive failed repairs the task needs attention with reason `check_failed`
+      G->>I: Reviewer agent turn<br/>reviewing
+      I-->>G: Review receipt<br/>verdict on the checked commit
+      %% not built yet: counting review rounds per piece of work and the third-round stop; today every `changes_requested` review queues the implementer again with no count (`apply_review` in `crates/ext-tasks/src/workflow.rs`), and `check_failures` counts failed checks only and resets with each queued turn
+      alt changes requested, first or second time on this work
+        G->>D: Back to running<br/>findings to the implementer · round count +1 · rejected commit kept
+        %%> What it does:
+        %%> - a piece of work is the current subtask, or the task itself when it has none; the round count and the rejected commit belong to it and are stored with the task's workflow record
+      else changes requested the third time on this work
+        G->>D: Stop and flag needs_attention<br/>review_limit · last findings kept · no implementer turn sent
+        %%> What it does:
+        %%> - flags the new reason `review_limit` with the message "The reviewer requested changes three times on this work." The task stays `running` with its task Instance, agents and branch
+        %%> - the implementer turn with the reviewer's last findings is prepared but not sent, so `task:show` shows the findings and nothing runs until the operator acts
+        alt operator retries
+          C->>G: task:start<br/>one more round · see task/start
+          G->>I: Send the held implementer turn<br/>last findings · round count stays three
+          %%> What it does:
+          %%> - one more round: a fourth `changes_requested` stops again at once, an approval resets the count; the unchanged candidate refusal still applies to the next delivery
+        else operator requests changes
+          C->>G: task:request-changes
+          G--xC: 409 tasks.not_correctable<br/>acts only on an approved task held before publication
+        else operator cancels
+          C->>G: task:cancel<br/>ends the task as below · see task/cancel
+          %%> What it does:
+          %%> - the review rounds and their findings stay readable in the task's history
+        end
+      else approved
+        G->>D: Mark the subtask completed<br/>round count reset · next subtask, if any
+      end
     end
   end
   %%> What it does:
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start`
+  %% not built yet: the round count and the rejected commit kept across a nudge, a recovery through `task:start` and a Gateway restart
+  Note over G,D: Round count and rejected commit<br/>kept across a nudge · task:start · Gateway restart
+  %%> What it does:
+  %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the count and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
+  %%> - `task:start` after `turn_failed` or `missing_receipt` resends the same turn on the same piece of work and keeps both; after `review_limit` it sends the held turn with the count kept at three; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the round count kept (see `task/start`)
+  %%> - both live in the task's stored workflow record, so a Gateway restart keeps them; the restart's recovery never sends a turn held by `review_limit`
+  %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
+  %%> - a new piece of work (the next subtask, a `task:request-changes` correction, a fixup round on the open pull request) starts at zero with no rejected commit; an approval resets the count
   G->>D: Mark waiting_for_review<br/>approved commit · review_approval_id
   opt today's review_before_pr hold only: request changes before publication
     C->>G: task:request-changes<br/>tasks.request_changes · see task/request-changes

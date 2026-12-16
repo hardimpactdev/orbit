@@ -33,6 +33,10 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `ci_failed` | CI stayed red after three fixup rounds in a row on the open pull request. |
 | `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`. |
 
+<Note>
+A review round guard is being built. Each piece of work, meaning the current subtask or the task itself when it has none, gets at most three review rounds. A delivery that names the commit the reviewer last rejected is refused as a failed check because nothing changed since the review. The third time the reviewer requests changes on the same piece of work, the task stops with the new reason `review_limit` and keeps the reviewer's last findings. [`task:start`](/api/task/start) then runs one more round, and an approval or the next piece of work resets the count. Today the reviewer and the implementer can repeat rounds without a limit.
+</Note>
+
 <div className="flow-at" data-chart="task/lifecycle"></div>
 
 ### The Instance lives until the pull request merges
