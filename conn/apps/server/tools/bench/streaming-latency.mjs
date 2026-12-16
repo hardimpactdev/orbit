@@ -94,6 +94,12 @@ const env = {
   PATH: `${binDir}:${sealedEnv(root).PATH}`,
   CONN_BENCH_EVENTS_LOG: eventsLog,
   CONN_BENCH_TOKEN_INTERVAL_MS: process.env.CONN_BENCH_TOKEN_INTERVAL_MS ?? "25",
+  ...(process.env.CONN_DIRTY_WATCH !== undefined
+    ? { CONN_DIRTY_WATCH: process.env.CONN_DIRTY_WATCH }
+    : {}),
+  ...(process.env.CONN_WARM_POOL !== undefined
+    ? { CONN_WARM_POOL: process.env.CONN_WARM_POOL }
+    : {}),
 };
 delete env.T3CODE_PORT;
 delete env.T3CODE_HOST;

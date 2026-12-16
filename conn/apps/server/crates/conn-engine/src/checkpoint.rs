@@ -273,10 +273,21 @@ impl Inner {
             return;
         }
         let path = PathBuf::from(cwd);
+        let reference = git::checkpoint_ref(scope_id, run_ordinal.saturating_sub(1));
+        // Fast path: workspace watcher confirms zero edits and unchanged HEAD since `reference`
+        // was captured -> 0 ms, zero `git` subprocesses.
+        if self.dirty_watch.baseline_is_clean(&path, &reference) {
+            return;
+        }
+        let watch_gen = self.dirty_watch.begin_capture(&path);
+        // Check ref existence before `is_repository` probe: a present ref already proves a git
+        // repo and avoids an extra `git rev-parse --is-inside-work-tree` spawn.
+        if matches!(git::has_ref(&path, &reference).await, Ok(true)) {
+            return;
+        }
         if probe(&path).await != Probe::Repository {
             return;
         }
-        let reference = git::checkpoint_ref(scope_id, run_ordinal.saturating_sub(1));
         match git::has_ref(&path, &reference).await {
             Ok(true) => return,
             Ok(false) => {}
@@ -286,7 +297,10 @@ impl Inner {
             }
         }
         match tokio::time::timeout(BASELINE_BUDGET, git::capture(&path, &reference)).await {
-            Ok(Ok(_)) => {}
+            Ok(Ok(git::Captured::Ready)) => {
+                self.dirty_watch.record_clean(&path, &reference, watch_gen);
+            }
+            Ok(Ok(git::Captured::Unsupported)) => {}
             Ok(Err(e)) => eprintln!("conn-engine: checkpoint baseline capture failed: {e}"),
             Err(_) => eprintln!(
                 "conn-engine: checkpoint baseline took over 5 s; the turn starts without one"
@@ -410,9 +424,15 @@ impl Inner {
         }
         let now = json!(conn_support::time::iso_from_ms(self.clock.now_millis()));
         let reference = git::checkpoint_ref(&scope_id, ordinal);
+        let watch_gen = (folder == Probe::Repository)
+            .then(|| self.dirty_watch.begin_capture(&path))
+            .flatten();
         let status = match folder {
             Probe::Repository => match git::capture(&path, &reference).await {
-                Ok(git::Captured::Ready) => "ready",
+                Ok(git::Captured::Ready) => {
+                    self.dirty_watch.record_clean(&path, &reference, watch_gen);
+                    "ready"
+                }
                 Ok(git::Captured::Unsupported) => "missing",
                 Err(e) => {
                     eprintln!("conn-engine: checkpoint capture failed: {e}");

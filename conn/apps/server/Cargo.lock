@@ -643,6 +643,7 @@ dependencies = [
  "conn-vcs",
  "getrandom 0.4.3",
  "jiff 1.0.3",
+ "notify",
  "pulldown-cmark",
  "regex-syntax",
  "rusqlite",

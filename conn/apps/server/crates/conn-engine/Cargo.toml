@@ -39,6 +39,8 @@ ulid.workspace = true
 getrandom.workspace = true
 # Search word rules (`src/fold.rs`): T3's `\p{L}`, `\p{N}`, `\p{Ll}`, `\p{Lu}` and `\p{So}`, exactly.
 regex-syntax.workspace = true
+# Workspace dirty watcher (`src/dirty_watch.rs`); already in Cargo.lock via conn-files.
+notify = "8.2"
 
 [features]
 # A scripted provider (`fake::FakeProvider`) for the examples and `replay_server`.

@@ -364,6 +364,8 @@ pub(crate) struct Inner {
     pub(crate) shutdown_wake: Arc<tokio::sync::Notify>,
     /// Git checkpoints per turn (`checkpoint.rs`); `None` when off.
     pub(crate) checkpoints: Option<Arc<crate::checkpoint::Checkpoints>>,
+    /// OS filesystem dirty tracker (`dirty_watch.rs`) so clean repos skip baseline git spawns.
+    pub(crate) dirty_watch: crate::dirty_watch::WorkspaceDirtyTracker,
     /// [`EngineConfig::runtime_policy_override`].
     pub(crate) policy_override: Option<RuntimePolicyOverride>,
     /// [`EngineConfig::command_output_tap`].
@@ -683,6 +685,7 @@ impl SqliteEngine {
                 checkpoints: config
                     .checkpoints
                     .then(Arc::<crate::checkpoint::Checkpoints>::default),
+                dirty_watch: crate::dirty_watch::WorkspaceDirtyTracker::default(),
                 policy_override: config.runtime_policy_override.clone(),
                 output_tap: config.command_output_tap.clone(),
                 clock: config.clock.clone(),
