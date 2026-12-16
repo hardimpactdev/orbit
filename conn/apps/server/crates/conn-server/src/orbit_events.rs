@@ -8,6 +8,12 @@
 //! - A tracker lives for one connection and holds one small entry per live thread. A
 //!   reconnecting reader gets each thread's current state again, marked `initial`; event IDs
 //!   are stable (`<thread>:<type>:<run or request>`), so the reader drops repeats by ID.
+//! - `work_settled` says the thread's work is settled after a run ended: no run active or
+//!   queued, no request pending, no subagent at work or owing its result, and no awaited
+//!   background command or monitor running. The rule is `conn_engine::work`, the one
+//!   `conn_thread_wait` (`untilDelegatedWorkSettled`) and automatic settlement use. A shell row
+//!   cannot show all of it, so the route reads the thread's projection when
+//!   [`Tracker::settle_due`] names a run, and calls [`Tracker::settled`] when it settled.
 //! - Events carry IDs, kinds, times and error classes, never message text, titles, error
 //!   messages or paths.
 
@@ -16,7 +22,9 @@ use std::collections::HashMap;
 use conn_contract::attention::ConnAttentionKind;
 use serde_json::{Map, Value, json};
 
-/// The versions of this event contract. A change to an event's shape raises it.
+/// The versions of this event contract. A change to an event's shape raises it. A new event
+/// type does not: readers skip a type they do not know, and they drop a version they do not
+/// know, so raising it for `work_settled` would hide every event from them.
 pub const EVENTS_VERSION: u32 = 1;
 
 /// What the tracker last said about one thread.
@@ -28,6 +36,10 @@ struct Seen {
     waiting: Option<String>,
     /// The ID of the last end event (`turn_finished`, `turn_failed`, `turn_interrupted`).
     ended: Option<String>,
+    /// The run of that end event.
+    ended_run: Option<String>,
+    /// The run a `work_settled` was sent for.
+    settled: Option<String>,
 }
 
 /// Derives events from shell rows. One per connection.
@@ -82,22 +94,7 @@ impl Tracker {
         let seen = self.threads.entry(thread_id.to_owned()).or_default();
         let mut events = Vec::new();
         let base = |kind: &str, subject: &str, at: Option<&str>| {
-            let mut event = Map::new();
-            event.insert("version".into(), json!(EVENTS_VERSION));
-            event.insert(
-                "eventId".into(),
-                json!(format!("{thread_id}:{kind}:{subject}")),
-            );
-            event.insert("type".into(), json!(kind));
-            event.insert("threadId".into(), json!(thread_id));
-            event.insert("projectId".into(), row["projectId"].clone());
-            event.insert(
-                "delegated".into(),
-                json!(row.get("delegatedFrom").is_some_and(|d| !d.is_null())),
-            );
-            event.insert("occurredAt".into(), json!(at.unwrap_or(now)));
-            event.insert("initial".into(), json!(initial));
-            event
+            envelope(row, thread_id, kind, subject, at.unwrap_or(now), initial)
         };
 
         let run = text(row, "latestRunId");
@@ -158,6 +155,7 @@ impl Tracker {
                     }
                     events.push(Value::Object(event));
                     seen.ended = Some(id);
+                    seen.ended_run = Some(run);
                 }
             }
             _ => {}
@@ -175,10 +173,65 @@ impl Tracker {
                 event.insert("runId".into(), json!(run));
                 events.push(Value::Object(event));
                 seen.ended = Some(id);
+                seen.ended_run = Some(run.to_owned());
             }
         }
         events
     }
+
+    /// The run a `work_settled` may be due for: the thread's latest run, once its end event was
+    /// sent, while no request is pending and no `work_settled` was sent for it. The caller then
+    /// reads the thread's projection and, when `conn_engine::work::work_settled` holds, calls
+    /// [`Self::settled`]. Call it after [`Self::observe`] for the same row.
+    pub fn settle_due(&self, row: &Value) -> Option<String> {
+        let seen = self.threads.get(text(row, "id")?)?;
+        let run = text(row, "latestRunId")?;
+        let terminal = conn_engine::work::TERMINAL_RUN_STATUSES
+            .contains(&text(row, "status").unwrap_or_default());
+        (terminal
+            && row["pendingRuntimeRequest"].is_null()
+            && seen.ended_run.as_deref() == Some(run)
+            && seen.settled.as_deref() != Some(run))
+        .then(|| run.to_owned())
+    }
+
+    /// `work_settled` for the row's latest run: the thread's work settled after that run
+    /// ended. Once per run; `None` when [`Self::settle_due`] names no run.
+    pub fn settled(&mut self, row: &Value, initial: bool, now: &str) -> Option<Value> {
+        let run = self.settle_due(row)?;
+        let thread_id = text(row, "id")?;
+        let mut event = envelope(row, thread_id, "work_settled", &run, now, initial);
+        event.insert("runId".into(), json!(run));
+        self.threads.get_mut(thread_id)?.settled = Some(run);
+        Some(Value::Object(event))
+    }
+}
+
+/// The fields every thread event carries.
+fn envelope(
+    row: &Value,
+    thread_id: &str,
+    kind: &str,
+    subject: &str,
+    at: &str,
+    initial: bool,
+) -> Map<String, Value> {
+    let mut event = Map::new();
+    event.insert("version".into(), json!(EVENTS_VERSION));
+    event.insert(
+        "eventId".into(),
+        json!(format!("{thread_id}:{kind}:{subject}")),
+    );
+    event.insert("type".into(), json!(kind));
+    event.insert("threadId".into(), json!(thread_id));
+    event.insert("projectId".into(), row["projectId"].clone());
+    event.insert(
+        "delegated".into(),
+        json!(row.get("delegatedFrom").is_some_and(|d| !d.is_null())),
+    );
+    event.insert("occurredAt".into(), json!(at));
+    event.insert("initial".into(), json!(initial));
+    event
 }
 
 /// One server-sent event: `id`, `event` and a one-line JSON `data`.
@@ -309,6 +362,50 @@ mod tests {
         assert_eq!(events[0]["initial"], true);
         tracker.removed("t1");
         assert!(tracker.is_empty());
+    }
+
+    /// `work_settled` comes only after the run's end event, while no request is pending, once
+    /// per run; the caller's projection check decides whether it comes at all.
+    #[test]
+    fn work_settled_follows_the_end_event_once_per_run() {
+        let mut tracker = Tracker::new();
+        let running = row("running", Some("r1"));
+        tracker.observe(&running, false, NOW);
+        assert_eq!(tracker.settle_due(&running), None, "the run is not over");
+        assert!(tracker.settled(&running, false, NOW).is_none());
+
+        let mut asking = row("completed", Some("r1"));
+        asking["pendingRuntimeRequest"] = json!({"id": "q1", "kind": "user_input"});
+        tracker.observe(&asking, false, NOW);
+        assert_eq!(tracker.settle_due(&asking), None, "a question is pending");
+
+        let done = row("completed", Some("r1"));
+        assert_eq!(
+            types(&tracker.observe(&done, false, NOW)),
+            ["input_resolved", "turn_finished"]
+        );
+        assert_eq!(tracker.settle_due(&done).as_deref(), Some("r1"));
+        let event = tracker.settled(&done, true, NOW).unwrap();
+        assert_eq!(event["type"], "work_settled");
+        assert_eq!(event["eventId"], "t1:work_settled:r1");
+        assert_eq!(event["runId"], "r1");
+        assert_eq!(event["projectId"], "p1");
+        assert_eq!(event["initial"], true);
+        assert_eq!(event["occurredAt"], NOW);
+        assert_eq!(tracker.settle_due(&done), None, "once per run");
+        assert!(tracker.settled(&done, false, NOW).is_none());
+
+        // The next run fails; its work settles again.
+        tracker.observe(&row("running", Some("r2")), false, NOW);
+        let failed = row("failed", Some("r2"));
+        tracker.observe(&failed, false, NOW);
+        assert_eq!(tracker.settle_due(&failed).as_deref(), Some("r2"));
+
+        // A run that never started ends with no end event, so nothing is due for it.
+        let mut never_started = row("cancelled", Some("r3"));
+        never_started["latestRunStartedAt"] = Value::Null;
+        tracker.observe(&never_started, false, NOW);
+        assert_eq!(tracker.settle_due(&never_started), None);
     }
 
     #[test]

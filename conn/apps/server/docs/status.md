@@ -83,6 +83,10 @@ events, derived from the shell stream with the attention rules. `GET
 lines a thread changed from its checkpoints; `GET /api/orbit/work` lists unpushed commits,
 uncommitted changes and stashes per checkout. All need `orchestration:read`. Contract:
 [`orbit-sidecar.md`](orbit-sidecar.md). Not yet proven against a running orbit-agent.
+Since 2026-12-16 the stream also sends `work_settled` once a thread's work is settled after a
+run ended (no active or queued run, pending request, owed subagent result or awaited
+background work), by the rule `conn_thread_wait` and automatic settlement share
+(`conn_engine::work`). Orbit Tasks reads an agent's receipt then, not at `turn_finished`.
 
 **Annotations are claimed, not queued (2026-12-11):** an annotation no longer queues a run in
 a thread. Any thread claims any `todo` annotation (`annotations_claim`), and the claim records

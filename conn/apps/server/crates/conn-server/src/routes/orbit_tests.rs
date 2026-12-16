@@ -54,6 +54,7 @@ struct Server {
     root: PathBuf,
     addr: std::net::SocketAddr,
     engine: Arc<SqliteEngine>,
+    fake: Arc<conn_engine::fake::FakeProvider>,
     /// A session with every standard scope.
     token: String,
     /// A session without `orchestration:read`.
@@ -80,9 +81,8 @@ async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
         title: "Project".into(),
         workspace_root: root.to_string_lossy().into_owned(),
     }];
-    config.providers = vec![Arc::new(conn_engine::fake::FakeProvider::new(
-        "claudeAgent",
-    ))];
+    let fake = Arc::new(conn_engine::fake::FakeProvider::new("claudeAgent"));
+    config.providers = vec![fake.clone()];
     // As `serve` sets it for every server but an inert copy.
     config.checkpoints = true;
     let engine = Arc::new(SqliteEngine::open(config).unwrap());
@@ -121,6 +121,7 @@ async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
         root,
         addr,
         engine,
+        fake,
         token,
         narrow,
     }
@@ -489,4 +490,168 @@ async fn events_give_the_current_state_then_live_turns() {
     assert_eq!(asking["initial"], false);
     assert!(asking["requestId"].is_string());
     assert!(!seen.contains("Secret title"), "no titles on the wire");
+}
+
+/// Opens `GET /api/orbit/events` and reads it to `synchronized`.
+async fn open_events(server: &Server) -> (tokio::net::TcpStream, String, Vec<Value>) {
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let request = format!(
+        "GET /api/orbit/events HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\n\r\n",
+        server.token
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut seen = String::new();
+    let events = read_events(&mut stream, &mut seen, |e| {
+        e.iter().any(|e| e["type"] == "synchronized")
+    })
+    .await;
+    (stream, seen, events)
+}
+
+/// The events of `kind` for `thread`.
+fn of<'a>(events: &'a [Value], kind: &str, thread: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|e| e["type"] == kind && e["threadId"] == thread)
+        .collect()
+}
+
+/// The position of the first event of `kind` for `thread` with `run`.
+fn position(events: &[Value], kind: &str, thread: &str, run: &Value) -> usize {
+    events
+        .iter()
+        .position(|e| e["type"] == kind && e["threadId"] == thread && &e["runId"] == run)
+        .unwrap_or_else(|| panic!("no {kind} for {thread} run {run}"))
+}
+
+/// Runs a plain turn on a fresh `marker` thread and reads the stream to its `work_settled`:
+/// every row committed before it has been through the stream.
+async fn drain(
+    server: &Server,
+    stream: &mut tokio::net::TcpStream,
+    seen: &mut String,
+    marker: &str,
+) -> Vec<Value> {
+    server.create(marker).await;
+    server.send(marker, 1, "hello").await;
+    read_events(stream, seen, |e| has(e, "work_settled", marker)).await
+}
+
+/// A turn whose work is done: `turn_finished`, then one `work_settled` for the same run with
+/// the same envelope. A reconnecting reader gets both again with `initial: true` and the same
+/// event IDs, so it drops them as repeats.
+#[tokio::test(flavor = "current_thread")]
+async fn a_plain_turn_finishes_then_settles_once() {
+    let server = serve().await;
+    let (mut stream, mut seen, _) = open_events(&server).await;
+    server.create("t1").await;
+    server.send("t1", 1, "hello").await;
+    read_events(&mut stream, &mut seen, |e| has(e, "work_settled", "t1")).await;
+    let events = drain(&server, &mut stream, &mut seen, "marker").await;
+    let finished = of(&events, "turn_finished", "t1");
+    let settled = of(&events, "work_settled", "t1");
+    assert_eq!((finished.len(), settled.len()), (1, 1), "{seen}");
+    let run = &finished[0]["runId"];
+    assert_eq!(&settled[0]["runId"], run);
+    assert!(
+        position(&events, "turn_finished", "t1", run)
+            < position(&events, "work_settled", "t1", run)
+    );
+    let event = settled[0];
+    assert_eq!(
+        event["eventId"],
+        format!("t1:work_settled:{}", run.as_str().unwrap())
+    );
+    assert_eq!(event["version"], 1);
+    assert_eq!(event["projectId"], server.project_id());
+    assert_eq!(event["delegated"], false);
+    assert_eq!(event["initial"], false);
+
+    let (_again, _, initial) = open_events(&server).await;
+    let replayed = of(&initial, "work_settled", "t1");
+    assert_eq!(replayed.len(), 1, "{initial:?}");
+    assert_eq!(replayed[0]["eventId"], event["eventId"]);
+    assert_eq!(replayed[0]["initial"], true);
+    assert!(
+        position(&initial, "turn_finished", "t1", run)
+            < position(&initial, "work_settled", "t1", run)
+    );
+}
+
+/// The checks shared by the background cases: the first run finishes while its work goes on,
+/// so `turn_finished` comes and `work_settled` does not. When the work ends and its wake's run
+/// finishes, exactly one `work_settled` follows, for the wake's run.
+async fn settles_once_after_the_wake(script: &str) {
+    let server = serve().await;
+    let (mut stream, mut seen, _) = open_events(&server).await;
+    server.create("t1").await;
+    server.send("t1", 1, script).await;
+    read_events(&mut stream, &mut seen, |e| has(e, "turn_finished", "t1")).await;
+    let events = drain(&server, &mut stream, &mut seen, "marker-1").await;
+    let first = of(&events, "turn_finished", "t1")[0]["runId"].clone();
+    assert!(
+        of(&events, "work_settled", "t1").is_empty(),
+        "{script}: {seen}"
+    );
+
+    server.fake.finish_background.notify_one();
+    read_events(&mut stream, &mut seen, |e| has(e, "work_settled", "t1")).await;
+    let events = drain(&server, &mut stream, &mut seen, "marker-2").await;
+    let finished = of(&events, "turn_finished", "t1");
+    assert_eq!(
+        finished.len(),
+        2,
+        "{script}: the wake's run finished too: {seen}"
+    );
+    let wake = finished[1]["runId"].clone();
+    assert_ne!(wake, first);
+    let settled = of(&events, "work_settled", "t1");
+    assert_eq!(settled.len(), 1, "{script}: {seen}");
+    assert_eq!(settled[0]["runId"], wake, "{script}");
+    assert!(
+        position(&events, "turn_finished", "t1", &wake)
+            < position(&events, "work_settled", "t1", &wake)
+    );
+}
+
+/// A run ends while a command the agent waits on still runs.
+#[tokio::test(flavor = "current_thread")]
+async fn an_awaited_command_holds_work_settled_until_its_wake_finishes() {
+    settles_once_after_the_wake("background-awaited").await;
+}
+
+/// A run ends while its subagent still works.
+#[tokio::test(flavor = "current_thread")]
+async fn a_running_subagent_holds_work_settled_until_its_wake_finishes() {
+    settles_once_after_the_wake("subagent-running").await;
+}
+
+/// A pending approval: the run waits, so neither `turn_finished` nor `work_settled` comes.
+/// Once approved, the run finishes and the work settles once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pending_approval_holds_work_settled() {
+    let server = serve().await;
+    let (mut stream, mut seen, _) = open_events(&server).await;
+    server.create("t1").await;
+    server.send("t1", 1, "ask").await;
+    read_events(&mut stream, &mut seen, |e| {
+        has(e, "waiting_for_input", "t1")
+    })
+    .await;
+    let events = drain(&server, &mut stream, &mut seen, "marker-1").await;
+    assert!(of(&events, "turn_finished", "t1").is_empty(), "{seen}");
+    assert!(of(&events, "work_settled", "t1").is_empty(), "{seen}");
+
+    let respond = json!({"type": "runtime-request.respond", "commandId": "approve-1",
+        "threadId": "t1", "requestId": "request:1", "decision": "accept"});
+    server
+        .engine
+        .dispatch(from_json(respond).unwrap())
+        .await
+        .ok()
+        .unwrap();
+    read_events(&mut stream, &mut seen, |e| has(e, "work_settled", "t1")).await;
+    let events = drain(&server, &mut stream, &mut seen, "marker-2").await;
+    assert_eq!(of(&events, "turn_finished", "t1").len(), 1, "{seen}");
+    assert_eq!(of(&events, "work_settled", "t1").len(), 1, "{seen}");
 }

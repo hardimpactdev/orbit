@@ -79,6 +79,7 @@ mod titles;
 mod transcript;
 pub use conn_provider::tool_output;
 mod visibility;
+pub mod work;
 
 pub use attention::{AttentionOutboxRow, RELEASED_COMPLETION_GRACE_MS, shell_need};
 pub use background_wait::{BackgroundWait, BackgroundWaitError};

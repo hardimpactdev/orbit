@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use conn_contract::{OrchestrationV2LinkedSender, from_json};
-use conn_engine::EngineError;
+use conn_engine::{EngineError, work::is_terminal_run as is_terminal};
 use serde_json::{Value, json};
 
 use super::{
@@ -1492,91 +1492,9 @@ async fn check_first_claude_effort(
 pub(super) enum Until {
     /// The run reached a terminal status (`waitForThread`, `isTerminalRunStatus`).
     Ended,
-    /// As `Ended`, then the thread's other work too: `untilDelegatedWorkSettled`.
+    /// As `Ended`, then the thread's other work too: `untilDelegatedWorkSettled`, by the shared
+    /// rule in [`conn_engine::work::settled_result`].
     WorkSettled,
-}
-
-const TERMINAL_RUN_STATUSES: [&str; 5] = [
-    "completed",
-    "failed",
-    "cancelled",
-    "interrupted",
-    "rolled_back",
-];
-
-fn is_terminal(run: &Value) -> bool {
-    TERMINAL_RUN_STATUSES.contains(&run["status"].as_str().unwrap_or_default())
-}
-
-/// `subagentHoldsCompletion` (`subagentProjection.ts`): a subagent still at work, or one whose
-/// result the thread still owes a follow-up.
-pub(super) fn subagent_holds_completion(task: &Value) -> bool {
-    let status = task["status"].as_str().unwrap_or_default();
-    let delivery = task["completionDelivery"]["state"]
-        .as_str()
-        .unwrap_or_default();
-    matches!(status, "pending" | "running" | "waiting")
-        || (status != "idle" && matches!(delivery, "pending" | "claimed"))
-}
-
-/// `backgroundWorkHoldsCompletion` (`orchestrationV2PendingBackgroundWork.ts:90`): commands and
-/// monitors are as often a dev server or its watchdog as a wait, so they hold only when the
-/// agent marked them awaited.
-pub(super) fn background_holds_completion(task: &Value) -> bool {
-    task["awaited"] == true || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
-}
-
-/// `delegatedTaskProgress` and the wait's `delegatedWorkResult`: the run whose reply is the
-/// thread's answer, once no run is active and no subagent or background task holds the
-/// thread. `None` while work goes on.
-fn work_result(projection: &Value) -> Option<Value> {
-    let runs: Vec<&Value> = projection["runs"]
-        .as_array()
-        .map(|r| r.iter().collect())
-        .unwrap_or_default();
-    // `monitorUpdateRunIds`: a turn that only answers a monitor update is no work.
-    let monitor: Vec<&Value> = projection["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|m| {
-            m["notification"]["source"]["kind"] == "monitor"
-                && m["notification"]["outcome"] == "updated"
-        })
-        .map(|m| &m["runId"])
-        .collect();
-    let work: Vec<&Value> = runs
-        .iter()
-        .copied()
-        .filter(|run| run["status"] != "rolled_back" && !monitor.contains(&&run["id"]))
-        .collect();
-    let result = work
-        .iter()
-        .copied()
-        .filter(|run| is_terminal(run) && (!run["startedAt"].is_null() || run["ordinal"] == 1))
-        .max_by_key(|run| run["ordinal"].as_u64().unwrap_or(0));
-    if result.is_none() && runs.iter().all(|run| is_terminal(run)) {
-        return view::latest_run(projection).cloned();
-    }
-    let active = work
-        .iter()
-        .any(|run| !is_terminal(run) && !(run["status"] == "queued" && run["queueHeld"] == true));
-    let holding_subagent = projection["subagents"]
-        .as_array()
-        .is_some_and(|tasks| tasks.iter().any(subagent_holds_completion));
-    let holding_background = projection["providerThreads"]
-        .as_array()
-        .is_some_and(|threads| {
-            threads.iter().any(|thread| {
-                thread["pendingBackgroundTasks"]
-                    .as_array()
-                    .is_some_and(|tasks| tasks.iter().any(background_holds_completion))
-            })
-        });
-    if active || holding_subagent || holding_background {
-        return None;
-    }
-    result.cloned()
 }
 
 /// `latestRestartContinuation`: a restart cuts a run and goes on in a new run that names it
@@ -1636,7 +1554,9 @@ pub(super) async fn wait_for_run(
                 Until::Ended => is_terminal(current).then_some(None),
                 Until::WorkSettled => {
                     if is_terminal(current) {
-                        work_result(projection).map(Some)
+                        conn_engine::work::settled_result(projection)
+                            .cloned()
+                            .map(Some)
                     } else {
                         None
                     }

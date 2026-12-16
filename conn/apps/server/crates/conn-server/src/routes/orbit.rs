@@ -239,8 +239,33 @@ impl futures_core::Stream for Frames {
     }
 }
 
+/// The events one shell row causes: the tracker's, then `work_settled` when the thread's
+/// projection says its work settled after the run ended (`conn_engine::work`).
+async fn observe(
+    engine: &dyn Engine,
+    tracker: &mut Tracker,
+    row: &Value,
+    initial: bool,
+    now: &str,
+) -> Vec<Value> {
+    let mut events = tracker.observe(row, initial, now);
+    let (Some(thread), Some(_)) = (row["id"].as_str(), tracker.settle_due(row)) else {
+        return events;
+    };
+    // A thread that is gone or unreadable is not settled; its next row asks again.
+    let settled = engine
+        .get_thread_projection(thread.into())
+        .await
+        .is_ok_and(|projection| conn_engine::work::work_settled(&projection));
+    if settled {
+        events.extend(tracker.settled(row, initial, now));
+    }
+    events
+}
+
 /// Sends the events one shell item causes. False when the reader is gone.
 async fn forward(
+    engine: &dyn Engine,
     tracker: &mut Tracker,
     item: &Value,
     initial: bool,
@@ -252,10 +277,12 @@ async fn forward(
         Some("snapshot") => {
             let threads = item["snapshot"]["threads"].as_array().into_iter().flatten();
             for row in threads {
-                events.extend(tracker.observe(row, initial, &now));
+                events.extend(observe(engine, tracker, row, initial, &now).await);
             }
         }
-        Some("thread.updated") => events.extend(tracker.observe(&item["thread"], initial, &now)),
+        Some("thread.updated") => {
+            events.extend(observe(engine, tracker, &item["thread"], initial, &now).await);
+        }
         Some("thread.removed") => {
             if let Some(id) = item["threadId"].as_str() {
                 tracker.removed(id);
@@ -322,7 +349,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
                         }
                         continue;
                     }
-                    if !forward(&mut tracker, &item, initial, &tx).await {
+                    if !forward(engine.as_ref(), &mut tracker, &item, initial, &tx).await {
                         return;
                     }
                 }

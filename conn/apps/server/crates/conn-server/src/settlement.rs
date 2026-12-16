@@ -156,8 +156,7 @@ pub fn is_auto_settlement_candidate(thread: &Value, now: i64) -> bool {
         .map_or(&[][..], Vec::as_slice);
     // `backgroundWorkHoldsCompletion`; a pull request watch keeps the thread too.
     if tasks.iter().any(|task| {
-        task["awaited"] == true
-            || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
+        conn_engine::work::background_holds_completion(task)
             || task["taskId"]
                 .as_str()
                 .is_some_and(|id| id.starts_with(PULL_REQUEST_WATCH_TASK_ID))
@@ -358,6 +357,13 @@ pub async fn sweep(engine: &SqliteEngine, environment: &Environment) {
         || environment.settings.raw(),
         now,
         |command| async move {
+            // The shell row cannot show a subagent that still owes its result: the shared
+            // settled-work rule reads the thread's projection, once per thread that would settle.
+            let thread = command["threadId"].as_str().unwrap_or_default().to_owned();
+            match engine.get_thread_projection(thread.into()).await {
+                Ok(projection) if conn_engine::work::work_settled(&projection) => {}
+                _ => return,
+            }
             let Ok(command) = conn_contract::from_json(command) else {
                 return;
             };

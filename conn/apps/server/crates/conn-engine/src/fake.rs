@@ -18,6 +18,13 @@
 //! - `background-task`: the turn completes with background task `bg-1` on its provider
 //!   thread's roster, which `await_background_tasks` marks or clears. `background-task-hang`:
 //!   the same roster, and the turn waits for an interrupt.
+//! - `background-awaited`: the turn completes with background command `bg-1` on its roster,
+//!   marked awaited (as after `conn_background_wait`). When the test notifies
+//!   `finish_background`, `bg-1` leaves the roster and a continuation is requested in the same
+//!   batch, as Claude's `task_notification`; the continuation answers `continued`.
+//! - `subagent-running`: the turn completes while a provider subagent (its row and its
+//!   running `subagent` turn item) still works. `finish_background` completes it and requests
+//!   a continuation in the same batch, as `background-awaited`.
 //! - `background-reported`: like `background-hold`, but the work shows only as
 //!   `background_work.updated` (pending), and a running background command row.
 //! - `goal`: the provider thread gets an active goal, as Codex's `thread/goal/updated`
@@ -758,6 +765,14 @@ fn roster_event(
     event(json!({"type": "provider_thread.updated", "providerThread": provider_thread}))
 }
 
+/// `continuation.requested` for `turn`'s thread: the wake a finished background task asks for.
+fn continuation_request(turn: &Turn, detail: &str) -> ProviderEvent {
+    event(
+        json!({"type": "continuation.requested", "threadId": turn.thread_id,
+        "providerThreadId": turn.provider_thread_id, "detail": detail}),
+    )
+}
+
 impl FakeSession {
     /// The event sender; after `close`, one whose receiver is gone.
     fn events(&self) -> mpsc::Sender<ProviderEvent> {
@@ -1261,6 +1276,85 @@ impl Session for FakeSession {
                         started.push(provider_turn(&turn, "completed"));
                         started.push(terminal(&turn, TurnStatus::Completed, None));
                     }
+                }
+                "background-awaited" => {
+                    self.background.store(true, Ordering::SeqCst);
+                    *crate::lock(&self.roster) = vec![("bg-1".to_owned(), true)];
+                    let provider_thread = conn_contract::to_json(&input.provider_thread);
+                    started.push(self.roster_update(provider_thread.clone()));
+                    let (roster, background, events, finish) = (
+                        self.roster.clone(),
+                        self.background.clone(),
+                        self.events(),
+                        self.finish_background.clone(),
+                    );
+                    let instance = self.instance.clone();
+                    let wake = continuation_request(&turn, "Background command bg-1 completed");
+                    tokio::spawn(async move {
+                        finish.notified().await;
+                        crate::lock(&roster).retain(|(id, _)| id != "bg-1");
+                        background.store(false, Ordering::SeqCst);
+                        let ended = roster_event(&roster, &instance, provider_thread);
+                        emit(&events, [ended, wake]).await;
+                    });
+                    started.extend(assistant(&turn, &format!("{}:a", turn.run_id), "waiting on bg-1", false));
+                    started.push(provider_turn(&turn, "completed"));
+                    started.push(terminal(&turn, TurnStatus::Completed, None));
+                }
+                "subagent-running" => {
+                    self.background.store(true, Ordering::SeqCst);
+                    let now = now_iso();
+                    let task = json!({
+                        "id": format!("subagent:{}", turn.run_id), "threadId": turn.thread_id,
+                        "runId": turn.run_id, "parentNodeId": turn.root,
+                        "origin": "provider_native", "createdBy": "agent", "driver": self.driver,
+                        "providerInstanceId": self.instance, "providerThreadId": null,
+                        "childThreadId": null,
+                        "nativeTaskRef": {"driver": self.driver, "nativeId": "agent-1", "strength": "strong"},
+                        "prompt": "check the build", "title": "Build check", "model": null,
+                        "status": "running", "result": null, "startedAt": now,
+                        "completedAt": null, "updatedAt": now,
+                    });
+                    let item = json!({
+                        "id": format!("turn-item:subagent:{}", turn.run_id),
+                        "threadId": turn.thread_id, "runId": turn.run_id, "nodeId": turn.root,
+                        "providerThreadId": turn.provider_thread_id,
+                        "providerTurnId": format!("turn:{}", turn.run_id),
+                        "nativeItemRef": {"driver": self.driver, "nativeId": "agent-1", "strength": "strong"},
+                        "parentItemId": null, "ordinal": 1, "status": "running", "title": null,
+                        "startedAt": now, "completedAt": null, "updatedAt": now,
+                        "type": "subagent", "subagentId": format!("subagent:{}", turn.run_id),
+                        "origin": "provider_native", "driver": self.driver,
+                        "providerInstanceId": self.instance, "childThreadId": null,
+                        "prompt": "check the build", "result": null,
+                    });
+                    started.push(event(json!({"type": "subagent.updated", "subagent": task})));
+                    started.push(event(json!({"type": "turn_item.updated", "turnItem": item})));
+                    let (background, events, finish) =
+                        (self.background.clone(), self.events(), self.finish_background.clone());
+                    let wake = continuation_request(&turn, "Subagent \"Build check\" completed");
+                    tokio::spawn(async move {
+                        finish.notified().await;
+                        background.store(false, Ordering::SeqCst);
+                        let now = now_iso();
+                        let (mut task, mut item) = (task, item);
+                        for row in [&mut task, &mut item] {
+                            row["status"] = json!("completed");
+                            row["completedAt"] = json!(now);
+                            row["updatedAt"] = json!(now);
+                        }
+                        task["result"] = json!("build ok");
+                        item["result"] = json!("build ok");
+                        let done = [
+                            event(json!({"type": "subagent.updated", "subagent": task})),
+                            event(json!({"type": "turn_item.updated", "turnItem": item})),
+                            wake,
+                        ];
+                        emit(&events, done).await;
+                    });
+                    started.extend(assistant(&turn, &format!("{}:a", turn.run_id), "subagent started", false));
+                    started.push(provider_turn(&turn, "completed"));
+                    started.push(terminal(&turn, TurnStatus::Completed, None));
                 }
                 // As Codex's `emitGoalUpdate`: a row only when the goal differs from the one on
                 // the turn's provider thread.

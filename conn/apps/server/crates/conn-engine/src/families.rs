@@ -435,20 +435,8 @@ pub(crate) fn work_active(row: &Value) -> bool {
     )
 }
 
-/// `subagentHoldsCompletion`: a subagent at work, or one whose result is still owed.
-pub(crate) fn subagent_holds_completion(row: &Value) -> bool {
-    work_active(row)
-        || (row["status"] != "idle"
-            && matches!(
-                row["completionDelivery"]["state"].as_str(),
-                Some("pending" | "claimed")
-            ))
-}
-
-/// `backgroundWorkHoldsCompletion`: unawaited commands and monitors do not hold.
-pub(crate) fn background_holds_completion(task: &Value) -> bool {
-    task["awaited"] == true || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
-}
+/// `subagentHoldsCompletion` and `backgroundWorkHoldsCompletion`: the settled-work rule.
+pub(crate) use crate::work::{background_holds_completion, subagent_holds_completion};
 
 /// `finalizeAppOwnedSubagent` (`Orchestrator.ts:14777`): each open task of a delegated child
 /// is published to its parent once its work settled: no run of it is active, and no subagent

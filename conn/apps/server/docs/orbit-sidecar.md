@@ -56,12 +56,28 @@ Fields on every thread event:
 | `turn_finished` | `runId` | The run completed with nothing pending. A run whose completion a Monitor holds back is not finished yet. |
 | `turn_failed` | `runId`, `errorClass`, `errorCode` | The run failed. No error message is sent. |
 | `turn_interrupted` | `runId` | A run that had started was interrupted or cancelled. |
+| `work_settled` | `runId` | The thread's work is settled after its latest run ended; `runId` is that run. Sent once per run, after the run's end event. |
 | `synchronized` | (only `version`, `eventId`, `type`, `occurredAt`) | The initial state is complete. |
 
 `waiting_for_input`, `turn_finished` and `turn_failed` follow the attention rules
 (`conn_engine::shell_need`), the same moments that raise an iOS push; snooze and "opened"
 do not apply. The stream reads the shell stream (`orchestration.subscribeShell`), so it adds
 no state to the engine. Each connection holds one small entry per followed thread.
+
+A run can end while the agent still works: a background command it waits on, a subagent, or
+a question. `turn_finished` still comes for that run. `work_settled` waits until all four hold:
+no run is active or queued; no question or approval is pending; no subagent is pending,
+running or waiting, and none still owes its result; and no background command or monitor
+the agent marked awaited still runs. The work that ends usually wakes the agent, so the
+`work_settled` that follows names the wake's run. The rule is `conn_engine::work`, the same
+one `conn_thread_wait` (`untilDelegatedWorkSettled`) and automatic thread settlement use. A
+shell row cannot show a subagent that owes its result, so the stream reads the thread's
+projection once each time a followed thread's row changes after its run ended and before
+`work_settled` was sent. On connect, a thread whose work is settled gets `work_settled` with
+`initial: true`, after its end event and with the same event ID.
+
+`version` stays `1` for `work_settled`: a reader skips an event type it does not know, but
+drops every event of a version it does not know.
 
 ## 2a. Usage: `GET /api/orbit/threads/{threadId}/usage`
 
