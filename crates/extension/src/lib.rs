@@ -13,7 +13,9 @@ mod host;
 pub use orbit_proto::docker::{DockerStartup, HOST_ROOT, HostInspection};
 pub use orbit_proto::health_check::HealthCheck;
 pub use orbit_proto::ingress::{FORWARDED_PEER_HEADER, RestrictedProxy};
-pub use orbit_proto::instance::AgentHomeFile;
+pub use orbit_proto::instance::{
+    AgentHomeFile, INSTANCE_NO_ELIGIBLE_TASK_NODE, INSTANCE_TASK_CAPACITY_REACHED,
+};
 pub use orbit_proto::metrics::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge,
     ExporterConverged, NODE_EXPORTER_PORT, page_key,
@@ -257,6 +259,14 @@ pub trait Extension: Send + Sync + 'static {
     /// `max_concurrent_vms` setting rose above the cap in force. It is only an invalidation: the extension reads the
     /// cap and its own records again. The hook must not wait for the work it starts.
     fn vm_capacity_raised<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The typed signal that Linux task Instance capacity or eligible node readiness may have changed, sent after the
+    /// change commits (an Instance destroyed, slept, or failed creation; a replica verified; a Linux `app-dev` node
+    /// came online; or node task settings enabled/raised). It is only an invalidation: core clone admission still
+    /// decides. The hook must not wait for the work it starts.
+    fn linux_task_capacity_changed(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

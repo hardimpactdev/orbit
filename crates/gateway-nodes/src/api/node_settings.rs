@@ -237,6 +237,16 @@ fn opt_string_list(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Opti
     }
 }
 
+/// Whether updating a node's role settings changed `task_instances` or `task_slots`.
+/// Any change (including opting out a replica, which can return a default node to unconfigured
+/// fallback mode) can reopen Linux task admission, so all changes wake the Linux FIFO queue.
+pub(super) fn linux_task_settings_changed(
+    prev: &orbit_proto::RoleSettings,
+    next: &orbit_proto::RoleSettings,
+) -> bool {
+    prev.task_instances != next.task_instances || prev.task_slots != next.task_slots
+}
+
 /// Validates and merges a JSON `settings` patch into `current.settings`.
 ///
 /// Refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while the node
@@ -665,6 +675,9 @@ async fn update_node(
             // equal cap sends none.
             if next.concurrent_vms() > current.settings.concurrent_vms() {
                 crate::extensions::vm_capacity_raised(&current.name).await?;
+            }
+            if linux_task_settings_changed(&current.settings, next) {
+                crate::extensions::linux_task_capacity_changed().await?;
             }
         }
         if let Some(address) = &address {

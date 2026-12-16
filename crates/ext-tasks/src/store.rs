@@ -538,6 +538,51 @@ pub(crate) async fn wait(
     Ok(())
 }
 
+/// Records that a Linux task start waits for capacity in the FIFO queue, preserving both
+/// `waiting_since` and `queued_at` across requeues, retries, and restarts.
+pub(crate) async fn wait_linux_capacity(
+    task: i64,
+    code: &str,
+    message: &str,
+    start_policy: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = ts(now);
+    sql("UPDATE task_instances
+         SET host = NULL,
+             slot_taken_at = NULL,
+             waiting_code = ?2,
+             waiting_message = ?3,
+             waiting_since = COALESCE(waiting_since, ?4),
+             queued_at = COALESCE(queued_at, ?4),
+             start_policy = ?5
+         WHERE task_id = ?1")?
+    .bind(task)
+    .bind(code)
+    .bind(message)
+    .bind(&now)
+    .bind(start_policy)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Clears any recorded wait and Linux queue entry once core has admitted the clone, while keeping
+/// `start_requested_at` until provisioning finishes so a Gateway restart still resumes.
+pub(crate) async fn clear_wait(task: i64) -> Result<bool> {
+    Ok(sql("UPDATE task_instances
+         SET waiting_code = NULL,
+             waiting_message = NULL,
+             waiting_since = NULL,
+             queued_at = CASE WHEN host IS NULL THEN NULL ELSE queued_at END
+         WHERE task_id = ?1
+           AND (waiting_code IS NOT NULL OR (host IS NULL AND queued_at IS NOT NULL))")?
+    .bind(task)
+    .update()
+    .await?
+        > 0)
+}
+
 /// Ends a start's request and any wait, and its place in a host's queue. Returns whether it was waiting. A held slot
 /// stays: [`give_back_slot`] returns it once no VM can exist.
 pub(crate) async fn end_request(task: i64) -> Result<bool> {
@@ -552,13 +597,18 @@ pub(crate) async fn end_request(task: i64) -> Result<bool> {
 }
 
 /// The `todo` tasks with a requested start that has not gone through or failed for good, of one Project or of all. A
-/// macOS start that still queues for a slot is not one: its host's queue starts it ([`crate::queue`]).
+/// macOS start that still queues for a slot and a Linux start waiting in the Linux capacity FIFO queue are excluded:
+/// their dedicated queues drain them in FIFO order ([`crate::queue`]).
 pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     sql("SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
          WHERE b.start_requested_at IS NOT NULL AND t.status = 'todo' AND (?1 IS NULL OR t.project_id = ?1)
-            AND (b.host IS NULL OR b.slot_taken_at IS NOT NULL)
+            AND (
+                (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code != ?2))
+                OR b.slot_taken_at IS NOT NULL
+            )
          ORDER BY b.task_id")?
     .bind(project)
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .select()
     .await?
     .iter()
@@ -568,8 +618,9 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
 
 pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) -> Result<()> {
     sql(
-        "UPDATE task_instances SET instance_id = ?2, waiting_code = NULL, waiting_message = NULL,
-            waiting_since = NULL, start_policy = NULL
+        "UPDATE task_instances SET instance_id = ?2, start_requested_at = NULL, waiting_code = NULL,
+            waiting_message = NULL, waiting_since = NULL, start_policy = NULL,
+            queued_at = CASE WHEN host IS NULL THEN NULL ELSE queued_at END
          WHERE task_id = ?1",
     )?
     .bind(task)
@@ -801,20 +852,93 @@ pub(crate) async fn release_destroyed_slot(project: i64, name: &str, node: &str)
         > 0)
 }
 
-/// A queued start's 1-based place in its host's queue, or none when it does not queue.
+/// A queued start's 1-based place in its macOS host queue or the Linux capacity FIFO queue, or
+/// none when it is not queued.
 pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
-    let Some(row) = sql("SELECT host, queued_at FROM task_instances
-         WHERE task_id = ?1 AND host IS NOT NULL AND slot_taken_at IS NULL AND queued_at IS NOT NULL
-            AND start_requested_at IS NOT NULL")?
+    let Some(row) = sql("SELECT host, queued_at, waiting_code FROM task_instances
+         WHERE task_id = ?1 AND slot_taken_at IS NULL AND queued_at IS NOT NULL
+           AND start_requested_at IS NOT NULL AND instance_id IS NULL")?
     .bind(task)
     .select_one()
     .await?
     else {
         return Ok(None);
     };
-    let host: String = row.try_get(0)?;
+    let host: Option<String> = row.try_get(0)?;
     let queued_at: String = row.try_get(1)?;
-    Ok(Some(queued_ahead(&host, &queued_at, task).await? + 1))
+    let waiting_code: Option<String> = row.try_get(2)?;
+    if let Some(host) = host {
+        return Ok(Some(queued_ahead(&host, &queued_at, task).await? + 1));
+    }
+    if waiting_code.as_deref() == Some(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED) {
+        return Ok(Some(linux_queued_ahead(&queued_at, task).await? + 1));
+    }
+    Ok(None)
+}
+
+/// Waiting Linux capacity-queued starts that sort before (`queued_at`, `task`).
+async fn linux_queued_ahead(queued_at: &str, task: i64) -> Result<i64> {
+    Ok(sql(
+        "SELECT COUNT(*) FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
+           AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
+           AND b.instance_id IS NULL AND t.status = 'todo'
+           AND (b.queued_at < ?2 OR (b.queued_at = ?2 AND b.task_id < ?3))",
+    )?
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    .bind(queued_at)
+    .bind(task)
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0))
+}
+
+/// Waiting Linux task starts in strict FIFO order (`queued_at ASC, task_id ASC`).
+pub(crate) async fn linux_queued_starts() -> Result<Vec<i64>> {
+    sql(
+        "SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
+           AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
+           AND b.instance_id IS NULL AND t.status = 'todo'
+         ORDER BY b.queued_at ASC, b.task_id ASC",
+    )?
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0).map_err(Error::from))
+    .collect()
+}
+
+/// Whether at least one Linux task start is waiting in the FIFO capacity queue.
+pub(crate) async fn has_linux_queued_starts() -> Result<bool> {
+    Ok(sql(
+        "SELECT 1 FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
+           AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
+           AND b.instance_id IS NULL AND t.status = 'todo'
+         LIMIT 1",
+    )?
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    .select_one()
+    .await?
+    .is_some())
+}
+
+/// Whether another Linux task start (excluding `task`) is waiting in the FIFO capacity queue.
+pub(crate) async fn has_other_linux_queued_starts(task: i64) -> Result<bool> {
+    Ok(sql(
+        "SELECT 1 FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.task_id != ?1 AND b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
+           AND b.waiting_code = ?2 AND b.start_requested_at IS NOT NULL
+           AND b.instance_id IS NULL AND t.status = 'todo'
+         LIMIT 1",
+    )?
+    .bind(task)
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    .select_one()
+    .await?
+    .is_some())
 }
 
 /// The hosts that have a start queued for a slot.
