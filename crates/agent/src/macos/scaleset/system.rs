@@ -30,7 +30,7 @@ use super::host::{
 use super::policy::{
     HostArch, HostOs, HostProfile, RunnerAccount, RunnerSessionState, SessionMode,
 };
-use super::types::{JobDirs, MACOS_BOOTSTRAP_CONTRACT, RUNNER_UID, SlotId};
+use super::types::{JobDirs, MACOS_BOOTSTRAP_CONTRACT, RUNNER_UID, RUNNER_USER, SlotId};
 
 /// Dedicated root-owned controller root directory on macOS (`/opt` is `0755 root:wheel`, with zero
 /// symlinks from `/` and outside `/private/var/run` which is group-writable `0775 root:daemon`).
@@ -640,7 +640,13 @@ fn contains_exact_token(haystack: &str, needle: &str) -> bool {
 
 /// Exit codes returned by the forked reduced-identity personal-home isolation probe child.
 const PROBE_EXIT_ISOLATED: libc::c_int = 0;
-const PROBE_EXIT_DROP_FAILED: libc::c_int = 20;
+const PROBE_EXIT_CHDIR_ROOT_FAILED: libc::c_int = 14;
+const PROBE_EXIT_SETGROUPS_FAILED: libc::c_int = 15;
+const PROBE_EXIT_SETGID_FAILED: libc::c_int = 16;
+const PROBE_EXIT_SETUID_FAILED: libc::c_int = 17;
+const PROBE_EXIT_ID_MISMATCH: libc::c_int = 18;
+const PROBE_EXIT_GETGROUPS_FAILED: libc::c_int = 19;
+const PROBE_EXIT_GROUP_MISMATCH: libc::c_int = 20;
 const PROBE_EXIT_LIST_ALLOWED: libc::c_int = 21;
 const PROBE_EXIT_LIST_AMBIGUOUS: libc::c_int = 22;
 const PROBE_EXIT_TRAVERSE_ALLOWED: libc::c_int = 23;
@@ -810,27 +816,32 @@ pub(crate) fn probe_dir_isolated_local(
         // SAFETY: Child process runs only async-signal-safe syscalls and exits via `_exit`.
         unsafe {
             if let Some((uid, gid)) = drop_to {
+                if libc::chdir(c"/".as_ptr()) != 0 {
+                    libc::_exit(PROBE_EXIT_CHDIR_ROOT_FAILED);
+                }
                 if set_single_group(gid).is_err() {
-                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                    libc::_exit(PROBE_EXIT_SETGROUPS_FAILED);
                 }
                 if libc::setgid(gid as libc::gid_t) != 0 {
-                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                    libc::_exit(PROBE_EXIT_SETGID_FAILED);
                 }
                 if libc::setuid(uid as libc::uid_t) != 0 {
-                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                    libc::_exit(PROBE_EXIT_SETUID_FAILED);
                 }
                 if libc::geteuid() != uid as libc::uid_t
                     || libc::getuid() != uid as libc::uid_t
                     || libc::getegid() != gid as libc::gid_t
                     || libc::getgid() != gid as libc::gid_t
                 {
-                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                    libc::_exit(PROBE_EXIT_ID_MISMATCH);
                 }
                 let mut groups = [0 as libc::gid_t; 16];
                 let ngroups = libc::getgroups(16, groups.as_mut_ptr());
-                if !(0..=1).contains(&ngroups) || (ngroups == 1 && groups[0] != gid as libc::gid_t)
-                {
-                    libc::_exit(PROBE_EXIT_DROP_FAILED);
+                if ngroups < 0 {
+                    libc::_exit(PROBE_EXIT_GETGROUPS_FAILED);
+                }
+                if ngroups > 1 || (ngroups == 1 && groups[0] != gid as libc::gid_t) {
+                    libc::_exit(PROBE_EXIT_GROUP_MISMATCH);
                 }
             }
 
@@ -933,44 +944,55 @@ pub(crate) fn probe_dir_isolated_local(
             dir.display()
         ));
     }
+    let identity_error = |detail: &str| {
+        Err(format!(
+            "cannot verify reduced runner identity before probing {}: {detail}",
+            dir.display()
+        ))
+    };
+    // Only confirmed list/search access warrants the corresponding ACL remedy.
+    let access_error = |detail: &str| {
+        Err(format!(
+            "reduced runner identity {detail} on {home}. Inspect existing ACLs first. \
+             If absent, sudo chmod +a# 0 \"user:{RUNNER_USER} deny list,search\" {home} \
+             (rollback: sudo chmod -a \"user:{RUNNER_USER} deny list,search\" {home})",
+            home = dir.display(),
+        ))
+    };
     match libc::WEXITSTATUS(status) {
         PROBE_EXIT_ISOLATED => Ok(()),
-        PROBE_EXIT_DROP_FAILED => Err(format!(
-            "failed to drop/verify reduced runner identity before probing {}",
-            dir.display()
-        )),
-        PROBE_EXIT_LIST_ALLOWED => Err(format!(
-            "reduced runner identity can list directory {} (open O_RDONLY|O_DIRECTORY succeeded)",
-            dir.display()
-        )),
+        PROBE_EXIT_CHDIR_ROOT_FAILED => identity_error("chdir(/) failed"),
+        PROBE_EXIT_SETGROUPS_FAILED => identity_error("setgroups failed"),
+        PROBE_EXIT_SETGID_FAILED => identity_error("setgid failed"),
+        PROBE_EXIT_SETUID_FAILED => identity_error("setuid failed"),
+        PROBE_EXIT_ID_MISMATCH => identity_error("real or effective uid/gid mismatch"),
+        PROBE_EXIT_GETGROUPS_FAILED => identity_error("getgroups failed"),
+        PROBE_EXIT_GROUP_MISMATCH => identity_error("unexpected process groups"),
+        PROBE_EXIT_LIST_ALLOWED => {
+            access_error("can list directory (open O_RDONLY|O_DIRECTORY succeeded)")
+        }
         PROBE_EXIT_LIST_AMBIGUOUS => Err(format!(
             "ambiguous errno while probing directory listing of {}",
             dir.display()
         )),
-        PROBE_EXIT_TRAVERSE_ALLOWED => Err(format!(
-            "reduced runner identity can traverse directory {} (lstat lookup penetrated directory)",
-            dir.display()
-        )),
+        PROBE_EXIT_TRAVERSE_ALLOWED => {
+            access_error("can traverse directory (lstat lookup penetrated directory)")
+        }
         PROBE_EXIT_TRAVERSE_AMBIGUOUS => Err(format!(
             "ambiguous errno while probing directory traversal of {}",
             dir.display()
         )),
-        PROBE_EXIT_CHDIR_ALLOWED => Err(format!(
-            "reduced runner identity can enter directory {} (chdir succeeded)",
-            dir.display()
-        )),
+        PROBE_EXIT_CHDIR_ALLOWED => access_error("can enter directory (chdir succeeded)"),
         PROBE_EXIT_CHDIR_AMBIGUOUS => Err(format!(
             "ambiguous errno while probing chdir into {}",
             dir.display()
         )),
-        PROBE_EXIT_ACCESS_READ_ALLOWED => Err(format!(
-            "reduced runner identity has effective read access to {} (access R_OK succeeded)",
-            dir.display()
-        )),
-        PROBE_EXIT_ACCESS_EXEC_ALLOWED => Err(format!(
-            "reduced runner identity has effective search/execute access to {} (access X_OK succeeded)",
-            dir.display()
-        )),
+        PROBE_EXIT_ACCESS_READ_ALLOWED => {
+            access_error("has effective read access (access R_OK succeeded)")
+        }
+        PROBE_EXIT_ACCESS_EXEC_ALLOWED => {
+            access_error("has effective search/execute access (access X_OK succeeded)")
+        }
         PROBE_EXIT_ACCESS_WRITE_ALLOWED => Err(format!(
             "reduced runner identity has effective write access to {} (access W_OK succeeded)",
             dir.display()
@@ -1062,18 +1084,11 @@ pub(crate) fn verify_local_personal_home_isolation(
     for home in targets {
         if let Err(detail) = probe_dir_isolated_local(&home, drop_to) {
             return Err(format!(
-                "personal home {} is not isolated from {} (uid {}, gid {}): {detail}; \
-                 least-disruptive reversible macOS operator remedy (preserves 0750 mode and existing deny-delete ACL): \
-                 sudo chmod +a# 0 \"user:{} deny list,search\" {} \
-                 (rollback: sudo chmod -a \"user:{} deny list,search\" {})",
+                "personal home {} isolation check failed for {} (uid {}, gid {}): {detail}",
                 home.display(),
                 runner.username,
                 runner.uid,
                 runner.gid,
-                runner.username,
-                home.display(),
-                runner.username,
-                home.display(),
             ));
         }
     }

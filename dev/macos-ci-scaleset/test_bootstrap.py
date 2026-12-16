@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import io
 import json
@@ -14,6 +16,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import bootstrap
 
@@ -141,6 +144,28 @@ class BootstrapInstallerHermeticTests(unittest.TestCase):
                 require_root_owned=False,
             )
             self.assertTrue(report["verified"])
+
+            # Re-check the installed tree without the original archive or any install step.
+            tarball.unlink()
+            verify = bootstrap.verify_install
+            def verify_fixture(root, require_root_owned):
+                self.assertTrue(require_root_owned)
+                return verify(
+                    root=root, require_root_owned=False,
+                    expected_tarball_sha256=tar_sha, expected_tree_sha256=tree_sha,
+                    expected_key_files=key_hashes,
+                )
+
+            with mock.patch.object(bootstrap, "verify_install", verify_fixture), mock.patch.object(
+                bootstrap, "install_runner"
+            ) as install, mock.patch.object(
+                bootstrap, "check_runner_account_and_session", return_value={"uid": 503}
+            ) as account, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                rc = bootstrap.main(["--verify", "--root", str(root)])
+                self.assertEqual(rc, 0)
+                self.assertTrue(json.loads(stdout.getvalue())["install"]["verified"])
+                account.assert_called_once_with(primary_user=None, require_root=True)
+                install.assert_not_called()
 
             # 1. Tampering with bootstrap fails closed.
             ep = root / "libexec/orbit-ci-macos-bootstrap"
@@ -404,14 +429,79 @@ class BootstrapInstallerHermeticTests(unittest.TestCase):
                 f"expected unknown for rc={rc} stdout={out!r} stderr={err!r}",
             )
 
+    def test_darwin_probe_uses_plain_process_groups_after_fork(self) -> None:
+        parent = os.getpid()
+        uid, gid = os.getuid(), os.getgid()
+        library = mock.Mock()
+
+        def getgroups(size, groups):
+            self.assertNotEqual(os.getpid(), parent)
+            self.assertEqual(os.getcwd(), "/")
+            self.assertEqual(size, 16)
+            self.assertEqual(groups._type_, ctypes.c_uint32)
+            ctypes.set_errno(errno.EINVAL)
+            groups[0] = first
+            return count
+
+        library.getgroups.side_effect = getgroups
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "sys.platform", "darwin"
+        ), mock.patch("ctypes.CDLL", return_value=library) as load, mock.patch(
+            "os.getgroups", return_value=list(range(7))
+        ), mock.patch("os.setgroups"), mock.patch("os.setgid"), mock.patch("os.setuid"):
+            home = Path(tmp).resolve()
+            original = Path.cwd()
+            try:
+                os.chdir(home)
+                for count, first, reason in (
+                    (1, gid, "can list"),
+                    (2, gid, "2 process groups"),
+                    (1, gid + 1, "getgroups returned gid="),
+                    (-1, gid, f"getgroups failed (errno={errno.EINVAL})"),
+                    (17, gid, f"getgroups failed (errno={errno.EOVERFLOW})"),
+                ):
+                    with self.subTest(count=count, first=first):
+                        with self.assertRaises(bootstrap.BootstrapError) as raised:
+                            bootstrap.probe_dir_isolated(home, drop_to=(uid, gid))
+                        self.assertIn(reason, str(raised.exception))
+                        self.assertEqual("chmod" in str(raised.exception), reason == "can list")
+                        self.assertEqual(Path.cwd(), home)
+                        # Calls in a forked child would not be recorded here.
+                        load.assert_called_once_with("/usr/lib/libSystem.B.dylib", use_errno=True)
+                        load.reset_mock()
+            finally:
+                os.chdir(original)
+
+    def test_darwin_binding_and_drop_errors_do_not_suggest_acl_changes(self) -> None:
+        with mock.patch("sys.platform", "darwin"), mock.patch(
+            "ctypes.CDLL", side_effect=OSError("sensitive details")
+        ), mock.patch("os.fork") as fork:
+            with self.assertRaisesRegex(bootstrap.BootstrapError, "plain Darwin getgroups") as error:
+                bootstrap.probe_dir_isolated(Path("/"), (503, 20))
+            fork.assert_not_called()
+            self.assertNotIn("sensitive", str(error.exception))
+            self.assertNotIn("chmod", str(error.exception))
+
+        with mock.patch("os.setgroups", side_effect=OSError(errno.EPERM, "sensitive details")):
+            with self.assertRaisesRegex(bootstrap.BootstrapError, "setgroups failed") as error:
+                bootstrap.probe_dir_isolated(Path("/"), (503, 20))
+            self.assertIn(f"errno={errno.EPERM}", str(error.exception))
+            self.assertNotIn("sensitive", str(error.exception))
+            self.assertNotIn("chmod", str(error.exception))
+
     def test_personal_home_isolation_probe_and_collection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             drop_to = (65534, 65534) if os.geteuid() == 0 else None
 
+            if drop_to:
+                os.chmod(root, 0o711)  # Test the target, not a private temp parent.
+
             def mk_dir(name: str, mode: int) -> Path:
                 p = root / name
                 p.mkdir()
+                if drop_to:
+                    os.chown(p, *drop_to)
                 os.chmod(p, mode)
                 return p
 

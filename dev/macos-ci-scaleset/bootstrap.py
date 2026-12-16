@@ -15,6 +15,7 @@ Security boundaries:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import errno
 import grp
 import hashlib
@@ -827,6 +828,61 @@ def verify_non_symlink_dir(
     return st
 
 
+def _process_group_reader() -> Callable[[], List[int]]:
+    """Bind the same process credential query as Technician before forking."""
+    if sys.platform != "darwin":
+        return os.getgroups
+
+    # Xcode Python's getgroups$DARWIN_EXTSN reports account memberships even
+    # after setgroups. Only the plain libSystem symbol reads the process groups.
+    try:
+        getgroups = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).getgroups
+    except (AttributeError, OSError) as err:
+        raise BootstrapError(
+            f"cannot bind plain Darwin getgroups in libSystem ({type(err).__name__})"
+        ) from None
+    getgroups.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint32)]
+    getgroups.restype = ctypes.c_int
+    groups = (ctypes.c_uint32 * 16)()  # Darwin NGROUPS_MAX
+
+    def read_groups() -> List[int]:
+        count = getgroups(len(groups), groups)
+        if count < 0:
+            raise OSError(ctypes.get_errno(), "getgroups")
+        if count > len(groups):
+            raise OSError(errno.EOVERFLOW, "getgroups")
+        return groups[:count]
+
+    return read_groups
+
+
+def _drop_probe_identity(uid: int, gid: int, read_groups: Callable[[], List[int]]) -> None:
+    step = "chdir(/)"
+    try:
+        os.chdir("/")  # Do not keep a working directory inside a personal home.
+        step = "setgroups"
+        os.setgroups([gid])
+        step = "setgid"
+        os.setgid(gid)
+        step = "setuid"
+        os.setuid(uid)
+        step = "getgroups"
+        groups = read_groups()
+    except OSError as err:
+        raise BootstrapError(f"{step} failed (errno={err.errno})") from None
+
+    for name, actual, expected in (
+        ("uid", os.getuid(), uid), ("euid", os.geteuid(), uid),
+        ("gid", os.getgid(), gid), ("egid", os.getegid(), gid),
+    ):
+        if actual != expected:
+            raise BootstrapError(f"{name}={actual}, expected {expected}")
+    if len(groups) > 1:
+        raise BootstrapError(f"getgroups returned {len(groups)} process groups, expected at most one")
+    if groups and groups[0] != gid:
+        raise BootstrapError(f"getgroups returned gid={groups[0]}, expected {gid}")
+
+
 def probe_dir_isolated(
     home_dir: Path,
     drop_to: Optional[Tuple[int, int]] = None,
@@ -842,74 +898,104 @@ def probe_dir_isolated(
     home_str = str(home_dir)
     probe_child = str(home_dir / ISOLATION_PROBE_CHILD)
 
-    pid = os.fork()
-    if pid == 0:
+    read_groups = _process_group_reader() if drop_to is not None else os.getgroups
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as diagnostic:
         try:
-            if drop_to is not None:
-                uid, gid = drop_to
+            pid = os.fork()
+            if pid == 0:
                 try:
-                    os.setgroups([gid])
-                    os.setgid(gid)
-                    os.setuid(uid)
-                    groups = os.getgroups()
-                    if (
-                        os.getuid() != uid
-                        or os.geteuid() != uid
-                        or os.getgid() != gid
-                        or os.getegid() != gid
-                        or len(groups) > 1
-                        or (len(groups) == 1 and groups[0] != gid)
-                    ):
-                        os._exit(PROBE_EXIT_DROP_FAILED)
-                except OSError:
+                    if drop_to is not None:
+                        _drop_probe_identity(*drop_to, read_groups)
+                    _probe_home_access(home_str, probe_child)
+                except BootstrapError as err:
+                    # Only bounded syscall names, errno and numeric credential details.
+                    os.write(write_fd, str(err).encode("ascii")[:256])
+                finally:
                     os._exit(PROBE_EXIT_DROP_FAILED)
+        finally:
+            os.close(write_fd)
 
-            # 1. Directory listing (`list` / read).
-            try:
-                fd = os.open(
-                    home_str,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                )
-            except OSError as err:
-                if err.errno not in (errno.EACCES, errno.EPERM):
-                    os._exit(PROBE_EXIT_LIST_AMBIGUOUS)
-            else:
-                os.close(fd)
-                os._exit(PROBE_EXIT_LIST_ALLOWED)
+        code = _wait_for_probe(pid, home_dir)
+        if code == PROBE_EXIT_DROP_FAILED:
+            reason = diagnostic.read(256).decode("ascii") or "unexpected probe failure"
+            raise BootstrapError(
+                f"cannot verify personal home {home_dir} under reduced runner identity: {reason}"
+            )
+    if code == PROBE_EXIT_ISOLATED:
+        return
+    reasons = {
+        PROBE_EXIT_LIST_ALLOWED: "reduced runner identity can list directory (open O_RDONLY|O_DIRECTORY succeeded)",
+        PROBE_EXIT_LIST_AMBIGUOUS: "ambiguous errno while probing directory listing",
+        PROBE_EXIT_TRAVERSE_ALLOWED: "reduced runner identity can traverse directory (lstat penetrated directory)",
+        PROBE_EXIT_TRAVERSE_AMBIGUOUS: "ambiguous errno while probing directory traversal",
+        PROBE_EXIT_CHDIR_ALLOWED: "reduced runner identity can enter directory (chdir succeeded)",
+        PROBE_EXIT_CHDIR_AMBIGUOUS: "ambiguous errno while probing chdir",
+        PROBE_EXIT_ACCESS_READ_ALLOWED: "reduced runner identity has effective read access (R_OK)",
+        PROBE_EXIT_ACCESS_EXEC_ALLOWED: "reduced runner identity has effective search/execute access (X_OK)",
+        PROBE_EXIT_ACCESS_WRITE_ALLOWED: "reduced runner identity has effective write access (W_OK)",
+    }
+    detail = reasons.get(code, f"unexpected probe exit code {code}")
+    if code not in (
+        PROBE_EXIT_LIST_ALLOWED, PROBE_EXIT_TRAVERSE_ALLOWED, PROBE_EXIT_CHDIR_ALLOWED,
+        PROBE_EXIT_ACCESS_READ_ALLOWED, PROBE_EXIT_ACCESS_EXEC_ALLOWED,
+    ):
+        raise BootstrapError(f"personal home isolation probe for {home_dir}: {detail}")
+    remedy = home_isolation_remedy(home_dir)
+    raise BootstrapError(
+        f"personal home {home_dir} is not isolated from {RUNNER_USER}: {detail}; "
+        f"inspect existing ACLs first. If the deny rule is absent: {remedy['apply_shell']} "
+        f"(rollback: {remedy['rollback_shell']})"
+    )
 
-            # 2. Directory traversal (`search`) without touching any private file:
-            #    ENOENT or success proves kernel traversed into `home_dir`.
-            try:
-                os.lstat(probe_child)
-            except OSError as err:
-                if err.errno == errno.ENOENT:
-                    os._exit(PROBE_EXIT_TRAVERSE_ALLOWED)
-                if err.errno not in (errno.EACCES, errno.EPERM):
-                    os._exit(PROBE_EXIT_TRAVERSE_AMBIGUOUS)
-            else:
-                os._exit(PROBE_EXIT_TRAVERSE_ALLOWED)
 
-            # 3. Direct directory enter (`chdir` -> `search`).
-            try:
-                os.chdir(home_str)
-            except OSError as err:
-                if err.errno not in (errno.EACCES, errno.EPERM):
-                    os._exit(PROBE_EXIT_CHDIR_AMBIGUOUS)
-            else:
-                os._exit(PROBE_EXIT_CHDIR_ALLOWED)
+def _probe_home_access(home_str: str, probe_child: str) -> None:
+    # 1. Directory listing (`list` / read).
+    try:
+        fd = os.open(
+            home_str,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+        )
+    except OSError as err:
+        if err.errno not in (errno.EACCES, errno.EPERM):
+            os._exit(PROBE_EXIT_LIST_AMBIGUOUS)
+    else:
+        os.close(fd)
+        os._exit(PROBE_EXIT_LIST_ALLOWED)
 
-            # 4. Effective access(2) checks (catches write-only or ACL discrepancies).
-            if os.access(home_str, os.R_OK):
-                os._exit(PROBE_EXIT_ACCESS_READ_ALLOWED)
-            if os.access(home_str, os.X_OK):
-                os._exit(PROBE_EXIT_ACCESS_EXEC_ALLOWED)
-            if os.access(home_str, os.W_OK):
-                os._exit(PROBE_EXIT_ACCESS_WRITE_ALLOWED)
+    # 2. Directory traversal (`search`) without touching any private file:
+    #    ENOENT or success proves kernel traversed into `home_dir`.
+    try:
+        os.lstat(probe_child)
+    except OSError as err:
+        if err.errno == errno.ENOENT:
+            os._exit(PROBE_EXIT_TRAVERSE_ALLOWED)
+        if err.errno not in (errno.EACCES, errno.EPERM):
+            os._exit(PROBE_EXIT_TRAVERSE_AMBIGUOUS)
+    else:
+        os._exit(PROBE_EXIT_TRAVERSE_ALLOWED)
 
-            os._exit(PROBE_EXIT_ISOLATED)
-        except BaseException:
-            os._exit(PROBE_EXIT_DROP_FAILED)
+    # 3. Direct directory enter (`chdir` -> `search`).
+    try:
+        os.chdir(home_str)
+    except OSError as err:
+        if err.errno not in (errno.EACCES, errno.EPERM):
+            os._exit(PROBE_EXIT_CHDIR_AMBIGUOUS)
+    else:
+        os._exit(PROBE_EXIT_CHDIR_ALLOWED)
 
+    # 4. Effective access(2) checks (catches write-only or ACL discrepancies).
+    if os.access(home_str, os.R_OK):
+        os._exit(PROBE_EXIT_ACCESS_READ_ALLOWED)
+    if os.access(home_str, os.X_OK):
+        os._exit(PROBE_EXIT_ACCESS_EXEC_ALLOWED)
+    if os.access(home_str, os.W_OK):
+        os._exit(PROBE_EXIT_ACCESS_WRITE_ALLOWED)
+
+    os._exit(PROBE_EXIT_ISOLATED)
+
+
+def _wait_for_probe(pid: int, home_dir: Path) -> int:
     deadline = time.monotonic() + ISOLATION_PROBE_TIMEOUT_SECS
     status = None
     while True:
@@ -933,28 +1019,7 @@ def probe_dir_isolated(
         raise BootstrapError(
             f"personal home isolation probe for {home_dir} terminated abnormally (status={status})"
         )
-    code = os.WEXITSTATUS(status)
-    if code == PROBE_EXIT_ISOLATED:
-        return
-    reasons = {
-        PROBE_EXIT_DROP_FAILED: "failed to drop/verify reduced runner identity",
-        PROBE_EXIT_LIST_ALLOWED: "reduced runner identity can list directory (open O_RDONLY|O_DIRECTORY succeeded)",
-        PROBE_EXIT_LIST_AMBIGUOUS: "ambiguous errno while probing directory listing",
-        PROBE_EXIT_TRAVERSE_ALLOWED: "reduced runner identity can traverse directory (lstat penetrated directory)",
-        PROBE_EXIT_TRAVERSE_AMBIGUOUS: "ambiguous errno while probing directory traversal",
-        PROBE_EXIT_CHDIR_ALLOWED: "reduced runner identity can enter directory (chdir succeeded)",
-        PROBE_EXIT_CHDIR_AMBIGUOUS: "ambiguous errno while probing chdir",
-        PROBE_EXIT_ACCESS_READ_ALLOWED: "reduced runner identity has effective read access (R_OK)",
-        PROBE_EXIT_ACCESS_EXEC_ALLOWED: "reduced runner identity has effective search/execute access (X_OK)",
-        PROBE_EXIT_ACCESS_WRITE_ALLOWED: "reduced runner identity has effective write access (W_OK)",
-    }
-    detail = reasons.get(code, f"unexpected probe exit code {code}")
-    remedy = home_isolation_remedy(home_dir)
-    raise BootstrapError(
-        f"personal home {home_dir} is not isolated from {RUNNER_USER}: {detail}; "
-        f"least-disruptive reversible remedy: {remedy['apply_shell']} "
-        f"(rollback: {remedy['rollback_shell']})"
-    )
+    return os.WEXITSTATUS(status)
 
 
 def collect_personal_homes(
@@ -1323,7 +1388,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_verify = sub.add_parser(
         "verify",
-        help="Read-only verification of installed controller location, bootstrap, manifest, and pristine runner.",
+        help="Read-only verification of the installed controller, bootstrap, manifest and runner. "
+        "Use --verify as shorthand for verify --check-account.",
     )
     p_verify.add_argument("--root", type=Path, default=Path(CONTROLLER_ROOT))
     p_verify.add_argument(
@@ -1389,7 +1455,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_qstat.add_argument("--root", type=Path, default=Path(CONTROLLER_ROOT))
 
-    args = parser.parse_args(argv)
+    # A standalone --verify always includes the reduced-identity account probe.
+    args_in = sys.argv[1:] if argv is None else argv
+    if args_in[:1] == ["--verify"]:
+        args_in = ["verify", "--check-account", *args_in[1:]]
+    args = parser.parse_args(args_in)
     try:
         if args.command == "install":
             manifest_path = install_runner(

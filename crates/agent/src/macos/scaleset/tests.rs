@@ -7455,6 +7455,34 @@ exit 0
 }
 
 #[test]
+fn worker_requires_a_successful_identity_drop_before_exec() {
+    let spec = SpawnSpec {
+        program: "/usr/bin/id".into(),
+        args: vec!["-u".into()],
+        current_dir: "/".into(),
+        env: Default::default(),
+        account: RunnerAccount {
+            username: RUNNER_USER.into(),
+            uid: RUNNER_UID,
+            gid: 20,
+            home: "/".into(),
+            is_privileged_group_member: false,
+        },
+    };
+    let spawned = spawn_local_unix_runner(&spec, true);
+    if effective_uid() == 0 {
+        let output = spawned.unwrap().child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            RUNNER_UID.to_string()
+        );
+    } else {
+        assert!(matches!(spawned, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    }
+}
+
+#[test]
 fn personal_home_isolation_verifies_effective_access_and_traversal_under_reduced_identity() {
     let tmp = TestTempDir::new();
     let root = tmp.path().to_path_buf();
@@ -7548,6 +7576,16 @@ fn personal_home_isolation_verifies_effective_access_and_traversal_under_reduced
         is_privileged_group_member: true,
     };
     if current_uid != 0 {
+        let drop_err = verify_local_personal_home_isolation(
+            &runner_acct,
+            Some(&primary_acct),
+            &fake_users,
+            true,
+        )
+        .unwrap_err();
+        assert!(drop_err.contains("setgroups failed"), "{drop_err}");
+        assert!(!drop_err.contains("chmod"), "{drop_err}");
+
         let iso_err = verify_local_personal_home_isolation(
             &runner_acct,
             Some(&primary_acct),

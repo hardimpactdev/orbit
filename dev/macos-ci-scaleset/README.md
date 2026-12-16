@@ -52,9 +52,10 @@ sudo /usr/bin/python3 dev/macos-ci-scaleset/bootstrap.py isolate-home --home /Us
 
 4. Verify the installation, account, headless runner state, effective personal home isolation, and agent config read-only:
 
+   For an existing installation, start here with the updated `bootstrap.py`. Skip installation and leave the existing ACL in place. `--verify` runs `verify --check-account`. A credential error names the failed step or mismatch. Check that the verifier ran as root and inspect that error before retrying. Credential errors do not establish home access.
+
 ```sh
-sudo /usr/bin/python3 dev/macos-ci-scaleset/bootstrap.py verify \
-  --check-account \
+sudo /usr/bin/python3 dev/macos-ci-scaleset/bootstrap.py --verify \
   --check-config "/Library/Application Support/Orbit/agent/config.json" \
   --check-state "/Library/Application Support/Orbit/agent"
 ```
