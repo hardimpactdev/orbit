@@ -5,7 +5,7 @@ import type { ParsedStateDiagram, StateComposite, StateDiagramVersion, StateKind
 
 export const DEFAULT_STATE_LIMITS: Readonly<StateLimits> = DEFAULT_FLOWCHART_LIMITS;
 
-const DIRECTIONS = new Set<FlowchartDirection>(['TD', 'TB', 'BT', 'LR', 'RL']);
+const STATE_DIRECTIONS = new Set<FlowchartDirection>(['TD', 'TB', 'BT', 'LR', 'RL']);
 const STEREOTYPES = new Set<StateKind>(['choice', 'fork', 'join']);
 const IDENT_PATTERN = '[A-Za-z_][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*';
 const CLASS_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
@@ -111,7 +111,7 @@ function parseFrontMatter(rawLines: string[]): { startIdx: number; title: string
   return { startIdx: end + 1, title };
 }
 
-function parseStyleProps(raw: string, lineNo: number): Record<string, string> {
+function parseStateStyleProps(raw: string, lineNo: number): Record<string, string> {
   const cleaned = raw.trim().replace(/;+\s*$/, '');
   const props: Record<string, string> = {};
   const parts = cleaned.split(/(?<!\\),/);
@@ -533,7 +533,7 @@ export function parseStateDiagram(src: string, limits?: Partial<StateLimits>): P
     const dirMatch = trimmed.match(/^direction\s+([^\s;]+)\s*;?$/i);
     if (dirMatch) {
       const candidate = dirMatch[1]!.toUpperCase() as FlowchartDirection;
-      if (!DIRECTIONS.has(candidate)) {
+      if (!STATE_DIRECTIONS.has(candidate)) {
         throw new Error(`Line ${lineNo}: Invalid direction "${dirMatch[1]}". Expected TB, TD, BT, LR, or RL.`);
       }
       const frame = currentFrame();
@@ -557,7 +557,7 @@ export function parseStateDiagram(src: string, limits?: Partial<StateLimits>): P
     );
     if (classDefMatch) {
       const names = classDefMatch[1]!.split(',').map((s) => s.trim()).filter(Boolean);
-      const props = parseStyleProps(classDefMatch[2]!, lineNo);
+      const props = parseStateStyleProps(classDefMatch[2]!, lineNo);
       for (const name of names) {
         const tone = resolveClassDefTone(name, props);
         classDefs.set(name, { name, props, tone });
