@@ -72,6 +72,11 @@ pub struct PanelAddonManifest {
     pub orbit_project: Option<String>,
     #[serde(default)]
     pub dev_url: Option<String>,
+    /// For a profile row, the origins its own `url` and `dev.url` name, as the shared profile
+    /// decoder projects them. `url` above may instead hold a preview-only row's route, which is
+    /// never a registered address.
+    #[serde(skip)]
+    pub profile_origins: Option<std::collections::BTreeSet<String>>,
     #[serde(skip)]
     pub settings: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(skip)]
@@ -159,11 +164,19 @@ impl PanelAddon {
     /// Origins named by this panel's registration.
     ///
     /// For a profile row, only its configured `url` and `dev.url` count — never a `previewUrl`
-    /// route override (which `panel_set_route` can write). For a local or bundled manifest, only
-    /// its configured `url` (when present) counts; static panels served from `entry` run at their
-    /// bridge's own loopback origin.
+    /// route override (which `panel_set_route` can write), so a row with only a `previewUrl` has
+    /// none. For a local or bundled manifest, only its configured `url` (when present) counts;
+    /// static panels served from `entry` run at their bridge's own loopback origin.
     #[must_use]
     pub fn registered_origins(&self) -> HashSet<String> {
+        if let Some(origins) = self
+            .manifest
+            .profile_origins
+            .as_ref()
+            .filter(|_| self.synced)
+        {
+            return origins.iter().cloned().collect();
+        }
         if self.synced {
             return [
                 self.manifest.url.as_deref(),
@@ -670,6 +683,7 @@ pub fn addon_from_orbit_panel(descriptor: &OrbitPanelDescriptor) -> Result<Panel
             preview_url,
             orbit_project,
             dev_url: None,
+            profile_origins: None,
             settings: None,
             order: None,
             capabilities: descriptor.capabilities.clone(),
@@ -959,6 +973,7 @@ pub fn load_profile_addons(
             addon.manifest.settings.clone_from(&item.settings);
             addon.manifest.order = item.order;
             if let PanelDriver::Orbit { dev, .. } = &item.driver {
+                addon.manifest.profile_origins = Some(item.driver.registered_origins());
                 addon.manifest.dev_url = dev
                     .as_ref()
                     .and_then(|dev| dev.get("url"))
@@ -1626,6 +1641,7 @@ mod tests {
                 preview_url: None,
                 orbit_project: Some("orbit-panel".to_owned()),
                 dev_url: None,
+                profile_origins: None,
                 settings: None,
                 order: None,
                 capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
@@ -2257,11 +2273,11 @@ mod tests {
         let dev = "http://localhost:5173";
         let preview = "https://preview.orbit";
         for (id, default, active, grant) in [
-            ("preview", preview, preview, true),
+            ("preview", preview, preview, false),
             ("dev", dev, dev, true),
             ("both", dev, "https://public.example", false),
             ("fallback", dev, dev, true),
-            ("bad-default", preview, preview, true),
+            ("bad-default", preview, preview, false),
             ("bad-default-and-preview", dev, dev, true),
         ] {
             let addon = find_addon(id, &addons).unwrap();
@@ -2297,6 +2313,30 @@ mod tests {
         );
         assert!(!both_cfg.needs_bridge());
         assert_eq!(both_cfg.credential_origin(None), None);
+
+        // A row whose only route is a previewUrl has no registered address: the decoder loads the
+        // preview through `url`, but neither the decoder's projection nor the mount path turns it
+        // into a registration, so the page gets no bridge address and no token.
+        for id in ["preview", "bad-default"] {
+            let addon = find_addon(id, &addons).unwrap();
+            assert!(
+                addon.registered_origins().is_empty(),
+                "{id}: no registered origin"
+            );
+            assert!(addon.bridge_capabilities().is_empty(), "{id}: no grant");
+            let cfg = crate::web_panel::WebPanelConfig::for_addon(addon);
+            assert!(cfg.effective_capabilities(preview).is_empty(), "{id}");
+            assert!(!cfg.needs_bridge(), "{id}: mount starts no bridge");
+            assert_eq!(cfg.credential_origin(Some("http://127.0.0.1:54321")), None);
+            let (url, attach) = cfg.resolve_target_url(Some(("http://127.0.0.1:54321", "tok")));
+            assert_eq!(url, preview, "{id}: the preview still loads");
+            assert!(
+                !attach,
+                "{id}: no bridge address or token reaches the preview"
+            );
+            assert!(!url.contains("tok"));
+            assert!(addon.preview_policy(None).scripts);
+        }
 
         let dev_addon = find_addon("dev", &addons).unwrap();
         let dev_cfg = crate::web_panel::WebPanelConfig::for_addon(dev_addon);
@@ -2422,6 +2462,7 @@ mod tests {
                 preview_url: None,
                 orbit_project: None,
                 dev_url: None,
+                profile_origins: None,
                 settings: None,
                 order: None,
                 capabilities: Vec::new(),

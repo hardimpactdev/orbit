@@ -57,6 +57,16 @@ pub fn is_valid_panel_url(raw: &str) -> bool {
     }
 }
 
+/// The serialized origin (`scheme://host[:port]`) of a valid panel URL, or `None`.
+#[must_use]
+pub fn panel_url_origin(raw: &str) -> Option<String> {
+    if !is_valid_panel_url(raw) {
+        return None;
+    }
+    let origin = url::Url::parse(raw.trim()).ok()?.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
 /// Target client platform for an Orbit-synced web panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
