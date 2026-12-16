@@ -1,13 +1,16 @@
 """Unit tests for the scripted model provider of the task proofs and its `model_stub` step."""
+import http.client
 import importlib.util
 import json
 import os
 import shlex
+import socket
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -190,6 +193,180 @@ class ServerTest(unittest.TestCase):
             with urllib.request.urlopen(f'http://127.0.0.1:{server.server_address[1]}/__stub/requests',
                                         timeout=5) as answer:
                 self.assertEqual(needle in answer.read().decode(), found, hits)
+
+
+class Loopback:
+    """The provider's real handler on a loopback port, spoken to over raw sockets so framing is exact."""
+
+    def __init__(self, test, rules=RULES):
+        self.state = model.State(rules)
+        server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), model.handler(self.state))
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        self.port = server.server_address[1]
+
+    def connect(self):
+        sock = socket.create_connection(('127.0.0.1', self.port), timeout=10)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return sock
+
+    @staticmethod
+    def head(path, headers):
+        lines = [f'POST {path} HTTP/1.1', f'Host: proof-model', *(f'{k}: {v}' for k, v in headers)]
+        return ('\r\n'.join(lines) + '\r\n\r\n').encode()
+
+    @staticmethod
+    def answer(sock):
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        return response.status, response.getheader('Connection'), response.read().decode()
+
+    def send(self, pieces, sock=None, end=False):
+        """Send `pieces` as separate writes with a pause between, so each reaches the handler on its own."""
+        own = sock is None
+        sock = sock or self.connect()
+        try:
+            for piece in pieces:
+                sock.sendall(piece)
+                time.sleep(0.02)
+            if end:
+                sock.shutdown(socket.SHUT_WR)
+            return self.answer(sock)
+        finally:
+            if own:
+                sock.close()
+
+    def hits(self):
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/__stub/requests', timeout=5) as answer:
+            return json.loads(answer.read())
+
+
+def chunked(body, path='/v1/messages?beta=true'):
+    """`body` in irregular chunks, each piece boundary cutting a size line, data or CRLF."""
+    data = json.dumps(body).encode()
+    cuts = [0, 1, 7, 200, len(data) // 2, len(data) - 3, len(data)]
+    framed = b''
+    for index, (start, stop) in enumerate(zip(cuts, cuts[1:])):
+        extension = b';proof=1' if index == 2 else b''
+        framed += b'%x%s\r\n%s\r\n' % (stop - start, extension, data[start:stop])
+    framed += b'0\r\nX-Proof-Trailer: synthetic\r\n\r\n'
+    head = Loopback.head(path, [('Content-Type', 'application/json'), ('Transfer-Encoding', 'chunked')])
+    stream = head + framed
+    marks = sorted({len(head) - 1, len(head) + 1, len(head) + 4, len(head) + 30, len(stream) // 2,
+                    len(stream) - 9, len(stream) - 2})
+    return [stream[a:b] for a, b in zip([0, *marks], [*marks, len(stream)])]
+
+
+def sized(body, path='/v1/messages?beta=true'):
+    data = json.dumps(body).encode()
+    return [Loopback.head(path, [('Content-Type', 'application/json'), ('Content-Length', len(data))]) + data]
+
+
+def outcome(status, text):
+    """What a reply decided, without its random IDs."""
+    reply = json.loads(text)
+    block = reply['content'][0]
+    if block['type'] == 'tool_use':
+        return status, reply['stop_reason'], block['name'], block['input']['command']
+    return status, reply['stop_reason'], block['text']
+
+
+COMMIT = 'd' * 40
+TURN_A = [user(relayed('Task brief PROOF-EDIT-A')), context()]
+AFTER_A = TURN_A + [tool_use('toolu_proof_1'), tool_result('toolu_proof_1'), done()]
+TURN_B = AFTER_A + [user(relayed('PROOF-EDIT-B beside A')), context()]
+RESULT_B = TURN_B + [tool_use('toolu_proof_2'), tool_result('toolu_proof_2'), context()]
+REVIEW = [user(relayed(f'Independently review checked commit {COMMIT}. Task: PROOF-EDIT-A', thread='rev-1')),
+          context()]
+CONVERSATION = [
+    ('first turn', TURN_A, (200, 'tool_use', 'Bash', model.strict('edit a run:thread-7:1'))),
+    ('follow-up', TURN_B, (200, 'tool_use', 'Bash', model.strict('edit b run:thread-7:2'))),
+    ('tool result', RESULT_B, (200, 'end_turn', 'Done.')),
+    ('reviewer', REVIEW, (200, 'tool_use', 'Bash', model.strict(f'review {COMMIT} run:rev-1:1'))),
+]
+EXACT = {'edit-a': 1, 'edit-b': 1, 'review': 1}
+
+
+class FramingTest(unittest.TestCase):
+    """Request bodies as the Gateway forwards them (chunked) and as a direct client sends them (Content-Length)."""
+
+    def run_conversation(self, frame):
+        server = Loopback(self)
+        for name, messages, expected in CONVERSATION:
+            with self.subTest(name):
+                body = {'model': 'claude-opus-5-5', 'tools': TOOLS, 'messages': messages}
+                self.assertEqual(outcome(*server.send(frame(body))[::2]), expected)
+        self.assertEqual(server.hits(), {'requests': 4, 'hits': EXACT})
+
+    def test_a_chunked_conversation_split_across_writes(self):
+        self.run_conversation(chunked)
+
+    def test_the_same_conversation_with_content_length(self):
+        self.run_conversation(sized)
+
+    def test_a_chunked_stream_and_a_kept_alive_connection(self):
+        server = Loopback(self)
+        sock = server.connect()
+        self.addCleanup(sock.close)
+        body = {'model': 'claude-opus-5-5', 'stream': True, 'tools': TOOLS, 'messages': TURN_A}
+        status, connection, text = server.send(chunked(body), sock)
+        self.assertEqual((status, connection), (200, None))
+        self.assertIn('event: message_stop', text)
+        self.assertIn(json.dumps(json.dumps({'command': model.strict('edit a run:thread-7:1'),
+                                             'description': 'Proof edit edit-a'}))[1:-1], text)
+        # The terminating chunk and trailer were read in full: the next request on the connection parses.
+        tokens = server.send(chunked({'messages': TURN_A}, '/v1/messages/count_tokens'), sock)
+        self.assertEqual(tokens, (200, None, '{"input_tokens": 1}'))
+        status, _, text = server.send(sized({'tools': TOOLS, 'messages': AFTER_A + [context()]}), sock)
+        self.assertEqual(outcome(status, text), (200, 'end_turn', 'OK.'))
+        self.assertEqual(server.hits(), {'requests': 2, 'hits': {'edit-a': 1, 'edit-b': 0, 'review': 0}})
+
+    def test_malformed_ambiguous_or_incomplete_framing_is_refused(self):
+        server = Loopback(self)
+        data = json.dumps({'model': 'claude-opus-5-5', 'tools': TOOLS, 'messages': TURN_A}).encode()
+        one = b'%x\r\n%s\r\n' % (len(data), data)
+        head = Loopback.head
+        path = '/v1/messages'
+        te = ('Transfer-Encoding', 'chunked')
+        cases = {
+            'chunked and Content-Length': ([head(path, [te, ('Content-Length', len(one) + 5)]) + one + b'0\r\n\r\n'],
+                                           False, 400),
+            'another coding': ([head(path, [('Transfer-Encoding', 'gzip, chunked')]) + one + b'0\r\n\r\n'],
+                               False, 400),
+            'chunked twice': ([head(path, [te, te]) + one + b'0\r\n\r\n'], False, 400),
+            'size not hex': ([head(path, [te]) + b'zz\r\n' + data + b'\r\n0\r\n\r\n'], False, 400),
+            'empty size line': ([head(path, [te]) + b'\r\n' + one + b'0\r\n\r\n'], False, 400),
+            'negative size': ([head(path, [te]) + b'-1\r\n' + one + b'0\r\n\r\n'], False, 400),
+            'bare LF size line': ([head(path, [te]) + b'%x\n%s\r\n0\r\n\r\n' % (len(data), data)], False, 400),
+            'data longer than its size': ([head(path, [te]) + b'%x\r\n%sXX\r\n0\r\n\r\n' % (len(data), data)],
+                                          False, 400),
+            'size line too long': ([head(path, [te]) + b'1;' + b'x' * 5000 + b'\r\n' + one], False, 400),
+            'chunk too large': ([head(path, [te]) + b'ffffffff\r\n' + data], False, 413),
+            'cut inside a chunk': ([head(path, [te]) + one[:len(one) // 2]], True, 400),
+            'no last chunk': ([head(path, [te]) + one], True, 400),
+            'no end of trailers': ([head(path, [te]) + one + b'0\r\n'], True, 400),
+            'Content-Length not a number': ([head(path, [('Content-Length', 'abc')]) + data], False, 400),
+            'Content-Length negative': ([head(path, [('Content-Length', '-1')]) + data], False, 400),
+            'two Content-Lengths': ([head(path, [('Content-Length', len(data)), ('Content-Length', 5)]) + data],
+                                    False, 400),
+            'Content-Length too large': ([head(path, [('Content-Length', model.MAX_BODY + 1)]) + data], False, 413),
+            'Content-Length cut short': ([head(path, [('Content-Length', len(data) + 10)]) + data], True, 400),
+        }
+        for name, (pieces, end, status) in cases.items():
+            with self.subTest(name):
+                got, connection, text = server.send(pieces, end=end)
+                self.assertEqual((got, connection), (status, 'close'))
+                self.assertEqual(json.loads(text)['type'], 'error')
+                self.assertNotIn('tool_use', text)
+        self.assertEqual(server.hits(), {'requests': 0, 'hits': {'edit-a': 0, 'edit-b': 0, 'review': 0}})
+
+    def test_a_body_that_is_not_an_object_is_refused(self):
+        server = Loopback(self)
+        status, _, text = server.send(sized(['PROOF-EDIT-A']))
+        self.assertEqual((status, json.loads(text)['type']), (400, 'error'))
+        self.assertEqual(server.hits()['requests'], 0)
 
 
 def case_rules(name):

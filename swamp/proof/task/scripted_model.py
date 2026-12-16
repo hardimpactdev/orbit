@@ -19,6 +19,10 @@ Contextual messages are not conversational turns: a `system` message and a user 
 `<system-reminder>`, as the agent sends beside a first prompt, a reviewer prompt or a follow-up. A reminder block inside
 a prompt's own message is left out of its text too.
 
+A request body comes framed by `Content-Length` or by `Transfer-Encoding: chunked`, as the Gateway forwards it; the
+reader bounds lines, chunks and the body, and refuses both framings at once, other codings, duplicate or malformed
+framing and a body cut short with a 400 (413 when too large) that closes the connection and counts no request.
+
 `GET /__stub/requests` lists the rule hits (every rule, keys sorted, so `"hits": {...}` matches the whole map exactly)
 and the count of model requests; it never returns prompt text.
 """
@@ -37,6 +41,73 @@ SHELL_TOOLS = ('Bash', 'bash', 'shell', 'shell_command')
 CONTEXT_BLOCK = re.compile(r'\s*<system-reminder>.*</system-reminder>\s*', re.S)
 SAFE_VALUE = re.compile(r'[A-Za-z0-9:._/-]*')
 STRICT_BASH = ('bash', '-eu', '-o', 'pipefail', '-c')
+MAX_BODY = 64 * 1024 * 1024
+MAX_LINE = 4096
+MAX_TRAILERS = 64
+CHUNK_SIZE = re.compile(rb'([0-9A-Fa-f]{1,16})(?:[ \t]*;[^\r\n]*)?')
+
+
+class Framing(Exception):
+    """A request body the provider will not read: `status` is 400, or 413 when too large."""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def _line(stream):
+    """One CRLF-terminated line without its CRLF."""
+    line = stream.readline(MAX_LINE + 1)
+    if not line:
+        raise Framing('the body ended early')
+    if len(line) > MAX_LINE:
+        raise Framing('a chunk line is too long')
+    if not line.endswith(b'\r\n'):
+        raise Framing('a chunk line lacks CRLF' if line.endswith(b'\n') else 'the body ended early')
+    return line[:-2]
+
+
+def _exactly(stream, size):
+    data = stream.read(size)
+    if len(data) != size:
+        raise Framing('the body ended early')
+    return data
+
+
+def read_body(headers, stream):
+    """The request body framed by `Content-Length` or `Transfer-Encoding: chunked`; raises `Framing`."""
+    codings = headers.get_all('Transfer-Encoding') or []
+    lengths = headers.get_all('Content-Length') or []
+    if codings and lengths:
+        raise Framing('Transfer-Encoding and Content-Length together')
+    if codings:
+        if len(codings) != 1 or codings[0].strip().lower() != 'chunked':
+            raise Framing('only Transfer-Encoding: chunked is read')
+        body = bytearray()
+        while True:
+            found = CHUNK_SIZE.fullmatch(_line(stream))
+            if not found:
+                raise Framing('a chunk size is malformed')
+            size = int(found.group(1), 16)
+            if len(body) + size > MAX_BODY:
+                raise Framing('the body is too large', 413)
+            if size == 0:
+                break
+            body += _exactly(stream, size)
+            if _exactly(stream, 2) != b'\r\n':
+                raise Framing('a chunk lacks its CRLF')
+        for _ in range(MAX_TRAILERS + 1):
+            if not _line(stream):
+                return bytes(body)
+        raise Framing('too many trailer lines')
+    if not lengths:
+        return b''
+    if len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,20}', lengths[0].strip()):
+        raise Framing('Content-Length is malformed')
+    size = int(lengths[0])
+    if size > MAX_BODY:
+        raise Framing('the body is too large', 413)
+    return _exactly(stream, size)
 
 
 def _all_texts(message):
@@ -190,10 +261,13 @@ def handler(state):
         def log_message(self, fmt, *args):
             pass
 
-        def _json(self, status, document, sort_keys=False):
+        def _json(self, status, document, sort_keys=False, close=False):
             data = json.dumps(document, sort_keys=sort_keys).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
+            if close:
+                self.close_connection = True
+                self.send_header('Connection', 'close')
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -210,8 +284,11 @@ def handler(state):
             return self._json(200, {})
 
         def do_POST(self):
-            length = int(self.headers.get('Content-Length') or 0)
-            raw = self.rfile.read(length) if length else b''
+            try:
+                raw = read_body(self.headers, self.rfile)
+            except Framing as error:
+                return self._json(error.status, {'type': 'error', 'error': {'type': 'invalid_request_error',
+                                                                            'message': str(error)}}, close=True)
             path = self.path.split('?', 1)[0]
             if path == '/v1/messages/count_tokens':
                 return self._json(200, {'input_tokens': 1})
@@ -220,6 +297,8 @@ def handler(state):
             try:
                 body = json.loads(raw or b'{}')
             except ValueError:
+                body = None
+            if not isinstance(body, dict):
                 return self._json(400, {'type': 'error', 'error': {'type': 'invalid_request_error',
                                                                    'message': 'invalid JSON'}})
             kind, value, call = decide(body, state.rules)
