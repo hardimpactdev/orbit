@@ -33,12 +33,12 @@ fn changes_requested() -> Value {
     })
 }
 
-fn finished(run: &str) -> Event {
+pub(super) fn finished(run: &str) -> Event {
     Event::TurnFinished { run_id: run.into() }
 }
 
 /// The node's settle for Conn's result run `latest`, with the receipt files it read.
-fn settled(latest: &str, receipts: &[(&str, ReceiptFile)]) -> Event {
+pub(super) fn settled(latest: &str, receipts: &[(&str, ReceiptFile)]) -> Event {
     Event::WorkSettled {
         run_id: latest.into(),
         receipts: receipts
@@ -480,11 +480,11 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
     ));
 }
 
-fn app() -> Application {
+pub(super) fn app() -> Application {
     crate::tests::app()
 }
 
-async fn insert_task(parent: Option<(i64, i64)>) -> Row {
+pub(super) async fn insert_task(parent: Option<(i64, i64)>) -> Row {
     let id = tasks_store::insert(
         &tasks_store::New {
             project_id: 1,
@@ -506,7 +506,12 @@ async fn insert_task(parent: Option<(i64, i64)>) -> Row {
     tasks::find(id).await.unwrap()
 }
 
-async fn accept(task: i64, run: &str, role: Role, expected_prompt: &str) -> (i64, String) {
+pub(super) async fn accept(
+    task: i64,
+    run: &str,
+    role: Role,
+    expected_prompt: &str,
+) -> (i64, String) {
     let mut workflow = store::workflow(task).await.unwrap().unwrap();
     let Step::Agent(active) = &mut workflow.step else {
         panic!("expected an active agent")
@@ -546,7 +551,7 @@ async fn accept(task: i64, run: &str, role: Role, expected_prompt: &str) -> (i64
 }
 
 /// An observation of `event` on `thread`.
-fn observation(thread: &str, event_id: &str, event: Event) -> Observation {
+pub(super) fn observation(thread: &str, event_id: &str, event: Event) -> Observation {
     Observation {
         instance_id: 1,
         event_id: event_id.into(),
@@ -560,7 +565,7 @@ fn observation(thread: &str, event_id: &str, event: Event) -> Observation {
 }
 
 /// Applies `observation` as `observe` does: false when it changes nothing.
-async fn apply(task: i64, observation: &Observation) -> bool {
+pub(super) async fn apply(task: i64, observation: &Observation) -> bool {
     let Some(turn) = prepare(task, observation).await.unwrap() else {
         return false;
     };
@@ -572,7 +577,7 @@ async fn apply(task: i64, observation: &Observation) -> bool {
     true
 }
 
-async fn observe_receipt(task: i64, turn: &(i64, String), run: &str, receipt: &Value) {
+pub(super) async fn observe_receipt(task: i64, turn: &(i64, String), run: &str, receipt: &Value) {
     let ended = observation(&turn.1, &format!("finished-{run}"), finished(run));
     assert!(apply(task, &ended).await);
     let done = observation(
@@ -780,7 +785,7 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
     assert_eq!(store::agent(active.id).await.unwrap().state, "working");
 }
 
-async fn project() {
+pub(super) async fn project() {
     tasks_store::sql("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
         .unwrap()
         .statement()
@@ -788,7 +793,7 @@ async fn project() {
         .unwrap();
 }
 
-async fn recovery_of(task: i64) -> Recovery {
+pub(super) async fn recovery_of(task: i64) -> Recovery {
     let workflow = store::workflow(task).await.unwrap().unwrap();
     let group = tasks::find(task).await.unwrap();
     recovery(task, &workflow, &group).await.unwrap()
@@ -1444,6 +1449,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         publish_operation: None,
         review_approval_id: None,
         correction: None,
+        review: ReviewRounds::default(),
         interactive: Some(InteractiveWorkflow {
             turns: 1,
             last_request: Some(InteractiveRequest {
