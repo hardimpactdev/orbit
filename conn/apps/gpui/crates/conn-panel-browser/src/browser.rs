@@ -1976,7 +1976,8 @@ impl BrowserPanel {
             let rect = last_bounds.get().unwrap_or(bounds);
             let scale = last_scale.get().max(1.0);
             let began = std::time::Instant::now();
-            let result = BrowserView::create(rect, scale, &url);
+            // Every Browser tab shares the one Browser profile; no web panel uses it.
+            let result = BrowserView::create(rect, scale, &url, &conn_web::BrowserProfile::Shared);
             trace_browser(&format!("view created in {:?}", began.elapsed()));
             match result {
                 Ok(browser_view) => {
