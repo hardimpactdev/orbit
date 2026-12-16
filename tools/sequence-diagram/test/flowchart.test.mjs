@@ -1514,3 +1514,30 @@ test('renders dense random graphs at DEFAULT_FLOWCHART_LIMITS within 2 s', () =>
     );
   }
 });
+
+test('clamps extra edge length across all edge forms while preserving ----> > -->', () => {
+  const shortRes = renderFlowchartSvg('flowchart TD\n  A --> B\n');
+  const longerRes = renderFlowchartSvg('flowchart TD\n  A ----> B\n');
+  assert.ok(longerRes.height > shortRes.height, '----> should span more than -->');
+  assert.equal(parseFlowchart('flowchart TD\n  A --> B\n').edges[0].minLen, 1);
+  assert.equal(parseFlowchart('flowchart TD\n  A ----> B\n').edges[0].minLen, 3);
+
+  const longForms = [
+    `A ${'~'.repeat(2000)} B`,
+    `A -${'.'.repeat(2000)}-> B`,
+    `A == lbl ${'='.repeat(2000)}> B`,
+    `A ${'='.repeat(2000)}> B`,
+    `A -- lbl ${'-'.repeat(2000)}> B`,
+    `A ${'-'.repeat(2000)}> B`,
+  ];
+  for (const line of longForms) {
+    const src = `flowchart TD\n  ${line}\n`;
+    const parsed = parseFlowchart(src);
+    assert.equal(parsed.edges[0].minLen, 10, `expected minLen clamped to 10 for ${line.slice(0, 12)}`);
+    const start = performance.now();
+    const res = renderFlowchartSvg(src);
+    const elapsed = performance.now() - start;
+    assert.ok(res.height < 2000, `expected sane height for ${line.slice(0, 12)}, got ${res.height}`);
+    assert.ok(elapsed < 500, `expected fast render for ${line.slice(0, 12)}, got ${elapsed.toFixed(0)} ms`);
+  }
+});

@@ -10,6 +10,12 @@ export const DEFAULT_FLOWCHART_LIMITS: Readonly<FlowchartLimits> = Object.freeze
   maxSubgraphDepth: 16,
 });
 
+const MAX_EDGE_MIN_LEN = 10;
+
+function clampEdgeMinLen(raw: number): number {
+  return Math.min(MAX_EDGE_MIN_LEN, Math.max(1, raw));
+}
+
 const DIRECTIONS = new Set<FlowchartDirection>(['TD', 'TB', 'BT', 'LR', 'RL']);
 
 const ORBIT_TONES = new Set<OrbitTone>([
@@ -1432,7 +1438,7 @@ class LineScanner {
         endHead: 'none',
         label: pipe ? pipe.text : null,
         isMarkdown: pipe ? pipe.isMarkdown : false,
-        minLen: Math.max(1, m[1]!.length - 2),
+        minLen: clampEdgeMinLen(m[1]!.length - 2),
       };
     }
 
@@ -1455,7 +1461,7 @@ class LineScanner {
     // 3. Direct dotted edge
     m = rem.match(/^([<ox])?(-\.+-)([>ox])?/);
     if (m) {
-      const dots = (m[2]!.match(/\./g) ?? []).length;
+      const dots = m[2]!.length - 2;
       this.pos += m[0].length;
       const pipe = this.readPipeLabel();
       return {
@@ -1465,7 +1471,7 @@ class LineScanner {
         endHead: this.parseHeadChar(m[3]),
         label: pipe ? pipe.text : null,
         isMarkdown: pipe ? pipe.isMarkdown : false,
-        minLen: Math.max(1, dots),
+        minLen: clampEdgeMinLen(dots),
       };
     }
 
@@ -1481,7 +1487,7 @@ class LineScanner {
         endHead: this.parseHeadChar(m[4]),
         label: norm.text,
         isMarkdown: norm.isMarkdown,
-        minLen: Math.max(1, m[3]!.length - (m[4] ? 1 : 2)),
+        minLen: clampEdgeMinLen(m[3]!.length - (m[4] ? 1 : 2)),
       };
     }
 
@@ -1497,7 +1503,7 @@ class LineScanner {
         endHead: this.parseHeadChar(m[3]),
         label: pipe ? pipe.text : null,
         isMarkdown: pipe ? pipe.isMarkdown : false,
-        minLen: Math.max(1, m[2]!.length - (m[3] || m[1] ? 1 : 2)),
+        minLen: clampEdgeMinLen(m[2]!.length - (m[3] || m[1] ? 1 : 2)),
       };
     }
 
@@ -1513,7 +1519,7 @@ class LineScanner {
         endHead: this.parseHeadChar(m[4]),
         label: norm.text,
         isMarkdown: norm.isMarkdown,
-        minLen: Math.max(1, m[3]!.length - (m[4] ? 1 : 2)),
+        minLen: clampEdgeMinLen(m[3]!.length - (m[4] ? 1 : 2)),
       };
     }
 
@@ -1529,7 +1535,7 @@ class LineScanner {
         endHead: this.parseHeadChar(m[3]),
         label: pipe ? pipe.text : null,
         isMarkdown: pipe ? pipe.isMarkdown : false,
-        minLen: Math.max(1, m[2]!.length - (m[3] || m[1] ? 1 : 2)),
+        minLen: clampEdgeMinLen(m[2]!.length - (m[3] || m[1] ? 1 : 2)),
       };
     }
 
