@@ -33,14 +33,15 @@ sequenceDiagram
     %%> - checks the node is online (`tool.node_offline`), then sends the sealed order with the Tool and any Processes that run it
     alt apt or release Tool
       A->>N: Install the new version<br/>same steps as tool:install
+      %%> On macOS, non-agent Tool writes fail with `tool.agent_migration_pending` while `orbit-agent` runs from a version folder awaiting fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`.
       A-->>GW: Publish receipt<br/>orbit.agent.{node}.receipts
     else agent Tool
       A->>N: Build next version folder<br/>/opt/orbit-agent/{version}
       %%> What it does:
-      %%> - Linux runs the agent under systemd; macOS runs it under launchd from the same runtime folder
+      %%> - Linux runs the agent under systemd (`current -> <version>`); macOS runs it under launchd (`current -> live` and `/opt/orbit-agent/live/bin/orbit-agent`), reserves `current` and `live` case-insensitively, and enforces strict Developer ID Application signature verification (`tool.agent_signature_invalid`) before staging and activation
       A-->>GW: Publish receipt<br/>status: swapping · install_id
-      Note over N: Swap the agent<br/>flip current · cycle agent · refresh proxy
-      %%> The new agent must publish a heartbeat within 30 s and stay active 5 s more; on Linux, an already-running managed `<prefix>-proxy.service` that needs the new binary is restarted and verified for active executable and TCP listener readiness (up to 15 s plus 2 s stability). On any failure the swap flips `current` back and restores the previous version.
+      Note over N: Swap the agent<br/>flip current or activate live · cycle agent · refresh proxy
+      %%> The new agent must publish a heartbeat within 30 s (on macOS confirming a fresh PID, `/opt/orbit-agent/live/bin/orbit-agent`, `runtime_version`, and binary `sha256`) and stay active 5 s more; on Linux, an already-running managed `<prefix>-proxy.service` that needs the new binary is restarted and verified for active executable and TCP listener readiness (up to 15 s plus 2 s stability). On any activation or health failure the swap restores the previous layout (`live` or versioned folder) and previous version.
       N-->>GW: Heartbeat<br/>install.id · outcome · runtime_version
       %%> What it does:
       %%> - the Gateway waits up to 120 s for the heartbeat that reports this swap

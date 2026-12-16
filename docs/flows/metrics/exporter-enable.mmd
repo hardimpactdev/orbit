@@ -18,6 +18,7 @@ sequenceDiagram
       N->>D: Ping Docker socket
     else macOS
       Note over N: Install Homebrew node_exporter<br/>Load Orbit's launchd job on WireGuard port 9100
+      %%> While `orbit-agent` awaits fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`, `metrics.exporter_converge` fails with `tool.agent_migration_pending` (avoiding Homebrew runs from a version folder), while `metrics.exporter_remove` remains permitted.
       Note over N: KeepAlive retries every 5 seconds if WireGuard is still coming up
     end
     N-->>G: Journaled receipt · Docker and Caddy availability

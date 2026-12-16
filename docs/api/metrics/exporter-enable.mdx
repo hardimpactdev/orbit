@@ -11,7 +11,7 @@ Install the native `node_exporter` on an online Linux or macOS node's WireGuard 
 curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/beast"
 ```
 
-On macOS, Orbit installs `node_exporter` through Homebrew and runs it under launchd with `KeepAlive` and a five-second restart throttle. When the Metrics stack is ready, a self-enrolled macOS node without an existing exporter selection gets host mode on its first agent check-in.
+On macOS, Orbit installs `node_exporter` through Homebrew and runs it under launchd with `KeepAlive` and a five-second restart throttle. When the Metrics stack is ready, a self-enrolled macOS node without an existing exporter selection gets host mode on its first agent check-in. While a macOS agent awaits fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`, `metrics.exporter_converge` fails with `tool.agent_migration_pending` (observable in the Operation error), while `metrics.exporter_remove` remains permitted.
 
 To register an existing exporter, send `"mode": "external"`. Set `port` if it listens on a port other than `9100`.
 
