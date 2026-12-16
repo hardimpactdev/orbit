@@ -2499,16 +2499,8 @@ async fn interrupted_start_replays_after_default_promotion() {
         // Core creates the start's copy as provisioning sends it, with the receipt bootstrap; the restart comes before
         // the task records it.
         let files: Vec<AgentHomeFile> = [
-            (
-                ".orbit/receipt/SKILL.md",
-                include_str!("../../../ext-tasks/src/receipt/SKILL.md"),
-                false,
-            ),
-            (
-                ".orbit/orbit-receipt",
-                include_str!("../../../ext-tasks/src/receipt/orbit-receipt"),
-                true,
-            ),
+            (".orbit/receipt/SKILL.md", "receipt", false),
+            (".orbit/orbit-receipt", "#!/bin/sh\n", true),
         ]
         .into_iter()
         .map(|(path, content, executable)| AgentHomeFile {
