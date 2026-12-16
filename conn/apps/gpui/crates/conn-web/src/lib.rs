@@ -21,6 +21,7 @@ mod menu;
 #[cfg(any(target_os = "macos", test))]
 mod official;
 mod popup;
+mod profile;
 #[cfg(any(target_os = "macos", test))]
 mod profile_lock;
 mod trace;
@@ -32,6 +33,7 @@ pub use cdp::{
 pub use frame::{DEFAULT_FRAME_RATE, MAX_FRAME_RATE, frame_rate_for_refresh_interval};
 pub use load_error::{LoadError, net_error_name};
 pub use popup::NewTabRequest;
+pub use profile::{BrowserProfile, PANEL_PROFILE_PREFIX, ProfileStatus, panel_profile_dir};
 pub use trace::{LOG_PATH as TRACE_LOG_PATH, trace};
 pub use wheel::{WheelAccumulator, WheelPhase};
 
@@ -75,6 +77,9 @@ pub enum WebError {
     Io(#[from] std::io::Error),
     #[error("CEF runtime error: {0}")]
     Runtime(String),
+    /// A web panel's own browser profile could not be opened. Nothing falls back to another one.
+    #[error("couldn't open the panel's browser profile: {0}")]
+    Profile(String),
 }
 
 /// Window-relative rectangle in logical points (origin at top-left).
@@ -620,7 +625,61 @@ impl WebRuntime {
         }
     }
 
-    /// Requests Chromium's nested message loop to exit, if running.
+    /// Starts opening `profile` if needed and says whether views can be made in it yet. The
+    /// shared profile is always ready; Chromium loads a web panel's profile from disk
+    /// asynchronously, so ask again shortly while it answers [`ProfileStatus::Opening`]. Call on
+    /// the main thread while the runtime is running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WebError::Profile`] when the panel's profile cannot be opened, and
+    /// [`WebError::NotRunning`] before Chromium runs.
+    pub fn open_profile(&self, profile: &BrowserProfile) -> Result<ProfileStatus, WebError> {
+        #[cfg(target_os = "macos")]
+        {
+            if mac::host::state() != WebRuntimeState::Running {
+                return Err(WebError::NotRunning);
+            }
+            mac::profile::open(profile)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = profile;
+            Err(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))
+        }
+    }
+
+    /// Closes Chromium for good: exits its message loop, then shuts CEF down, which writes every
+    /// profile's cookies and storage to disk. Close every view first. CEF cannot start again in
+    /// this process. Returns `false` when Chromium is not running.
+    pub fn shutdown(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            mac::host::shutdown()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Whether [`WebRuntime::shutdown`] has finished.
+    #[must_use]
+    pub fn is_shut_down(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            mac::host::is_shut_down()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Releases the panel profiles' request contexts and asks Chromium's nested message loop to
+    /// exit, if running.
     pub fn quit(&self) {
         #[cfg(target_os = "macos")]
         {
@@ -760,7 +819,8 @@ pub struct BrowserView {
 }
 
 impl BrowserView {
-    /// Creates a new offscreen-rendered Chromium view sized to `bounds` at `scale`.
+    /// Creates a new offscreen-rendered Chromium view sized to `bounds` at `scale`, with its page
+    /// in `profile`.
     ///
     /// Must be called on the main thread after [`WebRuntime::state`] reaches
     /// [`WebRuntimeState::Running`].
@@ -768,17 +828,24 @@ impl BrowserView {
     /// # Errors
     ///
     /// Returns [`WebError::Unsupported`] without the `cef` feature on macOS,
-    /// [`WebError::NotRunning`] if the runtime is not running, or
+    /// [`WebError::NotRunning`] if the runtime is not running, [`WebError::Profile`] if a
+    /// panel's profile cannot be opened or is not open yet (see [`WebRuntime::open_profile`]; no
+    /// view is made, in any profile), or
     /// [`WebError::Runtime`] if CEF fails to create the browser.
-    pub fn create(bounds: Rect, scale: f32, url: &str) -> Result<Self, WebError> {
+    pub fn create(
+        bounds: Rect,
+        scale: f32,
+        url: &str,
+        profile: &BrowserProfile,
+    ) -> Result<Self, WebError> {
         #[cfg(target_os = "macos")]
         {
-            let inner = mac::view::MacBrowserView::create(bounds, scale, url)?;
+            let inner = mac::view::MacBrowserView::create(bounds, scale, url, profile)?;
             Ok(Self { inner })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (bounds, scale, url);
+            let _ = (bounds, scale, url, profile);
             Err(WebError::Unsupported(
                 "enable the `cef` feature on macOS to create a BrowserView",
             ))
