@@ -225,6 +225,7 @@ cases:
               method: POST
               path: "tasks/${web.id}/turns"
               body: {prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."}
+              save: {data.id: turn_b_op}
               expect:
                 status: 202
                 operation:
@@ -261,10 +262,12 @@ cases:
                   - {path: result.candidate_commit, equals: "${commit_b}"}
                   - {path: result.already_finishing, equals: false}
                   - {path: result.check_operation_id, not_null: true}
+          # check_finished briefly holds the task lock during reviewer dispatch; retry only 409 extension.busy.
           - api:
               method: POST
               path: "tasks/${web.id}/turns"
               body: {prompt: "PROOF-EDIT-C: a late edit after Finish."}
+              retry_on_extension_busy: true
               expect: {status: 409, code: tasks.already_finishing, request: none}
           - api:
               method: GET
@@ -295,6 +298,22 @@ cases:
                 json:
                   - {path: data.kind, equals: tasks.check}
                   - {path: data.status, equals: succeeded}
+          - api:
+              method: GET
+              path: operations
+              query: {kind: tasks.check}
+              expect: {status: 200, request: none, json: [{path: data, len: 1}, {path: data.0.id, equals: "${check_op}"}]}
+          - api:
+              method: GET
+              path: operations
+              query: {kind: tasks.turn}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.id, equals: "${turn_b_op}"}
+                  - {path: data.0.status, equals: succeeded}
           # review_before_pr: no publication, so no push and no pull request (this batch runs no other task).
           - api:
               method: GET
@@ -308,6 +327,11 @@ cases:
                 status: 200
                 request: none
                 json:
+                  - {path: data.status, equals: waiting_for_review}
+                  - {path: data.interactive.phase, equals: finishing}
+                  - {path: data.interactive.turns, equals: 2}
+                  - {path: data.interactive.candidate_commit, equals: "${commit_b}"}
+                  - {path: data.interactive.ready_to_finish, equals: false}
                   - {path: data.instance_id, equals: "${copy_id}"}
                   - {path: data.interactive.preview.url, equals: "${preview_url}"}
           - node_sh:
