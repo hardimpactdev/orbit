@@ -4,7 +4,7 @@ sidebarTitle: "instance:resolve"
 description: "Find the ID of the active Instance that serves an exact host name, for a caller allowed to read it."
 ---
 
-Find which Instance serves a development host name, such as the name in a browser's address bar. The Gateway reads the published Route for that exact name and answers with only the Instance's numeric ID, if the caller may read that Instance now.
+Find which Instance serves a development host name, such as the name in a browser's address bar. The Gateway reads the published Route for that exact name and answers with only the Instance's numeric ID, if the caller may read that Instance now. `GET /api/v1/instances/{instance}` with a numeric ID stays [`instance:show`](/api/instance/show).
 
 <Note>This endpoint is being built.</Note>
 
@@ -22,19 +22,18 @@ Over MCP, call the read-only tool `instance-resolve` with the required argument 
 
 - **Authentication**: Authenticated by WireGuard peer identity, the browser origin check and node access grants, like every Instance read (see [Authentication](/api/overview#authentication)).
 - **Exact match**: The Gateway trims and lowercases `domain`, as [`route:create`](/api/route/create) does, and matches only a Route with that exact `domain`. It never guesses from a suffix, a wildcard, a parent domain, an Instance name, or the Instance's own `domain` field without a Route.
-- **Alternate host names**: A Route that binds another name to the Instance (for example `ludix.test` for an Instance whose own domain is under the Orbit suffix) resolves the same way. Only existing Routes count. An Instance still holds at most one Route.
-- **Safe matches only**: The Route must be `active`, name an Instance, and sit on that Instance's node. The Instance must be `active`. A `pending`, `activating`, `failed` or `removing` Route, a custom proxy Route, and a `creating`, `failed` or `destroying` Instance give no match.
+- **Alternate host names**: Only the Route decides. The name the Instance's Route binds resolves even when it differs from the Instance's `domain` field, for example after [`route:update`](/api/route/update) renamed the Route. Only existing Routes count. An Instance still holds at most one Route.
+- **Safe matches only**: The Route must be `active`, name an Instance, and sit on that Instance's node. The Instance must be `active`. A `pending`, `failed` or `removing` Route, a custom proxy Route, and a `creating`, `failed` or `destroying` Instance give no match.
 - **Current access**: The Gateway checks the caller's access to the matched Instance on each call, with the same rule as [`instance:show`](/api/instance/show). When access is withdrawn, the next call returns `404`. The answer gives no lasting authority.
 - **Response**: `data.instance_id` only. No node, Project, Route or other Instance field.
 - **No side effects**: An `asleep` Instance with a valid published Route returns `200` with its ID and stays asleep. The read makes no node contact, starts no Operation, sends no RPC, and uses no cache.
 - **Activity**: Activity records `instance:resolve` with the method and the literal path `/api/v1/instances/resolve`. It never keeps `domain`. Successful reads are sampled once per 60 seconds per command, caller and path. Every refusal is recorded with its error code.
-- **Numeric reads**: `GET /api/v1/instances/{instance}` with a numeric ID stays [`instance:show`](/api/instance/show).
 
 ## Query parameters
 
 | Parameter | Description |
 | --- | --- |
-| `domain` | Required. The exact host name: at least two labels of letters, digits and `-`, at most 253 characters. No scheme, port, path, wildcard or IP literal. |
+| `domain` | Required. The exact host name: at least two labels of letters, digits and `-`, at most 253 characters. No scheme, port, path or wildcard. This is the rule [`route:create`](/api/route/create) uses. |
 
 ## Flow
 
