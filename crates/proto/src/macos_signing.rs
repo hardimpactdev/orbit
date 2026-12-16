@@ -305,6 +305,33 @@ impl<'de> Deserialize<'de> for ObjectKey {
     }
 }
 
+/// Exact JSON field names permitted on [`SignedCefRuntimeBinding`].
+pub const SIGNED_CEF_RUNTIME_BINDING_FIELDS: &[&str] =
+    &["cef_version", "platform", "archive_sha256", "archive_bytes"];
+
+/// Exact JSON field names permitted on a Station [`AppSignReceipt`] (`signed_cef_runtime` omitted).
+pub const APP_RECEIPT_FIELDS: &[&str] = &[
+    "bundle",
+    "bundle_id",
+    "team_id",
+    "signed_helpers",
+    "sha256",
+    "bytes",
+    "output",
+];
+
+/// Exact JSON field names permitted on a Commander [`AppSignReceipt`] (`signed_cef_runtime` required).
+pub const COMMANDER_APP_RECEIPT_FIELDS: &[&str] = &[
+    "bundle",
+    "bundle_id",
+    "team_id",
+    "signed_helpers",
+    "signed_cef_runtime",
+    "sha256",
+    "bytes",
+    "output",
+];
+
 /// `Contents/Info.plist` keys pinning official signed Chromium (CEF) runtime distribution on
 /// signed Commander release builds (never used for dev builds).
 ///
@@ -328,20 +355,134 @@ pub const COMMANDER_CEF_PLIST_KEYS: CefDistributionPlistKeys = CefDistributionPl
     archive_bytes: ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
 };
 
+/// Hub-verified binding to the official signed standalone Chromium (CEF) runtime ZIP.
+///
+/// Carried exclusively on Commander ([`ApprovedBundle::ConnGpui`]) signing orders, receipts,
+/// fingerprints, SQLite Operation records, and private retention bindings. Must be omitted on
+/// every other target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedCefRuntimeBinding {
+    /// Exact pinned upstream CEF version (must match [`CEF_VERSION`]).
+    pub cef_version: String,
+    /// Exact pinned CEF platform (must match [`CEF_PLATFORM`]).
+    pub platform: String,
+    /// Exact lowercase 64-hex SHA-256 of the verified signed CEF runtime ZIP.
+    pub archive_sha256: Sha256Hex,
+    /// Exact byte size of the verified signed CEF runtime ZIP
+    /// ([`MIN_CEF_SIGNED_ZIP_BYTES`]..=[`MAX_CEF_SIGNED_ZIP_BYTES`]).
+    pub archive_bytes: u64,
+}
+
+impl SignedCefRuntimeBinding {
+    /// Constructs and validates a signed CEF runtime binding against the compiled-in CEF pin and
+    /// signed ZIP size bounds.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic if the version, platform, digest, or byte length
+    /// violates static signed CEF runtime policy.
+    pub fn new(
+        cef_version: impl Into<String>,
+        platform: impl Into<String>,
+        archive_sha256: Sha256Hex,
+        archive_bytes: u64,
+    ) -> Result<Self, String> {
+        let binding = Self {
+            cef_version: cef_version.into(),
+            platform: platform.into(),
+            archive_sha256,
+            archive_bytes,
+        };
+        binding.validate()?;
+        Ok(binding)
+    }
+
+    /// Constructs and validates a signed CEF runtime binding for the compiled-in [`CEF_VERSION`]
+    /// and [`CEF_PLATFORM`].
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic if the digest or byte length violates static signed
+    /// CEF runtime policy.
+    pub fn for_pinned(archive_sha256: Sha256Hex, archive_bytes: u64) -> Result<Self, String> {
+        Self::new(CEF_VERSION, CEF_PLATFORM, archive_sha256, archive_bytes)
+    }
+
+    /// Validates all static fail-closed invariants on this signed CEF runtime binding.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic if the version or platform disagrees with compiled-in
+    /// constants, the static release URL is unavailable, the digest equals [`CEF_UPSTREAM_SHA256`]
+    /// or a uniform placeholder, or `archive_bytes` falls outside
+    /// [`MIN_CEF_SIGNED_ZIP_BYTES`]..=[`MAX_CEF_SIGNED_ZIP_BYTES`].
+    pub fn validate(&self) -> Result<(), String> {
+        if self.cef_version != CEF_VERSION {
+            return Err(format!(
+                "signed_cef_runtime.cef_version {:?} does not match pinned {CEF_VERSION:?}",
+                self.cef_version
+            ));
+        }
+        if self.platform != CEF_PLATFORM {
+            return Err(format!(
+                "signed_cef_runtime.platform {:?} does not match pinned {CEF_PLATFORM:?}",
+                self.platform
+            ));
+        }
+        if self.signed_release_url().is_none() {
+            return Err(
+                "signed_cef_runtime version/platform has no static official GitHub release URL"
+                    .into(),
+            );
+        }
+        let digest = self.archive_sha256.as_str();
+        if digest == CEF_UPSTREAM_SHA256 {
+            return Err(
+                "signed_cef_runtime.archive_sha256 must be the signed ZIP digest, not the unsigned upstream CEF tarball digest"
+                    .into(),
+            );
+        }
+        if digest
+            .as_bytes()
+            .first()
+            .is_some_and(|first| digest.as_bytes().iter().all(|b| b == first))
+        {
+            return Err(
+                "signed_cef_runtime.archive_sha256 must not be a uniform placeholder digest".into(),
+            );
+        }
+        if !(MIN_CEF_SIGNED_ZIP_BYTES..=MAX_CEF_SIGNED_ZIP_BYTES).contains(&self.archive_bytes) {
+            return Err(format!(
+                "signed_cef_runtime.archive_bytes {} must be within {MIN_CEF_SIGNED_ZIP_BYTES}..={MAX_CEF_SIGNED_ZIP_BYTES}",
+                self.archive_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the static official GitHub Release download URL for this binding's version and
+    /// platform, if approved.
+    #[must_use]
+    pub fn signed_release_url(&self) -> Option<String> {
+        cef_signed_release_url(
+            APPROVED_SIGNING_REPOSITORY,
+            &self.cef_version,
+            &self.platform,
+        )
+    }
+}
+
 /// Closed set of approved macOS `.app` bundles in the `macos.app_sign` schema.
 ///
-/// Only [`Self::Station`] is currently operable for `.app` release signing. [`Self::ConnGpui`]
-/// retains its exact planned packaging inventory (including the four flat helpers under
-/// `Contents/MacOS/` and signed CEF distribution plist keys) while `.app` release signing
-/// execution stays explicitly refused until real Mac proof passes. Standalone Chromium (CEF)
-/// runtime signing is gated separately via [`ApprovedChromium`].
+/// Both [`Self::Station`] and [`Self::ConnGpui`] are operable `.app` release signing targets.
+/// [`Self::ConnGpui`] requires its exact four flat helpers under `Contents/MacOS/` and a
+/// Hub-verified [`SignedCefRuntimeBinding`]. Standalone Chromium (CEF) runtime signing is gated
+/// separately via [`ApprovedChromium`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedBundle {
     /// Station (`Conn Server.app`, `com.nckrtl.conn-server`) — operable `.app` signing target.
     Station,
-    /// Conn GPUI release bundle (`Conn GPUI.app`, `com.nckrtl.conn`) — planned packaging inventory
-    /// retained; release signing execution stays refused until real Mac proof passes.
+    /// Conn GPUI release bundle (`Conn GPUI.app`, `com.nckrtl.conn`) — operable `.app` signing
+    /// target gated on a Hub-verified [`SignedCefRuntimeBinding`].
     ConnGpui,
 }
 
@@ -501,14 +642,21 @@ impl ApprovedBundle {
         }
     }
 
+    /// Whether signing orders and receipts for this bundle require a Hub-verified
+    /// [`SignedCefRuntimeBinding`].
+    #[must_use]
+    pub const fn requires_signed_cef_runtime(self) -> bool {
+        matches!(self, Self::ConnGpui)
+    }
+
     /// Whether `.app` release signing execution is currently enabled for this bundle.
     ///
-    /// Agent Station ([`Self::Station`]) is the sole operable `.app` release signing target.
-    /// Commander ([`Self::ConnGpui`]) stays explicitly refused until real Mac proof passes,
-    /// independent of standalone Chromium runtime signing ([`ApprovedChromium`]).
+    /// Both Agent Station ([`Self::Station`]) and Commander ([`Self::ConnGpui`], gated on a
+    /// Hub-verified [`SignedCefRuntimeBinding`]) are enabled. Standalone Chromium runtime signing
+    /// remains gated separately via [`ApprovedChromium`].
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
-        matches!(self, Self::Station)
+        matches!(self, Self::Station | Self::ConnGpui)
     }
 
     /// Strict Apple Developer ID designated requirement for this bundle.
@@ -826,6 +974,10 @@ pub struct AppSignOrder {
     pub release_version: String,
     /// Immutable 40-character lowercase Git commit SHA; must match `bundle.source_commit_plist_key()`.
     pub source_commit: String,
+    /// Hub-verified signed standalone CEF runtime binding. Required for
+    /// [`ApprovedBundle::ConnGpui`]; must be omitted (`None`) for [`ApprovedBundle::Station`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_cef_runtime: Option<SignedCefRuntimeBinding>,
     /// Immutable unsigned input ZIP reference in the node's in-bucket.
     pub input: InputArchive,
     /// Hub-chosen output object key in the node's out-bucket.
@@ -837,7 +989,8 @@ impl AppSignOrder {
     ///
     /// # Errors
     /// Returns a human-readable diagnostic when the order violates the closed app/helper policy,
-    /// release metadata invariants, or archive size bounds.
+    /// release metadata invariants, signed CEF runtime binding requirements, or archive size
+    /// bounds.
     pub fn validate(&self) -> Result<(), String> {
         let want_id = self.bundle.bundle_id();
         if self.expected_bundle_id != want_id {
@@ -881,6 +1034,25 @@ impl AppSignOrder {
                 self.bundle
             ));
         }
+        match (
+            self.bundle.requires_signed_cef_runtime(),
+            &self.signed_cef_runtime,
+        ) {
+            (true, Some(cef)) => cef.validate()?,
+            (true, None) => {
+                return Err(format!(
+                    "signed_cef_runtime is required for bundle {:?}",
+                    self.bundle
+                ));
+            }
+            (false, None) => {}
+            (false, Some(_)) => {
+                return Err(format!(
+                    "signed_cef_runtime is not permitted for bundle {:?}",
+                    self.bundle
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -906,12 +1078,123 @@ pub struct AppSignReceipt {
     pub team_id: String,
     /// Nested helpers signed and verified, in deterministic signing order.
     pub signed_helpers: Vec<ApprovedHelper>,
+    /// Verified signed standalone CEF runtime binding matched against `Info.plist`. Required for
+    /// [`ApprovedBundle::ConnGpui`]; must be omitted (`None`) for [`ApprovedBundle::Station`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_cef_runtime: Option<SignedCefRuntimeBinding>,
     /// Final signed ZIP SHA-256 digest (lowercase hex).
     pub sha256: Sha256Hex,
     /// Final signed ZIP size in bytes.
     pub bytes: u64,
     /// Out-bucket reference where the final signed ZIP was stored.
     pub output: OutputObjectRef,
+}
+
+impl AppSignReceipt {
+    /// Verifies this receipt matches the Hub-approved [`AppSignOrder`], static target policy,
+    /// trusted team ID, exact helper set, signed CEF runtime binding (for Commander only), bounds,
+    /// and expected out-bucket.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic when any receipt field violates the sent order or
+    /// static signing policy.
+    pub fn validate_against(
+        &self,
+        order: &AppSignOrder,
+        expected_out_bucket: &str,
+    ) -> Result<(), String> {
+        if self.bundle != order.bundle {
+            return Err(format!(
+                "receipt bundle {:?} does not match approved bundle {:?}",
+                self.bundle, order.bundle
+            ));
+        }
+        if self.bundle_id != order.bundle.bundle_id() {
+            return Err(format!(
+                "receipt bundle_id {:?} does not match expected {:?}",
+                self.bundle_id,
+                order.bundle.bundle_id()
+            ));
+        }
+        if self.team_id != TRUSTED_TEAM_ID {
+            return Err(format!(
+                "receipt team_id {:?} does not match trusted team {TRUSTED_TEAM_ID:?}",
+                self.team_id
+            ));
+        }
+        let mut got_helpers = BTreeSet::new();
+        for &helper in &self.signed_helpers {
+            if !got_helpers.insert(helper) {
+                return Err(format!("receipt lists duplicate signed helper {helper:?}"));
+            }
+        }
+        let want_helpers: BTreeSet<ApprovedHelper> =
+            order.bundle.required_helpers().iter().copied().collect();
+        if got_helpers != want_helpers {
+            return Err(format!(
+                "receipt signed_helpers {got_helpers:?} do not match approved helpers {want_helpers:?}"
+            ));
+        }
+        match (
+            order.bundle.requires_signed_cef_runtime(),
+            &order.signed_cef_runtime,
+            &self.signed_cef_runtime,
+        ) {
+            (true, Some(expected_cef), Some(got_cef)) => {
+                got_cef.validate()?;
+                if got_cef != expected_cef {
+                    return Err(
+                        "receipt signed_cef_runtime does not match Hub-approved binding".into(),
+                    );
+                }
+            }
+            (true, None, _) => {
+                return Err(format!(
+                    "order missing required signed_cef_runtime for bundle {:?}",
+                    order.bundle
+                ));
+            }
+            (true, Some(_), None) => {
+                return Err(format!(
+                    "receipt missing required signed_cef_runtime for bundle {:?}",
+                    order.bundle
+                ));
+            }
+            (false, None, None) => {}
+            (false, Some(_), _) => {
+                return Err(format!(
+                    "order carries disallowed signed_cef_runtime for bundle {:?}",
+                    order.bundle
+                ));
+            }
+            (false, None, Some(_)) => {
+                return Err(format!(
+                    "receipt carries disallowed signed_cef_runtime for bundle {:?}",
+                    order.bundle
+                ));
+            }
+        }
+        if self.bytes == 0 || self.bytes > MAX_ARCHIVE_BYTES {
+            return Err(format!(
+                "receipt bytes {} must be within 1..={MAX_ARCHIVE_BYTES}",
+                self.bytes
+            ));
+        }
+        if self.output.bucket != expected_out_bucket {
+            return Err(format!(
+                "receipt output bucket {:?} does not match expected {expected_out_bucket:?}",
+                self.output.bucket
+            ));
+        }
+        if self.output.object != order.output_object {
+            return Err(format!(
+                "receipt output object {:?} does not match Hub-assigned {:?}",
+                self.output.object.as_str(),
+                order.output_object.as_str()
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Server-approved order payload for signing one standalone arm64 executable `tar.gz` over
@@ -1442,6 +1725,14 @@ mod tests {
     const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const SAMPLE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    fn sample_signed_cef_binding() -> SignedCefRuntimeBinding {
+        SignedCefRuntimeBinding::for_pinned(
+            Sha256Hex::parse(SAMPLE_SHA).expect("valid sha"),
+            148_000_000,
+        )
+        .expect("valid signed CEF binding")
+    }
+
     fn station_order() -> AppSignOrder {
         AppSignOrder {
             bundle: ApprovedBundle::Station,
@@ -1449,12 +1740,24 @@ mod tests {
             expected_bundle_id: "com.nckrtl.conn-server".into(),
             release_version: "1.2.3".into(),
             source_commit: SAMPLE_COMMIT.into(),
+            signed_cef_runtime: None,
             input: InputArchive {
                 object: ObjectKey::parse("sign-in-00000001").expect("valid key"),
                 sha256: Sha256Hex::parse(SAMPLE_SHA).expect("valid sha"),
                 bytes: 4096,
             },
             output_object: ObjectKey::parse("sign-out-0000001").expect("valid key"),
+        }
+    }
+
+    fn commander_order() -> AppSignOrder {
+        AppSignOrder {
+            bundle: ApprovedBundle::ConnGpui,
+            helpers: commander_helpers(),
+            expected_bundle_id: "com.nckrtl.conn".into(),
+            release_version: "0.2.0-rc.1".into(),
+            signed_cef_runtime: Some(sample_signed_cef_binding()),
+            ..station_order()
         }
     }
 
@@ -1482,7 +1785,9 @@ mod tests {
             "OrbitSourceCommit"
         );
         assert!(ApprovedBundle::Station.is_release_signing_enabled());
-        assert!(!ApprovedBundle::ConnGpui.is_release_signing_enabled());
+        assert!(ApprovedBundle::ConnGpui.is_release_signing_enabled());
+        assert!(!ApprovedBundle::Station.requires_signed_cef_runtime());
+        assert!(ApprovedBundle::ConnGpui.requires_signed_cef_runtime());
         assert!(
             ApprovedBundle::Station
                 .cef_distribution_plist_keys()
@@ -1568,18 +1873,96 @@ mod tests {
         let station = station_order();
         station.validate().expect("station order valid");
         let wire = serde_json::to_value(&station).expect("serialize");
+        assert!(
+            wire.get("signed_cef_runtime").is_none(),
+            "Station wire JSON must omit signed_cef_runtime"
+        );
         let back: AppSignOrder = serde_json::from_value(wire).expect("deserialize");
         assert_eq!(back, station);
 
-        let conn = AppSignOrder {
-            bundle: ApprovedBundle::ConnGpui,
-            helpers: commander_helpers(),
-            expected_bundle_id: "com.nckrtl.conn".into(),
-            release_version: "0.2.0-rc.1".into(),
-            ..station_order()
-        };
+        let conn = commander_order();
         conn.validate()
-            .expect("conn_gpui order valid with exact 4 helpers");
+            .expect("conn_gpui order valid with exact 4 helpers and signed CEF binding");
+        let conn_wire = serde_json::to_value(&conn).expect("serialize commander");
+        let cef_keys: BTreeSet<&str> = conn_wire["signed_cef_runtime"]
+            .as_object()
+            .expect("signed_cef_runtime object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_cef_keys: BTreeSet<&str> =
+            SIGNED_CEF_RUNTIME_BINDING_FIELDS.iter().copied().collect();
+        assert_eq!(cef_keys, expected_cef_keys);
+        let conn_back: AppSignOrder = serde_json::from_value(conn_wire).expect("deserialize");
+        assert_eq!(conn_back, conn);
+    }
+
+    #[test]
+    fn signed_cef_runtime_binding_rejects_bad_version_platform_upstream_placeholder_and_bounds() {
+        let valid = sample_signed_cef_binding();
+        valid.validate().expect("valid pinned binding");
+        assert_eq!(
+            valid.signed_release_url().as_deref(),
+            Some(CEF_SIGNED_RELEASE_URL)
+        );
+
+        let mut bad_ver = valid.clone();
+        bad_ver.cef_version = "156.0.99".into();
+        assert!(bad_ver.validate().is_err());
+
+        let mut bad_plat = valid.clone();
+        bad_plat.platform = "macosx64".into();
+        assert!(bad_plat.validate().is_err());
+
+        let mut upstream = valid.clone();
+        upstream.archive_sha256 = Sha256Hex::parse(CEF_UPSTREAM_SHA256).expect("sha");
+        assert!(
+            upstream.validate().is_err(),
+            "unsigned upstream tarball digest must be rejected"
+        );
+
+        for ch in ['0', 'f', 'a'] {
+            let mut placeholder = valid.clone();
+            placeholder.archive_sha256 = Sha256Hex::parse(&ch.to_string().repeat(64)).expect("hex");
+            assert!(
+                placeholder.validate().is_err(),
+                "uniform placeholder digest {ch}x64 must be rejected"
+            );
+        }
+
+        for bad_bytes in [
+            0,
+            CEF_UPSTREAM_BYTES,
+            MIN_CEF_SIGNED_ZIP_BYTES - 1,
+            MAX_CEF_SIGNED_ZIP_BYTES + 1,
+        ] {
+            let mut bad_size = valid.clone();
+            bad_size.archive_bytes = bad_bytes;
+            assert!(
+                bad_size.validate().is_err(),
+                "out-of-bounds signed ZIP size {bad_bytes} must be rejected"
+            );
+        }
+
+        // Exact inclusive boundary values match existing signing/download bounds.
+        SignedCefRuntimeBinding::for_pinned(valid.archive_sha256.clone(), MIN_CEF_SIGNED_ZIP_BYTES)
+            .expect("MIN_CEF_SIGNED_ZIP_BYTES allowed");
+        SignedCefRuntimeBinding::for_pinned(valid.archive_sha256.clone(), MAX_CEF_SIGNED_ZIP_BYTES)
+            .expect("MAX_CEF_SIGNED_ZIP_BYTES allowed");
+
+        // Unknown fields on SignedCefRuntimeBinding are denied.
+        let mut wire = serde_json::to_value(&valid).expect("serialize");
+        wire["url"] = json!("https://evil.test/cef.zip");
+        assert!(serde_json::from_value::<SignedCefRuntimeBinding>(wire).is_err());
+
+        // Commander order without signed_cef_runtime is rejected; Station order with one is rejected.
+        let mut missing_cef = commander_order();
+        missing_cef.signed_cef_runtime = None;
+        assert!(missing_cef.validate().is_err());
+
+        let mut station_with_cef = station_order();
+        station_with_cef.signed_cef_runtime = Some(valid);
+        assert!(station_with_cef.validate().is_err());
     }
 
     #[test]
@@ -1727,11 +2110,13 @@ mod tests {
 
     #[test]
     fn receipt_round_trips() {
+        let order = station_order();
         let receipt = AppSignReceipt {
             bundle: ApprovedBundle::Station,
             bundle_id: "com.nckrtl.conn-server".into(),
             team_id: TRUSTED_TEAM_ID.into(),
             signed_helpers: Vec::new(),
+            signed_cef_runtime: None,
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
             bytes: 123_456,
             output: OutputObjectRef {
@@ -1739,9 +2124,96 @@ mod tests {
                 object: ObjectKey::parse("sign-out-0000001").expect("key"),
             },
         };
+        receipt
+            .validate_against(&order, "orbit-out-mini")
+            .expect("station receipt validates");
         let wire = serde_json::to_value(&receipt).expect("serialize");
+        assert!(
+            wire.get("signed_cef_runtime").is_none(),
+            "Station receipt wire JSON must omit signed_cef_runtime"
+        );
+        let station_keys: BTreeSet<&str> = wire
+            .as_object()
+            .expect("receipt object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            station_keys,
+            APP_RECEIPT_FIELDS.iter().copied().collect::<BTreeSet<_>>()
+        );
         let back: AppSignReceipt = serde_json::from_value(wire).expect("deserialize");
         assert_eq!(back, receipt);
+
+        // Station receipt carrying signed_cef_runtime is rejected.
+        let mut bad_station_receipt = receipt;
+        bad_station_receipt.signed_cef_runtime = Some(sample_signed_cef_binding());
+        assert!(
+            bad_station_receipt
+                .validate_against(&order, "orbit-out-mini")
+                .is_err()
+        );
+
+        // Commander receipt requires matching signed_cef_runtime.
+        let cmd_order = commander_order();
+        let cmd_receipt = AppSignReceipt {
+            bundle: ApprovedBundle::ConnGpui,
+            bundle_id: "com.nckrtl.conn".into(),
+            team_id: TRUSTED_TEAM_ID.into(),
+            signed_helpers: commander_helpers(),
+            signed_cef_runtime: Some(sample_signed_cef_binding()),
+            sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+            bytes: 234_567,
+            output: OutputObjectRef {
+                bucket: "orbit-out-mini".into(),
+                object: cmd_order.output_object.clone(),
+            },
+        };
+        cmd_receipt
+            .validate_against(&cmd_order, "orbit-out-mini")
+            .expect("commander receipt validates");
+        let cmd_wire = serde_json::to_value(&cmd_receipt).expect("serialize commander receipt");
+        let cmd_keys: BTreeSet<&str> = cmd_wire
+            .as_object()
+            .expect("commander receipt object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            cmd_keys,
+            COMMANDER_APP_RECEIPT_FIELDS
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+        );
+        let cmd_back: AppSignReceipt =
+            serde_json::from_value(cmd_wire).expect("deserialize commander receipt");
+        assert_eq!(cmd_back, cmd_receipt);
+
+        let mut missing_cmd_cef = cmd_receipt.clone();
+        missing_cmd_cef.signed_cef_runtime = None;
+        assert!(
+            missing_cmd_cef
+                .validate_against(&cmd_order, "orbit-out-mini")
+                .is_err()
+        );
+
+        let mut wrong_cmd_cef = cmd_receipt;
+        wrong_cmd_cef.signed_cef_runtime = Some(
+            SignedCefRuntimeBinding::for_pinned(
+                Sha256Hex::parse(
+                    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                )
+                .expect("sha"),
+                148_000_000,
+            )
+            .expect("binding"),
+        );
+        assert!(
+            wrong_cmd_cef
+                .validate_against(&cmd_order, "orbit-out-mini")
+                .is_err()
+        );
     }
 
     fn darwin_technician_order() -> BinarySignOrder {
@@ -1831,8 +2303,8 @@ mod tests {
         );
         assert!(target.is_release_signing_enabled());
         assert!(
-            !ApprovedBundle::ConnGpui.is_release_signing_enabled(),
-            "standalone Chromium policy must stay separate from Commander .app activation"
+            ApprovedBundle::ConnGpui.requires_signed_cef_runtime(),
+            "Commander activation stays gated on a Hub-verified signed CEF runtime binding"
         );
         assert_eq!(
             target.designated_requirement(),
