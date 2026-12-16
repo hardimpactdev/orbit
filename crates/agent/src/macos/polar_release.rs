@@ -529,7 +529,17 @@ enum DeliveryState {
 /// Cross-process non-blocking kernel `flock` guard proving no other active Polar worker process
 /// owns `<state_dir>/polar-release/` (released automatically by the OS kernel on crash/SIGKILL).
 struct PolarOwnerLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for PolarOwnerLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` is a valid open file descriptor exclusively owned by `self`.
+        // Explicitly issuing `LOCK_UN` before `close` releases the kernel `flock` associated
+        // with this open file description immediately, even if another thread's concurrent
+        // `fork()` briefly duplicated the descriptor before `O_CLOEXEC` closes it on `execve()`.
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Zero-cost witness proving both the in-process [`POLAR_LOCK`] and the cross-process kernel
@@ -615,7 +625,7 @@ impl PolarStore {
                 "failed to acquire host Polar ownership lock",
             ));
         }
-        Ok(PolarOwnerLock { _file: file })
+        Ok(PolarOwnerLock { file })
     }
 
     fn load_ledger(&self, err_code: &'static str) -> Result<PolarLedger, ActionError> {
@@ -4939,5 +4949,57 @@ mod tests {
                 .delivery,
             DeliveryState::InProgress { .. }
         ));
+    }
+
+    #[test]
+    fn owner_lock_drop_unlocks_with_inherited_duplicate_fd_and_preserves_true_contention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = PolarStore::open(&state_dir).unwrap();
+
+        let guard1 = store
+            .try_acquire_owner_lock()
+            .expect("initial owner lock must succeed");
+
+        // Duplicate the underlying descriptor onto the SAME kernel open file description,
+        // deterministically modeling a concurrent thread's `fork()` prior to `O_CLOEXEC`
+        // closing the descriptor at `execve()`.
+        let inherited_dup = guard1.file.try_clone().expect("dup owner lock fd");
+
+        // True contention while `guard1` is held must still fail closed with `polar.busy`.
+        let err = store
+            .try_acquire_owner_lock()
+            .err()
+            .expect("concurrent acquire while guard1 is held must fail");
+        assert_eq!(err.code(), error_code::BUSY);
+
+        // Dropping `guard1` must explicitly release `flock` (`LOCK_UN`) so an immediate fresh
+        // acquire succeeds even while `inherited_dup` is still open.
+        drop(guard1);
+        let guard2 = store
+            .try_acquire_owner_lock()
+            .expect("fresh owner lock must succeed after guard1 drop even with duplicate fd open");
+
+        // True contention while `guard2` is held must fail closed with `polar.busy`.
+        let err = store
+            .try_acquire_owner_lock()
+            .err()
+            .expect("concurrent acquire while guard2 is held must fail");
+        assert_eq!(err.code(), error_code::BUSY);
+
+        // Closing the stale duplicate descriptor from the earlier open file description must NOT
+        // weaken or release `guard2`'s distinct lock.
+        drop(inherited_dup);
+        let err = store
+            .try_acquire_owner_lock()
+            .err()
+            .expect("closing stale duplicate fd must not release guard2");
+        assert_eq!(err.code(), error_code::BUSY);
+
+        drop(guard2);
+        let _guard3 = store
+            .try_acquire_owner_lock()
+            .expect("fresh owner lock must succeed after guard2 drop");
     }
 }
