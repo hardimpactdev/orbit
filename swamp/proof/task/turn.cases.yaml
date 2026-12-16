@@ -116,6 +116,27 @@ cases:
               expect: {status: 422, code: validation_failed, request: none}
         expect:
           - unchanged: {since: act, what: [operations]}
+      # The case's own interactive task holds its Project until cancelled: cancel only that task, by its captured ID,
+      # so the Project's removal and the next case can go on. The fixture's automated task cancels at cleanup.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${interactive_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.interactive.phase, equals: ended}
 
   - id: interactive-web-task-edits-one-private-preview-until-finish
     batch: web-task-turn
