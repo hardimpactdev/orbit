@@ -1,6 +1,8 @@
 import { renderSequenceDiagramSvg } from './src/index.ts';
 import { renderFlowchartSvg } from './src/flowchart-renderer.ts';
+import { renderStateDiagramSvg } from './src/state-renderer.ts';
 import { ICONS_IMAGES_ANIMATION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from './samples.js';
+import { STATE_EXAMPLE, STATE_EXAMPLE_LR, STATE_GALLERY, detectDiagramType } from './state-samples.js';
 import {
   INSTALL_SEQUENCE_URL,
   renderElementCloseups,
@@ -103,24 +105,40 @@ function syncControls() {
   });
 }
 
-function renderInto(container, source, opts) {
+function renderInto(container, source, opts, kind = 'flowchart') {
   container.replaceChildren();
   try {
     const t0 = performance.now();
-    const res = renderFlowchartSvg(source, opts);
+    let res;
+    if (kind === 'state') {
+      res = renderStateDiagramSvg(source, opts);
+    } else if (kind === 'sequence') {
+      res = renderSequenceDiagramSvg(source);
+    } else {
+      res = renderFlowchartSvg(source, opts);
+    }
     const ms = (performance.now() - t0).toFixed(1);
     const wrap = document.createElement('div');
     wrap.className = 'flow';
     wrap.innerHTML = res.svg;
     container.append(wrap);
-    return { ok: true, res, ms };
+    return { ok: true, res, ms, wrap, kind };
   } catch (err) {
     const box = document.createElement('div');
     box.className = 'error-box';
     box.textContent = err instanceof Error ? err.message : String(err);
     container.append(box);
-    return { ok: false, error: err };
+    return { ok: false, error: err, kind };
   }
+}
+
+function renderInto1x(container, source, opts, kind) {
+  const result = renderInto(container, source, opts, kind);
+  if (result.ok && result.wrap) {
+    result.wrap.style.setProperty('--svg-w', `${result.res.width}px`);
+    result.wrap.style.setProperty('--svg-h', `${result.res.height}px`);
+  }
+  return result;
 }
 
 function renderComparison() {
@@ -162,19 +180,26 @@ function renderEditor() {
   stage.className = `diagram-stage${state.canvasMode === 'transparent' ? ' transparent-demo' : ''}`;
   stage.style.borderRadius = '10px';
   stage.style.border = '1px solid var(--line)';
-  const result = renderInto(stage, input.value, renderOptions());
+  const detected = detectDiagramType(input.value);
+  const result = renderInto(stage, input.value, renderOptions(), detected);
   out.replaceChildren(stage);
 
   if (result.ok) {
     lastRenderedSvg = result.res.svg;
-    stats.textContent = `${result.res.direction} · ${result.res.nodeCount} nodes · ${result.res.edgeCount} edges · ${result.res.subgraphCount} subgraphs · ${result.res.width}×${result.res.height} · ${result.ms} ms`;
+    if (detected === 'state') {
+      stats.textContent = `State · ${result.res.direction} · ${result.res.stateCount} states · ${result.res.transitionCount} transitions · ${result.res.compositeCount} composites · ${result.res.width}×${result.res.height} · ${result.ms} ms`;
+    } else if (detected === 'sequence') {
+      stats.textContent = `Sequence · ${result.res.lanes.length} lanes · ${result.res.steps.length} steps · ${result.res.width}×${result.res.height} · ${result.ms} ms`;
+    } else {
+      stats.textContent = `${result.res.direction} · ${result.res.nodeCount} nodes · ${result.res.edgeCount} edges · ${result.res.subgraphCount} subgraphs · ${result.res.width}×${result.res.height} · ${result.ms} ms`;
+    }
   } else {
     lastRenderedSvg = '';
     stats.textContent = 'Parse error (see message below)';
   }
 }
 
-function renderSampleList(listId, samples) {
+function renderSampleList(listId, samples, kind = 'flowchart') {
   const list = document.getElementById(listId);
   if (!list) return;
   list.replaceChildren();
@@ -222,7 +247,7 @@ function renderSampleList(listId, samples) {
         ch.textContent = item.label;
         const stage = document.createElement('div');
         stage.className = `diagram-stage${opts.canvasMode === 'transparent' ? ' transparent-demo' : ''}`;
-        renderInto(stage, item.source, opts);
+        renderInto(stage, item.source, opts, kind);
         cell.append(ch, stage);
         grid.append(cell);
       }
@@ -234,7 +259,10 @@ function renderSampleList(listId, samples) {
       srcPane.style.borderTop = '1px solid var(--line)';
       const sh = document.createElement('div');
       sh.className = 'sample-source-head';
-      sh.textContent = 'Shared Mermaid body (with flowchart/graph TD, TB, BT, LR, RL)';
+      sh.textContent =
+        kind === 'state'
+          ? 'Shared Mermaid state source'
+          : 'Shared Mermaid body (with flowchart/graph TD, TB, BT, LR, RL)';
       const pre = document.createElement('pre');
       pre.textContent = sample.multiDirection[0].source;
       srcPane.append(sh, pre);
@@ -245,7 +273,7 @@ function renderSampleList(listId, samples) {
 
       const stage = document.createElement('div');
       stage.className = `diagram-stage${opts.canvasMode === 'transparent' ? ' transparent-demo' : ''}`;
-      renderInto(stage, sample.source, opts);
+      renderInto(stage, sample.source, opts, kind);
 
       const srcPane = document.createElement('div');
       srcPane.className = 'sample-source';
@@ -341,8 +369,62 @@ async function loadInstallSequence() {
   renderFamilySection();
 }
 
+function renderStateSection() {
+  const opts = renderOptions();
+  const transparent = opts.canvasMode === 'transparent';
+
+  const heroStage = document.getElementById('state-hero-stage');
+  const heroSource = document.getElementById('state-hero-source');
+  const heroMeta = document.getElementById('state-hero-meta');
+  if (heroStage && heroSource && heroMeta) {
+    heroStage.classList.toggle('transparent-demo', transparent);
+    heroSource.textContent = STATE_EXAMPLE;
+    const res = renderInto(heroStage, STATE_EXAMPLE, opts, 'state');
+    if (res.ok) {
+      heroMeta.textContent = `${res.res.direction} · ${res.res.width}×${res.res.height} px · ${res.res.stateCount} states · ${res.res.transitionCount} transitions · ${res.ms} ms`;
+    } else {
+      heroMeta.textContent = 'Error';
+    }
+  }
+
+  const lrStage = document.getElementById('state-hero-lr-stage');
+  const lrMeta = document.getElementById('state-hero-lr-meta');
+  if (lrStage && lrMeta) {
+    lrStage.classList.toggle('transparent-demo', transparent);
+    const res = renderInto1x(lrStage, STATE_EXAMPLE_LR, opts, 'state');
+    if (res.ok) {
+      lrMeta.textContent = `${res.res.direction} · ${res.res.width}×${res.res.height} px · 1:1 · ${res.ms} ms`;
+    } else {
+      lrMeta.textContent = 'Error';
+    }
+  }
+
+  const pairFcStage = document.getElementById('fc-vs-state-fc-stage');
+  const pairFcMeta = document.getElementById('fc-vs-state-fc-meta');
+  if (pairFcStage && pairFcMeta) {
+    pairFcStage.classList.toggle('transparent-demo', transparent);
+    const res = renderInto1x(pairFcStage, NICKS_CHART, opts, 'flowchart');
+    pairFcMeta.textContent = res.ok
+      ? `${res.res.width}×${res.res.height} px · 1:1 · ${res.res.nodeCount} nodes`
+      : 'Error';
+  }
+
+  const pairStStage = document.getElementById('fc-vs-state-st-stage');
+  const pairStMeta = document.getElementById('fc-vs-state-st-meta');
+  if (pairStStage && pairStMeta) {
+    pairStStage.classList.toggle('transparent-demo', transparent);
+    const res = renderInto1x(pairStStage, STATE_EXAMPLE, opts, 'state');
+    pairStMeta.textContent = res.ok
+      ? `${res.res.width}×${res.res.height} px · 1:1 · ${res.res.stateCount} states`
+      : 'Error';
+  }
+
+  renderSampleList('state-gallery-list', STATE_GALLERY, 'state');
+}
+
 function renderAll() {
   syncControls();
+  renderStateSection();
   renderFamilySection();
   renderComparison();
   renderEditor();
@@ -371,9 +453,23 @@ function initControls() {
   editorInput.value = NICKS_CHART;
   editorInput.addEventListener('input', () => renderEditor());
 
+  const openInEditor = (src) => {
+    editorInput.value = src;
+    renderEditor();
+    document.getElementById('editor-section').scrollIntoView({ behavior: 'smooth' });
+  };
+  const heroOpen = document.getElementById('state-hero-open');
+  if (heroOpen) heroOpen.addEventListener('click', () => openInEditor(STATE_EXAMPLE));
+  const heroLrOpen = document.getElementById('state-hero-lr-open');
+  if (heroLrOpen) heroLrOpen.addEventListener('click', () => openInEditor(STATE_EXAMPLE_LR));
+
   const presetRow = document.getElementById('preset-row');
   const presets = [
+    { label: 'State example', src: STATE_EXAMPLE },
+    { label: 'State (LR)', src: STATE_EXAMPLE_LR },
+    { label: 'State error', src: STATE_GALLERY.find((s) => s.id === 'state-error-preview').source },
     { label: "Nick's chart", src: NICKS_CHART },
+    { label: 'Sequence chart', getSrc: () => installSequenceSource || 'sequenceDiagram\n  participant A as Client\n  participant B as Server\n  A->>B: Request\n  B-->>A: Response' },
     { label: 'All shapes', src: SAMPLES.find((s) => s.id === 'all-shapes').source },
     { label: 'Edges & &', src: SAMPLES.find((s) => s.id === 'all-edges').source },
     { label: 'Subgraphs', src: SAMPLES.find((s) => s.id === 'subgraphs').source },
@@ -388,7 +484,7 @@ function initControls() {
     btn.className = 'preset-btn';
     btn.textContent = p.label;
     btn.addEventListener('click', () => {
-      editorInput.value = p.src;
+      editorInput.value = p.getSrc ? p.getSrc() : p.src;
       renderEditor();
     });
     presetRow.append(btn);

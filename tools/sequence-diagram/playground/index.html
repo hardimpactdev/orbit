@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Orbit Flowchart Renderer Playground</title>
+  <title>Orbit Diagram Renderer Playground</title>
   <link rel="stylesheet" href="./src/flow.css" />
   <link rel="stylesheet" href="./src/flowchart.css" />
+  <link rel="stylesheet" href="./src/state.css" />
   <style>
     :root {
       --bg: #ffffff;
@@ -793,7 +794,7 @@
     <div class="topbar-inner">
       <div class="topbar-row">
         <div class="brand">
-          <h1>Orbit Flowchart Renderer Playground</h1>
+          <h1>Orbit Diagram Renderer Playground</h1>
           <span class="badge-live" id="live-status"><span class="dot-live"></span>Live reload</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
@@ -854,6 +855,82 @@
   </header>
 
   <main>
+    <section id="state-diagrams-section">
+      <div class="section-head">
+        <div>
+          <h2>State diagrams</h2>
+          <p>Mermaid <code>stateDiagram-v2</code> and <code>stateDiagram</code> laid out and styled with the same flowchart tokens, tones, shapes, and frames. Respects the switches above.</p>
+        </div>
+      </div>
+
+      <article class="sample-card" id="state-hero-card">
+        <div class="card-header">
+          <div>
+            <h3>Task lifecycle (default TB)</h3>
+            <p class="desc">Composite state, self-transition, <code>&lt;&lt;choice&gt;&gt;</code> diamond, role-toned outcomes, and attached note.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span class="card-tag" id="state-hero-meta">Rendering…</span>
+            <button type="button" class="btn" id="state-hero-open">Open in editor</button>
+          </div>
+        </div>
+        <div class="sample-body">
+          <div class="diagram-stage" id="state-hero-stage"></div>
+          <div class="sample-source">
+            <div class="sample-source-head">Mermaid source</div>
+            <pre id="state-hero-source"></pre>
+          </div>
+        </div>
+      </article>
+
+      <article class="sample-card" id="state-hero-lr-card" style="margin-top:18px;">
+        <div class="card-header">
+          <div>
+            <h3>Same state diagram in LR (1:1 scale, scroll horizontally)</h3>
+            <p class="desc">Identical source with <code>direction LR</code>.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span class="card-tag" id="state-hero-lr-meta">Rendering…</span>
+            <button type="button" class="btn" id="state-hero-lr-open">Open in editor</button>
+          </div>
+        </div>
+        <div class="diagram-stage scale-1x" id="state-hero-lr-stage"></div>
+      </article>
+
+      <div class="subhead">
+        <h3>Flowchart and state diagram side by side</h3>
+        <p>Nick’s flowchart beside the state example at 1:1 scale (1 SVG unit = 1 CSS pixel) to compare the family look directly.</p>
+      </div>
+      <div class="family-compare-grid">
+        <div class="compare-card">
+          <div class="card-header">
+            <div>
+              <h3>Flowchart (Nick’s chart)</h3>
+              <p class="desc">Rendered by <code>renderFlowchartSvg</code>.</p>
+            </div>
+            <span class="card-tag" id="fc-vs-state-fc-meta">Rendering…</span>
+          </div>
+          <div class="diagram-stage scale-1x" id="fc-vs-state-fc-stage"></div>
+        </div>
+        <div class="compare-card">
+          <div class="card-header">
+            <div>
+              <h3>State diagram (task lifecycle)</h3>
+              <p class="desc">Rendered by <code>renderStateDiagramSvg</code>.</p>
+            </div>
+            <span class="card-tag" id="fc-vs-state-st-meta">Rendering…</span>
+          </div>
+          <div class="diagram-stage scale-1x" id="fc-vs-state-st-stage"></div>
+        </div>
+      </div>
+
+      <div class="subhead">
+        <h3>State diagram gallery</h3>
+        <p>Every supported syntax construct, all five directions, and a deliberate syntax error.</p>
+      </div>
+      <div class="gallery-list" id="state-gallery-list"></div>
+    </section>
+
     <section id="family-compare-section">
       <div class="section-head">
         <div>
@@ -922,14 +999,14 @@
       <div class="section-head">
         <div>
           <h2>Live Editor</h2>
-          <p>Type any Mermaid flowchart source below to test layout, wrapping, styles, and plain-English parse errors.</p>
+          <p>Paste a Mermaid state diagram (<code>stateDiagram-v2</code> / <code>stateDiagram</code>), flowchart (<code>flowchart</code> / <code>graph</code>), or sequence diagram (<code>sequenceDiagram</code>). The header line selects the renderer automatically.</p>
         </div>
       </div>
       <div class="editor-card">
         <div class="editor-layout">
           <div class="editor-pane">
             <div class="preset-row" id="preset-row"></div>
-            <textarea id="editor-input" spellcheck="false" aria-label="Mermaid flowchart source"></textarea>
+            <textarea id="editor-input" spellcheck="false" aria-label="Mermaid diagram source"></textarea>
           </div>
           <div class="editor-preview">
             <div class="editor-meta">
