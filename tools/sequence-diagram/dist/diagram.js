@@ -3138,6 +3138,11 @@ function parseStyleProps(raw        )                         {
   return props;
 }
 
+/**
+ * Parse a Mermaid flowchart definition.
+ * Thrown Error messages are plain text and may echo untrusted source text
+ * verbatim; callers must insert them as text (never as HTML).
+ */
 function parseFlowchart(src        , limits                           )                  {
   if (typeof src !== 'string') {
     throw new Error('Expected flowchart source text.');
@@ -8650,6 +8655,11 @@ function renderEdge(
   return { pathSvg: pathParts.join(''), labelSvg };
 }
 
+/**
+ * Parse, lay out, and render a Mermaid flowchart to inline SVG.
+ * Thrown Error messages are plain text and may echo untrusted source text
+ * verbatim; callers must insert them as text (never as HTML).
+ */
 function renderFlowchartSvg(
   source        ,
   options

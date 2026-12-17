@@ -12,11 +12,16 @@ browser bundles and stylesheets need no external runtime, fonts or icon files.
   and `src/flow.css`. Mintlify loads every `.js` file under `docs/` on every
   page, so flowchart code stays out of `docs/`.
 - **Full (sequence + flowchart):** `tools/sequence-diagram/dist/diagram.js` and
-  `tools/sequence-diagram/dist/diagram.css`, adding the four flowchart modules
-  (`flowchart-shapes`, `flowchart-parser`, `flowchart-layout`,
-  `flowchart-renderer`) and `src/flowchart.css`. It exposes `parseFlowchart`,
-  `renderFlowchartSvg` and `FLOWCHART_LIMITS` on `globalThis.OrbitSequenceDiagram`
-  alongside the sequence API.
+  `tools/sequence-diagram/dist/diagram.css`, adding the five flowchart modules
+  (`flowchart-shapes`, `flowchart-parser`, `flowchart-routing`,
+  `flowchart-layout`, `flowchart-renderer`) and `src/flowchart.css`. It exposes
+  `parseFlowchart`, `renderFlowchartSvg` and `FLOWCHART_LIMITS` on
+  `globalThis.OrbitSequenceDiagram` alongside the sequence API.
+
+Thrown `Error` messages from `parseFlowchart` and `renderFlowchartSvg` (and the
+sequence `parse` and `renderSvg` functions) are plain text and may repeat
+untrusted source text verbatim (for example an unknown curve name). Insert
+error messages as text (such as `textContent`), never as HTML.
 
 Run these commands from the repository root with Node 24. Use TypeScript 5.9
 for the separate type check.

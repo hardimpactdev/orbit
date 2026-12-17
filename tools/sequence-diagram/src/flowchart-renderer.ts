@@ -264,6 +264,11 @@ function renderEdge(
   return { pathSvg: pathParts.join(''), labelSvg };
 }
 
+/**
+ * Parse, lay out, and render a Mermaid flowchart to inline SVG.
+ * Thrown Error messages are plain text and may echo untrusted source text
+ * verbatim; callers must insert them as text (never as HTML).
+ */
 export function renderFlowchartSvg(
   source: string,
   options?: FlowchartRenderOptions

@@ -1841,6 +1841,11 @@ function parseStyleProps(raw: string): Record<string, string> {
   return props;
 }
 
+/**
+ * Parse a Mermaid flowchart definition.
+ * Thrown Error messages are plain text and may echo untrusted source text
+ * verbatim; callers must insert them as text (never as HTML).
+ */
 export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): ParsedFlowchart {
   if (typeof src !== 'string') {
     throw new Error('Expected flowchart source text.');
