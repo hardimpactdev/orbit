@@ -422,6 +422,9 @@ pub(crate) struct ConnApp {
     /// The full-image viewer, open from a sent message's thumbnail.
     image_viewer: Option<Entity<crate::chat::image_viewer::ImageViewer>>,
     image_viewer_subscription: Option<gpui_kit::Subscription>,
+    /// The diagram viewer, open from a drawn Mermaid block in a message.
+    diagram_viewer: Option<Entity<crate::chat::diagram_viewer::DiagramViewer>>,
+    diagram_viewer_subscription: Option<gpui_kit::Subscription>,
     /// The workspace the editor edits; none while it creates one.
     workspace_editor_target: Option<String>,
     /// Each workspace's badge image, decoded once from its data URL.
@@ -738,6 +741,12 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenImageViewer { images, index } => {
                     app.open_image_viewer(images.clone(), *index, window, cx);
                 }
+                crate::chat::ChatEvent::OpenDiagram {
+                    block,
+                    return_focus,
+                } => {
+                    app.open_diagram_viewer(block.clone(), return_focus.clone(), window, cx);
+                }
                 crate::chat::ChatEvent::OpenFile(link) => app.open_chat_file(link.clone(), cx),
                 crate::chat::ChatEvent::OpenInBrowser(url) => {
                     app.open_browser_tab(url.clone(), false, cx);
@@ -1017,6 +1026,8 @@ impl ConnApp {
             workspace_editor: None,
             image_viewer: None,
             image_viewer_subscription: None,
+            diagram_viewer: None,
+            diagram_viewer_subscription: None,
             workspace_editor_target: None,
             workspace_images: HashMap::new(),
             rail_gesture: crate::sidebar::rail::RailGesture::default(),

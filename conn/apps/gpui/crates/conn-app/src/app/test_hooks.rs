@@ -280,6 +280,12 @@ impl ConnApp {
     }
 
     #[must_use]
+    pub(crate) fn diagram_viewer_for_test(
+        &self,
+    ) -> Option<Entity<crate::chat::diagram_viewer::DiagramViewer>> {
+        self.diagram_viewer.clone()
+    }
+
     pub(crate) fn chat_for_test(&self) -> Entity<crate::chat::ChatView> {
         self.chat.clone()
     }

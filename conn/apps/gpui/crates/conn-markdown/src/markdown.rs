@@ -54,9 +54,16 @@ const CODE_LINE_HEIGHT_PX: f32 = 13.0 * 1.625;
 const MONO_FONT_FAMILY: &str = conn_ui::theme::MONO_FONT;
 const SANS_FONT_FAMILY: &str = ".SystemUIFont";
 
+mod diagram;
 mod files;
 #[cfg(all(test, target_os = "macos"))]
 mod shots;
+
+pub use diagram::{
+    DiagramBlock, DiagramExpandCallback, DiagramMountHook, DiagramOptions, DiagramStatus,
+    DiagramStatusHook, DiagramToggleCallback, diagram_key, is_diagram_language,
+};
+use diagram::{diagram_fence, render_diagram_block};
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 
@@ -163,6 +170,8 @@ pub struct MarkdownOptions<'a> {
     /// (`conn://workspace/...`, `conn://thread/<id>`, `conn://open-thread?...`). Without it the
     /// link does nothing: a Conn link never goes to the system's URL handler.
     pub on_open_deep_link: Option<OpenDeepLinkCallback>,
+    /// Draws closed `mermaid` fences as diagrams through the host. Without it they stay code.
+    pub diagrams: Option<DiagramOptions<'a>>,
     /// Makes the prose and code of the message selectable (drag, double and triple click, Cmd+C).
     /// The scope orders the message among the others in the window. Without it the text is not
     /// selectable, as in the panels that show Markdown.
@@ -256,6 +265,7 @@ impl fmt::Debug for MarkdownOptions<'_> {
             .field("has_thread_directory", &self.thread_directory.is_some())
             .field("has_on_open_thread", &self.on_open_thread.is_some())
             .field("has_on_open_deep_link", &self.on_open_deep_link.is_some())
+            .field("has_diagrams", &self.diagrams.is_some())
             .finish()
     }
 }
@@ -272,6 +282,8 @@ pub enum MarkdownBlock {
         language: Option<String>,
         code: String,
         highlights: Vec<SyntaxSpan>,
+        /// The fence has no closing line yet, as while it streams in.
+        open: bool,
     },
     List {
         ordered: bool,
@@ -488,6 +500,7 @@ fn markdown_blocks_bytes(blocks: &[MarkdownBlock]) -> usize {
                 language,
                 code,
                 highlights,
+                ..
             } => language
                 .as_ref()
                 .map_or(0, String::len)
@@ -718,6 +731,7 @@ fn collect_block(node: &Node, src: &str, out: &mut Vec<MarkdownBlock>) -> bool {
                 language,
                 code: c.value.clone(),
                 highlights,
+                open: open_fence,
             });
             open_fence
         }
@@ -1415,14 +1429,26 @@ fn render_block(
             language,
             code,
             highlights,
-        } => render_code_block(
-            block_id,
-            language.as_deref(),
-            code,
-            highlights,
-            tokens,
-            options,
-        ),
+            open,
+        } => match diagram_fence(language.as_deref(), *open, options) {
+            Some(diagrams) => render_diagram_block(
+                block_id,
+                language.as_deref().unwrap_or("mermaid"),
+                code,
+                highlights,
+                diagrams,
+                tokens,
+                options,
+            ),
+            None => render_code_block(
+                block_id,
+                language.as_deref(),
+                code,
+                highlights,
+                tokens,
+                options,
+            ),
+        },
 
         MarkdownBlock::List {
             ordered,
@@ -1596,6 +1622,42 @@ fn render_code_block(
     tokens: &Tokens,
     options: &MarkdownOptions<'_>,
 ) -> AnyElement {
+    render_code_card(
+        block_id,
+        language,
+        code,
+        highlights,
+        tokens,
+        options,
+        CodeCardParts::default(),
+    )
+}
+
+/// What a fenced card shows beyond a plain code block's header and code: a diagram's toggles,
+/// its drawn chart in place of the code, or a note about why it is source.
+#[derive(Default)]
+struct CodeCardParts {
+    /// Header buttons before Wrap and Copy.
+    leading_actions: Vec<AnyElement>,
+    /// Hides the Wrap toggle (a drawn chart has no lines to wrap).
+    no_wrap_toggle: bool,
+    /// Shown in place of the code.
+    body: Option<AnyElement>,
+    /// A muted line between the header and the body.
+    note: Option<SharedString>,
+    /// The frame's AX kind, role and label, in place of a code block's.
+    frame: Option<(&'static str, Role, String)>,
+}
+
+fn render_code_card(
+    block_id: &str,
+    language: Option<&str>,
+    code: &str,
+    highlights: &[SyntaxSpan],
+    tokens: &Tokens,
+    options: &MarkdownOptions<'_>,
+    parts: CodeCardParts,
+) -> AnyElement {
     let lang_label = fence_display_name(language);
     let is_copied = options
         .copied_code_blocks
@@ -1684,6 +1746,8 @@ fn render_code_block(
                 muted
             },
         ));
+    #[cfg(any(test, feature = "test-support"))]
+    let copy_btn = gpui_kit::TestSupportExt::test_support(copy_btn);
 
     let lang_icon = language
         .and_then(language_sample_filename)
@@ -1715,8 +1779,9 @@ fn render_code_block(
         .flex_row()
         .items_center()
         .gap(px(2.0))
-        .flex_shrink_0();
-    if let Some(on_wrap_cb) = on_wrap {
+        .flex_shrink_0()
+        .children(parts.leading_actions);
+    if let Some(on_wrap_cb) = on_wrap.filter(|_| !parts.no_wrap_toggle) {
         let wrap_color = if is_wrapped {
             hsla(tokens.code_foreground)
         } else {
@@ -1736,6 +1801,8 @@ fn render_code_block(
                 on_wrap_cb(wrap_key.clone(), window, cx);
             })
             .child(icons::icon(CODE_WRAP_GLYPH, CODE_WRAP_GLYPH_PX, wrap_color));
+        #[cfg(any(test, feature = "test-support"))]
+        let wrap_btn = gpui_kit::TestSupportExt::test_support(wrap_btn);
         header_actions = header_actions.child(wrap_btn);
     }
     header_actions = header_actions.child(copy_btn);
@@ -1752,8 +1819,9 @@ fn render_code_block(
         } else {
             hsla(tokens.code_background)
         })
-        .child(
-            div()
+        .child(match parts.body {
+            Some(body) => body,
+            None => div()
                 .id(SharedString::from(format!("code-scroll-{block_id}")))
                 .w_full()
                 .min_w_0()
@@ -1768,27 +1836,45 @@ fn render_code_block(
                     hsla(tokens.code_foreground)
                 })
                 .when(!is_wrapped, |el| el.overflow_x_scroll().whitespace_nowrap())
-                .child(code_body),
-        );
+                .child(code_body)
+                .into_any_element(),
+        });
     #[cfg(any(test, feature = "test-support"))]
     let code_surface = gpui_kit::TestSupportExt::test_support(code_surface);
     // Lab `.m-code`: the card's frame around a header and the code on its own darker surface.
+    let (frame_kind, frame_role, frame_label) = parts.frame.unwrap_or_else(|| {
+        let label = match language {
+            None | Some("text") | Some("") => "Code block".to_owned(),
+            Some(lang) => format!("Code block ({lang})"),
+        };
+        ("code", Role::Code, label)
+    });
     let frame = card_shell(card)
-        .id(md_element_id(block_id, "code"))
-        .a11y(
-            Role::Code,
-            md_ax_id(block_id, "code"),
-            match language {
-                None | Some("text") | Some("") => "Code block".to_owned(),
-                Some(lang) => format!("Code block ({lang})"),
-            },
-        )
+        .id(md_element_id(block_id, frame_kind))
+        .a11y(frame_role, md_ax_id(block_id, frame_kind), frame_label)
         .child(
             card_header(true)
                 .justify_between()
                 .child(lang_header)
                 .child(header_actions),
         )
+        .when_some(parts.note, |frame, note| {
+            let note = div()
+                .id(SharedString::from(format!("code-note-{block_id}")))
+                .a11y(
+                    Role::Status,
+                    md_ax_id(block_id, "diagram.note"),
+                    note.clone(),
+                )
+                .px(px(crate::card_face::CARD_HEADER_PAD_PX))
+                .text_size(px(CARD_TEXT_PX))
+                .line_height(px(CARD_META_LINE_PX))
+                .text_color(muted)
+                .child(note);
+            #[cfg(any(test, feature = "test-support"))]
+            let note = gpui_kit::TestSupportExt::test_support(note);
+            frame.child(note)
+        })
         .child(code_surface);
     // Tests measure the frame by its label.
     #[cfg(any(test, feature = "test-support"))]
@@ -3760,7 +3846,9 @@ mod tests {
                 language,
                 code,
                 highlights,
+                open,
             } => {
+                assert!(!open, "the fence is closed");
                 assert_eq!(language.as_deref(), Some("rust"), "rust language tag");
                 assert!(code.contains("fn main()"), "code body preserved");
                 assert!(

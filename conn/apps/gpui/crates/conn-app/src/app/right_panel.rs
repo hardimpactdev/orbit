@@ -22,6 +22,7 @@ impl ConnApp {
             && self.settings_modal.is_none()
             && self.workspace_editor.is_none()
             && self.image_viewer.is_none()
+            && self.diagram_viewer.is_none()
     }
 
     pub(super) fn sync_browser_visibility(&self, cx: &mut Context<'_, Self>) {
