@@ -1,7 +1,7 @@
 """`model_stub`: run the scripted Anthropic Messages provider (`swamp/proof/task/scripted_model.py`) on an inner guest.
 
 The AI Router takes its URL as `cliproxy_url`, so a task copy's agent edits through scripted shell calls instead of a
-real model. The rules are proof data, never secrets; the step keeps no prompt text.
+real model. An `ask` rule makes the agent ask a question and request an approval in one reply instead. The rules are proof data, never secrets; the step keeps no prompt text.
 """
 from pathlib import Path
 import json
@@ -23,8 +23,8 @@ def rule_problems(rules):
     problems = []
     seen = set()
     for index, rule in enumerate(rules):
-        if not isinstance(rule, dict) or set(rule) != {'id', 'when', 'run'}:
-            problems.append(f'rule {index} must have exactly id, when and run')
+        if not isinstance(rule, dict) or set(rule) not in ({'id', 'when', 'run'}, {'id', 'when', 'ask'}):
+            problems.append(f'rule {index} must have exactly id, when and run, or id, when and ask')
             continue
         if not isinstance(rule['id'], str) or not rule['id'] or rule['id'] in seen:
             problems.append(f'rule {index}: id must be a unique nonempty string')
@@ -33,8 +33,27 @@ def rule_problems(rules):
             re.compile(str(rule['when']))
         except re.error as error:
             problems.append(f"rule {rule['id']}: when is not a regular expression ({error})")
-        if not isinstance(rule['run'], str) or not rule['run'].strip():
+        if 'ask' in rule:
+            problems.extend(f"rule {rule['id']}: {problem}" for problem in ask_problems(rule['ask']))
+        elif not isinstance(rule['run'], str) or not rule['run'].strip():
             problems.append(f"rule {rule['id']}: run must be a nonblank shell script")
+    return problems
+
+
+def ask_problems(ask):
+    """What is wrong with an `ask` rule's body: a question with two to four option labels and the command to approve."""
+    if not isinstance(ask, dict) or set(ask) != {'question', 'options', 'approve'}:
+        return ['ask must have exactly question, options and approve']
+    problems = []
+    if not isinstance(ask['question'], str) or not ask['question'].strip():
+        problems.append('ask.question must be a nonblank string')
+    options = ask['options']
+    if (not isinstance(options, list) or not 2 <= len(options) <= 4
+            or not all(isinstance(label, str) and label.strip() for label in options)
+            or len(set(options)) != len(options)):
+        problems.append('ask.options must be two to four distinct nonblank labels')
+    if not isinstance(ask['approve'], str) or not ask['approve'].strip() or '\n' in ask['approve']:
+        problems.append('ask.approve must be one nonblank command line')
     return problems
 
 
