@@ -861,10 +861,7 @@ fn nested_ready(state: &AppState, node: &db::Node) -> ApiResult<()> {
         .node_states
         .fresh(&node.name, Utc::now())
         .ok_or_else(|| unavailable("it has no fresh state report"))?;
-    let app_dev = report.roles.get("app-dev");
-    let applied = report.role_settings.as_deref() == Some(node.settings.digest().as_str())
-        && app_dev.is_some_and(|r| r.applied.as_deref() == Some(r.planned.as_str()));
-    if applied {
+    if orbit_gateway_core::converge::settings_applied(&report, node) {
         Ok(())
     } else {
         Err(unavailable(

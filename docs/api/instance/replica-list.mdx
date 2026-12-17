@@ -18,7 +18,7 @@ Each row reports the source, destination, Cluster, opt-in and latest [Operation]
 | `ready` | [Create a feature](/api/instance/create) on this destination. |
 | `refreshing` | Wait for the current Operation. |
 | `stale` | Check the default, Cluster membership and node availability. |
-| `failed` | Inspect `error_code` and `error`, correct the cause and [retry](/api/instance/replica-set). |
+| `failed` | Inspect `error_code` and `error`. Orbit [retries by itself](/api/instance/replica-set#refresh-and-recovery) at the next Gateway start, deployment or node signal; correct the cause and retry to run it at once. |
 | `disabled` | New copies and automatic refreshes are off. |
 
 For `instance.replica_lan`, check the direct routes and available [source LAN ports](/api/instance/replica-set). For `instance.replica_capacity`, check free pool space and the nested memory limit. For `instance.default_seed_unpaired`, verify the default's paired seed before retrying.

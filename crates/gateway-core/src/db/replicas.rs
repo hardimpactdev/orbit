@@ -66,6 +66,19 @@ pub async fn list(id: i64, destination: Option<&str>) -> Result<Vec<Replica>> {
     .collect()
 }
 
+/// The source Instance and destination of every enabled replica, or of those with `node` as source or destination.
+pub async fn enabled(node: Option<&str>) -> Result<Vec<(i64, String)>> {
+    sql("SELECT source_id, destination FROM instance_replicas
+         WHERE enabled = 1 AND (?1 IS NULL OR source = ?1 OR destination = ?1)
+         ORDER BY source_id, destination")?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
 pub async fn enable(i: &Instance, destination: &str, cluster: i64, operation: Uuid) -> Result<()> {
     sql("INSERT INTO instance_replicas
             (project_id,destination,source_id,source,cluster_id,enabled,intended_version,revision,operation_id)
