@@ -1,25 +1,40 @@
 //! Strict macOS Developer ID Application code-signature verification for candidate `orbit-agent`
-//! binaries before activation.
+//! binaries and `Orbit Agent.app` bundles before activation.
 //!
 //! Enforces the closed signing policy from [`orbit_proto::macos_signing`] for
-//! [`ApprovedBinary::DarwinTechnician`]:
+//! [`ApprovedBinary::DarwinTechnician`] and [`ApprovedBundle::OrbitAgent`]:
 //! - `codesign --verify --strict --verbose=2 --test-requirement =<designated_requirement>`
+//!   (with `--deep` for `Orbit Agent.app` bundles)
 //! - `codesign -dvv` (rejects ad-hoc signatures and requires exact `Identifier`,
 //!   `TeamIdentifier=9SVJ4SYB9B`, hardened runtime, secure `Timestamp`, and the 3-certificate
 //!   Apple Developer ID Application authority chain)
 //! - `codesign -d -r-` (embedded designated requirement matches the approved canonical requirement)
 //! - `codesign -d --entitlements - --xml` (zero entitlements)
+//! - For `Orbit Agent.app`: real bundle layout, non-empty regular `Contents/Resources/Orbit.icns`,
+//!   and exact `Contents/Info.plist` identity (`CFBundleIdentifier`, `CFBundleExecutable`,
+//!   `CFBundlePackageType`, `CFBundleName`, `CFBundleDisplayName`, `CFBundleIconFile`).
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fs;
+use std::io::Read as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use orbit_command::{BoundedCommand, Overflow};
-use orbit_proto::macos_signing::{ApprovedBinary, TRUSTED_TEAM_ID};
+use orbit_proto::macos_signing::{ApprovedBinary, ApprovedBundle, TRUSTED_TEAM_ID};
 
 use crate::ToolError;
 
 /// Exact macOS `codesign` binary path (never resolved from `PATH`).
 const CODESIGN_PATH: &str = "/usr/bin/codesign";
+/// Exact macOS `plutil` binary path for converting binary `Info.plist` files to XML.
+#[cfg(target_os = "macos")]
+const PLUTIL_PATH: &str = "/usr/bin/plutil";
+/// Exact `CFBundleName` / `CFBundleDisplayName` required on `Orbit Agent.app`.
+const EXPECTED_APP_DISPLAY_NAME: &str = "Orbit Agent";
+/// Maximum `Contents/Info.plist` size read into memory (256 KiB).
+const MAX_INFO_PLIST_BYTES: u64 = 256 * 1024;
 
 /// Stable error code for refused macOS candidate signatures.
 pub(super) const SIGNATURE_INVALID: &str = "tool.agent_signature_invalid";
@@ -42,8 +57,16 @@ fn invalid(detail: impl Into<String>) -> ToolError {
 
 /// Verifies that `binary` carries a valid Apple Developer ID Application signature matching the
 /// closed [`ApprovedBinary::DarwinTechnician`] signing policy before activation.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn verify_binary(binary: &Path) -> Result<(), ToolError> {
     verify_binary_with(binary, run_codesign)
+}
+
+/// Verifies that `app_dir` is a valid, Developer ID Application-signed `Orbit Agent.app` bundle
+/// matching the closed [`ApprovedBundle::OrbitAgent`] signing and metadata policy before activation.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn verify_app_bundle(app_dir: &Path) -> Result<(), ToolError> {
+    verify_app_bundle_with(app_dir, run_codesign)
 }
 
 fn run_codesign(args: &[&OsStr]) -> Result<CodesignOutput, String> {
@@ -141,6 +164,350 @@ pub(super) fn verify_binary_with(
     verify_no_entitlements(&ent.stdout)?;
 
     Ok(())
+}
+
+/// Runs full `Orbit Agent.app` bundle layout, `Info.plist`, icon, and Developer ID Application
+/// verification using `run` to execute `codesign`.
+pub(super) fn verify_app_bundle_with(
+    app_dir: &Path,
+    mut run: impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String>,
+) -> Result<(), ToolError> {
+    let target = ApprovedBundle::OrbitAgent;
+    let expected_identifier = target.bundle_id();
+    let expected_requirement = target.designated_requirement();
+    if !target.allowed_entitlements().is_empty() {
+        return Err(invalid(
+            "Orbit Agent app bundle policy unexpectedly allows entitlements",
+        ));
+    }
+
+    // 1. Validate bundle directory structure, executable, icon, and Info.plist metadata before
+    //    invoking codesign.
+    verify_app_bundle_contents(app_dir, target)?;
+
+    let test_req = format!("={expected_requirement}");
+    let target_arg = app_dir.as_os_str();
+
+    // 2. Cryptographically verify deep strict bundle integrity, Apple anchor, Developer ID CA
+    //    intermediate OID, Developer ID Application leaf OID, team 9SVJ4SYB9B, and exact bundle id.
+    run_checked(
+        &mut run,
+        &[
+            OsStr::new("--verify"),
+            OsStr::new("--deep"),
+            OsStr::new("--strict"),
+            OsStr::new("--verbose=2"),
+            OsStr::new("--test-requirement"),
+            OsStr::new(&test_req),
+            target_arg,
+        ],
+        "codesign --verify --deep --strict",
+    )?;
+
+    // 3. Inspect signature metadata: reject ad-hoc signatures and require exact Identifier,
+    //    TeamIdentifier, hardened runtime, secure timestamp, and 3-cert Apple Developer ID chain.
+    let details = run_checked(&mut run, &[OsStr::new("-dvv"), target_arg], "codesign -dvv")?;
+    let combined_details = format!("{}\n{}", details.stdout, details.stderr);
+    verify_signature_details(&combined_details, expected_identifier)?;
+
+    // 4. Verify the embedded designated requirement matches the approved canonical requirement.
+    let req = run_checked(
+        &mut run,
+        &[OsStr::new("-d"), OsStr::new("-r-"), target_arg],
+        "codesign -d -r-",
+    )?;
+    let combined_req = format!("{}\n{}", req.stdout, req.stderr);
+    verify_designated_requirement(&combined_req, &expected_requirement)?;
+
+    // 5. Verify zero entitlements are embedded in the bundle.
+    let ent = run_checked(
+        &mut run,
+        &[
+            OsStr::new("-d"),
+            OsStr::new("--entitlements"),
+            OsStr::new("-"),
+            OsStr::new("--xml"),
+            target_arg,
+        ],
+        "codesign -d --entitlements - --xml",
+    )?;
+    verify_no_entitlements(&ent.stdout)?;
+
+    Ok(())
+}
+
+fn check_real_dir(path: &Path, label: &str) -> Result<(), ToolError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| invalid(format!("Orbit Agent.app is missing {label}")))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(invalid(format!(
+            "Orbit Agent.app {label} must be a real directory"
+        )));
+    }
+    Ok(())
+}
+
+fn check_nonempty_regular_file(
+    path: &Path,
+    label: &str,
+    require_exec: bool,
+) -> Result<fs::Metadata, ToolError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| invalid(format!("Orbit Agent.app is missing {label}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(invalid(format!(
+            "Orbit Agent.app {label} must be a regular file"
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(invalid(format!(
+            "Orbit Agent.app {label} must not be empty"
+        )));
+    }
+    if require_exec && meta.permissions().mode() & 0o111 == 0 {
+        return Err(invalid(format!(
+            "Orbit Agent.app {label} is not executable"
+        )));
+    }
+    Ok(meta)
+}
+
+fn read_info_plist_xml(path: &Path) -> Result<String, ToolError> {
+    let meta = check_nonempty_regular_file(path, "Contents/Info.plist", false)?;
+    if meta.len() > MAX_INFO_PLIST_BYTES {
+        return Err(invalid(
+            "Orbit Agent.app Contents/Info.plist exceeds maximum allowed size",
+        ));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| invalid("Orbit Agent.app Contents/Info.plist could not be opened"))?;
+    let mut raw = Vec::new();
+    file.take(MAX_INFO_PLIST_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|_| invalid("Orbit Agent.app Contents/Info.plist could not be read"))?;
+    if raw.len() as u64 > MAX_INFO_PLIST_BYTES {
+        return Err(invalid(
+            "Orbit Agent.app Contents/Info.plist exceeds maximum allowed size",
+        ));
+    }
+    if raw.starts_with(b"bplist") {
+        #[cfg(target_os = "macos")]
+        {
+            let mut command = BoundedCommand::new(PLUTIL_PATH, super::COMMAND_LIMIT);
+            command
+                .args([
+                    OsStr::new("-convert"),
+                    OsStr::new("xml1"),
+                    OsStr::new("-o"),
+                    OsStr::new("-"),
+                    path.as_os_str(),
+                ])
+                .output_limit(OUTPUT_LIMIT)
+                .on_overflow(Overflow::Kill);
+            let out = command
+                .run()
+                .map_err(|err| invalid(format!("plutil could not read Info.plist: {err}")))?;
+            if !out.success() {
+                return Err(invalid(
+                    "plutil rejected Orbit Agent.app Contents/Info.plist",
+                ));
+            }
+            return Ok(out.stdout_lossy());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err(invalid(
+                "binary Info.plist conversion requires macOS plutil",
+            ));
+        }
+    }
+    String::from_utf8(raw)
+        .map_err(|_| invalid("Orbit Agent.app Contents/Info.plist is not valid UTF-8 XML"))
+}
+
+fn verify_app_bundle_contents(app_dir: &Path, target: ApprovedBundle) -> Result<(), ToolError> {
+    check_real_dir(app_dir, "bundle root")?;
+    let contents = app_dir.join("Contents");
+    check_real_dir(&contents, "Contents")?;
+    check_real_dir(&contents.join("MacOS"), "Contents/MacOS")?;
+    check_real_dir(&contents.join("Resources"), "Contents/Resources")?;
+
+    let main_exe = app_dir.join(target.main_executable_path());
+    check_nonempty_regular_file(&main_exe, target.main_executable_path(), true)?;
+
+    let icon_path = app_dir.join(target.icon_relative_path());
+    check_nonempty_regular_file(&icon_path, target.icon_relative_path(), false)?;
+
+    let plist_xml = read_info_plist_xml(&contents.join("Info.plist"))?;
+    let strings = parse_top_level_plist_strings(&plist_xml)?;
+
+    let check_eq = |key: &str, expected: &str| -> Result<(), ToolError> {
+        match strings.get(key).map(String::as_str) {
+            Some(actual) if actual == expected => Ok(()),
+            Some(_) => Err(invalid(format!(
+                "Orbit Agent.app Info.plist {key} did not match expected {expected}"
+            ))),
+            None => Err(invalid(format!(
+                "Orbit Agent.app Info.plist is missing required key {key}"
+            ))),
+        }
+    };
+    check_eq("CFBundleIdentifier", target.bundle_id())?;
+    check_eq("CFBundleExecutable", target.executable_name())?;
+    check_eq("CFBundlePackageType", "APPL")?;
+    check_eq("CFBundleName", EXPECTED_APP_DISPLAY_NAME)?;
+    check_eq("CFBundleDisplayName", EXPECTED_APP_DISPLAY_NAME)?;
+
+    match strings.get("CFBundleIconFile").map(String::as_str) {
+        Some(actual) if target.matches_icon_plist_value(actual) => {}
+        Some(_) => {
+            return Err(invalid(
+                "Orbit Agent.app Info.plist CFBundleIconFile did not match expected Orbit icon",
+            ));
+        }
+        None => {
+            return Err(invalid(
+                "Orbit Agent.app Info.plist is missing required key CFBundleIconFile",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses top-level `<key>...</key><string>...</string>` entries from an XML property list's root
+/// `<dict>` while properly skipping nested `<dict>` and `<array>` containers.
+fn parse_top_level_plist_strings(xml: &str) -> Result<BTreeMap<String, String>, ToolError> {
+    let text = xml.trim_start_matches('\u{feff}');
+    let Some(plist_start) = text.find("<plist") else {
+        return Err(invalid(
+            "Orbit Agent.app Info.plist is missing <plist> root",
+        ));
+    };
+    let after_plist = &text[plist_start..];
+    let Some(plist_gt) = after_plist.find('>') else {
+        return Err(invalid(
+            "Orbit Agent.app Info.plist has malformed <plist> tag",
+        ));
+    };
+    let after_open = &after_plist[plist_gt + 1..];
+    let Some(dict_start) = after_open.find("<dict>") else {
+        return Err(invalid(
+            "Orbit Agent.app Info.plist is missing top-level <dict>",
+        ));
+    };
+
+    let body = &after_open[dict_start + "<dict>".len()..];
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut pending_key: Option<String> = None;
+    let mut strings = BTreeMap::new();
+
+    while pos < body.len() {
+        let Some(rel_lt) = body[pos..].find('<') else {
+            break;
+        };
+        let tag_start = pos + rel_lt;
+        if body[tag_start..].starts_with("<!--") {
+            let Some(end_comment) = body[tag_start + 4..].find("-->") else {
+                return Err(invalid(
+                    "Orbit Agent.app Info.plist has unclosed XML comment",
+                ));
+            };
+            pos = tag_start + 4 + end_comment + 3;
+            continue;
+        }
+        let Some(rel_gt) = body[tag_start..].find('>') else {
+            return Err(invalid("Orbit Agent.app Info.plist has unclosed XML tag"));
+        };
+        let tag_end = tag_start + rel_gt + 1;
+        let tag = body[tag_start + 1..tag_end - 1].trim();
+        let self_closing = tag.ends_with('/');
+        let tag_name = tag
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        let is_closing = tag.starts_with('/');
+
+        if depth == 0 {
+            if is_closing && tag_name == "dict" {
+                return Ok(strings);
+            }
+            if !is_closing && !self_closing && tag_name == "key" {
+                let Some(rel_close) = body[tag_end..].find("</key>") else {
+                    return Err(invalid("Orbit Agent.app Info.plist has unclosed <key>"));
+                };
+                let raw_key = &body[tag_end..tag_end + rel_close];
+                pending_key = Some(xml_unescape(raw_key)?);
+                pos = tag_end + rel_close + "</key>".len();
+                continue;
+            }
+            if let Some(key) = pending_key.take() {
+                if !is_closing && !self_closing && tag_name == "string" {
+                    let Some(rel_close) = body[tag_end..].find("</string>") else {
+                        return Err(invalid("Orbit Agent.app Info.plist has unclosed <string>"));
+                    };
+                    let raw_val = &body[tag_end..tag_end + rel_close];
+                    strings.insert(key, xml_unescape(raw_val)?);
+                    pos = tag_end + rel_close + "</string>".len();
+                    continue;
+                }
+                if !is_closing && !self_closing && matches!(tag_name, "dict" | "array") {
+                    depth += 1;
+                }
+                pos = tag_end;
+                continue;
+            }
+            if !is_closing && !self_closing && matches!(tag_name, "dict" | "array") {
+                depth += 1;
+            }
+        } else if !self_closing && matches!(tag_name, "dict" | "array") {
+            if is_closing {
+                depth -= 1;
+            } else {
+                depth += 1;
+            }
+        }
+        pos = tag_end;
+    }
+
+    Err(invalid(
+        "Orbit Agent.app Info.plist has unclosed root <dict>",
+    ))
+}
+
+fn xml_unescape(text: &str) -> Result<String, ToolError> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return Err(invalid(
+                "Orbit Agent.app Info.plist contains malformed XML entity",
+            ));
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {
+                return Err(invalid(
+                    "Orbit Agent.app Info.plist contains unsupported XML entity",
+                ));
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Verifies `codesign -dvv` output for trusted team `9SVJ4SYB9B`, Apple Developer ID Application
@@ -407,7 +774,8 @@ Internal requirements count=1 size=216\n",
         format!("designated => {req}\n")
     }
 
-    /// Fake `codesign` responder simulating a valid Developer ID Application signature.
+    /// Fake `codesign` responder simulating a valid Developer ID Application signature on a bare
+    /// `orbit-agent` binary.
     pub(in super::super) fn valid_runner(
         binary: &Path,
         entitlements_stdout: &str,
@@ -427,6 +795,42 @@ Internal requirements count=1 size=216\n",
                     _,
                     _,
                 ] => ok("", "valid on disk\nexplicit requirement satisfied\n"),
+                ["-dvv", _] => ok("", &details),
+                ["-d", "-r-", _] => ok(&req, &exe_stderr),
+                ["-d", "--entitlements", "-", "--xml", _] => ok(&ent, &exe_stderr),
+                other => Err(format!("unexpected codesign args: {other:?}")),
+            }
+        }
+    }
+
+    /// Fake `codesign` responder simulating a valid Developer ID Application signature on an
+    /// `Orbit Agent.app` bundle (`--verify --deep --strict`).
+    pub(in super::super) fn valid_app_bundle_runner(
+        app_dir: &Path,
+        entitlements_stdout: &str,
+    ) -> impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String> {
+        let exe = app_dir.join("Contents/MacOS/orbit-agent");
+        let details = valid_details(&exe)
+            .replace(
+                "Format=Mach-O thin (arm64)",
+                "Format=app bundle with Mach-O thin (arm64)",
+            )
+            .replace("Info.plist=not bound", "Info.plist entries=9");
+        let req = valid_designated_requirement();
+        let ent = entitlements_stdout.to_owned();
+        let exe_stderr = format!("Executable={}\n", exe.display());
+        move |args: &[&OsStr]| {
+            let strs: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
+            match strs.as_slice() {
+                [
+                    "--verify",
+                    "--deep",
+                    "--strict",
+                    "--verbose=2",
+                    "--test-requirement",
+                    _,
+                    _,
+                ] => ok("", "valid on disk\nsatisfies its Designated Requirement\n"),
                 ["-dvv", _] => ok("", &details),
                 ["-d", "-r-", _] => ok(&req, &exe_stderr),
                 ["-d", "--entitlements", "-", "--xml", _] => ok(&ent, &exe_stderr),
@@ -755,5 +1159,153 @@ TeamIdentifier=not set\n";
             std::env::temp_dir().join(format!("orbit-missing-codesign-{}", uuid::Uuid::new_v4()));
         let err = verify_binary(&missing).unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
+    }
+
+    fn make_test_app_bundle(plist: &str, icon: Option<&[u8]>) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("orbit-app-sig-{}", uuid::Uuid::new_v4()));
+        let app = root.join("Orbit Agent.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        let exe = app.join("Contents/MacOS/orbit-agent");
+        fs::write(&exe, b"signed orbit-agent").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        if let Some(icon_bytes) = icon {
+            fs::write(app.join("Contents/Resources/Orbit.icns"), icon_bytes).unwrap();
+        }
+        root
+    }
+
+    fn valid_app_plist(icon_value: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit-agent</string>
+  <key>CFBundleExecutable</key><string>orbit-agent</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleName</key><string>Orbit Agent</string>
+  <key>CFBundleDisplayName</key><string>Orbit Agent</string>
+  <key>CFBundleIconFile</key><string>{icon_value}</string>
+  <key>OrbitAgentCommit</key><string>0123456789abcdef0123456789abcdef01234567</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>"#
+        )
+    }
+
+    #[test]
+    fn valid_orbit_agent_app_bundle_passes_and_runs_deep_strict_checks() {
+        for icon_val in ["Orbit", "Orbit.icns"] {
+            let root = make_test_app_bundle(&valid_app_plist(icon_val), Some(b"icns-bytes"));
+            let app = root.join("Orbit Agent.app");
+            let expected_req = ApprovedBundle::OrbitAgent.designated_requirement();
+            let expected_test_req = format!("={expected_req}");
+            let mut calls: Vec<Vec<String>> = Vec::new();
+            let mut responder = valid_app_bundle_runner(&app, "");
+
+            let result = verify_app_bundle_with(&app, |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                responder(args)
+            });
+            assert_eq!(result, Ok(()), "icon value {icon_val}");
+            let app_str = app.to_string_lossy().into_owned();
+            assert_eq!(
+                calls,
+                vec![
+                    vec![
+                        "--verify",
+                        "--deep",
+                        "--strict",
+                        "--verbose=2",
+                        "--test-requirement",
+                        &expected_test_req,
+                        &app_str,
+                    ],
+                    vec!["-dvv", &app_str],
+                    vec!["-d", "-r-", &app_str],
+                    vec!["-d", "--entitlements", "-", "--xml", &app_str],
+                ]
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn app_bundle_rejects_bad_plist_missing_or_empty_icon_and_entitlements() {
+        // Missing Orbit.icns fails before running codesign.
+        let root = make_test_app_bundle(&valid_app_plist("Orbit"), None);
+        let err = verify_app_bundle_with(&root.join("Orbit Agent.app"), |_| {
+            panic!("must fail before calling codesign when icon is missing")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, SIGNATURE_INVALID);
+        let _ = fs::remove_dir_all(&root);
+
+        // Empty Orbit.icns fails before running codesign.
+        let root = make_test_app_bundle(&valid_app_plist("Orbit"), Some(b""));
+        let err = verify_app_bundle_with(&root.join("Orbit Agent.app"), |_| {
+            panic!("must fail before calling codesign when icon is empty")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, SIGNATURE_INVALID);
+        let _ = fs::remove_dir_all(&root);
+
+        // Wrong CFBundleIdentifier, CFBundleDisplayName, CFBundleName, or CFBundleIconFile.
+        let base = valid_app_plist("Orbit");
+        for (label, bad_plist) in [
+            (
+                "wrong bundle id",
+                base.replace("dev.hardimpact.orbit-agent", "dev.hardimpact.other"),
+            ),
+            (
+                "wrong display name",
+                base.replace(
+                    "<key>CFBundleDisplayName</key><string>Orbit Agent</string>",
+                    "<key>CFBundleDisplayName</key><string>Wrong</string>",
+                ),
+            ),
+            (
+                "wrong bundle name",
+                base.replace(
+                    "<key>CFBundleName</key><string>Orbit Agent</string>",
+                    "<key>CFBundleName</key><string>Wrong</string>",
+                ),
+            ),
+            (
+                "wrong icon key",
+                base.replace(
+                    "<key>CFBundleIconFile</key><string>Orbit</string>",
+                    "<key>CFBundleIconFile</key><string>AppIcon</string>",
+                ),
+            ),
+        ] {
+            let root = make_test_app_bundle(&bad_plist, Some(b"icns-bytes"));
+            let err = verify_app_bundle_with(&root.join("Orbit Agent.app"), |_| {
+                panic!("must fail before codesign for {label}")
+            })
+            .unwrap_err();
+            assert_eq!(err.code, SIGNATURE_INVALID, "{label}");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // Extra entitlements rejected on app bundle.
+        let root = make_test_app_bundle(&valid_app_plist("Orbit"), Some(b"icns-bytes"));
+        let app = root.join("Orbit Agent.app");
+        let err = verify_app_bundle_with(
+            &app,
+            valid_app_bundle_runner(
+                &app,
+                r#"<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>"#,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, SIGNATURE_INVALID);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -43,15 +43,19 @@ pub use launchd::start;
 pub use systemd::{start, under_systemd};
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
-use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
+use ::zip::ZipArchive;
+use ::zip::read::{ArchiveOffset, Config as ZipConfig, ZipReadOptions};
 use chrono::{DateTime, Utc};
 use orbit_host::System;
+use orbit_proto::macos_signing::{MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_EXTRACTED_BYTES};
 use orbit_proto::{InstallOutcome, InstallRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -281,6 +285,7 @@ fn prepare<S: System>(
     )
 }
 
+#[cfg(test)]
 fn prepare_with_mode<S: System>(
     system: &S,
     node: &Node,
@@ -289,8 +294,21 @@ fn prepare_with_mode<S: System>(
     target_mode: runtime::ActivationMode,
     verify: impl Fn(&Path) -> Result<(), ToolError>,
 ) -> Result<Staged, ToolError> {
+    prepare_with_verifiers(system, node, exe, input, target_mode, &verify, &verify)
+}
+
+fn prepare_with_verifiers<S: System>(
+    system: &S,
+    node: &Node,
+    exe: &Path,
+    input: &ToolInput,
+    target_mode: runtime::ActivationMode,
+    verify_binary: impl Fn(&Path) -> Result<(), ToolError>,
+    verify_app_bundle: impl Fn(&Path) -> Result<(), ToolError>,
+) -> Result<Staged, ToolError> {
     let Pin { version, release } = pin(input)?;
     let root = &node.runtime;
+    let allow_app_bundle = target_mode == runtime::ActivationMode::FixedLive;
     let running = runtime::inspect_running(root, exe)
         .filter(|r| target_mode == runtime::ActivationMode::FixedLive || !r.is_live())
         .ok_or_else(|| {
@@ -317,16 +335,17 @@ fn prepare_with_mode<S: System>(
     };
     let running_version = running.version().to_owned();
     let previous_mode = running.mode();
-    let previous_binary_sha256 = runtime::sha256_file(&runtime::agent(root, &running_version))
-        .ok()
-        .or_else(|| runtime::sha256_file(exe).ok());
+    let previous_binary_sha256 =
+        runtime::sha256_file(&runtime::version_executable(root, &running_version))
+            .ok()
+            .or_else(|| runtime::sha256_file(exe).ok());
 
     if running_version == version {
         return match (target_mode, running.is_live()) {
             // Migration Step 2 on macOS: the first signed migration-capable build landed in
             // `<root>/<version>` via the old 112da45a helper. A second same-SHA same-signed-pin
-            // `tool.update` verifies the tarball, signature, and on-disk immutable binary digest,
-            // then schedules an atomic fixed-path swap into `<root>/live/bin/orbit-agent`.
+            // `tool.update` verifies the archive, signature, and on-disk immutable binary digest,
+            // then schedules an atomic fixed-path swap into `<root>/live`.
             (runtime::ActivationMode::FixedLive, false) => {
                 let current = runtime::current(root).map_err(|e| failed("current", e))?;
                 if current.as_deref() == Some(runtime::LIVE) {
@@ -354,28 +373,29 @@ fn prepare_with_mode<S: System>(
                     return Err(conflict(version));
                 }
                 let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
-                let staged_binary = stage.fetch(system, release)?;
-                verify(&staged_binary)?;
+                let candidate = stage.fetch(system, release, allow_app_bundle)?;
+                candidate.verify(&verify_binary, &verify_app_bundle)?;
                 let staged_sha =
-                    runtime::sha256_file(&staged_binary).map_err(|e| failed("digest", e))?;
-                let version_binary = runtime::agent(root, version);
-                let meta = fs::symlink_metadata(&version_binary)
-                    .map_err(|e| failed("installed binary", e))?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(ToolError::new(
-                        "tool.agent_replace_failed",
-                        format!(
-                            "installed binary {} must be a regular file, not a symlink",
-                            version_binary.display()
-                        ),
-                    ));
-                }
-                let installed_sha = runtime::sha256_file(&version_binary)
+                    runtime::sha256_file(candidate.binary()).map_err(|e| failed("digest", e))?;
+                let installed_layout = runtime::check_version_layout(root, version)
+                    .map_err(|e| failed("installed layout", e))?;
+                let installed_sha = runtime::sha256_file(installed_layout.binary())
                     .map_err(|e| failed("installed digest", e))?;
                 if installed_sha != staged_sha {
                     return Err(conflict(version));
                 }
-                verify(&version_binary)?;
+                match (&candidate, &installed_layout) {
+                    (FetchedCandidate::BareBinary(_), runtime::VersionLayout::Bare { binary }) => {
+                        verify_binary(binary)?;
+                    }
+                    (
+                        FetchedCandidate::AppBundle { .. },
+                        runtime::VersionLayout::AppBundle { app_dir, .. },
+                    ) => {
+                        verify_app_bundle(app_dir)?;
+                    }
+                    _ => return Err(conflict(version)),
+                }
                 if existing_marker.is_none() {
                     for (name, value) in
                         [(VERSION_MARKER, version), (SHA256_MARKER, &release.sha256)]
@@ -425,9 +445,9 @@ fn prepare_with_mode<S: System>(
                     return Err(conflict(version));
                 }
                 let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
-                let binary = stage.fetch(system, release)?;
-                verify(&binary)?;
-                if runtime::sha256_file(&binary).ok() != runtime::sha256_file(exe).ok() {
+                let candidate = stage.fetch(system, release, allow_app_bundle)?;
+                candidate.verify(&verify_binary, &verify_app_bundle)?;
+                if runtime::sha256_file(candidate.binary()).ok() != runtime::sha256_file(exe).ok() {
                     return Err(conflict(version));
                 }
                 for (name, value) in [(VERSION_MARKER, version), (SHA256_MARKER, &release.sha256)] {
@@ -454,8 +474,10 @@ fn prepare_with_mode<S: System>(
                     // is that version only when its binary is the running binary.
                     None => {
                         let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
-                        let binary = stage.fetch(system, release)?;
-                        if runtime::sha256_file(&binary).ok() != runtime::sha256_file(exe).ok() {
+                        let candidate = stage.fetch(system, release, false)?;
+                        if runtime::sha256_file(candidate.binary()).ok()
+                            != runtime::sha256_file(exe).ok()
+                        {
                             return Err(conflict(version));
                         }
                         for (name, value) in
@@ -506,7 +528,7 @@ fn prepare_with_mode<S: System>(
             ));
         }
     }
-    // `runtime::build` replaces `<root>/<version>`: it must never be the running, current, or
+    // `runtime::build*` replaces `<root>/<version>`: it must never be the running, current, or
     // reserved `live`/`current` folder under another name (`V1` for `v1` on case-insensitive APFS,
     // or a link), or the build would delete the way back or corrupt `live`.
     for (what, protected) in [
@@ -527,16 +549,20 @@ fn prepare_with_mode<S: System>(
         }
     }
     let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
-    let binary = stage.fetch(system, release)?;
-    verify(&binary)?;
-    let target_binary_sha256 = runtime::sha256_file(&binary).map_err(|e| failed("digest", e))?;
-    runtime::build(
-        root,
-        version,
-        &binary,
-        &[(VERSION_MARKER, version), (SHA256_MARKER, &release.sha256)],
-    )
-    .map_err(|e| failed("build", e))?;
+    let candidate = stage.fetch(system, release, allow_app_bundle)?;
+    candidate.verify(&verify_binary, &verify_app_bundle)?;
+    let target_binary_sha256 =
+        runtime::sha256_file(candidate.binary()).map_err(|e| failed("digest", e))?;
+    let markers = [(VERSION_MARKER, version), (SHA256_MARKER, &release.sha256)];
+    match candidate {
+        FetchedCandidate::BareBinary(binary) => {
+            runtime::build(root, version, &binary, &markers).map_err(|e| failed("build", e))?;
+        }
+        FetchedCandidate::AppBundle { app_dir, .. } => {
+            runtime::build_app_bundle(root, version, &app_dir, &markers)
+                .map_err(|e| failed("build", e))?;
+        }
+    }
     Ok(Staged::Ready {
         previous: running_version,
         previous_mode,
@@ -553,8 +579,10 @@ fn prepare_with_mode<S: System>(
 fn read_recovery_version(state: &Path, root: &Path, version: &str) -> Option<String> {
     let record: InstallRecord = serde_json::from_slice(&fs::read(record_path(state)).ok()?).ok()?;
     let prev = record.previous;
-    (runtime::valid_version(&prev) && prev != version && runtime::agent(root, &prev).is_file())
-        .then_some(prev)
+    (runtime::valid_version(&prev)
+        && prev != version
+        && runtime::version_executable(root, &prev).is_file())
+    .then_some(prev)
 }
 
 fn conflict(version: &str) -> ToolError {
@@ -562,6 +590,273 @@ fn conflict(version: &str) -> ToolError {
         "tool.agent_version_conflict",
         format!("version {version} runs with another digest; pin a new version"),
     )
+}
+
+/// What [`Stage::fetch`] unpacked from the verified release archive.
+enum FetchedCandidate {
+    /// Legacy bare single-file `orbit-agent` executable from a `.tar.gz` archive.
+    BareBinary(PathBuf),
+    /// Signed `Orbit Agent.app` bundle directory + main executable from a `.zip` archive.
+    AppBundle { app_dir: PathBuf, binary: PathBuf },
+}
+
+impl FetchedCandidate {
+    fn binary(&self) -> &Path {
+        match self {
+            Self::BareBinary(binary) | Self::AppBundle { binary, .. } => binary,
+        }
+    }
+
+    fn verify(
+        &self,
+        verify_binary: &impl Fn(&Path) -> Result<(), ToolError>,
+        verify_app_bundle: &impl Fn(&Path) -> Result<(), ToolError>,
+    ) -> Result<(), ToolError> {
+        match self {
+            Self::BareBinary(binary) => verify_binary(binary),
+            Self::AppBundle { app_dir, .. } => verify_app_bundle(app_dir),
+        }
+    }
+}
+
+/// Largest ZIP central directory + EOCD tail accepted when unpacking an `Orbit Agent.app` `.zip`.
+const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 32 * 1024 * 1024;
+const ZIP_UNIX_TYPE_MASK: u32 = 0o170_000;
+const ZIP_UNIX_REG: u32 = 0o100_000;
+const ZIP_UNIX_DIR: u32 = 0o040_000;
+
+/// Extracts a signed `Orbit Agent.app` `.zip` archive into `folder` with strict containment:
+/// no path traversal, no symlinks, no hardlinks/special files, no duplicate/overlapping entries,
+/// exact `Orbit Agent.app/` root, bounded entry count and extracted byte size, and required
+/// `Contents/Info.plist`, `Contents/Resources/Orbit.icns`, and executable
+/// `Contents/MacOS/orbit-agent`.
+fn unpack_app_bundle_zip(
+    release: &tarball::ReleaseInput,
+    archive: &Path,
+    folder: &Path,
+) -> Result<(PathBuf, PathBuf), ToolError> {
+    let mismatch = |what: String| ToolError::new("tool.release_layout_mismatch", what);
+    if release.source != runtime::APP_BUNDLE_AGENT {
+        return Err(mismatch(format!(
+            "Orbit Agent.app zip source must be {}, got {}",
+            runtime::APP_BUNDLE_AGENT,
+            release.source
+        )));
+    }
+    let file = fs::File::open(archive)
+        .map_err(|e| mismatch(format!("the app bundle zip could not be opened: {e}")))?;
+    let len = file
+        .metadata()
+        .map_err(|e| mismatch(format!("the app bundle zip could not be statted: {e}")))?
+        .len();
+    if len == 0 || len > MAX_ARCHIVE_BYTES {
+        return Err(mismatch(format!(
+            "the app bundle zip size {len} exceeds limit of {MAX_ARCHIVE_BYTES} bytes"
+        )));
+    }
+    let mut zip = ZipArchive::with_config(
+        ZipConfig {
+            archive_offset: ArchiveOffset::Known(0),
+        },
+        file,
+    )
+    .map_err(|e| mismatch(format!("the app bundle zip is invalid: {e}")))?;
+    if zip.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(mismatch(format!(
+            "the app bundle zip holds more than {MAX_ARCHIVE_ENTRIES} entries"
+        )));
+    }
+    if len.saturating_sub(zip.central_directory_start()) > MAX_ZIP_CENTRAL_DIR_BYTES {
+        return Err(mismatch(
+            "the app bundle zip central directory is out of bounds".into(),
+        ));
+    }
+    if zip.has_duplicate_names() {
+        return Err(mismatch("the app bundle zip names an entry twice".into()));
+    }
+    if zip
+        .has_overlapping_entries()
+        .map_err(|e| mismatch(format!("the app bundle zip has invalid offsets: {e}")))?
+    {
+        return Err(mismatch(
+            "the app bundle zip has overlapping entries".into(),
+        ));
+    }
+
+    let mut remaining = MAX_EXTRACTED_BYTES;
+    let mut seen: HashMap<PathBuf, bool> = HashMap::new();
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index_with_options(
+                index,
+                ZipReadOptions::new().enforce_header_consistency(true),
+            )
+            .map_err(|e| mismatch(format!("the app bundle zip entry could not be read: {e}")))?;
+        let raw_name = entry
+            .name()
+            .map_err(|e| mismatch(format!("the app bundle zip entry name is invalid: {e}")))?
+            .into_owned();
+        if raw_name.is_empty()
+            || raw_name.contains(['\\', '\0'])
+            || raw_name.starts_with('/')
+            || raw_name.contains("//")
+            || entry.enclosed_name().is_none()
+        {
+            return Err(mismatch(format!(
+                "zip entry {raw_name:?} escapes the bundle folder"
+            )));
+        }
+        let path = Path::new(&raw_name);
+        let mut relative = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(part) => relative.push(part),
+                _ => {
+                    return Err(mismatch(format!(
+                        "zip entry {raw_name:?} escapes the bundle folder"
+                    )));
+                }
+            }
+        }
+        let first = relative.components().next();
+        if first
+            != Some(Component::Normal(std::ffi::OsStr::new(
+                runtime::APP_BUNDLE_NAME,
+            )))
+        {
+            return Err(mismatch(format!(
+                "zip entry {raw_name:?} lies outside {}/",
+                runtime::APP_BUNDLE_NAME
+            )));
+        }
+        if entry.encrypted() {
+            return Err(mismatch(format!("zip entry {raw_name:?} is encrypted")));
+        }
+        if entry.is_symlink() {
+            return Err(mismatch(format!(
+                "zip entry {raw_name:?} is a symlink, which is not permitted"
+            )));
+        }
+        let unix_mode = entry.unix_mode();
+        if let Some(mode) = unix_mode {
+            let file_type = mode & ZIP_UNIX_TYPE_MASK;
+            if file_type != 0 && file_type != ZIP_UNIX_REG && file_type != ZIP_UNIX_DIR {
+                return Err(mismatch(format!(
+                    "zip entry {raw_name:?} has disallowed Unix file type 0o{file_type:o}"
+                )));
+            }
+        }
+        let is_dir = entry.is_dir();
+        if let Some(was_dir) = seen.insert(relative.clone(), is_dir)
+            && !(was_dir && is_dir)
+        {
+            return Err(mismatch(format!("zip entry {raw_name:?} appears twice")));
+        }
+
+        // Refuse writing through any symlink component.
+        let mut walked = folder.to_path_buf();
+        for part in relative.components() {
+            walked.push(part);
+            match fs::symlink_metadata(&walked) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(mismatch(format!(
+                        "zip entry {raw_name:?} passes through a symlink"
+                    )));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(err) => {
+                    return Err(mismatch(format!("inspect unpack path: {err}")));
+                }
+            }
+        }
+
+        let target = folder.join(&relative);
+        if is_dir {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(&target)
+                .map_err(|e| mismatch(format!("create bundle dir: {e}")))?;
+        } else {
+            if !entry.is_file() {
+                return Err(mismatch(format!(
+                    "zip entry {raw_name:?} is not a regular file or directory"
+                )));
+            }
+            if let Some(parent) = target.parent() {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(parent)
+                    .map_err(|e| mismatch(format!("create bundle parent dir: {e}")))?;
+            }
+            let mode = match unix_mode {
+                Some(m) if (m & 0o111) != 0 => 0o755,
+                _ => 0o644,
+            };
+            let declared_size = entry.size();
+            if declared_size > remaining {
+                return Err(mismatch(format!(
+                    "the app bundle zip unpacks to more than {MAX_EXTRACTED_BYTES} bytes"
+                )));
+            }
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&target)
+                .map_err(|e| mismatch(format!("create bundle file: {e}")))?;
+            let written = io::copy(
+                &mut (&mut entry).take(declared_size.saturating_add(1)),
+                &mut out,
+            )
+            .map_err(|e| mismatch(format!("extract bundle file {raw_name:?}: {e}")))?;
+            if written != declared_size || written > remaining {
+                return Err(mismatch(format!(
+                    "zip entry {raw_name:?} size mismatch ({written} != {declared_size})"
+                )));
+            }
+            remaining -= written;
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode))
+                .map_err(|e| mismatch(format!("chmod bundle file: {e}")))?;
+        }
+    }
+
+    let app_dir = folder.join(runtime::APP_BUNDLE_NAME);
+    let binary = folder.join(runtime::APP_BUNDLE_AGENT);
+    let plist = app_dir.join("Contents/Info.plist");
+    let icon = app_dir.join("Contents/Resources/Orbit.icns");
+    let is_real_dir =
+        |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    let is_nonempty_file = |p: &Path| {
+        fs::symlink_metadata(p)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+    };
+    if !is_real_dir(&app_dir) {
+        return Err(mismatch(format!(
+            "the app bundle zip is missing {}/",
+            runtime::APP_BUNDLE_NAME
+        )));
+    }
+    if !is_nonempty_file(&plist) {
+        return Err(mismatch(
+            "Orbit Agent.app zip is missing non-empty Contents/Info.plist".into(),
+        ));
+    }
+    if !is_nonempty_file(&icon) {
+        return Err(mismatch(
+            "Orbit Agent.app zip is missing non-empty Contents/Resources/Orbit.icns".into(),
+        ));
+    }
+    if !is_nonempty_file(&binary) || !tarball::executable(&binary) {
+        return Err(mismatch(format!(
+            "Orbit Agent.app zip has no executable {}",
+            runtime::APP_BUNDLE_AGENT
+        )));
+    }
+    Ok((app_dir, binary))
 }
 
 /// A private scratch folder in the agent folder, removed on drop.
@@ -574,18 +869,39 @@ impl Stage {
         Ok(Self(path))
     }
 
-    /// Downloads and checks the tarball, unpacks it, and returns the agent binary in it.
+    /// Downloads and checks the pinned release archive (either legacy `.tar.gz` or signed
+    /// `Orbit Agent.app` `.zip`), unpacks it safely, and returns the candidate.
     fn fetch<S: System>(
         &self,
         system: &S,
         release: &tarball::ReleaseInput,
-    ) -> Result<PathBuf, ToolError> {
-        let file = self.0.join("release.tar.gz");
+        allow_app_bundle: bool,
+    ) -> Result<FetchedCandidate, ToolError> {
+        let file = self.0.join("release.archive");
         tarball::download(system, release, &file)?;
         let unpacked = self.0.join("unpacked");
         fs::create_dir(&unpacked)
             .map_err(|e| ToolError::new("tool.agent_replace_failed", format!("unpack: {e}")))?;
-        tarball::unpack(release, &file, &unpacked, tarball::Symlinks::Reject)
+
+        let mut magic = [0_u8; 4];
+        let read_n = fs::File::open(&file)
+            .and_then(|mut f| f.read(&mut magic))
+            .map_err(|e| {
+                ToolError::new("tool.agent_replace_failed", format!("archive header: {e}"))
+            })?;
+        if read_n >= 4 && magic == *b"PK\x03\x04" {
+            if !allow_app_bundle {
+                return Err(ToolError::new(
+                    "tool.release_layout_mismatch",
+                    "ZIP app bundles are only supported for fixed-path macOS installs",
+                ));
+            }
+            let (app_dir, binary) = unpack_app_bundle_zip(release, &file, &unpacked)?;
+            return Ok(FetchedCandidate::AppBundle { app_dir, binary });
+        }
+
+        let binary = tarball::unpack(release, &file, &unpacked, tarball::Symlinks::Reject)?;
+        Ok(FetchedCandidate::BareBinary(binary))
     }
 }
 
@@ -650,13 +966,14 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
         })
     };
     let system = orbit_host::NodeSystem::new();
-    match prepare_with_mode(
+    match prepare_with_verifiers(
         &system,
         node,
         &exe,
         input,
         platform::ACTIVATION_MODE,
         platform::verify_binary,
+        platform::verify_app_bundle,
     )? {
         Staged::Unchanged { version } => {
             let mut out = answer("installed", "unchanged", &version);
@@ -776,11 +1093,12 @@ const INTERRUPTED: &str = "tool.agent_swap_interrupted";
 /// heartbeat. A swap job that still runs owns the record, so it is left alone. Returns the record written.
 pub fn recover_interrupted(node: &Node) -> Option<InstallRecord> {
     let exe = platform::own_exe().ok();
-    let record = recover_with_mode(
+    let record = recover_with_verifiers(
         node,
         exe.as_deref(),
         platform::ACTIVATION_MODE,
         platform::verify_binary,
+        platform::verify_app_bundle,
         || platform::swap_running(node),
     )?;
     platform::swap_recovered(node);
@@ -804,11 +1122,30 @@ fn recover_with(
     )
 }
 
+#[cfg(test)]
 fn recover_with_mode(
     node: &Node,
     exe: Option<&Path>,
     target_mode: runtime::ActivationMode,
     verify_live: impl Fn(&Path) -> Result<(), ToolError>,
+    swap_active: impl FnOnce() -> bool,
+) -> Option<InstallRecord> {
+    recover_with_verifiers(
+        node,
+        exe,
+        target_mode,
+        &verify_live,
+        &verify_live,
+        swap_active,
+    )
+}
+
+fn recover_with_verifiers(
+    node: &Node,
+    exe: Option<&Path>,
+    target_mode: runtime::ActivationMode,
+    verify_live_binary: impl Fn(&Path) -> Result<(), ToolError>,
+    verify_live_app_bundle: impl Fn(&Path) -> Result<(), ToolError>,
     swap_active: impl FnOnce() -> bool,
 ) -> Option<InstallRecord> {
     let path = record_path(&node.state);
@@ -818,25 +1155,31 @@ fn recover_with_mode(
     }
     runtime::sweep_live_stages(&node.runtime);
 
-    // If a crash occurred on macOS right after renaming `<root>/live/bin/orbit-agent` and before
-    // updating `live/.orbit-version`, reconcile the markers from the verified matching immutable
-    // version copy before inspecting `running`.
+    // If a crash occurred on macOS right after updating `<root>/live` and before updating
+    // `live/.orbit-version`, reconcile the markers from the verified matching immutable version
+    // copy before inspecting `running`.
     if target_mode == runtime::ActivationMode::FixedLive
         && let Some(exe) = exe
         && runtime::is_live_exe_path(&node.runtime, exe)
         && runtime::live_version(&node.runtime).is_none()
         && let Ok(exe_sha) = runtime::sha256_file(exe)
-        && verify_live(exe).is_ok()
     {
-        for candidate in [record.version.as_str(), record.previous.as_str()] {
-            if runtime::valid_version(candidate)
-                && runtime::sha256_file(&runtime::agent(&node.runtime, candidate))
-                    .ok()
-                    .as_deref()
-                    == Some(exe_sha.as_str())
-                && runtime::sync_live_markers(&node.runtime, candidate).is_ok()
-            {
-                break;
+        let live_verified = if runtime::live_has_app_bundle(&node.runtime) {
+            verify_live_app_bundle(&runtime::live_app_bundle(&node.runtime)).is_ok()
+        } else {
+            verify_live_binary(exe).is_ok()
+        };
+        if live_verified {
+            for candidate in [record.version.as_str(), record.previous.as_str()] {
+                if runtime::valid_version(candidate)
+                    && runtime::sha256_file(&runtime::version_executable(&node.runtime, candidate))
+                        .ok()
+                        .as_deref()
+                        == Some(exe_sha.as_str())
+                    && runtime::sync_live_markers(&node.runtime, candidate).is_ok()
+                {
+                    break;
+                }
             }
         }
     }

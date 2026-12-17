@@ -49,6 +49,14 @@ pub(super) fn verify_binary(_binary: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// Linux never installs macOS `.app` bundles.
+pub(super) fn verify_app_bundle(_app_dir: &Path) -> Result<(), ToolError> {
+    Err(ToolError::new(
+        "tool.release_layout_mismatch",
+        "macOS Orbit Agent.app bundles are not supported on Linux",
+    ))
+}
+
 /// The swap's job as the answer names it.
 pub(super) fn swap_job(node: &Node) -> String {
     format!("{}.service", node.swap_unit)

@@ -787,6 +787,8 @@ struct FixedLiveHost {
     signed_versions: Vec<String>,
     running_exes: Vec<PathBuf>,
     restarts: Vec<String>,
+    launch_prepares: Vec<String>,
+    launch_rollbacks: Vec<String>,
 }
 
 impl FixedLiveHost {
@@ -813,6 +815,8 @@ impl FixedLiveHost {
             signed_versions: signed.iter().map(|s| (*s).to_owned()).collect(),
             running_exes: Vec::new(),
             restarts: Vec::new(),
+            launch_prepares: Vec::new(),
+            launch_rollbacks: Vec::new(),
         }
     }
 }
@@ -903,6 +907,36 @@ impl swap::Host for FixedLiveHost {
                 )
             })
         }
+    }
+
+    fn verify_fixed_app_bundle(&mut self, app_dir: &Path) -> Result<(), ToolError> {
+        let exe = app_dir.join("Contents/MacOS/orbit-agent");
+        let body = fs::read_to_string(&exe).unwrap_or_default();
+        if self.signed_versions.iter().any(|tag| body.contains(tag)) {
+            macos_signature::verify_app_bundle_with(
+                app_dir,
+                macos_signature::test_support::valid_app_bundle_runner(app_dir, ""),
+            )
+        } else {
+            macos_signature::verify_app_bundle_with(app_dir, |_| {
+                macos_signature::test_support::fail(
+                    3,
+                    "test-requirement: code failed to satisfy specified code requirement(s)",
+                )
+            })
+        }
+    }
+
+    fn prepare_launch_environment(&mut self, root: &Path, unit: &str) -> Result<(), ToolError> {
+        if runtime::live_has_app_bundle(root) {
+            self.launch_prepares.push(unit.to_owned());
+        }
+        Ok(())
+    }
+
+    fn rollback_launch_environment(&mut self, unit: &str) -> Result<(), ToolError> {
+        self.launch_rollbacks.push(unit.to_owned());
+        Ok(())
     }
 
     fn now(&self) -> std::time::Instant {
@@ -1593,4 +1627,405 @@ fn linux_versioned_mode_preserved_and_never_uses_live() {
     )
     .unwrap_err();
     assert_eq!(err.code, "tool.agent_not_in_runtime");
+}
+
+fn app_bundle_plist() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit-agent</string>
+  <key>CFBundleExecutable</key><string>orbit-agent</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleName</key><string>Orbit Agent</string>
+  <key>CFBundleDisplayName</key><string>Orbit Agent</string>
+  <key>CFBundleIconFile</key><string>Orbit</string>
+  <key>OrbitAgentCommit</key><string>0123456789abcdef0123456789abcdef01234567</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>
+"#
+}
+
+fn build_zip_bytes(entries: &[(&str, u32, &[u8])]) -> (Vec<u8>, String) {
+    use std::io::Write as _;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = ::zip::ZipWriter::new(&mut buf);
+        for &(name, mode, data) in entries {
+            let options = ::zip::write::SimpleFileOptions::default()
+                .compression_method(::zip::CompressionMethod::Deflated)
+                .unix_permissions(mode);
+            if name.ends_with('/') {
+                writer.add_directory(name, options).unwrap();
+            } else {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+    }
+    let bytes = buf.into_inner();
+    use sha2::Digest as _;
+    let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+    (bytes, sha)
+}
+
+fn orbit_agent_app_zip(body: &str) -> (Vec<u8>, String) {
+    build_zip_bytes(&[
+        ("Orbit Agent.app/", 0o040_755, b""),
+        ("Orbit Agent.app/Contents/", 0o040_755, b""),
+        ("Orbit Agent.app/Contents/MacOS/", 0o040_755, b""),
+        ("Orbit Agent.app/Contents/Resources/", 0o040_755, b""),
+        (
+            "Orbit Agent.app/Contents/Info.plist",
+            0o100_644,
+            app_bundle_plist().as_bytes(),
+        ),
+        (
+            "Orbit Agent.app/Contents/MacOS/orbit-agent",
+            0o100_755,
+            body.as_bytes(),
+        ),
+        (
+            "Orbit Agent.app/Contents/Resources/Orbit.icns",
+            0o100_644,
+            b"icns-orbit-icon-bytes",
+        ),
+    ])
+}
+
+fn app_bundle_tool(version: &str, sha: &str) -> ToolInput {
+    serde_json::from_value(json!({
+        "manager": "agent", "package": "orbit-agent", "desired_version": version, "package_owned": true,
+        "release": {
+            "url": "https://github.com/hardimpactdev/orbit/releases/download/x/Orbit-Agent.app.zip",
+            "sha256": sha,
+            "source": runtime::APP_BUNDLE_AGENT,
+        },
+    }))
+    .unwrap()
+}
+
+#[test]
+fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() {
+    let (b, s1_bytes, s1_tar_sha) = seed_post_step1_mac_node();
+    let fake = Fake::default();
+
+    // Activate legacy bare S1 into fixed live path first (simulating current nick/mini state).
+    *fake.tarball.borrow_mut() = Some(s1_bytes);
+    let step2 = prepare_with_verifiers(
+        &fake,
+        &b.node,
+        &runtime::agent(b.root(), "S1"),
+        &tool("S1", &s1_tar_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+        |_| panic!("bare tarball must not invoke app bundle verifier"),
+    )
+    .unwrap();
+    let mut host = FixedLiveHost::new(
+        b.root(),
+        runtime::RunningBinary::Versioned {
+            version: "S1".into(),
+        },
+        &["S1", "B1", "B2"],
+        &["signed S1", "signed B1", "signed B2"],
+    );
+    assert_eq!(
+        swap::run(&plan_from_staged(&b.node, "S1", step2), &mut host).outcome,
+        InstallOutcome::Installed
+    );
+    assert!(!runtime::live_has_app_bundle(b.root()));
+    assert!(host.launch_prepares.is_empty());
+
+    // 1. Upgrade bare S1 -> Orbit Agent.app B1 (.zip).
+    let (b1_zip, b1_zip_sha) = orbit_agent_app_zip("signed B1 app binary");
+    *fake.tarball.borrow_mut() = Some(b1_zip);
+    let staged_b1 = prepare_with_verifiers(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &app_bundle_tool("B1", &b1_zip_sha),
+        runtime::ActivationMode::FixedLive,
+        |_| panic!("app bundle zip must not invoke bare binary verifier"),
+        |app_dir| {
+            macos_signature::verify_app_bundle_with(
+                app_dir,
+                macos_signature::test_support::valid_app_bundle_runner(app_dir, ""),
+            )
+        },
+    )
+    .unwrap();
+    // Compat symlink created in <root>/B1/bin/orbit-agent.
+    assert_eq!(
+        fs::read_link(runtime::agent(b.root(), "B1")).unwrap(),
+        Path::new(runtime::COMPAT_BIN_SYMLINK_TARGET)
+    );
+    assert_eq!(
+        fs::read_to_string(runtime::agent(b.root(), "B1")).unwrap(),
+        "signed B1 app binary"
+    );
+
+    let record_b1 = swap::run(&plan_from_staged(&b.node, "B1", staged_b1), &mut host);
+    assert_eq!(
+        record_b1.outcome,
+        InstallOutcome::Installed,
+        "{record_b1:?}"
+    );
+    assert!(runtime::live_has_app_bundle(b.root()));
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("B1"));
+    assert_eq!(host.launch_prepares, [b.node.unit.as_str()]);
+    assert!(host.launch_rollbacks.is_empty());
+    assert_eq!(
+        fs::read_link(runtime::live_agent(b.root())).unwrap(),
+        Path::new(runtime::COMPAT_BIN_SYMLINK_TARGET)
+    );
+    assert_eq!(
+        runtime::inspect_running(b.root(), &runtime::live_app_bundle_agent(b.root())),
+        Some(runtime::RunningBinary::Live {
+            version: "B1".into()
+        })
+    );
+
+    // 2. Upgrade Orbit Agent.app B1 -> Orbit Agent.app B2 (.zip) while running from bundle exe.
+    let (b2_zip, b2_zip_sha) = orbit_agent_app_zip("signed B2 app binary");
+    *fake.tarball.borrow_mut() = Some(b2_zip);
+    let staged_b2 = prepare_with_verifiers(
+        &fake,
+        &b.node,
+        &runtime::live_app_bundle_agent(b.root()),
+        &app_bundle_tool("B2", &b2_zip_sha),
+        runtime::ActivationMode::FixedLive,
+        |_| panic!("app bundle zip must not invoke bare binary verifier"),
+        |app_dir| {
+            macos_signature::verify_app_bundle_with(
+                app_dir,
+                macos_signature::test_support::valid_app_bundle_runner(app_dir, ""),
+            )
+        },
+    )
+    .unwrap();
+    let record_b2 = swap::run(&plan_from_staged(&b.node, "B2", staged_b2), &mut host);
+    assert_eq!(
+        record_b2.outcome,
+        InstallOutcome::Installed,
+        "{record_b2:?}"
+    );
+    assert_eq!(runtime::live_version(b.root()).as_deref(), Some("B2"));
+    assert_eq!(
+        fs::read_to_string(runtime::live_app_bundle_agent(b.root())).unwrap(),
+        "signed B2 app binary"
+    );
+
+    // 3. Rollback test: bare S1 -> failing Orbit Agent.app B3 restores bare S1 + rolls back launch env.
+    let (b_rb, s1_rb_bytes, s1_rb_sha) = seed_post_step1_mac_node();
+    let fake_rb = Fake::default();
+    *fake_rb.tarball.borrow_mut() = Some(s1_rb_bytes);
+    let s1_step = prepare_with_verifiers(
+        &fake_rb,
+        &b_rb.node,
+        &runtime::agent(b_rb.root(), "S1"),
+        &tool("S1", &s1_rb_sha),
+        runtime::ActivationMode::FixedLive,
+        |binary| {
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::valid_runner(binary, ""),
+            )
+        },
+        |_| panic!("unexpected bundle verifier"),
+    )
+    .unwrap();
+    let mut host_rb = FixedLiveHost::new(
+        b_rb.root(),
+        runtime::RunningBinary::Versioned {
+            version: "S1".into(),
+        },
+        &["S1"], // B3 is NOT in `good`, so health check fails!
+        &["signed S1", "signed B3"],
+    );
+    assert_eq!(
+        swap::run(&plan_from_staged(&b_rb.node, "S1", s1_step), &mut host_rb).outcome,
+        InstallOutcome::Installed
+    );
+
+    let (b3_zip, b3_zip_sha) = orbit_agent_app_zip("signed B3 failing app binary");
+    *fake_rb.tarball.borrow_mut() = Some(b3_zip);
+    let staged_b3 = prepare_with_verifiers(
+        &fake_rb,
+        &b_rb.node,
+        &runtime::live_agent(b_rb.root()),
+        &app_bundle_tool("B3", &b3_zip_sha),
+        runtime::ActivationMode::FixedLive,
+        |_| panic!("unexpected bare verifier"),
+        |app_dir| {
+            macos_signature::verify_app_bundle_with(
+                app_dir,
+                macos_signature::test_support::valid_app_bundle_runner(app_dir, ""),
+            )
+        },
+    )
+    .unwrap();
+    let rb_record = swap::run(&plan_from_staged(&b_rb.node, "B3", staged_b3), &mut host_rb);
+    assert_eq!(
+        rb_record.outcome,
+        InstallOutcome::RolledBack,
+        "{rb_record:?}"
+    );
+    assert_eq!(runtime::live_version(b_rb.root()).as_deref(), Some("S1"));
+    assert!(
+        !runtime::live_has_app_bundle(b_rb.root()),
+        "rollback to bare S1 must remove live/Orbit Agent.app"
+    );
+    assert!(
+        !fs::symlink_metadata(runtime::live_agent(b_rb.root()))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "rollback to bare S1 must restore regular live/bin/orbit-agent"
+    );
+    assert_eq!(host_rb.launch_prepares, [b_rb.node.unit.as_str()]);
+    assert_eq!(host_rb.launch_rollbacks, [b_rb.node.unit.as_str()]);
+}
+
+#[test]
+fn hardened_app_bundle_zip_rejects_traversal_symlinks_outside_root_and_missing_icon() {
+    let b = Box_::new();
+    runtime::activate_live(b.root(), "v1", None, |_| Ok(())).unwrap();
+    let fake = Fake::default();
+
+    // 1. Path traversal entry.
+    let (traversal, sha) = build_zip_bytes(&[
+        (
+            "Orbit Agent.app/Contents/Info.plist",
+            0o100_644,
+            app_bundle_plist().as_bytes(),
+        ),
+        ("../escape.txt", 0o100_644, b"evil"),
+    ]);
+    *fake.tarball.borrow_mut() = Some(traversal);
+    let err = prepare_with_verifiers(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &app_bundle_tool("v2", &sha),
+        runtime::ActivationMode::FixedLive,
+        no_check,
+        no_check,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.release_layout_mismatch");
+
+    // 2. Entry outside Orbit Agent.app/ root.
+    let (outside, sha) = build_zip_bytes(&[
+        (
+            "Orbit Agent.app/Contents/Info.plist",
+            0o100_644,
+            app_bundle_plist().as_bytes(),
+        ),
+        ("Other.app/Contents/MacOS/orbit-agent", 0o100_755, b"bin"),
+    ]);
+    *fake.tarball.borrow_mut() = Some(outside);
+    let err = prepare_with_verifiers(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &app_bundle_tool("v2", &sha),
+        runtime::ActivationMode::FixedLive,
+        no_check,
+        no_check,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.release_layout_mismatch");
+
+    // 3. Symlink inside zip.
+    let (symlink_zip, sha) = {
+        use std::io::Write as _;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = ::zip::ZipWriter::new(&mut buf);
+            let reg = ::zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+            let exe = ::zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+            writer
+                .start_file("Orbit Agent.app/Contents/Info.plist", reg)
+                .unwrap();
+            writer.write_all(app_bundle_plist().as_bytes()).unwrap();
+            writer
+                .add_symlink(
+                    "Orbit Agent.app/Contents/Resources/Orbit.icns",
+                    "/etc/passwd",
+                    reg,
+                )
+                .unwrap();
+            writer
+                .start_file("Orbit Agent.app/Contents/MacOS/orbit-agent", exe)
+                .unwrap();
+            writer.write_all(b"bin").unwrap();
+            writer.finish().unwrap();
+        }
+        let bytes = buf.into_inner();
+        use sha2::Digest as _;
+        let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+        (bytes, sha)
+    };
+    *fake.tarball.borrow_mut() = Some(symlink_zip);
+    let err = prepare_with_verifiers(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &app_bundle_tool("v2", &sha),
+        runtime::ActivationMode::FixedLive,
+        no_check,
+        no_check,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.release_layout_mismatch");
+
+    // 4. Missing Orbit.icns.
+    let (no_icon, sha) = build_zip_bytes(&[
+        (
+            "Orbit Agent.app/Contents/Info.plist",
+            0o100_644,
+            app_bundle_plist().as_bytes(),
+        ),
+        (
+            "Orbit Agent.app/Contents/MacOS/orbit-agent",
+            0o100_755,
+            b"bin",
+        ),
+    ]);
+    *fake.tarball.borrow_mut() = Some(no_icon);
+    let err = prepare_with_verifiers(
+        &fake,
+        &b.node,
+        &runtime::live_agent(b.root()),
+        &app_bundle_tool("v2", &sha),
+        runtime::ActivationMode::FixedLive,
+        no_check,
+        no_check,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.release_layout_mismatch");
+
+    // 5. ZIP rejected in Linux Versioned mode.
+    let (valid_zip, sha) = orbit_agent_app_zip("signed B1");
+    *fake.tarball.borrow_mut() = Some(valid_zip);
+    let b_linux = Box_::new();
+    let err = prepare_with_verifiers(
+        &fake,
+        &b_linux.node,
+        &b_linux.exe(),
+        &app_bundle_tool("v2", &sha),
+        runtime::ActivationMode::Versioned,
+        no_check,
+        no_check,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.release_layout_mismatch");
 }
