@@ -7202,12 +7202,57 @@ async fn working_threads_include_archived_runs_and_skip_idle_threads() {
         engine.working_threads().await.unwrap(),
         std::slice::from_ref(&working)
     );
+    // The archive's session detach runs later, on the effect worker. Hold it before it runs, so
+    // the read below sees the archived thread while its run is still active.
+    let (paused_tx, paused) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).run_pause =
+        Some(("provider-session.detach", paused_tx, release_rx));
     dispatch(
         &engine,
         json!({"type": "thread.archive", "commandId": "c4", "threadId": "t1"}),
     )
     .await;
-    assert_eq!(engine.working_threads().await.unwrap(), [working]);
+    paused.await.unwrap();
+    let run_status = |engine: &SqliteEngine| {
+        let inner = engine.inner().clone();
+        async move {
+            inner
+                .read(|store| {
+                    Ok(store.entities("t1", "runs")?[0]["status"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned())
+                })
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        run_status(&engine).await,
+        "running",
+        "held before the detach"
+    );
+    assert_eq!(
+        engine.working_threads().await.unwrap(),
+        std::slice::from_ref(&working)
+    );
+
+    // Released, the detach runs. Once the run's status settles, visibility follows it.
+    release.send(()).unwrap();
+    until_run_ends(&mut thread).await;
+    let status = run_status(&engine).await;
+    let listed = engine
+        .working_threads()
+        .await
+        .unwrap()
+        .iter()
+        .any(|thread| thread.id == "t1");
+    assert_eq!(
+        listed,
+        ["preparing", "starting", "running", "waiting"].contains(&status.as_str()),
+        "listed {listed} with run status {status}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
