@@ -171,6 +171,13 @@ impl EnvironmentSet {
         self.entries.is_empty()
     }
 
+    /// Probes liveness of every held environment without tearing down healthy sockets.
+    pub fn probe_all(&self, rebind_quic: bool) {
+        for entry in self.entries.values() {
+            entry.connection.probe(rebind_quic);
+        }
+    }
+
     /// Reconnects every held environment now, instead of after its backoff.
     pub fn reconnect_all(&self) {
         for entry in self.entries.values() {
