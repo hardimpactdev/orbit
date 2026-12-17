@@ -128,6 +128,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-github-pr"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "orbit-target-notices"
 version = "0.1.0"
 dependencies = [
