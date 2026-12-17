@@ -748,14 +748,23 @@ fn the_gateway_is_the_override_then_the_saved_address_then_the_default() {
     }
 }
 
+/// A Gateway address saved by an earlier link is still read, and nothing here writes it.
 #[test]
-fn link_orbit_saves_the_gateway_it_used() {
+fn a_gateway_saved_by_an_earlier_link_is_still_read() {
     let dir = TempDir::new();
-    remember_gateway(&dir.0, "not a url");
     assert!(!dir.0.join(GATEWAY_FILE).exists());
-    remember_gateway(&dir.0, "http://10.44.0.1:8080/");
+    std::fs::write(dir.0.join(GATEWAY_FILE), "http://10.44.0.1:8080/\n").unwrap();
     let saved = std::fs::read_to_string(dir.0.join(GATEWAY_FILE)).unwrap();
     assert_eq!(pick_gateway(None, Some(&saved)), "http://10.44.0.1:8080");
+    // The override still wins, and a file that holds no address falls back to the default.
+    assert_eq!(
+        pick_gateway(Some("https://gw.example/"), Some(&saved)),
+        "https://gw.example"
+    );
+    assert_eq!(
+        pick_gateway(None, Some("not a url")),
+        crate::orbit_link::DEFAULT_GATEWAY_URL
+    );
 }
 
 #[test]
@@ -868,7 +877,7 @@ async fn http_sender_posts_the_record_to_the_saved_gateway() {
         requests
     });
     let dir = TempDir::new();
-    remember_gateway(&dir.0, &base);
+    std::fs::write(dir.0.join(GATEWAY_FILE), format!("{base}\n")).unwrap();
     let sender = HttpSender::new(dir.0.clone());
     assert!(matches!(
         sender.record(thread("t1", "Fix the build")).await,

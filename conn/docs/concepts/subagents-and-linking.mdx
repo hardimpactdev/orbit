@@ -27,11 +27,11 @@ Two tools in `attach-subagent-tools.jsonl` let an orchestrator change parent/chi
 
 | Link type | How credentials are obtained | Persistence & limits |
 | --- | --- | --- |
-| **Manual peer link** | Paired via `conn-server environment link-orbit` or Settings → Connections. | Persisted in `<state-dir>/peer-links.json`. Session pool capped at **64** active peer sessions. MCP agents can list (`conn_environment_links`) or unlink (`conn_environment_unlink`), never create new link cards. |
+| **Stored peer link (retired)** | Older links only. The server no longer pairs, links, unlinks or signs in to a peer, and `conn-server environment link-orbit` is removed. | Old records stay in `<state-dir>/peer-links.json`. They do not authorize a call. MCP agents can only list links (`conn_environment_links`). `peerLinks.list` stays. |
 | **Orbit-linked environment** | Resolved on demand via Orbit Gateway `GET /api/v1/conn/environments/{id}/session` over WireGuard HTTPS (`orbit_link.rs`, `rustls-platform-verifier`, zero static bearer). | Held **in memory only** (`ConnHeldSession`), capped at **256** held sessions, refreshed **60 seconds** before expiry. Bearers never touch disk or logs. |
 
 <Note>
-  `conn_environment_links` reports cached Orbit sessions even when the Gateway directory listing is temporarily unreachable, and OAuth peer registration respects the same Linked Environments setting as `PeerLinks::enabled()`.
+  `conn_environment_links` reports cached Orbit sessions even when the Gateway directory listing is temporarily unreachable. Orbit authorizes every call.
 </Note>
 
 ## Remote delegation flow

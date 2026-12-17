@@ -15,8 +15,8 @@
 //! - It acts only for a server Orbit has registered: one with a live session labeled
 //!   "Orbit Gateway", which `t3-orbit-register` issues. Any other server drops its rows.
 //!   Container servers and inert copies never write rows.
-//! - The Gateway is `ORBIT_GATEWAY_URL` when set, else the address `environment link-orbit`
-//!   last used (`orbit-gateway-url` in the state folder), else `https://gateway.orbit`.
+//! - The Gateway is `ORBIT_GATEWAY_URL` when set, else the address an earlier link saved
+//!   (`orbit-gateway-url` in the state folder), else `https://gateway.orbit`.
 //! - Orbit knows this machine by its WireGuard address, so the call carries no credential. It
 //!   goes through `crate::services::http_client` (`laravel::http::client::Client`), trusting
 //!   the OS/Orbit CA store natively.
@@ -36,7 +36,8 @@ use crate::services::http_client::Method;
 
 /// Overrides the Gateway address. `t3-orbit-register` reads the same variable.
 pub const GATEWAY_VAR: &str = "ORBIT_GATEWAY_URL";
-/// The state file that holds the Gateway address `environment link-orbit` last used.
+/// The state file that holds the Gateway address an earlier link saved. Nothing writes it
+/// now; a file already there is still read and never rewritten or deleted.
 pub const GATEWAY_FILE: &str = "orbit-gateway-url";
 /// The label of the admin session `t3-orbit-register` issues for the Gateway.
 pub const REGISTRATION_LABEL: &str = crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL;
@@ -131,7 +132,7 @@ fn url_of(value: Option<&str>) -> Option<String> {
     (value.starts_with("https://") || value.starts_with("http://")).then(|| value.to_owned())
 }
 
-/// The Gateway address: the override, else the one `link-orbit` saved, else the default.
+/// The Gateway address: the override, else the one an earlier link saved, else the default.
 fn pick_gateway(from_env: Option<&str>, from_file: Option<&str>) -> String {
     url_of(from_env)
         .or_else(|| url_of(from_file))
@@ -152,19 +153,6 @@ fn gateway_base(state_dir: &Path) -> String {
 pub(crate) fn configured_gateway(state_dir: &Path) -> Option<String> {
     let from_file = std::fs::read_to_string(state_dir.join(GATEWAY_FILE)).ok();
     url_of(std::env::var(GATEWAY_VAR).ok().as_deref()).or_else(|| url_of(from_file.as_deref()))
-}
-
-/// Saves the address a successful `environment link-orbit` used, so the push follows it.
-/// Blocking. A failure is logged: the link itself worked.
-pub fn remember_gateway(state_dir: &Path, gateway_url: &str) {
-    let Some(url) = url_of(Some(gateway_url)) else {
-        return;
-    };
-    let file = state_dir.join(GATEWAY_FILE);
-    if let Err(error) = conn_support::fs::write_atomic(&file, format!("{url}\n").as_bytes(), 0o644)
-    {
-        eprintln!("conn-server: cannot save {}: {error}", file.display());
-    }
 }
 
 /// What one pass did, for the log and the tests.

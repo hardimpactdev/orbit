@@ -148,6 +148,10 @@ impl ConnApp {
             "palette": self.command_palette.is_some(),
             "settings": self.settings_modal.is_some(),
             "imageViewer": self.image_viewer.is_some(),
+            "diagramViewer": self.diagram_viewer.as_ref().map(|viewer| {
+                let viewer = viewer.read(cx);
+                serde_json::json!({"block": viewer.block().block_id, "zoom": viewer.zoom()})
+            }),
         })
     }
 

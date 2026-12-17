@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { blockedReason, useMcpPanelStore } from "@/store";
 import type { CatalogKind, ServerConfig } from "@/catalog";
-import { Empty, IconButton, Tabs } from "./Chrome";
+import { Empty, Tabs, Tool, Tooltip } from "./Chrome";
 import { Icon } from "./Icon";
 import { ProtocolLog, useProtocolLog } from "./ProtocolLog";
 import { Tools } from "./Tools";
@@ -101,8 +101,8 @@ function Panel() {
       } else if (live && play) {
         const form = toolbar.current
           ?.closest("main")
-          ?.querySelector<HTMLFormElement>(".panel-page:not([hidden]) form.play-form");
-        if (form && form.querySelector("button.run:enabled")) {
+          ?.querySelector<HTMLFormElement>(".mcp-page:not([hidden]) form.mcp-call");
+        if (form && form.querySelector("button[type=submit]:enabled")) {
           e.preventDefault();
           form.requestSubmit();
         }
@@ -141,26 +141,29 @@ function Panel() {
         : null);
   return (
     <main className="mcp" aria-label="MCP Client">
-      <header className="toolbar" ref={toolbar}>
-        <div className="anchor">
-          <div className="pill">
-            <IconButton
-              icon="list"
-              label="Servers"
-              expanded={menu === "servers"}
-              onClick={() => {
-                if (menu !== "servers") {
-                  void config.refresh();
-                  void s.loadServers();
-                }
-                setMenu(menu === "servers" ? null : "servers");
-              }}
-            />
-          </div>
+      <header className="mcp-toolbar" ref={toolbar}>
+        <div className="mcp-server-picker">
+          <button
+            type="button"
+            className="mcp-action"
+            aria-label="Servers"
+            data-tip="Servers"
+            aria-expanded={menu === "servers"}
+            onClick={() => {
+              if (menu !== "servers") {
+                void config.refresh();
+                void s.loadServers();
+              }
+              setMenu(menu === "servers" ? null : "servers");
+            }}
+          >
+            <Icon name="list" />
+          </button>
           {menu === "servers" && (
-            <div className="dropdown" aria-label="Saved MCP servers">
+            <div className="mcp-menu" aria-label="Saved MCP servers">
               {list.map((i) => (
                 <button
+                  type="button"
                   key={i.id}
                   disabled={opening || config.busy}
                   aria-pressed={i.id === s.selectedServerId}
@@ -172,24 +175,26 @@ function Panel() {
                   }
                 >
                   {i.label}
-                  <code>{i.transport.toUpperCase()}</code>
+                  <span>{i.transport.toUpperCase()}</span>
                 </button>
               ))}
               {config.snapshot?.imports.length ? <small>From .mcp.json</small> : null}
               {config.snapshot?.imports.map((i) => (
                 <button
+                  type="button"
                   key={i.id}
                   disabled={config.busy || opening}
                   onClick={() => choose(() => void config.change({ op: "import", serverId: i.id }))}
                 >
                   {i.name}
-                  <code>{i.transport.toUpperCase()}</code>
+                  <span>{i.transport.toUpperCase()}</span>
                 </button>
               ))}
               {config.snapshot && (
                 <>
                   <hr />
                   <button
+                    type="button"
                     disabled={config.busy || opening}
                     onClick={() => choose(() => void config.change({ op: "create" }))}
                   >
@@ -198,6 +203,7 @@ function Panel() {
                   {server?.id &&
                     (["duplicate", "delete"] as const).map((op) => (
                       <button
+                        type="button"
                         key={op}
                         disabled={config.busy || opening}
                         onClick={() =>
@@ -213,10 +219,10 @@ function Panel() {
             </div>
           )}
         </div>
-        <div className="target pill">
-          <div className="anchor">
+        <div className="mcp-endpoint">
+          <div className="mcp-transport">
             <button
-              className="transport"
+              type="button"
               aria-label="Transport"
               aria-expanded={menu === "transport"}
               disabled={!selectedConfig || config.busy || opening}
@@ -226,10 +232,12 @@ function Panel() {
               <Icon name="chevron-down" />
             </button>
             {menu === "transport" && selectedConfig && (
-              <div className="dropdown">
+              <div className="mcp-menu">
                 {(["stdio", "http", "sse"] as const).map((transport) => (
                   <button
+                    type="button"
                     key={transport}
+                    aria-pressed={transport === selectedConfig.transport}
                     onClick={() =>
                       choose(
                         () =>
@@ -242,13 +250,13 @@ function Panel() {
                     }
                   >
                     {transport.toUpperCase()}
-                    <small>
+                    <span>
                       {
                         { stdio: "Local command", http: "Streamable HTTP", sse: "Legacy SSE" }[
                           transport
                         ]
                       }
-                    </small>
+                    </span>
                   </button>
                 ))}
               </div>
@@ -260,6 +268,7 @@ function Panel() {
               label={server.transport === "stdio" ? "Replace command" : "Replace URL"}
               value=""
               placeholder={target || (server.transport === "stdio" ? "Command" : "URL")}
+              saved={!!target}
               disabled={config.busy || opening}
               onSave={(v) =>
                 config.change({
@@ -270,12 +279,12 @@ function Panel() {
               }
             />
           ) : (
-            <span className="target-text">{target}</span>
+            <span className="mcp-endpoint-text">{target}</span>
           )}
         </div>
-        <div className="pill">
+        <div className="mcp-tools">
           {live && (
-            <IconButton
+            <Tool
               icon="refresh"
               label="Reload tools, resources and prompts"
               onClick={() => {
@@ -284,9 +293,11 @@ function Panel() {
               }}
             />
           )}
-          <IconButton
-            icon={live ? "unplug" : opening ? "spinner" : "plug"}
+          <Tool
+            icon={opening ? "spinner" : "plug"}
             label={live ? "Disconnect" : opening ? "Cancel" : "Connect"}
+            pressed={!!live}
+            busy={opening}
             disabled={!!blocked || !server?.id || config.busy}
             onClick={() => {
               setMenu(null);
@@ -296,6 +307,27 @@ function Panel() {
           />
         </div>
       </header>
+      {problem && (
+        <p className="mcp-notice" role="alert">
+          {problem}
+        </p>
+      )}
+      {s.agentError && (
+        <p className="mcp-notice" role="alert">
+          {s.agentError}
+        </p>
+      )}
+      {s.agentNote && (
+        <p className="mcp-note" role="status">
+          {s.agentNote}
+        </p>
+      )}
+      {s.connectionNote && <p className="mcp-note">{s.connectionNote}</p>}
+      {config.snapshot && config.error && tab !== "Server" && (
+        <p className="mcp-notice" role="alert">
+          {config.error}
+        </p>
+      )}
       <Tabs
         label="MCP sections"
         items={tabs}
@@ -307,39 +339,17 @@ function Panel() {
         }}
         trailing={
           tab === "Log" && log.entries.length ? (
-            <div className="pill">
-              <IconButton icon="delete" label="Clear log" onClick={log.clear} />
-            </div>
+            <Tool icon="clean" label="Clear log" onClick={log.clear} />
           ) : (
             live?.info && (
-              <span className="connection-name">
-                <b />
-                {live.info.title || live.info.name}
-              </span>
+              <small className="mcp-connected">{live.info.title || live.info.name}</small>
             )
           )
         }
       />
-      {s.host?.kind === "fixture" && <p className="notice">Development fixture</p>}
-      {problem && (
-        <p className="warning" role="alert">
-          {problem}
-        </p>
-      )}
-      {s.agentError && (
-        <p className="warning" role="alert">
-          {s.agentError}
-        </p>
-      )}
-      {s.agentNote && (
-        <p className="notice" role="status">
-          {s.agentNote}
-        </p>
-      )}
-      {s.connectionNote && <p className="notice">{s.connectionNote}</p>}
-      {config.snapshot && config.error && tab !== "Server" && (
-        <p className="warning" role="alert">
-          {config.error}
+      {s.host?.kind === "fixture" && (
+        <p className="mcp-note" data-fixture-note>
+          Development fixture
         </p>
       )}
       {tab === "Server" ? (
@@ -358,7 +368,7 @@ function Panel() {
         </Empty>
       ) : null}
       {live && allowed("tools") && (
-        <div className="panel-page" hidden={tab !== "Tools"}>
+        <div className="mcp-page" hidden={tab !== "Tools"}>
           <Tools play={play} setPlay={setPlay} />
         </div>
       )}
@@ -369,7 +379,7 @@ function Panel() {
             <div
               key={JSON.stringify([live.serverId, live.generation, kind])}
               hidden={tab !== names[kind]}
-              className="panel-page"
+              className="mcp-page"
             >
               <CatalogBrowser
                 kind={kind}
@@ -389,6 +399,7 @@ function Panel() {
             </div>
           );
         })}
+      <Tooltip />
     </main>
   );
 }

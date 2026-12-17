@@ -183,6 +183,16 @@ jobs:
                 GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=10 origin "$GITHUB_SHA" || true
             fi
             python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" --head "$GITHUB_SHA" --base "$base" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == merge_group && "$clean" != true ]]; then
+            # Reuse a passing canonical PR/merge_group proof when the exact tree, base tree, and
+            # plan digest match (and Linux Station is not selected, so station_merge_group still
+            # sees the Station reproducibility check run in merge_group whenever Station changed).
+            selected_json=$(sed -n 's/^selected=//p' "$RUNNER_TEMP/plan")
+            if [[ "$selected_json" != *'"station-linux"'* ]]; then
+              python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" >> "$GITHUB_OUTPUT"
+            else
+              echo "proved=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "proved=false" >> "$GITHUB_OUTPUT"
           fi
@@ -1072,6 +1082,9 @@ jobs:
     name: Linux Station archive
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'station-linux') && needs.plan.outputs.proved != 'true'
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/station-linux-build.yml
     with:
       reproduce: true
@@ -1106,13 +1119,35 @@ jobs:
 
   release-binaries:
     name: Build ${{ matrix.binary }}
-    needs: [plan, verdict]
+    needs: [plan]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && needs.plan.result == 'success' && needs.verdict.result == 'success'
+      && needs.plan.result == 'success'
       && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true')
       && needs.plan.outputs.publish == 'true'
-    runs-on: ubuntu-24.04
+    # Dedicated isolated main-only release builder on Beast (`orbit-linux-release`, Ubuntu 24.04 /
+    # GLIBC 2.39, never shared with PR jobs); falls back to hosted `ubuntu-24.04` otherwise.
+    # Publication still waits on `verdict == success` in `publish`.
+    runs-on: >-
+      ${{
+      vars.ORBIT_LINUX_RELEASE_CI_ENABLED == 'true'
+      && github.repository == 'hardimpactdev/orbit'
+      && github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
+      && ((github.actor != ''
+      && !endsWith(github.actor, '[bot]')
+      && github.triggering_actor != ''
+      && !endsWith(github.triggering_actor, '[bot]')
+      && github.event.sender.type == 'User')
+      || (github.actor == 'github-merge-queue[bot]'
+      && github.actor_id == '118344674'
+      && (github.triggering_actor == 'github-merge-queue[bot]'
+      || github.triggering_actor == 'nckrtl')
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'github-merge-queue[bot]'
+      && github.event.sender.id == 118344674))
+      && 'orbit-linux-release' || 'ubuntu-24.04'
+      }}
     timeout-minutes: 60
     outputs:
       run_attempt: ${{ steps.build.outputs.run_attempt }}
@@ -1121,14 +1156,92 @@ jobs:
       matrix:
         binary: ${{ fromJSON(needs.plan.outputs.releases || '[]') }}
     steps:
+      - name: Reset self-hosted workspace
+        if: runner.environment != 'github-hosted'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          ws="${GITHUB_WORKSPACE:-}"
+          ws="${ws%/}"
+          [[ -n "$ws" && "$ws" == /* && "/$ws/" != *"/../"* && ! -L "$ws" && -d "$ws" && -O "$ws" ]] \
+            || { echo "::error::Refusing unsafe self-hosted workspace: ${GITHUB_WORKSPACE:-unset}" >&2; exit 1; }
+          ws_real="$(cd -P -- "$ws" && pwd -P)"
+          [[ "$ws_real" == */_work/*/* && "$ws_real" != */_work/_temp && "$ws_real" != */_work/_temp/* ]] \
+            || { echo "::error::Refusing self-hosted workspace outside runner _work: $ws_real" >&2; exit 1; }
+          if [[ -n "${RUNNER_WORKSPACE:-}" ]]; then
+            rw="${RUNNER_WORKSPACE%/}"
+            [[ -n "$rw" && "$rw" == /* && "/$rw/" != *"/../"* && ! -L "$rw" && -d "$rw" && -O "$rw" ]] \
+              || { echo "::error::Refusing unsafe RUNNER_WORKSPACE: $RUNNER_WORKSPACE" >&2; exit 1; }
+            rw_real="$(cd -P -- "$rw" && pwd -P)"
+            [[ "$ws_real" == "$rw_real"/* ]] \
+              || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
+          fi
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          [[ -z "$(ls -A "$ws_real")" ]] \
+            || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: true
           persist-credentials: false
-      - run: rustup show active-toolchain
+      - name: Isolate self-hosted work and temp directories
+        if: runner.environment != 'github-hosted'
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          umask 077
+          work_re='^/tmp/or\.[A-Za-z0-9]{8}$'
+          work_root="$(mktemp -d /tmp/or.XXXXXXXX)"
+          trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
+          chmod 700 "$work_root"
+          mkdir -m 700 "$work_root/target" "$work_root/tmp"
+          {
+            echo "CARGO_TARGET_DIR=$work_root/target"
+            echo "TMPDIR=$work_root/tmp"
+            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
+          } >> "$GITHUB_ENV"
+          trap - EXIT
+      - name: Reuse warm self-hosted release target
+        if: runner.environment != 'github-hosted'
+        env:
+          BINARY: ${{ matrix.binary }}
+          CLEAN_BUILD: ${{ needs.plan.outputs.clean }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cache_root="${HOME:?}/.cache/orbit-release-target"
+          target_dir="$cache_root/$BINARY"
+          mkdir -p "$cache_root"
+          chmod 700 "$cache_root"
+          if [[ "$CLEAN_BUILD" == "true" && -d "$target_dir" ]]; then
+            rm -rf -- "$target_dir"
+          fi
+          mkdir -p "$target_dir"
+          chmod 700 "$target_dir"
+          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+      - name: Verify pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup show active-toolchain
+          expected="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          actual="$(rustc --version)"
+          echo "$actual"
+          [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected}, got: ${actual}"; exit 1; }
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        if: needs.plan.outputs.clean != 'true'
+        if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
           shared-key: release-${{ matrix.binary }}
+          cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and verify the release asset
         id: build
@@ -1139,17 +1252,19 @@ jobs:
           set -euo pipefail
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           cargo build --locked --release -p "$BINARY" --bin "$BINARY"
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          rm -rf assets
           mkdir assets
           asset="$BINARY-$GITHUB_SHA-linux-x86_64"
           case "$BINARY" in
             orbit-gateway)
-              cp target/release/orbit-gateway assets/orbit-gateway
+              cp "$target_dir/release/orbit-gateway" assets/orbit-gateway
               ./assets/orbit-gateway --version | grep -Fx "orbit-gateway $GITHUB_SHA"
               mv assets/orbit-gateway "assets/$asset"
               ;;
             orbit-agent)
               asset="$asset.tar.gz"
-              tar -czf "assets/$asset" -C target/release orbit-agent
+              tar -czf "assets/$asset" -C "$target_dir/release" orbit-agent
               tar -tzf "assets/$asset" | grep -Fx orbit-agent
               ;;
           esac
@@ -1161,13 +1276,30 @@ jobs:
           path: assets/
           if-no-files-found: error
           retention-days: 7
+      - name: Clean up self-hosted work and temp directories
+        if: always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
+          if [[ -n "$work_root" ]]; then
+            work_re='^/tmp/or\.[A-Za-z0-9]{8}$'
+            [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+            if [[ -e "$work_root" ]]; then
+              [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+              rm -rf -- "$work_root"
+            fi
+          fi
+          if [[ -d assets && ! -L assets && -O assets ]]; then
+            rm -rf -- assets
+          fi
 
   release-agent-darwin:
     name: Build orbit-agent for macOS
-    needs: [plan, verdict]
+    needs: [plan]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && needs.plan.result == 'success' && needs.verdict.result == 'success'
+      && needs.plan.result == 'success'
       && needs.plan.outputs.agent_changed == 'true'
       && needs.plan.outputs.publish == 'true'
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
@@ -1297,6 +1429,20 @@ jobs:
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"
           } >> "$GITHUB_ENV"
           trap - EXIT
+      - name: Reuse warm self-hosted release target
+        if: runner.environment != 'github-hosted'
+        env:
+          CLEAN_BUILD: ${{ needs.plan.outputs.clean }}
+        run: |
+          set -euo pipefail
+          umask 077
+          target_dir="${HOME:?}/.cache/orbit-ci-release-agent"
+          if [[ "$CLEAN_BUILD" == "true" && -d "$target_dir" ]]; then
+            rm -rf -- "$target_dir"
+          fi
+          mkdir -p "$target_dir"
+          chmod 700 "$target_dir"
+          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
       - name: Verify pinned Rust toolchain
         env:
           RUNNER_ENV: ${{ runner.environment }}
@@ -1351,6 +1497,7 @@ jobs:
           # macOS 27 targets only: no cache from an older macOS or its SDK.
           prefix-key: v0-rust-macos27
           shared-key: release-orbit-agent-darwin
+          cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and verify the release asset
         id: build

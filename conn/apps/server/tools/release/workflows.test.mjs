@@ -261,6 +261,18 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       `workflow_call must reject release expression for ${reviewed.job}`,
     );
   }
+  NodeAssert.equal(R.REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON.length, 1);
+  for (const reviewed of R.REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON) {
+    NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false, `${reviewed.workflow} ${reviewed.job}`);
+    NodeAssert.match(reviewed.runsOn, /github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
+    NodeAssert.match(reviewed.runsOn, /vars\.ORBIT_LINUX_RELEASE_CI_ENABLED == 'true'/);
+    NodeAssert.match(reviewed.runsOn, /'orbit-linux-release' \|\| 'ubuntu-24\.04'/);
+    NodeAssert.equal(
+      R.pullRequestRunnerProblems(reviewed.workflow, callable(`  ${reviewed.job}:\n    runs-on: ${reviewed.runsOn}\n`)).length,
+      1,
+      `workflow_call must reject main Linux release expression for ${reviewed.job}`,
+    );
+  }
 });
 
 test("workflows: only the owner can rerun a verified app PR on a self-hosted runner", () => {
@@ -316,6 +328,7 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  */
 const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/core-yaml-nightly.yml upgrade",
+  ".github/workflows/ci.yml release-binaries",
   ".github/workflows/ci.yml release-agent-darwin",
   ".github/workflows/ci.yml rust",
   ".github/workflows/ci.yml rust-clippy",
@@ -352,7 +365,7 @@ test("workflows: no self-hosted job outside the reviewed list; attest/draft/inta
     NodeAssert.ok(!/conn-mac-release/.test(text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), `${path} names the signing Mac's runner`);
   }
   for (const job of found) NodeAssert.ok(SELF_HOSTED_ALLOWED.has(job), `self-hosted job not in the reviewed list: ${job}`);
-  for (const reviewed of [...R.REVIEWED_PR_SELF_HOSTED_RUNS_ON, ...R.REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON]) {
+  for (const reviewed of [...R.REVIEWED_PR_SELF_HOSTED_RUNS_ON, ...R.REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON, ...R.REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON]) {
     if (workflowFiles().some((f) => rel(f) === reviewed.workflow)) {
       NodeAssert.ok(
         found.includes(`${reviewed.workflow} ${reviewed.job}`),

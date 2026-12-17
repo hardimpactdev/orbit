@@ -1205,12 +1205,28 @@ const RELEASE_SELF_HOSTED_TRUST_CONDITION =
   "(github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && " +
   "github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173))";
 
+const MAIN_LINUX_RELEASE_TRUST_CONDITION =
+  "github.repository == 'hardimpactdev/orbit' && " +
+  "github.event_name == 'push' && " +
+  "github.ref == 'refs/heads/main' && " +
+  "((github.actor != '' && !endsWith(github.actor, '[bot]') && " +
+  "github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && " +
+  "github.event.sender.type == 'User') || " +
+  "(github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && " +
+  "(github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') && " +
+  "github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && " +
+  "github.event.sender.id == 118344674))";
+
 function selfHostedMacRunsOn(flagVar, runnerLabel) {
   return `\${{ vars.${flagVar} == 'true' && ${SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'xcode-27' }}`;
 }
 
 function selfHostedLinuxRunsOn(flagVar, runnerLabel, leaseCondition) {
   return `\${{ vars.${flagVar} == 'true' && ${leaseCondition} && ${SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'ubuntu-24.04' }}`;
+}
+
+function selfHostedMainLinuxReleaseRunsOn(flagVar, runnerLabel) {
+  return `\${{ vars.${flagVar} == 'true' && ${MAIN_LINUX_RELEASE_TRUST_CONDITION} && '${runnerLabel}' || 'ubuntu-24.04' }}`;
 }
 
 function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
@@ -1338,6 +1354,15 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
  * via `workflow_dispatch` or a `conn-server-v*` tag push; falling back to GitHub-hosted `xcode-27`
  * otherwise. Never allowed on `pull_request`, `pull_request_target`, or `workflow_call` workflows.
  */
+export const REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON = Object.freeze([
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
+    job: "release-binaries",
+    allowWorkflowCall: false,
+    runsOn: selfHostedMainLinuxReleaseRunsOn("ORBIT_LINUX_RELEASE_CI_ENABLED", "orbit-linux-release"),
+  }),
+]);
+
 export const REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON = Object.freeze([
   Object.freeze({
     workflow: ".github/workflows/conn-server-release.yml",
@@ -1359,7 +1384,7 @@ const NOT_ON_PULL_REQUESTS = /^github\.event_name != 'pull_request'(\s*&&|$)/;
 
 function reviewedPullRequestSelfHostedRunsOn(name, job, runsOn, onText) {
   if (/\bpull_request_target\b/.test(onText)) return false;
-  const match = REVIEWED_PR_SELF_HOSTED_RUNS_ON.find(
+  const match = [...REVIEWED_PR_SELF_HOSTED_RUNS_ON, ...REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON].find(
     (entry) => entry.workflow === name && entry.job === job && entry.runsOn === runsOn,
   );
   if (!match) return false;

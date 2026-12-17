@@ -56,13 +56,13 @@ pub const UNSUPPORTED_OPERATION_IDS: &[(&str, &str)] = &[
     ("conn-managed-token-create", "no caller"),
     (
         "conn-pairing-create",
-        "GAP: conn-server orbit_link.rs posts /conn/environments/{id}/pairings",
+        "RETIRED: conn-server no longer calls it; environment link-orbit was removed in 2B-7",
     ),
     ("conn-pairing-list", "no caller"),
     ("conn-pairing-revoke", "no caller"),
     (
         "conn-pairing-show",
-        "GAP: conn-server orbit_link.rs gets /conn/environments/{id}/pairings/{pairing} after a 202",
+        "RETIRED: conn-server no longer calls it; environment link-orbit was removed in 2B-7",
     ),
     (
         "conn-profile-settings-update",

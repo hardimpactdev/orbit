@@ -21,6 +21,8 @@ use crate::{ToolError, write_file};
 
 /// The agent's LaunchDaemon label when `ORBIT_AGENT_UNIT` is not set.
 pub const DEFAULT_UNIT: &str = "dev.hardimpact.orbit-agent";
+/// Orbit.app's bundle identifier used for macOS Login Items & Extensions attribution.
+const ASSOCIATED_BUNDLE_ID: &str = "dev.hardimpact.orbit";
 /// The agent's own folder on macOS.
 pub const RUNTIME: &str = "/opt/orbit-agent";
 /// Where the swap logs when the folder exists; otherwise it logs in the agent's state folder.
@@ -143,6 +145,10 @@ fn swap_plist(node: &Node, plan: &Plan, log: &Path) -> String {
 <dict>
     <key>Label</key>
     <string>{label}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>{ASSOCIATED_BUNDLE_ID}</string>
+    </array>
     <key>ProgramArguments</key>
     <array>
 {arguments}    </array>
@@ -465,6 +471,12 @@ mod tests {
         let log = Path::new("/Library/Logs/Orbit/agent-install-swap.log");
         let plist = swap_plist(&node, &plan, log);
         assert!(plist.contains("<string>dev.hardimpact.orbit-agent-install</string>"));
+        assert!(
+            plist.contains(
+                "<key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>dev.hardimpact.orbit</string>\n    </array>"
+            ),
+            "{plist}"
+        );
         let program = format!(
             "        <string>/opt/orbit-agent/v1/bin/orbit-agent</string>\n        <string>{SWAP_ARG}</string>\n        <string>{}</string>\n",
             plan_path(&state, plan.id).display()

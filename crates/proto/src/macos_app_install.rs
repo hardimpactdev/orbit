@@ -155,6 +155,31 @@ impl ApprovedMacApp {
         }
     }
 
+    /// Exact `CFBundleIconFile` base name expected in `Contents/Info.plist` (without `.icns`).
+    #[must_use]
+    pub const fn icon_name(self) -> &'static str {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui.icon_name(),
+        }
+    }
+
+    /// Bundle-relative path of the macOS icon file (`Contents/Resources/<icon_name>.icns`).
+    #[must_use]
+    pub const fn icon_relative_path(self) -> &'static str {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui.icon_relative_path(),
+        }
+    }
+
+    /// Returns whether `value` from `Contents/Info.plist`'s `CFBundleIconFile` key matches this
+    /// app's expected icon (accepting either `<name>` or `<name>.icns`).
+    #[must_use]
+    pub fn matches_icon_plist_value(self, value: &str) -> bool {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui.matches_icon_plist_value(value),
+        }
+    }
+
     /// Exact `Contents/Info.plist` key carrying the immutable 40-character lowercase Git commit SHA.
     #[must_use]
     pub const fn source_commit_plist_key(self) -> &'static str {

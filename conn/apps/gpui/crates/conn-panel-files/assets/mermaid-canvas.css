@@ -92,3 +92,5 @@ body {
 .conn-pin-owner { margin-top: 2px; font-weight: 400; opacity: 0.7; }
 .conn-pin.flip .conn-pin-note { left: auto; right: 26px; }
 .conn-pin:hover .conn-pin-note { display: block; }
+/* A chat preview only shows the chart: the chat handles the pointer over it. */
+.flow-inline.passive, .flow-inline.passive * { cursor: pointer; }

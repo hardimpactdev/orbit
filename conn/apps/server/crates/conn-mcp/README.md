@@ -90,7 +90,7 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
 ## Tools
 
 The T3 server registers 87 tools. Context filters: `tool_search` is listed
-only to clients that send `t3-tool-exposure: deferred`; `conn_environment_links`/`conn_environment_unlink` are
+only to clients that send `t3-tool-exposure: deferred`; `conn_environment_links` is
 hidden while linked environments are off; `watch_pull_request`/`unwatch_pull_request` are hidden
 from delegated children. Only main threads can discover or call Desktop tools. They can
 still discover browser tools when Agent browser access is off. The server checks the
@@ -248,7 +248,7 @@ Codex). `preview_*` in **O** names all 13 preview tools.
 | `save_test_login` | served | actsAsCaller | server: credentials (test logins) | |
 | `request_secret` | served | actsAsCaller | server: secret requests | O |
 | `conn_environment_links` | served (peer links) | reads |  | O |
-| `conn_environment_unlink` | served (peer links) | writesEnvironment |  |  |
+| `conn_environment_unlink` | not served (retired: Orbit grants the access; nothing here forgets a link) | writesEnvironment |  |  |
 | `conn_theme_read` | not served | reads | server: themes | |
 | `conn_theme_set` | not served | writesEnvironment | server: themes | |
 | `conn_project_clone` | served (without `projectClone.*` tracking) | writesEnvironment | server: project clone tracking (`ProjectCloneTracker`, source control repositories) | |
@@ -276,8 +276,10 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
   below full access it may change only threads with that origin, and may not change the
   environment's links, settings or scheduled tasks. Work a link started never uses this
   environment's links.
-- `conn_environment_links` and `conn_environment_unlink` are hidden while links are off
-  (`src/links-hidden.txt`). Orbit handles node grants and sessions; agents cannot create connection cards.
+- `conn_environment_links` is hidden while links are off (`src/links-hidden.txt`). Orbit
+  handles node grants and sessions; agents cannot create or forget links, so
+  `conn_environment_unlink` is not served (it stays in `fixtures/t3-tool-names.txt` and
+  `tools/upkeep/mcp-tools.json`, which follow T3).
   `conn_environment_preferences_update` patches the settings; `conn_environment_read` reports them
   over T3's defaults (`src/preference-defaults.json`).
 - Remote delegation (`src/remote_tasks.rs`, T3's `RemoteDelegation.ts`): `delegate_task` with

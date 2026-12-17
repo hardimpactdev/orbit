@@ -16,7 +16,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { gitEnv, sealedEnv } from "../../../tools/sealed-env.mjs";
 
-import { pair, rpcWorkload } from "../../../tools/bench/workload.mjs";
+import { rpcWorkload } from "../../../tools/bench/workload.mjs";
 
 const here = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const { McpSession } = await import(
@@ -142,9 +142,8 @@ try {
   sample("just started", server.pid);
 
   cli("project", "add", workspace, "--title", "Workspace");
-  const token = recorded
-    ? await pair(origin, output)
-    : cli("auth", "session", "issue", "--label", "Memory", "--token-only");
+  // The server prints no pairing URL; both loads use a CLI session.
+  const token = cli("auth", "session", "issue", "--label", "Memory", "--token-only");
   const bearer = { authorization: `Bearer ${token}` };
   const ticket = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, {
     method: "POST",

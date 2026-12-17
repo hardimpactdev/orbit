@@ -1,16 +1,16 @@
 //! Links from this environment to others (peers), and the calls agents make through them.
-//! Reference: `apps/server/src/peer/PeerLinks.ts`, `PeerMcpClient.ts` and
-//! `PeerLinkRequests.ts`.
+//! Reference: `apps/server/src/peer/PeerLinks.ts` and `PeerMcpClient.ts`.
 //!
-//! Linking signs this environment in to the peer's `/mcp` as an outside agent with a pairing
-//! code from the peer: MCP OAuth (register, a `pairing-code` decision, the code exchange),
-//! without a browser. The peer's token goes to the T3 secret store (`peer-link-<hex>`); the
-//! rest of each link to `peer-links.json` (0600), at most [`MAX_LINKS`]. A forwarded tool call
-//! opens one MCP session per peer and address and reuses it (at most [`MAX_SESSIONS`]).
+//! This server creates no peer link. It signs in to no peer, answers no link card and
+//! forgets no link. Orbit grants the access (below). A stored record in `peer-links.json`
+//! (0600, at most [`MAX_LINKS`]), from an older version or a T3 import, is only listed.
+//! Nothing here rewrites or removes the file or the secret-store entry it names. A forwarded
+//! tool call opens one MCP session per peer and address and reuses it (at most
+//! [`MAX_SESSIONS`]).
 //!
 //! Requests go out through `crate::services::http_client` (`laravel::http::client::Client`),
 //! sharing a connection pool across peer MCP calls while never following redirects
-//! (`Policy::none()`) so only the origin checked here may receive a pairing code or a token.
+//! (`Policy::none()`) so only the origin checked here may receive a token.
 //!
 //! Orbit authorizes every outbound call ([`OrbitAccess`]). Each call, a delegate, a forwarded
 //! tool and a remote task's follower alike, asks the Gateway for this Node's held session on
@@ -24,7 +24,7 @@
 //! preflight or upkeep. Without Orbit, or when Orbit refuses, nothing goes to the target.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -36,9 +36,9 @@ use std::{
 use conn_engine::{BoxFuture, Engine};
 use conn_mcp::{LinkInfo, PeerCall, PeerFailure, Peers};
 use conn_source_control::Secret;
-use conn_support::{base64, ids::encode_component as enc, time::iso_from_ms};
+use conn_support::{ids::encode_component as enc, time::iso_from_ms};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
 use conn_gateway_api::held_session::{self, HoldError};
@@ -49,15 +49,12 @@ use crate::{
     services::http_client::{self, HttpError, HttpRequest, HttpResponse, Method},
 };
 
-/// Where a link's sign-in redirects. Nothing listens there: the code comes back in the answer.
-const LINK_REDIRECT_URI: &str = "http://127.0.0.1/t3code-peer-link";
 /// The only MCP protocol version a T3 Code `/mcp` registers.
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const SENDER_TITLE_MAX_CHARS: usize = 200;
-/// Links kept at once. Each is a row and a token; a user links a handful of machines.
+/// Stored link records read at once, and environments Orbit lists at once.
 pub const MAX_LINKS: usize = 256;
-/// Descriptor probes in flight at once, across every link and call. Every address supplied is
-/// probed (`PeerLinks.link`); this bounds how many at once.
+/// Descriptor probes in flight at once, across every listing and call.
 const MAX_PROBES: usize = 16;
 /// MCP sessions kept open to peers, one per peer and address.
 const MAX_SESSIONS: usize = 64;
@@ -66,8 +63,6 @@ const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// A forwarded tool call may wait as long as an agent's own call (`TOOL_TIMEOUT_SECS`).
 const CALL_TIMEOUT: Duration = Duration::from_secs(conn_mcp::TOOL_TIMEOUT_SECS);
 const FILE: &str = "peer-links.json";
-/// One link card answered at a time; other cards go on while a slow peer holds one.
-const MAX_ANSWERING: usize = 256;
 /// How long a listing waits on the Orbit Gateway before it lists stored links alone.
 const ORBIT_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a server not yet registered with Orbit checks again.
@@ -77,7 +72,7 @@ const LINKED_ENVIRONMENTS_OFF_THERE: &str =
     "The linked environment has Linked environments turned off. Turn it on in its Settings → Labs.";
 const STOPPED_ANSWERING: &str = "The linked environment stopped answering.";
 
-/// `PeerLinkError`: why linking or calling a peer failed, in words a user can act on.
+/// `PeerLinkError`: why listing links or calling a peer failed, in words a user can act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerLinkError {
     pub reason: &'static str,
@@ -144,21 +139,6 @@ struct LinksFile {
     links: Vec<Row>,
 }
 
-/// `PeerLinkCreateInput`, after the method table's decode.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LinkInput {
-    pub url: String,
-    #[serde(default)]
-    pub alternate_urls: Option<Vec<String>>,
-    pub pairing_code: String,
-    pub access: String,
-    #[serde(default)]
-    pub expected_environment_id: Option<String>,
-    #[serde(default)]
-    pub expected_label: Option<String>,
-}
-
 /// A way in that Orbit authorized for one call: where the peer answers and the token to
 /// send there.
 #[derive(Clone)]
@@ -195,15 +175,15 @@ impl Held {
 
 pub struct PeerLinks {
     environment: Arc<Environment>,
-    engine: Arc<dyn Engine>,
     file: PathBuf,
+    /// Where tests seed the secret a stored record names. The server never reads it.
+    #[cfg(test)]
     secrets_dir: PathBuf,
     /// Serializes changes to the file; reads take it too, so a read never sees half a write.
     disk: tokio::sync::Mutex<()>,
     /// MCP sessions open to peers, by environment and address, each with the bearer that
     /// opened it: a session is used only with that bearer.
     sessions: Mutex<HashMap<String, (Secret, String)>>,
-    answering: Mutex<HashSet<String>>,
     probes: Arc<tokio::sync::Semaphore>,
     /// The Orbit Gateway, on a server Orbit may serve; `None` stands alone.
     orbit: Option<OrbitAccess>,
@@ -238,7 +218,7 @@ struct FetchSlot<'a> {
 impl Drop for FetchSlot<'_> {
     fn drop(&mut self) {
         let mut fetching = crate::lock(&self.links.fetching);
-        // Only its own slot: a `link` or `unlink` may have cleared it for a newer read.
+        // Only its own slot: a newer read may have taken it.
         if fetching
             .get(self.environment_id)
             .is_some_and(|read| read.same_channel(&self.read))
@@ -346,12 +326,6 @@ fn link_limits_hold(descriptor: &Value) -> bool {
         && descriptor["capabilities"]["linkFence"] == true
 }
 
-fn random_b64(len: usize) -> String {
-    let mut bytes = vec![0u8; len];
-    getrandom::fill(&mut bytes).expect("the OS random source is available");
-    base64::url_encode(&bytes)
-}
-
 /// Sends a peer HTTP request with proxies disabled (`no_proxy()`) so plain HTTP pairing codes
 /// and bearer tokens on loopback/Tailscale/WireGuard can never leak to `HTTP_PROXY`/`ALL_PROXY`.
 async fn send_peer(request: HttpRequest) -> Result<HttpResponse, HttpError> {
@@ -375,25 +349,25 @@ fn response_json(response: &HttpResponse) -> String {
 }
 
 impl PeerLinks {
-    /// Links alone, without Orbit.
+    /// Stored records alone, without Orbit. The engine is no longer used here; callers still
+    /// pass it.
     pub fn new(environment: Arc<Environment>, engine: Arc<dyn Engine>) -> Arc<Self> {
         Self::with_orbit(environment, engine, None)
     }
 
-    /// Links, and the environments `orbit` lists for this Node.
+    /// Stored records, and the environments `orbit` lists for this Node.
     pub fn with_orbit(
         environment: Arc<Environment>,
-        engine: Arc<dyn Engine>,
+        _engine: Arc<dyn Engine>,
         orbit: Option<OrbitAccess>,
     ) -> Arc<Self> {
         Arc::new(Self {
             file: environment.state_dir.join(FILE),
+            #[cfg(test)]
             secrets_dir: environment.state_dir.join("secrets"),
             environment,
-            engine,
             disk: tokio::sync::Mutex::new(()),
             sessions: Mutex::new(HashMap::new()),
-            answering: Mutex::new(HashSet::new()),
             probes: Arc::new(tokio::sync::Semaphore::new(MAX_PROBES)),
             orbit_on: AtomicBool::new(orbit.as_ref().is_some_and(|o| o.configured)),
             orbit,
@@ -431,10 +405,6 @@ impl PeerLinks {
         self.environment.environment_id()
     }
 
-    fn own_label(&self) -> String {
-        self.environment.label()
-    }
-
     /// Whether the Linked environments beta (Settings → Labs) is on here. Settings decide when
     /// they name it; otherwise it is on where Orbit serves this server.
     pub fn enabled(&self) -> bool {
@@ -451,19 +421,21 @@ impl PeerLinks {
 
     async fn blocking<T: Send + 'static>(
         &self,
-        work: impl FnOnce(PathBuf, PathBuf) -> Result<T, PeerLinkError> + Send + 'static,
+        work: impl FnOnce(PathBuf) -> Result<T, PeerLinkError> + Send + 'static,
     ) -> Result<T, PeerLinkError> {
-        let (file, secrets) = (self.file.clone(), self.secrets_dir.clone());
-        tokio::task::spawn_blocking(move || work(file, secrets))
+        let file = self.file.clone();
+        tokio::task::spawn_blocking(move || work(file))
             .await
             .map_err(storage)?
     }
 
+    /// The stored records, read only. Nothing here changes the file.
     async fn read_rows(&self) -> Result<Vec<Row>, PeerLinkError> {
         let _disk = self.disk.lock().await;
-        self.blocking(|file, _| read_file(&file)).await
+        self.blocking(|file| read_file(&file)).await
     }
 
+    #[cfg(test)]
     async fn read_row(&self, environment_id: &str) -> Result<Option<Row>, PeerLinkError> {
         Ok(self
             .read_rows()
@@ -472,15 +444,17 @@ impl PeerLinks {
             .find(|r| r.environment_id == environment_id))
     }
 
-    /// Changes the rows under the file lock and saves them.
+    /// Seeds stored records for tests: changes the rows under the file lock and saves them.
+    /// The server itself only reads the file; the T3 import writes it once, at import.
+    #[cfg(test)]
     async fn change<T: Send + 'static>(
         &self,
         change: impl FnOnce(&mut Vec<Row>) -> T + Send + 'static,
     ) -> Result<T, PeerLinkError> {
         let _disk = self.disk.lock().await;
-        self.blocking(move |file, _| {
-            // Another process (`environment link-orbit`) may change the file too: one lock
-            // file holds every read-modify-write across processes. Released when dropped.
+        self.blocking(move |file| {
+            // One lock file holds every read-modify-write across processes. Released when
+            // dropped.
             let lock = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -585,396 +559,9 @@ impl PeerLinks {
         found
     }
 
-    /// `answeringAt`: every address checked for credentials, then the first one probed.
-    async fn answering_at(
-        &self,
-        urls: &[String],
-    ) -> Result<(String, Value, Vec<String>), PeerLinkError> {
-        let mut origins: Vec<String> = Vec::new();
-        for url in urls {
-            let origin = peer_origin(url)?;
-            if !origins.contains(&origin) {
-                origins.push(origin);
-            }
-        }
-        let primary = origins.first().cloned().unwrap_or_default();
-        let peer = self.probe(&primary).await?;
-        Ok((primary, peer, origins))
-    }
-
-    /// `answeringAs`: the addresses that answer as the machine the user picked.
-    async fn answering_as(
-        self: &Arc<Self>,
-        urls: &[String],
-        environment_id: &str,
-        name: &str,
-    ) -> Result<(String, Value, Vec<String>), PeerLinkError> {
-        let mut set = JoinSet::new();
-        for (index, url) in urls.iter().enumerate() {
-            let (this, url, id, name) = (
-                self.clone(),
-                url.clone(),
-                environment_id.to_owned(),
-                name.to_owned(),
-            );
-            set.spawn(async move {
-                let checked = async {
-                    let origin = peer_origin(&url)?;
-                    let host = url::Url::parse(&origin)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_owned))
-                        .unwrap_or_default();
-                    // Loopback is this machine, where anything may answer as the one picked.
-                    if is_loopback_host(&host) {
-                        return Err(PeerLinkError::new(
-                            "unreachable",
-                            format!("{origin} is this machine, not {name}."),
-                        ));
-                    }
-                    let descriptor = this.probe(&origin).await?;
-                    if descriptor["environmentId"] != id.as_str() {
-                        return Err(PeerLinkError::new(
-                            "unreachable",
-                            format!(
-                                "{origin} now answers as {} ({}), not {name}.",
-                                descriptor["label"].as_str().unwrap_or_default(),
-                                descriptor["environmentId"].as_str().unwrap_or_default()
-                            ),
-                        ));
-                    }
-                    Ok((origin, descriptor))
-                };
-                (index, checked.await)
-            });
-        }
-        let mut results: Vec<Checked> = Vec::new();
-        while let Some(done) = set.join_next().await {
-            if let Ok(result) = done {
-                results.push(result);
-            }
-        }
-        results.sort_by_key(|(index, _)| *index);
-        let matching: Vec<&(String, Value)> = results
-            .iter()
-            .filter_map(|(_, r)| r.as_ref().ok())
-            .collect();
-        let Some((primary, peer)) = matching.first().map(|(o, d)| (o.clone(), d.clone())) else {
-            let reasons: Vec<String> = results
-                .iter()
-                .filter_map(|(_, r)| r.as_ref().err().map(|e| e.message.clone()))
-                .collect();
-            return Err(PeerLinkError::new(
-                "unreachable",
-                format!(
-                    "This environment could not reach {name}: {}",
-                    reasons.join(" ")
-                ),
-            ));
-        };
-        let mut origins: Vec<String> = Vec::new();
-        for (origin, _) in matching {
-            if !origins.contains(origin) {
-                origins.push(origin.clone());
-            }
-        }
-        Ok((primary, peer, origins))
-    }
-
-    /// `signIn`: register, decide with the pairing code, exchange the code for a token.
-    async fn sign_in(
-        &self,
-        origin: &str,
-        input: &LinkInput,
-        client_name: &str,
-    ) -> Result<(String, u64), PeerLinkError> {
-        let incompatible = || {
-            PeerLinkError::new(
-                "incompatible",
-                format!(
-                    "{origin} answered in a shape this version does not understand. Update both environments."
-                ),
-            )
-        };
-        let stopped = || {
-            PeerLinkError::new(
-                "unreachable",
-                format!("{origin} stopped answering while linking."),
-            )
-        };
-        let post_json = |path: &str, body: Value| {
-            HttpRequest::new(Method::POST, format!("{origin}{path}"))
-                .header("content-type", "application/json")
-                .body(body.to_string().into_bytes())
-                .timeout(Duration::from_secs(30))
-        };
-        let registered = send_peer(post_json(
-            "/oauth/mcp/register",
-            json!({
-                "client_name": client_name,
-                "redirect_uris": [LINK_REDIRECT_URI],
-                "software_id": crate::oauth::MCP_PEER_LINK_SOFTWARE_ID,
-            }),
-        ))
-        .await
-        .map_err(|_| stopped())?;
-        let body: Value = serde_json::from_slice(&registered.body).map_err(|_| incompatible())?;
-        if registered.status == 400
-            && let (Some(_), Some(description)) =
-                (body["error"].as_str(), body["error_description"].as_str())
-        {
-            let reason = if description == crate::oauth::PEER_LINKS_OFF_DESCRIPTION {
-                "peer_disabled"
-            } else {
-                "pairing_rejected"
-            };
-            return Err(PeerLinkError::new(
-                reason,
-                format!("The peer refused to register this environment: {description}"),
-            ));
-        }
-        let Some(client_id) = body["client_id"]
-            .as_str()
-            .filter(|_| registered.status == 201)
-        else {
-            return Err(incompatible());
-        };
-        let verifier = random_b64(32);
-        let challenge = base64::url_encode(&conn_support::hmac::sha256(verifier.as_bytes()));
-        let state = random_b64(16);
-        let resource = format!("{origin}/mcp");
-        let decided = send_peer(post_json(
-            "/oauth/mcp/decision",
-            json!({
-                "authorization": {
-                    "response_type": "code",
-                    "client_id": client_id,
-                    "redirect_uri": LINK_REDIRECT_URI,
-                    "code_challenge": challenge,
-                    "code_challenge_method": "S256",
-                    "state": state,
-                    "resource": resource,
-                },
-                "decision": {"_tag": "pairing-code", "access": input.access, "code": input.pairing_code},
-            }),
-        ))
-        .await
-        .map_err(|_| stopped())?;
-        let body: Value = serde_json::from_slice(&decided.body).map_err(|_| incompatible())?;
-        if decided.status == 400 && body["_tag"] == "AuthMcpApprovalError" {
-            return Err(PeerLinkError::new(
-                "pairing_rejected",
-                body["message"].as_str().unwrap_or_default(),
-            ));
-        }
-        let Some(redirect) = body["redirectTo"]
-            .as_str()
-            .filter(|_| decided.status == 200)
-        else {
-            return Err(incompatible());
-        };
-        let Ok(redirect) = url::Url::parse(redirect) else {
-            return Err(PeerLinkError::new(
-                "incompatible",
-                format!(
-                    "{origin} answered the sign-in with an address this version cannot read. Update both environments."
-                ),
-            ));
-        };
-        let param = |name: &str| {
-            redirect
-                .query_pairs()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.into_owned())
-        };
-        let (Some(code), true) = (param("code"), param("state").as_deref() == Some(&state)) else {
-            return Err(PeerLinkError::new(
-                "pairing_rejected",
-                param("error_description").unwrap_or_else(|| {
-                    "The peer did not approve the link. Check the pairing code and try again."
-                        .to_owned()
-                }),
-            ));
-        };
-        let form = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "authorization_code")
-            .append_pair("code", &code)
-            .append_pair("redirect_uri", LINK_REDIRECT_URI)
-            .append_pair("client_id", client_id)
-            .append_pair("code_verifier", &verifier)
-            .append_pair("resource", &resource)
-            .finish();
-        let token = send_peer(
-            HttpRequest::new(Method::POST, format!("{origin}/oauth/mcp/token"))
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(form.into_bytes())
-                .timeout(Duration::from_secs(30)),
-        )
-        .await
-        .map_err(|_| stopped())?;
-        let body: Value = serde_json::from_slice(&token.body).map_err(|_| incompatible())?;
-        if token.status == 400
-            && let Some(description) = body["error_description"].as_str()
-        {
-            return Err(PeerLinkError::new(
-                "pairing_rejected",
-                format!("The peer refused the sign-in: {description}"),
-            ));
-        }
-        match (
-            body["access_token"].as_str(),
-            body["expires_in"].as_f64(),
-            token.status,
-        ) {
-            (Some(access_token), Some(expires_in), 200) if expires_in >= 0.0 => {
-                Ok((access_token.to_owned(), expires_in as u64))
-            }
-            _ => Err(incompatible()),
-        }
-    }
-
-    /// `PeerLinks.link`.
-    pub async fn link(self: &Arc<Self>, input: LinkInput) -> Result<Value, PeerLinkError> {
-        if !self.enabled() {
-            return Err(PeerLinkError::new("disabled", conn_mcp::LINKS_OFF_HERE));
-        }
-        if !crate::auth::is_mcp_access(&input.access) {
-            return Err(PeerLinkError::new(
-                "pairing_rejected",
-                "Unknown access level.",
-            ));
-        }
-        let urls = link_addresses(&input);
-        let (primary, peer, origins) = match &input.expected_environment_id {
-            None => self.answering_at(&urls).await?,
-            Some(expected) => {
-                let name = input
-                    .expected_label
-                    .clone()
-                    .unwrap_or_else(|| expected.clone());
-                self.answering_as(&urls, expected, &name).await?
-            }
-        };
-        let peer_id = peer["environmentId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let peer_label = peer["label"].as_str().unwrap_or_default().to_owned();
-        // An address alone renews a link only where the link already reaches it.
-        if input.expected_environment_id.is_none()
-            && let Some(existing) = self.read_row(&peer_id).await?
-            && !existing.expired(now_ms())
-            && !existing.urls.contains(&primary)
-        {
-            return Err(PeerLinkError::new(
-                "pairing_rejected",
-                format!(
-                    "{primary} answers as {}, which is already linked at another address. If {} moved, forget that link first.",
-                    existing.label, existing.label
-                ),
-            ));
-        }
-        if peer_id == self.own_id() {
-            return Err(PeerLinkError::new(
-                "self",
-                "That address is this environment.",
-            ));
-        }
-        if !link_limits_hold(&peer) {
-            return Err(PeerLinkError::new(
-                "incompatible",
-                format!(
-                    "{peer_label} runs a Conn version that cannot keep a linked agent's limits. Update it, then link again."
-                ),
-            ));
-        }
-        let (token, expires_in) = self
-            .sign_in(&primary, &input, &format!("Conn · {}", self.own_label()))
-            .await?;
-        let now = now_ms();
-        let row = Row {
-            environment_id: peer_id.clone(),
-            secret_name: format!("peer-link-{}", conn_support::hex::random_hex(16)),
-            label: peer_label,
-            urls: origins,
-            access: input.access.clone(),
-            linked_at_ms: now,
-            expires_at_ms: now.saturating_add(expires_in.saturating_mul(1000)),
-            last_reached_at_ms: Some(now),
-            last_error: None,
-        };
-        let link = row.to_link();
-        // The token goes under a name of its own before the row points at it.
-        let (secret, value) = (row.secret_name.clone(), token);
-        self.blocking(move |_, dir| {
-            conn_support::secret_store::write(&dir, &secret, value.as_bytes()).map_err(storage)
-        })
-        .await?;
-        let new_secret = row.secret_name.clone();
-        let saved = self
-            .change(move |rows| {
-                let previous = rows
-                    .iter()
-                    .position(|r| r.environment_id == row.environment_id)
-                    .map(|i| rows.remove(i));
-                // Full: nothing changes, and the caller removes the new token.
-                if previous.is_none() && rows.len() >= MAX_LINKS {
-                    return None;
-                }
-                rows.push(row);
-                Some(previous)
-            })
-            .await;
-        let previous = match saved {
-            Ok(Some(previous)) => previous,
-            Ok(None) | Err(_) => {
-                let secret = new_secret.clone();
-                let _ = self
-                    .blocking(move |_, dir| {
-                        conn_support::secret_store::remove(&dir, &secret).map_err(storage)
-                    })
-                    .await;
-                return Err(match saved {
-                    Err(error) => error,
-                    _ => PeerLinkError::new(
-                        "storage",
-                        format!(
-                            "This environment keeps at most {MAX_LINKS} links. Forget one first."
-                        ),
-                    ),
-                });
-            }
-        };
-        if let Some(previous) = previous.filter(|p| p.secret_name != new_secret) {
-            let _ = self
-                .blocking(move |_, dir| {
-                    conn_support::secret_store::remove(&dir, &previous.secret_name).map_err(storage)
-                })
-                .await;
-        }
-        // A record only: calls still go through Orbit. Sessions opened before are dropped.
-        self.forget_orbit(&peer_id);
-        Ok(link)
-    }
-
-    /// A peer's label follows its machine name.
-    async fn with_label(&self, row: &mut Row, label: &str) {
-        if row.label == label {
-            return;
-        }
-        row.label = label.to_owned();
-        let (id, label) = (row.environment_id.clone(), label.to_owned());
-        let _ = self
-            .change(move |rows| {
-                if let Some(r) = rows.iter_mut().find(|r| r.environment_id == id) {
-                    r.label = label;
-                }
-            })
-            .await;
-    }
-
     /// `PeerLinks.list`: every stored link with whether it answers now. The `peerLinks.list`
-    /// method shows these: a user manages stored links there. A record only: the probe sends
-    /// no credential, and calls never use a stored link.
+    /// method shows these. A record only: the probe sends no credential, calls never use a
+    /// stored link, and the listing never changes the file.
     pub async fn list_links(self: &Arc<Self>) -> Result<Vec<Value>, PeerLinkError> {
         let rows = self.read_rows().await?;
         self.list_entries(rows.into_iter().map(Listed::Link).collect())
@@ -1060,8 +647,8 @@ impl PeerLinks {
                 .await
             {
                 Some((_, peer)) => {
-                    let label = peer["label"].as_str().unwrap_or_default().to_owned();
-                    self.with_label(&mut row, &label).await;
+                    // The peer's own name is shown; the stored record keeps the old one.
+                    row.label = peer["label"].as_str().unwrap_or_default().to_owned();
                     "reachable"
                 }
                 None => "unreachable",
@@ -1115,36 +702,9 @@ impl PeerLinks {
         })
     }
 
-    /// `PeerLinks.unlink`: forgets the link here. The peer lists its session until revoked there.
-    pub async fn unlink(&self, environment_id: &str) -> Result<bool, PeerLinkError> {
-        let id = environment_id.to_owned();
-        let removed = self
-            .change(move |rows| {
-                let before = rows.len();
-                let mut gone = Vec::new();
-                rows.retain(|r| {
-                    let keep = r.environment_id != id;
-                    if !keep {
-                        gone.push(r.secret_name.clone());
-                    }
-                    keep
-                });
-                (before != rows.len(), gone)
-            })
-            .await?;
-        let (removed, secrets) = removed;
-        for secret in secrets {
-            self.blocking(move |_, dir| {
-                conn_support::secret_store::remove(&dir, &secret).map_err(storage)
-            })
-            .await?;
-        }
-        self.forget_orbit(environment_id);
-        Ok(removed)
-    }
-
-    /// After a `link` or `unlink`: drops the MCP sessions open to `environment_id`, and frees
-    /// its in-flight Gateway read slot, so the next call reads Orbit afresh.
+    /// Test reset: drops the MCP sessions open to `environment_id`, and frees its in-flight
+    /// Gateway read slot, so the next call reads Orbit afresh.
+    #[cfg(test)]
     fn forget_orbit(&self, environment_id: &str) {
         crate::lock(&self.fetching).remove(environment_id);
         self.forget_sessions(environment_id);
@@ -1683,14 +1243,6 @@ impl PeerLinks {
             }))
     }
 
-    /// A stored link that has not expired, as a record for a link card.
-    async fn usable_link(&self, environment_id: &str) -> Result<Option<Row>, PeerLinkError> {
-        Ok(self
-            .read_row(environment_id)
-            .await?
-            .filter(|r| !r.expired(now_ms())))
-    }
-
     /// Where Orbit may serve this server but has not registered it yet, checks for that now
     /// and then, so Linked environments turns on once it has. Stored links get no upkeep:
     /// their tokens are never sent.
@@ -1704,15 +1256,6 @@ impl PeerLinks {
             });
         }
     }
-}
-
-/// The addresses a link tries, every one in the order given (`[url, ...alternateUrls]`);
-/// the origins they reach are kept once each.
-fn link_addresses(input: &LinkInput) -> Vec<String> {
-    std::iter::once(&input.url)
-        .chain(input.alternate_urls.iter().flatten())
-        .cloned()
-        .collect()
 }
 
 /// Why one descriptor request did not answer as a T3 environment.
@@ -1760,9 +1303,6 @@ fn descriptor_of(response: &HttpResponse) -> Option<Value> {
     .then_some(descriptor)
 }
 
-/// One address checked in `answering_as`, by its place in the list.
-type Checked = (usize, Result<(String, Value), PeerLinkError>);
-
 /// A stored link (a record), or an environment Orbit lists.
 enum Listed {
     Link(Row),
@@ -1776,18 +1316,6 @@ impl Listed {
             Listed::Link(row) => (&row.label, &row.environment_id),
             Listed::Orbit(environment) => (&environment.label, &environment.environment_id),
         }
-    }
-}
-
-/// A card being answered; dropped, it frees the card for another answer.
-struct Reservation {
-    peers: Arc<PeerLinks>,
-    item: String,
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        crate::lock(&self.peers.answering).remove(&self.item);
     }
 }
 
@@ -1977,261 +1505,6 @@ fn write_file(file: &std::path::Path, links: Vec<Row>) -> Result<(), PeerLinkErr
     conn_support::fs::write_private(file, &bytes).map_err(storage)
 }
 
-// ---- Link cards (`PeerLinkRequests.ts`) ----
-
-fn link_target(card: &Value) -> String {
-    card["url"]
-        .as_str()
-        .or(card["environmentId"].as_str())
-        .unwrap_or("a machine")
-        .to_owned()
-}
-
-/// What the answer tells the agent; never the pairing code.
-fn outcome_notice(card: &Value, outcome: &Map<String, Value>) -> (String, Value) {
-    let target = link_target(card);
-    match outcome.get("linkStatus").and_then(Value::as_str) {
-        Some("linked") => {
-            let label = outcome
-                .get("linkedLabel")
-                .and_then(Value::as_str)
-                .map_or_else(|| target.clone(), str::to_owned);
-            (
-                format!(
-                    "The user linked {label} with {} access. Pass environmentId {} to act there.",
-                    outcome
-                        .get("linkedAccess")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                    outcome
-                        .get("linkedEnvironmentId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                ),
-                json!({"source": {"kind": "background_task"}, "outcome": "completed", "summary": format!("Linked {label}")}),
-            )
-        }
-        Some("failed") => (
-            format!(
-                "Linking {target} failed: {}. Use Orbit to manage node grants and sessions.",
-                outcome
-                    .get("failure")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the other environment refused")
-            ),
-            json!({"source": {"kind": "background_task"}, "outcome": "failed", "summary": format!("Could not link {target}")}),
-        ),
-        _ => (
-            format!("The user declined to link {target}."),
-            json!({"source": {"kind": "background_task"}, "outcome": "cancelled", "summary": format!("Declined to link {target}")}),
-        ),
-    }
-}
-
-fn linked_outcome(link: &Row) -> Map<String, Value> {
-    let mut out = Map::new();
-    out.insert("linkStatus".into(), json!("linked"));
-    out.insert("linkedEnvironmentId".into(), json!(link.environment_id));
-    out.insert("linkedLabel".into(), json!(link.label));
-    out.insert("linkedAccess".into(), json!(link.access));
-    out
-}
-
-fn failed_outcome(message: &str) -> Map<String, Value> {
-    let mut out = Map::new();
-    out.insert("linkStatus".into(), json!("failed"));
-    out.insert("failure".into(), json!(message));
-    out
-}
-
-/// `PeerLinkRequestError`.
-pub fn request_error(reason: &str) -> Value {
-    json!({"_tag": "PeerLinkRequestError", "reason": reason})
-}
-
-impl PeerLinks {
-    async fn read_card(&self, thread_id: &str, item_id: &str) -> Result<Option<Value>, String> {
-        let projection = self
-            .engine
-            .get_thread_projection(conn_contract::ThreadId::from(thread_id))
-            .await
-            .map_err(|e| format!("{e:?}"))?;
-        if !projection["thread"]["deletedAt"].is_null() {
-            return Ok(None);
-        }
-        Ok(projection["turnItems"].as_array().and_then(|items| {
-            items
-                .iter()
-                .find(|i| i["id"] == item_id && i["type"] == "link_request")
-                .cloned()
-        }))
-    }
-
-    /// Records a card with `outcome`; only the answer that closes it carries `wake`.
-    async fn record_card(
-        &self,
-        card: &Value,
-        outcome: &Map<String, Value>,
-        command_id: String,
-        wake: bool,
-    ) -> Result<(), String> {
-        let mut command = json!({
-            "commandId": command_id,
-            "threadId": card["threadId"],
-            "runId": card["runId"],
-            "nodeId": card["nodeId"],
-            "turnItemId": card["id"],
-            "reason": card["reason"].as_str().unwrap_or_default(),
-        });
-        for key in ["url", "environmentId", "hint", "requestedAccess"] {
-            if let Some(value) = card.get(key).filter(|v| !v.is_null()) {
-                command[key] = value.clone();
-            }
-        }
-        for (key, value) in outcome {
-            command[key] = value.clone();
-        }
-        let own = card["id"].as_str().unwrap_or_default();
-        let answering: Vec<String> = crate::lock(&self.answering)
-            .iter()
-            .filter(|id| id.as_str() != own)
-            .cloned()
-            .collect();
-        command["answeringTurnItemIds"] = json!(answering);
-        if wake {
-            let (text, notification) = outcome_notice(card, outcome);
-            command["wake"] = json!({
-                "messageId": format!("message:link-request:{}", card["id"].as_str().unwrap_or_default()),
-                "text": text,
-                "notification": notification,
-            });
-        }
-        self.engine.record_link_request(command).await
-    }
-
-    /// `PeerLinkRequests.answer`: links the machine the user picked and tells the agent.
-    pub async fn answer(self: &Arc<Self>, input: Value) -> Result<(), Value> {
-        let thread = input["threadId"].as_str().unwrap_or_default().to_owned();
-        let item = input["turnItemId"].as_str().unwrap_or_default().to_owned();
-        {
-            let mut answering = crate::lock(&self.answering);
-            if answering.contains(&item) || answering.len() >= MAX_ANSWERING {
-                // A second answer racing on one card must not link twice.
-                return Err(request_error("already_answered"));
-            }
-            answering.insert(item.clone());
-        }
-        let reservation = Reservation {
-            peers: self.clone(),
-            item: item.clone(),
-        };
-        // Its own task: once linking may spend the pairing code, the answer finishes and its
-        // outcome is recorded even when the client that sent it goes away.
-        let this = self.clone();
-        let answer = input["answer"].clone();
-        tokio::spawn(async move {
-            let _reservation = reservation;
-            this.answer_card(&thread, &item, &answer).await
-        })
-        .await
-        .unwrap_or_else(|_| Err(request_error("record_failed")))
-    }
-
-    async fn answer_card(
-        self: &Arc<Self>,
-        thread: &str,
-        item: &str,
-        answer: &Value,
-    ) -> Result<(), Value> {
-        let card = self
-            .read_card(thread, item)
-            .await
-            .map_err(|_| request_error("load_failed"))?;
-        let Some(card) = card.filter(|c| c["runId"].is_string() && c["nodeId"].is_string()) else {
-            return Err(request_error("not_found"));
-        };
-        if card["linkStatus"] != "pending" {
-            return Err(request_error("already_answered"));
-        }
-        let outcome = if card["url"].is_string()
-            && card["environmentId"].is_string()
-            && answer["type"] == "link"
-            && answer["environmentId"].is_string()
-        {
-            failed_outcome("This request is from before an update. Ask for the link again.")
-        } else {
-            match answer["type"].as_str() {
-                Some("use-existing") => {
-                    let id = answer["environmentId"].as_str().unwrap_or_default();
-                    match self.usable_link(id).await {
-                        Ok(Some(link)) => linked_outcome(&link),
-                        Ok(None) => failed_outcome(
-                            "That environment is no longer linked here, or its link expired. Link it again.",
-                        ),
-                        Err(error) => failed_outcome(&error.message),
-                    }
-                }
-                Some("link") => {
-                    let urls: Vec<String> = answer["urls"]
-                        .as_array()
-                        .map(|u| {
-                            u.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let input = LinkInput {
-                        url: urls.first().cloned().unwrap_or_default(),
-                        alternate_urls: urls
-                            .get(1..)
-                            .filter(|rest| !rest.is_empty())
-                            .map(<[String]>::to_vec),
-                        pairing_code: answer["pairingCode"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned(),
-                        access: answer["access"].as_str().unwrap_or_default().to_owned(),
-                        expected_environment_id: answer["environmentId"]
-                            .as_str()
-                            .map(str::to_owned),
-                        expected_label: answer["label"].as_str().map(str::to_owned),
-                    };
-                    match self.link(input).await {
-                        Ok(link) => {
-                            let mut out = Map::new();
-                            out.insert("linkStatus".into(), json!("linked"));
-                            out.insert("linkedEnvironmentId".into(), link["environmentId"].clone());
-                            out.insert("linkedLabel".into(), link["label"].clone());
-                            out.insert("linkedAccess".into(), link["access"].clone());
-                            out
-                        }
-                        Err(error) => failed_outcome(&error.message),
-                    }
-                }
-                _ => {
-                    let mut out = Map::new();
-                    out.insert("linkStatus".into(), json!("declined"));
-                    out
-                }
-            }
-        };
-        let status = outcome
-            .get("linkStatus")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        self.record_card(
-            &card,
-            &outcome,
-            format!("link-request:{item}:{status}"),
-            true,
-        )
-        .await
-        .map_err(|_| request_error("record_failed"))
-    }
-}
-
 /// `/mcp`'s view of the links.
 #[derive(Debug)]
 pub struct McpPeers(pub Arc<PeerLinks>);
@@ -2250,11 +1523,6 @@ impl Peers for McpPeers {
         Box::pin(async move { self.0.info(&id).await.map_err(|e| e.message) })
     }
 
-    fn unlink(&self, environment_id: &str) -> BoxFuture<'_, Result<bool, String>> {
-        let id = environment_id.to_owned();
-        Box::pin(async move { self.0.unlink(&id).await.map_err(|e| e.message) })
-    }
-
     fn call(&self, call: PeerCall) -> BoxFuture<'_, Result<Value, PeerFailure>> {
         Box::pin(async move { self.0.call(call).await })
     }
@@ -2263,6 +1531,8 @@ impl Peers for McpPeers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Map;
+    use std::collections::HashSet;
 
     /// Peer links on a fresh state folder with links on, and an engine whose thread has an
     /// active run (the fake provider's `hang`). Returns the links and that thread's id.
@@ -2589,82 +1859,10 @@ mod tests {
         );
     }
 
-    /// The answer to a link card finishes, and frees the card, after the client that sent it
-    /// went away mid-link.
+    /// Descriptor probes in flight at once are bounded.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_link_answer_outlives_its_client() {
-        let (peers, thread) = links_with_a_running_thread("answer").await;
-        let projection = peers
-            .engine
-            .get_thread_projection(conn_contract::ThreadId::from(thread.as_str()))
-            .await
-            .unwrap();
-        let run = &projection["runs"][0];
-        let card = "turn-item:legacy-link-request";
-        peers
-            .engine
-            .record_link_request(json!({
-                "commandId": "seed-legacy-link-request", "threadId": thread,
-                "runId": run["id"], "nodeId": run["rootNodeId"],
-                "turnItemId": card, "reason": "test", "linkStatus": "pending",
-            }))
-            .await
-            .unwrap();
-        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let peer = silent_peer(counter.clone(), counter.clone()).await;
-        let answer = json!({"threadId": thread, "turnItemId": card, "answer": {
-            "type": "link", "urls": [peer], "access": "auto", "pairingCode": "ABCDEFGHJKLM",
-        }});
-        // The client goes away while the peer is still being probed.
-        let dropped =
-            tokio::time::timeout(Duration::from_millis(100), peers.answer(answer.clone())).await;
-        assert!(dropped.is_err(), "the answer was still linking");
-        // The detached task records the outcome first and frees the card after; wait for both
-        // within one deadline, then check each on its own.
-        let mut status = String::new();
-        let mut freed = false;
-        for _ in 0..200 {
-            let found = peers.read_card(&thread, card).await.unwrap().unwrap();
-            status = found["linkStatus"].as_str().unwrap_or_default().to_owned();
-            freed = crate::lock(&peers.answering).is_empty();
-            if status != "pending" && freed {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(
-            status, "failed",
-            "the outcome was recorded after the client left"
-        );
-        assert!(freed, "the card was freed");
-    }
-
-    /// Every address supplied is checked (`PeerLinks.link` probes them all); probes in flight
-    /// at once are bounded.
-    #[tokio::test(flavor = "current_thread")]
-    async fn every_address_is_checked_and_probes_bounded() {
+    async fn probes_in_flight_are_bounded() {
         let (peers, _) = links_with_a_running_thread("caps").await;
-        let mut alternates: Vec<String> = (0..30)
-            .map(|n| format!("http://127.0.0.1:{}", 20_000 + n))
-            .collect();
-        alternates.extend(alternates.clone());
-        let refused = peers
-            .link(LinkInput {
-                url: "http://127.0.0.1:20000".into(),
-                alternate_urls: Some(alternates),
-                pairing_code: "X".into(),
-                access: "auto".into(),
-                expected_environment_id: Some("environment:peer".into()),
-                expected_label: Some("Peer".into()),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(
-            refused.message.matches("is this machine").count(),
-            61,
-            "{}",
-            refused.message
-        );
         let (open, most) = (
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2713,19 +1911,6 @@ mod tests {
         );
         assert!(is_loopback_host("[::1]"));
         assert!(!is_loopback_host("128.0.0.1"));
-    }
-
-    #[test]
-    fn a_failed_legacy_link_does_not_offer_the_removed_tool() {
-        let (notice, notification) = outcome_notice(
-            &json!({"environmentId": "env-peer"}),
-            &failed_outcome("peer unavailable"),
-        );
-        assert_eq!(
-            notice,
-            "Linking env-peer failed: peer unavailable. Use Orbit to manage node grants and sessions."
-        );
-        assert_eq!(notification["outcome"], "failed");
     }
 
     #[test]
@@ -3129,6 +2314,37 @@ mod tests {
             }
             assert_eq!(peers.read_rows().await.unwrap()[0].to_link(), stored);
         }
+    }
+
+    /// `peerLinks.list` reads `peer-links.json` and never changes it, not even to follow a
+    /// reachable peer's new name, and it never touches the secret a record names. With no
+    /// file, a listing creates none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn listing_preserves_a_stored_link_file() {
+        let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
+        let peers = links_with_orbit("listing-keeps-file", None, None);
+        // A stored record whose address answers under another name than the record's.
+        store_link(&peers, url, now_ms() + 60_000).await;
+        let before = std::fs::read(&peers.file).unwrap();
+        let links = peers.list_links().await.unwrap();
+
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0]["status"], "reachable");
+        assert_eq!(links[0]["label"], "Peer", "the listing shows the live name");
+        assert_eq!(
+            std::fs::read(&peers.file).unwrap(),
+            before,
+            "the listing rewrote the stored file"
+        );
+        assert_eq!(
+            conn_support::secret_store::read(&peers.secrets_dir, "peer-link-test").unwrap(),
+            Some(b"token".to_vec()),
+            "the listing touched the stored secret"
+        );
+
+        let empty = links_with_orbit("listing-no-file", None, None);
+        assert!(empty.list_links().await.unwrap().is_empty());
+        assert!(!empty.file.exists(), "a listing created the file");
     }
 
     /// A Gateway that does not answer lists nothing to call: a stored link stays a record,
@@ -3993,8 +3209,7 @@ mod tests {
 
     /// The listing, `/mcp`'s preflight and calls agree: what Orbit lists, at full access,
     /// never a stored link's narrower access. Where Orbit lists nothing, neither the listing
-    /// nor the preflight knows the environment, and a call still asks Orbit. Forgetting the
-    /// stored link changes nothing calls use.
+    /// nor the preflight knows the environment, and a call still asks Orbit.
     #[tokio::test(flavor = "current_thread")]
     async fn listing_preflight_and_calls_agree() {
         for listed in [true, false] {
@@ -4031,7 +3246,6 @@ mod tests {
                 assert!(entries.is_empty(), "{entries:?}");
             }
             peers.call(workflow_stop()).await.unwrap();
-            assert!(peers.unlink(PEER).await.unwrap());
             peers.call(workflow_stop()).await.unwrap();
             assert_eq!(session_reads(&asked), 2, "listed {listed}");
             let sent = sent.lock().unwrap().clone();
@@ -4172,31 +3386,6 @@ mod tests {
         drop(sender);
         assert!(sent.lock().unwrap().is_empty(), "an ended token was sent");
         assert!(asked.lock().unwrap().is_empty());
-    }
-
-    /// A Gateway read still running when the stored link changes serves its caller, and is
-    /// kept for no one after it: the next call reads again.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_read_running_during_unlink_keeps_nothing() {
-        let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
-        let asked: Asked = Arc::default();
-        let transport = fake_gateway(asked.clone(), Duration::from_millis(300), move |_| {
-            Ok((200, held_json(&url, "held-1")))
-        });
-        let peers = links_with_orbit(
-            "orbit-unlink-race",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
-        let reading = {
-            let peers = peers.clone();
-            tokio::spawn(async move { peers.resolve(PEER).await.is_ok() })
-        };
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        peers.unlink(PEER).await.unwrap();
-        assert!(reading.await.unwrap(), "the call still got its session");
-        assert!(peers.resolve(PEER).await.is_ok());
-        assert_eq!(session_reads(&asked), 2, "the read was kept");
     }
 
     /// `/mcp`'s preflight never reads a stored link: Orbit's listing answers, at full access.

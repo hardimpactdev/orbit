@@ -85,7 +85,7 @@ fn main() -> ExitCode {
 }
 
 /// Conn's console subcommands handled by the embedded Laravel console kernel.
-const CONN_CONSOLE_COMMANDS: &[&str] = &["pair", "auth", "project", "thread", "environment"];
+const CONN_CONSOLE_COMMANDS: &[&str] = &["pair", "auth", "project", "thread"];
 
 /// CLI flags that consume the immediately following argument as their value.
 fn takes_value(flag: &str) -> bool {
@@ -101,8 +101,6 @@ fn takes_value(flag: &str) -> bool {
             | "--scopes"
             | "--base-url"
             | "--title"
-            | "--access"
-            | "--gateway-url"
             | "--project"
             | "--provider"
             | "--model"
@@ -305,7 +303,7 @@ enum PrescanError {
 }
 
 /// Returns true ONLY when the command line targets one of Conn's known console subcommands
-/// (`pair`, `auth`, `project`, `thread`, `environment`), while keeping `serve`/`start`,
+/// (`pair`, `auth`, `project`, `thread`), while keeping `serve`/`start`,
 /// `--help`/`-h`/`help`, `--version`, paths containing `:`, and unknown commands off Laravel.
 fn should_dispatch_laravel_console(raw: &[String]) -> bool {
     let (before_sep, _) = split_before_separator(raw);
@@ -524,7 +522,7 @@ mod tests {
 
     #[test]
     fn dispatch_only_allows_known_conn_console_commands() {
-        for cmd in ["pair", "auth", "project", "thread", "environment"] {
+        for cmd in ["pair", "auth", "project", "thread"] {
             assert!(
                 should_dispatch_laravel_console(&s(&[cmd])),
                 "{cmd} must dispatch to Laravel console"
@@ -549,14 +547,43 @@ mod tests {
         }
         // Leading options before a known subcommand still dispatch.
         assert!(should_dispatch_laravel_console(&s(&[
-            "--access",
-            "full-access",
-            "environment",
-            "link-orbit",
-            "env-1",
+            "--label", "box", "auth", "session", "list",
         ])));
         // Args after `--` are never inspected.
         assert!(!should_dispatch_laravel_console(&s(&["--", "auth"])));
+    }
+
+    #[test]
+    fn link_orbit_does_not_dispatch() {
+        // The retired command never reaches the Laravel console: it takes the standard path,
+        // where `cli::parse` answers `unknown command` and the process exits 2.
+        for raw in [
+            s(&["environment"]),
+            s(&["environment", "link-orbit", "env-1"]),
+            s(&[
+                "environment",
+                "link-orbit",
+                "env-1",
+                "--state-dir",
+                "/tmp/d",
+            ]),
+            s(&[
+                "--state-dir",
+                "/tmp/d",
+                "environment",
+                "link-orbit",
+                "env-1",
+            ]),
+        ] {
+            assert!(
+                !should_dispatch_laravel_console(&raw),
+                "{raw:?} must NOT dispatch to Laravel console"
+            );
+            assert!(
+                !CONN_CONSOLE_COMMANDS.contains(&"environment"),
+                "environment must not be a console command"
+            );
+        }
     }
 
     #[test]
@@ -599,26 +626,12 @@ mod tests {
 
     #[test]
     fn normalize_console_args_preserves_separator_and_canonicalizes_mixed_state_dirs() {
-        let normalized = normalize_console_args(
-            &s(&[
-                "--access",
-                "full-access",
-                "environment",
-                "link-orbit",
-                "env-1",
-            ]),
-            None,
-        )
-        .expect("should normalize");
+        let normalized =
+            normalize_console_args(&s(&["--label", "box", "auth", "session", "list"]), None)
+                .expect("should normalize");
         assert_eq!(
             normalized,
-            s(&[
-                "environment",
-                "link-orbit",
-                "env-1",
-                "--access",
-                "full-access"
-            ])
+            s(&["auth", "session", "list", "--label", "box"])
         );
 
         let with_sep = normalize_console_args(
@@ -763,8 +776,6 @@ mod tests {
             "--scopes",
             "--base-url",
             "--title",
-            "--access",
-            "--gateway-url",
             "--project",
             "--provider",
             "--model",
