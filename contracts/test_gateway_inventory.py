@@ -425,7 +425,11 @@ class RealTree(unittest.TestCase):
         self.assertEqual(c["swamp_exercised"], 301)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         self.assertIn("conn-thread-record", gaps)
-        self.assertIn("conn-pairing-show", gaps)
+        # 2B-7 retired Station's pairing calls: still historical ids, no longer GAPs.
+        historical = {h["id"] for h in inventory["historical"]}
+        for retired in ("conn-pairing-create", "conn-pairing-show"):
+            self.assertIn(retired, historical)
+            self.assertNotIn(retired, gaps)
 
     def test_the_checkout_joins_its_real_callers(self):
         """The callers' real data, joined: these counts are this tree's (callers.md, State at this tree), read from
@@ -435,8 +439,8 @@ class RealTree(unittest.TestCase):
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
                           k["allowlist_arms"]), (31, 27, 4, 2, 0, 18))
-        self.assertEqual(k["unserved"], {"retirement-candidate": 8, "deferred": 2, "repair": 0, "test-only": 1})
-        self.assertEqual(k["unserved_historical_gap"], 7)
+        self.assertEqual(k["unserved"], {"retirement-candidate": 6, "deferred": 2, "repair": 0, "test-only": 1})
+        self.assertEqual(k["unserved_historical_gap"], 5)
         self.assertEqual(k["non_calls"].get("inactive"), 1)
         ops = {o["id"]: o for o in inventory["operations"]}
         self.assertEqual(sorted(i for i, o in ops.items() if "orbit" in o["use"]["products"]),

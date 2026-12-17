@@ -35,8 +35,6 @@
     "conn-managed-authority": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
     "conn-managed-introspect": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
     "conn-managed-realtime": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
-    "conn-pairing-create": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/orbit_link.rs"},
-    "conn-pairing-show": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/orbit_link.rs"},
     "conn-thread-record": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/thread_push.rs"}
   }
 }
