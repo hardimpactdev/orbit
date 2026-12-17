@@ -66,6 +66,7 @@ fn with_host(base: Fixture, state: &'static str) -> Fixture {
         features: crate::Features::default(),
     });
     let dir = base.dir.clone();
+    let sqlite = base.sqlite.clone();
     std::mem::forget(base);
     Fixture {
         service,
@@ -75,6 +76,7 @@ fn with_host(base: Fixture, state: &'static str) -> Fixture {
         secrets: None,
         test_logins: None,
         annotations: None,
+        sqlite,
     }
 }
 

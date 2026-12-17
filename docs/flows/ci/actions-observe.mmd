@@ -2,7 +2,7 @@ sequenceDiagram
   %% kind: ci.actions_observe
   %% internal: `ci.actions_observe` names how the Hub observes GitHub Actions jobs; it is not a public API command, HTTP endpoint or MCP tool, and it adds no GitHub App permission, webhook subscription or Orbit API operation. `workflow_job` and `workflow_run` stay unsubscribed
   %% internal: observation only. Nothing here claims capacity, starts or stops a runner, changes a task's status or placement, or feeds a merge, deploy or release decision; those keep their own reads (see `github/webhook` and `task/publish-and-merge`)
-  %% not built yet: webhook hints (step 1.5) and the Swamp proof (step 1.7). Steps 1.2, 1.2b, 1.3 and 1.4 built the REST reads, the preflight, the observation records, startup and scheduled reconciliation and the observation summary in `github:app:show`; step 1.6 built publication hints
+  %% not built yet: the Swamp proof (step 1.7). Steps 1.2, 1.2b, 1.3, 1.4, 1.5 and 1.6 built the REST reads, the preflight, the observation records, startup and scheduled reconciliation, the observation summary in `github:app:show`, webhook hints and publication hints
   %% internal: `github:app:show` reports per source its state (`current`, `rate_limited` or `unknown`), the last complete reconciliation, the count of active attempts and the last refusal code (see `github/app-show`)
   autonumber
   %% lane T icon=workflow pill=triggers tone=gray
@@ -35,9 +35,10 @@ sequenceDiagram
   else signed check or push webhook
     T-)G: Webhook hint<br/>check_run · check_suite · push · source · head SHA
     %%> What it does:
-    %%> - only after the receiver verified the signature and held the delivery (see `github/webhook`); `check_run` and `check_suite` give their head SHA, `push` its new head
+    %%> - only after the receiver verified the signature, handled the delivery and recorded its GUID (see `github/webhook`); `check_run` and `check_suite` (any action) give their head SHA, `push` its new head; a push that deletes its ref, a body without a repository ID or head SHA, an unsigned or duplicate delivery and every other event send no hint
     %%> - a hint is never a fact: it only asks for a REST read, and it never changes the webhook's reply or the delivery record
     %%> - a webhook GitHub never sent cannot be caught up; reconciliation covers it
+    %%> - the repository is named by its ID from the body; a repository that is not a source is ignored. Without an observer the hint is dropped and logged
   else Hub startup
     T-)G: Startup reconciliation<br/>reconcile_runtime
     %%> What it does:

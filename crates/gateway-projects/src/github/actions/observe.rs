@@ -192,10 +192,20 @@ impl ActionsObserver {
 
     /// Whether the worker was woken since this was last asked, taking the wakeup.
     #[cfg(test)]
-    async fn signalled(&self) -> bool {
+    pub(crate) async fn signalled(&self) -> bool {
         tokio::time::timeout(Duration::ZERO, self.wake.notified())
             .await
             .is_ok()
+    }
+
+    /// The refresh waiting for `repository_id`: whether it asks for a full pass, and its heads.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, repository_id: i64) -> Option<(bool, Vec<String>)> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&repository_id)
+            .map(|w| (w.full, w.heads.iter().cloned().collect()))
     }
 
     fn put_back(&self, repository_id: i64, wanted: Wanted) {

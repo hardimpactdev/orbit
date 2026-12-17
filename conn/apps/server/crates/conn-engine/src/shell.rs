@@ -510,6 +510,15 @@ pub(crate) fn thread_shell(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Value> {
             map.insert(key.into(), value.clone());
         }
     }
+    // A thread bound to its own folder keeps the binding distinct from `worktreePath`. A
+    // binding of another type shows as an empty path: still bound, never usable, so no reader
+    // takes the project root instead.
+    if crate::directory::is_bound(&thread) {
+        row["folderPath"] = match &thread[crate::directory::FOLDER_FIELD] {
+            Value::String(path) => json!(path),
+            _ => json!(""),
+        };
+    }
     if let Some(open) = open {
         row["openRequests"] = open;
     }

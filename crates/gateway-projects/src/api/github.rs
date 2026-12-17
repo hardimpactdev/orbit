@@ -25,6 +25,7 @@ use crate::AppState;
 use crate::db::github::{self as gdb, App, Registration};
 use crate::github::{self, Credentials, GitHubError};
 
+mod actions_hints;
 mod deploy_events;
 mod merge_events;
 mod webhook_management;
@@ -680,7 +681,8 @@ const INSTALLATION_EVENTS: [&str; 3] = [
 ];
 
 /// The App's webhook. Every delivery must carry `X-Hub-Signature-256` under the stored webhook secret. Installation
-/// events refresh the installations, `ping` is answered, and task PR events can start merges or fix-ups.
+/// events refresh the installations, `ping` is answered, and task PR events can start merges or fix-ups. A handled
+/// `check_run`, `check_suite` or `push` then hints Actions observation to re-read its head.
 async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
     let secret = stored_app()
         .await?
@@ -732,6 +734,8 @@ async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> Ap
     if let Some(guid) = guid {
         gdb::record_delivery(guid, None, &event, Utc::now()).await?;
     }
+    // Only after the delivery's own reactions and its record; it never changes the reply.
+    actions_hints::send(&event, &body).await;
     Ok(response)
 }
 
