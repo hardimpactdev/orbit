@@ -18,7 +18,7 @@ export const DEFAULT_LIMITS: Readonly<ParseLimits> = Object.freeze({
   maxSteps: 2000,
 });
 
-function utf8ByteLength(value: string): number {
+export function utf8ByteLength(value: string): number {
   if (typeof TextEncoder === 'function') {
     return new TextEncoder().encode(value).length;
   }
