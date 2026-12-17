@@ -1,7 +1,9 @@
 //! Debounced screen-state persistence (`session_state.json`), periodic bundle update checks,
 //! and clean state-flushed restart when the user clicks the subtle "Update ready" header pill.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use conn_state::{PanelSurface, RightPanelTab};
@@ -15,6 +17,42 @@ use crate::update_check::{UPDATE_CHECK_INTERVAL, spawn_relaunch_after_exit};
 
 /// Debounce delay so window dragging/resizing coalesces into a single atomic disk write.
 const SESSION_SAVE_DELAY: Duration = Duration::from_millis(350);
+
+/// Serializes writes to `session_state.json` (which share a fixed `.json.tmp` staging file)
+/// across debounced background writes, synchronous restart flushes, and quit hooks.
+static SESSION_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+static SESSION_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn next_session_write_gen() -> u64 {
+    SESSION_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Writes `snapshot` to `path` under [`SESSION_WRITE_LOCK`] iff `generation` is still the latest
+/// scheduled write, preventing stale background tasks from overwriting newer flushes or racing on
+/// the `.json.tmp` staging file.
+fn write_session_state_serialized(
+    path: &Path,
+    snapshot: &SessionState,
+    generation: u64,
+) -> std::io::Result<bool> {
+    let _guard = SESSION_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if SESSION_WRITE_GEN.load(Ordering::Acquire) != generation {
+        return Ok(false);
+    }
+    snapshot.save_to(path)?;
+    Ok(true)
+}
+
+/// Waits for any in-flight serialized session write to finish releasing [`SESSION_WRITE_LOCK`].
+fn drain_session_write_lock() {
+    let _guard = SESSION_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+}
 
 /// Coalesced background saver for `session_state.json`.
 #[derive(Default)]
@@ -142,9 +180,10 @@ impl ConnApp {
             return;
         }
         let written = snapshot.clone();
+        let generation = next_session_write_gen();
         cx.background_executor()
             .spawn(async move {
-                if let Err(err) = snapshot.save_to(&path) {
+                if let Err(err) = write_session_state_serialized(&path, &snapshot, generation) {
                     eprintln!("session_state: could not save {}: {err}", path.display());
                 }
             })
@@ -166,13 +205,17 @@ impl ConnApp {
         };
         let snapshot = self.current_session_state();
         if self.session_saves.last_written.as_ref() == Some(&snapshot) {
+            // Ensure any in-flight background write for this snapshot has finished renaming.
+            drain_session_write_lock();
             return;
         }
-        match snapshot.save_to(&path) {
-            Ok(()) => {
+        let generation = next_session_write_gen();
+        match write_session_state_serialized(&path, &snapshot, generation) {
+            Ok(true) => {
                 self.session_saves.last_written = Some(snapshot.clone());
                 self.session_saves.last_scheduled = Some(snapshot);
             }
+            Ok(false) => {}
             Err(err) => {
                 eprintln!("session_state: could not save {}: {err}", path.display());
             }
@@ -188,14 +231,19 @@ impl ConnApp {
         let path = self.session_saves.path.clone();
         let latest = path.as_ref().map(|_| self.current_session_state());
         let written = self.session_saves.last_written.clone();
+        let generation =
+            (path.is_some() && written.as_ref() != latest.as_ref()).then(next_session_write_gen);
         async move {
             let (Some(path), Some(latest)) = (path, latest) else {
                 return;
             };
-            if written.as_ref() != Some(&latest)
-                && let Err(err) = latest.save_to(&path)
-            {
-                eprintln!("session_state: could not save {}: {err}", path.display());
+            if let Some(generation) = generation {
+                if let Err(err) = write_session_state_serialized(&path, &latest, generation) {
+                    eprintln!("session_state: could not save {}: {err}", path.display());
+                }
+            } else {
+                // Ensure any in-flight background write finishes before process exit.
+                drain_session_write_lock();
             }
         }
     }
@@ -231,6 +279,9 @@ impl ConnApp {
     /// Flushes all local screen/draft/sidebar/panel state immediately, spawns a clean detached
     /// relaunch of the updated `.app` bundle, and quits this process.
     pub(crate) fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.session_saves.quitting {
+            return;
+        }
         let Some(install_path) = self
             .available_update
             .as_ref()
@@ -239,6 +290,9 @@ impl ConnApp {
         else {
             return;
         };
+
+        // Guard against double-click re-entry before flushing and spawning the relaunch helper.
+        self.session_saves.quitting = true;
 
         // Flush every persisted state file synchronously before quitting so the relaunched
         // version restores the exact screen state.
@@ -252,6 +306,7 @@ impl ConnApp {
                 cx.quit();
             }
             Err(err) => {
+                self.session_saves.quitting = false;
                 eprintln!(
                     "update_check: could not schedule relaunch of {}: {err}",
                     install_path.display()
@@ -268,5 +323,46 @@ impl ConnApp {
     ) {
         self.available_update = update;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod write_serialization_tests {
+    use super::*;
+
+    #[test]
+    fn stale_generation_write_is_skipped_and_never_clobbers_newer_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("session_state.json");
+
+        let stale_gen = next_session_write_gen();
+        let newer_gen = next_session_write_gen();
+
+        let stale = SessionState {
+            selected_thread_id: Some("thread-stale".to_owned()),
+            ..SessionState::default()
+        };
+        let newer = SessionState {
+            selected_thread_id: Some("thread-newer".to_owned()),
+            ..SessionState::default()
+        };
+
+        assert!(
+            write_session_state_serialized(&path, &newer, newer_gen)
+                .expect("newer write should succeed"),
+            "latest generation must land on disk"
+        );
+        assert!(
+            !write_session_state_serialized(&path, &stale, stale_gen)
+                .expect("stale write check should not error"),
+            "stale generation must be skipped"
+        );
+
+        let loaded = SessionState::load_from(&path);
+        assert_eq!(
+            loaded.selected_thread_id.as_deref(),
+            Some("thread-newer"),
+            "stale background write must never overwrite a newer flush"
+        );
     }
 }

@@ -110,11 +110,25 @@ pub(crate) fn app_bundle_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
 
 /// Reads and validates the commit SHA and version metadata from `<bundle_dir>/Contents/Info.plist`.
 ///
-/// Returns `None` if `Info.plist` is missing, unreadable, malformed, or lacks a valid 40-hex
-/// commit SHA.
+/// Refuses symlinked `bundle_dir`, `Contents/`, or `Info.plist` entries (leaving parent path
+/// components untouched so `/var -> /private/var` tempdirs work). Returns `None` if `Info.plist`
+/// is missing, unreadable, malformed, or lacks a valid 40-hex commit SHA.
 #[must_use]
 pub(crate) fn read_bundle_info(bundle_dir: &Path) -> Option<BundleVersionInfo> {
-    let plist_path = bundle_dir.join("Contents").join("Info.plist");
+    let bundle_meta = std::fs::symlink_metadata(bundle_dir).ok()?;
+    if bundle_meta.file_type().is_symlink() || !bundle_meta.is_dir() {
+        return None;
+    }
+    let contents_dir = bundle_dir.join("Contents");
+    let contents_meta = std::fs::symlink_metadata(&contents_dir).ok()?;
+    if contents_meta.file_type().is_symlink() || !contents_meta.is_dir() {
+        return None;
+    }
+    let plist_path = contents_dir.join("Info.plist");
+    let plist_meta = std::fs::symlink_metadata(&plist_path).ok()?;
+    if plist_meta.file_type().is_symlink() || !plist_meta.is_file() {
+        return None;
+    }
     let value = plist::Value::from_file(&plist_path).ok()?;
     let dict = value.as_dictionary()?;
 
@@ -213,14 +227,17 @@ pub(crate) fn spawn_relaunch_after_exit(
     use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
 
-    // Wait up to 5 seconds (100 * 50 ms) for the old process to finish `cx.quit()` so
-    // LaunchServices launches the newly swapped bundle instead of activating the dying process.
+    // Wait up to 15 seconds (300 * 50 ms) for the old process (including any CEF teardown and
+    // GPUI `on_app_quit` hooks) to exit cleanly. Only launch the updated bundle once the old PID
+    // has actually exited so LaunchServices never activates the dying process instead.
     const RELAUNCH_SCRIPT: &str = concat!(
         "pid=\"$1\"; app=\"$2\"; i=0; ",
-        "while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do ",
+        "while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 300 ]; do ",
         "sleep 0.05; i=$((i + 1)); ",
         "done; ",
-        "exec /usr/bin/open \"$app\""
+        "if ! kill -0 \"$pid\" 2>/dev/null; then ",
+        "exec /usr/bin/open \"$app\"; ",
+        "fi"
     );
 
     let mut cmd = Command::new("/bin/sh");
@@ -470,6 +487,65 @@ mod tests {
             running.check_for_update(),
             None,
             "invalid OrbitSourceCommit must fail closed without falling back"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_bundle_contents_or_plist_returns_none() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_bundle = dir.path().join("Real.app");
+        let _ = write_test_bundle(
+            &real_bundle,
+            &plist_with_key("OrbitSourceCommit", COMMIT_B, "0.2.1"),
+        );
+
+        // 1. Symlinked bundle_dir (.app) must be rejected.
+        let symlink_bundle = dir.path().join("Link.app");
+        symlink(&real_bundle, &symlink_bundle).expect("symlink .app");
+        assert_eq!(
+            read_bundle_info(&symlink_bundle),
+            None,
+            "symlinked .app bundle directory must return None"
+        );
+
+        // 2. Symlinked Contents/ directory must be rejected.
+        let symlink_contents_bundle = dir.path().join("LinkContents.app");
+        std::fs::create_dir_all(&symlink_contents_bundle).expect("mkdir LinkContents.app");
+        symlink(
+            real_bundle.join("Contents"),
+            symlink_contents_bundle.join("Contents"),
+        )
+        .expect("symlink Contents");
+        assert_eq!(
+            read_bundle_info(&symlink_contents_bundle),
+            None,
+            "symlinked Contents directory must return None"
+        );
+
+        // 3. Symlinked Info.plist file must be rejected (both direct read and update check).
+        let app_dir = dir.path().join("Conn GPUI.app");
+        let exe = write_test_bundle(
+            &app_dir,
+            &plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0"),
+        );
+        let running =
+            RunningBundle::detect_from_exe_path(&exe).expect("real bundle should be detected");
+        let plist_path = app_dir.join("Contents").join("Info.plist");
+        std::fs::remove_file(&plist_path).expect("remove real plist");
+        symlink(real_bundle.join("Contents").join("Info.plist"), &plist_path)
+            .expect("symlink Info.plist");
+        assert_eq!(
+            read_bundle_info(&app_dir),
+            None,
+            "symlinked Info.plist must return None"
+        );
+        assert_eq!(
+            running.check_for_update(),
+            None,
+            "update check must refuse symlinked Info.plist"
         );
     }
 }
