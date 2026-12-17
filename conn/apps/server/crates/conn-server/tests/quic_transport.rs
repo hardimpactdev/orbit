@@ -196,6 +196,21 @@ impl Drop for QuicTestServer {
     }
 }
 
+/// A CLI session (subject `cli-session`) with the standard scopes. It may enter incoming routes,
+/// unlike a session an ordinary pairing code grants (plan 227).
+fn cli_session(auth: &AuthStore) -> conn_server::auth::IssuedSession {
+    auth.issue_session(conn_server::auth::SessionRequest {
+        scopes: conn_server::auth::STANDARD_SCOPES
+            .iter()
+            .map(|scope| (*scope).to_owned())
+            .collect(),
+        label: Some("quic-test".to_owned()),
+        subject: None,
+        ttl_ms: 60 * 60 * 1000,
+    })
+    .expect("issue cli session")
+}
+
 async fn start_quic_and_http_server(tag: &str, table: MethodTable) -> QuicTestServer {
     let state_dir = temp_state_dir(tag);
     let env = Arc::new(
@@ -208,12 +223,9 @@ async fn start_quic_and_http_server(tag: &str, table: MethodTable) -> QuicTestSe
         .expect("load isolated environment"),
     );
     let auth: Arc<AuthStore> = env.auth.clone();
-    let pairing = auth
-        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
-        .expect("issue pairing");
-    let exchanged = auth
-        .exchange(&pairing.code, None, ClientInfo::default())
-        .expect("exchange pairing");
+    // Plan 227: an ordinary pairing session no longer enters, so the fixture uses a CLI session
+    // with the standard scopes a paired device had.
+    let exchanged = cli_session(&auth);
 
     let tcp = TcpListener::bind("127.0.0.1:0")
         .await
@@ -353,18 +365,79 @@ fn percentile_ms(samples: &[f64], pct: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// Plan 227: a session an ordinary pairing code granted must not enter over QUIC, though the
+/// code and the exchange still work. The handshake answers `invalid_credential`, as for a
+/// forged bearer.
+#[tokio::test]
+async fn quic_refuses_an_ordinary_pairing_session() {
+    let dir = temp_state_dir("pairing-refused");
+    let auth = AuthStore::in_memory();
+    let pairing = auth
+        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
+        .expect("issue pairing");
+    let paired = auth
+        .exchange(&pairing.code, None, ClientInfo::default())
+        .expect("exchange");
+    // Control: a CLI session on the same listener enters.
+    let allowed = cli_session(&auth);
+
+    let listener = QuicListener::start(
+        &dir,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::new(MethodTable::new()),
+        auth,
+        None,
+        "env-refuse".to_owned(),
+    )
+    .expect("start listener");
+    let sha = listener.endpoint_info().cert_sha256;
+
+    let endpoint = build_client_endpoint(build_client_tls(&sha));
+    let conn = endpoint
+        .connect(listener.local_addr(), "localhost")
+        .expect("connect")
+        .await
+        .expect("tls verified");
+    let (mut send, mut recv) = conn.open_bi().await.expect("open bi");
+    send.write_all(&[StreamLane::Urgent as u8])
+        .await
+        .expect("preamble");
+    write_framed(
+        &mut send,
+        &ClientFrame::Auth {
+            bearer_token: paired.token.clone(),
+            protocol_version: PROTOCOL_VERSION_V3,
+        },
+    )
+    .await;
+    let reply = read_framed(&mut recv).await;
+    assert!(
+        matches!(
+            reply,
+            ServerFrame::AuthErr { ref code, .. } if code == "invalid_credential"
+        ),
+        "an ordinary pairing session must be refused with invalid_credential, got {reply:?}"
+    );
+    conn.close(0u32.into(), b"done");
+
+    let ok = connect_three_streams(
+        listener.local_addr(),
+        build_client_tls(&sha),
+        &allowed.token,
+    )
+    .await;
+    ok.conn.close(0u32.into(), b"done");
+
+    listener.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn quic_cert_pinning_rejects_mismatched_fingerprint_and_persists_across_restart() {
     let dir = temp_state_dir("cert-pin");
     let table = Arc::new(MethodTable::new());
     let auth = AuthStore::in_memory();
-    let pairing = auth
-        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
-        .expect("issue pairing");
-    let bearer = auth
-        .exchange(&pairing.code, None, ClientInfo::default())
-        .expect("exchange")
-        .token;
+    let bearer = cli_session(&auth).token;
 
     // Start listener #1, record cert fingerprint, stop it.
     let q1 = QuicListener::start(
@@ -989,9 +1062,16 @@ async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
         quic_stop_p50 < ws_stop_p50,
         "QUIC Stream 0 Urgent Stop RPC p50 ({quic_stop_p50:.2}ms) must beat single-stream WS p50 ({ws_stop_p50:.2}ms) under 2 MiB Stream 2 bulk load"
     );
+    // Keep a strict median bound (unaffected by single-sample VM jitter) and a wider p95 bound
+    // (at 10 samples p95 is the max, where shared 4-vCPU CI VMs hit ~75-80ms bursts), while the
+    // strict relative HoL assertion above enforces QUIC < WS at both p50 and p95.
     assert!(
-        quic_stop_p95 < ws_stop_p95.max(250.0),
-        "QUIC Stream 0 Urgent Stop RPC p95 ({quic_stop_p95:.2}ms) must stay bounded vs WS p95 ({ws_stop_p95:.2}ms) under 2 MiB Stream 2 bulk load"
+        quic_stop_p50 < 60.0,
+        "QUIC Stream 0 Urgent Stop RPC p50 ({quic_stop_p50:.2}ms) must stay bounded under 2 MiB Stream 2 bulk load"
+    );
+    assert!(
+        quic_stop_p95 < 150.0,
+        "QUIC Stream 0 Urgent Stop RPC p95 ({quic_stop_p95:.2}ms) must stay bounded under 2 MiB Stream 2 bulk load"
     );
 
     qc.conn.close(0u32.into(), b"done");

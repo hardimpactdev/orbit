@@ -52,17 +52,19 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.http_only("node:credentials");
 }
 
+/// Extra read-only data joined onto a [`db::Node`] when rendering the public Node API view.
+pub(super) struct ViewContext<'a> {
+    pub tools: &'a [db::tools::Tool],
+    pub runtimes: Option<String>,
+    pub conn: Option<&'a db::conn::NodeEnvironmentSummary>,
+    pub detail: bool,
+    pub fleet_root_ca: Option<&'a str>,
+    pub task_slots_used: usize,
+}
+
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
 /// compared with the node's newest report ([`converge::items`]).
-pub(super) fn view(
-    state: &AppState,
-    n: db::Node,
-    tools: &[db::tools::Tool],
-    runtimes: Option<String>,
-    conn: Option<&db::conn::NodeEnvironmentSummary>,
-    detail: bool,
-    fleet_root_ca: Option<&str>,
-) -> Value {
+pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value {
     let now = Utc::now();
     let liveness = state.presence.of(&n);
     let newest = state.node_states.newest(&n.name);
@@ -70,8 +72,8 @@ pub(super) fn view(
         .as_ref()
         .filter(|(_, at)| converge::is_fresh(*at, now));
     let heartbeat = state.presence.online_heartbeat(&n.name);
-    let mut desired = converge::desired(&n, tools, fleet_root_ca);
-    desired.runtimes = runtimes;
+    let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca);
+    desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, fresh.map(|(s, _)| s), heartbeat.as_ref());
     let mut out = json!({
         "name": n.name,
@@ -94,14 +96,15 @@ pub(super) fn view(
         "wireguard_ip": n.wireguard_ip,
         "lan_ip": n.lan_ip,
         "settings": n.settings,
-        "conn": conn.map(|c| json!({
+        "task_slots_used": ctx.task_slots_used,
+        "conn": ctx.conn.map(|c| json!({
             "environment_id": c.environment_id,
             "label": c.label,
             "url": c.url,
             "is_primary_agent": c.is_primary_agent,
         })),
     });
-    if detail {
+    if ctx.detail {
         out["drift"] = json!({
             "reported_at": newest.as_ref().map(|(_, at)| at),
             "observed_at": newest.as_ref().map(|(s, _)| s.observed_at),
@@ -636,7 +639,18 @@ async fn add_without_agent(
     crate::vpn::refresh(state).await;
     Ok((
         StatusCode::CREATED,
-        data(view(state, node, &[], None, None, false, None)),
+        data(view(
+            state,
+            node,
+            ViewContext {
+                tools: &[],
+                runtimes: None,
+                conn: None,
+                detail: false,
+                fleet_root_ca: None,
+                task_slots_used: 0,
+            },
+        )),
     )
         .into_response())
 }
@@ -687,16 +701,20 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     let runtimes = converge::runtimes_digest(&updated).await?;
     let conn = db::conn::node_env_summary(&updated.name).await?;
     let fleet_root_ca = db::pki::root_certificate().await?;
+    let task_slots_used = db::instances::awake_task_copy_count(&updated.name).await?;
     Ok(with_credentials(
         StatusCode::OK,
         view(
             &state,
             updated,
-            &tools,
-            runtimes,
-            conn.as_ref(),
-            false,
-            fleet_root_ca.as_deref(),
+            ViewContext {
+                tools: &tools,
+                runtimes,
+                conn: conn.as_ref(),
+                detail: false,
+                fleet_root_ca: fleet_root_ca.as_deref(),
+                task_slots_used,
+            },
         ),
         &nats_seed,
     ))
@@ -848,6 +866,7 @@ async fn list(
             .map(|env| (env.node.clone(), env))
             .collect();
     let fleet_root_ca = db::pki::root_certificate().await?;
+    let task_slots_used = db::instances::awake_task_copy_counts().await?;
     for n in nodes {
         let tools = db::tools::list(&n.name).await?;
         let runtimes = converge::runtimes_digest(&n).await?;
@@ -861,14 +880,18 @@ async fn list(
         } else {
             None
         };
+        let used = task_slots_used.get(&n.name).copied().unwrap_or(0);
         views.push(view(
             &state,
             n,
-            &tools,
-            runtimes,
-            conn,
-            detail,
-            fleet_root_ca.as_deref(),
+            ViewContext {
+                tools: &tools,
+                runtimes,
+                conn,
+                detail,
+                fleet_root_ca: fleet_root_ca.as_deref(),
+                task_slots_used: used,
+            },
         ));
     }
     Ok(page(views, next))
@@ -892,14 +915,18 @@ async fn show(
         None
     };
     let fleet_root_ca = db::pki::root_certificate().await?;
+    let task_slots_used = db::instances::awake_task_copy_count(&n.name).await?;
     let mut node = view(
         &state,
         n,
-        &tools,
-        runtimes,
-        conn.as_ref(),
-        true,
-        fleet_root_ca.as_deref(),
+        ViewContext {
+            tools: &tools,
+            runtimes,
+            conn: conn.as_ref(),
+            detail: true,
+            fleet_root_ca: fleet_root_ca.as_deref(),
+            task_slots_used,
+        },
     );
     node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});
     Ok(data(node))

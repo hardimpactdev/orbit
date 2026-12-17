@@ -173,7 +173,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA256: ${{ needs.build.outputs.sha256 }}
-        run: python3 tools/ci-plan/github.py station-publish "$RUNNER_TEMP/station" "$GITHUB_SHA" --sha256 "$SHA256" | tee -a "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          python3 tools/ci-plan/github.py station-publish "$RUNNER_TEMP/station" "$GITHUB_SHA" --sha256 "$SHA256" | tee -a "$GITHUB_OUTPUT"
       - name: Report the failed stage
         if: failure()
         run: |

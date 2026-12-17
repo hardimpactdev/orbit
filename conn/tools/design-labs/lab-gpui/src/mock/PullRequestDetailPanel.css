@@ -1,5 +1,12 @@
 .pr-detail {
   container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  --pr-detail-pad-x: 20px;
+  --pr-file-pad-x: 6px;
+  /* `file-diff.svg` (16x16 viewBox, rendered at 16px) starts its left page stroke at x = 2.5. */
+  --pr-file-icon-inset: 2.5px;
   --pr-added: light-dark(#237440, #7fc69a);
   --pr-removed: var(--native-errorForeground);
 }
@@ -34,7 +41,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 14px 18px;
+  padding: 14px var(--pr-detail-pad-x);
 }
 .pr-detail .pr-detail-title h2 {
   padding: 0;
@@ -65,11 +72,17 @@
   color: var(--pr-removed);
 }
 .pr-detail > .detail-tabs {
+  padding-inline: var(--pr-detail-pad-x);
   box-shadow: none;
 }
-.pr-detail-meta {
+.pr-detail > .detail-tabs > button:first-child {
+  padding-inline-start: 0;
+}
+.pr-detail .pr-detail-meta {
   display: grid;
   row-gap: 6px;
+  /* Align the metadata `file-diff` stroke with the 20px text rail (beats `.panel dl` in desktop.css). */
+  padding-inline: calc(var(--pr-detail-pad-x) - var(--pr-file-icon-inset)) var(--pr-detail-pad-x);
 }
 .pr-detail .pr-detail-meta dt {
   flex: 0 0 112px;
@@ -110,9 +123,9 @@
   color: var(--pr-removed);
 }
 .pr-detail .pr-detail-description {
-  padding: 6px 18px;
+  padding: 6px var(--pr-detail-pad-x);
 }
-.pr-detail-description p {
+.pr-detail .pr-detail-description p {
   margin: 12px 0;
   padding: 0;
   font-size: 14px;
@@ -124,7 +137,7 @@
   align-items: center;
   gap: 8px;
   border-bottom: 1px solid var(--line);
-  padding: 4px 14px;
+  padding: 4px var(--pr-detail-pad-x);
   font-size: 12px;
   color: var(--muted);
 }
@@ -157,7 +170,7 @@
   --color-warning-foreground: var(--native-warningForeground);
 }
 .pr-detail-activity .pr-detail-toolbar {
-  padding: 8px 16px;
+  padding: 8px var(--pr-detail-pad-x);
 }
 .pr-activity-heading {
   display: grid;
@@ -170,7 +183,7 @@
   font-size: 12px;
 }
 .pr-activity-body {
-  padding: 16px;
+  padding: 16px var(--pr-detail-pad-x);
   line-height: 1.48;
 }
 .pr-activity-body .ios-pr-timeline p {
@@ -226,14 +239,23 @@
 .pr-check-filter button:hover {
   background: var(--hover);
 }
+.pr-detail-code-section {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
 .pr-detail-code {
   display: flex;
+  flex: 1;
+  min-height: 0;
   align-items: stretch;
 }
 .pr-detail-files {
   flex: 0 0 min(36%, 224px);
   min-width: 0;
-  padding: 6px;
+  /* 20px rail - 6px button padding - 2.5px `file-diff` min-x = 11.5px pill inset, 20px icon ink. */
+  padding: 6px 8px 6px calc(var(--pr-detail-pad-x) - var(--pr-file-pad-x) - var(--pr-file-icon-inset));
   border-right: 1px solid var(--line);
 }
 .pr-detail-files button {
@@ -241,7 +263,7 @@
   align-items: center;
   width: 100%;
   min-height: 28px;
-  padding: 0 6px;
+  padding: 0 var(--pr-file-pad-x);
   gap: 6px;
   border-radius: 5px;
   color: var(--muted);
@@ -270,7 +292,7 @@
   align-items: center;
   gap: 8px;
   min-height: 36px;
-  padding: 5px 10px;
+  padding: 5px var(--pr-detail-pad-x);
   border-bottom: 1px solid var(--line);
 }
 .pr-detail-file-head strong {
@@ -311,7 +333,7 @@
 .pr-detail-line code {
   font: inherit;
   white-space: pre;
-  padding-right: 8px;
+  padding-right: var(--pr-detail-pad-x);
 }
 .pr-detail-line[data-change="+"] {
   background: color-mix(in srgb, var(--pr-added) 11%, transparent);
@@ -338,16 +360,18 @@
   color: light-dark(#306a99, #8dbbd6);
 }
 .pr-detail-unavailable {
-  padding: 16px;
+  padding: 16px var(--pr-detail-pad-x);
 }
 @container (max-width: 540px) {
   .pr-detail-code {
     flex-direction: column;
   }
   .pr-detail-files {
-    flex: auto;
+    flex: none;
     max-height: 148px;
     overflow: auto;
+    padding-inline: calc(var(--pr-detail-pad-x) - var(--pr-file-pad-x) - var(--pr-file-icon-inset))
+      calc(var(--pr-detail-pad-x) - var(--pr-file-pad-x));
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }

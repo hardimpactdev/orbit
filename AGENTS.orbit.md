@@ -51,6 +51,8 @@ Every hand-back notes what contract it satisfies and confirms compliance with th
 
 In Beast and Shark feature Instances, run every compiling `cargo` command through `dev/cargo.sh` (same arguments), never `cargo` directly. It queues on the host's shared build slots and uses warm `sccache`. (`cargo fmt` and `cargo metadata` bypass build slots.)
 
+`dev/cargo.sh` needs Linux, `flock` and Bash 4.1 or later for its build slots. On macOS, or when `flock` or Bash 4.1 is missing, it prints a note and runs plain `cargo` with the same arguments. It still refuses a target dir in a tmpfs `/tmp` on Linux first.
+
 **Worker fast loop (default for implementation & fix tasks):**
 - Run Gateway and proto tests in the feature Instance. For macOS-specific work use the [Apple build environment](monorepo/README.md#builds-and-releases).
 - While iterating, run targeted tests: `dev/cargo.sh test -p <touched-crate> <module_or_test_filter>`.
@@ -101,3 +103,7 @@ dev/regenerate-gateway-api-pins.sh
 ```
 
 It sets the new sha256 in `openapi.source`, runs `cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen` in `conn/apps/server/`, runs `bun install --frozen-lockfile` and `node export.mjs` in `contracts/typescript/`, and updates the digest quoted in `contracts/README.md` and `monorepo/README.md`. Commit what it changes, then run `contracts/check-gateway-api.sh`, `contracts/typescript/check.sh` and `conn/apps/server/tools/check.sh --group rust`.
+
+`contracts/check-gateway-api.sh` runs only on Linux, as the [cross-product verification guide](monorepo/README.md#checks) says. On macOS, report it as `INAPPLICABLE (platform)`.
+
+`dev/regenerate-gateway-api-pins.sh` does not touch `contracts/gateway-inventory/`. Its `inventory.json` and `callers.json` hold facts that no other file owns, such as open admission reasons and the classification of each Gateway caller. Update them by hand when a route or a caller changes, then run `python3 contracts/gateway-inventory/callers.py check` and `python3 contracts/gateway_inventory.py check --require-callers`.

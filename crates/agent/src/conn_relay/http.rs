@@ -77,6 +77,7 @@ impl Session {
         http: &Client,
         workspace: &str,
         call: TaskTurn,
+        thread_known: &(dyn Fn(&str) + Sync),
     ) -> Result<TaskTurnReply, String> {
         let response = mcp_send(self.mcp(http).json(&json!({
             "jsonrpc": "2.0", "id": 0, "method": "initialize",
@@ -97,7 +98,7 @@ impl Session {
             "jsonrpc": "2.0", "method": "notifications/initialized"
         })))
         .await?;
-        let result = prompt(&mcp, workspace, call).await;
+        let result = prompt(&mcp, workspace, call, thread_known).await;
         // Conn keeps transport sessions in memory. An aborted call leaves one to expire.
         let close = http
             .delete(format!("{}/mcp", self.origin))
@@ -366,10 +367,12 @@ struct Project {
 
 const MCP_INVALID: &str = "conn.response_invalid: Conn returned an unreadable MCP answer";
 
+/// Sends `call`'s prompt, on its thread or on one launched for it. `thread_known` hears the thread before the send.
 async fn prompt(
     mcp: &RequestBuilder,
     workspace: &str,
     call: TaskTurn,
+    thread_known: &(dyn Fn(&str) + Sync),
 ) -> Result<TaskTurnReply, String> {
     let thread_id = match call.target {
         TaskTurnTarget::Existing { thread_id } => thread_id,
@@ -397,12 +400,18 @@ async fn prompt(
     if !super::file_id(&thread_id) {
         return Err(MCP_INVALID.into());
     }
-    // Conn assigns its own run ID. Give the agent its thread ID so it can read the
-    // run ID of this prompt, including on the first turn.
-    let prompt = format!(
-        "{}\n\nFor the receipt, read the runId of this prompt with conn_thread_read on thread {}. Pass that runId to ~/.orbit/orbit-receipt.",
-        call.prompt, thread_id
-    );
+    thread_known(&thread_id);
+    // The Tasks extension names this dispatch's request ID in the prompt's `orbit-receipt` command as the receipt's
+    // handoff ID. A prompt from a Gateway before handoff IDs has no such command: give the agent its thread ID so it
+    // can read the run ID Conn assigns this prompt, including on the first turn.
+    let prompt = if names_handoff(&call.prompt, &call.request_id.to_string()) {
+        call.prompt
+    } else {
+        format!(
+            "{}\n\nFor the receipt, read the runId of this prompt with conn_thread_read on thread {}. Pass that runId to ~/.orbit/orbit-receipt.",
+            call.prompt, thread_id
+        )
+    };
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Sent {
@@ -427,6 +436,18 @@ async fn prompt(
     Ok(TaskTurnReply {
         thread_id,
         run_id: sent.run_id,
+    })
+}
+
+/// Whether `prompt` holds the `orbit-receipt` command for `handoff`: the ID as a whole token, followed by a space, a
+/// line end or the end of the prompt.
+fn names_handoff(prompt: &str, handoff: &str) -> bool {
+    let command = format!("~/.orbit/orbit-receipt {handoff}");
+    prompt.match_indices(&command).any(|(at, _)| {
+        prompt[at + command.len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
     })
 }
 
@@ -580,4 +601,29 @@ fn safe_refusal(text: &str) -> bool {
         && !text
             .chars()
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_handoff;
+
+    #[test]
+    fn a_handoff_prompt_names_the_whole_id_in_its_command() {
+        let id = "019b2000-0009-7000-8000-000000000001";
+        for prompt in [
+            format!("Go.\n~/.orbit/orbit-receipt {id} <<'EOF'\n{{}}\nEOF"),
+            format!("Go.\n~/.orbit/orbit-receipt {id}\n"),
+            format!("~/.orbit/orbit-receipt {id}"),
+        ] {
+            assert!(names_handoff(&prompt, id), "{prompt}");
+        }
+        for prompt in [
+            format!("The request {id} is described here."),
+            format!("~/.orbit/orbit-receipt {id}2 <<'EOF'"),
+            format!("~/.orbit/orbit-receipt {id}`"),
+            "~/.orbit/orbit-receipt <handoff-id>".to_owned(),
+        ] {
+            assert!(!names_handoff(&prompt, id), "{prompt}");
+        }
+    }
 }

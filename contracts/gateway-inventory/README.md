@@ -49,6 +49,10 @@ inactive native attention sender, the test-only `list_panels` helper, panel brid
 fixtures, transports); `panel_bridge` names the grants that let an `api.send` panel forward
 any `/api/v1` request.
 
+The callers' `commander` decisions take part in the join. A Commander request that Hub does not
+serve and that has no valid decision fails `check` as a problem without an operation
+(`callers.md`, Commander decisions).
+
 Each served operation gets a `use` summary: `in_tree` (`shipped`, `declared` for an allowlist arm
 or a Conn generated or contract consumer without a call site, `test-only`, or `none`), the
 products, scopes and clients that ship a call, and `outside_tree`, how a client this tree does not
@@ -115,7 +119,7 @@ Conn's (the Desktop toolbar's `instance-resolve` among them); 4 are Orbit's own 
 agent's `gateway-status` and `node-show`, those two on a nested fleet's local Gateway). Every id
 that `conn-orbit`'s 18 allowlist arms permit also has a shipped call, so none counts on an arm
 alone. 2 more are declared only (`conn-environment-unregister`, `operation-cancel`: generated in
-`conn-gateway-api`, no call site). The other 268 have no in-tree client. Swamp exercises all of
+`conn-gateway-api`, no call site). The other 270 have no in-tree client. Swamp exercises all of
 them, and operators' HTTP and MCP clients and panels reach them, so their use is unknown, not
 absent. 11 calls reach no served operation:
 

@@ -26,7 +26,10 @@ pub async fn ensure(
 ) -> ApiResult<GitHubWebhookRoute> {
     let upstream = format!("https://{}", std::net::SocketAddr::new(gateway, 443));
     let policy = orbit_proto::ingress::RestrictedProxy::new(
-        vec![db::github::WEBHOOK_PATH.into()],
+        vec![
+            db::github::WEBHOOK_PATH.into(),
+            db::github::CI_RUNNER_LEASE_PATH.into(),
+        ],
         format!("gateway.{}", state.domain_suffix),
     );
     if let Some(route) = rdb::by_domain(&domain).await?

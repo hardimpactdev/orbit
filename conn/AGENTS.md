@@ -24,7 +24,7 @@ Use a separate worktree for concurrent work. Do not force-push main. Open a pull
 
 ### Build and disk hygiene
 
-Follow [rust-build-hygiene](.agents/skills/rust-build-hygiene/SKILL.md) before any `cargo` run, on every build machine. Each host's free-disk floor, Rust builder concurrency cap, shared targets and disk guard live in that host's configuration and in Recall, not here.
+Follow [rust-build-hygiene](.agents/skills/rust-build-hygiene/SKILL.md) before any `cargo` run, on every build machine. Each host's free-disk floor, Rust builder concurrency cap, shared targets and disk guard live in that host's configuration and in Recall, not here. A task instance has no Recall access. There, use the container's own `CARGO_BUILD_JOBS` and runtime limits instead.
 
 **Build output.** Check free disk before each cargo build and stop under the host's floor. Use `CARGO_INCREMENTAL=0` for one-shot check, clippy and test runs. Don't run `--release` builds outside `tools/check.sh` and release scripts, and afterwards run `cargo clean --release` only on a private target you own, never on a shared `CARGO_TARGET_DIR`. Remove your own target when your branch merges or you go idle. When you seed a target by copying, keep its `CACHEDIR.TAG`. In a shared target, touch changed sources before you build and check the test count.
 

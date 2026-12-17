@@ -1037,3 +1037,109 @@ async fn lowering_task_slots_or_disabling_task_instances_preserves_existing_inst
         "changing task_instances/task_slots must not start any Operation"
     );
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    for (name, ip, slots) in [("beast", "10.44.0.5", 3_u16), ("sabre", "10.44.0.6", 2_u16)] {
+        db::insert_node(name, ip, &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::set_role(name, "app-dev", "active", now).await.unwrap();
+        let settings = orbit_proto::RoleSettings {
+            task_instances: Some(true),
+            task_slots: Some(slots),
+            ..orbit_proto::RoleSettings::default()
+        };
+        db::node_settings::set_settings(name, &settings)
+            .await
+            .unwrap();
+    }
+    let project = db::projects::insert_project(
+        &db::projects::ProjectFields {
+            name: "Shop".into(),
+            slug: "shop".into(),
+            code: "SHP".into(),
+            kind: "laravel-app".into(),
+            repository_url: Some("https://github.com/a/shop".into()),
+            repository_identity: Some("github.com/a/shop".into()),
+            source_access: "github_app".into(),
+            default_branch: Some("main".into()),
+            root: Some("public".into()),
+            node: None,
+            instructions: None,
+            mail: orbit_proto::DevelopmentMail::Mailpit,
+            php_version: None,
+            bun_version: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+
+    let add_instance = |node: &str, name: &str, source: Option<i64>, restricted: bool| {
+        let project_id = project.id;
+        let node = node.to_owned();
+        let name = name.to_owned();
+        async move {
+            let i = db::instances::insert(
+                &db::instances::NewInstance {
+                    project_id,
+                    node,
+                    worker_node: None,
+                    name: name.clone(),
+                    branch: Some(name),
+                    root: None,
+                    domain: None,
+                    source_instance_id: source,
+                    environment: Default::default(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            if restricted {
+                db::instances::restrict_guest(i.id).await.unwrap();
+            }
+            db::instances::set_status(i.id, db::instances::status::ACTIVE, now)
+                .await
+                .unwrap();
+            i.id
+        }
+    };
+
+    let def = add_instance("beast", "default", None, false).await;
+    // Feature Instance on beast must never count.
+    let _feat = add_instance("beast", "feat-1", Some(def), false).await;
+    // 2 awake task copies + 1 asleep task copy on beast -> task_slots_used == 2.
+    let t1 = add_instance("beast", "task-1", Some(def), true).await;
+    let _t2 = add_instance("beast", "task-2", Some(def), true).await;
+    let t_asleep = add_instance("beast", "task-3", Some(def), true).await;
+    db::instances::set_power(t_asleep, db::instances::power::ASLEEP, now)
+        .await
+        .unwrap();
+    // 1 awake task copy on sabre -> task_slots_used == 1.
+    let _s1 = add_instance("sabre", "task-4", Some(def), true).await;
+
+    let (st, show_beast) = call(&s, Method::GET, "/api/v1/nodes/beast", None).await;
+    assert_eq!(st, StatusCode::OK, "{show_beast}");
+    assert_eq!(show_beast["data"]["settings"]["task_slots"], 3);
+    assert_eq!(show_beast["data"]["task_slots_used"], 2);
+
+    let (st, list_body) = call(&s, Method::GET, "/api/v1/nodes", None).await;
+    assert_eq!(st, StatusCode::OK, "{list_body}");
+    let nodes = list_body["data"].as_array().unwrap();
+    let beast = nodes.iter().find(|n| n["name"] == "beast").unwrap();
+    let sabre = nodes.iter().find(|n| n["name"] == "sabre").unwrap();
+    assert_eq!(beast["task_slots_used"], 2);
+    assert_eq!(sabre["task_slots_used"], 1);
+
+    // Sleeping a task copy on beast decrements task_slots_used immediately.
+    db::instances::set_power(t1, db::instances::power::ASLEEP, now)
+        .await
+        .unwrap();
+    let (st, show_beast) = call(&s, Method::GET, "/api/v1/nodes/beast", None).await;
+    assert_eq!(st, StatusCode::OK, "{show_beast}");
+    assert_eq!(show_beast["data"]["task_slots_used"], 1);
+}

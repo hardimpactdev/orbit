@@ -68,14 +68,20 @@ pub fn routes(route: &mut super::Api<'_>) {
     );
 }
 
-/// The routes whose browser state or webhook signature identifies the caller.
+/// The routes whose browser state, webhook signature, or OIDC JWT identifies the caller.
 pub fn public_routes(route: &mut super::Api<'_>) {
     route.get("github:app:register", "/github/app/register", register);
     route.get("github:app:callback", "/github/app/callback", callback);
     route.post("github:webhook", "/github/webhook", webhook);
+    route.post(
+        "ci:runner-lease",
+        "/ci/runner-lease",
+        super::ci_runner_lease::lease,
+    );
     route.http_only("github:app:register");
     route.http_only("github:app:callback");
     route.http_only("github:webhook");
+    route.http_only("ci:runner-lease");
 }
 
 fn github_error(err: GitHubError) -> ApiError {

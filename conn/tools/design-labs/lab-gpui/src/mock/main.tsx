@@ -2,6 +2,7 @@ import {
   Fragment,
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -27,6 +28,8 @@ import {
 } from "./ImageAttachments";
 import { Composer } from "./Composer";
 import { DesktopTooltip } from "./DesktopTooltip";
+import { ThreadHoverCard } from "./ThreadHoverCard";
+import { HOVER_CARD_RADII, type HoverCardRadius } from "./threadHoverCardState";
 import { Icon, Tool } from "./Icon";
 import { SidePanel } from "./Panel";
 import { LabProjectContext } from "./LabProjectContext";
@@ -49,6 +52,8 @@ import {
   panels,
   queueThread,
   backgroundThread,
+  layoutShiftDraft,
+  layoutShiftThread,
   tasks,
   type Panel,
 } from "./fixtures";
@@ -59,6 +64,7 @@ const ThreadCardFeed = lazy(() => import("./ThreadCardFeed"));
 const DesktopRequestDock = lazy(async () => ({
   default: (await import("./ThreadCardFeed")).DesktopRequestDock,
 }));
+const ChatLayoutShift = lazy(() => import("./ChatLayoutShift"));
 
 interface PanelLocation {
   item?: string;
@@ -70,6 +76,8 @@ interface PanelLocation {
 }
 const panelSlug = (panel: Panel) => panel.toLowerCase().replaceAll(" ", "-");
 
+const allThreads = [...comparisonThreads, ...subagentThreads];
+
 function readRoute() {
   const url = new URL(location.href);
   const params = url.searchParams;
@@ -79,7 +87,7 @@ function readRoute() {
   const start = Math.max(1, Number.parseInt(params.get("start") ?? "", 10) || 1);
   const end = Math.max(start, Number.parseInt(params.get("end") ?? "", 10) || start);
   return {
-    thread: [...comparisonThreads, ...subagentThreads].find((t) => t.id === id) ?? delegationThread,
+    thread: allThreads.find((t) => t.id === id) ?? delegationThread,
     panel,
     item: params.get("item") ?? "",
     section: params.get("section") ?? "",
@@ -163,6 +171,7 @@ function DesktopLab() {
   const selections = draftSelections[thread.id] ?? [];
   const [query, setQuery] = useState("");
   const [project, setProject] = useState("");
+  const [projectFromRail, setProjectFromRail] = useState(false);
   const [filter, setFilter] = useState(false);
   const [sidebar, setSidebar] = useState(() => innerWidth >= 760);
   const [maxPanel, setMaxPanel] = useState(false);
@@ -170,6 +179,7 @@ function DesktopLab() {
   const [theme, setTheme] = useState(currentTheme);
   const [opaque, setOpaque] = useState(false);
   const [context, setContext] = useState(false);
+  const [resizing, setResizing] = useState(false);
   const nextMessage = useRef(0);
   const stage = new URLSearchParams(location.search).get("stage");
   const draftExample = stage === "composer";
@@ -179,6 +189,12 @@ function DesktopLab() {
     draftExample ? sampleImages : [],
   );
   const gallery = thread.id === imageGallery.id;
+  const isLayoutShift = thread.id === layoutShiftThread.id;
+  const [layoutShiftRunning, setLayoutShiftRunning] = useState(false);
+  const [layoutShiftComposerKey, setLayoutShiftComposerKey] = useState(0);
+  const layoutShiftSendRef = useRef<((text: string) => void) | null>(null);
+  const layoutShiftStopRef = useRef<(() => void) | null>(null);
+  const resetLayoutShiftComposer = useCallback(() => setLayoutShiftComposerKey((n) => n + 1), []);
   const [sent, setSent] = useState<
     Record<
       string,
@@ -225,6 +241,7 @@ function DesktopLab() {
   const end = useRef<HTMLDivElement>(null);
   const timeline = useRef<HTMLDivElement>(null);
   const chatDock = useRef<HTMLDivElement>(null);
+  const threadListRef = useRef<HTMLDivElement>(null);
   const extra = sent[thread.id];
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep the scroll clearance in sync with the overlaid dock
   useLayoutEffect(() => {
@@ -329,17 +346,47 @@ function DesktopLab() {
   const parentThread = thread.parentId
     ? comparisonThreads.find((t) => t.id === thread.parentId)
     : undefined;
+  // Lab: frame the desktop window inside a 24px abstract-wallpaper stage to inspect outer corner radii.
+  const windowFrame =
+    useLabChoice("Shell", "frame", "Window frame", ["framed", "full"]) === "full"
+      ? "full"
+      : "framed";
+  // Lab: compare the matched 24px four-corner inner shell against the original 24px/14px radii.
+  const shellCorners =
+    useLabChoice("Shell", "corners", "Inner corners", ["matched", "current"]) === "current"
+      ? "current"
+      : "matched";
+  // Lab: tune the sidebar thread hover card's corner radius (defaults to `14px` to match `ThreadDetails`; GPUI is `CARD_RADIUS_PX = 8`).
+  const rawHoverCardRadius = useLabChoice("Shell", "hoverCard", "Hover card", HOVER_CARD_RADII, "14px");
+  const hoverCardRadius: HoverCardRadius = HOVER_CARD_RADII.includes(
+    rawHoverCardRadius as HoverCardRadius,
+  )
+    ? (rawHoverCardRadius as HoverCardRadius)
+    : "14px";
+  const pinHoverCard =
+    useLabChoice("Shell", "pinHoverCard", "Pin hover card", ["off", "on"], "off") === "on";
+  // Lab: compare hiding the 54px far-left workspace rail (moving Settings into the sidebar header) against the current shell.
+  const sideRail =
+    useLabChoice("Shell", "rail", "Side rail", ["hidden", "current"]) === "current"
+      ? "current"
+      : "hidden";
+  const railHidden = sideRail === "hidden";
+  const sidebarMinWidth = railHidden ? 180 : 153;
+  const sidebarMainMin = railHidden ? 640 : 694;
+  // Bypass a workspace selection made from the rail when the rail is hidden so the list cannot stay stranded.
+  const activeProject = railHidden && projectFromRail ? "" : project;
   // Lab: the whole server drops; every row shows the red bolt.
   const server = useLabChoice("Sidebar", "server", "Server", ["connected", "disconnected"]);
   // The open thread's goal (State inspector › Goal): its row shows the goal's state.
   const openGoal = useGoalState(thread.id, thread.status === "goal");
   const matched = comparisonThreads.filter(
     (t) =>
-      (!project || t.project === project) &&
+      (!activeProject || t.project === activeProject) &&
       (t.title + " " + t.project + " " + t.branch).toLowerCase().includes(query.toLowerCase()),
   );
   return (
-    <div className="lab-shell" style={style}>
+    <div className="lab-shell" data-frame={windowFrame} data-theme={theme.appearance} style={style}>
+    <div className="lab-stage">
     <div
       className="desktop"
       data-theme={theme.appearance}
@@ -347,20 +394,39 @@ function DesktopLab() {
       data-sidebar={sidebar}
       data-panel={!!panel}
       data-max-panel={!!panel && maxPanel}
+      data-corners={shellCorners}
+      data-rail={sideRail}
+      style={{ "--hover-card-radius": hoverCardRadius } as CSSProperties}
     >
       <DesktopTooltip />
+      <ThreadHoverCard
+        threads={allThreads}
+        threadListRef={threadListRef}
+        activeThreadId={thread.id}
+        sidebarOpen={sidebar}
+        suppressed={appearanceMenu || filter || details || resizing || !sidebar}
+        pinnedSuppressed={appearanceMenu || !sidebar}
+        pinned={pinHoverCard}
+        dismissKey={`${thread.id}|${panel ?? ""}|${details ? "1" : "0"}|${query}|${activeProject}|${sideRail}|${windowFrame}`}
+        renderProjectIcon={(item) =>
+          item.mark ? <Icon name={item.mark} /> : <ProjectMark name={item.project} />
+        }
+      />
       <div className="traffic" aria-hidden="true">
         <i />
         <i />
         <i />
       </div>
-      {sidebar && (
+      {sidebar && !railHidden && (
         <nav className="rail" aria-label="Workspaces">
           <Tool
             icon="layers"
             label="All projects"
             aria-pressed={!project}
-            onClick={() => setProject("")}
+            onClick={() => {
+              setProject("");
+              setProjectFromRail(false);
+            }}
           />
           {["orbit", "conn"].map((p) => (
             <button
@@ -369,7 +435,11 @@ function DesktopLab() {
               data-tip={p}
               aria-label={p + " workspace"}
               aria-pressed={project === p}
-              onClick={() => setProject(project === p ? "" : p)}
+              onClick={() => {
+                const next = project === p ? "" : p;
+                setProject(next);
+                setProjectFromRail(next !== "");
+              }}
             >
               <Icon name={p === "orbit" ? "orbit" : "conn-mark"} />
             </button>
@@ -404,6 +474,14 @@ function DesktopLab() {
         <aside className="sidebar" aria-label="Threads">
           <header>
             <Tool label="Hide sidebar" icon="sidebar-left" onClick={() => setSidebar(false)} />
+            {railHidden && (
+              <Tool
+                icon="settings"
+                label="Settings"
+                aria-expanded={appearanceMenu}
+                onClick={() => setAppearanceMenu(!appearanceMenu)}
+              />
+            )}
           </header>
           <div className="search-row">
             <label className="search">
@@ -431,17 +509,18 @@ function DesktopLab() {
                     key={p}
                     onClick={() => {
                       setProject(p);
+                      setProjectFromRail(false);
                       setFilter(false);
                     }}
                   >
                     {p || "All projects"}
-                    {p === project && <Icon name="check" />}
+                    {p === activeProject && <Icon name="check" />}
                   </button>
                 ))}
               </div>
             )}
           </div>
-          <div className="thread-list">
+          <div className="thread-list" ref={threadListRef}>
             {matched.map((t, index) => {
               // Idle subagents stay out of the list: only working or waiting ones show.
               const active = (t.subagents ?? []).filter((a) => a.status !== "idle");
@@ -454,6 +533,7 @@ function DesktopLab() {
                 <div className="thread-group">
                   <button
                     className="thread-row"
+                    data-hover-thread-id={t.id}
                     aria-current={t.id === thread.id ? "page" : undefined}
                     onClick={() => open(t.id)}
                   >
@@ -485,6 +565,7 @@ function DesktopLab() {
                     <button
                       className="subagent"
                       key={a.id}
+                      data-hover-thread-id={a.id}
                       aria-current={a.id === thread.id ? "page" : undefined}
                       onClick={() => open(a.id)}
                     >
@@ -522,16 +603,30 @@ function DesktopLab() {
           </div>
           <Seam
             label="Resize sidebar"
-            width={sidebarWidth}
-            onWidth={(w) => setSidebarWidth(Math.max(153, Math.min(w, innerWidth - 694)))}
+            width={Math.max(sidebarMinWidth, sidebarWidth)}
+            onWidth={(w) =>
+              setSidebarWidth(Math.max(sidebarMinWidth, Math.min(w, innerWidth - sidebarMainMin)))
+            }
+            onDraggingChange={setResizing}
           />
         </aside>
       )}
       <main className="conversation">
         <header>
-          {!sidebar && (
-            <Tool icon="sidebar-left" label="Show sidebar" onClick={() => setSidebar(true)} />
-          )}
+          {!sidebar &&
+            (railHidden ? (
+              <span className="header-leading-actions">
+                <Tool icon="sidebar-left" label="Show sidebar" onClick={() => setSidebar(true)} />
+                <Tool
+                  icon="settings"
+                  label="Settings"
+                  aria-expanded={appearanceMenu}
+                  onClick={() => setAppearanceMenu(!appearanceMenu)}
+                />
+              </span>
+            ) : (
+              <Tool icon="sidebar-left" label="Show sidebar" onClick={() => setSidebar(true)} />
+            ))}
           <Icon name="folder" />
           <span className="project-name">{thread.project}</span>
           <span className="slash">/</span>
@@ -582,8 +677,22 @@ function DesktopLab() {
           <div className="chat-thread" data-hero={generalDraft || undefined}>
             <div className="timeline" ref={timeline}>
               {generalDraft && <h1 className="draft-heading">What should we work on?</h1>}
-              <div className="messages" hidden={generalDraft}>
-                {thread.id === "delegation-smoke" ? (
+              <div
+                className={"messages" + (isLayoutShift ? " messages-layout-shift" : "")}
+                hidden={generalDraft}
+              >
+                {isLayoutShift ? (
+                  <Suspense fallback={null}>
+                    <ChatLayoutShift
+                      scrollRef={timeline}
+                      dockRef={chatDock}
+                      sendHandlerRef={layoutShiftSendRef}
+                      stopHandlerRef={layoutShiftStopRef}
+                      onRunningChange={setLayoutShiftRunning}
+                      onResetComposer={resetLayoutShiftComposer}
+                    />
+                  </Suspense>
+                ) : thread.id === "delegation-smoke" ? (
                   <>
                     <button
                       className="agent-line"
@@ -681,10 +790,17 @@ function DesktopLab() {
             </div>
             <div className="chat-dock" ref={chatDock}>
               <Composer
-                key={thread.id + ":" + (editingQueued?.id ?? "")}
+                key={
+                  thread.id +
+                  ":" +
+                  (editingQueued?.id ?? "") +
+                  (isLayoutShift ? ":" + layoutShiftComposerKey : "")
+                }
                 agentSmoke={thread.id === "delegation-smoke"}
-                running={running}
+                running={isLayoutShift ? layoutShiftRunning : running}
                 editing={editingQueued}
+                defaultDraft={isLayoutShift ? layoutShiftDraft : undefined}
+                onStop={isLayoutShift ? () => layoutShiftStopRef.current?.() : undefined}
                 belowPrompt={<GoalStrip threadId={thread.id} hasGoal={thread.status === "goal"} />}
                 abovePrompt={
                   <>
@@ -758,6 +874,10 @@ function DesktopLab() {
                     setEditingQueued(undefined);
                     return;
                   }
+                  if (isLayoutShift) {
+                    layoutShiftSendRef.current?.(message);
+                    return;
+                  }
                   // While a turn runs, a follow-up waits in the tray unless Steer is chosen.
                   if (running && followUp === "Queue") {
                     setQueue([...queue, { id: "queued-" + ++nextMessage.current, text: message }]);
@@ -779,7 +899,7 @@ function DesktopLab() {
               )}
             </div>
           </div>
-          {terminal && <TerminalDrawer project={thread.project} />}
+          {terminal && <TerminalDrawer project={thread.project} onDraggingChange={setResizing} />}
         </article>
       </main>
       {appearanceMenu && (
@@ -823,6 +943,7 @@ function DesktopLab() {
                 width={panelWidth}
                 reverse
                 onWidth={(w) => setPanelWidth(Math.max(360, Math.min(w, innerWidth * 0.7)))}
+                onDraggingChange={setResizing}
               />
             }
             onPanel={(p) => navigate(thread.id, p)}
@@ -834,11 +955,18 @@ function DesktopLab() {
         </LabProjectContext.Provider>
       )}
     </div>
+    </div>
     <LabInspector appearance={theme.appearance} panel={panel} />
     </div>
   );
 }
-function TerminalDrawer({ project }: { project: string }) {
+function TerminalDrawer({
+  project,
+  onDraggingChange,
+}: {
+  project: string;
+  onDraggingChange?: (dragging: boolean) => void;
+}) {
   const [height, setHeight] = useState(280);
   const [clear, setClear] = useState(false);
   const drag = useRef<{ y: number; height: number } | null>(null);
@@ -853,6 +981,7 @@ function TerminalDrawer({ project }: { project: string }) {
         onPointerDown={(e) => {
           drag.current = { y: e.clientY, height };
           e.currentTarget.setPointerCapture(e.pointerId);
+          onDraggingChange?.(true);
         }}
         onPointerMove={(e) => {
           if (drag.current)
@@ -863,8 +992,17 @@ function TerminalDrawer({ project }: { project: string }) {
               ),
             );
         }}
+        onPointerUp={() => {
+          if (drag.current) {
+            drag.current = null;
+            onDraggingChange?.(false);
+          }
+        }}
         onLostPointerCapture={() => {
-          drag.current = null;
+          if (drag.current) {
+            drag.current = null;
+            onDraggingChange?.(false);
+          }
         }}
       />
       <div className="terminal-actions">
@@ -888,11 +1026,13 @@ function Seam({
   width,
   onWidth,
   reverse = false,
+  onDraggingChange,
 }: {
   label: string;
   width: number;
   onWidth: (n: number) => void;
   reverse?: boolean;
+  onDraggingChange?: (dragging: boolean) => void;
 }) {
   const drag = useRef<{ x: number; width: number } | null>(null);
   return (
@@ -906,16 +1046,23 @@ function Seam({
       onPointerDown={(e) => {
         drag.current = { x: e.clientX, width };
         e.currentTarget.setPointerCapture(e.pointerId);
+        onDraggingChange?.(true);
       }}
       onPointerMove={(e) => {
         if (drag.current)
           onWidth(drag.current.width + (e.clientX - drag.current.x) * (reverse ? -1 : 1));
       }}
       onPointerUp={() => {
-        drag.current = null;
+        if (drag.current) {
+          drag.current = null;
+          onDraggingChange?.(false);
+        }
       }}
       onLostPointerCapture={() => {
-        drag.current = null;
+        if (drag.current) {
+          drag.current = null;
+          onDraggingChange?.(false);
+        }
       }}
       onKeyDown={(e) => {
         if (e.key === "ArrowLeft" || e.key === "ArrowRight") {

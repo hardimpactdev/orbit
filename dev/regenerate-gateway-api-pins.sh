@@ -15,10 +15,20 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-digest=$(sha256sum "$repo/docs/openapi.json" | cut -d' ' -f1)
+# GNU coreutils has sha256sum; macOS has shasum. Both print the digest first.
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+digest=$(sha256 "$repo/docs/openapi.json")
 
 echo "== conn-gateway-api: pin $digest and regenerate"
-sed -i "s/^sha256 = \".*\"$/sha256 = \"$digest\"/" "$repo/conn/apps/server/crates/conn-gateway-api/openapi.source"
+# `sed -i` differs between GNU and BSD sed, so write to a temporary file and copy it back over the original,
+# which keeps the file's mode and owner.
+source_file="$repo/conn/apps/server/crates/conn-gateway-api/openapi.source"
+pinned=$(mktemp "${TMPDIR:-/tmp}/openapi.source.XXXXXX")
+trap 'rm -f "$pinned"' EXIT
+sed "s/^sha256 = \".*\"$/sha256 = \"$digest\"/" "$source_file" >"$pinned"
+cmp -s "$pinned" "$source_file" || cat "$pinned" >"$source_file"
 (cd "$repo/conn/apps/server" &&
   cargo run --locked -q --manifest-path crates/conn-gateway-api/Cargo.toml --features gen)
 

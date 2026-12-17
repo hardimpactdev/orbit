@@ -44,6 +44,10 @@ mod site_metrics;
 #[path = "macos/ai_forwarder.rs"]
 mod mac_ai_forwarder;
 #[cfg(all(test, not(target_os = "macos")))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "macos/app_install.rs"]
+mod mac_app_install;
+#[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/app_sign.rs"]
 mod mac_app_sign;
 #[cfg(all(test, not(target_os = "macos")))]
@@ -476,10 +480,14 @@ async fn serve() -> anyhow::Result<()> {
         Err(err) => tracing::warn!(%err, "journal prune failed"),
     }
     let ctx = std::sync::Arc::new(ctx);
-    let conn_relay = std::sync::Arc::new(orbit_agent::conn_relay::Relay::new(
-        observer::conn::Guests(ctx.roles.clone()),
-        executor::roles::instances::WORKSPACE,
-    )?);
+    // The receipt handoff IDs the relay prompted with stay in the agent's own state folder, never in a guest.
+    let conn_relay = std::sync::Arc::new(
+        orbit_agent::conn_relay::Relay::new(
+            observer::conn::Guests(ctx.roles.clone()),
+            executor::roles::instances::WORKSPACE,
+        )?
+        .with_handoffs(std::path::Path::new(&ctx.roles.state).join("conn-handoffs.json")),
+    );
     let conn_events = {
         let relay = conn_relay.clone();
         let client = client.clone();

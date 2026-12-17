@@ -14,11 +14,13 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   participant GH as Git remote<br/>default branch
   %% deviation: drops engine_composed rollout switch (all Operations run natively without Swamp) and adds nullable instructions field on Project — matches built Project schema
-  %% not built yet: task settings (task_check, task_workspace_routed) on project:update
+  %% not built yet: task_workspace_routed setting on project:update
   C->>G: Update a Project<br/>PATCH /api/v1/projects/{project}
   %%> Request:
-  %%> - `PATCH /api/v1/projects/{project}` and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`)
-  %%> - omitted fields stay unchanged; unknown fields and `null` values (other than `instructions: null`, which clears instructions) are refused (`422 validation.failed`)
+  %%> - `PATCH /api/v1/projects/{project}` and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`, `mail`, `php_version`, `bun_version`, `nested_fleet`)
+  %%> - omitted fields stay unchanged; `null` clears `instructions`, `php_version`, `bun_version` and `nested_fleet`; unknown fields and `null` for any other core field are refused (`422 validation.failed`)
+  %%> - with the Tasks extension enabled, the request may also set its Project settings `task_orchestration`, `task_pr_mode`, `task_check` and `task_runner`, and each takes `null`: `task_orchestration: null` goes back to the defaults, `task_pr_mode: null` drops the Project's mode so the Gateway default applies, `task_check: null` clears the check, and `task_runner: null` clears the runner; `task_check` otherwise takes a nonblank command of at most 8192 bytes, containing no NUL characters
+  %%> - a Tasks setting while the Tasks extension is disabled is refused (`409 extension.disabled`)
   Note over G: Authenticate and load Project<br/>WireGuard peer · lookup by slug
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`)
@@ -27,10 +29,12 @@ sequenceDiagram
   D-->>G: Project row or missing
   Note over G: Validate update rules<br/>fields · type · code separation
   %%> Requirements:
-  %%> - at least one updatable field (`422 project.update_required`)
-  %%> - a repository Project cannot become `generic`, and outside a conversion `generic` accepts only `name`, `code`, `instructions`, and `type: "generic"` (`422 validation.failed`)
+  %%> - at least one field to change: a Project field, `nested_fleet`, or an extension setting (`422 project.update_required`); a request with only `nested_fleet` or only Tasks settings, such as `{"task_check": null}`, skips the Project field checks below
+  %%> - a repository Project cannot become `generic`, and outside a conversion `generic` accepts `name`, `code`, `instructions`, `mail`, `php_version`, `bun_version`, `type: "generic"`, `nested_fleet` and extension settings, and refuses `slug`, `repository_url`, `source_access`, `default_branch` and `root` (`422 validation.failed`)
   %%> - a conversion from `generic` sends a repository `type`, `repository_url`, `source_access`, `default_branch`, and `root` together, each following the rules of `project:create`, and nothing else: a missing field, a repository field without a repository `type`, or any other field is refused (`422 validation.failed`), and `code` with a conversion is refused (`422 project.code_update_separate`)
-  %%> - on repository Projects, `code` cannot be combined with source fields (`422 project.code_update_separate`); combining `code` with `name` or `instructions` is allowed
+  %%> - on repository Projects, `code` cannot be combined with source fields (`type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`) (`422 project.code_update_separate`); combining `code` with any other field is allowed
+  %%> - `mail` is `mailpit` or `project`; `php_version` and `bun_version` each name a pinned minor or are `null`
+  %%> - an invalid Tasks setting is refused: `task_orchestration` and `task_pr_mode` with `422 validation_failed` (the Tasks extension's code), `task_check` and `task_runner` with `422 validation.failed`; a refusal saves nothing
   %%> - `nested_fleet` is `null` or an object with `api` (the inner Gateway's `http://<private IPv4>:<port>`), `nodes` (1 to 15 inner node guests), optional `gateway` (its guest, default `gateway`), and optional `inner_size`, `memory` and `swap` (sizes such as `64GiB`), and nothing else (`422 validation.failed`); it names no command
   %%> - changing away from a package type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
   alt valid and unique
@@ -59,6 +63,6 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`
-    %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, or `project.nested_fleet_in_use`
-    %%> - `422 project.update_required`, `project.code_update_separate`, or `validation.failed`
+    %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, `project.nested_fleet_in_use`, or `extension.disabled`
+    %%> - `422 project.update_required`, `project.code_update_separate`, `validation.failed`, or `validation_failed` (an invalid `task_orchestration` or `task_pr_mode`)
   end

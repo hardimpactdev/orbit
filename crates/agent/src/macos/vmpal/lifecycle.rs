@@ -897,7 +897,7 @@ pub(crate) mod fake {
                     }
                 }
                 VmpalCommand::Exec { command, .. }
-                    if command.len() == 9 && command[2].contains("checkout --quiet -B") =>
+                    if command.len() == 11 && command[2].contains("checkout --quiet -B") =>
                 {
                     ok(&format!("{}\n", command[7]))
                 }
@@ -1056,7 +1056,7 @@ mod tests {
         // The checkout script sets `origin` to the plain URL.
         let checkout = guest_commands(&host)
             .into_iter()
-            .find(|c| c.len() == 9 && c[2].contains("checkout --quiet -B"))
+            .find(|c| c.len() == 11 && c[2].contains("checkout --quiet -B"))
             .unwrap();
         assert_eq!(
             checkout[5..],
@@ -1064,7 +1064,9 @@ mod tests {
                 "main",
                 "orbit/task-7",
                 BASE_COMMIT,
-                "https://github.com/acme/shop.git"
+                "https://github.com/acme/shop.git",
+                orbit_git::DEFAULT_USER_NAME,
+                orbit_git::DEFAULT_USER_EMAIL,
             ]
         );
     }
