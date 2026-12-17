@@ -164,6 +164,7 @@ REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("conn-ios-checks.yml", "apple"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_STUDIO_RUNS_ON,
+    ("apple-signing-inputs.yml", "build-orbit"): ORBIT_NICK_RUNS_ON,
     ("ci.yml", "rust"): _self_hosted_linux_runs_on(
         "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust == 'orbit-linux'"
     ),
@@ -605,6 +606,7 @@ class WorkflowTests(unittest.TestCase):
                 ("conn-checks.yml", "contracts"),
                 ("apple-signing-inputs.yml", "build-station"),
                 ("apple-signing-inputs.yml", "build-commander"),
+                ("apple-signing-inputs.yml", "build-orbit"),
                 ("conn-server-release.yml", "macos"),
                 ("conn-server-release.yml", "verify-signed"),
             },
@@ -880,6 +882,7 @@ class WorkflowTests(unittest.TestCase):
             ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
             ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
+            ("apple-signing-inputs.yml", "build-orbit", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
             ("ci.yml", "rust", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust": "orbit-linux"}),
             ("ci.yml", "rust-clippy", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust_clippy": "orbit-linux"}),
             ("ci.yml", "nats", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_nats": "orbit-linux"}),
@@ -2464,6 +2467,7 @@ class WorkflowTests(unittest.TestCase):
                             self.assertRegex(key, r"-(macos|ios)27-")
                             self.assertTrue(key.startswith(prefix), (key, prefix))
         self.assertEqual(apple, ["apple-signing-inputs.yml build-station", "apple-signing-inputs.yml build-commander",
+                                 "apple-signing-inputs.yml build-orbit",
                                  "ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
                                  "conn-server-release.yml verify-signed",
@@ -2511,6 +2515,7 @@ class WorkflowTests(unittest.TestCase):
             ("ci.yml", "release-agent-darwin"),
             ("apple-signing-inputs.yml", "build-station"),
             ("apple-signing-inputs.yml", "build-commander"),
+            ("apple-signing-inputs.yml", "build-orbit"),
             ("conn-server-release.yml", "macos"),
             ("conn-server-release.yml", "verify-signed"),
         ):
@@ -2761,6 +2766,7 @@ class WorkflowTests(unittest.TestCase):
                 "build-station", "attest-station", "verify-station",
                 "attest-technician", "verify-technician",
                 "build-commander", "attest-commander", "verify-commander",
+                "build-orbit", "attest-orbit", "verify-orbit",
             },
         )
         for job_name, job in jobs.items():
@@ -2793,6 +2799,7 @@ class WorkflowTests(unittest.TestCase):
             (rs.STATION_DARWIN, ("build-station", "attest-station", "verify-station")),
             (rs.TECHNICIAN_DARWIN, (None, "attest-technician", "verify-technician")),
             (rs.COMMANDER_MACOS, ("build-commander", "attest-commander", "verify-commander")),
+            (rs.ORBIT_MACOS, ("build-orbit", "attest-orbit", "verify-orbit")),
         ):
             spec = asp.TARGETS[target]
             if build_key:
@@ -2815,7 +2822,12 @@ class WorkflowTests(unittest.TestCase):
 
         # Every job's `if:` refuses PRs, merge groups, dispatches, tags, non-main branches, and forks.
         for job_name, job in jobs.items():
-            target_flag = "station" if "station" in job_name else ("technician" if "technician" in job_name else "commander")
+            target_flag = (
+                "station" if "station" in job_name else
+                "technician" if "technician" in job_name else
+                "orbit" if "orbit" in job_name else
+                "commander"
+            )
             good = {
                 "github.event_name": "push",
                 "github.ref": "refs/heads/main",
@@ -3146,7 +3158,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             set(wf["on"]["workflow_call"]["outputs"]),
-            {"station_attempt", "technician_attempt", "commander_attempt"},
+            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt"},
         )
 
         # 2. Execute the real "Require same run attempt" step scripts across publish, attest-*, verify-*.
@@ -3181,6 +3193,7 @@ class WorkflowTests(unittest.TestCase):
             "attest-station", "verify-station",
             "attest-technician", "verify-technician",
             "attest-commander", "verify-commander",
+            "attest-orbit", "verify-orbit",
         ):
             steps = wf["jobs"][job_key]["steps"]
             self.assertEqual(steps[0]["name"], "Require same run attempt", job_key)
@@ -3773,15 +3786,20 @@ class WorkflowTests(unittest.TestCase):
             s["run"] for s in wf["jobs"]["verify-commander"]["steps"]
             if s.get("name") == "Confirm verified Commander artifact record"
         )
+        orbit_confirm = next(
+            s["run"] for s in wf["jobs"]["verify-orbit"]["steps"]
+            if s.get("name") == "Confirm verified Orbit artifact record"
+        )
 
         # Confirm uses a single YAML scalar run anchor (&confirm_verified_artifact) on Station
-        # aliased by Technician and Commander (never << merge keys), keeping all 3 step runs identical.
+        # aliased by Technician, Commander, and Orbit (never << merge keys), keeping all 4 step runs identical.
         raw_wf = (WORKFLOWS / "apple-signing-inputs.yml").read_text(encoding="utf-8")
         self.assertEqual(raw_wf.count("run: &confirm_verified_artifact |"), 1)
-        self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 2)
+        self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 3)
         self.assertNotRegex(raw_wf, r"(?m)^\s*<<\s*:")
         self.assertEqual(station_confirm, tech_confirm)
         self.assertEqual(station_confirm, cmd_confirm)
+        self.assertEqual(station_confirm, orbit_confirm)
 
         confirm_targets = {
             "station": (
@@ -3817,6 +3835,16 @@ class WorkflowTests(unittest.TestCase):
                     "ZIP_BYTES": "1234",
                     "CEF_PIN_STATUS": "pinned",
                     "CEF_RELEASE_TAG": sample_cef_tag,
+                },
+            ),
+            "orbit": (
+                orbit_confirm,
+                "orbit-darwin-arm64",
+                "### Verified Orbit Signing Input",
+                {
+                    "ZIP_NAME": "orbit-0.1.0-macos-arm64-unsigned.zip",
+                    "ZIP_SHA256": "c" * 64,
+                    "ZIP_BYTES": "1234",
                 },
             ),
         }
@@ -3963,8 +3991,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("artifact_id=424242\n", out)
             self.assertIn("artifact_digest=sha256:" + "b" * 64 + "\n", out)
 
-        # Transient read-after-upload 404 -> valid succeeds with short bounded backoff across all 3 targets.
-        for target_key in ("station", "technician", "commander"):
+        # Transient read-after-upload 404 -> valid succeeds with short bounded backoff across all 4 targets.
+        for target_key in ("station", "technician", "commander", "orbit"):
             target_slug = confirm_targets[target_key][1]
             art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
             valid_record = {
@@ -3994,7 +4022,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn(f"artifact_name={art_name}\n", out)
 
         # List-only transient HTTP 404 -> valid retries ONLY the run-artifacts endpoint (never re-fetches artifact by ID).
-        for target_key in ("station", "technician", "commander"):
+        for target_key in ("station", "technician", "commander", "orbit"):
             target_slug = confirm_targets[target_key][1]
             art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
             valid_record = {

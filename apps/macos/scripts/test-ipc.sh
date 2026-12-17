@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Tests OrbitCore (the socket IPC) and compiles the onboarding state, as CI's macOS IPC check
-# (.github/workflows/macos-ipc.yml) and monorepo/check.py run it. The full app links a private
-# DesignKit checkout; these targets use only the macOS SDK, so they build in a separate package.
+# Tests OrbitCore (the socket IPC), the onboarding state, and inlined Heroicons, as CI's macOS
+# IPC check (.github/workflows/macos-ipc.yml) and monorepo/check.py run it.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 package="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/OrbitIPCTests.XXXXXX")"
 trap 'rm -rf "$package"' EXIT
 mkdir -p "$package/Sources/OrbitApp"
 cp -R Sources/OrbitCore "$package/Sources"
-cp Sources/OrbitApp/{DaemonRegistration,OrbitMark,OrbitState,TechnicianSignature}.swift "$package/Sources/OrbitApp"
+cp Sources/OrbitApp/{DaemonRegistration,DesignTokens,OrbitMark,OrbitState,TechnicianSignature}.swift "$package/Sources/OrbitApp"
 cp -R Tests "$package"
 cat > "$package/Package.swift" <<'SWIFT'
 // swift-tools-version: 6.2

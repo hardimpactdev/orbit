@@ -56,6 +56,7 @@ const MAX_CHECKSUM_BYTES: u64 = 512;
 pub(super) enum RetainedTarget {
     AgentStation,
     Commander,
+    OrbitApp,
     DarwinTechnician,
     ChromiumCefArm64,
 }
@@ -599,7 +600,9 @@ fn validate_binding_receipt_keys(
     };
     let allowed = match expected_receipt {
         SignReceipt::App(receipt) => match receipt.bundle {
-            ApprovedBundle::Station | ApprovedBundle::OrbitAgent => APP_RECEIPT_FIELDS,
+            ApprovedBundle::Station | ApprovedBundle::OrbitAgent | ApprovedBundle::Orbit => {
+                APP_RECEIPT_FIELDS
+            }
             ApprovedBundle::ConnGpui => COMMANDER_APP_RECEIPT_FIELDS,
         },
         SignReceipt::Binary(_) => BINARY_RECEIPT_FIELDS,
@@ -1135,6 +1138,7 @@ impl RetainedBinding {
         match self.target {
             RetainedTarget::Commander => "macos/commander",
             RetainedTarget::AgentStation => "macos/station",
+            RetainedTarget::OrbitApp => "macos/orbit",
             RetainedTarget::DarwinTechnician => "macos/technician",
             RetainedTarget::ChromiumCefArm64 => "macos/chromium",
         }
@@ -1148,6 +1152,7 @@ impl RetainedBinding {
             },
             RetainedTarget::Commander
             | RetainedTarget::AgentStation
+            | RetainedTarget::OrbitApp
             | RetainedTarget::DarwinTechnician => self.source_commit.clone(),
         }
     }

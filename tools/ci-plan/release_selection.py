@@ -48,9 +48,11 @@ STATION_LINUX = "station-linux-x86_64"
 STATION_DARWIN = "station-darwin-arm64"
 COMMANDER_MACOS = "commander-darwin-arm64"
 COMMANDER_IOS = "commander-ios-arm64"
+ORBIT_MACOS = "orbit-darwin-arm64"
 
 # Every shipped artifact, by stable ID. Hub is the Orbit Gateway, Technician the Orbit agent, Agent
-# Station the Conn Server, Commander Conn Desktop (GPUI, macOS) and Conn for iPhone.
+# Station the Conn Server, Commander Conn Desktop (GPUI, macOS) and Conn for iPhone, and Orbit the
+# macOS menu-bar app (Orbit.app).
 COMPONENTS = {
     HUB: {"component": "hub", "platform": "linux-x86_64"},
     TECHNICIAN_LINUX: {"component": "technician", "platform": "linux-x86_64"},
@@ -59,6 +61,7 @@ COMPONENTS = {
     STATION_DARWIN: {"component": "station", "platform": "darwin-arm64"},
     COMMANDER_MACOS: {"component": "commander", "platform": "darwin-arm64"},
     COMMANDER_IOS: {"component": "commander", "platform": "ios-arm64"},
+    ORBIT_MACOS: {"component": "orbit", "platform": "darwin-arm64"},
 }
 STATION = (STATION_LINUX, STATION_DARWIN)
 
@@ -121,7 +124,10 @@ RELEASE_WORKFLOWS = {
         "release-binaries": (HUB, TECHNICIAN_LINUX), "release-agent-darwin": (TECHNICIAN_DARWIN,)},
     ".github/workflows/conn-server-release.yml": {"linux": (STATION_LINUX,), "macos": (STATION_DARWIN,)},
     ".github/workflows/apple-signing-inputs.yml": {
-        "build-station": (STATION_DARWIN,), "build-commander": (COMMANDER_MACOS,)},
+        "build-station": (STATION_DARWIN,),
+        "build-commander": (COMMANDER_MACOS,),
+        "build-orbit": (ORBIT_MACOS,),
+    },
 }
 # The exporter that writes docs/openapi.json: in no product's Cargo graph.
 EXPORTER = "contracts/gateway-openapi/"
@@ -963,8 +969,17 @@ def _orbit(root, paths, result, current, base, unknown):
         if path.startswith("crates/") and member is None:
             result.uncertain(path, "under crates/ but in no root workspace member")
             continue
-        if path.startswith(surfaces.MACOS_APP) and not plan.test_path(path):
-            result.uncertain(path, "Orbit.app (apps/macos) has no release job; it is not mapped to an artifact")
+        if path.startswith(surfaces.MACOS_APP):
+            rel = path.removeprefix(surfaces.MACOS_APP)
+            rel_parts = PurePosixPath(rel).parts
+            if (
+                not plan.test_path(path)
+                and "Tests" not in rel_parts
+                and not rel.startswith("scripts/test-")
+                and not path.endswith(".md")
+                and name != ".gitignore"
+            ):
+                result.add((ORBIT_MACOS,), f"{path}: Orbit.app source, resource, or packaging input", path)
             continue
         if path in RELEASE_WORKFLOWS:
             _workflow(root, path, base, result)

@@ -109,6 +109,20 @@ TARGETS = {
         ),
         "unpinned_bootstrap_step": COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
     },
+    rs.ORBIT_MACOS: {
+        "output_key": "apple_sign_orbit",
+        "signing_enabled": True,
+        "stage_artifact_prefix": "apple-signing-stage-orbit-darwin-arm64",
+        "verified_artifact_prefix": "apple-signing-verified-orbit-darwin-arm64",
+        "build_job": f"{CALLER_JOB_NAME} / Build Orbit unsigned (macos-arm64)",
+        "attest_job": f"{CALLER_JOB_NAME} / Attest Orbit unsigned provenance",
+        "verify_job": f"{CALLER_JOB_NAME} / Verify Orbit unsigned provenance",
+        "verify_steps": (
+            "Verify Orbit provenance and bundle",
+            "Upload verified Orbit signing input",
+            "Confirm verified Orbit artifact record",
+        ),
+    },
 }
 
 
@@ -226,6 +240,7 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
             rs.TECHNICIAN_DARWIN in artifacts and rs.TECHNICIAN_DARWIN in current_releases
         ),
         "apple_sign_commander": rs.COMMANDER_MACOS in artifacts,
+        "apple_sign_orbit": rs.ORBIT_MACOS in artifacts,
         POLAR_OUTPUT_KEY: rs.COMMANDER_IOS in artifacts,
         CHROMIUM_OUTPUT_KEY: chromium_changed,
     }

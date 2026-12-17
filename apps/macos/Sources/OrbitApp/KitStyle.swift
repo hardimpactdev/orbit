@@ -1,5 +1,4 @@
 import AppKit
-import DesignKit
 import SwiftUI
 
 /// Exact text & semantic colors matching `tools/design-labs/lab-macos/src/index.css` and `DesignKit`.
