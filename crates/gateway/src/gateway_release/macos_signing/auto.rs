@@ -3103,6 +3103,7 @@ where
     };
 
     let release_version = bound.artifact.release_version().map(str::to_owned);
+    let signed_cef_runtime = bound.artifact.signed_cef_runtime().cloned();
     let input_sha256 = bound.input_sha256.clone();
     let input_bytes = bound.input_bytes;
 
@@ -3222,6 +3223,11 @@ where
                 "run_id": candidate.run_id,
                 "run_attempt": candidate.run_attempt,
             });
+            if let Some(cef) = signed_cef_runtime.as_ref()
+                && let Some(map) = metadata.as_object_mut()
+            {
+                map.insert("signed_cef_runtime".into(), json!(cef));
+            }
             if let Some(binary) = retained.signed.binary_receipt()
                 && let Some(map) = metadata.as_object_mut()
             {
