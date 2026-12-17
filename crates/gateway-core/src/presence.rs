@@ -658,13 +658,14 @@ pub async fn take_put(
         admit(&hb).await?
     };
     let node = hb.node.clone();
-    // An online agent that now runs another version was updated (or replaced) without going offline.
-    let updated = state
+    // A new agent process on a node that stayed online: an update or any restart fits inside the presence window, and
+    // every agent reports the same `version`, so the process's own start time is what changes.
+    let restarted = state
         .presence
         .online_heartbeat(&node)
-        .is_some_and(|known| known.version != hb.version);
+        .is_some_and(|known| known.started_at != hb.started_at);
     let came_online = state.presence.put(hb, at);
-    if updated && !came_online {
+    if restarted && !came_online {
         let node = node.clone();
         laravel::task::spawn(async move {
             if linux_app_dev(&node).await {

@@ -635,3 +635,78 @@ async fn an_agent_coming_back_parks_no_task_that_must_stay_awake(_app: Applicati
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sleeps(&fake), 0);
 }
+
+#[laravel::test(app = app)]
+async fn a_park_reads_usage_before_it_takes_the_task_so_a_start_meanwhile_is_not_refused(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    // The reviewer's thread is known, so the park takes a usage reading from the task instance first.
+    tasks_store::sql(
+        "UPDATE task_agents SET environment_id = 'env', conversation_id = 'thread-1' WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .statement()
+    .await
+    .unwrap();
+    let fake = fake("awake").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.metrics_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let host = fake.host();
+    let parking =
+        laravel::task::spawn(async move { park::consider(&host, group.id).await.unwrap() });
+    for _ in 0..400 {
+        if fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst) > 0);
+
+    // The Conn Server is slow to answer: the task lock is free all along, so `task:start` or `task:complete`
+    // (which take it with `try_lock`) is not refused `extension.busy`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(fake.task_locks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(sleeps(&fake), 0);
+    gate.notify_one();
+    assert!(parking.await.unwrap());
+    assert_eq!(fake.power(), "asleep");
+}
+
+#[laravel::test(app = app)]
+async fn a_round_that_starts_during_the_usage_reading_keeps_the_task_awake(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    tasks_store::sql(
+        "UPDATE task_agents SET environment_id = 'env', conversation_id = 'thread-1' WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .statement()
+    .await
+    .unwrap();
+    let fake = fake("awake").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.metrics_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let host = fake.host();
+    let parking =
+        laravel::task::spawn(async move { park::consider(&host, group.id).await.unwrap() });
+    for _ in 0..400 {
+        if fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Feedback arrives while the park reads usage: the check under the task lock sees the round and does not park.
+    *fake.metrics_gate.lock().unwrap() = None;
+    assert_eq!(
+        record_feedback(group.id, feedback()).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    gate.notify_one();
+    assert!(!parking.await.unwrap());
+    assert_eq!(sleeps(&fake), 0);
+    assert_eq!(fake.power(), "awake");
+}

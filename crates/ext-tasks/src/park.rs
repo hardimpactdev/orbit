@@ -14,7 +14,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use orbit_extension::{Host, HostResult, OperationStatus};
+use orbit_extension::{Host, HostResult, OperationFacts, OperationStatus};
 
 use crate::{
     SLUG,
@@ -23,14 +23,37 @@ use crate::{
     tasks, workflow,
 };
 
-/// Looks at parking task `task` in the background, after the caller's task lock is released.
+/// How many parks [`schedule`] started that have not ended yet.
+static PENDING: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// Waits until every park [`schedule`] started so far has ended. Tests use it; the Gateway never waits for a park.
+pub(crate) async fn settled() {
+    let _ = PENDING.subscribe().wait_for(|pending| *pending == 0).await;
+}
+
+/// Looks at parking task `task` in the background, after the caller's task lock is released. [`settled`] waits for
+/// the part that can take the task lock: the checks and the record of the sleep, not the sleep on the node.
 pub(crate) fn schedule(task: i64) {
+    PENDING.send_modify(|pending| *pending += 1);
     laravel::task::spawn(async move {
-        let host: Arc<dyn Host> = match laravel::resolve::<dyn Host>().await {
-            Ok(host) => host.into(),
-            Err(_) => return,
+        let mut pending = Some(Pending);
+        let result = match laravel::resolve::<dyn Host>().await {
+            Ok(host) => {
+                let host: Arc<dyn Host> = host.into();
+                match begin(&host, task).await {
+                    Ok(Some((instance, operation))) => {
+                        drop(pending.take());
+                        finish(&host, task, instance, operation).await
+                    }
+                    Ok(None) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(_) => Ok(false),
         };
-        if let Err(error) = consider(&host, task).await {
+        drop(pending);
+        if let Err(error) = result {
             tracing::warn!(
                 task,
                 code = error.code,
@@ -38,6 +61,15 @@ pub(crate) fn schedule(task: i64) {
             );
         }
     });
+}
+
+/// One park counted by [`settled`] until it is dropped.
+struct Pending;
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        PENDING.send_modify(|pending| *pending -= 1);
+    }
 }
 
 /// How long a park waits for its sleep Operation without the task lock: core's answer timeout for a power order, and a
@@ -50,45 +82,80 @@ const SLEEP_WAIT: Duration = Duration::from_secs(6 * 60 + 30);
 /// instance held and goes through the wake (`tasks.wake` waits for the sleep, then wakes it). Answers whether it parked.
 /// Errors are the Gateway database's only: a sleep that does not happen changes nothing.
 pub(crate) async fn consider(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
-    let lock = host.lock(SLUG, &task.to_string()).await?;
-    if !host.extension_enabled(SLUG).await? {
-        return Ok(false);
+    match begin(host, task).await? {
+        Some((instance, operation)) => finish(host, task, instance, operation).await,
+        None => Ok(false),
     }
+}
+
+/// The part of [`consider`] up to the sleep: checks the task, takes the usage reading and, under the task lock, checks
+/// again and starts the sleep. Answers the task instance and its running sleep Operation, or `None` when the task does
+/// not park now.
+async fn begin(host: &Arc<dyn Host>, task: i64) -> HostResult<Option<(i64, OperationFacts)>> {
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(None);
+    }
+    // A first look without the task lock: a task that cannot park takes no lock and reads nothing.
     let Some(instance) = parkable(&**host, task).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    // The last usage reading, while the task instance is awake: completing or cancelling a parked task reads none.
+    // The last usage reading, while the task instance is awake, so completing or cancelling a parked task reads none.
+    // It talks to the task instance, so it runs before the task lock: a `task:start` or `task:complete` that comes now
+    // is not refused `extension.busy`. A round that started since would fail the check below, so a parked task's
+    // agents did no work after this reading.
     if let Ok(id) = u64::try_from(instance) {
         workflow::complete(&**host, task, id).await?;
     }
+    // Under the task lock only the check again and the record of the sleep Operation, which holds the task instance.
+    let lock = host.lock(SLUG, &task.to_string()).await?;
+    if parkable(&**host, task).await? != Some(instance) {
+        return Ok(None);
+    }
     let sleep = host.instance_sleep_frozen(instance).await;
     drop(lock);
-    // The code the sleep refused or failed with, if it did not put the task instance to sleep.
-    let refused = match sleep {
-        Ok(None) => return Ok(false),
-        Ok(Some(operation)) => match host.wait_operation(operation.id, SLEEP_WAIT).await {
-            Ok(ended) if ended.status == OperationStatus::Succeeded => None,
-            Ok(ended) => Some(
-                ended
-                    .error_code
-                    .unwrap_or_else(|| "instance.sleep_failed".into()),
-            ),
-            Err(error) => Some(error.code.to_owned()),
-        },
+    match sleep {
+        Ok(Some(operation)) => Ok(Some((instance, operation))),
+        Ok(None) => Ok(None),
+        Err(error) => {
+            refused(task, instance, error.code);
+            Ok(None)
+        }
+    }
+}
+
+/// The part of [`consider`] after the sleep started, without the task lock: waits for the sleep. Answers whether it
+/// parked.
+async fn finish(
+    host: &Arc<dyn Host>,
+    task: i64,
+    instance: i64,
+    operation: OperationFacts,
+) -> HostResult<bool> {
+    let failed = match host.wait_operation(operation.id, SLEEP_WAIT).await {
+        Ok(ended) if ended.status == OperationStatus::Succeeded => None,
+        Ok(ended) => Some(
+            ended
+                .error_code
+                .unwrap_or_else(|| "instance.sleep_failed".into()),
+        ),
         Err(error) => Some(error.code.to_owned()),
     };
-    if let Some(code) = refused {
-        tracing::info!(
-            task,
-            instance,
-            code,
-            "The waiting task's task instance stays awake"
-        );
+    if let Some(code) = failed {
+        refused(task, instance, &code);
         return Ok(false);
     }
     tasks::transaction(async { workflow::changed(task).await }).await?;
     tracing::info!(task, instance, "Parked the waiting task's task instance");
     Ok(true)
+}
+
+fn refused(task: i64, instance: i64, code: &str) {
+    tracing::info!(
+        task,
+        instance,
+        code,
+        "The waiting task's task instance stays awake"
+    );
 }
 
 /// Task `task`'s awake Linux task instance when the task only waits on its open pull request, read under the task

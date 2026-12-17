@@ -770,21 +770,33 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
     settle_linux_wakeups().await;
     assert!(task_copy(project, &waiter).await.is_none());
 
-    // The rollout reaches the node: its online agent reports the new release.
+    let put = async |beat: &orbit_proto::Heartbeat| {
+        let now = Utc::now();
+        orbit_gateway_core::presence::take_put(
+            &s,
+            "beast",
+            &serde_json::to_vec(beat).unwrap(),
+            now,
+            now,
+        )
+        .await
+        .expect("the heartbeat is taken");
+    };
+    // The old agent process keeps beating: no event, nothing is tried again.
+    let old = s.presence.online_heartbeat("beast").unwrap();
+    put(&old).await;
+    settle_linux_wakeups().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(sleeps(), 1);
+
+    // The rollout reaches the node: a new agent process takes over within the presence window, so the node never goes
+    // offline, and it reports the same `version` as every agent does. Its own start time is new.
     AGENT_UPDATED.store(true, Ordering::SeqCst);
-    let mut beat = orbit_gateway_core::presence::test_beat("beast");
-    beat.version = "0.2.0".into();
-    beat.seal_key = agent.seal_key("beast");
-    let now = Utc::now();
-    orbit_gateway_core::presence::take_put(
-        &s,
-        "beast",
-        &serde_json::to_vec(&beat).unwrap(),
-        now,
-        now,
-    )
-    .await
-    .expect("the heartbeat is taken");
+    let mut beat = old.clone();
+    beat.started_at = old.started_at + chrono::Duration::seconds(5);
+    beat.sent_at = beat.started_at;
+    assert_eq!(beat.version, old.version);
+    put(&beat).await;
     settle_linux_wakeups().await;
     settle_sleeps(2).await;
     assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "asleep");
@@ -794,16 +806,8 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
     let created = wait_create_for(&s, admitted.id).await;
     assert_eq!(created["status"], "succeeded", "{created}");
 
-    // The same agent version again is no event: nothing else is tried.
-    orbit_gateway_core::presence::take_put(
-        &s,
-        "beast",
-        &serde_json::to_vec(&beat).unwrap(),
-        now,
-        now,
-    )
-    .await
-    .expect("the heartbeat is taken");
+    // The new process's next heartbeats are no event either.
+    put(&beat).await;
     settle_linux_wakeups().await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(sleeps(), 2);

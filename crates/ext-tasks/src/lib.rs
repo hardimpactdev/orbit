@@ -288,7 +288,10 @@ impl Extension for Tasks {
 
     /// Waits until every wake of a macOS host's task VM queue sent so far has been drained.
     fn background_settled(&self) -> BoxFuture<'_, ()> {
-        Box::pin(queue::settled())
+        Box::pin(async {
+            queue::settled().await;
+            park::settled().await;
+        })
     }
 
     fn destroying_project(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {

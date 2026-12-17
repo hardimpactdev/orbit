@@ -52,6 +52,9 @@ struct Fake {
     /// How many task locks are held now, and whether one was held while a freeze-only sleep ran on the node.
     task_locks: Arc<std::sync::atomic::AtomicUsize>,
     locked_during_sleep: Mutex<bool>,
+    /// While set, a usage reading waits for it, as one a slow Conn Server answers; and how many readings started.
+    metrics_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    metrics_reads: std::sync::atomic::AtomicUsize,
     /// Lock keys another request holds now: `try_lock` refuses them, as the Gateway does.
     busy: Mutex<Vec<String>>,
     calls: Mutex<Vec<&'static str>>,
@@ -370,6 +373,12 @@ impl Host for Fake {
         _call: orbit_proto::rpc::TaskMetrics,
     ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>> {
         Box::pin(async move {
+            self.metrics_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.metrics_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             Err(Refusal::conflict(
                 "conn.instance_unavailable",
                 "No metrics.",

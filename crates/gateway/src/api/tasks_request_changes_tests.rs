@@ -678,8 +678,11 @@ async fn refused_and_lost_dispatches_recover_and_a_concurrent_complete_never_rel
         assert_eq!(conn.carrying(F1), 0);
         let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
         assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.not_completable"), "{body}");
-        // A restart does not resend a refused turn on its own; task:start does, with the same feedback.
+        // A restart does not resend a refused turn on its own; task:start does, with the same feedback. The restart's
+        // background parks end first, so the start never meets one (a park takes the task lock only to check and to
+        // record its sleep).
         crate::extensions::reconcile_runtime("tasks").await;
+        crate::extensions::settle_background().await;
         assert_eq!(conn.carrying(F1), 0);
         let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/start"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -695,6 +698,7 @@ async fn refused_and_lost_dispatches_recover_and_a_concurrent_complete_never_rel
         let state = app.resolve::<crate::AppState>().await;
         crate::operations::resume(&state).await.unwrap();
         crate::extensions::reconcile_runtime("tasks").await;
+        crate::extensions::settle_background().await;
         let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/start"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         lifecycle_done(&app, &body["data"], "tasks.provision").await;
