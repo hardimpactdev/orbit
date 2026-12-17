@@ -261,6 +261,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             orbit_proto::macos_signing::error_code::HOST_REFUSED,
             "macos.app_sign runs on macOS host mini only",
         )),
+        action::MACOS_APP_INSTALL => Err(ActionError::coded(
+            orbit_proto::macos_app_install::error_code::HOST_REFUSED,
+            "macos.app_install runs on macOS nodes only",
+        )),
         action::MACOS_POLAR_RELEASE => Err(ActionError::coded(
             orbit_proto::polar_release::error_code::HOST_REFUSED,
             "macos.polar_release runs on physical macOS host nick only",
@@ -799,6 +803,18 @@ pub(crate) mod tests {
         assert_eq!(
             res.error_code.as_deref(),
             Some(orbit_proto::macos_signing::error_code::HOST_REFUSED)
+        );
+    }
+
+    #[test]
+    fn linux_executor_refuses_macos_app_install_with_host_refused() {
+        let ctx = ctx();
+        let r = req(action::MACOS_APP_INSTALL);
+        let res = dispatch(&ctx, &r);
+        assert!(!res.ok);
+        assert_eq!(
+            res.error_code.as_deref(),
+            Some(orbit_proto::macos_app_install::error_code::HOST_REFUSED)
         );
     }
 
