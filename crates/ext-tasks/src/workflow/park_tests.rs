@@ -996,3 +996,82 @@ async fn an_approval_flag_stays_awake_for_the_operator(_app: Application) {
     let fake = fake("awake").await;
     stays_awake(&fake, group.id).await;
 }
+
+#[laravel::test(app = app)]
+async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_work_settled(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread_id = agent.conversation_id.unwrap();
+    let run_id = match &store::workflow(group.id).await.unwrap().unwrap().step {
+        Step::Agent(active) => match &active.turn {
+            Turn::Accepted { run_id, .. } => run_id.clone(),
+            Turn::Pending { .. } => panic!("expected accepted turn"),
+        },
+        _ => panic!("expected agent step"),
+    };
+
+    // Refuse freeze-sleep so the instance remains awake while observing the late `TurnFinished`.
+    *fake.sleep_refusal.lock().unwrap() = Some("action.unknown");
+    let obs = |id: &str, event| orbit_proto::conn::Observation {
+        instance_id: u64::try_from(INSTANCE).unwrap(),
+        event_id: id.into(),
+        thread_id: thread_id.clone(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event,
+    };
+
+    observe(
+        Arc::clone(&host),
+        &obs(
+            "failed",
+            orbit_proto::conn::Event::TurnFailed {
+                run_id: run_id.clone(),
+                error_class: Some("provider".into()),
+                error_code: None,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    park::settled().await;
+    assert_eq!(
+        attention(&tasks::find(group.id).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
+    );
+
+    fake.calls.lock().unwrap().clear();
+    let reads_before = fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst);
+
+    // `TurnFinished` (`Transition::Ended`) arrives right before `WorkSettled`: must refresh metrics
+    // exactly once and must NOT schedule a spurious attention park (no second metrics pull or sleep).
+    observe(
+        Arc::clone(&host),
+        &obs(
+            "finished",
+            orbit_proto::conn::Event::TurnFinished { run_id },
+        ),
+    )
+    .await
+    .unwrap();
+    park::settled().await;
+
+    assert_eq!(
+        fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst),
+        reads_before + 1
+    );
+    assert!(
+        !fake.calls().contains(&"instance_sleep_frozen"),
+        "unexpected park scheduled on TurnFinished: {:?}",
+        fake.calls()
+    );
+}

@@ -1460,7 +1460,7 @@ fn dispatch_inner<'a>(
                     let baseline =
                         TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref())
                             .map(Box::new);
-                    let (replayed_finish, last_event_id, advanced) = Box::pin(tasks::transaction(async {
+                    let (replayed_finish, last_event_id, advanced, park_attention) = Box::pin(tasks::transaction(async {
                     let Some(mut workflow) = store::workflow(task).await? else {
                         return Err(store::invalid_record("missing task workflow during accept"));
                     };
@@ -1504,6 +1504,7 @@ fn dispatch_inner<'a>(
                     let mut replayed_finish: Option<(u64, i64, bool)> = None;
                     let mut last_event_id: Option<String> = None;
                     let mut advanced = false;
+                    let mut park_attention = false;
                     for item in buffered {
                         if item.thread_id != accepted.thread_id {
                             continue;
@@ -1522,12 +1523,13 @@ fn dispatch_inner<'a>(
                                 );
                             replayed_finish = Some((obs.instance_id, work, approved_subtask));
                         }
+                        park_attention = !matches!(turn.transition, Transition::Ended);
                         advance(task, &obs, turn).await?;
                         last_event_id = Some(obs.event_id);
                         advanced = true;
                     }
                     changed(task).await?;
-                    Ok((replayed_finish, last_event_id, advanced))
+                    Ok((replayed_finish, last_event_id, advanced, park_attention))
                 }))
                 .await?;
 
@@ -1577,7 +1579,8 @@ fn dispatch_inner<'a>(
                         && let Some(arc) = arc_host
                     {
                         publish::schedule(Arc::clone(arc), task);
-                    } else if advanced && needs_park_after_attention(task).await? {
+                    } else if advanced && park_attention && needs_park_after_attention(task).await?
+                    {
                         crate::park::schedule(task).await;
                     }
                     return Ok(Ok(first_accepted));
@@ -1658,7 +1661,7 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
     if buffer_pending_observation(task, observation).await? {
         return Ok(());
     }
-    let advanced = if let Some(turn) = prepare(task, observation).await? {
+    let (advanced, park_attention) = if let Some(turn) = prepare(task, observation).await? {
         // The accepted run ended, or the work after it settled: refresh what the agent used.
         if matches!(
             observation.event,
@@ -1681,14 +1684,17 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
                 .await?;
             }
         }
+        // `TurnFinished` (`Transition::Ended`) means Conn is about to send `WorkSettled`: never
+        // trigger a spurious attention park (and extra `Pull::Checkpoint`) between them.
+        let park_attention = !matches!(turn.transition, Transition::Ended);
         tasks::transaction(async {
             advance(task, observation, turn).await?;
             changed(task).await
         })
         .await?;
-        true
+        (true, park_attention)
     } else {
-        false
+        (false, false)
     };
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(());
@@ -1709,7 +1715,7 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
         && !publish::already_published(task, commit).await?
     {
         publish::schedule(host, task);
-    } else if advanced && needs_park_after_attention(task).await? {
+    } else if advanced && park_attention && needs_park_after_attention(task).await? {
         crate::park::schedule(task).await;
     }
     Ok(())
