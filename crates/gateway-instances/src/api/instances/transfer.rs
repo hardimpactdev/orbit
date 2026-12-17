@@ -96,8 +96,7 @@ async fn start(
                 ));
             }
             let cap = destination.settings.task_slots.expect("checked above");
-            let occupied = idb::awake_task_copy_count(&destination.name).await?
-                + idb::incoming_task_transfer_count(&destination.name).await?;
+            let occupied = idb::reserved_linux_task_slots(&destination.name).await?;
             if occupied >= usize::from(cap) {
                 return Err(ApiError::new(
                     axum::http::StatusCode::TOO_MANY_REQUESTS,

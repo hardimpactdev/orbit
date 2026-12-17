@@ -636,7 +636,7 @@ async fn select_linux_task_placement(
             nested_ready(state, &node)?;
         }
         if let Some(cap) = node.settings.task_slots {
-            let occupied = idb::awake_task_copy_count(&node.name).await?;
+            let occupied = idb::reserved_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
                 return Err(ApiError::new(
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -693,7 +693,7 @@ async fn select_linux_task_placement(
             {
                 continue;
             }
-            let occupied = idb::awake_task_copy_count(&node.name).await?;
+            let occupied = idb::reserved_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
                 continue;
             }
@@ -767,7 +767,7 @@ async fn enforce_pinned_linux_task_capacity(
         ));
     }
     if let Some(cap) = node.settings.task_slots {
-        let occupied = idb::awake_task_copy_count(&node.name).await?;
+        let occupied = idb::reserved_linux_task_slots(&node.name).await?;
         if occupied >= usize::from(cap) {
             return Err(ApiError::new(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
