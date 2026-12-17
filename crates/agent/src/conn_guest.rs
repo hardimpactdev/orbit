@@ -5,9 +5,11 @@
 //! live here once: their subjects, scopes and lifetimes, how an answer is read, and how a token is sealed. No token
 //! enters a command line, a log or an error.
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::net::{SocketAddrV4, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -864,13 +866,8 @@ pub trait Guest: Send + Sync + 'static {
     /// # Errors
     /// The guest could not run it or it failed.
     fn cli(&self, instance: u64, args: &[&str]) -> Result<Zeroizing<String>, String>;
-    /// Reads the turn receipt `run_id` left in the guest's checkout.
-    fn receipt(&self, instance: u64, run_id: &str) -> ReceiptFile;
-    /// The run IDs that have a receipt file in the guest checkout's receipts folder.
-    ///
-    /// # Errors
-    /// The folder could not be listed.
-    fn receipt_names(&self, instance: u64) -> Result<Vec<String>, String>;
+    /// Reads the receipt named `handoff` in the guest checkout's receipts folder.
+    fn receipt(&self, instance: u64, handoff: &str) -> ReceiptFile;
 }
 
 /// The relay's access to guests that [`Guest`] describes.
@@ -894,19 +891,187 @@ impl<G: Guest> Instances for GuestInstances<G> {
         .map_err(|_| "conn.session_failed: the session worker stopped")?
     }
 
-    async fn receipt_names(&self, id: u64) -> Result<Vec<String>, String> {
+    async fn receipt(&self, id: u64, handoff: &str) -> ReceiptFile {
         let guest = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || guest.receipt_names(id))
-            .await
-            .map_err(|_| "conn.receipts_unreadable: the listing worker stopped".to_owned())?
-    }
-
-    async fn receipt(&self, id: u64, run_id: &str) -> ReceiptFile {
-        let guest = Arc::clone(&self.0);
-        let run_id = run_id.to_owned();
-        tokio::task::spawn_blocking(move || guest.receipt(id, &run_id))
+        let handoff = handoff.to_owned();
+        tokio::task::spawn_blocking(move || guest.receipt(id, &handoff))
             .await
             .unwrap_or(ReceiptFile::Unreadable)
+    }
+}
+
+/// Interval between re-checks of containers whose Conn Server Station restart was deferred due to
+/// active turns. Zero timer work runs while [`DeferredStationSet`] is empty.
+pub const DEFERRED_STATION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// In-memory set of `(project, instance_name)` development containers whose Conn Server restart
+/// was deferred during Station reconciliation (active turns in progress or fail-closed probe).
+///
+/// The background post-turn sweep parks on [`Self::wait_non_empty`] with zero polling whenever the
+/// set is empty.
+#[derive(Default)]
+pub struct DeferredStationSet {
+    entries: Mutex<BTreeSet<(String, String)>>,
+    wake: tokio::sync::Notify,
+}
+
+impl DeferredStationSet {
+    /// Records `(project, instance_name)` as awaiting a post-turn idle Station swap and wakes the
+    /// background sweep if it is parked.
+    pub fn insert(&self, project: impl Into<String>, instance_name: impl Into<String>) {
+        let inserted = self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((project.into(), instance_name.into()));
+        if inserted {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Removes `(project, instance_name)` from the deferred set. Returns whether it was present.
+    pub fn remove(&self, project: &str, instance_name: &str) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (project.to_owned(), instance_name.to_owned());
+        entries.remove(&key)
+    }
+
+    /// Returns a cloned snapshot of all currently deferred `(project, instance_name)` pairs without
+    /// holding the mutex across I/O or instance locks.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(String, String)> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether no containers are currently waiting for a deferred Station swap.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Number of containers currently waiting for a deferred Station swap.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Parks with zero CPU or timer ticks until at least one container is in the deferred set.
+    pub async fn wait_non_empty(&self) {
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Outcome of checking one deferred container during a post-turn idle Station sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredSweepStep {
+    /// Container is no longer running (stopped, frozen, or absent): remove from deferred set.
+    NotRunning,
+    /// Container is already running the host's active Station binary: remove from deferred set.
+    UpToDate,
+    /// Container was idle and seamlessly restarted onto the active Station: remove from deferred set.
+    Restarted,
+    /// Container is still busy (active turns, held instance lock, or transient error): keep deferred.
+    KeepDeferred,
+}
+
+/// Runs one sweep pass over `deferred`:
+/// - Returns `false` immediately with zero work when `deferred` is empty.
+/// - Checks each snapshotted `(project, instance_name)` pair via `reconcile`, removing containers
+///   that restarted, are already up to date, or are no longer running, and keeping busy ones.
+/// - Stops cleanly between entries if `should_stop()` becomes `true`.
+/// - When `deferred` transitions from non-empty to empty (and `should_stop()` is still `false`),
+///   invokes `prune()` so superseded host Station directories are reclaimed promptly.
+///
+/// Returns `true` if `prune()` ran.
+pub fn sweep_deferred_stations_with(
+    deferred: &DeferredStationSet,
+    should_stop: impl Fn() -> bool,
+    mut reconcile: impl FnMut(&str, &str) -> DeferredSweepStep,
+    mut prune: impl FnMut(),
+) -> bool {
+    let entries = deferred.snapshot();
+    if entries.is_empty() {
+        return false;
+    }
+    for (project, name) in &entries {
+        if should_stop() {
+            return false;
+        }
+        match reconcile(project, name) {
+            DeferredSweepStep::NotRunning
+            | DeferredSweepStep::UpToDate
+            | DeferredSweepStep::Restarted => {
+                deferred.remove(project, name);
+            }
+            DeferredSweepStep::KeepDeferred => {}
+        }
+    }
+    if !should_stop() && deferred.is_empty() {
+        prune();
+        return true;
+    }
+    false
+}
+
+async fn wait_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    let _ = shutdown.wait_for(|&stop| stop).await;
+}
+
+/// Background loop driving post-turn idle Station swaps.
+///
+/// Parks completely idle with zero timer wakeups while `deferred` is empty. Once non-empty, ticks
+/// every `interval` invoking `sweep` until `deferred` drains back to empty or `shutdown` fires.
+pub async fn run_deferred_station_sweep_with<F, Fut>(
+    deferred: Arc<DeferredStationSet>,
+    interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut sweep: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => return,
+            () = deferred.wait_non_empty() => {}
+        }
+        while !deferred.is_empty() {
+            tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => return,
+                () = tokio::time::sleep(interval) => {}
+            }
+            if *shutdown.borrow() {
+                return;
+            }
+            if deferred.is_empty() {
+                break;
+            }
+            sweep().await;
+        }
     }
 }
 
@@ -1415,5 +1580,190 @@ mod tests {
         let err = active_turns(at, "secret-probe-tok").unwrap_err();
         assert!(err.starts_with("conn.turn_probe:"), "{err}");
         assert!(!err.contains("secret-probe-tok"), "{err}");
+    }
+
+    #[test]
+    fn deferred_station_sweep_empty_is_noop() {
+        let deferred = DeferredStationSet::default();
+        let mut probed = 0usize;
+        let mut pruned = 0usize;
+        let did_prune = sweep_deferred_stations_with(
+            &deferred,
+            || false,
+            |_, _| {
+                probed += 1;
+                DeferredSweepStep::Restarted
+            },
+            || pruned += 1,
+        );
+        assert!(!did_prune);
+        assert_eq!(probed, 0);
+        assert_eq!(pruned, 0);
+        assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn deferred_station_sweep_keeps_busy_and_prunes_once_drained() {
+        let deferred = DeferredStationSet::default();
+        deferred.insert("orbit-dev", "instance-10");
+        deferred.insert("orbit-dev", "instance-20");
+        assert_eq!(deferred.len(), 2);
+
+        // Tick 1: instance-10 is idle and swaps, instance-20 is still mid-turn -> no prune yet.
+        let mut pruned = 0usize;
+        let did_prune = sweep_deferred_stations_with(
+            &deferred,
+            || false,
+            |_, name| {
+                if name == "instance-10" {
+                    DeferredSweepStep::Restarted
+                } else {
+                    DeferredSweepStep::KeepDeferred
+                }
+            },
+            || pruned += 1,
+        );
+        assert!(!did_prune);
+        assert_eq!(pruned, 0);
+        assert_eq!(
+            deferred.snapshot(),
+            vec![("orbit-dev".to_owned(), "instance-20".to_owned())]
+        );
+
+        // Tick 2: instance-20 finishes its turn and swaps -> set transitions to empty -> prune runs.
+        let did_prune = sweep_deferred_stations_with(
+            &deferred,
+            || false,
+            |project, name| {
+                assert_eq!(project, "orbit-dev");
+                assert_eq!(name, "instance-20");
+                DeferredSweepStep::Restarted
+            },
+            || pruned += 1,
+        );
+        assert!(did_prune);
+        assert_eq!(pruned, 1);
+        assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn deferred_station_sweep_removes_stopped_and_already_updated_containers_and_prunes() {
+        let deferred = DeferredStationSet::default();
+        deferred.insert("orbit-dev", "instance-1");
+        deferred.insert("orbit-dev", "instance-2");
+
+        let mut pruned = 0usize;
+        let did_prune = sweep_deferred_stations_with(
+            &deferred,
+            || false,
+            |_, name| match name {
+                "instance-1" => DeferredSweepStep::NotRunning,
+                "instance-2" => DeferredSweepStep::UpToDate,
+                _ => unreachable!(),
+            },
+            || pruned += 1,
+        );
+        assert!(did_prune);
+        assert_eq!(pruned, 1);
+        assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn deferred_station_sweep_honors_shutdown_without_pruning() {
+        let deferred = DeferredStationSet::default();
+        deferred.insert("orbit-dev", "instance-1");
+        deferred.insert("orbit-dev", "instance-2");
+
+        let mut seen = Vec::new();
+        let mut pruned = 0usize;
+        let stop = std::cell::Cell::new(false);
+        let did_prune = sweep_deferred_stations_with(
+            &deferred,
+            || stop.get(),
+            |_, name| {
+                seen.push(name.to_owned());
+                stop.set(true);
+                DeferredSweepStep::Restarted
+            },
+            || pruned += 1,
+        );
+        assert!(!did_prune);
+        assert_eq!(seen, vec!["instance-1"]);
+        assert_eq!(pruned, 0);
+        assert_eq!(
+            deferred.snapshot(),
+            vec![("orbit-dev".to_owned(), "instance-2".to_owned())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_station_loop_does_zero_work_when_empty_and_cancels_on_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let deferred = Arc::new(DeferredStationSet::default());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        let prunes = Arc::new(AtomicUsize::new(0));
+
+        let loop_deferred = Arc::clone(&deferred);
+        let loop_sweeps = Arc::clone(&sweeps);
+        let loop_prunes = Arc::clone(&prunes);
+        let handle = tokio::spawn(run_deferred_station_sweep_with(
+            Arc::clone(&deferred),
+            DEFERRED_STATION_SWEEP_INTERVAL,
+            shutdown_rx,
+            move || {
+                let d = Arc::clone(&loop_deferred);
+                let s = Arc::clone(&loop_sweeps);
+                let p = Arc::clone(&loop_prunes);
+                async move {
+                    let tick = s.fetch_add(1, Ordering::SeqCst) + 1;
+                    sweep_deferred_stations_with(
+                        &d,
+                        || false,
+                        |_, _| {
+                            if tick == 1 {
+                                DeferredSweepStep::KeepDeferred
+                            } else {
+                                DeferredSweepStep::Restarted
+                            }
+                        },
+                        || {
+                            p.fetch_add(1, Ordering::SeqCst);
+                        },
+                    );
+                }
+            },
+        ));
+
+        // While empty, hours of virtual time pass with zero sweeps.
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(sweeps.load(Ordering::SeqCst), 0);
+
+        // Defer a container: first sweep runs at +30s (busy -> stays deferred),
+        // second sweep runs at +60s (idle -> swaps, empties set, and prunes).
+        deferred.insert("orbit-dev", "instance-42");
+        tokio::task::yield_now().await;
+        tokio::time::advance(DEFERRED_STATION_SWEEP_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+        assert_eq!(prunes.load(Ordering::SeqCst), 0);
+        assert!(!deferred.is_empty());
+
+        tokio::time::advance(DEFERRED_STATION_SWEEP_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+        assert_eq!(prunes.load(Ordering::SeqCst), 1);
+        assert!(deferred.is_empty());
+
+        // Once empty again, another hour passes with zero additional sweeps.
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+
+        // Shutdown exits cleanly and promptly even while parked.
+        let _ = shutdown_tx.send(true);
+        handle.await.expect("sweep task exits cleanly on shutdown");
     }
 }

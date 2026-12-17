@@ -249,6 +249,9 @@ fn make_signing_agent(calls: Arc<AtomicUsize>, signed_tarball: Arc<Vec<u8>>) -> 
                 let signed_bytes = match app_order.bundle {
                     ApprovedBundle::Station => SIGNED_STATION_ZIP,
                     ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
+                    ApprovedBundle::OrbitAgent => {
+                        unreachable!("OrbitAgent bundle signing is not triggered by Hub tests yet")
+                    }
                 };
                 agent.put_object(
                     &out_bucket,
@@ -3340,6 +3343,9 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         let signed_bytes = match app_order.bundle {
             ApprovedBundle::Station => SIGNED_STATION_ZIP,
             ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
+            ApprovedBundle::OrbitAgent => {
+                unreachable!("OrbitAgent bundle signing is not triggered by Hub tests yet")
+            }
         };
         let agent = slot_cb
             .lock()

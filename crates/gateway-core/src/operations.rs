@@ -28,6 +28,11 @@ use crate::{
 /// How long the Gateway waits for an agent to answer an action.
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the Gateway waits for `conn.session_issue` and `conn.session_revoke`: covers one full
+/// JetStream [`crate::bus::ACK_WAIT`] redelivery (30 s) if `orbit-agent` restarts right after
+/// pulling the order during a swap, plus normal execution margin.
+pub const CONN_SESSION_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How long the Gateway waits for `role.add` and `role.remove`, which download and install software.
 pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -180,6 +185,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::DATABASE_REGISTER
         | action::DATABASE_TEST_CLEAN
         | action::DATABASE_DESTROY => database_pool_timeout(1),
+        action::CONN_SESSION_ISSUE | action::CONN_SESSION_REVOKE => CONN_SESSION_ACTION_TIMEOUT,
         action::WEBSOCKET_LISTENER
         | action::METRICS_EXPORTER_REMOVE
         | action::INCUS_PEER_CLIENT_IDENTITY
@@ -964,6 +970,20 @@ pub async fn send_step(
     send_order(state, node, kind, params, order_id(kind, Some(step))).await
 }
 
+/// Retry budget for transient NATS `NoResponders` on `node`.
+///
+/// Returns [`crate::bus::NO_RESPONDERS_RETRY_BUDGET`] while the node is online in presence (e.g.
+/// mid-restart within the 15 s presence TTL) or has an active node-level lock (such as an in-flight
+/// `tool.update`, `tool.converge`, or `node.converge`). Genuinely offline idle nodes fail fast.
+pub fn call_retry_window(state: &AppState, node: &str) -> Duration {
+    let node_lock = crate::locks::Key::new(crate::locks::ResourceKind::Node, node);
+    if state.presence.is_online(node) || state.locks.held(&node_lock) {
+        crate::bus::NO_RESPONDERS_RETRY_BUDGET
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Asks `node` one call ([`orbit_proto::rpc`]) and returns its reply, within [`call_timeout`]. The call is sealed to the
 /// node's key, as an order is.
 pub async fn call<C: rpc::Call>(
@@ -982,7 +1002,13 @@ pub async fn call<C: rpc::Call>(
     };
     state
         .bus
-        .call(node, &recipient, call, call_timeout(C::KIND))
+        .call_retrying(
+            node,
+            &recipient,
+            call,
+            call_timeout(C::KIND),
+            call_retry_window(state, node),
+        )
         .await
 }
 
@@ -1068,8 +1094,14 @@ pub async fn send_order_receipt_outcome(
     // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
     drop(params);
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
+    let retry_budget = call_retry_window(state, node);
     Box::pin(cancel::send_outcome(
-        &state.bus, node, &recipient, &order, timeout,
+        &state.bus,
+        node,
+        &recipient,
+        &order,
+        timeout,
+        retry_budget,
     ))
     .await
 }
@@ -1469,6 +1501,18 @@ mod tests {
             action_timeout(action::WEBSOCKET_LISTENER),
             WEBSOCKET_LISTENER_TIMEOUT
         );
+        assert_eq!(
+            action_timeout(action::CONN_SESSION_ISSUE),
+            CONN_SESSION_ACTION_TIMEOUT
+        );
+        assert_eq!(
+            action_timeout(action::CONN_SESSION_REVOKE),
+            CONN_SESSION_ACTION_TIMEOUT
+        );
+        assert!(
+            CONN_SESSION_ACTION_TIMEOUT > crate::bus::ACK_WAIT,
+            "conn session actions must survive a mid-swap ACK_WAIT redelivery"
+        );
     }
 
     /// A production `env:update` or `env:sync` waits for the agent's config cache, web reload and every Process
@@ -1782,5 +1826,62 @@ mod order_id_tests {
         assert!(deliver > pr::DELIVER_TIMEOUT + pr::CLEANUP_MARGIN);
         assert_eq!(action_timeout(action::MACOS_POLAR_RELEASE), prepare);
         assert!(DURABLE.contains(&kinds::MACOS_POLAR_RELEASE));
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn call_retry_window_and_rpc_recovery_follow_node_liveness_and_swap_lock(
+        app: laravel::Application,
+    ) {
+        let mut s = (*crate::api::tests::state(&app).await).clone();
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"managers": []})));
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix)
+                .with_agent(std::sync::Arc::clone(&agent)),
+        );
+        crate::db::insert_node("nick", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        crate::db::record_seal_key("nick", &agent.seal_key("nick"))
+            .await
+            .unwrap();
+
+        // Offline idle node gets zero retry budget and fails fast on NoResponders.
+        assert_eq!(call_retry_window(&s, "nick"), Duration::ZERO);
+        agent.fail_next_calls_with_no_responders(2);
+        let err = call(&s, "nick", &rpc::ToolScan {}).await.unwrap_err();
+        assert!(
+            err.contains("has no agent that answers calls"),
+            "offline node must fail fast: {err}"
+        );
+
+        // Node holding its Node lock (e.g. in-flight tool.update) gets the retry window even if
+        // presence is currently offline, and recovers cleanly from transient NoResponders.
+        let node_claim = s
+            .locks
+            .try_claim_all(crate::locks::ResourceKind::Node, &["nick".to_owned()])
+            .unwrap();
+        assert_eq!(
+            call_retry_window(&s, "nick"),
+            crate::bus::NO_RESPONDERS_RETRY_BUDGET
+        );
+        agent.fail_next_calls_with_no_responders(2);
+        let reply = call(&s, "nick", &rpc::ToolScan {})
+            .await
+            .expect("node with active swap lock recovers from transient NoResponders");
+        assert!(reply.managers.is_empty());
+        drop(node_claim);
+        assert_eq!(call_retry_window(&s, "nick"), Duration::ZERO);
+
+        // Online node gets the retry window and recovers cleanly from transient NoResponders.
+        s.presence.test_heartbeat("nick", Utc::now()).await.unwrap();
+        assert_eq!(
+            call_retry_window(&s, "nick"),
+            crate::bus::NO_RESPONDERS_RETRY_BUDGET
+        );
+        agent.fail_next_calls_with_no_responders(2);
+        let reply = call(&s, "nick", &rpc::ToolScan {})
+            .await
+            .expect("online node recovers from transient NoResponders");
+        assert!(reply.managers.is_empty());
     }
 }

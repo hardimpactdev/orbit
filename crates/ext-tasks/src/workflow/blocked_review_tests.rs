@@ -276,12 +276,10 @@ async fn a_blocked_review_of_another_commit_is_refused(_app: Application) {
     );
     assert!(super::tests::apply(group.id, &ended).await);
     let receipt = blocked_on(&sha(9), "gateway_api").to_string();
-    let settled = observation(
-        &turn.1,
-        "settled-review-1",
-        super::tests::settled("review-1", &[("review-1", ReceiptFile::Present(receipt))]),
-    );
-    assert!(super::tests::apply(group.id, &settled).await);
+    let (settle, files) =
+        super::tests::settled("review-1", &[("review-1", ReceiptFile::Present(receipt))]);
+    let settled = observation(&turn.1, "settled-review-1", settle);
+    assert!(super::tests::apply_with(group.id, &settled, &files).await);
 
     assert_eq!(blocked_handoffs(group.id, &sha(9)).await, 0);
     assert!(flagged(group.id).await.is_none());

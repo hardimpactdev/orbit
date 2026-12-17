@@ -76,10 +76,6 @@ impl Instances for LocalConn {
     async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
         ReceiptFile::Missing
     }
-
-    async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
-    }
 }
 
 async fn conn_mcp_handler(
@@ -318,7 +314,9 @@ async fn finish_on(
             run_id: run.clone(),
         },
     };
-    crate::api::tests::finish_run(node, &envelope, &run, receipt).await;
+    // The fake Conn Server names each run `run:<thread>:<request ID>`; the request ID is the turn's handoff ID.
+    let handoff = run.rsplit(':').next().unwrap();
+    crate::api::tests::finish_handoff(node, &envelope, &run, handoff, receipt).await;
 }
 
 async fn interactive_todo(s: &TestState, project: i64, extra: Value) -> Value {
@@ -469,6 +467,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         let relay = Arc::clone(&relay_for_agent);
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -1215,6 +1214,7 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
         let relay = Arc::clone(&relay_for_agent);
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -1624,6 +1624,7 @@ async fn automated_task_lost_ack_with_early_completion_replays_into_checking_aft
         let relay = Arc::clone(&relay_for_agent);
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -1709,6 +1710,7 @@ fn check_folder_app() -> Application {
                 }
                 Ok(json!({"exit_code": 0, "output": "swift tests green"}))
             }
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_TURN => Ok(json!({
                 "thread_id": format!("reviewer-{}", params["instance_id"]),
                 "run_id": params["request_id"],
@@ -2106,6 +2108,7 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         let relay = Arc::clone(&relay);
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -2505,6 +2508,7 @@ fn relay_app(origin: String) -> Application {
         let relay = Arc::clone(&relay);
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -3109,6 +3113,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
                     .map_err(orbit_proto::ActionError::from)?;
                 Ok(serde_json::to_value(reply).unwrap())
             }
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             action::INSTANCE_CHECK => {
                 let order: orbit_proto::instance_check::Check =
                     serde_json::from_value(params.clone()).unwrap();

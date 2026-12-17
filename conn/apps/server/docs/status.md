@@ -157,8 +157,7 @@ Linked environments is on by default where Orbit serves the server (`ORBIT_GATEW
 `orbit-gateway-url` file, managed provisioning, or a live "Orbit Gateway" session), unless the
 settings turn it off. A session whose pairing Orbit minted with `orbitHeld` (subject
 `orbit-held-session`; only the Gateway's own CLI-issued "Orbit Gateway" session may ask for it),
-or an instance's CLI-issued `orbit-held-<UUID>`, names its sender thread and a launch's `delegatedFrom`, waits while
-Linked environments is off on the receiver, and still keeps to `T3-Mode-Limit`. Since 2B-4 an ordinary
+or an instance's CLI-issued `orbit-held-<UUID>`, names its sender thread and a launch's `delegatedFrom`, and still keeps to `T3-Mode-Limit`. Since 2026-12-17 incoming Orbit-held sessions do not wait on `linkedEnvironmentsEnabled` on `/mcp`, and `peers.rs` maps remote HTTP 403 responses to an allow-listed typed reason or neutral HTTP 403 without blaming Settings → Labs. Since 2B-4 an ordinary
 device session no longer enters at all. A held session in memory is reused only after its address answers
 as its environment again; concurrent callers share one Gateway read and its failure; a 401 gets
 one fresh session per call, and one way in, across `conn_*`/`t3_*` names; an ended token is never

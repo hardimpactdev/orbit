@@ -11,8 +11,8 @@
 //!   session an ordinary pairing code granted is refused (`auth::may_enter`). The T3 server
 //!   takes only MCP OAuth clients here; see `crates/conn-mcp/README.md`, "Auth". A session the
 //!   Orbit Gateway holds for another environment's Node, on a host (`orbit-held-session`) or an
-//!   instance (`orbit-held-<UUID>`, `auth::is_hub_held_subject`), names its sender thread and
-//!   waits while Linked environments is off.
+//!   instance (`orbit-held-<UUID>`, `auth::is_hub_held_subject`), names its sender thread and is
+//!   governed by its Orbit grant rather than the Linked environments setting.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -247,11 +247,10 @@ async fn mcp(
             };
             client.narrowed = limit;
             client.sender_thread = sender_thread_of(&client, &headers);
-            // A link, or Orbit's held session for another environment, waits while Linked
-            // environments is off here.
-            if client.names_remote_thread()
-                && state.deps.peers.as_ref().is_none_or(|p| !p.enabled())
-            {
+            // A peer link waits while Linked environments is off here (stored peer-link sessions
+            // are already refused during authentication). Orbit-held sessions are authorized by
+            // Orbit's grant and do not require that setting.
+            if client.linked && state.deps.peers.as_ref().is_none_or(|p| !p.enabled()) {
                 return json_refusal(
                     StatusCode::FORBIDDEN,
                     "linked_environments_off",

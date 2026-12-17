@@ -599,7 +599,7 @@ fn validate_binding_receipt_keys(
     };
     let allowed = match expected_receipt {
         SignReceipt::App(receipt) => match receipt.bundle {
-            ApprovedBundle::Station => APP_RECEIPT_FIELDS,
+            ApprovedBundle::Station | ApprovedBundle::OrbitAgent => APP_RECEIPT_FIELDS,
             ApprovedBundle::ConnGpui => COMMANDER_APP_RECEIPT_FIELDS,
         },
         SignReceipt::Binary(_) => BINARY_RECEIPT_FIELDS,

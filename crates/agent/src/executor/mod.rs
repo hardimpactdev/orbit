@@ -79,6 +79,9 @@ pub struct Context {
     pub hibernation: crate::wake::idle::Settings,
     /// Shared recent active-use tracker (visit wakes, explicit wakes, and observed Caddy HTTP growth).
     pub recent_use: std::sync::Arc<crate::wake::idle::RecentUse>,
+    /// Containers whose Conn Server Station restart was deferred due to active turns, swept
+    /// lazily once idle.
+    pub deferred_stations: std::sync::Arc<orbit_agent::conn_guest::DeferredStationSet>,
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
@@ -360,6 +363,9 @@ pub(crate) mod tests {
             running: bus::Running::default(),
             hibernation: crate::wake::idle::Settings::default(),
             recent_use: std::sync::Arc::new(crate::wake::idle::RecentUse::default()),
+            deferred_stations: std::sync::Arc::new(
+                orbit_agent::conn_guest::DeferredStationSet::default(),
+            ),
         }
     }
 

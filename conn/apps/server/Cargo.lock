@@ -965,6 +965,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "laravel-rust",
+ "nix 0.32.0",
  "orbit-target-notices",
  "quinn",
  "rcgen",

@@ -411,21 +411,41 @@ async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume
     drop(claim);
     wait_until_available(&gateway, &busy.nodes).await.unwrap();
 
-    let Work::Fleet(rollout) = tick(
-        &gateway,
-        || Some(GATEWAY.to_owned()),
-        async |_, _| {
-            Ok(Inspection {
-                head: AGENT.into(),
-                green: None,
-            })
-        },
-        async |_| Ok(Some(AGENT.into())),
-        async |sha, _| Ok(ResolvedPin::linux(pin(&sha, BAD_DIGEST))),
-    )
-    .await
-    .unwrap() else {
-        panic!("freed node should admit the rollout");
+    let bad_tick = async || {
+        tick(
+            &gateway,
+            || Some(GATEWAY.to_owned()),
+            async |_, _| {
+                Ok(Inspection {
+                    head: AGENT.into(),
+                    green: None,
+                })
+            },
+            async |_| Ok(Some(AGENT.into())),
+            async |sha, _| Ok(ResolvedPin::linux(pin(&sha, BAD_DIGEST))),
+        )
+        .await
+        .unwrap()
+    };
+    for delay in [60, 300] {
+        let Work::Fleet(rollout) = bad_tick().await else {
+            panic!("freed node should admit the rollout");
+        };
+        let id = rollout.operation.id;
+        rollout.start(&gateway);
+        let operation = finish(&gateway, id, db::Status::Failed).await;
+        assert!(operation.error.unwrap().contains("db: not converged"));
+        assert!(!paused().await, "first two attempts defer before pausing");
+        let deferred = latest().await;
+        assert_eq!(deferred.status, Status::Deferred);
+        assert_eq!(
+            deferred.next_retry_at,
+            Some(operation.finished_at.unwrap() + TimeDelta::seconds(delay))
+        );
+        make_due().await;
+    }
+    let Work::Fleet(rollout) = bad_tick().await else {
+        panic!("third attempt should admit after backoff");
     };
     let id = rollout.operation.id;
     rollout.start(&gateway);
@@ -447,8 +467,9 @@ async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume
         "tool.agent_health_check_failed"
     );
     assert_eq!(data["fleet"]["last_rolled_out_agent_sha"], Value::Null);
+    // Same commit remains paused until resumed (only a strictly newer green commit auto-heals).
     assert!(matches!(
-        check(&gateway, GATEWAY, Some(NEXT), Some(AGENT)).await,
+        check(&gateway, GATEWAY, None, Some(AGENT)).await,
         Work::Idle
     ));
 
@@ -2315,56 +2336,89 @@ async fn a_rollout_stored_before_retries_still_reads(_app: Application) {
     assert!(shown.get("attempts").is_none() && shown.get("next_retry_at").is_none());
 }
 
-/// A busy agent Tool next to another failed Tool on the same node is not a busy-only failure.
+/// A busy agent Tool next to another failed Tool on the same node is not a busy-only failure:
+/// it never consumes busy-swap retries and pauses after the 3-attempt transient budget exhausts.
 #[laravel::test(app = testing)]
 async fn a_busy_swap_with_another_tool_failure_on_the_node_pauses(app: Application) {
     let base = gateway_state(&app).await;
-    let scripts = script(&[("prod1", &[Swap::Busy(Some("replica_transfer"))])]);
+    let busy = Swap::Busy(Some("replica_transfer"));
+    let scripts = script(&[("prod1", &[busy, busy, busy])]);
     let gateway = scripted(&base, &scripts);
     fleet_of_three(&gateway).await;
     held_tool("prod1").await;
 
-    let failed = run_fleet(
-        &gateway,
-        agent_tick(&gateway, AGENT).await,
-        db::Status::Failed,
-    )
-    .await;
-    // The agent Tool's code leads, but the node reports no busy cause and both Tools.
-    assert_eq!(failed.error_code.as_deref(), Some(BUSY_SWAP));
-    let prod1 = &failed.result.as_ref().unwrap()["nodes"]["prod1"];
-    assert!(prod1.get("busy_reason").is_none(), "{prod1}");
-    let codes: Vec<_> = prod1["tools"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["error_code"].clone())
-        .collect();
-    assert!(codes.contains(&json!(BUSY_SWAP)) && codes.contains(&json!("tool.package_held")));
-    assert!(paused().await);
-    assert_eq!(latest().await.status, Status::Failed);
+    for (attempt, delay) in [(1, Some(60)), (2, Some(300)), (3, None)] {
+        let failed = run_fleet(
+            &gateway,
+            agent_tick(&gateway, AGENT).await,
+            db::Status::Failed,
+        )
+        .await;
+        // The agent Tool's code leads, but the node reports no busy cause and both Tools.
+        assert_eq!(failed.error_code.as_deref(), Some(BUSY_SWAP));
+        let prod1 = &failed.result.as_ref().unwrap()["nodes"]["prod1"];
+        assert!(prod1.get("busy_reason").is_none(), "{prod1}");
+        let codes: Vec<_> = prod1["tools"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["error_code"].clone())
+            .collect();
+        assert!(codes.contains(&json!(BUSY_SWAP)) && codes.contains(&json!("tool.package_held")));
+        let current = latest().await;
+        assert!(current.retries.is_empty(), "attempt {attempt}");
+        if let Some(delay) = delay {
+            assert!(!paused().await, "attempt {attempt} defers before pausing");
+            assert_eq!(current.status, Status::Deferred);
+            assert_eq!(
+                current.next_retry_at,
+                Some(failed.finished_at.unwrap() + TimeDelta::seconds(delay))
+            );
+            make_due().await;
+        } else {
+            assert!(paused().await);
+            assert_eq!(current.status, Status::Failed);
+        }
+    }
 }
 
-/// Any other node failing in the same Operation pauses, even next to a busy canary.
+/// Any other node failing in the same Operation uses the transient-failure retry budget (never the
+/// busy-swap budget) and pauses after 3 consecutive failures with the genuine failure's code,
+/// never the busy canary's.
 #[laravel::test(app = testing)]
 async fn a_concurrent_hard_failure_pauses(app: Application) {
     let base = gateway_state(&app).await;
-    let scripts = script(&[("prod1", &[Swap::Busy(Some("replica_transfer"))])]);
+    let busy = Swap::Busy(Some("replica_transfer"));
+    let scripts = script(&[("prod1", &[busy, busy, busy])]);
     let gateway = scripted(&base, &scripts);
     fleet_of_three(&gateway).await;
     held_tool("web").await;
 
-    let failed = run_fleet(
-        &gateway,
-        agent_tick(&gateway, AGENT).await,
-        db::Status::Failed,
-    )
-    .await;
-    let nodes = &failed.result.as_ref().unwrap()["nodes"];
-    assert_eq!(nodes["prod1"]["busy_reason"], REPLICA_TRANSFER);
-    assert_eq!(nodes["web"]["error_code"], "tool.converge_failed");
-    // The busy canary comes first in node order, so the Operation's own code is the busy one.
-    assert_eq!(failed.error_code.as_deref(), Some(BUSY_SWAP));
+    for delay in [Some(60), Some(300), None] {
+        let failed = run_fleet(
+            &gateway,
+            agent_tick(&gateway, AGENT).await,
+            db::Status::Failed,
+        )
+        .await;
+        let nodes = &failed.result.as_ref().unwrap()["nodes"];
+        assert_eq!(nodes["prod1"]["busy_reason"], REPLICA_TRANSFER);
+        assert_eq!(nodes["web"]["error_code"], "tool.converge_failed");
+        // The busy canary comes first in node order, so the Operation's own code is the busy one.
+        assert_eq!(failed.error_code.as_deref(), Some(BUSY_SWAP));
+        if let Some(delay) = delay {
+            assert!(!paused().await);
+            let deferred = latest().await;
+            assert_eq!(deferred.status, Status::Deferred);
+            assert_eq!(deferred.error_code.as_deref(), Some("tool.converge_failed"));
+            assert!(deferred.retries.is_empty());
+            assert_eq!(
+                deferred.next_retry_at,
+                Some(failed.finished_at.unwrap() + TimeDelta::seconds(delay))
+            );
+            make_due().await;
+        }
+    }
     // The pause carries the genuine failure's code, never the busy canary's.
     let pause = super::super::state().await.unwrap().pause.unwrap();
     assert_eq!(pause.reason, super::super::PauseReason::FleetRolloutFailed);
@@ -2384,11 +2438,12 @@ async fn a_concurrent_hard_failure_pauses(app: Application) {
         failed_rollout.message
     );
     assert!(failed_rollout.retries.is_empty());
-    assert!(failed_rollout.attempts.is_empty());
+    assert_eq!(failed_rollout.attempts.len(), 3);
     assert!(failed_rollout.next_retry_at.is_none());
 }
 
-/// A refusal without the replica cause, or any other swap failure, still pauses.
+/// Refusals without the replica cause and genuine swap failures never consume the busy-swap
+/// budget: they defer twice (`60s` -> `5m`) and pause on the 3rd consecutive failure.
 #[laravel::test(app = testing)]
 async fn genuine_swap_failures_pause(app: Application) {
     let base = gateway_state(&app).await;
@@ -2402,19 +2457,34 @@ async fn genuine_swap_failures_pause(app: Application) {
     )]);
     let gateway = scripted(&base, &scripts);
     fleet_of_three(&gateway).await;
-    for code in [BUSY_SWAP, BUSY_SWAP, "tool.agent_health_check_failed"] {
-        run_fleet(
+    for (code, delay) in [
+        (BUSY_SWAP, Some(60)),
+        (BUSY_SWAP, Some(300)),
+        ("tool.agent_health_check_failed", None),
+    ] {
+        let op = run_fleet(
             &gateway,
             agent_tick(&gateway, AGENT).await,
             db::Status::Failed,
         )
         .await;
-        assert!(paused().await, "{code}");
-        let failed = latest().await;
-        assert_eq!(failed.status, Status::Failed);
-        assert_eq!(failed.error_code.as_deref(), Some(code));
-        assert!(failed.retries.is_empty() && failed.attempts.is_empty());
-        change(Change::Resume).await.unwrap();
+        let current = latest().await;
+        assert_eq!(current.error_code.as_deref(), Some(code));
+        assert!(current.retries.is_empty(), "{code}");
+        if let Some(delay) = delay {
+            assert!(!paused().await, "{code}");
+            assert_eq!(current.status, Status::Deferred);
+            assert_eq!(
+                current.next_retry_at,
+                Some(op.finished_at.unwrap() + TimeDelta::seconds(delay))
+            );
+            make_due().await;
+        } else {
+            assert!(paused().await, "{code}");
+            assert_eq!(current.status, Status::Failed);
+            assert_eq!(current.attempts.len(), 3);
+            assert!(current.next_retry_at.is_none());
+        }
     }
 }
 
@@ -2872,4 +2942,124 @@ async fn active_replica_source_is_deprioritized_behind_idle_same_tier_canary(app
         state().await.unwrap().last_rolled_out_agent_sha.as_deref(),
         Some(AGENT)
     );
+}
+
+/// A transient fleet rollout failure retries twice (`60s` -> `5m`) before pausing on the 3rd
+/// consecutive failure for the same commit, and recovers cleanly without pausing if a retry
+/// succeeds.
+#[laravel::test(app = testing)]
+async fn transient_fleet_rollout_retries_with_backoff_and_recovers_or_pauses_on_third(
+    app: Application,
+) {
+    let base = gateway_state(&app).await;
+    let scripts = script(&[(
+        "prod1",
+        &[Swap::Fail("role.converge_failed"), Swap::Install],
+    )]);
+    let gateway = scripted(&base, &scripts);
+    fleet_of_three(&gateway).await;
+
+    // Attempt 1 fails -> schedules 60s backoff retry without pausing.
+    let failed = run_fleet(
+        &gateway,
+        agent_tick(&gateway, AGENT).await,
+        db::Status::Failed,
+    )
+    .await;
+    assert!(!paused().await);
+    let deferred = latest().await;
+    assert_eq!(deferred.status, Status::Deferred);
+    assert_eq!(deferred.error_code.as_deref(), Some("role.converge_failed"));
+    assert_eq!(
+        deferred.next_retry_at,
+        Some(failed.finished_at.unwrap() + TimeDelta::seconds(60))
+    );
+    assert!(matches!(
+        agent_tick(&gateway, AGENT).await,
+        Work::RetryFleet(_)
+    ));
+
+    // Once due, Attempt 2 succeeds -> automation never paused and watermark advances.
+    make_due().await;
+    run_fleet(
+        &gateway,
+        agent_tick(&gateway, AGENT).await,
+        db::Status::Succeeded,
+    )
+    .await;
+    assert!(!paused().await);
+    assert_eq!(
+        state().await.unwrap().last_rolled_out_agent_sha.as_deref(),
+        Some(AGENT)
+    );
+}
+
+/// When `auto-release` is paused specifically with `fleet_rollout_failed`, a strictly newer
+/// verified green commit on `main` (either a Gateway hotfix or an Agent-only hotfix) automatically
+/// clears the pause and rolls the newer commit with a fresh retry budget.
+#[laravel::test(app = testing)]
+async fn newer_verified_green_commit_auto_heals_fleet_rollout_failed_pause(app: Application) {
+    let base = gateway_state(&app).await;
+    let fail = Swap::Fail("role.converge_failed");
+    let scripts = script(&[("prod1", &[fail, fail, fail, Swap::Install])]);
+    let gateway = scripted(&base, &scripts);
+    fleet_of_three(&gateway).await;
+
+    // 3 consecutive failures on AGENT pause auto-release with `fleet_rollout_failed`.
+    for i in 0..3 {
+        run_fleet(
+            &gateway,
+            agent_tick(&gateway, AGENT).await,
+            db::Status::Failed,
+        )
+        .await;
+        if i < 2 {
+            assert!(!paused().await);
+            make_due().await;
+        }
+    }
+    let pause = super::super::state().await.unwrap().pause.unwrap();
+    assert_eq!(pause.reason, super::super::PauseReason::FleetRolloutFailed);
+
+    // Same commit stays paused.
+    assert!(matches!(agent_tick(&gateway, AGENT).await, Work::Idle));
+    assert!(paused().await);
+
+    // Case 1: Strictly newer verified green Agent-only commit `NEXT` clears `fleet_rollout_failed`
+    // pause and admits the rollout with a fresh retry budget.
+    let work = agent_tick(&gateway, NEXT).await;
+    assert!(
+        !paused().await,
+        "newer green agent commit must clear fleet pause"
+    );
+    let Work::Fleet(_) = &work else {
+        panic!("expected fleet rollout for newer agent commit, got {work:?}");
+    };
+    let fresh = latest().await;
+    assert_eq!(fresh.agent_sha.as_deref(), Some(NEXT));
+    assert!(fresh.attempts.is_empty());
+    run_fleet(&gateway, work, db::Status::Succeeded).await;
+    assert_eq!(
+        state().await.unwrap().last_rolled_out_agent_sha.as_deref(),
+        Some(NEXT)
+    );
+
+    // Case 2: Pause again with `fleet_rollout_failed` on `GATEWAY`, then land a strictly newer
+    // verified green Gateway commit `NEXT` -> clears the pause and admits `Work::Gateway`.
+    db::transaction(async |_| {
+        super::super::pause_fleet(GATEWAY, Some("role.converge_failed")).await
+    })
+    .await
+    .unwrap();
+    assert!(paused().await);
+    let work = check(&base, GATEWAY, Some(NEXT), Some(NEXT)).await;
+    assert!(
+        !paused().await,
+        "newer green gateway commit must clear fleet_rollout_failed pause"
+    );
+    let Work::Gateway(op) = work else {
+        panic!("expected Gateway release admission for newer commit, got {work:?}");
+    };
+    let rec = records::by_operation(op.id).await.unwrap().unwrap();
+    assert_eq!(rec.sha, NEXT);
 }

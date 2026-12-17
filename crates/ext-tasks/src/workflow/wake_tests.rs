@@ -99,6 +99,11 @@ pub(super) struct Fake {
     pub(super) check_results: Mutex<std::collections::VecDeque<HostResult<Checked>>>,
     pub(super) check_entered: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) check_gates: Mutex<std::collections::VecDeque<Option<Arc<tokio::sync::Notify>>>>,
+    /// The receipt files in the task checkout by handoff ID, and the handoff IDs read, in order.
+    pub(super) receipts: Mutex<HashMap<String, ReceiptFile>>,
+    pub(super) receipt_reads: Mutex<Vec<String>>,
+    /// How the node refuses receipt reads, while set.
+    pub(super) receipt_refusal: Mutex<Option<Refusal>>,
 }
 
 /// A task lock the Fake counts while it is held; it does not exclude anyone.
@@ -496,6 +501,27 @@ impl Host for Fake {
                 "conn.instance_unavailable",
                 "No metrics.",
             ))
+        })
+    }
+
+    fn task_receipt(
+        &self,
+        call: orbit_proto::rpc::TaskReceipt,
+    ) -> BoxFuture<'_, HostResult<ReceiptFile>> {
+        Box::pin(async move {
+            assert_eq!(call.instance_id, u64::try_from(INSTANCE).unwrap());
+            if let Some(refusal) = self.receipt_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            let handoff = call.handoff.to_string();
+            self.receipt_reads.lock().unwrap().push(handoff.clone());
+            Ok(self
+                .receipts
+                .lock()
+                .unwrap()
+                .get(&handoff)
+                .cloned()
+                .unwrap_or(ReceiptFile::Missing))
         })
     }
 
@@ -2849,8 +2875,14 @@ async fn thread_of(task: i64) -> String {
         .unwrap()
 }
 
-/// Conn reports `run` ended on `thread` and the work settled with `receipts`.
-async fn end_turn(host: &Arc<dyn Host>, thread: &str, run: &str, receipts: &[(&str, ReceiptFile)]) {
+/// The agent writes `receipts` into the task checkout, then Conn reports `run` ended on `thread` and the work settled.
+async fn end_turn(fake: &Arc<Fake>, thread: &str, run: &str, receipts: &[(&str, ReceiptFile)]) {
+    fake.receipts.lock().unwrap().extend(
+        receipts
+            .iter()
+            .map(|(id, file)| ((*id).to_owned(), file.clone())),
+    );
+    let host = &fake.host();
     let event = |id: String, event: Event| Observation {
         instance_id: u64::try_from(INSTANCE).unwrap(),
         event_id: id,
@@ -2869,10 +2901,7 @@ async fn end_turn(host: &Arc<dyn Host>, thread: &str, run: &str, receipts: &[(&s
     .unwrap();
     observe(
         Arc::clone(host),
-        &event(
-            format!("settled-{run}"),
-            super::tests::settled(run, receipts),
-        ),
+        &event(format!("settled-{run}"), super::tests::settled(run, &[]).0),
     )
     .await
     .unwrap();
@@ -2901,12 +2930,12 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
     // The handoff ID is the dispatch's Conn request ID, which the fake names the thread after.
     assert_eq!(thread_of(group.id).await, format!("thread-{first}"));
 
-    end_turn(
-        &host,
+    Box::pin(end_turn(
+        &fake,
         &thread_of(group.id).await,
         "run-1",
         &[(first.as_str(), ReceiptFile::Present("{broken".into()))],
-    )
+    ))
     .await;
     let prompts = fake.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2, "the nudge went out");
@@ -2925,15 +2954,16 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
         "check_results": [],
     });
     incomplete["verification_summary"] = json!(" ");
-    end_turn(
-        &host,
+    fake.receipt_reads.lock().unwrap().clear();
+    Box::pin(end_turn(
+        &fake,
         &thread_of(group.id).await,
         "run-2",
         &[(
             second.as_str(),
             ReceiptFile::Present(incomplete.to_string()),
         )],
-    )
+    ))
     .await;
     let task = tasks::find(group.id).await.unwrap();
     let flagged = task.attention.unwrap();
@@ -2946,6 +2976,73 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
         "{message}"
     );
     assert_eq!(fake.prompts.lock().unwrap().len(), 2, "one nudge only");
+    // Each exact handoff ID once, the nudge's first: neither receipt was usable.
+    assert_eq!(*fake.receipt_reads.lock().unwrap(), [second, first]);
+}
+
+/// A node that cannot answer a receipt read fails the settle's observation, so it comes back; it is never read as a
+/// missing receipt. Answered later, the same settle decides once, on the one receipt it names.
+#[laravel::test(app = app)]
+async fn a_receipt_read_the_node_does_not_answer_decides_nothing(_app: Application) {
+    let group = task_with_instance().await;
+    let workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id, None).await.unwrap();
+    let handoff = handoff_in(&fake.prompts.lock().unwrap()[0]);
+    let thread = thread_of(group.id).await;
+    let event = |id: &str, event: Event| Observation {
+        instance_id: u64::try_from(INSTANCE).unwrap(),
+        event_id: id.into(),
+        thread_id: thread.clone(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event,
+    };
+    observe(
+        Arc::clone(&host),
+        &event("finished-run-1", super::tests::finished("run-1")),
+    )
+    .await
+    .unwrap();
+    *fake.receipt_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.receipt_failed",
+        "node tasks-dev did not answer within 10s",
+    ));
+    let settle = event("settled-run-1", super::tests::settled("run-1", &[]).0);
+    let refused = observe(Arc::clone(&host), &settle).await.unwrap_err();
+    assert_eq!(refused.code, "conn.receipt_failed");
+    assert_eq!(fake.prompts.lock().unwrap().len(), 1, "no nudge");
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
+
+    *fake.receipt_refusal.lock().unwrap() = None;
+    observe(Arc::clone(&host), &settle).await.unwrap();
+    assert_eq!(
+        *fake.receipt_reads.lock().unwrap(),
+        std::slice::from_ref(&handoff)
+    );
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "one nudge");
+    assert!(
+        prompts[1].contains(&format!(
+            "no receipt was written under handoff ID {handoff}"
+        )),
+        "{}",
+        prompts[1]
+    );
 }
 
 /// Reservations of node task slots for wakes that have not reached the node yet, on the Fake's node.

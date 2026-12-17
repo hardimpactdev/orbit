@@ -1192,7 +1192,11 @@ const SELF_HOSTED_TRUST_CONDITION =
   "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (" +
   "github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || " +
   "(github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor))))) || " +
-  "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173 && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173) || " +
+  "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && " +
+  "((github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173) || " +
+  "(github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && github.event.pull_request.user.id == 18613261)) && " +
+  "((github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173) || " +
+  "(github.actor != '' && !endsWith(github.actor, '[bot]') && github.actor_id == '18613261' && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.triggering_actor == github.actor && github.event.sender.type == 'User' && github.event.sender.id == 18613261))) || " +
   "(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && github.event.sender.id == 118344674) || " +
   "(github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173))";
 
@@ -1282,7 +1286,7 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/apple-signing-inputs.yml",
     job: "build-commander",
     allowWorkflowCall: true,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
   }),
   Object.freeze({
     workflow: ".github/workflows/ci.yml",

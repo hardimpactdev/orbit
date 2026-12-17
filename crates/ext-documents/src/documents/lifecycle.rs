@@ -11,7 +11,7 @@ use laravel::container::Inject;
 use orbit_extension::{Host, HostResult};
 use serde::{Deserialize, Serialize};
 
-use super::{Data, Page, PageMeta, entry_path, json, project_id, query};
+use super::{Data, EntryResponse, Page, PageMeta, entry_path, json, query, resolve_project};
 use crate::{
     cleanup,
     entries::{self, ArchiveChange, invalid, positive, transaction},
@@ -26,10 +26,16 @@ pub(super) async fn search(
 ) -> HostResult<Response> {
     let filters = query(filters)?;
     let db = host.database()?;
-    let (data, next_cursor) = transaction(async {
-        entries::search(&db, project_id(&*host, &slug).await?, filters).await
+    let (project, data, next_cursor) = transaction(async {
+        let project = resolve_project(&*host, &slug).await?;
+        let (data, next_cursor) = entries::search(&db, project.id, filters).await?;
+        Ok((project, data, next_cursor))
     })
     .await?;
+    let data = data
+        .into_iter()
+        .map(|entry| EntryResponse::new(entry, &project.slug))
+        .collect();
     Ok(json(
         StatusCode::OK,
         Page {
@@ -71,18 +77,18 @@ async fn set_archive(
         serde_json::from_slice(body).map_err(|_| invalid("body", "Supply expected_revision."))?;
     positive("expected_revision", expected_revision)?;
     let db = host.database()?;
-    let data = transaction(async {
-        entries::set_archive(
-            &db,
-            project_id(host, &slug).await?,
-            id,
-            expected_revision,
-            change,
-        )
-        .await
+    let (project, data) = transaction(async {
+        let project = resolve_project(host, &slug).await?;
+        let data = entries::set_archive(&db, project.id, id, expected_revision, change).await?;
+        Ok((project, data))
     })
     .await?;
-    Ok(json(StatusCode::OK, Data { data }))
+    Ok(json(
+        StatusCode::OK,
+        Data {
+            data: EntryResponse::new(data, &project.slug),
+        },
+    ))
 }
 
 #[derive(Serialize)]
@@ -105,7 +111,8 @@ pub(super) async fn destroy(
     let db = host.database()?;
     let _lock = host.lock(crate::SLUG, LOCK_KEY).await?;
     let keys = transaction(async {
-        entries::destroy(&db, project_id(&*host, &slug).await?, id, input).await
+        let project = resolve_project(&*host, &slug).await?;
+        entries::destroy(&db, project.id, id, input).await
     })
     .await?;
     let cleanup_pending = cleanup::drain_keys(&db, &http.0, keys).await.is_err();

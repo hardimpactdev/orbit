@@ -23,7 +23,10 @@ use serde_json::Value;
 use tokio::{sync::mpsc, task::AbortHandle};
 
 use crate::{
-    session::{CLOSE_NORMAL, CLOSE_POLICY, CLOSE_TOO_LARGE, SessionGate, SessionOptions, pass},
+    session::{
+        CLOSE_NORMAL, CLOSE_POLICY, CLOSE_SERVICE_RESTART, CLOSE_SERVICE_RESTART_REASON,
+        CLOSE_TOO_LARGE, RESTART_CLOSE_TIMEOUT, SessionGate, SessionOptions, pass, wait_shutdown,
+    },
     table::{CallContext, Failure, Handler, ItemStream, MethodTable},
 };
 
@@ -214,6 +217,14 @@ async fn revoke<T: V3Transport>(socket: &mut T) {
     .await;
 }
 
+async fn restart_close<T: V3Transport>(socket: &mut T) {
+    let _ = tokio::time::timeout(
+        RESTART_CLOSE_TIMEOUT,
+        socket.close(CLOSE_SERVICE_RESTART, CLOSE_SERVICE_RESTART_REASON),
+    )
+    .await;
+}
+
 /// Runs one binary `conn-proto` v3 session until the peer disconnects, sends `Eof`, or its
 /// managed gate closes.
 pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options: SessionOptions) {
@@ -232,6 +243,7 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
     let mut calls = Calls::default();
     let mut ended = false;
     let gate = options.gate.clone();
+    let mut shutdown = options.shutdown.clone();
     let engine = options.engine.clone();
     let turn_hub = options.turn_hub.clone();
     let max_decode = options.max_message_bytes.min(MAX_WIRE_FRAME_BYTES);
@@ -242,6 +254,10 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
     tokio::pin!(gate_closed);
 
     loop {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            restart_close(&mut socket).await;
+            return;
+        }
         if !pass(gate.as_ref()).await {
             revoke(&mut socket).await;
             return;
@@ -251,6 +267,10 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
             return;
         }
         tokio::select! {
+            () = wait_shutdown(&mut shutdown) => {
+                restart_close(&mut socket).await;
+                return;
+            }
             Some(frame) = out.recv() => {
                 let (lane, bytes) = match frame {
                     Out::Frame { id, lane, bytes } if calls.0.contains_key(&id) => (lane, bytes),

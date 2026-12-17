@@ -128,7 +128,7 @@ class RealSourceTests(unittest.TestCase):
 
     def test_release_workflow_jobs_exist_and_build_the_mapped_artifacts(self):
         expected = {
-            ("ci.yml", "release-binaries"): 'cargo build --locked --release -p "$BINARY"',
+            ("ci.yml", "release-binaries"): 'cargo build --locked --release "${cargo_args[@]}"',
             ("ci.yml", "release-agent-darwin"): "cargo build --locked --release -p orbit-agent",
             ("conn-server-release.yml", "linux"): "node tools/release-tarball.mjs --out dist",
             ("conn-server-release.yml", "macos"): "release-tarball.mjs --platform macos-arm64",

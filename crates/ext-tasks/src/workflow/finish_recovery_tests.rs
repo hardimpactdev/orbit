@@ -7,7 +7,7 @@ use chrono::Utc;
 use laravel::Application;
 use orbit_extension::{OperationStatus, Refusal};
 use orbit_proto::{
-    conn::{Event, Observation, ReceiptFile, RunReceipt},
+    conn::{Event, Observation, ReceiptFile},
     instance_check::{Checked, Commit},
 };
 use serde_json::json;
@@ -522,6 +522,10 @@ async fn refuses_recovery_for_non_initial_active_acknowledged_or_ended_states(_a
     let Turn::Accepted { run_id, .. } = active.turn else {
         panic!("expected accepted turn");
     };
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(pending_request_id.to_string(), delivery_receipt_file(HEAD));
     observe(
         Arc::clone(&host),
         &obs(
@@ -541,10 +545,6 @@ async fn refuses_recovery_for_non_initial_active_acknowledged_or_ended_states(_a
             &thread_id,
             Event::WorkSettled {
                 run_id: run_id.clone(),
-                receipts: vec![RunReceipt {
-                    run_id: pending_request_id.to_string(),
-                    receipt: delivery_receipt_file(HEAD),
-                }],
             },
         ),
     )
@@ -636,7 +636,39 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
         .unwrap_err();
     assert_eq!(err.code, "tasks.turn_in_progress");
 
-    // 4. WorkSettled carrying a delivery receipt for pending_request_id naming another commit -> refuses `tasks.recovery_conflict`.
+    // Neither a refused wait nor a failed run confirms that delegated work settled.
+    for (id, event) in [
+        (
+            "ev-refused",
+            Event::WaitRefused {
+                run_id: "run-late".into(),
+                message: "wait refused".into(),
+            },
+        ),
+        (
+            "ev-failed",
+            Event::TurnFailed {
+                run_id: "run-late-2".into(),
+                error_class: None,
+                error_code: None,
+            },
+        ),
+    ] {
+        observe(Arc::clone(&host), &obs(id, "thread-late", event))
+            .await
+            .unwrap();
+        let err = check_interactive_finish(&*host, &task, &input)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "tasks.turn_in_progress");
+    }
+    assert!(fake.receipt_reads.lock().unwrap().is_empty());
+
+    // 4. Read only the pending handoff after settlement. An unavailable node cannot prove absence.
+    fake.receipts.lock().unwrap().insert(
+        pending_request_id.to_string(),
+        delivery_receipt_file(OTHER_COMMIT),
+    );
     observe(
         Arc::clone(&host),
         &obs(
@@ -644,22 +676,47 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
             "thread-late",
             Event::WorkSettled {
                 run_id: "run-late".into(),
-                receipts: vec![RunReceipt {
-                    run_id: pending_request_id.to_string(),
-                    receipt: delivery_receipt_file(OTHER_COMMIT),
-                }],
             },
         ),
     )
     .await
     .unwrap();
     let fresh = tasks::find(task.id).await.unwrap();
+    *fake.receipt_refusal.lock().unwrap() =
+        Some(Refusal::new(502, "conn.receipt_failed", "node unavailable"));
+    let unavailable = check_interactive_finish(&*host, &fresh, &input)
+        .await
+        .unwrap_err();
+    assert_eq!(unavailable.code, "conn.receipt_failed");
+    *fake.receipt_refusal.lock().unwrap() = None;
     let err = check_interactive_finish(&*host, &fresh, &input)
         .await
         .unwrap_err();
     assert_eq!(err.code, "tasks.recovery_conflict");
 
-    // 5. A newer WorkSettled carrying a matching receipt clears the conflict -> recovery succeeds.
+    assert_eq!(
+        *fake.receipt_reads.lock().unwrap(),
+        [pending_request_id.to_string()]
+    );
+
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(pending_request_id.to_string(), ReceiptFile::Unreadable);
+    let unreadable = check_interactive_finish(&*host, &fresh, &input)
+        .await
+        .unwrap_err();
+    assert_eq!(unreadable.code, "tasks.recovery_conflict");
+    fake.receipts.lock().unwrap().clear();
+    check_interactive_finish(&*host, &fresh, &input)
+        .await
+        .unwrap();
+
+    // 5. A matching receipt under the same handoff ID clears the conflict.
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(pending_request_id.to_string(), delivery_receipt_file(HEAD));
     observe(
         Arc::clone(&host),
         &obs(
@@ -667,10 +724,6 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
             "thread-late",
             Event::WorkSettled {
                 run_id: "run-late-2".into(),
-                receipts: vec![RunReceipt {
-                    run_id: pending_request_id.to_string(),
-                    receipt: delivery_receipt_file(HEAD),
-                }],
             },
         ),
     )
@@ -718,7 +771,6 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
             "thread-late",
             Event::WorkSettled {
                 run_id: "run-late-3".into(),
-                receipts: vec![],
             },
         ),
     )

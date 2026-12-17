@@ -418,6 +418,21 @@ impl Call for TaskMetrics {
     type Reply = TaskMetricsReply;
 }
 
+/// Reads the receipt the agent wrote under one handoff ID in a task Instance's checkout, the file
+/// `<git-common-dir>/orbit/receipts/<handoff>.json`. The ID is a UUID, so it names one file in that folder and never
+/// a path. The reply holds one receipt of at most [`crate::conn::MAX_RECEIPT_BYTES`]: JSON-encoded, with every byte
+/// escaped, it stays under 1 MiB, one NATS message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReceipt {
+    pub instance_id: u64,
+    pub handoff: uuid::Uuid,
+}
+
+impl Call for TaskReceipt {
+    const KIND: &'static str = kind::TASK_RECEIPT;
+    type Reply = crate::conn::ReceiptFile;
+}
+
 /// Reads the state of a node-owned Docker Process from Docker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockerProcessState {
@@ -446,6 +461,7 @@ pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 pub mod kind {
     pub const TASK_TURN: &str = "task:turn";
     pub const TASK_METRICS: &str = "task.metrics";
+    pub const TASK_RECEIPT: &str = "task.receipt";
     pub const DOCKER_PROCESS_STATE: &str = "process.docker_state";
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
@@ -462,6 +478,7 @@ pub mod kind {
     pub const ALL: &[&str] = &[
         TASK_TURN,
         TASK_METRICS,
+        TASK_RECEIPT,
         DOCKER_PROCESS_STATE,
         CADDY_METRICS_DISCOVERY,
         WEBSOCKET_HEALTH,
@@ -487,6 +504,13 @@ pub trait Handler: Send + Sync + 'static {
         _: TaskMetrics,
     ) -> impl Future<Output = Result<TaskMetricsReply, String>> + Send {
         std::future::ready(Err("rpc.unknown: no task.metrics handler".into()))
+    }
+
+    fn task_receipt(
+        &self,
+        _: TaskReceipt,
+    ) -> impl Future<Output = Result<crate::conn::ReceiptFile, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no task.receipt handler".into()))
     }
 
     fn docker_process_state(&self, _: DockerProcessState) -> Result<Option<String>, String> {
@@ -612,6 +636,10 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::TASK_METRICS => {
             let call = decode!(TaskMetrics);
             encode(&Answer::from(handler.task_metrics(call).await))
+        }
+        kind::TASK_RECEIPT => {
+            let call = decode!(TaskReceipt);
+            encode(&Answer::from(handler.task_receipt(call).await))
         }
         kind::CADDY_METRICS_DISCOVERY => {
             let call = decode!(CaddyMetricsDiscovery);
@@ -823,5 +851,31 @@ mod tests {
                 .unwrap();
         assert_eq!(logs.runtime, ProcessRuntime::Systemd);
         assert!(!logs.production);
+    }
+
+    /// A receipt call names one handoff ID, never a path, and its largest answer fits one NATS message (1 MiB).
+    #[test]
+    fn a_receipt_call_takes_a_uuid_and_its_largest_answer_fits_one_message() {
+        let call: TaskReceipt = serde_json::from_value(
+            json!({"instance_id": 7, "handoff": "019b2000-0009-7000-8000-000000000001"}),
+        )
+        .unwrap();
+        assert_eq!(call.instance_id, 7);
+        for path in [
+            "../../etc/passwd",
+            "run:t1:1",
+            "019b2000-0009-7000-8000-000000000001/x",
+        ] {
+            assert!(
+                serde_json::from_value::<TaskReceipt>(json!({"instance_id": 7, "handoff": path}))
+                    .is_err(),
+                "{path}"
+            );
+        }
+        // Every byte a control character: JSON escapes each as six bytes.
+        let worst =
+            crate::conn::ReceiptFile::Present("\u{1}".repeat(crate::conn::MAX_RECEIPT_BYTES));
+        let answer = serde_json::to_vec(&Answer::Ok(worst)).unwrap();
+        assert!(answer.len() < 1024 * 1024, "{}", answer.len());
     }
 }

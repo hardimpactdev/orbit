@@ -367,14 +367,17 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         let started = imported
             .and_then(|()| super::rebind::rewrite(ctx, &project, &name, p.web.as_ref()))
             .and_then(|()| match &p.conn {
-                Some(conn) => super::conn::publish(
-                    &project,
-                    &name,
-                    &super::conn::Conn {
-                        listen: Ipv4Addr::LOCALHOST,
-                        ..conn.clone()
-                    },
-                ),
+                Some(conn) => {
+                    super::conn::migrate_stopped_unit(&ctx.roles.effective(), &project, &name)?;
+                    super::conn::publish(
+                        &project,
+                        &name,
+                        &super::conn::Conn {
+                            listen: Ipv4Addr::LOCALHOST,
+                            ..conn.clone()
+                        },
+                    )
+                }
                 None => Ok(()),
             })
             .and_then(|()| super::power::ensure_awake(ctx, p.instance_id, None))

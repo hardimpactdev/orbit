@@ -13,7 +13,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{StreamExt as _, stream};
 use laravel::{container::Inject, db::Connection};
-use orbit_extension::{Api, Caller, Host, HostResult, Refusal};
+use orbit_extension::{Api, Caller, Host, HostResult, ProjectFacts, Refusal};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -245,11 +245,58 @@ struct PageMeta {
 struct FileContent<'a> {
     entry_id: i64,
     revision: i64,
+    link: String,
     version: Version,
     #[serde(skip_serializing_if = "Option::is_none")]
     content_text: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content_base64: Option<String>,
+}
+
+const DOCUMENT_LINK_SCHEME: &str = "conn";
+
+/// Formats a verbatim Markdown deep link (`[Name](conn://document/<project>/<entry>)`) for a file
+/// entry, escaping Markdown label brackets and backslashes so filenames render intact.
+pub(super) fn document_link(project_slug: &str, entry_id: i64, name: &str) -> String {
+    let href = format!("{DOCUMENT_LINK_SCHEME}://document/{project_slug}/{entry_id}");
+    let destination = if href.contains(['(', ')']) {
+        format!("<{href}>")
+    } else {
+        href.clone()
+    };
+    let mut escaped = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '\\' | '[' | ']' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '\r' | '\n' => escaped.push(' '),
+            _ => escaped.push(ch),
+        }
+    }
+    let label = escaped.trim();
+    if label.is_empty() {
+        format!("<{href}>")
+    } else {
+        format!("[{label}]({destination})")
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct EntryResponse {
+    #[serde(flatten)]
+    entry: Entry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<String>,
+}
+
+impl EntryResponse {
+    pub(super) fn new(entry: Entry, project_slug: &str) -> Self {
+        let link =
+            (entry.kind == Kind::File).then(|| document_link(project_slug, entry.id, &entry.name));
+        Self { entry, link }
+    }
 }
 
 fn json(status: StatusCode, data: impl Serialize) -> Response {
@@ -262,19 +309,35 @@ fn with_etag(mut response: Response, version: i64) -> Response {
     response
 }
 
-fn content_response(entry: Entry) -> HostResult<Response> {
+fn content_response(entry: Entry, project_slug: &str) -> HostResult<Response> {
     let version = entry.version()?.id;
     Ok(with_etag(
-        json(StatusCode::OK, Data { data: entry }),
+        json(
+            StatusCode::OK,
+            Data {
+                data: EntryResponse::new(entry, project_slug),
+            },
+        ),
         version,
     ))
 }
 
-async fn project_id(host: &dyn Host, slug: &str) -> HostResult<i64> {
-    host.project(slug)
-        .await?
-        .map(|p| p.id)
-        .ok_or_else(project_not_found)
+pub(super) async fn resolve_project(
+    host: &dyn Host,
+    project_ref: &str,
+) -> HostResult<ProjectFacts> {
+    if let Some(project) = host.project(project_ref).await? {
+        return Ok(project);
+    }
+    if !project_ref.is_empty()
+        && !project_ref.starts_with('0')
+        && project_ref.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(id) = project_ref.parse::<i64>()
+        && let Some(project) = host.project_by_id(id).await?
+    {
+        return Ok(project);
+    }
+    Err(project_not_found())
 }
 
 fn project_not_found() -> Refusal {
@@ -310,26 +373,31 @@ async fn create(
         .map_err(|_| invalid("body", "Supply a valid document to create."))?;
     let (entry, content) = input.into_entry()?;
     let db = host.database()?;
-    let project = project_id(&*host, &slug).await?;
+    let project = resolve_project(&*host, &slug).await?;
     let record = if let Some(content) = content {
         let _lock = host.lock(super::SLUG, LOCK_KEY).await?;
         let author = caller.as_ref().and_then(|Extension(caller)| caller.node());
-        create_file(&db, &http.0, project, entry, content, author, || {
-            check_project(&*host, &slug, project)
+        create_file(&db, &http.0, project.id, entry, content, author, || {
+            check_project(&*host, &slug, project.id)
         })
         .await?
     } else {
         transaction(async {
-            check_project(&*host, &slug, project).await?;
-            entries::insert(&db, project, entry, None).await
+            check_project(&*host, &slug, project.id).await?;
+            entries::insert(&db, project.id, entry, None).await
         })
         .await?
     };
-    Ok(json(StatusCode::CREATED, Data { data: record }))
+    Ok(json(
+        StatusCode::CREATED,
+        Data {
+            data: EntryResponse::new(record, &project.slug),
+        },
+    ))
 }
 
 async fn check_project(host: &dyn Host, slug: &str, project: i64) -> HostResult<()> {
-    if project_id(host, slug).await? != project {
+    if resolve_project(host, slug).await?.id != project {
         return Err(project_not_found());
     }
     Ok(())
@@ -446,12 +514,16 @@ async fn write(
     let precondition =
         Precondition::Version(expected_version(input.expected_version, &parts.headers)?);
     let db = host.database()?;
-    let entry = entries::show(&db, project_id(&*host, &slug).await?, id).await?;
+    let project = resolve_project(&*host, &slug).await?;
+    let entry = entries::show(&db, project.id, id).await?;
     let current = entry.check_content_change(precondition)?;
     let content = input.content.parse(Some(&current.media_type))?;
     let author = caller.as_ref().and_then(|Extension(caller)| caller.node());
     let _lock = host.lock(super::SLUG, LOCK_KEY).await?;
-    content_response(write_file(&db, &http.0, &entry, precondition, content, author).await?)
+    content_response(
+        write_file(&db, &http.0, &entry, precondition, content, author).await?,
+        &project.slug,
+    )
 }
 
 async fn write_file(
@@ -499,7 +571,8 @@ async fn versions(
     let filters = query(filters)?;
     let db = host.database()?;
     let (data, next_cursor) = transaction(async {
-        let entry = entries::show(&db, project_id(&*host, &slug).await?, id).await?;
+        let project = resolve_project(&*host, &slug).await?;
+        let entry = entries::show(&db, project.id, id).await?;
         entries::versions(&db, &entry, filters).await
     })
     .await?;
@@ -526,16 +599,20 @@ async fn restore_version(
     positive("expected_revision", input.expected_revision)?;
     let precondition = Precondition::Revision(input.expected_revision);
     let db = host.database()?;
-    let (entry, source) = transaction(async {
-        let mut entry = entries::show(&db, project_id(&*host, &slug).await?, id).await?;
+    let (project, entry, source) = transaction(async {
+        let project = resolve_project(&*host, &slug).await?;
+        let mut entry = entries::show(&db, project.id, id).await?;
         entry.check_content_change(precondition)?;
         let source = entries::version(&db, &mut entry, Some(input.version_id)).await?;
-        Ok((entry, source))
+        Ok((project, entry, source))
     })
     .await?;
     let author = caller.as_ref().and_then(|Extension(caller)| caller.node());
     let _lock = host.lock(super::SLUG, LOCK_KEY).await?;
-    content_response(restore_file(&db, &http.0, &entry, precondition, source, author).await?)
+    content_response(
+        restore_file(&db, &http.0, &entry, precondition, source, author).await?,
+        &project.slug,
+    )
 }
 
 async fn restore_file(
@@ -567,9 +644,16 @@ async fn list(
 ) -> HostResult<Response> {
     let filters = query(filters)?;
     let db = host.database()?;
-    let (data, next_cursor) =
-        transaction(async { entries::list(&db, project_id(&*host, &slug).await?, filters).await })
-            .await?;
+    let (project, data, next_cursor) = transaction(async {
+        let project = resolve_project(&*host, &slug).await?;
+        let (data, next_cursor) = entries::list(&db, project.id, filters).await?;
+        Ok((project, data, next_cursor))
+    })
+    .await?;
+    let data = data
+        .into_iter()
+        .map(|entry| EntryResponse::new(entry, &project.slug))
+        .collect();
     Ok(json(
         StatusCode::OK,
         Page {
@@ -584,8 +668,14 @@ async fn show(
     path: Result<Path<(String, String)>, PathRejection>,
 ) -> HostResult<Response> {
     let (slug, entry) = entry_path(path)?;
-    let data = entries::show(&host.database()?, project_id(&*host, &slug).await?, entry).await?;
-    Ok(json(StatusCode::OK, Data { data }))
+    let project = resolve_project(&*host, &slug).await?;
+    let data = entries::show(&host.database()?, project.id, entry).await?;
+    Ok(json(
+        StatusCode::OK,
+        Data {
+            data: EntryResponse::new(data, &project.slug),
+        },
+    ))
 }
 
 async fn update(
@@ -597,26 +687,34 @@ async fn update(
     let changes = serde_json::from_slice(&body)
         .map_err(|_| invalid("body", "Supply expected_revision and a name or parent_id."))?;
     let db = host.database()?;
-    let data = transaction(async {
-        entries::update(&db, project_id(&*host, &slug).await?, entry, changes).await
+    let (project, data) = transaction(async {
+        let project = resolve_project(&*host, &slug).await?;
+        let data = entries::update(&db, project.id, entry, changes).await?;
+        Ok((project, data))
     })
     .await?;
-    Ok(json(StatusCode::OK, Data { data }))
+    Ok(json(
+        StatusCode::OK,
+        Data {
+            data: EntryResponse::new(data, &project.slug),
+        },
+    ))
 }
 
 async fn file(
     host: &dyn Host,
     path: Result<Path<(String, String)>, PathRejection>,
     args: Result<Query<ContentQuery>, QueryRejection>,
-) -> HostResult<(Entry, Version, Config)> {
+) -> HostResult<(ProjectFacts, Entry, Version, Config)> {
     let (slug, id) = entry_path(path)?;
     let ContentQuery { version } = query(args)?;
     let db = host.database()?;
     transaction(async {
-        let mut entry = entries::show(&db, project_id(host, &slug).await?, id).await?;
+        let project = resolve_project(host, &slug).await?;
+        let mut entry = entries::show(&db, project.id, id).await?;
         let version = entries::version(&db, &mut entry, version).await?;
         let config = Config::load(&db).await?;
-        Ok((entry, version, config))
+        Ok((project, entry, version, config))
     })
     .await
 }
@@ -627,11 +725,16 @@ async fn read(
     path: Result<Path<(String, String)>, PathRejection>,
     args: Result<Query<ContentQuery>, QueryRejection>,
 ) -> HostResult<Response> {
-    let (entry, version, config) = file(&*host, path, args).await?;
-    read_file(&config.s3(&http.0), entry, version).await
+    let (project, entry, version, config) = file(&*host, path, args).await?;
+    read_file(&config.s3(&http.0), &project.slug, entry, version).await
 }
 
-async fn read_file(s3: &S3<'_>, entry: Entry, version: Version) -> HostResult<Response> {
+async fn read_file(
+    s3: &S3<'_>,
+    project_slug: &str,
+    entry: Entry,
+    version: Version,
+) -> HostResult<Response> {
     if version.size_bytes > INLINE_BYTES || !EDITABLE_TYPES.contains(&version.media_type.as_str()) {
         return Err(not_editable());
     }
@@ -645,6 +748,7 @@ async fn read_file(s3: &S3<'_>, entry: Entry, version: Version) -> HostResult<Re
                 data: FileContent {
                     entry_id: entry.id,
                     revision: entry.revision,
+                    link: document_link(project_slug, entry.id, &entry.name),
                     version,
                     content_text: Some(text),
                     content_base64: None,
@@ -662,12 +766,13 @@ async fn download(
     args: Result<Query<ContentQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> HostResult<Response> {
-    let (entry, version, config) = file(&*host, path, args).await?;
-    download_file(&config.s3(&http.0), entry, version, &headers).await
+    let (project, entry, version, config) = file(&*host, path, args).await?;
+    download_file(&config.s3(&http.0), &project.slug, entry, version, &headers).await
 }
 
 async fn download_file(
     s3: &S3<'_>,
+    project_slug: &str,
     entry: Entry,
     version: Version,
     headers: &HeaderMap,
@@ -690,6 +795,7 @@ async fn download_file(
                 data: FileContent {
                     entry_id: entry.id,
                     revision: entry.revision,
+                    link: document_link(project_slug, entry.id, &entry.name),
                     version,
                     content_text: None,
                     content_base64: Some(STANDARD.encode(body)),

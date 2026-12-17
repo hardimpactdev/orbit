@@ -1679,6 +1679,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             }
             let id = params["instance_id"].as_i64().unwrap();
             Ok(match kind {
+                rpc::kind::TASK_RECEIPT => crate::api::tests::receipt_answer(params),
                 rpc::kind::TASK_TURN if REFUSE_TURN.swap(false, Ordering::SeqCst) => {
                     return Err(orbit_proto::ActionError::coded(
                         "conn.unavailable",
@@ -5279,6 +5280,7 @@ async fn interrupted_start_replays_after_default_promotion() {
         let agent = crate::bus::fake::Agent::new(|kind, params| {
             let id = params["instance_id"].as_i64().unwrap_or_default();
             Ok(match kind {
+                rpc::kind::TASK_RECEIPT => crate::api::tests::receipt_answer(params),
                 rpc::kind::TASK_TURN => {
                     json!({"thread_id": format!("agent-{id}"), "run_id": params["request_id"]})
                 }

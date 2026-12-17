@@ -15,7 +15,13 @@ use conn_preview::tabs::{Viewer, ViewerOutput};
 use serde_json::Value;
 use std::collections::HashMap;
 
-use crate::{auth::AuthStore, session::SessionGate};
+use crate::{
+    auth::AuthStore,
+    session::{
+        CLOSE_SERVICE_RESTART, CLOSE_SERVICE_RESTART_REASON, RESTART_CLOSE_TIMEOUT, SessionGate,
+        Shutdown, wait_shutdown,
+    },
+};
 use std::sync::Arc;
 
 // Viewer file transfer and clipboard messages are not served yet.
@@ -66,6 +72,7 @@ async fn upgrade(
         &query,
         None,
         session,
+        state.deps.shutdown.clone(),
     )
     .await
 }
@@ -89,6 +96,7 @@ pub(crate) async fn upgrade_viewer(
     query: &HashMap<String, String>,
     gate: Option<SessionGate>,
     session: EndsWith,
+    shutdown: Option<Shutdown>,
 ) -> Response {
     let number = |key: &str, default: u64, max: u64| {
         query
@@ -137,19 +145,22 @@ pub(crate) async fn upgrade_viewer(
     if !crate::session::pass(gate.as_ref()).await {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let ws_guard = shutdown.as_ref().map(Shutdown::track);
+    let shutdown_rx = shutdown.as_ref().map(Shutdown::watch);
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
         .max_write_buffer_size(8 * 1024 * 1024)
         .on_upgrade(move |mut socket| async move {
+            let _ws_guard = ws_guard;
             match viewer {
                 // As `/ws` does: revocation drops the whole viewer loop, even mid-command, and
                 // the socket closes with it. Unsent frames ack when dropped.
                 Ok(viewer) => match session {
                     Some((auth, id)) => tokio::select! {
-                        () = drive(socket, viewer, gate) => {}
+                        () = drive(socket, viewer, gate, shutdown_rx) => {}
                         () = crate::http::revoked(&auth, &id) => {}
                     },
-                    None => drive(socket, viewer, gate).await,
+                    None => drive(socket, viewer, gate, shutdown_rx).await,
                 },
                 Err(_) => {
                     let _ = socket
@@ -184,7 +195,12 @@ async fn gated_send(socket: &mut WebSocket, message: Message, gate: &Option<Sess
     }
 }
 
-async fn drive(mut socket: WebSocket, mut viewer: Viewer, gate: Option<SessionGate>) {
+async fn drive(
+    mut socket: WebSocket,
+    mut viewer: Viewer,
+    gate: Option<SessionGate>,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) {
     let open = |gate: &Option<SessionGate>| gate.as_ref().is_none_or(|g| g.0.open());
     let closed = match &gate {
         Some(gate) => gate.0.closed(),
@@ -203,10 +219,32 @@ async fn drive(mut socket: WebSocket, mut viewer: Viewer, gate: Option<SessionGa
     let mut in_flight: Option<conn_preview::tabs::ViewerFrame> = None;
     let mut pending: Option<conn_preview::tabs::ViewerFrame> = None;
     loop {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let _ = tokio::time::timeout(
+                RESTART_CLOSE_TIMEOUT,
+                socket.send(Message::Close(Some(CloseFrame {
+                    code: CLOSE_SERVICE_RESTART,
+                    reason: CLOSE_SERVICE_RESTART_REASON.into(),
+                }))),
+            )
+            .await;
+            break;
+        }
         if !crate::session::pass(gate.as_ref()).await {
             break;
         }
         tokio::select! {
+           () = wait_shutdown(&mut shutdown) => {
+               let _ = tokio::time::timeout(
+                   RESTART_CLOSE_TIMEOUT,
+                   socket.send(Message::Close(Some(CloseFrame {
+                       code: CLOSE_SERVICE_RESTART,
+                       reason: CLOSE_SERVICE_RESTART_REASON.into(),
+                   }))),
+               )
+               .await;
+               break;
+           }
            () = &mut closed => break,
            message=socket.recv()=>{
                let Some(Ok(message))=message else{break;};

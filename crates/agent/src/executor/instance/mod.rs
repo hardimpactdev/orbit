@@ -273,15 +273,30 @@ fn reconcile_project_after_runtime(
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |id, name, state| match state {
             "Running" => {
-                let unit_migrated = conn::migrate_stopped_unit(s, project, name)?;
+                let unit_migrated = conn::migrate_running_exec_start(s, project, name)?;
                 let model_restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
-                let station_restarted = conn::reconcile_running_station(
+                let station_outcome = conn::reconcile_running_station(
                     s,
                     project,
                     name,
                     id,
                     unit_migrated && !model_restarted,
                 )?;
+                let station_restarted = match station_outcome {
+                    conn::StationReconcileOutcome::Restarted => {
+                        ctx.deferred_stations.remove(project, name);
+                        true
+                    }
+                    conn::StationReconcileOutcome::Deferred => {
+                        ctx.deferred_stations.insert(project, name);
+                        false
+                    }
+                    conn::StationReconcileOutcome::UpToDate
+                    | conn::StationReconcileOutcome::NotRunning => {
+                        ctx.deferred_stations.remove(project, name);
+                        false
+                    }
+                };
                 any_station_restarted |= station_restarted;
                 let restarted = model_restarted || station_restarted;
                 if !restarted
@@ -304,6 +319,7 @@ fn reconcile_project_after_runtime(
                 Ok(())
             }
             "Stopped" => {
+                ctx.deferred_stations.remove(project, name);
                 rebind::sync_model_env(ctx, project, name)?;
                 let _ = conn::migrate_stopped_unit(s, project, name)?;
                 Ok(())

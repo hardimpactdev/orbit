@@ -739,6 +739,7 @@ fn scrub(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
     for path in [
         super::conn::STATE_PARENT,
         super::conn::UNIT_PATH,
+        super::conn::SOCKET_UNIT_PATH,
         "/home/agent/.t3",
         "/home/agent/.config/conn",
         "/home/agent/.local/share/conn",
@@ -752,6 +753,7 @@ fn scrub(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
         "/var/lib/systemd/random-seed",
         "/etc/hostname",
         "/etc/systemd/system/multi-user.target.wants/conn-server.service",
+        super::conn::SOCKET_WANTS_PATH,
         "/etc/systemd/system/multi-user.target.wants/t3.service",
         "/etc/systemd/system/timers.target.wants/orbit-github-token.timer",
         "/etc/systemd/system/t3.service",

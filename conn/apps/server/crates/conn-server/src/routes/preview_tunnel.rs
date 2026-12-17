@@ -15,7 +15,7 @@ use axum::{
     body::Bytes,
     extract::{
         Query, State, WebSocketUpgrade,
-        ws::{Message, WebSocket, rejection::WebSocketUpgradeRejection},
+        ws::{CloseFrame, Message, WebSocket, rejection::WebSocketUpgradeRejection},
     },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -27,7 +27,13 @@ use tokio::{
     net::TcpStream,
 };
 
-use crate::AppState;
+use crate::{
+    AppState,
+    session::{
+        CLOSE_SERVICE_RESTART, CLOSE_SERVICE_RESTART_REASON, RESTART_CLOSE_TIMEOUT, Shutdown,
+        wait_shutdown,
+    },
+};
 
 /// Marks a refusal about the port itself, so a client can tell "nothing listens there" from a
 /// proxy in front of the environment answering 502 because the environment is down.
@@ -133,14 +139,18 @@ async fn tunnel(
     };
     let auth = state.auth.clone();
     let session_id = principal.session_id;
+    let shutdown = state.deps.shutdown.clone();
+    let ws_guard = shutdown.as_ref().map(Shutdown::track);
+    let shutdown_rx = shutdown.as_ref().map(Shutdown::watch);
     upgrade
         .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
         .max_write_buffer_size(SEND_HIGH_WATER_BYTES + CHUNK_BYTES)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
+            let _ws_guard = ws_guard;
             let _connected = auth.connect(&session_id);
             tokio::select! {
-                () = pump(socket, upstream) => {}
+                () = pump(socket, upstream, shutdown_rx) => {}
                 () = crate::http::revoked(&auth, &session_id) => {}
             }
         })
@@ -148,41 +158,61 @@ async fn tunnel(
 
 /// Copies bytes both ways until either side ends. Each direction waits for its writer, so a
 /// slow reader slows the other end down instead of filling memory.
-async fn pump(socket: WebSocket, upstream: TcpStream) {
+async fn pump(
+    socket: WebSocket,
+    upstream: TcpStream,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) {
     let (mut client_tx, mut client_rx) = socket.split();
     let (mut upstream_rx, mut upstream_tx) = upstream.into_split();
-    let down = async {
-        let mut buffer = vec![0u8; CHUNK_BYTES];
-        loop {
-            let read = match upstream_rx.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => read,
-            };
-            let chunk = Bytes::copy_from_slice(buffer.get(..read).unwrap_or_default());
-            if client_tx.send(Message::Binary(chunk)).await.is_err() {
-                break;
+    let mut restart_requested = false;
+    {
+        let down = async {
+            let mut buffer = vec![0u8; CHUNK_BYTES];
+            loop {
+                let read = match upstream_rx.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                let chunk = Bytes::copy_from_slice(buffer.get(..read).unwrap_or_default());
+                if client_tx.send(Message::Binary(chunk)).await.is_err() {
+                    break;
+                }
             }
-        }
-        let _ = client_tx.close().await;
-    };
-    let up = async {
-        while let Some(Ok(message)) = client_rx.next().await {
-            let bytes = match message {
-                Message::Binary(bytes) => bytes,
-                Message::Text(text) => Bytes::from(text),
-                Message::Close(_) => break,
-                Message::Ping(_) | Message::Pong(_) => continue,
-            };
-            if upstream_tx.write_all(&bytes).await.is_err() {
-                break;
+            let _ = client_tx.close().await;
+        };
+        let up = async {
+            while let Some(Ok(message)) = client_rx.next().await {
+                let bytes = match message {
+                    Message::Binary(bytes) => bytes,
+                    Message::Text(text) => Bytes::from(text),
+                    Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                };
+                if upstream_tx.write_all(&bytes).await.is_err() {
+                    break;
+                }
             }
+            let _ = upstream_tx.shutdown().await;
+        };
+        // Either side ending ends the tunnel, as `raceFirst` does in the T3 server.
+        tokio::select! {
+            () = wait_shutdown(&mut shutdown) => {
+                restart_requested = true;
+            }
+            () = down => {}
+            () = up => {}
         }
-        let _ = upstream_tx.shutdown().await;
-    };
-    // Either side ending ends the tunnel, as `raceFirst` does in the T3 server.
-    tokio::select! {
-        () = down => {}
-        () = up => {}
+    }
+    if restart_requested {
+        let _ = tokio::time::timeout(
+            RESTART_CLOSE_TIMEOUT,
+            client_tx.send(Message::Close(Some(CloseFrame {
+                code: CLOSE_SERVICE_RESTART,
+                reason: CLOSE_SERVICE_RESTART_REASON.into(),
+            }))),
+        )
+        .await;
     }
 }
 

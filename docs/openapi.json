@@ -16445,6 +16445,7 @@
                       "required": [
                         "entry_id",
                         "revision",
+                        "link",
                         "version",
                         "content_text"
                       ],
@@ -16456,6 +16457,10 @@
                         "revision": {
                           "type": "integer",
                           "minimum": 1
+                        },
+                        "link": {
+                          "type": "string",
+                          "description": "Ready-to-paste Markdown deep link that opens the document in Conn\u2019s Files viewer."
                         },
                         "version": {
                           "$ref": "#/components/schemas/ProjectDocumentVersion"
@@ -16663,6 +16668,7 @@
                       "required": [
                         "entry_id",
                         "revision",
+                        "link",
                         "version",
                         "content_base64"
                       ],
@@ -16674,6 +16680,10 @@
                         "revision": {
                           "type": "integer",
                           "minimum": 1
+                        },
+                        "link": {
+                          "type": "string",
+                          "description": "Ready-to-paste Markdown deep link that opens the document in Conn\u2019s Files viewer."
                         },
                         "version": {
                           "$ref": "#/components/schemas/ProjectDocumentVersion"
@@ -22385,7 +22395,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled, the task is not interactive or finishable, has an unacknowledged dispatch (`tasks.dispatch_unacknowledged`), has an active turn or unsettled buffered Conn activity (`tasks.turn_in_progress`), is waiting for input/approval (`tasks.awaiting_input`), failed on its latest turn (`tasks.turn_failed`), has no delivery receipt ready (`tasks.candidate_missing`), is already finishing with a different commit or recovery identity (`tasks.already_finishing`), cannot use explicit recovery (`tasks.recovery_not_applicable`), mismatched `pending_request_id` (`tasks.pending_request_mismatch`), conflicts with a buffered delivery receipt (`tasks.recovery_conflict`), names `starting_commit` (`tasks.recovery_empty_candidate`), failed checkout/baseline verification (`tasks.recovery_checkout_mismatch`), is waking (`tasks.instance_waking`), or has no active awake restricted Instance on an online node.",
+            "description": "Tasks is disabled, the task is not interactive or finishable, has an unacknowledged dispatch (`tasks.dispatch_unacknowledged`), has an active turn or unsettled buffered Conn activity (`tasks.turn_in_progress`), is waiting for input/approval (`tasks.awaiting_input`), failed on its latest turn (`tasks.turn_failed`), has no delivery receipt ready (`tasks.candidate_missing`), is already finishing with a different commit or recovery identity (`tasks.already_finishing`), cannot use explicit recovery (`tasks.recovery_not_applicable`), mismatched `pending_request_id` (`tasks.pending_request_mismatch`), conflicts with the pending request’s delivery receipt after settlement (`tasks.recovery_conflict`), names `starting_commit` (`tasks.recovery_empty_candidate`), failed checkout/baseline verification (`tasks.recovery_checkout_mismatch`), is waking (`tasks.instance_waking`), or has no active awake restricted Instance on an online node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26771,6 +26781,10 @@
                 "type": "null"
               }
             ]
+          },
+          "link": {
+            "type": "string",
+            "description": "Ready-to-paste Markdown deep link that opens a file document in Conn\u2019s Files viewer. Omitted for folders."
           }
         }
       },
