@@ -122,6 +122,7 @@ pub(super) async fn send_outcome(
     recipient: &str,
     order: &Order,
     timeout: Duration,
+    cancel_retry_budget: Duration,
 ) -> Result<OrderReceiptOutcome, JobError> {
     let send = bus.send(node, order, timeout);
     let Ok(run) = STEPS.try_with(|s| Arc::clone(&s.run)) else {
@@ -136,7 +137,7 @@ pub(super) async fn send_outcome(
         biased;
         () = requested(run.requested.subscribe()) => {
             let call = rpc::CancelOrder { id: order.id.clone(), kind: order.kind.clone() };
-            match bus.call(node, recipient, &call, Duration::from_secs(5)).await {
+            match bus.call_retrying(node, recipient, &call, Duration::from_secs(5), cancel_retry_budget).await {
                 Ok(rpc::CancelOrderReply::Fenced) => {
                     run.stopped.store(true, Ordering::Release);
                     return Ok(OrderReceiptOutcome::FencedPreStart);
