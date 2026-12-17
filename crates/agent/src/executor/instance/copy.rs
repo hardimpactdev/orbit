@@ -84,15 +84,14 @@ pub fn scrub_home_state(fs: &mut impl Stopped, prefix: &str) -> Result<(), Strin
     for path in HOME_STATE {
         fs.remove(path)?;
     }
-    let log = super::step_command::log_prefix(prefix);
-    for (dir, start, end) in [
-        ("/home/agent", ".claude.json.tmp.", ""),
-        ("/var/log", log.as_str(), ".log"),
-    ] {
-        for name in fs.list(dir)? {
-            if !name.contains('/') && name.starts_with(start) && name.ends_with(end) {
-                fs.remove(&format!("{dir}/{name}"))?;
-            }
+    for name in fs.list("/home/agent")? {
+        if !name.contains('/') && name.starts_with(".claude.json.tmp.") {
+            fs.remove(&format!("/home/agent/{name}"))?;
+        }
+    }
+    for name in fs.list("/var/log")? {
+        if super::step_command::is_log_name(prefix, &name) {
+            fs.remove(&format!("/var/log/{name}"))?;
         }
     }
     Ok(())
@@ -543,6 +542,7 @@ mod tests {
             [
                 "orbit-step-migrate.log",
                 "orbit-step-x.txt",
+                "orbit-step-build.debug.log",
                 "alt-step-a.log",
             ]
             .map(String::from)
@@ -570,7 +570,11 @@ mod tests {
         assert!(!fake.dirs.contains_key("/home/agent/.codex"));
         assert_eq!(
             fake.dirs["/var/log"],
-            ["orbit-step-x.txt", "alt-step-a.log"]
+            [
+                "orbit-step-x.txt",
+                "orbit-step-build.debug.log",
+                "alt-step-a.log"
+            ]
         );
     }
 

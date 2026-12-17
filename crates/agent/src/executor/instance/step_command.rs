@@ -31,8 +31,16 @@ pub(super) fn log_path(prefix: &str, step: &str) -> String {
 }
 
 /// The name every step log of `prefix` starts with in `/var/log`.
-pub(super) fn log_prefix(prefix: &str) -> String {
+fn log_prefix(prefix: &str) -> String {
     format!("{prefix}-step-")
+}
+
+/// Whether `name` in `/var/log` is a step log of `prefix`: exactly [`log_path`]'s name for a valid step name, so no
+/// other file there, such as `<prefix>-step-build.debug.log`, is ever taken for one.
+pub(super) fn is_log_name(prefix: &str, name: &str) -> bool {
+    name.strip_prefix(&log_prefix(prefix))
+        .and_then(|step| step.strip_suffix(".log"))
+        .is_some_and(super::machine::valid_step_name)
 }
 
 // Runs as root before `runuser` drops to `agent`: a new file only root can open takes the output, so the step's
@@ -167,22 +175,24 @@ pub(super) trait LogFiles {
     /// The regular file `path`, or `None` when it is absent; any other kind fails.
     fn read(&mut self, path: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
     fn remove(&mut self, path: &str) -> Result<(), String>;
-    /// Writes `bytes` to `path` as `root:root 0600`.
+    /// Whether the regular file `path` is there, read with a deadline of its own after a failed [`LogFiles::remove`].
+    fn present(&mut self, path: &str) -> Result<bool, String>;
+    /// Writes `bytes` to `path` as `root:root 0600`, replacing a file there.
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String>;
 }
 
 /// Runs `take` with every step log of `prefix` out of the container, then puts each back, also when `take` fails. Every
-/// log is read before any goes; a failed removal puts back those already gone. [`Logs`] holds at most the last
+/// log is read before any goes; a failed removal puts back those already gone, and the one it failed on unless it is
+/// read back as still there, since a removal cut off by a timeout may have taken it anyway. [`Logs`] holds at most the last
 /// [`LOG_HELD_MAX`] bytes of a log, so a longer one comes back as its tail.
 pub(super) fn without_logs<T>(
     fs: &mut impl LogFiles,
     prefix: &str,
     take: impl FnOnce() -> Result<T, ActionError>,
 ) -> Result<T, ActionError> {
-    let start = log_prefix(prefix);
     let mut held = Vec::new();
     for name in fs.list(LOG_DIR)? {
-        if !name.contains('/') && name.starts_with(&start) && name.ends_with(".log") {
+        if is_log_name(prefix, &name) {
             let path = format!("{LOG_DIR}/{name}");
             if let Some(bytes) = fs.read(&path)? {
                 held.push((path, bytes));
@@ -191,6 +201,11 @@ pub(super) fn without_logs<T>(
     }
     for (gone, (path, _)) in held.iter().enumerate() {
         if let Err(error) = fs.remove(path) {
+            let gone = if matches!(fs.present(path), Ok(true)) {
+                gone
+            } else {
+                gone + 1
+            };
             return Err(match put_back(fs, &held[..gone]) {
                 Ok(()) => error,
                 Err(again) => format!("{error}; {again}"),
@@ -296,6 +311,13 @@ impl LogFiles for Logs<'_> {
             .delete_file(self.path(path)?, Self::soon())
             .map(drop)
             .map_err(incus_error)
+    }
+
+    fn present(&mut self, path: &str) -> Result<bool, String> {
+        let info = Local::default()
+            .stat_file(self.path(path)?, Self::soon())
+            .map_err(incus_error)?;
+        Ok(info.is_some_and(|info| info.kind == orbit_incus::FileKind::File))
     }
 
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -438,6 +460,8 @@ mod tests {
     struct Logs {
         files: std::collections::BTreeMap<String, Vec<u8>>,
         fail_remove: Option<String>,
+        /// A failing removal that has unlinked the file first, as one cut off by a timeout may have.
+        unlink_then_fail: bool,
         written: Vec<String>,
     }
 
@@ -455,15 +479,42 @@ mod tests {
         }
         fn remove(&mut self, path: &str) -> Result<(), String> {
             if self.fail_remove.as_deref() == Some(path) {
+                if self.unlink_then_fail {
+                    self.files.remove(path);
+                }
                 return Err(format!("cannot remove {path}"));
             }
             self.files.remove(path);
             Ok(())
         }
+        fn present(&mut self, path: &str) -> Result<bool, String> {
+            Ok(self.files.contains_key(path))
+        }
         fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
             self.written.push(path.into());
             self.files.insert(path.into(), bytes.to_vec());
             Ok(())
+        }
+    }
+
+    /// [`Logs`] the snapshot callback can also read.
+    struct Shared<'a>(&'a std::cell::RefCell<Logs>);
+
+    impl super::LogFiles for Shared<'_> {
+        fn list(&mut self, dir: &str) -> Result<Vec<String>, String> {
+            self.0.borrow_mut().list(dir)
+        }
+        fn read(&mut self, path: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
+            self.0.borrow_mut().read(path)
+        }
+        fn remove(&mut self, path: &str) -> Result<(), String> {
+            self.0.borrow_mut().remove(path)
+        }
+        fn present(&mut self, path: &str) -> Result<bool, String> {
+            self.0.borrow_mut().present(path)
+        }
+        fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+            self.0.borrow_mut().write(path, bytes)
         }
     }
 
@@ -474,6 +525,7 @@ mod tests {
             ("/var/log/orbit-step-build.log", "built"),
             ("/var/log/syslog", "kept"),
             ("/var/log/alt-step-migrate.log", "other prefix"),
+            ("/var/log/orbit-step-build.debug.log", "not a step log"),
         ] {
             logs.files.insert(path.into(), text.as_bytes().to_vec());
         }
@@ -482,15 +534,26 @@ mod tests {
 
     #[test]
     fn a_seed_snapshot_holds_no_step_log_and_the_default_gets_each_back() {
-        let mut fs = logs();
+        let fs = logs();
         let before = fs.files.clone();
-        let seen = std::cell::RefCell::new(Vec::new());
-        super::without_logs(&mut fs, "orbit", || {
-            seen.borrow_mut().push(());
+        // What the container holds while the snapshot runs.
+        let during = std::cell::RefCell::new(None);
+        let files = std::cell::RefCell::new(fs);
+        super::without_logs(&mut Shared(&files), "orbit", || {
+            *during.borrow_mut() = Some(files.borrow().files.clone());
             Ok(())
         })
         .unwrap();
-        assert_eq!(seen.borrow().len(), 1);
+        let fs = files.into_inner();
+        let during = during.into_inner().expect("the snapshot ran");
+        assert_eq!(
+            during.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "/var/log/alt-step-migrate.log",
+                "/var/log/orbit-step-build.debug.log",
+                "/var/log/syslog"
+            ]
+        );
         assert_eq!(fs.files, before);
         assert_eq!(
             fs.written,
@@ -499,6 +562,44 @@ mod tests {
                 "/var/log/orbit-step-migrate.log"
             ]
         );
+    }
+
+    #[test]
+    fn a_removal_that_failed_after_unlinking_puts_that_log_back_too() {
+        let mut fs = logs();
+        let before = fs.files.clone();
+        fs.fail_remove = Some("/var/log/orbit-step-migrate.log".into());
+        fs.unlink_then_fail = true;
+        let error = super::without_logs(&mut fs, "orbit", || -> Result<(), _> {
+            panic!("the snapshot must not be taken")
+        })
+        .unwrap_err();
+        assert!(error.message().contains("cannot remove"), "{error:?}");
+        assert_eq!(fs.files, before);
+        assert_eq!(
+            fs.written,
+            [
+                "/var/log/orbit-step-build.log",
+                "/var/log/orbit-step-migrate.log"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_exact_step_log_names_are_step_logs() {
+        for name in ["orbit-step-migrate.log", "orbit-step-a1-b.log"] {
+            assert!(super::is_log_name("orbit", name), "{name}");
+        }
+        for name in [
+            "orbit-step-build.debug.log",
+            "orbit-step-.log",
+            "orbit-step-Build.log",
+            "orbit-step-x.log.1",
+            "alt-step-x.log",
+            "orbit-alt-step-x.log",
+        ] {
+            assert!(!super::is_log_name("orbit", name), "{name}");
+        }
     }
 
     #[test]
