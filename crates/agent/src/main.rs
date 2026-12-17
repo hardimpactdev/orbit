@@ -44,6 +44,9 @@ mod site_metrics;
 #[path = "macos/ai_forwarder.rs"]
 mod mac_ai_forwarder;
 #[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/app_install.rs"]
+mod mac_app_install;
+#[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/app_sign.rs"]
 mod mac_app_sign;
 #[cfg(all(test, not(target_os = "macos")))]

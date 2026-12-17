@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::ai_forwarder;
+use super::app_install;
 use super::app_sign;
 use super::polar_release;
 use super::scaleset;
@@ -294,7 +295,7 @@ impl rpc::Handler for MacRpcHandler {
         // Serialize journal recovery with delivery of this order only. Other orders remain
         // cancellable while we check process and directory absence.
         let Some(_claim) = self.in_flight.claim_or_signal(&call.id, true) else {
-            self.ctx.scaleset.signal_active_order(&call.id);
+            let _ = self.ctx.scaleset.signal_active_order(&call.id);
             return Ok(rpc::CancelOrderReply::Signaled);
         };
         self.ctx
@@ -764,6 +765,34 @@ fn dispatch_order_with(
                 ),
             ),
         },
+        action::MACOS_APP_INSTALL => {
+            let env = macos_app_install_env(ctx);
+            let outcome = match tokio::runtime::Handle::try_current() {
+                Ok(handle) => handle.block_on(app_install::run_with_controls(
+                    &env,
+                    params,
+                    &signing_controls,
+                )),
+                Err(_) => match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(app_install::run_with_controls(
+                        &env,
+                        params,
+                        &signing_controls,
+                    )),
+                    Err(err) => Err(ActionError::coded(
+                        orbit_proto::macos_app_install::error_code::STATE_FAILED,
+                        format!("failed to initialize async runtime for macos.app_install: {err}"),
+                    )),
+                },
+            };
+            match outcome {
+                Ok(output) => ActionResult::success(run_id, output),
+                Err(err) => ActionResult::failure(run_id, err),
+            }
+        }
         action::MACOS_APP_SIGN => match signing_objects {
             Some(objects) => match macos_signing_host_state(ctx) {
                 Ok(host_state) => {
@@ -842,6 +871,37 @@ fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Val
         ))
     } else {
         apply_tool_write(ctx.primary_user.as_deref(), p, update)
+    }
+}
+
+/// Builds the host environment for `macos.app_install` from `ctx`.
+fn macos_app_install_env(ctx: &MacContext) -> app_install::InstallEnv {
+    let user_home = ctx
+        .primary_user
+        .as_deref()
+        .and_then(|name| host::resolve_unprivileged_user(name).ok())
+        .map(|user| PathBuf::from(user.home()))
+        .or_else(|| {
+            (!host::is_root())
+                .then(|| std::env::var("HOME").ok())
+                .flatten()
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        });
+    app_install::InstallEnv::for_host(PathBuf::from(&ctx.state_dir), user_home)
+}
+
+/// Executes `macos.app_install` asynchronously under `MacOrderHandler`.
+async fn dispatch_macos_app_install(
+    ctx: &MacContext,
+    run_id: Uuid,
+    params: &Value,
+    controls: app_sign::RunControls,
+) -> ActionResult {
+    let env = macos_app_install_env(ctx);
+    match app_install::run_with_controls(&env, params, &controls).await {
+        Ok(output) => ActionResult::success(run_id, output),
+        Err(err) => ActionResult::failure(run_id, err),
     }
 }
 
@@ -1217,6 +1277,19 @@ impl OrderHandler for MacOrderHandler {
                 None,
             );
         }
+        if request.kind == action::MACOS_APP_INSTALL {
+            let ctx = Arc::clone(&self.ctx);
+            let controls = app_sign::RunControls {
+                cancel: Some(claim.cancel_flag()),
+                expires_at: Some(expires_at),
+            };
+            return with_progress_ack(delivery, ack_wait, async move {
+                let result =
+                    dispatch_macos_app_install(&ctx, request.id, &request.params, controls).await;
+                (result, None)
+            })
+            .await;
+        }
         if request.kind == action::CI_SCALESET_RUN {
             let ctx = Arc::clone(&self.ctx);
             let order_id = claim.order.clone();
@@ -1366,6 +1439,7 @@ impl OrderHandler for MacOrderHandler {
 /// Pulls orders for this macOS node from JetStream on demand and replies with durable receipts.
 /// Shares admission, journaling, receipt publishing, and settlement with the Linux agent via
 /// [`OrderConsumer`].
+#[allow(clippy::too_many_arguments)]
 pub async fn run_orders(
     client: async_nats::Client,
     prefix: String,
@@ -1879,6 +1953,16 @@ mod tests {
         assert_eq!(
             result.error_code.as_deref(),
             Some(orbit_proto::macos_signing::error_code::INPUT_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn macos_app_install_dispatches_and_validates_order_params() {
+        let result = dispatch_order(&ctx(), action::MACOS_APP_INSTALL, &json!({}));
+        assert!(!result.ok);
+        assert_eq!(
+            result.error_code.as_deref(),
+            Some(orbit_proto::macos_app_install::error_code::VALIDATION_FAILED)
         );
     }
 
