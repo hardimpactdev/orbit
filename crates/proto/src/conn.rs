@@ -165,12 +165,17 @@ impl ThreadActivity {
     /// Whether Conn reports a live run or delegated work it still waits for.
     #[must_use]
     pub fn busy(&self) -> bool {
+        self.live_run() || self.work_settled == Some(false)
+    }
+
+    /// Whether Conn reports a live run.
+    #[must_use]
+    pub fn live_run(&self) -> bool {
         self.active_run_id.is_some()
             || matches!(
                 self.status.as_deref(),
                 Some("preparing" | "starting" | "running" | "waiting")
             )
-            || self.work_settled == Some(false)
     }
 }
 

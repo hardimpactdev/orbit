@@ -466,15 +466,29 @@ struct ActivityProgress {
     item_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updated_at: Option<String>,
+    /// Conn's last answer on whether the delegated work is settled, kept across failed waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_settled: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    live_run: bool,
 }
 
 impl ActivityProgress {
-    fn from_activity(activity: &ThreadActivity) -> Self {
+    fn from_activity(activity: &ThreadActivity, previous: Option<&Self>) -> Self {
         Self {
             run_count: activity.run_count,
             item_count: activity.item_count,
             updated_at: activity.updated_at.clone(),
+            work_settled: activity
+                .work_settled
+                .or(previous.and_then(|p| p.work_settled)),
+            live_run: activity.live_run(),
         }
+    }
+
+    /// Whether Conn last reported a live run or delegated work it still waits for.
+    fn busy(&self) -> bool {
+        self.live_run || self.work_settled == Some(false)
     }
 
     /// Whether the thread gained runs or items, or changed, since `earlier`.
@@ -490,28 +504,34 @@ impl ActivityProgress {
 
 impl TurnProgress {
     fn from_metrics(usage: Option<&Usage>, line_diff: Option<&LineDiff>) -> Option<Self> {
-        Self::from_probe(usage, line_diff, None)
+        Self::from_probe(usage, line_diff, None, None)
     }
 
+    /// A probe's snapshot. A source the probe could not read keeps its `previous` values instead
+    /// of reading as zero, so a failed read is neither progress nor a settled thread.
     fn from_probe(
         usage: Option<&Usage>,
         line_diff: Option<&LineDiff>,
         activity: Option<&ThreadActivity>,
+        previous: Option<&Self>,
     ) -> Option<Self> {
         if usage.is_none() && line_diff.is_none() {
             return None;
         }
+        let prev = previous.cloned().unwrap_or_default();
         Some(Self {
-            turns: usage.map_or(0, |u| u.totals.turns),
-            turns_without_usage: usage.map_or(0, |u| u.turns_without_usage),
-            input_tokens: usage.map_or(0, |u| u.totals.input_tokens),
-            output_tokens: usage.map_or(0, |u| u.totals.output_tokens),
-            reasoning_tokens: usage.map_or(0, |u| u.totals.reasoning_tokens),
-            line_diff_turns: line_diff.map_or(0, |d| d.turns),
-            line_diff_files: line_diff.map_or(0, |d| d.files),
-            line_diff_additions: line_diff.map_or(0, |d| d.additions),
-            line_diff_deletions: line_diff.map_or(0, |d| d.deletions),
-            activity: activity.map(ActivityProgress::from_activity),
+            turns: usage.map_or(prev.turns, |u| u.totals.turns),
+            turns_without_usage: usage.map_or(prev.turns_without_usage, |u| u.turns_without_usage),
+            input_tokens: usage.map_or(prev.input_tokens, |u| u.totals.input_tokens),
+            output_tokens: usage.map_or(prev.output_tokens, |u| u.totals.output_tokens),
+            reasoning_tokens: usage.map_or(prev.reasoning_tokens, |u| u.totals.reasoning_tokens),
+            line_diff_turns: line_diff.map_or(prev.line_diff_turns, |d| d.turns),
+            line_diff_files: line_diff.map_or(prev.line_diff_files, |d| d.files),
+            line_diff_additions: line_diff.map_or(prev.line_diff_additions, |d| d.additions),
+            line_diff_deletions: line_diff.map_or(prev.line_diff_deletions, |d| d.deletions),
+            activity: activity
+                .map(|a| ActivityProgress::from_activity(a, prev.activity.as_ref()))
+                .or(prev.activity),
         })
     }
 
@@ -3093,15 +3113,22 @@ pub(crate) async fn reconcile_active_turn(
             if usage.is_some() || line_diff.is_some() {
                 store::save_metrics(agent_id, usage.as_ref(), line_diff.as_ref()).await?;
             }
-            let fresh =
-                TurnProgress::from_probe(usage.as_ref(), line_diff.as_ref(), activity.as_deref());
+            let fresh = TurnProgress::from_probe(
+                usage.as_ref(),
+                line_diff.as_ref(),
+                activity.as_deref(),
+                stored_progress.as_ref().or(agent_metrics_before.as_ref()),
+            );
             evaluate_turn_progress(
                 &TurnStallContext {
                     task,
                     agent_id,
                     run_id: &run_id,
                     ended,
-                    busy: activity.as_deref().is_some_and(ThreadActivity::busy),
+                    busy: fresh
+                        .as_ref()
+                        .and_then(|f| f.activity.as_ref())
+                        .is_some_and(ActivityProgress::busy),
                     accepted_at,
                     last_progress_at,
                     ended_at,

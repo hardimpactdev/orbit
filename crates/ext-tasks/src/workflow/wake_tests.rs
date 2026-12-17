@@ -2682,13 +2682,7 @@ async fn reconcile_watchdog_counts_the_settle_window_from_continuation_progress(
     turn_status(
         &fake,
         sample_usage(&thread, 1, 0, 3_740),
-        Some(activity(
-            1,
-            40,
-            "2026-12-17T22:38:32.000Z",
-            None,
-            Some(false),
-        )),
+        Some(activity(1, 40, "2026-12-17T22:38:32.000Z", None, None)),
     );
     assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
     mark_turn_ended(group.id, base).await;
@@ -2697,13 +2691,7 @@ async fn reconcile_watchdog_counts_the_settle_window_from_continuation_progress(
     turn_status(
         &fake,
         sample_usage(&thread, 2, 0, 4_600),
-        Some(activity(
-            2,
-            55,
-            "2026-12-17T22:46:55.000Z",
-            None,
-            Some(false),
-        )),
+        Some(activity(2, 55, "2026-12-17T22:46:55.000Z", None, None)),
     );
     assert!(
         !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(10))
@@ -2723,7 +2711,7 @@ async fn reconcile_watchdog_counts_the_settle_window_from_continuation_progress(
     );
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 
-    // Nothing moves, no live run, and Conn did not say work is pending: 15m after the last
+    // Nothing moves, no live run, and Conn never said work is pending: 15m after the last
     // progress the missing settle is a stall.
     assert!(
         !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(30))
@@ -2817,6 +2805,110 @@ async fn reconcile_watchdog_waits_for_a_settle_while_conn_reports_a_live_run(_ap
     .await;
 }
 
+/// A failed wait or activity read keeps Conn's last answer: work Conn said was pending stays
+/// pending, so the settle is still expected, until the inactivity bound.
+#[laravel::test(app = app)]
+async fn reconcile_watchdog_keeps_pending_work_across_failed_probes(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id, None).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread = agent.conversation_id.clone().unwrap();
+    let base = Utc::now();
+    let stamp = "2026-12-17T22:47:19.000Z";
+    let usage = || sample_usage(&thread, 1, 0, 900);
+    turn_status(
+        &fake,
+        usage(),
+        Some(activity(1, 30, stamp, None, Some(false))),
+    );
+    assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
+    mark_turn_ended(group.id, base).await;
+    for (minutes, live) in [
+        (5, Some(activity(1, 30, stamp, None, Some(false)))),
+        (10, Some(activity(1, 30, stamp, None, Some(false)))),
+        // The wait fails; then the whole activity read fails.
+        (16, Some(activity(1, 30, stamp, None, None))),
+        (20, None),
+        (40, Some(activity(1, 30, stamp, None, None))),
+    ] {
+        turn_status(&fake, usage(), live);
+        assert!(
+            !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(minutes))
+                .await
+                .unwrap(),
+            "flagged at {minutes}m after Conn said work is pending"
+        );
+    }
+    assert!(
+        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(46))
+            .await
+            .unwrap()
+    );
+    let task = tasks::find(group.id).await.unwrap();
+    assert!(
+        task.attention
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("stalled with no further progress")
+    );
+}
+
+/// A line diff read that fails while usage reads keeps the last diff: flapping between a
+/// nonzero diff and a failed read is no progress, and the settle bound still fires on time.
+#[laravel::test(app = app)]
+async fn reconcile_watchdog_keeps_the_last_diff_across_failed_diff_reads(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id, None).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread = agent.conversation_id.clone().unwrap();
+    let base = Utc::now();
+    let read = |diff: bool| {
+        *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+            usage: Some(sample_usage(&thread, 1, 0, 500)),
+            line_diff: diff.then(|| LineDiff {
+                thread_id: thread.clone(),
+                turns: 1,
+                files: 5,
+                additions: 120,
+                deletions: 7,
+            }),
+            activity: None,
+        });
+    };
+    read(true);
+    assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
+    mark_turn_ended(group.id, base).await;
+    for (minutes, diff) in [(3, false), (6, true), (9, false), (12, true), (14, false)] {
+        read(diff);
+        assert!(
+            !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(minutes))
+                .await
+                .unwrap()
+        );
+    }
+    read(true);
+    assert!(
+        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(16))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        attention(&tasks::find(group.id).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
+    );
+}
+
 /// A truly idle turn still trips the zero-progress bound when Conn's activity does not move, and
 /// activity seen once and then missing never reads as progress.
 #[laravel::test(app = app)]
@@ -2879,6 +2971,8 @@ fn turn_progress_rows_without_activity_still_decode() {
         run_count: 1,
         item_count: 9,
         updated_at: None,
+        work_settled: None,
+        live_run: false,
     });
     // Activity on one side only is not progress.
     assert!(!new.advanced_since(&old));

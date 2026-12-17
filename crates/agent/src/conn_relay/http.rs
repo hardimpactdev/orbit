@@ -78,18 +78,6 @@ impl Session {
         workspace: &str,
         call: TaskTurn,
     ) -> Result<TaskTurnReply, String> {
-        let (mcp, session) = self.open_mcp(http).await?;
-        let result = prompt(&mcp, workspace, call).await;
-        // Closing the transport does not stop the run or delay the RPC reply.
-        self.close_mcp(http, session);
-        result
-    }
-
-    /// Opens an MCP session: the request that carries it, and its ID for [`Self::close_mcp`].
-    async fn open_mcp(
-        &self,
-        http: &Client,
-    ) -> Result<(RequestBuilder, reqwest::header::HeaderValue), String> {
         let response = mcp_send(self.mcp(http).json(&json!({
             "jsonrpc": "2.0", "id": 0, "method": "initialize",
             "params": {
@@ -109,20 +97,18 @@ impl Session {
             "jsonrpc": "2.0", "method": "notifications/initialized"
         })))
         .await?;
-        Ok((mcp, session))
-    }
-
-    /// Ends an MCP session in the background. Conn keeps transport sessions in memory, and an
-    /// aborted call leaves one to expire.
-    fn close_mcp(&self, http: &Client, session: reqwest::header::HeaderValue) {
+        let result = prompt(&mcp, workspace, call).await;
+        // Conn keeps transport sessions in memory. An aborted call leaves one to expire.
         let close = http
             .delete(format!("{}/mcp", self.origin))
             .bearer_auth(self.token.as_str())
             .header("mcp-session-id", session)
             .timeout(Duration::from_secs(2));
+        // Closing the transport does not stop the run or delay the RPC reply.
         tokio::spawn(async move {
             let _ = close.send().await;
         });
+        result
     }
 
     /// Opens an MCP session for [`Self::wait_settled`]. `Err` is how the call ended.
@@ -181,10 +167,9 @@ impl Session {
     /// `untilDelegatedWorkSettled` and a 1 ms limit for whether its delegated work is settled.
     /// `None` when Conn did not answer the read.
     async fn activity(&self, http: &Client, thread: &str) -> Option<ThreadActivity> {
-        let (mcp, session) = self.open_mcp(http).await.ok()?;
-        let activity = read_activity(&mcp, thread).await;
-        self.close_mcp(http, session);
-        activity
+        // Dropping the session closes it in Conn, also when the metrics deadline cancels the read.
+        let mcp = self.wait_session(http).await.ok()?;
+        read_activity(&mcp.request(http), thread).await
     }
 
     async fn metric<T: DeserializeOwned>(
