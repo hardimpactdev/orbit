@@ -394,6 +394,8 @@ enum Work {
     RetryPolar {
         deadline: Instant,
     },
+    /// A deferred busy-swap fleet retry is due at this instant.
+    RetryFleet(Instant),
     WaitForMacosRollout {
         nodes: Vec<String>,
         presence: Vec<(String, fleet::NodePresenceSnapshot)>,
@@ -418,6 +420,7 @@ enum WaitFor {
         presence: macos_auto::MiniPresenceSnapshot,
     },
     PolarRetry(Instant),
+    FleetRetry(Instant),
     MacosRollout {
         nodes: Vec<String>,
         presence: Vec<(String, fleet::NodePresenceSnapshot)>,
@@ -442,6 +445,7 @@ fn work_to_wait_for(work: Work) -> Option<WaitFor> {
             Some(WaitFor::MacosSigningRetry { deadline, presence })
         }
         Work::RetryPolar { deadline } => Some(WaitFor::PolarRetry(deadline)),
+        Work::RetryFleet(deadline) => Some(WaitFor::FleetRetry(deadline)),
         Work::WaitForMacosRollout {
             nodes,
             presence,
@@ -528,7 +532,7 @@ impl WaitFor {
                 }
                 Ok(())
             }
-            Self::PolarRetry(deadline) => {
+            Self::PolarRetry(deadline) | Self::FleetRetry(deadline) => {
                 time::sleep_until(deadline).await;
                 Ok(())
             }

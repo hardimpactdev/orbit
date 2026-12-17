@@ -279,23 +279,24 @@ impl Inner {
         if self.dirty_watch.baseline_is_clean(&path, &reference) {
             return;
         }
-        let watch_gen = self.dirty_watch.begin_capture(&path);
-        // Check ref existence before `is_repository` probe: a present ref already proves a git
-        // repo and avoids an extra `git rev-parse --is-inside-work-tree` spawn.
-        if matches!(git::has_ref(&path, &reference).await, Ok(true)) {
-            return;
-        }
-        if probe(&path).await != Probe::Repository {
-            return;
-        }
+        // Fast path for turns 2..N: if the previous turn's checkpoint ref already exists, we
+        // know `cwd` is a git repo and skip spawning a separate `is_repository` subprocess.
         match git::has_ref(&path, &reference).await {
             Ok(true) => return,
-            Ok(false) => {}
+            Ok(false) => {
+                if probe(&path).await != Probe::Repository {
+                    return;
+                }
+            }
             Err(e) => {
+                if probe(&path).await != Probe::Repository {
+                    return;
+                }
                 eprintln!("conn-engine: checkpoint baseline lookup failed: {e}");
                 return;
             }
         }
+        let watch_gen = self.dirty_watch.begin_capture(&path).await;
         match tokio::time::timeout(BASELINE_BUDGET, git::capture(&path, &reference)).await {
             Ok(Ok(git::Captured::Ready)) => {
                 self.dirty_watch.record_clean(&path, &reference, watch_gen);
@@ -424,9 +425,11 @@ impl Inner {
         }
         let now = json!(conn_support::time::iso_from_ms(self.clock.now_millis()));
         let reference = git::checkpoint_ref(&scope_id, ordinal);
-        let watch_gen = (folder == Probe::Repository)
-            .then(|| self.dirty_watch.begin_capture(&path))
-            .flatten();
+        let watch_gen = if folder == Probe::Repository {
+            self.dirty_watch.begin_capture(&path).await
+        } else {
+            None
+        };
         let status = match folder {
             Probe::Repository => match git::capture(&path, &reference).await {
                 Ok(git::Captured::Ready) => {

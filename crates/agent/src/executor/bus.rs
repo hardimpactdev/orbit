@@ -16,10 +16,13 @@
 //! then starts the swap. A swap that does not start opens the agent to orders again.
 //!
 //! A development replica relay ([`Running::hold_relay`]) outlives the Offer order that opened it:
-//! its destination streams the snapshot after the order ended. The swap never cuts one off. Once
-//! the orders drained, the decision to start is taken under the same lock that admits relays, and
-//! a live relay refuses the swap with `tool.agent_update_busy`: the plan is dropped, the agent
-//! takes orders again, and a later update finishes once no transfer needs this node.
+//! its destination streams the snapshot after the order ended. The swap never cuts one off. A relay
+//! that already lives when the swap is requested refuses it at once, before the drain, so the
+//! refusal never waits behind a long order and reaches the Gateway within its swap wait. Once the
+//! orders drained, the decision to start is taken again under the same lock that admits relays, so
+//! a relay a running Offer opened during the drain refuses it too. A refusal is
+//! `tool.agent_update_busy`: the plan is dropped, the agent takes orders again, and a later update
+//! finishes once no transfer needs this node.
 //!
 //! Each order runs on its own task, at most [`crate::orders::ORDER_SLOTS`] at once, so a long order (a database import of up to an hour)
 //! holds one slot and never holds up the others. The consumer lets [`orbit_proto::stream::ORDER_ACK_PENDING`] orders wait for their
@@ -224,8 +227,9 @@ impl Running {
         Some(RelayHold(self.clone()))
     }
 
-    /// The final swap decision: no replica relay lives. Taken under the lock
-    /// [`Running::hold_relay`] takes, after the drain closed the agent, so none opens after it.
+    /// Whether no replica relay lives. Checked before the drain, to refuse at once, and again as
+    /// the final swap decision: under the lock [`Running::hold_relay`] takes, after the drain
+    /// closed the agent, so none opens after it.
     fn relays_idle(&self) -> bool {
         self.0.state.lock().expect("running orders").relays == 0
     }
@@ -542,10 +546,10 @@ async fn start_swap(
         );
         let ctx = Arc::clone(ctx);
         let _ = tokio::task::spawn_blocking(move || {
-            agent_install::abandon(
+            agent_install::abandon_busy(
                 &super::tools::install_node(&ctx),
                 &plan,
-                "tool.agent_update_busy",
+                orbit_proto::BusyReason::SwapPending,
                 "another agent swap is already pending",
             );
         })
@@ -583,10 +587,10 @@ async fn refuse_busy(
     plan: agent_install::swap::Plan,
 ) {
     let _ = tokio::task::spawn_blocking(move || {
-        agent_install::abandon(
+        agent_install::abandon_busy(
             &node,
             &plan,
-            "tool.agent_update_busy",
+            orbit_proto::BusyReason::ReplicaTransfer,
             "a development replica transfer still streams from this node",
         );
     })
@@ -594,9 +598,10 @@ async fn refuse_busy(
     running.resume_swap(generation);
 }
 
-/// Waits until the orders in flight ended and background changes settled (at most `settle`),
-/// flushes, then runs `start` on a blocking thread unless a replica relay still lives
-/// ([`Swap::Busy`]). A swap that did not start opens the agent to orders at once; one that started
+/// Refuses at once, without draining, when a replica relay already lives ([`Swap::Busy`]).
+/// Otherwise waits until the orders in flight ended and background changes settled (at most
+/// `settle`), flushes, then runs `start` on a blocking thread unless a replica relay an Offer
+/// opened meanwhile still lives ([`Swap::Busy`]). A swap that did not start opens the agent to orders at once; one that started
 /// but did not restart the agent within `restart_wait` does so then.
 async fn swap_when_drained(
     running: &Running,
@@ -607,6 +612,13 @@ async fn swap_when_drained(
     settle: Duration,
     restart_wait: Duration,
 ) -> Swap {
+    // A live transfer refuses the swap now: the drain may wait on an order of up to an hour, and the
+    // Gateway reads the refusal only within its swap wait. Orders are fenced already, so the
+    // refusal reopens them at once.
+    if !running.relays_idle() {
+        tracing::warn!("a replica relay streams from this node; refusing the agent swap");
+        return Swap::Busy;
+    }
     // The swap restarts this agent: the orders in flight end first, and no new one starts. Each of
     // them journals its answer before it leaves `running`, so a receipt the restart loses is
     // answered from the journal.
@@ -1430,6 +1442,10 @@ mod tests {
             assert_eq!(record.id, plan.id);
             assert_eq!(record.outcome, orbit_proto::InstallOutcome::RolledBack);
             assert_eq!(record.error_code.as_deref(), Some("tool.agent_update_busy"));
+            assert_eq!(
+                record.busy_reason,
+                Some(orbit_proto::BusyReason::ReplicaTransfer)
+            );
             drop(running.claim("op.ping.busy").expect("orders stay refused"));
             assert!(running.hold().is_some(), "background changes stay refused");
         }
@@ -1492,6 +1508,87 @@ mod tests {
             running.try_begin_swap().is_none(),
             "a second update started during the first"
         );
+    }
+
+    /// A swap requested while a transfer streams and a long order (a database import) still runs
+    /// is refused at once, without waiting for the order: the busy record the heartbeat carries
+    /// to the Gateway is written while the import runs, well inside the Gateway's swap wait.
+    #[tokio::test]
+    async fn a_swap_during_a_transfer_is_refused_before_a_long_order_ends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ctx = crate::executor::tests::ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let node = install_node(dir.path());
+        let installs = Arc::new(AtomicUsize::new(0));
+        let running = Running::default();
+        let mut incus = FakeIncus::start();
+        let mut transfer = Transfer::open(&running, &mut incus, Uuid::new_v4()).await;
+        let import = running.claim("op.database-import.0").unwrap();
+
+        let swap = tokio::time::timeout(Duration::from_secs(5), update(&running, &node, &installs))
+            .await
+            .expect("the busy refusal waited for the running import");
+        assert_eq!(swap, Swap::Busy);
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(
+                running.claim("op.database-import.0"),
+                Err(ClaimBusy::Running)
+            ),
+            "the import still runs: the refusal did not wait for it"
+        );
+        transfer.flows().await;
+        drop(import);
+        super::super::instance::test_close(&ctx, transfer.id, Some(&transfer.operation)).unwrap();
+    }
+
+    /// Control: with no transfer, a swap still waits for the long order and then launches. A
+    /// relay that an Offer still running at the request opens during the drain still refuses the
+    /// swap after the drain.
+    #[tokio::test]
+    async fn without_a_transfer_a_swap_drains_and_a_relay_opened_meanwhile_refuses_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = install_node(dir.path());
+        let installs = Arc::new(AtomicUsize::new(0));
+        let running = Running::default();
+
+        let offer = running.claim("op.offer.0").unwrap();
+        let mut refused = std::pin::pin!(update(&running, &node, &installs));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut refused)
+                .await
+                .is_err(),
+            "the swap did not wait for the running Offer"
+        );
+        let relay = running
+            .hold_relay()
+            .expect("a running Offer still opens its relay during the drain");
+        drop(offer);
+        let swap = tokio::time::timeout(Duration::from_secs(5), refused)
+            .await
+            .expect("the drain ended with the Offer");
+        assert_eq!(swap, Swap::Busy);
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        drop(relay);
+
+        let import = running.claim("op.database-import.0").unwrap();
+        let mut launched = std::pin::pin!(update(&running, &node, &installs));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut launched)
+                .await
+                .is_err(),
+            "the swap did not wait for the running import"
+        );
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        drop(import);
+        let swap = tokio::time::timeout(Duration::from_secs(5), launched)
+            .await
+            .expect("the drain ended with the import");
+        assert_eq!(swap, Swap::Started);
+        assert_eq!(installs.load(Ordering::SeqCst), 1);
     }
 
     /// With no relay, an update launches as before. Between a Container Finish and the Inner Offer

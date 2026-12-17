@@ -30,7 +30,7 @@ fn conversion() -> Value {
         "client_id": "Iv1.x", "client_secret": "client-secret-not-kept",
         "webhook_secret": WEBHOOK_SECRET,
         "pem": TEST_KEY,
-        "events": gdb::DEPLOYMENT_EVENTS,
+        "events": gdb::APP_EVENTS,
     })
 }
 
@@ -303,12 +303,22 @@ async fn show_distinguishes_unobserved_empty_and_ready_webhook_events(app: Appli
     let s = state(&app).await;
     store_app_with_secret(TEST_KEY, Some(WEBHOOK_SECRET)).await;
     let (_, show) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+    let required = json!([
+        "push",
+        "check_suite",
+        "check_run",
+        "status",
+        "release",
+        "pull_request"
+    ]);
     assert!(show["data"]["events"].is_null());
+    assert_eq!(show["data"]["missing_events"], required);
     assert_eq!(show["data"]["webhook_events_ok"], false);
 
-    let required = json!(["push", "check_suite", "check_run", "status", "release"]);
+    let without_pull_request = json!(["push", "check_suite", "check_run", "status", "release"]);
     for (events, missing, ready) in [
         (json!([]), required.clone(), false),
+        (without_pull_request, json!(["pull_request"]), false),
         (required, json!([]), true),
     ] {
         let mut answer = app_answer();

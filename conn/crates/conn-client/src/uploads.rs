@@ -32,12 +32,13 @@ pub const MAX_FILES: usize = 100;
 /// Uploads to one server at once (Conn mobile's `concurrencyPerEnvironment`).
 const UPLOADS_AT_ONCE: usize = 3;
 /// The server sweeps pending uploads after 24 hours; an older one uploads again before a send.
-const READY_MAX_AGE: Duration = Duration::from_secs(23 * 60 * 60);
+pub const READY_MAX_AGE: Duration = Duration::from_secs(23 * 60 * 60);
 const CHUNK: usize = 64 * 1024;
 
 /// Whether an upload finished at `at` may be gone by `now`. Wall-clock time, as the server's
 /// sweep: `Instant` stops while the device sleeps. A clock set back counts as stale.
-fn is_stale(at: SystemTime, now: SystemTime) -> bool {
+#[must_use]
+pub fn is_stale(at: SystemTime, now: SystemTime) -> bool {
     !now.duration_since(at).is_ok_and(|age| age <= READY_MAX_AGE)
 }
 
@@ -367,6 +368,21 @@ impl Uploads {
             self.delete_pending(vec![ready.attachment]);
         }
         self.notify(vec![(id.to_owned(), None)]);
+    }
+
+    /// Returns a finished, non-stale upload for `id` and when it completed without removing it
+    /// from the queue or deleting it from the server, so a caller such as the durable outbox can
+    /// associate it with a durable local copy before committing and still keep the entry intact
+    /// if saving the reply fails.
+    #[must_use]
+    pub fn ready_attachment(&self, id: &str) -> Option<(ChatAttachment, SystemTime)> {
+        let state = self.state();
+        match &*state.entries.get(id)?.done.borrow() {
+            Some(Ok((ready, at))) if !is_stale(*at, SystemTime::now()) => {
+                Some((ready.attachment.clone(), *at))
+            }
+            _ => None,
+        }
     }
 
     /// Starts a failed upload again.

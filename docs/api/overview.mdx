@@ -205,6 +205,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`instance:list`](/api/instance/list) | `GET /api/v1/instances` | List Instances with cursor pagination. |
 | [`instance:create`](/api/instance/create) | `POST /api/v1/instances` | Create and start an Instance on a node. |
 | [`instance:show`](/api/instance/show) | `GET /api/v1/instances/{instance}` | Show one Instance. |
+| [`instance:resolve`](/api/instance/resolve) | `GET /api/v1/instances/resolve` | Find the ID of the active Instance that serves an exact host name. |
 | [`instance:destroy`](/api/instance/destroy) | `DELETE /api/v1/instances/{instance}` | Remove an Instance and its container, Route, and Processes. |
 | [`instance:deploy`](/api/instance/deploy) | `POST /api/v1/instances/{instance}/deploy` | Deploy a commit to an Instance. |
 | [`instance:setup`](/api/instance/setup) | `POST /api/v1/instances/{instance}/setup` | Run a Project's setup steps inside an active development Instance. |
