@@ -1437,7 +1437,11 @@ impl ThreadState {
         let window = self
             .turn_idx_window
             .get_or_insert_with(TurnIdxWindow::default);
-        if window.loaded_indices.binary_search(&turn.turn_idx).is_ok() {
+        if window
+            .highest_turn_idx
+            .is_some_and(|highest| turn.turn_idx <= highest)
+            || window.loaded_indices.binary_search(&turn.turn_idx).is_ok()
+        {
             return false;
         }
         let mut existing_entry_ids: HashSet<String> =

@@ -957,9 +957,16 @@ impl TurnStore {
             for (thread, turns) in &migrated_threads {
                 let next_idx = i64::try_from(thread.next_turn_idx).unwrap_or(i64::MAX);
                 tx.prepare_cached(
-                    "INSERT OR REPLACE INTO threads
+                    "INSERT INTO threads
                        (thread_id, project_id, title, status, next_turn_idx, created_at_ms, updated_at_ms, meta_blob)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(thread_id) DO UPDATE SET
+                       project_id    = excluded.project_id,
+                       title         = excluded.title,
+                       status        = excluded.status,
+                       next_turn_idx = MAX(threads.next_turn_idx, excluded.next_turn_idx),
+                       updated_at_ms = MAX(threads.updated_at_ms, excluded.updated_at_ms),
+                       meta_blob     = excluded.meta_blob",
                 )
                 .map_err(|e| store_err("migrate_insert_thread", e))?
                 .execute(params![

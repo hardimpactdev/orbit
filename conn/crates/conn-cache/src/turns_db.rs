@@ -331,18 +331,25 @@ impl TurnBlobCache {
         .fetch_one(&mut *tx)
         .await?;
 
-        let existing_more: Option<i64> = sqlx::query_scalar(
-            "SELECT has_more_older FROM thread_meta WHERE env_id = ?1 AND thread_id = ?2",
+        let existing_meta: Option<(Option<i64>, i64)> = sqlx::query_as(
+            "SELECT highest_turn_idx, has_more_older FROM thread_meta
+             WHERE env_id = ?1 AND thread_id = ?2",
         )
         .bind(env_id)
         .bind(thread_id)
         .fetch_optional(&mut *tx)
         .await?;
+        let (prev_hi, existing_more) = match existing_meta {
+            Some((hi, more)) => (hi, Some(more)),
+            None => (None, None),
+        };
 
         let merged_lo = stored_lo.or(min_idx);
         let merged_hi = stored_hi.or(max_idx);
         let contiguous_from_zero = merged_lo == Some(0)
             && merged_hi.is_some_and(|hi| stored_count >= hi.saturating_add(1));
+        let jumped_tail =
+            prev_hi.is_some_and(|hi| min_idx.is_some_and(|lo| lo > hi.saturating_add(1)));
 
         let resolved_more = match has_more_older {
             Some(flag) => {
@@ -355,6 +362,8 @@ impl TurnBlobCache {
             None => {
                 if contiguous_from_zero {
                     0
+                } else if jumped_tail {
+                    1
                 } else {
                     existing_more.unwrap_or(0)
                 }
@@ -449,9 +458,24 @@ impl TurnBlobCache {
             turns.push(turn);
         }
 
+        let mut missing_remote: Option<FetchTurnsRange> = None;
+        if meta_has_more_remote && let Some(hole_cut) = find_interior_gap_cut(&turns) {
+            let contiguous = turns.split_off(hole_cut);
+            let hole_before = contiguous.first().map(|t| t.turn_idx);
+            turns = contiguous;
+            if let Some(before) = hole_before {
+                missing_remote = Some(FetchTurnsRange {
+                    thread_id: thread_id.to_owned(),
+                    before_turn_idx: Some(before),
+                    limit: limit.max(1),
+                });
+            }
+        }
+
         let lowest_turn_idx = turns.first().map(|t| t.turn_idx);
         let highest_turn_idx = turns.last().map(|t| t.turn_idx);
-        let has_more_remote = meta_has_more_remote && lowest_turn_idx.is_none_or(|lo| lo > 0);
+        let has_more_remote = (meta_has_more_remote && lowest_turn_idx.is_none_or(|lo| lo > 0))
+            || missing_remote.is_some();
         let next_before_turn_idx = if has_more_local || has_more_remote {
             lowest_turn_idx.filter(|&lo| lo > 0)
         } else {
@@ -467,7 +491,7 @@ impl TurnBlobCache {
             has_more_local,
             has_more_remote,
             next_before_turn_idx,
-            missing_remote: None,
+            missing_remote,
         })
     }
 

@@ -499,10 +499,19 @@ impl Engine {
         if let Some(held) = self.held.get_mut(thread_id) {
             held.state.loading_earlier = true;
         }
-        let page = self
+        let page = match self
             .turns_cache
             .read_before(&self.env, thread_id, before_turn_idx, limit)
-            .await?;
+            .await
+        {
+            Ok(page) => page,
+            Err(err) => {
+                if let Some(held) = self.held.get_mut(thread_id) {
+                    held.state.loading_earlier = false;
+                }
+                return Err(err);
+            }
+        };
         let has_more = page.has_more_local || page.has_more_remote;
         if let Some(held) = self.held.get_mut(thread_id) {
             held.state.prepend_turns_page(&page.turns, has_more);
@@ -571,10 +580,20 @@ impl Engine {
         if written > 0
             && let Some(held) = self.held.get_mut(thread_id)
         {
-            for turn in turns {
-                if turn.status != conn_proto::TurnStatus::Running {
-                    held.state.append_settled_turn(turn);
-                }
+            let highest = held
+                .state
+                .turn_idx_window()
+                .and_then(|window| window.highest_turn_idx);
+            let mut newer: Vec<&conn_proto::Turn> = turns
+                .iter()
+                .filter(|t| {
+                    t.status != conn_proto::TurnStatus::Running
+                        && highest.is_none_or(|hi| t.turn_idx > hi)
+                })
+                .collect();
+            newer.sort_by_key(|t| t.turn_idx);
+            for turn in newer {
+                held.state.append_settled_turn(turn);
             }
         }
         Ok(written)

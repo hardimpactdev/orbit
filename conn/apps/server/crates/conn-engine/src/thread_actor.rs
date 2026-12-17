@@ -244,7 +244,7 @@ enum ActorCommand {
     FlushDraftNow {
         reply: oneshot::Sender<Result<bool, String>>,
     },
-    IsIdle {
+    EvictIfIdle {
         reply: oneshot::Sender<bool>,
     },
     Shutdown {
@@ -271,11 +271,11 @@ impl ThreadActor {
         self.subscribers
             .retain(|sub| match sub.tx.try_send(frame.clone()) {
                 Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Bounded queue: drop frame for slow peer without stalling fast peers.
-                    true
+                Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
+                    // Disconnect lagged or closed subscribers cleanly so they resync via
+                    // `{ thread_id, have_turn_idx }` instead of silently dropping frames.
+                    false
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => false,
             });
     }
 
@@ -572,7 +572,7 @@ impl ThreadActor {
     }
 
     async fn flush_draft(&mut self) -> Result<bool, String> {
-        let Some(live) = self.live_turn.as_mut() else {
+        let Some(live) = self.live_turn.as_ref() else {
             return Ok(false);
         };
         if !live.dirty {
@@ -591,11 +591,13 @@ impl ThreadActor {
             updated_at_ms: now_ms,
             turn,
         };
-        live.dirty = false;
         let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || store.write_active_draft(&draft))
             .await
             .map_err(|e| format!("thread_actor join error: {e}"))??;
+        if let Some(live) = self.live_turn.as_mut() {
+            live.dirty = false;
+        }
         Ok(true)
     }
 
@@ -756,10 +758,16 @@ impl ThreadActor {
                             let res = self.flush_draft().await;
                             let _ = reply.send(res);
                         }
-                        ActorCommand::IsIdle { reply } => {
+                        ActorCommand::EvictIfIdle { reply } => {
                             self.subscribers.retain(|s| !s.tx.is_closed());
-                            let idle = self.live_turn.is_none() && self.subscribers.is_empty();
+                            let idle = self.live_turn.is_none()
+                                && self.subscribers.is_empty()
+                                && rx.is_empty();
                             let _ = reply.send(idle);
+                            if idle {
+                                rx.close();
+                                return;
+                            }
                         }
                         ActorCommand::Shutdown { reply } => {
                             let _ = self.flush_draft().await;
@@ -773,6 +781,11 @@ impl ThreadActor {
     }
 }
 
+struct ActorEntry {
+    tx: mpsc::Sender<ActorCommand>,
+    last_used: u64,
+}
+
 /// Registry of active per-thread [`ThreadActor`] tasks backed by one shared [`TurnStore`].
 ///
 /// Spawns zero background tasks until a thread is actively touched, and evicts idle actors to
@@ -780,7 +793,8 @@ impl ThreadActor {
 pub struct ThreadActorHub {
     store: Arc<TurnStore>,
     draft_flush_interval: Duration,
-    actors: Mutex<HashMap<String, mpsc::Sender<ActorCommand>>>,
+    max_active_actors: usize,
+    actors: Mutex<HashMap<String, ActorEntry>>,
     next_seq: AtomicU64,
 }
 
@@ -789,6 +803,7 @@ impl std::fmt::Debug for ThreadActorHub {
         f.debug_struct("ThreadActorHub")
             .field("store", &self.store)
             .field("draft_flush_interval", &self.draft_flush_interval)
+            .field("max_active_actors", &self.max_active_actors)
             .field("active_actors", &lock(&self.actors).len())
             .finish_non_exhaustive()
     }
@@ -811,9 +826,17 @@ impl ThreadActorHub {
         Self {
             store,
             draft_flush_interval,
+            max_active_actors: MAX_ACTIVE_ACTORS,
             actors: Mutex::new(HashMap::new()),
             next_seq: AtomicU64::new(1),
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_max_active_actors(mut self, max_active_actors: usize) -> Self {
+        self.max_active_actors = max_active_actors.max(1);
+        self
     }
 
     /// Returns the backing 4-table [`TurnStore`].
@@ -829,10 +852,14 @@ impl ThreadActorHub {
     }
 
     async fn actor_for(&self, thread_id: &str) -> Result<mpsc::Sender<ActorCommand>, String> {
-        if let Some(tx) = lock(&self.actors).get(thread_id).cloned()
-            && !tx.is_closed()
         {
-            return Ok(tx);
+            let mut map = lock(&self.actors);
+            if let Some(entry) = map.get_mut(thread_id)
+                && !entry.tx.is_closed()
+            {
+                entry.last_used = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry.tx.clone());
+            }
         }
 
         let store = Arc::clone(&self.store);
@@ -841,56 +868,94 @@ impl ThreadActorHub {
             .await
             .map_err(|e| format!("thread_actor init join error: {e}"))??;
 
-        let evict_candidate: Option<(String, mpsc::Sender<ActorCommand>)> = {
+        let (spawned_tx, mut evict_candidates) = {
             let mut map = lock(&self.actors);
-            if let Some(existing) = map.get(thread_id).cloned()
-                && !existing.is_closed()
+            if let Some(existing) = map.get_mut(thread_id)
+                && !existing.tx.is_closed()
             {
-                return Ok(existing);
+                existing.last_used = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                return Ok(existing.tx.clone());
             }
             let (tx, rx) = mpsc::channel(ACTOR_COMMAND_CAP);
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
             let actor = ThreadActor {
                 thread_id: thread_id.to_owned(),
                 store: Arc::clone(&self.store),
                 next_turn_idx,
-                next_epoch: self.next_seq.fetch_add(1, Ordering::Relaxed),
+                next_epoch: seq,
                 live_turn: None,
                 subscribers: Vec::new(),
             };
             tokio::spawn(actor.run(rx, self.draft_flush_interval));
-            map.insert(thread_id.to_owned(), tx);
+            map.insert(
+                thread_id.to_owned(),
+                ActorEntry {
+                    tx: tx.clone(),
+                    last_used: seq,
+                },
+            );
 
-            if map.len() > MAX_ACTIVE_ACTORS {
+            let candidates = if map.len() > self.max_active_actors {
                 map.iter()
-                    .find(|(k, _)| k.as_str() != thread_id)
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .filter(|(k, _)| k.as_str() != thread_id)
+                    .map(|(k, entry)| (k.clone(), entry.tx.clone(), entry.last_used))
+                    .collect()
             } else {
-                None
-            }
+                Vec::new()
+            };
+            (tx, candidates)
         };
 
-        // Best-effort eviction of an idle actor to stay under MAX_ACTIVE_ACTORS.
-        if let Some((cand_id, cand_tx)) = evict_candidate {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if cand_tx
-                .send(ActorCommand::IsIdle { reply: reply_tx })
-                .await
-                .is_ok()
-                && reply_rx.await.unwrap_or(false)
-            {
-                let (shut_tx, shut_rx) = oneshot::channel();
-                let _ = cand_tx
-                    .send(ActorCommand::Shutdown { reply: shut_tx })
-                    .await;
-                let _ = shut_rx.await;
-                lock(&self.actors).remove(&cand_id);
+        // Best-effort LRU eviction of idle actors to stay within `max_active_actors`.
+        if !evict_candidates.is_empty() {
+            evict_candidates.sort_by_key(|(_, _, last_used)| *last_used);
+            for (cand_id, cand_tx, _) in evict_candidates {
+                if lock(&self.actors).len() <= self.max_active_actors {
+                    break;
+                }
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let evicted = match cand_tx
+                    .send(ActorCommand::EvictIfIdle { reply: reply_tx })
+                    .await
+                {
+                    Ok(()) => reply_rx.await.unwrap_or(true),
+                    Err(_) => true,
+                };
+                if evicted {
+                    let mut map = lock(&self.actors);
+                    if map
+                        .get(&cand_id)
+                        .is_some_and(|entry| entry.tx.same_channel(&cand_tx))
+                    {
+                        map.remove(&cand_id);
+                    }
+                }
             }
         }
 
-        lock(&self.actors)
-            .get(thread_id)
-            .cloned()
-            .ok_or_else(|| format!("thread actor `{thread_id}` vanished after spawn"))
+        Ok(spawned_tx)
+    }
+
+    async fn send_cmd(&self, thread_id: &str, mut cmd: ActorCommand) -> Result<(), String> {
+        for attempt in 0..2 {
+            let tx = self.actor_for(thread_id).await?;
+            match tx.send(cmd).await {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::SendError(unsent)) if attempt == 0 => {
+                    let mut map = lock(&self.actors);
+                    if map
+                        .get(thread_id)
+                        .is_some_and(|entry| entry.tx.same_channel(&tx))
+                    {
+                        map.remove(thread_id);
+                    }
+                    drop(map);
+                    cmd = unsent;
+                }
+                Err(_) => return Err(format!("thread actor `{thread_id}` stopped")),
+            }
+        }
+        Err(format!("thread actor `{thread_id}` stopped"))
     }
 
     /// Starts a new turn on `thread_id`, enforcing `receipts` idempotency on `command_id`.
@@ -899,11 +964,9 @@ impl ThreadActorHub {
         thread_id: &str,
         input: StartTurnInput,
     ) -> Result<StartTurnOutcome, String> {
-        let tx = self.actor_for(thread_id).await?;
         let (reply, rx) = oneshot::channel();
-        tx.send(ActorCommand::StartTurn { input, reply })
-            .await
-            .map_err(|_| format!("thread actor `{thread_id}` stopped"))?;
+        self.send_cmd(thread_id, ActorCommand::StartTurn { input, reply })
+            .await?;
         rx.await
             .map_err(|_| format!("thread actor `{thread_id}` dropped reply"))?
     }
@@ -923,19 +986,20 @@ impl ThreadActorHub {
         delta: impl Into<String>,
         now_ms: i64,
     ) -> Result<(), String> {
-        let tx = self.actor_for(thread_id).await?;
         let (reply, rx) = oneshot::channel();
-        tx.send(ActorCommand::AppendDelta {
-            item_id: item_id.into(),
-            run_id,
-            kind,
-            ordinal,
-            delta: delta.into(),
-            now_ms,
-            reply,
-        })
-        .await
-        .map_err(|_| format!("thread actor `{thread_id}` stopped"))?;
+        self.send_cmd(
+            thread_id,
+            ActorCommand::AppendDelta {
+                item_id: item_id.into(),
+                run_id,
+                kind,
+                ordinal,
+                delta: delta.into(),
+                now_ms,
+                reply,
+            },
+        )
+        .await?;
         rx.await
             .map_err(|_| format!("thread actor `{thread_id}` dropped reply"))?
     }
@@ -957,21 +1021,22 @@ impl ThreadActorHub {
         metadata_json: Option<Vec<u8>>,
         now_ms: i64,
     ) -> Result<(), String> {
-        let tx = self.actor_for(thread_id).await?;
         let (reply, rx) = oneshot::channel();
-        tx.send(ActorCommand::ReplaceItem {
-            item_id: item_id.into(),
-            run_id,
-            kind,
-            ordinal,
-            text: text.into(),
-            status,
-            metadata_json,
-            now_ms,
-            reply,
-        })
-        .await
-        .map_err(|_| format!("thread actor `{thread_id}` stopped"))?;
+        self.send_cmd(
+            thread_id,
+            ActorCommand::ReplaceItem {
+                item_id: item_id.into(),
+                run_id,
+                kind,
+                ordinal,
+                text: text.into(),
+                status,
+                metadata_json,
+                now_ms,
+                reply,
+            },
+        )
+        .await?;
         rx.await
             .map_err(|_| format!("thread actor `{thread_id}` dropped reply"))?
     }
@@ -984,15 +1049,16 @@ impl ThreadActorHub {
         status: TurnStatus,
         completed_at_ms: i64,
     ) -> Result<Turn, String> {
-        let tx = self.actor_for(thread_id).await?;
         let (reply, rx) = oneshot::channel();
-        tx.send(ActorCommand::SettleTurn {
-            status,
-            completed_at_ms,
-            reply,
-        })
-        .await
-        .map_err(|_| format!("thread actor `{thread_id}` stopped"))?;
+        self.send_cmd(
+            thread_id,
+            ActorCommand::SettleTurn {
+                status,
+                completed_at_ms,
+                reply,
+            },
+        )
+        .await?;
         rx.await
             .map_err(|_| format!("thread actor `{thread_id}` dropped reply"))?
     }
@@ -1005,25 +1071,24 @@ impl ThreadActorHub {
         thread_id: &str,
         have_turn_idx: Option<u64>,
     ) -> Result<SyncSubscription, String> {
-        let tx = self.actor_for(thread_id).await?;
         let (reply, rx) = oneshot::channel();
-        tx.send(ActorCommand::SubscribeSync {
-            have_turn_idx,
-            reply,
-        })
-        .await
-        .map_err(|_| format!("thread actor `{thread_id}` stopped"))?;
+        self.send_cmd(
+            thread_id,
+            ActorCommand::SubscribeSync {
+                have_turn_idx,
+                reply,
+            },
+        )
+        .await?;
         rx.await
             .map_err(|_| format!("thread actor `{thread_id}` dropped reply"))?
     }
 
     /// Immediately flushes any dirty `active_draft` for `thread_id` to SQLite.
     pub async fn flush_draft_now(&self, thread_id: &str) -> Result<bool, String> {
-        let tx = self.actor_for(thread_id).await?;
         let (reply, rx) = oneshot::channel();
-        tx.send(ActorCommand::FlushDraftNow { reply })
-            .await
-            .map_err(|_| format!("thread actor `{thread_id}` stopped"))?;
+        self.send_cmd(thread_id, ActorCommand::FlushDraftNow { reply })
+            .await?;
         rx.await
             .map_err(|_| format!("thread actor `{thread_id}` dropped reply"))?
     }
@@ -1140,7 +1205,7 @@ impl ThreadActorHub {
     pub async fn shutdown(&self) {
         let entries: Vec<mpsc::Sender<ActorCommand>> = {
             let mut map = lock(&self.actors);
-            map.drain().map(|(_, tx)| tx).collect()
+            map.drain().map(|(_, entry)| entry.tx).collect()
         };
         for tx in entries {
             let (reply, rx) = oneshot::channel();
@@ -1148,5 +1213,187 @@ impl ThreadActorHub {
                 let _ = rx.await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "conn-thread-actor-{label}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn lagged_subscriber_disconnects_on_full_channel() {
+        let dir = TempDir::new("lagged");
+        let store =
+            Arc::new(TurnStore::open(&dir.path().join("turns.sqlite")).expect("open store"));
+        let hub = ThreadActorHub::with_draft_flush_interval(store, Duration::from_secs(60));
+
+        hub.start_turn(
+            "t-lag",
+            StartTurnInput {
+                command_id: None,
+                turn_id: "turn-0".to_owned(),
+                user_item_id: None,
+                user_text: None,
+                now_ms: 1_000,
+            },
+        )
+        .await
+        .expect("start turn");
+
+        let mut sub = hub.subscribe_sync("t-lag", None).await.expect("subscribe");
+
+        // Overflow the subscriber's bounded queue without reading from `sub.live_rx`.
+        // First append emits Begin + Append (2 frames), then SUBSCRIBER_CHANNEL_CAP more frames
+        // guarantees overflow and clean disconnect instead of silent frame loss.
+        for i in 0..=SUBSCRIBER_CHANNEL_CAP {
+            hub.append_delta(
+                "t-lag",
+                "a-0",
+                None,
+                TurnItemKind::AssistantMessage,
+                Some(1),
+                format!("tok-{i} "),
+                1_000 + i as i64,
+            )
+            .await
+            .expect("append delta");
+        }
+
+        // Drain the buffered frames; the channel must now be closed (`None`) so the client resyncs.
+        let mut drained = 0usize;
+        while sub.live_rx.recv().await.is_some() {
+            drained += 1;
+            assert!(
+                drained <= SUBSCRIBER_CHANNEL_CAP,
+                "cannot receive more than channel capacity before disconnect"
+            );
+        }
+        assert_eq!(
+            drained, SUBSCRIBER_CHANNEL_CAP,
+            "lagged subscriber must see buffered frames then EOF disconnect"
+        );
+
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lru_eviction_skips_busy_actors_and_evicts_oldest_idle_actor() {
+        let dir = TempDir::new("lru");
+        let store =
+            Arc::new(TurnStore::open(&dir.path().join("turns.sqlite")).expect("open store"));
+        let hub = ThreadActorHub::with_draft_flush_interval(store, Duration::from_secs(60))
+            .with_max_active_actors(2);
+
+        // t1 is oldest AND busy (has an active in-progress turn).
+        hub.start_turn(
+            "t1",
+            StartTurnInput {
+                command_id: None,
+                turn_id: "turn-t1".to_owned(),
+                user_item_id: None,
+                user_text: None,
+                now_ms: 1_000,
+            },
+        )
+        .await
+        .expect("start t1 turn");
+        hub.append_delta(
+            "t1",
+            "a-1",
+            None,
+            TurnItemKind::AssistantMessage,
+            Some(1),
+            "still-streaming",
+            1_001,
+        )
+        .await
+        .expect("append t1");
+
+        // t2 is second oldest and idle (no active turn, no subscribers).
+        let _ = hub.flush_draft_now("t2").await.expect("touch t2");
+        assert_eq!(hub.active_actor_count(), 2);
+
+        // Touching t3 exceeds max_active_actors=2: LRU scan must skip busy t1 and evict idle t2!
+        let _ = hub.flush_draft_now("t3").await.expect("touch t3");
+        assert_eq!(
+            hub.active_actor_count(),
+            2,
+            "idle t2 must be evicted so active actor count stays at cap"
+        );
+        {
+            let map = lock(&hub.actors);
+            assert!(map.contains_key("t1"), "busy t1 must NOT be evicted");
+            assert!(!map.contains_key("t2"), "oldest idle t2 must be evicted");
+            assert!(
+                map.contains_key("t3"),
+                "newly touched t3 must remain active"
+            );
+        }
+
+        // Busy t1's live turn must still be intact and settle cleanly with its buffered delta.
+        let settled = hub
+            .settle_turn("t1", TurnStatus::Completed, 2_000)
+            .await
+            .expect("settle t1");
+        assert_eq!(settled.items.len(), 1);
+        assert_eq!(settled.items[0].text, "still-streaming");
+
+        // `settle_turn("t1")` updated `t1`'s LRU timestamp after `t3`, so `t3` is now the
+        // least-recently-used idle actor and must be evicted when `t4` is touched.
+        let _ = hub.flush_draft_now("t4").await.expect("touch t4");
+        assert_eq!(hub.active_actor_count(), 2);
+        {
+            let map = lock(&hub.actors);
+            assert!(
+                !map.contains_key("t3"),
+                "oldest idle t3 must be evicted first"
+            );
+            assert!(
+                map.contains_key("t1"),
+                "recently settled t1 must stay after t3 is evicted"
+            );
+            assert!(map.contains_key("t4"), "newly touched t4 must stay");
+        }
+
+        // Now `t1` is the oldest idle actor, so touching `t5` must evict `t1`.
+        let _ = hub.flush_draft_now("t5").await.expect("touch t5");
+        assert_eq!(hub.active_actor_count(), 2);
+        {
+            let map = lock(&hub.actors);
+            assert!(
+                !map.contains_key("t1"),
+                "now-oldest idle t1 must be evicted"
+            );
+            assert!(map.contains_key("t4"), "more recently used t4 must stay");
+            assert!(map.contains_key("t5"), "newly touched t5 must stay");
+        }
+
+        hub.shutdown().await;
     }
 }

@@ -665,3 +665,165 @@ async fn upward_pagination_stress_deep_sparse_interrupted_and_multidevice_gaps()
         "sparse upward pagination walks all existing turns with zero holes/loops"
     );
 }
+
+#[tokio::test]
+async fn cold_open_trims_interior_gap_and_live_jump_sets_has_more_older() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let turns_path = turns_db_path(&dir.path().join("threads.sqlite3"));
+    let cache = TurnBlobCache::open(&turns_path)
+        .await
+        .expect("open turns.sqlite");
+
+    // Case A: Cache holds `[0..10]` and `[30..40]` with `has_more_older = true`.
+    // Cold-opening with `limit = 20` must NOT stitch 0..10 directly onto 30..40 — it must trim
+    // to `[30..40]`, set `has_more_remote = true`, and point `missing_remote` at `before_turn_idx = Some(30)`.
+    let prefix: Vec<Turn> = (0..10u64)
+        .map(|i| make_turn("thread-cold-hole", i, TurnStatus::Completed, 1))
+        .collect();
+    let tail: Vec<Turn> = (30..40u64)
+        .map(|i| make_turn("thread-cold-hole", i, TurnStatus::Completed, 1))
+        .collect();
+    cache
+        .put_settled_turns("env-1", "thread-cold-hole", &prefix, Some(false))
+        .await
+        .expect("seed prefix");
+    cache
+        .put_settled_turns("env-1", "thread-cold-hole", &tail, Some(true))
+        .await
+        .expect("seed tail");
+
+    let page = cache
+        .read_latest("env-1", "thread-cold-hole", 20)
+        .await
+        .expect("read_latest over hole");
+    let got_indices: Vec<u64> = page.turns.iter().map(|t| t.turn_idx).collect();
+    assert_eq!(
+        got_indices,
+        (30..40u64).collect::<Vec<_>>(),
+        "cold open must trim to contiguous tail above interior hole"
+    );
+    assert!(
+        page.has_more_remote,
+        "cold open across interior hole must report has_more_remote = true"
+    );
+    let missing = page
+        .missing_remote
+        .expect("cold open across interior hole must report missing_remote");
+    assert_eq!(
+        missing.before_turn_idx,
+        Some(30),
+        "missing_remote must anchor right at the interior hole boundary"
+    );
+
+    // Case B: Thread has `[0..10]` with `has_more_older = false`, then a live settled turn jumps
+    // from `9` to `30` with `has_more_older = None` (e.g. settled while offline on another device).
+    // `put_settled_turns` must detect the jump and flip `has_more_older = true` so `read_latest`
+    // surfaces the missing `[10..30]` gap rather than treating `[0..10, 30]` as complete.
+    let initial: Vec<Turn> = (0..10u64)
+        .map(|i| make_turn("thread-live-jump", i, TurnStatus::Completed, 1))
+        .collect();
+    cache
+        .put_settled_turns("env-1", "thread-live-jump", &initial, Some(false))
+        .await
+        .expect("seed 0..10");
+    let jumped = make_turn("thread-live-jump", 30, TurnStatus::Completed, 1);
+    cache
+        .put_settled_turns("env-1", "thread-live-jump", &[jumped], None)
+        .await
+        .expect("persist jumped live turn 30 with has_more_older=None");
+
+    let jump_page = cache
+        .read_latest("env-1", "thread-live-jump", 20)
+        .await
+        .expect("read_latest after live jump");
+    let jump_indices: Vec<u64> = jump_page.turns.iter().map(|t| t.turn_idx).collect();
+    assert_eq!(
+        jump_indices,
+        vec![30],
+        "live tail jump must trim to [30] instead of stitching 9 -> 30"
+    );
+    assert!(
+        jump_page.has_more_remote,
+        "live tail jump with has_more_older=None must flip has_more_remote = true"
+    );
+    assert_eq!(
+        jump_page
+            .missing_remote
+            .as_ref()
+            .and_then(|r| r.before_turn_idx),
+        Some(30),
+        "missing_remote must request turns before 30"
+    );
+
+    cache.close().await;
+}
+
+#[tokio::test]
+async fn record_settled_turns_never_tail_appends_older_or_gap_fill_turns() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let cache_path = dir.path().join("threads.sqlite3");
+    let mut engine = Engine::open(
+        &cache_path,
+        "env-order",
+        offline_connection(),
+        Settings::default(),
+    )
+    .await
+    .expect("open Engine");
+
+    // Seed `[20..40]` and open the thread so its live window is `[20..40]`.
+    let recent: Vec<Turn> = (20..40u64)
+        .map(|i| make_turn("thread-order", i, TurnStatus::Completed, 1))
+        .collect();
+    engine
+        .record_settled_turns("thread-order", &recent, Some(true))
+        .await
+        .expect("seed recent turns 20..40");
+    let _ = engine
+        .open_thread_turns_cold("thread-order", 20)
+        .await
+        .expect("cold open 20..40")
+        .expect("page present");
+
+    // Persist older gap-fill turns `[10..20]` while `[20..40]` is open in RAM.
+    let older: Vec<Turn> = (10..20u64)
+        .map(|i| make_turn("thread-order", i, TurnStatus::Completed, 1))
+        .collect();
+    engine
+        .record_settled_turns("thread-order", &older, Some(true))
+        .await
+        .expect("persist older turns 10..20");
+
+    let state = engine.thread("thread-order").expect("thread held");
+    let window = state.turn_idx_window().expect("window set");
+    assert_eq!(
+        window.loaded_indices,
+        (20..40u64).collect::<Vec<_>>(),
+        "older turns [10..20] must NEVER be appended after turn 39 in the open window"
+    );
+    assert_eq!(
+        state.entries.last().map(TimelineEntry::id),
+        Some("a-039"),
+        "last entry must still be turn 39, not an older backfilled turn"
+    );
+
+    // Direct ThreadState guard check: append_settled_turn rejects turn_idx <= highest_turn_idx.
+    let mut direct = state.clone();
+    assert!(
+        !direct.append_settled_turn(&make_turn("thread-order", 15, TurnStatus::Completed, 1)),
+        "append_settled_turn must reject older turn 15 when highest_turn_idx is 39"
+    );
+    assert!(
+        !direct.append_settled_turn(&make_turn("thread-order", 39, TurnStatus::Completed, 1)),
+        "append_settled_turn must reject already-present turn 39"
+    );
+    assert!(
+        direct.append_settled_turn(&make_turn("thread-order", 40, TurnStatus::Completed, 1)),
+        "append_settled_turn must accept strictly newer turn 40"
+    );
+    assert_eq!(
+        direct.entries.last().map(TimelineEntry::id),
+        Some("a-040"),
+        "strictly newer turn 40 appends cleanly to the tail"
+    );
+}

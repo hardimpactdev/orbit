@@ -370,6 +370,7 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
                             request_id,
                             thread_id,
                             have_turn_idx,
+                            &context,
                             turn_hub.clone(),
                             &outbox,
                             &mut calls,
@@ -566,20 +567,32 @@ fn start_fetch_turns(
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "task spawn needs explicit request parameters, context, turn_hub, outbox, calls, and gate"
+)]
 fn start_sync_thread(
     request_id: WireRequestId,
     thread_id: String,
     have_turn_idx: Option<u64>,
+    context: &CallContext,
     turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
     outbox: &mpsc::Sender<Out>,
     calls: &mut Calls,
     gate: Option<&SessionGate>,
 ) {
+    let scope_result = crate::scopes::check_scope(crate::scopes::ORCHESTRATION_READ, context);
     let gate = gate.cloned();
     let outbox = outbox.clone();
     let task_id = request_id.clone();
     let task = tokio::spawn(async move {
         let _gate = gate;
+        if let Err(failure) = scope_result {
+            let _ = outbox
+                .send(finish(task_id, false, StreamLane::Realtime, Err(failure)))
+                .await;
+            return;
+        }
         let Some(hub) = turn_hub else {
             let exit = ServerFrame::Exit {
                 request_id: task_id.clone(),
@@ -596,7 +609,7 @@ fn start_sync_thread(
                 let _ = outbox
                     .send(Out::Exit {
                         id: task_id,
-                        lane: StreamLane::Urgent,
+                        lane: StreamLane::Realtime,
                         bytes,
                     })
                     .await;
@@ -622,7 +635,7 @@ fn start_sync_thread(
                     let _ = outbox
                         .send(Out::Exit {
                             id: task_id,
-                            lane: StreamLane::Urgent,
+                            lane: StreamLane::Realtime,
                             bytes,
                         })
                         .await;
@@ -632,7 +645,8 @@ fn start_sync_thread(
         };
 
         // Send initial catch-up (`settled_turns > have_turn_idx` + in-RAM `live_snapshot`) on
-        // Stream 1 (`Realtime`) so subsequent `ServerFrame::Live` deltas stay strictly ordered.
+        // Stream 1 (`Realtime`) so subsequent `ServerFrame::Live` deltas and closing `Exit`
+        // stay strictly ordered on the same QUIC lane.
         let catchup = ServerFrame::SyncCatchup {
             request_id: task_id.clone(),
             thread_id: sub.thread_id,
@@ -682,7 +696,7 @@ fn start_sync_thread(
             let _ = outbox
                 .send(Out::Exit {
                     id: task_id,
-                    lane: StreamLane::Urgent,
+                    lane: StreamLane::Realtime,
                     bytes,
                 })
                 .await;
@@ -693,6 +707,7 @@ fn start_sync_thread(
         Call {
             task: task.abort_handle(),
             acks: None,
+            lane: StreamLane::Realtime,
             silent: false,
         },
     );
