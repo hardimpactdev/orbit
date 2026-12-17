@@ -15,6 +15,15 @@ const DUMMY_GAP = 22;
 const NODE_LINE_H = 17.5;
 const LABEL_LINE_H = 14.5;
 const TITLE_LINE_H = 21;
+const BACK_GUTTER_BASE = 18;
+const BACK_LANE_BASE_V = 36;
+const BACK_LANE_STEP_V = 32;
+const BACK_LANE_BASE_H = 34;
+const BACK_LANE_STEP_H = 30;
+const SEG_BUCKET_SIZE = 8;
+const SEG_CONFLICT_TOL = 2.0;
+const SEG_CONFLICT_MIN_OVERLAP = 10;
+const OUTER_LANE_NUDGE_STEP = 14;
 
 export function measureTextWidth(text: string, fontSize: number, bold = false, budget?: LayoutBudget): number {
   spend(budget, text.length * 4);
@@ -1812,6 +1821,460 @@ function pointAtFraction(pts: Point[], frac: number, budget?: LayoutBudget): { p
   return { point: pts[0]!, tangent: { x: 1, y: 0 } };
 }
 
+interface AxisSeg {
+  isH: boolean;
+  coordMin: number;
+  coordMax: number;
+  lo: number;
+  hi: number;
+  isFirst: boolean;
+  isLast: boolean;
+}
+
+interface UsedAxisSeg extends AxisSeg {
+  fromKey: string;
+  toKey: string;
+}
+
+interface OpenSgFrame {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  headerBottom: number;
+  titleRight: number;
+}
+
+interface SegmentRegistry {
+  segConflicts(
+    isH: boolean,
+    coord: number,
+    lo: number,
+    hi: number,
+    fromKey: string,
+    toKey: string,
+    isFirst: boolean,
+    isLast: boolean,
+    tol?: number
+  ): boolean;
+  polylineConflicts(pts: readonly Point[], fromKey: string, toKey: string, tol?: number): boolean;
+  register(pts: readonly Point[], fromKey: string, toKey: string): void;
+}
+
+function extractMergedAxisSegs(pts: readonly Point[]): AxisSeg[] {
+  interface Raw {
+    isH: boolean;
+    isAxis: boolean;
+    coordMin: number;
+    coordMax: number;
+    a: number;
+    b: number;
+    dir: number;
+  }
+  const merged: Raw[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p = pts[i]!;
+    const q = pts[i + 1]!;
+    const dx = q.x - p.x;
+    const dy = q.y - p.y;
+    const adx = Math.abs(dx);
+    const ady = Math.abs(dy);
+    if (Math.hypot(dx, dy) < 1e-4) continue;
+    const isH = ady < 0.05 || (ady <= 2.5 && ady <= adx * 0.02);
+    const isV = !isH && (adx < 0.05 || (adx <= 2.5 && adx <= ady * 0.02));
+    if (isH || isV) {
+      const cMin = isH ? Math.min(p.y, q.y) : Math.min(p.x, q.x);
+      const cMax = isH ? Math.max(p.y, q.y) : Math.max(p.x, q.x);
+      const a = isH ? p.x : p.y;
+      const b = isH ? q.x : q.y;
+      const dir = b >= a ? 1 : -1;
+      const prev = merged.at(-1);
+      if (
+        prev &&
+        prev.isAxis &&
+        prev.isH === isH &&
+        Math.max(prev.coordMax, cMax) - Math.min(prev.coordMin, cMin) < 0.2 &&
+        prev.dir === dir
+      ) {
+        prev.coordMin = Math.min(prev.coordMin, cMin);
+        prev.coordMax = Math.max(prev.coordMax, cMax);
+        prev.b = b;
+        continue;
+      }
+      merged.push({ isH, isAxis: true, coordMin: cMin, coordMax: cMax, a, b, dir });
+    } else {
+      merged.push({ isH: false, isAxis: false, coordMin: 0, coordMax: 0, a: 0, b: 0, dir: 0 });
+    }
+  }
+  const out: AxisSeg[] = [];
+  for (let i = 0; i < merged.length; i++) {
+    const m = merged[i]!;
+    if (!m.isAxis) continue;
+    out.push({
+      isH: m.isH,
+      coordMin: m.coordMin,
+      coordMax: m.coordMax,
+      lo: Math.min(m.a, m.b),
+      hi: Math.max(m.a, m.b),
+      isFirst: i === 0,
+      isLast: i === merged.length - 1,
+    });
+  }
+  return out;
+}
+
+function createSegmentRegistry(budget: LayoutBudget): SegmentRegistry {
+  const horiz = new Map<number, UsedAxisSeg[]>();
+  const vert = new Map<number, UsedAxisSeg[]>();
+
+  const segConflicts = (
+    isH: boolean,
+    coord: number,
+    lo: number,
+    hi: number,
+    fromKey: string,
+    toKey: string,
+    isFirst: boolean,
+    isLast: boolean,
+    tol = SEG_CONFLICT_TOL
+  ): boolean => {
+    if (hi - lo <= SEG_CONFLICT_MIN_OVERLAP) return false;
+    const map = isH ? horiz : vert;
+    const b0 = Math.floor((coord - tol) / SEG_BUCKET_SIZE);
+    const b1 = Math.floor((coord + tol) / SEG_BUCKET_SIZE);
+    for (let b = b0; b <= b1; b++) {
+      const list = map.get(b);
+      if (!list) continue;
+      spend(budget, list.length + 1);
+      for (let i = 0; i < list.length; i++) {
+        const u = list[i]!;
+        if (coord < u.coordMin - tol || coord > u.coordMax + tol) continue;
+        if (Math.min(u.hi, hi) - Math.max(u.lo, lo) <= SEG_CONFLICT_MIN_OVERLAP) continue;
+        if (
+          (isFirst && u.isFirst && fromKey === u.fromKey) ||
+          (isFirst && u.isLast && fromKey === u.toKey) ||
+          (isLast && u.isFirst && toKey === u.fromKey) ||
+          (isLast && u.isLast && toKey === u.toKey)
+        ) {
+          continue;
+        }
+        return true;
+      }
+    }
+    spend(budget, 1);
+    return false;
+  };
+
+  return {
+    segConflicts,
+    polylineConflicts(pts, fromKey, toKey, tol = SEG_CONFLICT_TOL): boolean {
+      const segs = extractMergedAxisSegs(pts);
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i]!;
+        const c = (s.coordMin + s.coordMax) / 2;
+        if (segConflicts(s.isH, c, s.lo, s.hi, fromKey, toKey, s.isFirst, s.isLast, tol + (s.coordMax - s.coordMin) / 2)) {
+          return true;
+        }
+      }
+      return false;
+    },
+    register(pts, fromKey, toKey): void {
+      const segs = extractMergedAxisSegs(pts);
+      spend(budget, segs.length + 1);
+      const entryFor = (s: AxisSeg): UsedAxisSeg => ({ ...s, fromKey, toKey });
+      for (const s of segs) {
+        if (s.hi - s.lo <= SEG_CONFLICT_MIN_OVERLAP) continue;
+        const map = s.isH ? horiz : vert;
+        const b0 = Math.floor(s.coordMin / SEG_BUCKET_SIZE);
+        const b1 = Math.floor(s.coordMax / SEG_BUCKET_SIZE);
+        const entry = entryFor(s);
+        for (let b = b0; b <= b1; b++) {
+          let list = map.get(b);
+          if (!list) {
+            list = [];
+            map.set(b, list);
+          }
+          list.push(entry);
+        }
+      }
+    },
+  };
+}
+
+function hitsOpenSgFrame(
+  isH: boolean,
+  coord: number,
+  lo: number,
+  hi: number,
+  frames: readonly OpenSgFrame[],
+  pad = 3
+): boolean {
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i]!;
+    if (isH) {
+      if (Math.min(hi, f.x + f.width) - Math.max(lo, f.x) > 8) {
+        if (Math.abs(coord - f.y) <= pad || Math.abs(coord - (f.y + f.height)) <= pad) return true;
+      }
+      if (
+        f.titleRight > f.x + 8 &&
+        Math.min(hi, f.titleRight) - Math.max(lo, f.x + 8) > 2 &&
+        coord >= f.y + 4 - pad &&
+        coord <= f.headerBottom + pad
+      ) {
+        return true;
+      }
+    } else if (Math.min(hi, f.y + f.height) - Math.max(lo, f.y) > 8) {
+      if (Math.abs(coord - f.x) <= pad || Math.abs(coord - (f.x + f.width)) <= pad) return true;
+    }
+  }
+  return false;
+}
+
+function applyAxisShift(cuts: ReadonlyArray<{ cut: number; delta: number }>, v: number): number {
+  let shift = 0;
+  for (let i = 0; i < cuts.length; i++) {
+    const c = cuts[i]!;
+    if (c.cut <= v) shift += c.delta;
+  }
+  return v + shift;
+}
+
+const INTERIOR_NUDGE_OFFSETS: readonly number[] = [
+  10, -10, 18, -18, 26, -26, 6, -6, 14, -14, 22, -22, 30, -30,
+  4, -4, 8, -8, 12, -12, 16, -16, 20, -20, 3, -3,
+  38, -38, 46, -46, 56, -56, 68, -68, 84, -84, 100, -100,
+  2.5, -2.5, 5, -5, 7, -7, 9, -9,
+];
+const FACE_NUDGE_OFFSETS: readonly number[] = [
+  6, -6, 12, -12, 18, -18, 24, -24, 4, -4, 8, -8, 16, -16, 3, -3, 30, -30, 36, -36, 44, -44,
+];
+const GUTTER_PROBE_OFFSETS: readonly number[] = [
+  6, -6, 10, -10, 14, -14, 4, -4, 8, -8, 12, -12, 16, -16, 20, -20, 24, -24, 3, -3,
+];
+
+function nudgePolyline(
+  pts: Point[],
+  fromKey: string,
+  toKey: string,
+  srcBox: RectBox,
+  dstBox: RectBox,
+  srcShape: FlowNode['shape'] | 'subgraph',
+  dstShape: FlowNode['shape'] | 'subgraph',
+  decisionStyle: DecisionNodeStyle,
+  srcFlat: boolean,
+  dstFlat: boolean,
+  obstacles: ReadonlyArray<{ box: RectBox }>,
+  openSgFrames: readonly OpenSgFrame[],
+  registry: SegmentRegistry,
+  obsBounds: { minX: number; maxX: number; minY: number; maxY: number },
+  outerOnly: boolean,
+  outerStep: number,
+  budget: LayoutBudget
+): Point[] {
+  if (pts.length < 2 || !registry.polylineConflicts(pts, fromKey, toKey)) return pts;
+  const segHitsObs = (a: Point, b: Point, pad: number): boolean => {
+    const sMinX = a.x < b.x ? a.x : b.x;
+    const sMaxX = a.x > b.x ? a.x : b.x;
+    const sMinY = a.y < b.y ? a.y : b.y;
+    const sMaxY = a.y > b.y ? a.y : b.y;
+    for (let j = 0; j < obstacles.length; j++) {
+      const box = obstacles[j]!.box;
+      if (sMaxX < box.x - pad || sMinX > box.x + box.width + pad || sMaxY < box.y - pad || sMinY > box.y + box.height + pad) {
+        continue;
+      }
+      if (segmentIntersectsRect(a, b, box, pad)) {
+        spend(budget, j + 1);
+        return true;
+      }
+    }
+    spend(budget, obstacles.length + 1);
+    return false;
+  };
+  const polyHitsObs = (arr: readonly Point[], pad: number): boolean => {
+    for (let i = 0; i < arr.length - 1; i++) {
+      if (segHitsObs(arr[i]!, arr[i + 1]!, pad)) return true;
+    }
+    return false;
+  };
+
+  const basePad = polyHitsObs(pts, 2) ? (polyHitsObs(pts, 1) ? 0.5 : 1.0) : 2.0;
+  const work = pts.map((p) => ({ x: p.x, y: p.y }));
+  let changed = false;
+  const passes = outerOnly ? 1 : 2;
+
+  for (let pass = 0; pass < passes; pass++) {
+    let i = 0;
+    while (i < work.length - 1) {
+      const a = work[i]!;
+      const b = work[i + 1]!;
+      if (Math.hypot(b.x - a.x, b.y - a.y) < 1e-4) {
+        i++;
+        continue;
+      }
+      const isH = Math.abs(b.y - a.y) < 0.05;
+      const isV = Math.abs(b.x - a.x) < 0.05;
+      if (!isH && !isV) {
+        i++;
+        continue;
+      }
+      const coord = isH ? (a.y + b.y) / 2 : (a.x + b.x) / 2;
+      let runEnd = i + 1;
+      while (runEnd < work.length - 1) {
+        const c = work[runEnd]!;
+        const d = work[runEnd + 1]!;
+        const nextSame = isH
+          ? Math.abs(d.y - c.y) < 0.05 && Math.abs((c.y + d.y) / 2 - coord) < 0.1
+          : Math.abs(d.x - c.x) < 0.05 && Math.abs((c.x + d.x) / 2 - coord) < 0.1;
+        if (!nextSame) break;
+        runEnd++;
+      }
+      const runStart = i;
+      i = runEnd;
+
+      const pStart = work[runStart]!;
+      const pEnd = work[runEnd]!;
+      const lo = isH ? Math.min(pStart.x, pEnd.x) : Math.min(pStart.y, pEnd.y);
+      const hi = isH ? Math.max(pStart.x, pEnd.x) : Math.max(pStart.y, pEnd.y);
+      const isFirst = runStart === 0;
+      const isLast = runEnd === work.length - 1;
+      if (!registry.segConflicts(isH, coord, lo, hi, fromKey, toKey, isFirst, isLast)) continue;
+
+      const isOuterNeg = isH ? coord <= obsBounds.minY - 8 : coord <= obsBounds.minX - 8;
+      const isOuterPos = isH ? coord >= obsBounds.maxY + 8 : coord >= obsBounds.maxX + 8;
+      if (outerOnly && (isFirst || isLast || (!isOuterNeg && !isOuterPos))) continue;
+
+      const srcDiamond = srcShape === 'diamond' && decisionStyle === 'diamond';
+      const dstDiamond = dstShape === 'diamond' && decisionStyle === 'diamond';
+      const srcOnFlat =
+        srcFlat &&
+        (isH
+          ? Math.abs(pStart.x - srcBox.x) <= 1.5 || Math.abs(pStart.x - (srcBox.x + srcBox.width)) <= 1.5
+          : Math.abs(pStart.y - srcBox.y) <= 1.5 || Math.abs(pStart.y - (srcBox.y + srcBox.height)) <= 1.5);
+      const dstOnFlat =
+        dstFlat &&
+        (isH
+          ? Math.abs(pEnd.x - dstBox.x) <= 1.5 || Math.abs(pEnd.x - (dstBox.x + dstBox.width)) <= 1.5
+          : Math.abs(pEnd.y - dstBox.y) <= 1.5 || Math.abs(pEnd.y - (dstBox.y + dstBox.height)) <= 1.5);
+      const srcPoly = isFirst && !srcOnFlat && !srcFlat && !srcDiamond && !isLast;
+      const dstPoly = isLast && !dstOnFlat && !dstFlat && !dstDiamond && !isFirst;
+      if (isFirst && !srcOnFlat && !srcPoly) continue;
+      if (isLast && !dstOnFlat && !dstPoly) continue;
+
+      const candOffsets: number[] = [];
+      if (!isFirst && !isLast && isOuterNeg) {
+        for (let k = 1; k <= 128; k++) candOffsets.push(-k * outerStep);
+      } else if (!isFirst && !isLast && isOuterPos) {
+        for (let k = 1; k <= 128; k++) candOffsets.push(k * outerStep);
+      } else if (isFirst || isLast) {
+        for (const off of FACE_NUDGE_OFFSETS) candOffsets.push(off);
+      } else {
+        for (const off of INTERIOR_NUDGE_OFFSETS) candOffsets.push(off);
+      }
+
+      let fallback: { nc: number; startPt?: Point | undefined; endPt?: Point | undefined } | null = null;
+      let chosen: { nc: number; startPt?: Point | undefined; endPt?: Point | undefined } | null = null;
+      for (const off of candOffsets) {
+        let nc = coord + off;
+        let ns: Point = isH ? { x: pStart.x, y: nc } : { x: nc, y: pStart.y };
+        let ne: Point = isH ? { x: pEnd.x, y: nc } : { x: nc, y: pEnd.y };
+        let customStart: Point | undefined;
+        let customEnd: Point | undefined;
+        if (srcPoly) {
+          const fMin = (isH ? srcBox.y : srcBox.x) + 4;
+          const fMax = (isH ? srcBox.y + srcBox.height : srcBox.x + srcBox.width) - 4;
+          if (nc < fMin || nc > fMax) continue;
+          const scx = srcBox.x + srcBox.width / 2;
+          const scy = srcBox.y + srcBox.height / 2;
+          const dirSign = isH ? (pEnd.x >= scx ? 1 : -1) : pEnd.y >= scy ? 1 : -1;
+          const aim: Point = isH ? { x: scx + dirSign * Math.max(srcBox.width / 2, 10), y: nc } : { x: nc, y: scy + dirSign * Math.max(srcBox.height / 2, 10) };
+          const bp = shapeBoundaryPoint(srcBox, srcShape, decisionStyle, aim);
+          nc = isH ? bp.y : bp.x;
+          if (Math.abs(nc - coord) < 1.5) continue;
+          customStart = bp;
+          ns = bp;
+          ne = isH ? { x: pEnd.x, y: nc } : { x: nc, y: pEnd.y };
+        } else if (isFirst) {
+          const fMin = (isH ? srcBox.y : srcBox.x) + 4;
+          const fMax = (isH ? srcBox.y + srcBox.height : srcBox.x + srcBox.width) - 4;
+          if (nc < fMin || nc > fMax) continue;
+        }
+        if (dstPoly) {
+          const fMin = (isH ? dstBox.y : dstBox.x) + 4;
+          const fMax = (isH ? dstBox.y + dstBox.height : dstBox.x + dstBox.width) - 4;
+          if (nc < fMin || nc > fMax) continue;
+          const dcx = dstBox.x + dstBox.width / 2;
+          const dcy = dstBox.y + dstBox.height / 2;
+          const dirSign = isH ? (pStart.x >= dcx ? 1 : -1) : pStart.y >= dcy ? 1 : -1;
+          const aim: Point = isH ? { x: dcx + dirSign * Math.max(dstBox.width / 2, 10), y: nc } : { x: nc, y: dcy + dirSign * Math.max(dstBox.height / 2, 10) };
+          const bp = shapeBoundaryPoint(dstBox, dstShape, decisionStyle, aim);
+          nc = isH ? bp.y : bp.x;
+          if (Math.abs(nc - coord) < 1.5) continue;
+          customEnd = bp;
+          ns = isH ? { x: pStart.x, y: nc } : { x: nc, y: pStart.y };
+          ne = bp;
+        } else if (isLast) {
+          const fMin = (isH ? dstBox.y : dstBox.x) + 4;
+          const fMax = (isH ? dstBox.y + dstBox.height : dstBox.x + dstBox.width) - 4;
+          if (nc < fMin || nc > fMax) continue;
+        }
+        const nLo = isH ? Math.min(ns.x, ne.x) : Math.min(ns.y, ne.y);
+        const nHi = isH ? Math.max(ns.x, ne.x) : Math.max(ns.y, ne.y);
+        if (registry.segConflicts(isH, nc, nLo, nHi, fromKey, toKey, isFirst, isLast)) continue;
+        if (segHitsObs(ns, ne, basePad)) continue;
+        if (!isFirst && segHitsObs(work[runStart - 1]!, ns, basePad)) continue;
+        if (!isLast && segHitsObs(ne, work[runEnd + 1]!, basePad)) continue;
+
+        if (!fallback) fallback = { nc, startPt: customStart, endPt: customEnd };
+        if (!outerOnly && !isFirst && !isLast && hitsOpenSgFrame(isH, nc, nLo, nHi, openSgFrames, 3)) continue;
+        let adjBad = false;
+        if (!isFirst) {
+          const prev = work[runStart - 1]!;
+          const alo = isH ? Math.min(prev.y, nc) : Math.min(prev.x, nc);
+          const ahi = isH ? Math.max(prev.y, nc) : Math.max(prev.x, nc);
+          const ac = isH ? pStart.x : pStart.y;
+          const aOldLo = isH ? Math.min(prev.y, coord) : Math.min(prev.x, coord);
+          const aOldHi = isH ? Math.max(prev.y, coord) : Math.max(prev.x, coord);
+          if (ahi - alo > aOldHi - aOldLo && registry.segConflicts(!isH, ac, alo, ahi, fromKey, toKey, runStart - 1 === 0, false)) {
+            adjBad = true;
+          }
+        }
+        if (!adjBad && !isLast) {
+          const next = work[runEnd + 1]!;
+          const alo = isH ? Math.min(nc, next.y) : Math.min(nc, next.x);
+          const ahi = isH ? Math.max(nc, next.y) : Math.max(nc, next.x);
+          const ac = isH ? pEnd.x : pEnd.y;
+          const aOldLo = isH ? Math.min(coord, next.y) : Math.min(coord, next.x);
+          const aOldHi = isH ? Math.max(coord, next.y) : Math.max(coord, next.x);
+          if (ahi - alo > aOldHi - aOldLo && registry.segConflicts(!isH, ac, alo, ahi, fromKey, toKey, false, runEnd + 1 === work.length - 1)) {
+            adjBad = true;
+          }
+        }
+        if (!adjBad) {
+          chosen = { nc, startPt: customStart, endPt: customEnd };
+          break;
+        }
+      }
+      const picked = chosen ?? fallback;
+      if (picked !== null) {
+        for (let k = runStart; k <= runEnd; k++) {
+          if (isH) work[k]!.y = picked.nc;
+          else work[k]!.x = picked.nc;
+        }
+        if (picked.startPt) work[runStart] = { x: picked.startPt.x, y: picked.startPt.y };
+        if (picked.endPt) work[runEnd] = { x: picked.endPt.x, y: picked.endPt.y };
+        changed = true;
+      }
+    }
+    if (!changed || !registry.polylineConflicts(work, fromKey, toKey)) break;
+  }
+
+  if (!changed) return pts;
+  const simp = simplifyPolyline(work, budget);
+  if (!polyHitsObs(simp, basePad)) return simp;
+  return !polyHitsObs(work, basePad) ? work : pts;
+}
+
 export function layoutFlowchart(
   parsed: ParsedFlowchart,
   options?: FlowchartRenderOptions,
@@ -2266,6 +2729,573 @@ export function layoutFlowchart(
     return parsed.direction;
   }
 
+  const usesPolygonBoundary = (s: FlowNode['shape'] | 'subgraph'): boolean =>
+    s === 'circle' ||
+    s === 'double-circle' ||
+    s === 'ellipse' ||
+    s === 'hexagon' ||
+    s === 'tri' ||
+    s === 'flip-tri' ||
+    s === 'parallelogram' ||
+    s === 'parallelogram-alt' ||
+    s === 'trapezoid' ||
+    s === 'trapezoid-alt' ||
+    s === 'asymmetric';
+  const hasFlatFaces = (s: FlowNode['shape'] | 'subgraph'): boolean =>
+    !usesPolygonBoundary(s) && !(s === 'diamond' && decisionStyle === 'diamond');
+
+  const buildOpenSgFrames = (): OpenSgFrame[] => {
+    const frames: OpenSgFrame[] = [];
+    for (const ls of layoutSubgraphs) {
+      if (ls.collapsed) continue;
+      let headerBottom = ls.y;
+      let titleRight = ls.x + 8;
+      if (ls.titleLines.length > 0) {
+        const tw = Math.max(...ls.titleLines.map((l) => measureTextWidth(l, 11, true, budget))) + 24;
+        headerBottom = ls.y + 4 + ls.titleLines.length * 15 + 10;
+        titleRight = ls.x + 8 + tw;
+      }
+      frames.push({ id: ls.subgraph.id, x: ls.x, y: ls.y, width: ls.width, height: ls.height, headerBottom, titleRight });
+    }
+    return frames;
+  };
+
+  interface RigidEntry {
+    id: string;
+    isSg: boolean;
+    getBox(): RectBox;
+  }
+  const rigidEntries: RigidEntry[] = [
+    ...layoutNodes.map((ln) => ({
+      id: ln.node.id,
+      isSg: false,
+      getBox: (): RectBox => ({ x: ln.x, y: ln.y, width: ln.width, height: ln.height }),
+    })),
+    ...layoutSubgraphs
+      .filter((ls) => ls.collapsed)
+      .map((ls) => ({
+        id: ls.subgraph.id,
+        isSg: true,
+        getBox: (): RectBox => ({ x: ls.x, y: ls.y, width: ls.width, height: ls.height }),
+      })),
+  ];
+
+  // Partition active edges so forward edges are routed first (keeping their coordinates intact),
+  // then back edges in nesting order, then self-loops. Final routedEdges preserves activeEdges order.
+  const forwardQueue: FlowEdge[] = [];
+  const backQueue: FlowEdge[] = [];
+  const selfLoopQueue: FlowEdge[] = [];
+  let visibleBackCount = 0;
+  for (const e of activeEdges) {
+    const isSelf = e.from === e.to && e.fromIsSubgraph === e.toIsSubgraph;
+    if (isSelf) {
+      selfLoopQueue.push(e);
+    } else if (rootLayout.backEdgeIds.has(e.index)) {
+      backQueue.push(e);
+      if (e.lineStyle !== 'invisible' && getEndpoint(e.from, e.fromIsSubgraph) && getEndpoint(e.to, e.toIsSubgraph)) {
+        visibleBackCount++;
+      }
+    } else {
+      forwardQueue.push(e);
+    }
+  }
+
+  interface BackEdgePlan {
+    channel: number;
+    useGutter: boolean;
+    sLocalIdx: number;
+    dLocalIdx: number;
+    sAnchor: number;
+    dAnchor: number;
+    sGapLo: number;
+    sGapHi: number;
+    dGapLo: number;
+    dGapHi: number;
+  }
+  const backPlanMap = new Map<number, BackEdgePlan>();
+
+  const sgRigidMap = new Map<string, RigidEntry[]>();
+  const rankNodeGroups = new Map<string, LayoutNode[]>();
+  if (visibleBackCount >= 2) {
+    for (const ln of layoutNodes) {
+      const rk = `${ln.node.subgraphId ?? ''}::${ln.rank}`;
+      let list = rankNodeGroups.get(rk);
+      if (!list) {
+        list = [];
+        rankNodeGroups.set(rk, list);
+      }
+      list.push(ln);
+    }
+    for (const r of rigidEntries) {
+      const chain = ownerChain(r.id, r.isSg);
+      for (let k = 1; k < chain.length; k++) {
+        const sid = chain[k]!;
+        let list = sgRigidMap.get(sid);
+        if (!list) {
+          list = [];
+          sgRigidMap.set(sid, list);
+        }
+        list.push(r);
+      }
+    }
+  }
+
+  const computeGutterAnchor = (
+    epId: string,
+    epIsSg: boolean,
+    epBox: RectBox,
+    otherId: string,
+    otherIsSg: boolean,
+    isHoriz: boolean,
+    outDir: number
+  ): number => {
+    let face = isHoriz ? (outDir > 0 ? epBox.x + epBox.width : epBox.x) : outDir > 0 ? epBox.y + epBox.height : epBox.y;
+    if (!epIsSg) {
+      const ln = layoutNodeMap.get(epId);
+      if (ln) {
+        const siblings = rankNodeGroups.get(`${ln.node.subgraphId ?? ''}::${ln.rank}`);
+        if (siblings) {
+          for (const sib of siblings) {
+            const sf = isHoriz ? (outDir > 0 ? sib.x + sib.width : sib.x) : outDir > 0 ? sib.y + sib.height : sib.y;
+            face = outDir > 0 ? Math.max(face, sf) : Math.min(face, sf);
+          }
+        }
+      }
+    }
+    const epCross = isHoriz ? epBox.y + epBox.height / 2 : epBox.x + epBox.width / 2;
+    const epFace = isHoriz ? (outDir > 0 ? epBox.x + epBox.width : epBox.x) : outDir > 0 ? epBox.y + epBox.height : epBox.y;
+    const otherAnc = new Set<string>(ownerChain(otherId, otherIsSg));
+    const anc = ownerChain(epId, epIsSg).slice(1);
+    for (const sid of anc) {
+      if (otherAnc.has(sid)) break;
+      const ls = layoutSgMap.get(sid);
+      if (!ls || ls.collapsed) break;
+      const sgFace = isHoriz ? (outDir > 0 ? ls.x + ls.width : ls.x) : outDir > 0 ? ls.y + ls.height : ls.y;
+      if (outDir > 0 ? sgFace < face - 0.5 : sgFace > face + 0.5) break;
+      const members = sgRigidMap.get(sid) ?? [];
+      let blocked = false;
+      spend(budget, members.length + 1);
+      for (const m of members) {
+        if (m.id === epId && m.isSg === epIsSg) continue;
+        const mb = m.getBox();
+        const mMinP = isHoriz ? mb.x : mb.y;
+        const mMaxP = isHoriz ? mb.x + mb.width : mb.y + mb.height;
+        if (outDir > 0 ? mMinP >= face - 1 && mMinP < sgFace : mMaxP <= face + 1 && mMaxP > sgFace) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) break;
+      const pA: Point = isHoriz ? { x: epFace, y: epCross } : { x: epCross, y: epFace };
+      const pB: Point = isHoriz ? { x: sgFace, y: epCross } : { x: epCross, y: sgFace };
+      spend(budget, rigidEntries.length + 1);
+      for (const r of rigidEntries) {
+        if ((r.id === epId && r.isSg === epIsSg) || (r.id === otherId && r.isSg === otherIsSg)) continue;
+        if (segmentIntersectsRect(pA, pB, r.getBox(), 1)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) break;
+      face = sgFace;
+    }
+    return face;
+  };
+
+  const findGapBounds = (
+    isHoriz: boolean,
+    anchor: number,
+    outDir: number,
+    crossLo: number,
+    crossHi: number,
+    frames: readonly OpenSgFrame[]
+  ): { lo: number; hi: number } => {
+    spend(budget, rigidEntries.length + frames.length + 1);
+    if (outDir > 0) {
+      let hi = Infinity;
+      for (const r of rigidEntries) {
+        const b = r.getBox();
+        const rMinC = isHoriz ? b.y : b.x;
+        const rMaxC = isHoriz ? b.y + b.height : b.x + b.width;
+        if (rMaxC < crossLo - 1 || rMinC > crossHi + 1) continue;
+        const rMinP = isHoriz ? b.x : b.y;
+        const rMaxP = isHoriz ? b.x + b.width : b.y + b.height;
+        if (rMinP >= anchor - 1 && rMaxP > anchor + 1 && rMinP < hi) hi = rMinP;
+      }
+      for (const f of frames) {
+        const fMinC = isHoriz ? f.y : f.x;
+        const fMaxC = isHoriz ? f.y + f.height : f.x + f.width;
+        if (fMaxC < crossLo - 1 || fMinC > crossHi + 1) continue;
+        const fMinP = isHoriz ? f.x : f.y;
+        const fMaxP = isHoriz ? f.x + f.width : f.y + f.height;
+        if (fMinP > anchor + 1 && fMinP < hi) hi = fMinP;
+        if (fMaxP > anchor + 1 && fMaxP < hi) hi = fMaxP;
+      }
+      return { lo: anchor, hi };
+    }
+    let lo = -Infinity;
+    for (const r of rigidEntries) {
+      const b = r.getBox();
+      const rMinC = isHoriz ? b.y : b.x;
+      const rMaxC = isHoriz ? b.y + b.height : b.x + b.width;
+      if (rMaxC < crossLo - 1 || rMinC > crossHi + 1) continue;
+      const rMinP = isHoriz ? b.x : b.y;
+      const rMaxP = isHoriz ? b.x + b.width : b.y + b.height;
+      if (rMaxP <= anchor + 1 && rMinP < anchor - 1 && rMaxP > lo) lo = rMaxP;
+    }
+    for (const f of frames) {
+      const fMinC = isHoriz ? f.y : f.x;
+      const fMaxC = isHoriz ? f.y + f.height : f.x + f.width;
+      if (fMaxC < crossLo - 1 || fMinC > crossHi + 1) continue;
+      if (!isHoriz && f.titleRight > f.x + 8 && f.headerBottom < anchor - 1 && f.headerBottom > lo) {
+        lo = f.headerBottom;
+      }
+      const fMinP = isHoriz ? f.x : f.y;
+      const fMaxP = isHoriz ? f.x + f.width : f.y + f.height;
+      if (fMinP < anchor - 1 && fMinP > lo) lo = fMinP;
+      if (fMaxP < anchor - 1 && fMaxP > lo) lo = fMaxP;
+    }
+    return { lo, hi: anchor };
+  };
+
+  if (visibleBackCount >= 2) {
+    interface BackSortMeta {
+      edge: FlowEdge;
+      isHoriz: boolean;
+      span: number;
+      srcCross: number;
+      dstCross: number;
+    }
+    const metaList: BackSortMeta[] = [];
+    for (const e of backQueue) {
+      if (e.lineStyle === 'invisible') continue;
+      const src = getEndpoint(e.from, e.fromIsSubgraph);
+      const dst = getEndpoint(e.to, e.toIsSubgraph);
+      if (!src || !dst) continue;
+      const dir = effectiveDir(e);
+      const isHoriz = dir === 'LR' || dir === 'RL';
+      const scx = src.box.x + src.box.width / 2;
+      const scy = src.box.y + src.box.height / 2;
+      const dcx = dst.box.x + dst.box.width / 2;
+      const dcy = dst.box.y + dst.box.height / 2;
+      metaList.push({
+        edge: e,
+        isHoriz,
+        span: isHoriz ? Math.abs(scx - dcx) : Math.abs(scy - dcy),
+        srcCross: isHoriz ? scy : scx,
+        dstCross: isHoriz ? dcy : dcx,
+      });
+    }
+    spend(budget, metaList.length * 8 + 1);
+    metaList.sort((a, b) => {
+      if (a.isHoriz !== b.isHoriz) return a.isHoriz ? 1 : -1;
+      const ds = Math.round(a.span / 4) - Math.round(b.span / 4);
+      if (ds !== 0) return ds;
+      const dc = b.srcCross + b.dstCross - (a.srcCross + a.dstCross);
+      if (Math.abs(dc) > 1) return dc;
+      const dsc = b.srcCross - a.srcCross;
+      if (Math.abs(dsc) > 1) return dsc;
+      return a.edge.index - b.edge.index;
+    });
+    const orderRank = new Map<number, number>();
+    let hCh = 0;
+    let vCh = 0;
+    for (let i = 0; i < metaList.length; i++) {
+      const m = metaList[i]!;
+      orderRank.set(m.edge.index, i);
+      const ch = m.isHoriz ? hCh++ : vCh++;
+      backPlanMap.set(m.edge.index, {
+        channel: ch,
+        useGutter: false,
+        sLocalIdx: 0,
+        dLocalIdx: 0,
+        sAnchor: 0,
+        dAnchor: 0,
+        sGapLo: -Infinity,
+        sGapHi: Infinity,
+        dGapLo: -Infinity,
+        dGapHi: Infinity,
+      });
+    }
+    backQueue.sort((a, b) => (orderRank.get(a.index) ?? Number.MAX_SAFE_INTEGER) - (orderRank.get(b.index) ?? Number.MAX_SAFE_INTEGER));
+
+    const preFrames = buildOpenSgFrames();
+    interface GutterReq {
+      edgeIndex: number;
+      isSource: boolean;
+      isHoriz: boolean;
+      outDir: number;
+      anchor: number;
+      channel: number;
+      crossLo: number;
+      crossHi: number;
+      lo: number;
+      hi: number;
+    }
+    const reqs: GutterReq[] = [];
+    const directHits = (pts: readonly Point[], e: FlowEdge): boolean => {
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i]!;
+        const b = pts[i + 1]!;
+        for (let j = 0; j < rigidEntries.length; j++) {
+          const r = rigidEntries[j]!;
+          if ((r.id === e.from && r.isSg === e.fromIsSubgraph) || (r.id === e.to && r.isSg === e.toIsSubgraph)) continue;
+          if (segmentIntersectsRect(a, b, r.getBox(), 2)) {
+            spend(budget, j + 1);
+            return true;
+          }
+        }
+        spend(budget, rigidEntries.length + 1);
+      }
+      return false;
+    };
+
+    for (const m of metaList) {
+      const e = m.edge;
+      const src = getEndpoint(e.from, e.fromIsSubgraph)!;
+      const dst = getEndpoint(e.to, e.toIsSubgraph)!;
+      const dir = effectiveDir(e);
+      const isHoriz = m.isHoriz;
+      const sign = dir === 'BT' || dir === 'RL' ? -1 : 1;
+      const sb = src.box;
+      const db = dst.box;
+      const scx = sb.x + sb.width / 2;
+      const scy = sb.y + sb.height / 2;
+      const dcx = db.x + db.width / 2;
+      const dcy = db.y + db.height / 2;
+      const plan = backPlanMap.get(e.index)!;
+
+      let canDirect = false;
+      let maxCross = 0;
+      if (isHoriz) {
+        const spanMinX = Math.min(sb.x, db.x) - 10;
+        const spanMaxX = Math.max(sb.x + sb.width, db.x + db.width) + 10;
+        let minY = Math.min(sb.y, db.y);
+        let maxY = Math.max(sb.y + sb.height, db.y + db.height);
+        spend(budget, rigidEntries.length + 1);
+        for (const r of rigidEntries) {
+          const b = r.getBox();
+          if (b.x + b.width >= spanMinX && b.x <= spanMaxX) {
+            minY = Math.min(minY, b.y);
+            maxY = Math.max(maxY, b.y + b.height);
+          }
+        }
+        maxCross = maxY;
+        const botY = maxY + BACK_LANE_BASE_H;
+        const topY = minY - BACK_LANE_BASE_H;
+        const mk = (ly: number): Point[] => {
+          const s = shapeBoundaryPoint(sb, src.shape, decisionStyle, { x: scx, y: ly });
+          const d = shapeBoundaryPoint(db, dst.shape, decisionStyle, { x: dcx, y: ly });
+          return [s, { x: s.x, y: ly }, { x: d.x, y: ly }, d];
+        };
+        canDirect = !directHits(mk(botY), e) || !directHits(mk(topY), e);
+      } else {
+        const spanMinY = Math.min(sb.y, db.y) - 10;
+        const spanMaxY = Math.max(sb.y + sb.height, db.y + db.height) + 10;
+        let minX = Math.min(sb.x, db.x);
+        let maxX = Math.max(sb.x + sb.width, db.x + db.width);
+        spend(budget, rigidEntries.length + 1);
+        for (const r of rigidEntries) {
+          const b = r.getBox();
+          if (b.y + b.height >= spanMinY && b.y <= spanMaxY) {
+            minX = Math.min(minX, b.x);
+            maxX = Math.max(maxX, b.x + b.width);
+          }
+        }
+        maxCross = maxX;
+        const rightX = maxX + BACK_LANE_BASE_V;
+        const leftX = minX - BACK_LANE_BASE_V;
+        const mk = (lx: number): Point[] => {
+          const s = shapeBoundaryPoint(sb, src.shape, decisionStyle, { x: lx, y: scy });
+          const d = shapeBoundaryPoint(db, dst.shape, decisionStyle, { x: lx, y: dcy });
+          return [s, { x: lx, y: s.y }, { x: lx, y: d.y }, d];
+        };
+        canDirect = !directHits(mk(rightX), e) || !directHits(mk(leftX), e);
+      }
+      if (canDirect) continue;
+
+      plan.useGutter = true;
+      const sAnchor = computeGutterAnchor(e.from, e.fromIsSubgraph, sb, e.to, e.toIsSubgraph, isHoriz, sign);
+      const dAnchor = computeGutterAnchor(e.to, e.toIsSubgraph, db, e.from, e.fromIsSubgraph, isHoriz, -sign);
+      const sCrossLo = Math.min(m.srcCross, maxCross);
+      const sCrossHi = Math.max(m.srcCross, maxCross);
+      const dCrossLo = Math.min(m.dstCross, maxCross);
+      const dCrossHi = Math.max(m.dstCross, maxCross);
+      const sgB = findGapBounds(isHoriz, sAnchor, sign, sCrossLo, sCrossHi, preFrames);
+      const dgB = findGapBounds(isHoriz, dAnchor, -sign, dCrossLo, dCrossHi, preFrames);
+      reqs.push({
+        edgeIndex: e.index, isSource: true, isHoriz, outDir: sign, anchor: sAnchor,
+        channel: plan.channel, crossLo: sCrossLo, crossHi: sCrossHi, lo: sgB.lo, hi: sgB.hi,
+      });
+      reqs.push({
+        edgeIndex: e.index, isSource: false, isHoriz, outDir: -sign, anchor: dAnchor,
+        channel: plan.channel, crossLo: dCrossLo, crossHi: dCrossHi, lo: dgB.lo, hi: dgB.hi,
+      });
+    }
+
+    if (reqs.length > 0) {
+      const bands = new Map<string, GutterReq[]>();
+      for (const req of reqs) {
+        const key = `${req.isHoriz ? 'H' : 'V'}:${req.outDir}:${Math.round(req.anchor / 2)}`;
+        let list = bands.get(key);
+        if (!list) {
+          list = [];
+          bands.set(key, list);
+        }
+        list.push(req);
+      }
+
+      interface CutGap {
+        lo: number;
+        hi: number;
+        kPos: number;
+        kNeg: number;
+      }
+      const xGaps: CutGap[] = [];
+      const yGaps: CutGap[] = [];
+      const addGap = (arr: CutGap[], lo: number, hi: number, outDir: number, count: number): void => {
+        if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi - lo <= 0.25) return;
+        for (const g of arr) {
+          if (Math.max(g.lo, lo) < Math.min(g.hi, hi) - 0.1) {
+            g.lo = Math.max(g.lo, lo);
+            g.hi = Math.min(g.hi, hi);
+            if (outDir > 0) g.kPos += count;
+            else g.kNeg += count;
+            return;
+          }
+        }
+        arr.push({ lo, hi, kPos: outDir > 0 ? count : 0, kNeg: outDir < 0 ? count : 0 });
+      };
+
+      for (const list of bands.values()) {
+        list.sort((a, b) => a.channel - b.channel || a.edgeIndex - b.edgeIndex);
+        let bandLo = -Infinity;
+        let bandHi = Infinity;
+        for (let i = 0; i < list.length; i++) {
+          const req = list[i]!;
+          const plan = backPlanMap.get(req.edgeIndex)!;
+          if (req.isSource) plan.sLocalIdx = i;
+          else plan.dLocalIdx = i;
+          if (req.lo > bandLo) bandLo = req.lo;
+          if (req.hi < bandHi) bandHi = req.hi;
+        }
+        const first = list[0]!;
+        addGap(first.isHoriz ? xGaps : yGaps, bandLo, bandHi, first.outDir, list.length);
+      }
+
+      const fwdSpans: Array<{ minX: number; maxX: number; minY: number; maxY: number }> = [];
+      for (const fe of forwardQueue) {
+        if (fe.lineStyle === 'invisible') continue;
+        const fs = getEndpoint(fe.from, fe.fromIsSubgraph);
+        const fd = getEndpoint(fe.to, fe.toIsSubgraph);
+        if (!fs || !fd) continue;
+        const sx = fs.box.x + fs.box.width / 2;
+        const sy = fs.box.y + fs.box.height / 2;
+        const dx = fd.box.x + fd.box.width / 2;
+        const dy = fd.box.y + fd.box.height / 2;
+        fwdSpans.push({ minX: Math.min(sx, dx), maxX: Math.max(sx, dx), minY: Math.min(sy, dy), maxY: Math.max(sy, dy) });
+      }
+
+      const finalizeCuts = (gaps: CutGap[], isHoriz: boolean): Array<{ cut: number; delta: number }> => {
+        const step = isHoriz ? BACK_LANE_STEP_H : BACK_LANE_STEP_V;
+        const cuts: Array<{ cut: number; delta: number }> = [];
+        for (const g of gaps) {
+          const totalK = g.kPos + g.kNeg;
+          if (totalK <= 0) continue;
+          const curGap = g.hi - g.lo;
+          const cut = (g.lo + g.hi) / 2;
+          let needed: number;
+          if (totalK === 1) {
+            needed = BACK_GUTTER_BASE * 2;
+          } else {
+            const bare = BACK_GUTTER_BASE * 2 + (totalK - 1) * step;
+            let hasFwd = false;
+            spend(budget, fwdSpans.length + 1);
+            for (const fs of fwdSpans) {
+              if (isHoriz ? fs.minX < cut && fs.maxX > cut : fs.minY < cut && fs.maxY > cut) {
+                hasFwd = true;
+                break;
+              }
+            }
+            needed = hasFwd && curGap >= BACK_GUTTER_BASE * 2 ? Math.max(bare, curGap + totalK * step) : bare;
+          }
+          const delta = needed - curGap;
+          if (delta > 0.5) cuts.push({ cut, delta });
+        }
+        cuts.sort((a, b) => a.cut - b.cut);
+        return cuts;
+      };
+
+      const xCuts = finalizeCuts(xGaps, true);
+      const yCuts = finalizeCuts(yGaps, false);
+      if (xCuts.length > 0 || yCuts.length > 0) {
+        spend(budget, layoutNodes.length + layoutSubgraphs.length + 1);
+        for (const ln of layoutNodes) {
+          const nx = xCuts.length > 0 ? applyAxisShift(xCuts, ln.x) : ln.x;
+          const ny = yCuts.length > 0 ? applyAxisShift(yCuts, ln.y) : ln.y;
+          const dx = nx - ln.x;
+          const dy = ny - ln.y;
+          ln.x = nx;
+          ln.y = ny;
+          if (ln.textBox) {
+            ln.textBox.x += dx;
+            ln.textBox.y += dy;
+          }
+        }
+        for (const ls of layoutSubgraphs) {
+          if (ls.collapsed) {
+            if (xCuts.length > 0) ls.x = applyAxisShift(xCuts, ls.x);
+            if (yCuts.length > 0) ls.y = applyAxisShift(yCuts, ls.y);
+          } else {
+            if (xCuts.length > 0) {
+              const nx0 = applyAxisShift(xCuts, ls.x);
+              const nx1 = applyAxisShift(xCuts, ls.x + ls.width);
+              ls.x = nx0;
+              ls.width = nx1 - nx0;
+            }
+            if (yCuts.length > 0) {
+              const ny0 = applyAxisShift(yCuts, ls.y);
+              const ny1 = applyAxisShift(yCuts, ls.y + ls.height);
+              ls.y = ny0;
+              ls.height = ny1 - ny0;
+            }
+          }
+        }
+        for (const pts of rootLayout.waypoints.values()) {
+          spend(budget, pts.length);
+          for (const pt of pts) {
+            if (xCuts.length > 0) pt.x = applyAxisShift(xCuts, pt.x);
+            if (yCuts.length > 0) pt.y = applyAxisShift(yCuts, pt.y);
+          }
+        }
+      }
+
+      const postFrames = buildOpenSgFrames();
+      for (const req of reqs) {
+        const plan = backPlanMap.get(req.edgeIndex)!;
+        const e = backQueue.find((be) => be.index === req.edgeIndex);
+        if (!e) continue;
+        const src = getEndpoint(e.from, e.fromIsSubgraph)!;
+        const dst = getEndpoint(e.to, e.toIsSubgraph)!;
+        const anchor = req.isSource
+          ? computeGutterAnchor(e.from, e.fromIsSubgraph, src.box, e.to, e.toIsSubgraph, req.isHoriz, req.outDir)
+          : computeGutterAnchor(e.to, e.toIsSubgraph, dst.box, e.from, e.fromIsSubgraph, req.isHoriz, req.outDir);
+        const cLo = req.isHoriz ? (yCuts.length > 0 ? applyAxisShift(yCuts, req.crossLo) : req.crossLo) : (xCuts.length > 0 ? applyAxisShift(xCuts, req.crossLo) : req.crossLo);
+        const cHi = req.isHoriz ? (yCuts.length > 0 ? applyAxisShift(yCuts, req.crossHi) : req.crossHi) : (xCuts.length > 0 ? applyAxisShift(xCuts, req.crossHi) : req.crossHi);
+        const gb = findGapBounds(req.isHoriz, anchor, req.outDir, cLo, cHi, postFrames);
+        if (req.isSource) {
+          plan.sAnchor = anchor;
+          plan.sGapLo = gb.lo;
+          plan.sGapHi = gb.hi;
+        } else {
+          plan.dAnchor = anchor;
+          plan.dGapLo = gb.lo;
+          plan.dGapHi = gb.hi;
+        }
+      }
+    }
+  }
+
   const outPortSlots = new Map<string, FlowEdge[]>();
   const inPortSlots = new Map<string, FlowEdge[]>();
   for (const e of activeEdges) {
@@ -2313,8 +3343,18 @@ export function layoutFlowchart(
       })),
   ];
 
-  const routedEdges: LayoutEdge[] = [];
+  const routedByEdge = new Map<number, LayoutEdge>();
   const reroutedEdgeIndices = new Set<number>();
+  const openSgFrames = buildOpenSgFrames();
+  const segRegistry = createSegmentRegistry(budget);
+  const gutterAvoidRects: Array<{ edgeIndex: number; box: RectBox }> = [];
+  const obsBounds = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
+  for (const nb of allObstacleBoxes) {
+    if (nb.box.x < obsBounds.minX) obsBounds.minX = nb.box.x;
+    if (nb.box.x + nb.box.width > obsBounds.maxX) obsBounds.maxX = nb.box.x + nb.box.width;
+    if (nb.box.y < obsBounds.minY) obsBounds.minY = nb.box.y;
+    if (nb.box.y + nb.box.height > obsBounds.maxY) obsBounds.maxY = nb.box.y + nb.box.height;
+  }
   const endpointOpenSgIds = new Set<string>();
   for (const e of activeEdges) {
     if (e.fromIsSubgraph) endpointOpenSgIds.add(e.from);
@@ -2328,21 +3368,10 @@ export function layoutFlowchart(
   }
   const routerObstacles: RoutingObstacle[] = allObstacleBoxes;
   const orthoRouter = createOrthogonalRouter(routerObstacles, openSgSeedBoxes, budget);
-  const usesPolygonBoundary = (s: FlowNode['shape'] | 'subgraph'): boolean =>
-    s === 'circle' ||
-    s === 'double-circle' ||
-    s === 'ellipse' ||
-    s === 'hexagon' ||
-    s === 'tri' ||
-    s === 'flip-tri' ||
-    s === 'parallelogram' ||
-    s === 'parallelogram-alt' ||
-    s === 'trapezoid' ||
-    s === 'trapezoid-alt' ||
-    s === 'asymmetric';
   spend(budget, activeEdges.length + allObstacleBoxes.length);
 
-  for (const e of activeEdges) {
+  const routingOrder: FlowEdge[] = [...forwardQueue, ...backQueue, ...selfLoopQueue];
+  for (const e of routingOrder) {
     const src = getEndpoint(e.from, e.fromIsSubgraph);
     const dst = getEndpoint(e.to, e.toIsSubgraph);
     if (!src || !dst) continue;
@@ -2354,6 +3383,8 @@ export function layoutFlowchart(
     const isSelfLoop = e.from === e.to && e.fromIsSubgraph === e.toIsSubgraph;
     const isBack = !isSelfLoop && rootLayout.backEdgeIds.has(e.index);
     const pOff = parallelOffsetMap.get(e.index) ?? 0;
+    const edgeFKey = `${e.fromIsSubgraph ? 'sg:' : 'n:'}${e.from}`;
+    const edgeTKey = `${e.toIsSubgraph ? 'sg:' : 'n:'}${e.to}`;
 
     let points: Point[] = [];
 
@@ -2385,65 +3416,83 @@ export function layoutFlowchart(
     };
 
     if (isSelfLoop) {
-      const k = selfLoopCount.get(e.from) ?? 0;
-      selfLoopCount.set(e.from, k + 1);
+      const k = selfLoopCount.get(edgeFKey) ?? 0;
+      selfLoopCount.set(edgeFKey, k + 1);
       const b = src.box;
-      const reach = 34 + k * 24;
-      if (isHoriz) {
-        const x1 = b.x + b.width * 0.68;
-        const x2 = b.x + b.width * 0.32;
-        const bottomLoop: Point[] = [
-          { x: x1, y: b.y + b.height },
-          { x: x1, y: b.y + b.height + reach },
-          { x: x2, y: b.y + b.height + reach },
-          { x: x2, y: b.y + b.height },
-        ];
-        const topLoop: Point[] = [
-          { x: x1, y: b.y },
-          { x: x1, y: b.y - reach },
-          { x: x2, y: b.y - reach },
-          { x: x2, y: b.y },
-        ];
-        if (!polylineHitsObstacle(bottomLoop)) points = bottomLoop;
-        else if (!polylineHitsObstacle(topLoop)) points = topLoop;
-        else {
-          const tight = Math.min(20, reach);
-          points = [
-            { x: x1, y: b.y + b.height },
-            { x: x1, y: b.y + b.height + tight },
-            { x: x2, y: b.y + b.height + tight },
-            { x: x2, y: b.y + b.height },
+      const baseReach = 34 + k * 24;
+      const makeLoops = (reach: number): [Point[], Point[]] => {
+        if (isHoriz) {
+          const x1 = b.x + b.width * 0.68;
+          const x2 = b.x + b.width * 0.32;
+          return [
+            [
+              { x: x1, y: b.y + b.height },
+              { x: x1, y: b.y + b.height + reach },
+              { x: x2, y: b.y + b.height + reach },
+              { x: x2, y: b.y + b.height },
+            ],
+            [
+              { x: x1, y: b.y },
+              { x: x1, y: b.y - reach },
+              { x: x2, y: b.y - reach },
+              { x: x2, y: b.y },
+            ],
           ];
         }
-      } else {
         const y1 = b.y + b.height * 0.32;
         const y2 = b.y + b.height * 0.68;
-        const rightLoop: Point[] = [
-          { x: b.x + b.width, y: y1 },
-          { x: b.x + b.width + reach, y: y1 },
-          { x: b.x + b.width + reach, y: y2 },
-          { x: b.x + b.width, y: y2 },
-        ];
-        const leftLoop: Point[] = [
-          { x: b.x, y: y1 },
-          { x: b.x - reach, y: y1 },
-          { x: b.x - reach, y: y2 },
-          { x: b.x, y: y2 },
-        ];
-        if (!polylineHitsObstacle(rightLoop)) points = rightLoop;
-        else if (!polylineHitsObstacle(leftLoop)) points = leftLoop;
-        else {
-          const tight = Math.min(22, reach);
-          points = [
+        return [
+          [
             { x: b.x + b.width, y: y1 },
-            { x: b.x + b.width + tight, y: y1 },
-            { x: b.x + b.width + tight, y: y2 },
+            { x: b.x + b.width + reach, y: y1 },
+            { x: b.x + b.width + reach, y: y2 },
             { x: b.x + b.width, y: y2 },
-          ];
+          ],
+          [
+            { x: b.x, y: y1 },
+            { x: b.x - reach, y: y1 },
+            { x: b.x - reach, y: y2 },
+            { x: b.x, y: y2 },
+          ],
+        ];
+      };
+      const [firstLoop, secondLoop] = makeLoops(baseReach);
+      const isVis = e.lineStyle !== 'invisible';
+      const selfOk = (cand: Point[]): boolean =>
+        !polylineHitsObstacle(cand) && (!isVis || !segRegistry.polylineConflicts(cand, edgeFKey, edgeTKey));
+      if (selfOk(firstLoop)) {
+        points = firstLoop;
+      } else if (selfOk(secondLoop)) {
+        points = secondLoop;
+      } else {
+        let picked: Point[] | null = null;
+        if (isVis) {
+          for (let stepIdx = 1; stepIdx <= 16; stepIdx++) {
+            const [l1, l2] = makeLoops(baseReach + stepIdx * 24);
+            if (selfOk(l1)) {
+              picked = l1;
+              break;
+            }
+            if (selfOk(l2)) {
+              picked = l2;
+              break;
+            }
+          }
+        }
+        if (picked) {
+          points = picked;
+        } else if (!polylineHitsObstacle(firstLoop)) {
+          points = firstLoop;
+        } else if (!polylineHitsObstacle(secondLoop)) {
+          points = secondLoop;
+        } else {
+          const tight = Math.min(isHoriz ? 20 : 22, baseReach);
+          points = makeLoops(tight)[0];
         }
       }
     } else if (isBack) {
-      const channel = backChannelIdx++;
+      const plan = backPlanMap.get(e.index);
+      const channel = plan ? plan.channel : backChannelIdx++;
       const sb = src.box;
       const db = dst.box;
       const scx = sb.x + sb.width / 2;
@@ -2451,6 +3500,44 @@ export function layoutFlowchart(
       const dcx = db.x + db.width / 2;
       const dcy = db.y + db.height / 2;
       const sign = isRev ? -1 : 1;
+      const isVis = e.lineStyle !== 'invisible';
+      const checkFrames = visibleBackCount >= 2;
+      const step = isHoriz ? BACK_LANE_STEP_H : BACK_LANE_STEP_V;
+      const laneBase = isHoriz ? BACK_LANE_BASE_H : BACK_LANE_BASE_V;
+
+      const pickClearLane = (base: number, stepSigned: number, spanLo: number, spanHi: number): number => {
+        if (!isVis) return base;
+        for (let t = 0; t <= 128; t++) {
+          const cand = base + t * stepSigned;
+          if (segRegistry.segConflicts(isHoriz, cand, spanLo, spanHi, edgeFKey, edgeTKey, false, false)) continue;
+          if ((checkFrames || t > 0) && hitsOpenSgFrame(isHoriz, cand, spanLo, spanHi, openSgFrames, 3)) continue;
+          return cand;
+        }
+        return base;
+      };
+      const pickClearGutter = (
+        nominal: number,
+        gapLo: number,
+        gapHi: number,
+        spanLo: number,
+        spanHi: number
+      ): number => {
+        if (!isVis) return nominal;
+        const ok = (g: number, checkSg: boolean): boolean => {
+          if (g < gapLo + 4 || g > gapHi - 4) return false;
+          if (segRegistry.segConflicts(!isHoriz, g, spanLo, spanHi, edgeFKey, edgeTKey, false, false)) return false;
+          if (checkSg && checkFrames && hitsOpenSgFrame(!isHoriz, g, spanLo, spanHi, openSgFrames, 3)) return false;
+          return true;
+        };
+        if (ok(nominal, true)) return nominal;
+        let fallback: number | null = ok(nominal, false) ? nominal : null;
+        for (const off of GUTTER_PROBE_OFFSETS) {
+          const g = nominal + off;
+          if (ok(g, true)) return g;
+          if (fallback === null && ok(g, false)) fallback = g;
+        }
+        return fallback ?? nominal;
+      };
 
       if (isHoriz) {
         const spanMinX = Math.min(sb.x, db.x) - 10;
@@ -2464,8 +3551,8 @@ export function layoutFlowchart(
             maxY = Math.max(maxY, nb.box.y + nb.box.height);
           }
         }
-        const botLaneY = maxY + 34 + channel * 30;
-        const topLaneY = minY - 34 - channel * 30;
+        const botLaneY = pickClearLane(maxY + laneBase + channel * step, step, spanMinX, spanMaxX);
+        const topLaneY = pickClearLane(minY - laneBase - channel * step, -step, spanMinX, spanMaxX);
         const makeDirect = (laneY: number): Point[] => {
           const s = shapeBoundaryPoint(sb, src.shape, decisionStyle, { x: scx, y: laneY });
           const d = shapeBoundaryPoint(db, dst.shape, decisionStyle, { x: dcx, y: laneY });
@@ -2473,21 +3560,55 @@ export function layoutFlowchart(
         };
         const botDirect = makeDirect(botLaneY);
         const topDirect = makeDirect(topLaneY);
-        if (!polylineHitsObstacle(botDirect)) points = botDirect;
-        else if (!polylineHitsObstacle(topDirect)) points = topDirect;
-        else {
+        const botObsOk = !polylineHitsObstacle(botDirect);
+        const topObsOk = !polylineHitsObstacle(topDirect);
+        if (botObsOk && (!isVis || !segRegistry.polylineConflicts(botDirect, edgeFKey, edgeTKey))) {
+          points = botDirect;
+        } else if (topObsOk && (!isVis || !segRegistry.polylineConflicts(topDirect, edgeFKey, edgeTKey))) {
+          points = topDirect;
+        } else {
           const sx = isRev ? sb.x : sb.x + sb.width;
           const dx = isRev ? db.x + db.width : db.x;
-          const sGutter = sx + sign * 18;
-          const dGutter = dx - sign * 18;
-          points = simplifyPolyline([
-            { x: sx, y: scy },
-            { x: sGutter, y: scy },
-            { x: sGutter, y: botLaneY },
-            { x: dGutter, y: botLaneY },
-            { x: dGutter, y: dcy },
-            { x: dx, y: dcy },
-          ]);
+          const sAnchor = plan?.useGutter ? plan.sAnchor : sx;
+          const dAnchor = plan?.useGutter ? plan.dAnchor : dx;
+          const sNom = sAnchor + sign * (BACK_GUTTER_BASE + (plan?.sLocalIdx ?? 0) * step);
+          const dNom = dAnchor - sign * (BACK_GUTTER_BASE + (plan?.dLocalIdx ?? 0) * step);
+          const sGutter = pickClearGutter(
+            sNom,
+            plan?.useGutter ? plan.sGapLo : -Infinity,
+            plan?.useGutter ? plan.sGapHi : Infinity,
+            Math.min(scy, botLaneY),
+            Math.max(scy, botLaneY)
+          );
+          const dGutter = pickClearGutter(
+            dNom,
+            plan?.useGutter ? plan.dGapLo : -Infinity,
+            plan?.useGutter ? plan.dGapHi : Infinity,
+            Math.min(dcy, botLaneY),
+            Math.max(dcy, botLaneY)
+          );
+          const buildGuttered = (laneY: number): Point[] =>
+            simplifyPolyline([
+              { x: sx, y: scy },
+              { x: sGutter, y: scy },
+              { x: sGutter, y: laneY },
+              { x: dGutter, y: laneY },
+              { x: dGutter, y: dcy },
+              { x: dx, y: dcy },
+            ]);
+          const botCand = buildGuttered(botLaneY);
+          const topCand = buildGuttered(topLaneY);
+          if (!polylineHitsObstacle(botCand)) {
+            points = botCand;
+          } else if (!polylineHitsObstacle(topCand)) {
+            points = topCand;
+          } else if (botObsOk) {
+            points = botDirect;
+          } else if (topObsOk) {
+            points = topDirect;
+          } else {
+            points = botCand;
+          }
         }
       } else {
         const spanMinY = Math.min(sb.y, db.y) - 10;
@@ -2501,8 +3622,8 @@ export function layoutFlowchart(
             maxX = Math.max(maxX, nb.box.x + nb.box.width);
           }
         }
-        const rightLaneX = maxX + 36 + channel * 32;
-        const leftLaneX = minX - 36 - channel * 32;
+        const rightLaneX = pickClearLane(maxX + laneBase + channel * step, step, spanMinY, spanMaxY);
+        const leftLaneX = pickClearLane(minX - laneBase - channel * step, -step, spanMinY, spanMaxY);
         const makeDirect = (laneX: number): Point[] => {
           const s = shapeBoundaryPoint(sb, src.shape, decisionStyle, { x: laneX, y: scy });
           const d = shapeBoundaryPoint(db, dst.shape, decisionStyle, { x: laneX, y: dcy });
@@ -2510,21 +3631,55 @@ export function layoutFlowchart(
         };
         const rightDirect = makeDirect(rightLaneX);
         const leftDirect = makeDirect(leftLaneX);
-        if (!polylineHitsObstacle(rightDirect)) points = rightDirect;
-        else if (!polylineHitsObstacle(leftDirect)) points = leftDirect;
-        else {
+        const rightObsOk = !polylineHitsObstacle(rightDirect);
+        const leftObsOk = !polylineHitsObstacle(leftDirect);
+        if (rightObsOk && (!isVis || !segRegistry.polylineConflicts(rightDirect, edgeFKey, edgeTKey))) {
+          points = rightDirect;
+        } else if (leftObsOk && (!isVis || !segRegistry.polylineConflicts(leftDirect, edgeFKey, edgeTKey))) {
+          points = leftDirect;
+        } else {
           const sy = isRev ? sb.y : sb.y + sb.height;
           const dy = isRev ? db.y + db.height : db.y;
-          const sGutter = sy + sign * 18;
-          const dGutter = dy - sign * 18;
-          points = simplifyPolyline([
-            { x: scx, y: sy },
-            { x: scx, y: sGutter },
-            { x: rightLaneX, y: sGutter },
-            { x: rightLaneX, y: dGutter },
-            { x: dcx, y: dGutter },
-            { x: dcx, y: dy },
-          ]);
+          const sAnchor = plan?.useGutter ? plan.sAnchor : sy;
+          const dAnchor = plan?.useGutter ? plan.dAnchor : dy;
+          const sNom = sAnchor + sign * (BACK_GUTTER_BASE + (plan?.sLocalIdx ?? 0) * step);
+          const dNom = dAnchor - sign * (BACK_GUTTER_BASE + (plan?.dLocalIdx ?? 0) * step);
+          const sGutter = pickClearGutter(
+            sNom,
+            plan?.useGutter ? plan.sGapLo : -Infinity,
+            plan?.useGutter ? plan.sGapHi : Infinity,
+            Math.min(scx, rightLaneX),
+            Math.max(scx, rightLaneX)
+          );
+          const dGutter = pickClearGutter(
+            dNom,
+            plan?.useGutter ? plan.dGapLo : -Infinity,
+            plan?.useGutter ? plan.dGapHi : Infinity,
+            Math.min(dcx, rightLaneX),
+            Math.max(dcx, rightLaneX)
+          );
+          const buildGuttered = (laneX: number): Point[] =>
+            simplifyPolyline([
+              { x: scx, y: sy },
+              { x: scx, y: sGutter },
+              { x: laneX, y: sGutter },
+              { x: laneX, y: dGutter },
+              { x: dcx, y: dGutter },
+              { x: dcx, y: dy },
+            ]);
+          const rightCand = buildGuttered(rightLaneX);
+          const leftCand = buildGuttered(leftLaneX);
+          if (!polylineHitsObstacle(rightCand)) {
+            points = rightCand;
+          } else if (!polylineHitsObstacle(leftCand)) {
+            points = leftCand;
+          } else if (rightObsOk) {
+            points = rightDirect;
+          } else if (leftObsOk) {
+            points = leftDirect;
+          } else {
+            points = rightCand;
+          }
         }
       }
     } else {
@@ -2775,9 +3930,13 @@ export function layoutFlowchart(
       };
       const prefSrc = points[0] ?? { x: src.box.x + src.box.width / 2, y: src.box.y + src.box.height / 2 };
       const prefDst = points.at(-1) ?? { x: dst.box.x + dst.box.width / 2, y: dst.box.y + dst.box.height / 2 };
+      const selfConflictFn =
+        isSelfLoop && e.lineStyle !== 'invisible'
+          ? (cand: readonly Point[]): boolean => segRegistry.polylineConflicts(cand, edgeFKey, edgeTKey)
+          : undefined;
       const routed = isSelfLoop
         ? orthoRouter.routeSelfLoop(
-            src.box, e.from, e.fromIsSubgraph, isHoriz, (selfLoopCount.get(e.from) ?? 1) - 1, boundaryFn
+            src.box, e.from, e.fromIsSubgraph, isHoriz, (selfLoopCount.get(edgeFKey) ?? 1) - 1, boundaryFn, selfConflictFn
           )
         : orthoRouter.routeEdge(
             src.box, dst.box, e.from, e.fromIsSubgraph, e.to, e.toIsSubgraph,
@@ -2789,7 +3948,36 @@ export function layoutFlowchart(
       }
     }
 
-    routedEdges.push({
+    if (e.lineStyle !== 'invisible' && points.length >= 2) {
+      if (isBack || isSelfLoop) {
+        points = nudgePolyline(
+          points, edgeFKey, edgeTKey, src.box, dst.box, src.shape, dst.shape, decisionStyle,
+          hasFlatFaces(src.shape), hasFlatFaces(dst.shape),
+          obstacles, openSgFrames, segRegistry, obsBounds, false,
+          isHoriz ? BACK_LANE_STEP_H : BACK_LANE_STEP_V, budget
+        );
+        if (isBack && visibleBackCount >= 2 && !reroutedEdgeIndices.has(e.index) && points.length >= 6) {
+          const p1 = points[1]!;
+          const p2 = points[2]!;
+          const p3 = points[3]!;
+          const p4 = points[4]!;
+          gutterAvoidRects.push(
+            { edgeIndex: e.index, box: { x: Math.min(p1.x, p2.x) - 2, y: Math.min(p1.y, p2.y) - 2, width: Math.abs(p2.x - p1.x) + 4, height: Math.abs(p2.y - p1.y) + 4 } },
+            { edgeIndex: e.index, box: { x: Math.min(p3.x, p4.x) - 2, y: Math.min(p3.y, p4.y) - 2, width: Math.abs(p4.x - p3.x) + 4, height: Math.abs(p4.y - p3.y) + 4 } }
+          );
+        }
+      } else if (reroutedEdgeIndices.has(e.index)) {
+        points = nudgePolyline(
+          points, edgeFKey, edgeTKey, src.box, dst.box, src.shape, dst.shape, decisionStyle,
+          hasFlatFaces(src.shape), hasFlatFaces(dst.shape),
+          obstacles, openSgFrames, segRegistry, obsBounds, true,
+          OUTER_LANE_NUDGE_STEP, budget
+        );
+      }
+      segRegistry.register(points, edgeFKey, edgeTKey);
+    }
+
+    routedByEdge.set(e.index, {
       edge: e,
       points,
       isBackEdge: isBack,
@@ -2799,6 +3987,12 @@ export function layoutFlowchart(
       tone: edgeTone,
       routing: e.curve ?? parsed.config.curve ?? null,
     });
+  }
+
+  const routedEdges: LayoutEdge[] = [];
+  for (const e of activeEdges) {
+    const re = routedByEdge.get(e.index);
+    if (re) routedEdges.push(re);
   }
 
   // Place edge labels (and step-only badges) with collision avoidance.
@@ -2823,6 +4017,19 @@ export function layoutFlowchart(
       }
     }
     spend(budget, occupied.length + 1);
+    return false;
+  };
+
+  const overlapsOtherGutter = (rect: RectBox, edgeIndex: number, isBackOrSelf: boolean, pad: number): boolean => {
+    for (let k = 0; k < gutterAvoidRects.length; k++) {
+      const g = gutterAvoidRects[k]!;
+      if (isBackOrSelf && g.edgeIndex === edgeIndex) continue;
+      if (rectsOverlap(rect, g.box, pad)) {
+        spend(budget, k + 1);
+        return true;
+      }
+    }
+    spend(budget, gutterAvoidRects.length + 1);
     return false;
   };
 
@@ -2882,12 +4089,42 @@ export function layoutFlowchart(
     let chosen: Point = candidates[0]!;
     let placed = false;
 
-    for (const c of candidates) {
-      const rect: RectBox = { x: c.x - lw / 2, y: c.y - lh / 2, width: lw, height: lh };
-      if (!overlapsOccupied(rect, 6)) {
-        chosen = c;
-        placed = true;
-        break;
+    if (gutterAvoidRects.length > 0) {
+      const isBS = re.isBackEdge || re.isSelfLoop;
+      for (const c of candidates) {
+        const rect: RectBox = { x: c.x - lw / 2, y: c.y - lh / 2, width: lw, height: lh };
+        if (!overlapsOccupied(rect, 6) && !overlapsOtherGutter(rect, re.edge.index, isBS, 3)) {
+          chosen = c;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        const base = candidates[0]!;
+        outerGutter: for (let r = 14; r <= 74; r += 12) {
+          const offsets: ReadonlyArray<readonly [number, number]> = [
+            [0, -r], [0, r], [r, 0], [-r, 0], [r, -r], [-r, -r], [r, r], [-r, r],
+          ];
+          for (const [dx, dy] of offsets) {
+            const rect: RectBox = { x: base.x + dx - lw / 2, y: base.y + dy - lh / 2, width: lw, height: lh };
+            if (!overlapsOccupied(rect, 5) && !overlapsOtherGutter(rect, re.edge.index, isBS, 3)) {
+              chosen = { x: base.x + dx, y: base.y + dy };
+              placed = true;
+              break outerGutter;
+            }
+          }
+        }
+      }
+    }
+
+    if (!placed) {
+      for (const c of candidates) {
+        const rect: RectBox = { x: c.x - lw / 2, y: c.y - lh / 2, width: lw, height: lh };
+        if (!overlapsOccupied(rect, 6)) {
+          chosen = c;
+          placed = true;
+          break;
+        }
       }
     }
 

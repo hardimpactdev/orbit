@@ -362,6 +362,132 @@ function parsedPathHitsRect(p, r) {
   return false;
 }
 
+function mergeCollinearSegments(pts) {
+  const merged = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (Math.hypot(b.x - a.x, b.y - a.y) < 1e-6) continue;
+    const prev = merged.at(-1);
+    if (prev) {
+      const dx1 = prev.x2 - prev.x1;
+      const dy1 = prev.y2 - prev.y1;
+      const dx2 = b.x - a.x;
+      const dy2 = b.y - a.y;
+      const l1 = Math.hypot(dx1, dy1);
+      const l2 = Math.hypot(dx2, dy2);
+      if (Math.abs(dx1 * dy2 - dy1 * dx2) / (l1 * l2) < 1e-4 && dx1 * dx2 + dy1 * dy2 > 0) {
+        prev.x2 = b.x;
+        prev.y2 = b.y;
+        continue;
+      }
+    }
+    merged.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+  }
+  return merged;
+}
+
+function collinearOverlapLength(a, b) {
+  const adx = a.x2 - a.x1;
+  const ady = a.y2 - a.y1;
+  const bdx = b.x2 - b.x1;
+  const bdy = b.y2 - b.y1;
+  const ah = Math.abs(ady) < 0.01;
+  const av = Math.abs(adx) < 0.01;
+  const bh = Math.abs(bdy) < 0.01;
+  const bv = Math.abs(bdx) < 0.01;
+  if (ah && bh) {
+    if (Math.abs(a.y1 - b.y1) > 1) return 0;
+    return Math.max(0, Math.min(Math.max(a.x1, a.x2), Math.max(b.x1, b.x2)) - Math.max(Math.min(a.x1, a.x2), Math.min(b.x1, b.x2)));
+  }
+  if (av && bv) {
+    if (Math.abs(a.x1 - b.x1) > 1) return 0;
+    return Math.max(0, Math.min(Math.max(a.y1, a.y2), Math.max(b.y1, b.y2)) - Math.max(Math.min(a.y1, a.y2), Math.min(b.y1, b.y2)));
+  }
+  if ((ah && bv) || (av && bh)) return 0;
+  const al = Math.hypot(adx, ady);
+  const bl = Math.hypot(bdx, bdy);
+  if (al <= 12 || bl <= 12) return 0;
+  const ux = adx / al;
+  const uy = ady / al;
+  const vx = bdx / bl;
+  const vy = bdy / bl;
+  if (Math.abs(ux * vy - uy * vx) > 0.02) return 0;
+  const p1 = (b.x1 - a.x1) * ux + (b.y1 - a.y1) * uy;
+  const p2 = (b.x2 - a.x1) * ux + (b.y2 - a.y1) * uy;
+  const lo = Math.max(0, Math.min(p1, p2));
+  const hi = Math.min(al, Math.max(p1, p2));
+  if (hi - lo <= 12) return 0;
+  for (const t of [lo, hi]) {
+    if (Math.abs((a.x1 + ux * t - b.x1) * vy - (a.y1 + uy * t - b.y1) * vx) > 1) return 0;
+  }
+  return hi - lo;
+}
+
+function sharedEndpointStretchAllowed(fkA, tkA, aFirst, aLast, fkB, tkB, bFirst, bLast) {
+  return (
+    (aFirst && bFirst && fkA === fkB) ||
+    (aFirst && bLast && fkA === tkB) ||
+    (aLast && bFirst && tkA === fkB) ||
+    (aLast && bLast && tkA === tkB)
+  );
+}
+
+// Verify no edge pair involving a back edge or self-loop runs collinearly within 1 px for > 12 px,
+// except on the stretch immediately adjacent to a shared endpoint.
+function findSharedBackEdgeLines(laid, edgePaths = null) {
+  const items = [];
+  for (const le of laid.edges) {
+    if (le.edge.lineStyle === 'invisible') continue;
+    const fk = `${le.edge.fromIsSubgraph ? 'sg:' : 'n:'}${le.edge.from}`;
+    const tk = `${le.edge.toIsSubgraph ? 'sg:' : 'n:'}${le.edge.to}`;
+    const polySegs = mergeCollinearSegments(le.points).map((s, idx, arr) => ({
+      ...s,
+      isFirst: idx === 0,
+      isLast: idx === arr.length - 1,
+    }));
+    const svgSegs = [];
+    const parsedSvg = edgePaths?.get(le.edge.index);
+    if (parsedSvg) {
+      for (let i = 0; i < parsedSvg.segs.length; i++) {
+        const s = parsedSvg.segs[i];
+        if (s[0] !== 'L') continue;
+        svgSegs.push({
+          x1: s[1], y1: s[2], x2: s[3], y2: s[4],
+          isFirst: i === 0,
+          isLast: i === parsedSvg.segs.length - 1,
+        });
+      }
+    }
+    items.push({ le, fk, tk, polySegs, svgSegs });
+  }
+  const violations = [];
+  for (let i = 0; i < items.length; i++) {
+    const A = items[i];
+    for (let j = i + 1; j < items.length; j++) {
+      const B = items[j];
+      if (!A.le.isBackEdge && !A.le.isSelfLoop && !B.le.isBackEdge && !B.le.isSelfLoop) continue;
+      let hit = null;
+      const checkLists = (saList, sbList, kind) => {
+        for (const sa of saList) {
+          for (const sb of sbList) {
+            if (sharedEndpointStretchAllowed(A.fk, A.tk, sa.isFirst, sa.isLast, B.fk, B.tk, sb.isFirst, sb.isLast)) continue;
+            const ov = collinearOverlapLength(sa, sb);
+            if (ov > 12) {
+              hit = `${kind} overlap ${ov.toFixed(1)}px between e${A.le.edge.index} (${A.le.edge.from}->${A.le.edge.to}) and e${B.le.edge.index} (${B.le.edge.from}->${B.le.edge.to})`;
+              return;
+            }
+          }
+        }
+      };
+      checkLists(A.polySegs, B.polySegs, 'polyline');
+      if (!hit && edgePaths) checkLists(A.svgSegs, B.svgSegs, 'svg');
+      if (hit) violations.push(hit);
+    }
+  }
+  return violations;
+}
+
 const overlaps = (a, b, pad = 0) =>
   a.x < b.x + b.width - pad && b.x < a.x + a.width - pad && a.y < b.y + b.height - pad && b.y < a.y + a.height - pad;
 
@@ -449,7 +575,20 @@ function assertGeometryClean(name, src, opts = {}) {
         );
       }
     }
+    if (svgPath) {
+      assert.ok(
+        svgPath.minX >= -0.5 &&
+          svgPath.minY >= -0.5 &&
+          svgPath.maxX <= rendered.width + 0.5 &&
+          svgPath.maxY <= rendered.height + 0.5,
+        `${tag}: edge ${e.edge.index} extends outside canvas`
+      );
+    }
   }
+
+  const shared = findSharedBackEdgeLines(laid, edgePaths);
+  assert.equal(shared.length, 0, `${tag}: shared back-edge/self-loop line(s): ${shared.slice(0, 3).join('; ')}`);
+  return laid;
 }
 
 test('reviewer realistic fixture charts (15) have zero edge-through-node and layout violations', () => {
@@ -507,6 +646,105 @@ test('targeted container, subgraph-endpoint, back-edge, and self-loop cases pass
           assertGeometryClean(name, src, { edgeStyle, decisionStyle });
         }
       }
+    }
+  }
+});
+
+test('back edges and self-loops use distinct nested gutters with reserved gap room (o3b, h3, multi-direction)', () => {
+  for (const name of ['o3b', 'h3']) {
+    const src = readFileSync(new URL(`${name}.mmd`, FIXTURE_DIR), 'utf8');
+    for (const dir of ALL_DIRS) {
+      const flipped = rewriteDirection(src, dir);
+      for (const edgeStyle of ['orthogonal', 'curved']) {
+        const laid = assertGeometryClean(`${name}_${dir}`, flipped, { edgeStyle });
+        if (name === 'o3b' && dir === 'TD' && edgeStyle === 'orthogonal') {
+          const guttered = laid.edges.filter((e) => e.isBackEdge && e.points.length >= 6);
+          assert.equal(guttered.length, 5, 'o3b TD should have 5 guttered back edges');
+          const bottomYs = guttered.map((e) => e.points[1].y).sort((a, b) => a - b);
+          const topYs = guttered.map((e) => e.points[3].y).sort((a, b) => a - b);
+          const riserXs = guttered.map((e) => e.points[2].x).sort((a, b) => a - b);
+          for (let i = 1; i < 5; i++) {
+            assert.ok(Math.abs(bottomYs[i] - bottomYs[i - 1] - 32) < 0.1, `o3b bottom gutter spacing: ${bottomYs}`);
+            assert.ok(Math.abs(topYs[i] - topYs[i - 1] - 32) < 0.1, `o3b top gutter spacing: ${topYs}`);
+            assert.ok(Math.abs(riserXs[i] - riserXs[i - 1] - 32) < 0.1, `o3b riser spacing: ${riserXs}`);
+          }
+          // Verify nesting: larger riserX pairs with lower bottomY and higher topY.
+          const byRiser = [...guttered].sort((a, b) => a.points[2].x - b.points[2].x);
+          for (let i = 1; i < byRiser.length; i++) {
+            assert.ok(byRiser[i].points[1].y > byRiser[i - 1].points[1].y, 'o3b bottom gutters should nest outward');
+            assert.ok(byRiser[i].points[3].y < byRiser[i - 1].points[3].y, 'o3b top gutters should nest outward');
+          }
+        }
+        // Back-edge gutter segments must not lie on open subgraph borders or collide with other edges' labels.
+        for (const e of laid.edges) {
+          if (!e.isBackEdge || e.points.length < 6) continue;
+          for (const si of [1, 3]) {
+            const a = e.points[si];
+            const b = e.points[si + 1];
+            const isH = Math.abs(a.y - b.y) < 0.1;
+            const c = isH ? a.y : a.x;
+            const lo = isH ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
+            const hi = isH ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
+            for (const sg of laid.subgraphs) {
+              if (sg.collapsed) continue;
+              const overlap = isH
+                ? Math.min(hi, sg.x + sg.width) - Math.max(lo, sg.x)
+                : Math.min(hi, sg.y + sg.height) - Math.max(lo, sg.y);
+              if (overlap <= 4) continue;
+              const b0 = isH ? sg.y : sg.x;
+              const b1 = isH ? sg.y + sg.height : sg.x + sg.width;
+              assert.ok(
+                Math.abs(c - b0) >= 3 && Math.abs(c - b1) >= 3,
+                `${name}_${dir}: back-edge gutter e${e.edge.index} touches subgraph ${sg.subgraph.id} frame`
+              );
+            }
+          }
+        }
+      }
+      assertGeometryClean(`${name}_${dir}`, flipped, { edgeStyle: 'orthogonal', decisionStyle: 'diamond' });
+    }
+  }
+
+  // All 15 fixtures and seeded charts stay free of shared back-edge/self-loop lines in all 5 directions.
+  const allCharts = [
+    ...Array.from({ length: 15 }, (_, i) => ({
+      name: `real${i + 1}`,
+      src: readFileSync(new URL(`real${i + 1}.mmd`, FIXTURE_DIR), 'utf8'),
+    })),
+    ...generateRound2Charts(),
+    ...generateRealisticCharts(),
+  ];
+  for (const c of allCharts) {
+    for (const dir of ALL_DIRS) {
+      const flipped = rewriteDirection(c.src, dir);
+      const laid = layoutFlowchart(parseFlowchart(flipped), {});
+      const shared = findSharedBackEdgeLines(laid);
+      assert.equal(shared.length, 0, `${c.name}_${dir}: ${shared.slice(0, 3).join('; ')}`);
+    }
+  }
+
+  // Parallel back edges and multiple self-loops inside a subgraph with a labeled rank gap.
+  for (const dir of ALL_DIRS) {
+    const src = `flowchart ${dir}
+  subgraph S["Pipeline"]
+    a1 --> b1
+    a2 -->|check| b2
+    a3 -->|next| b3
+    b1 --> c1
+    b2 --> c2
+    b3 --> c3
+    b1 -->|retry 1| a2
+    b2 -->|retry 2| a3
+    b3 -->|retry 3| a1
+    c1 --> b2
+    c2 --> b1
+    c3 --> b3
+    b2 --> b2
+    b2 -.-> b2
+  end
+`;
+    for (const edgeStyle of ['orthogonal', 'curved']) {
+      assertGeometryClean(`sg-multi-back-${dir}`, src, { edgeStyle });
     }
   }
 });

@@ -1154,7 +1154,8 @@ export interface OrthogonalRouter {
     srcIsSg: boolean,
     isHoriz: boolean,
     loopIndex: number,
-    boundaryFn: (isSrc: boolean, face: 0 | 1 | 2 | 3, coord: number) => Point
+    boundaryFn: (isSrc: boolean, face: 0 | 1 | 2 | 3, coord: number) => Point,
+    hasConflict?: ((pts: readonly Point[]) => boolean) | undefined
   ): Point[] | null;
 }
 
@@ -1235,10 +1236,11 @@ export function createOrthogonalRouter(
       return null;
     },
 
-    routeSelfLoop(srcBox, srcId, srcIsSg, isHoriz, loopIndex, boundaryFn) {
+    routeSelfLoop(srcBox, srcId, srcIsSg, isHoriz, loopIndex, boundaryFn, hasConflict) {
       const b = srcBox;
       const baseReach = 34 + loopIndex * 24;
       const sides: ReadonlyArray<0 | 1 | 2 | 3> = isHoriz ? [2, 3, 0, 1] : [0, 1, 2, 3];
+      let firstClear: Point[] | null = null;
 
       for (const pad of [4, 1.5, 0.25]) {
         for (const face of sides) {
@@ -1264,6 +1266,11 @@ export function createOrthogonalRouter(
           const reaches = [baseReach, 26, 20, 14, 10, maxSafe].filter(
             (r, idx, arr) => r >= 4 && r <= Math.max(baseReach, maxSafe) && arr.indexOf(r) === idx
           );
+          if (hasConflict) {
+            for (let r = Math.floor(maxSafe); r >= 4 && reaches.length < 32; r -= 4) {
+              if (r <= Math.max(baseReach, maxSafe) && !reaches.includes(r)) reaches.push(r);
+            }
+          }
           for (const reach of reaches) {
             let cand: Point[];
             if (face === 0 || face === 1) {
@@ -1280,7 +1287,8 @@ export function createOrthogonalRouter(
               cand = [{ x: x1, y: sy }, { x: x1, y: oy }, { x: x2, y: oy }, { x: x2, y: sy }];
             }
             if (!polylineEntersAny(cand, allObstacles, srcId, srcIsSg, srcId, srcIsSg, pad, budget)) {
-              return cand;
+              if (!hasConflict || !hasConflict(cand)) return cand;
+              if (!firstClear) firstClear = cand;
             }
           }
         }
@@ -1303,7 +1311,7 @@ export function createOrthogonalRouter(
           }
         }
       }
-      return null;
+      return firstClear;
     },
   };
 }
