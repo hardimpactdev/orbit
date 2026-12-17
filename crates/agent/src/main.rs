@@ -534,6 +534,9 @@ async fn serve() -> anyhow::Result<()> {
         running: running.clone(),
         hibernation: config.hibernation.clone(),
         recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
+        deferred_stations: std::sync::Arc::new(
+            orbit_agent::conn_guest::DeferredStationSet::default(),
+        ),
     };
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;
@@ -578,6 +581,12 @@ async fn serve() -> anyhow::Result<()> {
         })
     };
     let site_metrics = tokio::spawn(site_metrics::run(ctx.roles.clone()));
+    let (deferred_shutdown_tx, deferred_shutdown_rx) = tokio::sync::watch::channel(false);
+    let deferred_station_sweep =
+        tokio::spawn(executor::instance::conn::run_deferred_station_sweep(
+            std::sync::Arc::clone(&ctx),
+            deferred_shutdown_rx,
+        ));
     // A visit to a sleeping Instance reaches the agent through its Caddy; the agent wakes the Instance itself.
     let wake = tokio::spawn(wake::run(
         std::sync::Arc::clone(&ctx),
@@ -615,6 +624,9 @@ async fn serve() -> anyhow::Result<()> {
         res = host_reports => res.map_err(anyhow::Error::from).and_then(|res| res),
         _ = &mut shutdown => Ok(()),
     };
+    let _ = deferred_shutdown_tx.send(true);
+    deferred_station_sweep.abort();
+    let _ = deferred_station_sweep.await;
     site_metrics.abort();
     let _ = site_metrics.await;
     site_metrics::withdraw(&shutdown_roles);

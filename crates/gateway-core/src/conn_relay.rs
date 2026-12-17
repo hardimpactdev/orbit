@@ -86,7 +86,13 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
     let target = target(call.instance_id).await?;
     let reply = state
         .bus
-        .call(&target.node, &target.seal, call, PROMPT_TIMEOUT)
+        .call_retrying(
+            &target.node,
+            &target.seal,
+            call,
+            PROMPT_TIMEOUT,
+            crate::operations::call_retry_window(state, &target.node),
+        )
         .await
         .map_err(|message| {
             task_refusal(&message)
@@ -136,7 +142,13 @@ pub async fn metrics(
     }
     state
         .bus
-        .call(&target.node, &target.seal, call, METRICS_TIMEOUT)
+        .call_retrying(
+            &target.node,
+            &target.seal,
+            call,
+            METRICS_TIMEOUT,
+            crate::operations::call_retry_window(state, &target.node),
+        )
         .await
         .map_err(|message| Refusal::new(502, "conn.metrics_failed", message))
 }

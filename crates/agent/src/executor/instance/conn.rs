@@ -25,7 +25,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::{
-    self, ENVIRONMENT_PATH, IssueParams, MAX_ANSWER, RevokeParams, TurnActivity, http, issue, text,
+    self, DEFERRED_STATION_SWEEP_INTERVAL, DeferredSweepStep, ENVIRONMENT_PATH, IssueParams,
+    MAX_ANSWER, RevokeParams, TurnActivity, http, issue, run_deferred_station_sweep_with,
+    sweep_deferred_stations_with, text,
 };
 use orbit_command::BoundedCommand;
 use orbit_incus::{DeviceRequest, FileKind, FileOwner, FilePath, Local, LocalCommand};
@@ -1038,6 +1040,19 @@ fn probe_active_turns(
     outcome
 }
 
+/// Outcome of reconciling a running container's Conn Server against the host's active Station.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StationReconcileOutcome {
+    /// No active host Station or `conn-server.service` is not running.
+    NotRunning,
+    /// Already running the host's active Station binary with converged socket activation.
+    UpToDate,
+    /// Confirmed idle and restarted onto the host's active Station binary.
+    Restarted,
+    /// Active turns in progress or active-turn probe failed (fail-closed); restart deferred.
+    Deferred,
+}
+
 /// Reconciles a running container's `conn-server.service` against the host's active Station:
 /// 1. Rewrites legacy `/opt/conn-server/current/conn-server` `ExecStart=` in place and runs
 ///    non-disruptive `systemctl daemon-reload`.
@@ -1047,19 +1062,17 @@ fn probe_active_turns(
 ///    defers restart if busy or probe fails; only when confirmed idle (`active_turns == 0`),
 ///    converges `conn-server.socket` if needed and restarts seamlessly (`systemctl restart` once
 ///    socket-activated), verifies health, and removes legacy `/opt/conn-server` if present.
-///
-/// Answers `Ok(true)` if `conn-server.service` was restarted.
 pub(super) fn reconcile_running_station(
     s: &roles::Settings,
     project: &str,
     name: &str,
     id: u64,
     needs_daemon_reload: bool,
-) -> Result<bool, String> {
+) -> Result<StationReconcileOutcome, String> {
     let runtime_root = roles::runtime::root(s);
     let Some((active_id, expected_path)) = roles::runtime::active_station(Path::new(&runtime_root))
     else {
-        return Ok(false);
+        return Ok(StationReconcileOutcome::NotRunning);
     };
     let expected_exe = expected_path.to_string_lossy();
     let socket_supported = binary_supports_socket_activation(&expected_path);
@@ -1086,10 +1099,10 @@ pub(super) fn reconcile_running_station(
         || probe_active_turns(s, project, name, id, active_exe.as_deref()),
     );
     match decision {
-        ReconcileDecision::NotRunning => Ok(false),
+        ReconcileDecision::NotRunning => Ok(StationReconcileOutcome::NotRunning),
         ReconcileDecision::UpToDate => {
             cleanup_legacy_guest_install(&client, project, name, &runtime_root);
-            Ok(false)
+            Ok(StationReconcileOutcome::UpToDate)
         }
         ReconcileDecision::RestartNow => {
             if socket_supported {
@@ -1162,7 +1175,7 @@ pub(super) fn reconcile_running_station(
                 socket_activation = socket_supported,
                 "restarted idle Conn Server onto host runtime Station"
             );
-            Ok(true)
+            Ok(StationReconcileOutcome::Restarted)
         }
         ReconcileDecision::DeferBusy(count) => {
             tracing::info!(
@@ -1171,7 +1184,7 @@ pub(super) fn reconcile_running_station(
                 target = %active_id,
                 "deferring Conn Server restart: active turns in progress"
             );
-            Ok(false)
+            Ok(StationReconcileOutcome::Deferred)
         }
         ReconcileDecision::DeferProbeFailed => {
             tracing::warn!(
@@ -1180,9 +1193,118 @@ pub(super) fn reconcile_running_station(
                 target = %active_id,
                 "deferring Conn Server restart: active-turn probe failed (fail-closed)"
             );
-            Ok(false)
+            Ok(StationReconcileOutcome::Deferred)
         }
     }
+}
+
+/// Acquires `instance_lock::try_hold` (preserving hibernation idle activity) for `id` and runs
+/// `work`. Returns [`DeferredSweepStep::KeepDeferred`] without blocking if another order holds
+/// the instance right now.
+fn with_deferred_instance_lock(
+    id: u64,
+    work: impl FnOnce() -> DeferredSweepStep,
+) -> DeferredSweepStep {
+    let Some(mut guard) = instance_lock::try_hold(id) else {
+        return DeferredSweepStep::KeepDeferred;
+    };
+    guard.preserve_activity();
+    work()
+}
+
+/// Checks one deferred `(project, name)` container under `ctx.running` and `instance_lock`.
+/// Never holds `role::lock`, preserving strict lock ordering with `prune_after_reconcile`.
+fn sweep_one_deferred_container(
+    ctx: &Context,
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+) -> DeferredSweepStep {
+    let Some(id) = name
+        .strip_prefix("instance-")
+        .and_then(|raw| raw.parse::<u64>().ok())
+    else {
+        return DeferredSweepStep::NotRunning;
+    };
+    let Some(_running_hold) = ctx.running.hold() else {
+        return DeferredSweepStep::KeepDeferred;
+    };
+    with_deferred_instance_lock(id, || match incus::instance(project, name) {
+        Ok(Some(found)) if found.status == "Running" => {
+            match reconcile_running_station(s, project, name, id, false) {
+                Ok(StationReconcileOutcome::Restarted) => DeferredSweepStep::Restarted,
+                Ok(StationReconcileOutcome::UpToDate) => DeferredSweepStep::UpToDate,
+                Ok(StationReconcileOutcome::NotRunning) => DeferredSweepStep::NotRunning,
+                Ok(StationReconcileOutcome::Deferred) => DeferredSweepStep::KeepDeferred,
+                Err(error) => {
+                    tracing::warn!(
+                        instance = id,
+                        %project,
+                        container = %name,
+                        %error,
+                        "deferred Station reconciliation failed; will retry on next sweep"
+                    );
+                    DeferredSweepStep::KeepDeferred
+                }
+            }
+        }
+        Ok(_) => DeferredSweepStep::NotRunning,
+        Err(error) => {
+            tracing::warn!(
+                instance = id,
+                %project,
+                container = %name,
+                %error,
+                "deferred Station sweep could not inspect container status; will retry"
+            );
+            DeferredSweepStep::KeepDeferred
+        }
+    })
+}
+
+/// Runs one blocking sweep pass over `ctx.deferred_stations`.
+/// All per-instance locks drop before `prune_after_reconcile` acquires `role::lock`.
+fn sweep_deferred_stations(ctx: &Context, shutdown: &tokio::sync::watch::Receiver<bool>) {
+    let s = ctx.roles.effective();
+    sweep_deferred_stations_with(
+        &ctx.deferred_stations,
+        || *shutdown.borrow(),
+        |project, name| sweep_one_deferred_container(ctx, &s, project, name),
+        || {
+            if let Some(_running_hold) = ctx.running.hold() {
+                roles::runtime::prune_after_reconcile(&s);
+            }
+        },
+    );
+}
+
+/// Background task that lazily swaps deferred Conn Servers once their active turns finish.
+///
+/// Parks with zero polling while `ctx.deferred_stations` is empty; wakes when a container defers
+/// during `reconcile_running_station`, re-checks deferred containers every 30 s, and prunes
+/// superseded Station directories as soon as the set drains back to empty.
+pub(crate) async fn run_deferred_station_sweep(
+    ctx: std::sync::Arc<Context>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let deferred = std::sync::Arc::clone(&ctx.deferred_stations);
+    let sweep_shutdown = shutdown.clone();
+    run_deferred_station_sweep_with(
+        deferred,
+        DEFERRED_STATION_SWEEP_INTERVAL,
+        shutdown,
+        move || {
+            let sweep_ctx = std::sync::Arc::clone(&ctx);
+            let sweep_stop = sweep_shutdown.clone();
+            async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    sweep_deferred_stations(&sweep_ctx, &sweep_stop);
+                })
+                .await;
+            }
+        },
+    )
+    .await;
 }
 
 /// Runs Conn as its service user without recording its output in Incus logs.
@@ -2447,5 +2569,32 @@ mod tests {
             Ok(true)
         );
         fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn deferred_instance_lock_skips_when_busy_and_preserves_idle_activity() {
+        let busy_id = 908_101;
+        let held = instance_lock::hold(busy_id);
+        let mut ran = false;
+        let step = with_deferred_instance_lock(busy_id, || {
+            ran = true;
+            DeferredSweepStep::Restarted
+        });
+        assert_eq!(step, DeferredSweepStep::KeepDeferred);
+        assert!(
+            !ran,
+            "must skip without blocking while another order holds the instance"
+        );
+        drop(held);
+
+        let idle_id = 908_102;
+        assert_eq!(instance_lock::finished_at(idle_id), None);
+        let step = with_deferred_instance_lock(idle_id, || DeferredSweepStep::Restarted);
+        assert_eq!(step, DeferredSweepStep::Restarted);
+        assert_eq!(
+            instance_lock::finished_at(idle_id),
+            None,
+            "background deferred swap must not advance idle hibernation activity"
+        );
     }
 }

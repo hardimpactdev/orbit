@@ -24,9 +24,16 @@ use tokio::sync::oneshot;
 const ORDER_AGE: Duration = Duration::from_secs(24 * 3600);
 /// How long a pulled order may go without an acknowledgement or a progress acknowledgement
 /// before JetStream sends it again.
-const ACK_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const ACK_WAIT: Duration = Duration::from_secs(30);
 /// How soon a send tries again to store an order NATS did not take.
 const STORE_RETRY: Duration = Duration::from_secs(1);
+/// Maximum retry budget for transient `NoResponders` on a node that is online or undergoing a
+/// node-level operation (such as an `orbit-agent` self-update swap).
+pub const NO_RESPONDERS_RETRY_BUDGET: Duration = Duration::from_secs(15);
+/// Initial backoff after `NoResponders` before retrying a sealed RPC.
+const NO_RESPONDERS_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+/// Cap on the base backoff delay between `NoResponders` retries.
+const NO_RESPONDERS_MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// When a receipt nobody waits for comes back.
 const UNCLAIMED_RETRY: Duration = Duration::from_secs(2);
 /// The longest wait before a receipt whose Operation could not be read comes back.
@@ -330,7 +337,27 @@ impl Bus {
         call: &C,
         wait: Duration,
     ) -> Result<C::Reply, String> {
-        match self.call_answer(node, recipient, call, wait).await {
+        self.call_retrying(node, recipient, call, wait, Duration::ZERO)
+            .await
+    }
+
+    /// Sends `call` to `node`, retrying transient [`rpc::CallError::NoResponders`] within
+    /// `retry_budget` (capped by `wait`) using short jittered backoff (`250ms -> 500ms -> 1s -> 2s`).
+    ///
+    /// `NoResponders` guarantees NATS delivered the request to zero subscribers, so retrying is
+    /// safe for every RPC kind. Timeouts, transport failures, and agent errors are never retried.
+    pub async fn call_retrying<C: rpc::Call>(
+        &self,
+        node: &str,
+        recipient: &str,
+        call: &C,
+        wait: Duration,
+        retry_budget: Duration,
+    ) -> Result<C::Reply, String> {
+        match self
+            .call_answer_retrying(node, recipient, call, wait, retry_budget)
+            .await
+        {
             Ok(answer) => answer.into_result(),
             Err(rpc::CallError::NoResponders) => {
                 Err(format!("node {node} has no agent that answers calls"))
@@ -353,6 +380,20 @@ impl Bus {
         call: &C,
         wait: Duration,
     ) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
+        self.call_answer_retrying(node, recipient, call, wait, Duration::ZERO)
+            .await
+    }
+
+    /// Sends a sealed call, retrying [`rpc::CallError::NoResponders`] within `retry_budget`
+    /// (capped by `wait`) and never exceeding `wait`.
+    pub async fn call_answer_retrying<C: rpc::Call>(
+        &self,
+        node: &str,
+        recipient: &str,
+        call: &C,
+        wait: Duration,
+        retry_budget: Duration,
+    ) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
         let expires_at = chrono::Utc::now()
             + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::days(1));
         let request = rpc::request(call, node, recipient, expires_at).map_err(|err| {
@@ -360,25 +401,40 @@ impl Bus {
         })?;
         #[cfg(any(test, feature = "test-fixtures"))]
         if let Some(agent) = &self.agent {
-            return tokio::time::timeout(wait, async {
-                if !self.call_delay.is_zero() {
-                    // Pause only while the call waits. SQLite needs live time to acquire connections.
-                    struct ResumeClock;
-                    impl Drop for ResumeClock {
-                        fn drop(&mut self) {
-                            tokio::time::resume();
-                        }
+            let req = &request;
+            return retry_no_responders(
+                wait,
+                retry_budget,
+                jittered_backoff,
+                |remaining| async move {
+                    if agent.take_call_no_responders() {
+                        return Err(rpc::CallError::NoResponders);
                     }
-                    tokio::time::pause();
-                    let _clock = ResumeClock;
-                    tokio::time::sleep(self.call_delay).await;
-                }
-                rpc::Answer::from(agent.call::<C>(node, &request))
-            })
-            .await
-            .map_err(|_| rpc::CallError::TimedOut);
+                    tokio::time::timeout(remaining, async {
+                        if !self.call_delay.is_zero() {
+                            // Pause only while the call waits. SQLite needs live time to acquire connections.
+                            struct ResumeClock;
+                            impl Drop for ResumeClock {
+                                fn drop(&mut self) {
+                                    tokio::time::resume();
+                                }
+                            }
+                            tokio::time::pause();
+                            let _clock = ResumeClock;
+                            tokio::time::sleep(self.call_delay).await;
+                        }
+                        rpc::Answer::from(agent.call::<C>(node, req))
+                    })
+                    .await
+                    .map_err(|_| rpc::CallError::TimedOut)
+                },
+            )
+            .await;
         }
-        rpc::send::<C>(&self.client, &self.prefix, node, &request, wait).await
+        retry_no_responders(wait, retry_budget, jittered_backoff, |remaining| {
+            rpc::send::<C>(&self.client, &self.prefix, node, &request, remaining)
+        })
+        .await
     }
 
     /// Stores the order on the orders stream under `msg_id`, so a retry of this store whose first
@@ -527,6 +583,68 @@ async fn settle_receipt(message: &impl Acknowledge, verdict: Verdict, order: &st
     }
 }
 
+/// Adds 0..25% jitter on top of `base` so concurrent callers retrying during an agent swap do not
+/// stampede the agent at the exact same millisecond.
+fn jittered_backoff(base: Duration) -> Duration {
+    let max_jitter_ms = (base.as_millis() / 4) as u64;
+    if max_jitter_ms == 0 {
+        return base;
+    }
+    let sample = (uuid::Uuid::new_v4().as_u128() & 0xffff_ffff_ffff_ffff) as u64;
+    base + Duration::from_millis(sample % (max_jitter_ms + 1))
+}
+
+/// Retries `send` on [`rpc::CallError::NoResponders`] with jittered exponential backoff
+/// (`250ms -> 500ms -> 1s -> 2s`, capped at [`NO_RESPONDERS_MAX_BACKOFF`]) within
+/// `retry_budget.min(wait)`, never exceeding `wait`.
+///
+/// `NoResponders` guarantees NATS delivered the request to zero subscribers, so retrying is safe
+/// for every RPC kind. Timeouts, transport failures, and agent answers return immediately.
+async fn retry_no_responders<T, F, Fut>(
+    wait: Duration,
+    retry_budget: Duration,
+    mut backoff_with_jitter: impl FnMut(Duration) -> Duration,
+    mut send: F,
+) -> Result<rpc::Answer<T>, rpc::CallError>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = Result<rpc::Answer<T>, rpc::CallError>>,
+{
+    let start = tokio::time::Instant::now();
+    let call_deadline = start + wait;
+    let retry_deadline = start + retry_budget.min(wait);
+    let mut base_delay = NO_RESPONDERS_INITIAL_BACKOFF;
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let remaining = call_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if attempt > 1 && remaining.is_zero() {
+            return Err(rpc::CallError::NoResponders);
+        }
+        match send(remaining).await {
+            Err(rpc::CallError::NoResponders) => {
+                let retry_remaining =
+                    retry_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if retry_remaining.is_zero() {
+                    return Err(rpc::CallError::NoResponders);
+                }
+                let sleep_for = backoff_with_jitter(base_delay).min(retry_remaining);
+                tracing::debug!(
+                    attempt,
+                    delay_ms = sleep_for.as_millis(),
+                    retry_remaining_ms = retry_remaining.as_millis(),
+                    "NATS RPC got NoResponders; retrying within agent swap window"
+                );
+                if !sleep_for.is_zero() {
+                    tokio::time::sleep(sleep_for).await;
+                }
+                base_delay = base_delay.saturating_mul(2).min(NO_RESPONDERS_MAX_BACKOFF);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// The message id of one [`Bus::send`]: the order id and a nonce. A retry of the store within one
 /// send keeps it, so JetStream stores the order once. A later send of the same order, as when a
 /// resumed job sends its step again after a restart, gets a new one: with the order id alone
@@ -556,7 +674,7 @@ impl Drop for Forget<'_> {
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fake {
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use orbit_proto::seal::SealKey;
@@ -605,6 +723,8 @@ pub mod fake {
         objects: Mutex<Vec<String>>,
         /// In-memory object bytes keyed by `(bucket, name)` for offline transfer tests.
         object_store: Mutex<HashMap<(String, String), Vec<u8>>>,
+        /// Remaining RPC calls to answer with `CallError::NoResponders` before replying normally.
+        call_no_responders: AtomicUsize,
     }
 
     /// An empty reply to a call of `kind`.
@@ -661,7 +781,20 @@ pub mod fake {
                 receipt_held: Notify::new(),
                 objects: Mutex::default(),
                 object_store: Mutex::default(),
+                call_no_responders: AtomicUsize::new(0),
             })
+        }
+
+        /// Makes the next `count` RPC calls return `CallError::NoResponders` before normal replies,
+        /// simulating a brief `orbit-agent` restart/swap window.
+        pub fn fail_next_calls_with_no_responders(&self, count: usize) {
+            self.call_no_responders.store(count, Ordering::SeqCst);
+        }
+
+        pub(super) fn take_call_no_responders(&self) -> bool {
+            self.call_no_responders
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
         }
 
         /// Stores object `name` in `bucket` inside the fake agent's in-memory object store.
@@ -1377,5 +1510,260 @@ mod tests {
         assert_eq!(unclaimed_acks.sent(), [Sent::Nak(Some(UNCLAIMED_RETRY))]);
         assert_eq!(taken_acks.sent(), [Sent::Ack]);
         assert_eq!(waiter.await.unwrap().output, json!({"ok": true}));
+    }
+
+    #[test]
+    fn jittered_backoff_stays_within_bounded_window() {
+        for base in [
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        ] {
+            let max = base + Duration::from_millis((base.as_millis() / 4) as u64);
+            for _ in 0..64 {
+                let actual = jittered_backoff(base);
+                assert!(
+                    actual >= base && actual <= max,
+                    "base={base:?} actual={actual:?} max={max:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_responders_retries_with_exponential_backoff_and_succeeds_when_responder_returns() {
+        let start = tokio::time::Instant::now();
+        let mut attempt_times = Vec::new();
+        let mut seen_waits = Vec::new();
+        let mut attempts = 0usize;
+
+        let answer = retry_no_responders(
+            Duration::from_secs(30),
+            NO_RESPONDERS_RETRY_BUDGET,
+            |base| base,
+            |remaining| {
+                attempts += 1;
+                attempt_times.push(start.elapsed());
+                seen_waits.push(remaining);
+                async move {
+                    if attempts < 5 {
+                        Err(rpc::CallError::NoResponders)
+                    } else {
+                        Ok(rpc::Answer::Ok("resubscribed"))
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(answer, Ok(rpc::Answer::Ok("resubscribed")));
+        assert_eq!(attempts, 5);
+        assert_eq!(
+            attempt_times,
+            vec![
+                Duration::ZERO,
+                Duration::from_millis(250),
+                Duration::from_millis(750),
+                Duration::from_millis(1_750),
+                Duration::from_millis(3_750),
+            ]
+        );
+        assert_eq!(
+            seen_waits,
+            vec![
+                Duration::from_secs(30),
+                Duration::from_millis(29_750),
+                Duration::from_millis(29_250),
+                Duration::from_millis(28_250),
+                Duration::from_millis(26_250),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_responders_respects_retry_budget_and_never_exceeds_caller_timeout() {
+        // Case A: retry_budget (15 s) caps retries even when caller timeout is 30 s.
+        let start = tokio::time::Instant::now();
+        let mut attempts = 0usize;
+        let err = retry_no_responders::<(), _, _>(
+            Duration::from_secs(30),
+            NO_RESPONDERS_RETRY_BUDGET,
+            |base| base,
+            |_| {
+                attempts += 1;
+                async { Err(rpc::CallError::NoResponders) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, rpc::CallError::NoResponders);
+        assert_eq!(start.elapsed(), NO_RESPONDERS_RETRY_BUDGET);
+        assert!(
+            attempts > 5,
+            "should retry multiple times within 15s budget"
+        );
+
+        // Case B: caller timeout (1200 ms) caps retries even when retry_budget is 15 s.
+        let start = tokio::time::Instant::now();
+        let mut short_attempts = 0usize;
+        let err = retry_no_responders::<(), _, _>(
+            Duration::from_millis(1_200),
+            NO_RESPONDERS_RETRY_BUDGET,
+            |base| base,
+            |_| {
+                short_attempts += 1;
+                async { Err(rpc::CallError::NoResponders) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, rpc::CallError::NoResponders);
+        assert_eq!(start.elapsed(), Duration::from_millis(1_200));
+        assert_eq!(short_attempts, 3);
+
+        // Case C: zero retry budget fails fast on the first attempt with zero sleep.
+        let start = tokio::time::Instant::now();
+        let mut zero_attempts = 0usize;
+        let err = retry_no_responders::<(), _, _>(
+            Duration::from_secs(30),
+            Duration::ZERO,
+            |base| base,
+            |_| {
+                zero_attempts += 1;
+                async { Err(rpc::CallError::NoResponders) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, rpc::CallError::NoResponders);
+        assert_eq!(zero_attempts, 1);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_responders_never_retries_timeouts_failures_or_agent_errors() {
+        for expected in [
+            Err(rpc::CallError::TimedOut),
+            Err(rpc::CallError::Failed("transport broken".into())),
+            Ok(rpc::Answer::<&str>::Error(
+                "process.not_found: missing".into(),
+            )),
+        ] {
+            let start = tokio::time::Instant::now();
+            let mut attempts = 0usize;
+            let outcome = retry_no_responders(
+                Duration::from_secs(30),
+                NO_RESPONDERS_RETRY_BUDGET,
+                |base| base,
+                |_| {
+                    attempts += 1;
+                    let expected = expected.clone();
+                    async move { expected }
+                },
+            )
+            .await;
+            assert_eq!(outcome, expected);
+            assert_eq!(attempts, 1, "must never retry non-NoResponders outcome");
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_responders_retry_cancels_cleanly_mid_backoff() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&attempts);
+        let call = retry_no_responders::<(), _, _>(
+            Duration::from_secs(30),
+            NO_RESPONDERS_RETRY_BUDGET,
+            |base| base,
+            move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err(rpc::CallError::NoResponders) }
+            },
+        );
+        let cancelled = tokio::select! {
+            _ = call => false,
+            () = tokio::time::sleep(Duration::from_millis(100)) => true,
+        };
+        assert!(
+            cancelled,
+            "select must cancel retry while parked in backoff"
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_call_retrying_succeeds_when_responder_subscribes_mid_window() {
+        let nats = Nats::start().await;
+        let bus = Bus::new(nats.connect().await, "orbit");
+        let key = orbit_proto::seal::SealKey::generate();
+        let recipient = key.public();
+        let responder_client = nats.connect().await;
+        let responder_key = std::sync::Arc::new(key);
+
+        struct StubHandler;
+        impl rpc::Handler for StubHandler {
+            fn process_logs(
+                &self,
+                call: rpc::ProcessLogs,
+            ) -> Result<rpc::ProcessLogsReply, String> {
+                Ok(rpc::ProcessLogsReply {
+                    unit: call.name,
+                    output: "hello after swap".into(),
+                })
+            }
+            fn schedule_logs(
+                &self,
+                _: rpc::ScheduleLogs,
+            ) -> Result<rpc::ScheduleLogsReply, String> {
+                unreachable!()
+            }
+            fn tool_scan(&self, _: rpc::ToolScan) -> Result<rpc::ToolScanReply, String> {
+                unreachable!()
+            }
+            fn database_tables(&self, _: rpc::DatabaseTables) -> Result<rpc::TableNames, String> {
+                unreachable!()
+            }
+            fn database_schema(&self, _: rpc::DatabaseSchema) -> Result<rpc::SchemaTables, String> {
+                unreachable!()
+            }
+            fn database_query(&self, _: rpc::DatabaseQuery) -> Result<rpc::QueryRows, String> {
+                unreachable!()
+            }
+        }
+
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = rpc::serve(
+                responder_client,
+                "orbit",
+                "n1",
+                responder_key,
+                std::sync::Arc::new(StubHandler),
+            )
+            .await;
+        });
+
+        let reply = bus
+            .call_retrying(
+                "n1",
+                &recipient,
+                &rpc::ProcessLogs {
+                    process_id: 1,
+                    name: "worker".into(),
+                    instance_id: None,
+                    production: false,
+                    runtime: rpc::ProcessRuntime::Systemd,
+                    lines: 10,
+                },
+                Duration::from_secs(5),
+                NO_RESPONDERS_RETRY_BUDGET,
+            )
+            .await
+            .expect("RPC succeeds once responder subscribes within retry window");
+        assert_eq!(reply.output, "hello after swap");
+        server.abort();
     }
 }
