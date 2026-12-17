@@ -23,6 +23,7 @@ conn-cache.workspace = true
 serde.workspace = true
 conn-client.workspace = true
 conn-contract.workspace = true
+conn-proto.workspace = true
 conn-orbit.workspace = true
 conn-state.workspace = true
 conn-theme = { workspace = true, features = ["highlight"] }

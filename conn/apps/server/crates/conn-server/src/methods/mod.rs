@@ -76,6 +76,8 @@ pub struct Deps {
     pub provider_auth: provider_auth::AuthFlows,
     /// Embedded `laravel-rust` application backed by `<state-dir>/app.sqlite`.
     pub laravel_app: Option<crate::laravel_app::AppHandle>,
+    /// Optional QUIC listener discovery metadata advertised in `/.well-known/t3/environment`.
+    pub quic: Option<conn_proto::QuicEndpointInfo>,
 }
 
 impl std::fmt::Debug for Deps {

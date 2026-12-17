@@ -1201,6 +1201,14 @@ impl ConnApp {
     pub(crate) fn connection_status(&self) -> Option<&ConnectionStatus> {
         self.status.as_ref()
     }
+
+    #[expect(
+        dead_code,
+        reason = "exposed for GPUI diagnostics and transport verification"
+    )]
+    pub(crate) fn active_transport(&self) -> Option<conn_proto::TransportKind> {
+        self.connection.as_ref().map(Connection::active_transport)
+    }
 }
 
 /// Where a theme switch came from: it decides whether it is saved and pushed to Orbit.

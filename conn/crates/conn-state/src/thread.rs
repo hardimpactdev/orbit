@@ -1117,6 +1117,19 @@ impl ThreadState {
         }
     }
 
+    fn is_live_preview_settled(&self, item_id: &str, run_id: Option<&str>) -> bool {
+        if let Some(rid) = run_id
+            && self.runs.get(rid).is_some_and(|r| has_run_ended(r.status))
+        {
+            return true;
+        }
+        self.entries.iter().any(|entry| match entry {
+            TimelineEntry::Assistant { id, streaming, .. }
+            | TimelineEntry::Thinking { id, streaming, .. } => id == item_id && !streaming,
+            _ => false,
+        })
+    }
+
     fn apply_live_preview(
         &mut self,
         preview: conn_contract::OrchestrationV2ThreadStreamItemLivePreview,
@@ -1126,6 +1139,12 @@ impl ThreadState {
         }
         match preview.action.as_str() {
             "replace" => {
+                // Guard against cross-lane QUIC reordering (durable settlement/completion on
+                // Stream 0 overtaking an in-flight Stream 1 LiveFrame): never resurrect a preview
+                // for an already-settled item or ended run.
+                if self.is_live_preview_settled(&preview.item_id, preview.run_id.as_deref()) {
+                    return false;
+                }
                 let text = preview.text.unwrap_or_default();
                 let item_type = preview
                     .item_type
@@ -5927,8 +5946,10 @@ mod live_preview_tests {
         );
         assert_ne!(state.revision, rev_before);
 
-        // CheckpointRollbackRequested also clears any active preview overlays.
-        assert!(state.apply(preview("replace", "i2", 1, None, None, Some("Rolled back"))));
+        // CheckpointRollbackRequested also clears any active preview overlays (use a fresh state so
+        // the new preview belongs to an active run rather than the cancelled run-1 above).
+        let mut rollback_state = ThreadState::new("t1");
+        assert!(rollback_state.apply(preview("replace", "i2", 1, None, None, Some("Rolled back"))));
         let rollback_event: super::DomainEvent = conn_contract::from_json(serde_json::json!({
             "id": "ev-12",
             "threadId": "t1",
@@ -5947,8 +5968,33 @@ mod live_preview_tests {
                 sequence: 12,
                 event: rollback_event,
             });
-        assert!(state.apply(rollback));
-        assert!(state.live_preview("i2").is_none());
+        assert!(rollback_state.apply(rollback));
+        assert!(rollback_state.live_preview("i2").is_none());
+    }
+
+    #[test]
+    fn settled_item_or_ended_run_rejects_late_cross_lane_live_preview_replace() {
+        use super::{ItemStatus, TimelineEntry};
+
+        let mut state = ThreadState::new("t1");
+        state.entries.push(TimelineEntry::Assistant {
+            id: "i-settled".to_owned(),
+            markdown: "Final settled text.".to_owned(),
+            streaming: false,
+            created_at: None,
+            run_id: Some("run-1".to_owned()),
+            status: ItemStatus::Completed,
+        });
+        // Late Stream 1 LivePreview(replace) for an already-settled item must be ignored.
+        assert!(!state.apply(preview(
+            "replace",
+            "i-settled",
+            1,
+            None,
+            None,
+            Some("Stale streaming text")
+        )));
+        assert!(state.live_preview("i-settled").is_none());
     }
 }
 

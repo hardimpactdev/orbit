@@ -22,16 +22,19 @@ pub mod environments;
 pub mod history;
 pub mod perf;
 pub mod preview;
+pub mod quic;
 pub mod uploads;
 mod wire;
+mod wire_v3;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use crate::device_hub::{
     DEFAULT_DEVICE_HUB_BASE_PATH, DeviceHubAccess, DeviceHubVendor, mint_device_hub_access,
 };
 pub use crate::history::{build_thread_history_url, is_invalid_history_cursor};
+pub use conn_proto::TransportKind;
 
 use conn_contract::{
     AttachmentCreateUploadUrlInput, AttachmentCreateUploadUrlInputFile,
@@ -221,6 +224,24 @@ pub enum ClientEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(u64);
 
+/// Transport protocol preference for [`StartOptions::protocol`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProtocolPreference {
+    /// Automatic negotiation: respects `CONN_PROTO_V3` / `CONN_QUIC` overrides, uses
+    /// `/.well-known/t3/environment` capability discovery when checked, and falls back
+    /// automatically (`QUIC -> Binary WS v3 -> JSON WS v2`).
+    #[default]
+    Auto,
+    /// Force legacy JSON WebSocket v2 (`orchestrationProtocol=2`).
+    JsonWsV2,
+    /// Prefer binary `conn-proto` WebSocket v3 (`orchestrationProtocol=3`), automatically
+    /// falling back to JSON WS v2 if the server responds `426 Upgrade Required`.
+    BinaryWsV3,
+    /// Prefer cert-pinned QUIC (`quinn`) if advertised in environment discovery, falling back
+    /// to binary WS v3 and then JSON WS v2.
+    QuicThenBinaryWsV3,
+}
+
 /// Optional behaviour for [`Connection::start_with_options`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StartOptions {
@@ -232,6 +253,26 @@ pub struct StartOptions {
     /// [`ConnectionStatus::Failed`]; see [`Connection::identity_mismatch`]. Can be set later
     /// with [`Connection::set_expected_environment`].
     pub expected_environment: Option<String>,
+    /// Wire protocol / transport preference (defaults to [`ProtocolPreference::Auto`]).
+    pub protocol: ProtocolPreference,
+}
+
+/// Encodes [`TransportKind`] into a compact `u8` for lock-free [`AtomicU8`] storage.
+pub(crate) const fn transport_to_u8(kind: TransportKind) -> u8 {
+    match kind {
+        TransportKind::WebSocketJsonV2 => 0,
+        TransportKind::WebSocketBinaryV3 => 1,
+        TransportKind::QuicV3 => 2,
+    }
+}
+
+/// Decodes [`TransportKind`] from [`AtomicU8`].
+pub(crate) const fn transport_from_u8(raw: u8) -> TransportKind {
+    match raw {
+        1 => TransportKind::WebSocketBinaryV3,
+        2 => TransportKind::QuicV3,
+        _ => TransportKind::WebSocketJsonV2,
+    }
 }
 
 /// Handle to a running connection. Cheap to clone; every method is non-blocking.
@@ -247,6 +288,7 @@ pub struct Connection {
     auth_rejected: Arc<AtomicBool>,
     identity_mismatch: Arc<std::sync::Mutex<Option<String>>>,
     expected_environment: Arc<std::sync::Mutex<Option<String>>>,
+    active_transport: Arc<AtomicU8>,
     panels: Arc<std::sync::Mutex<PanelSubscriptionState>>,
 }
 
@@ -305,6 +347,9 @@ impl Connection {
         let auth_rejected = Arc::new(AtomicBool::new(false));
         let identity_mismatch = Arc::new(std::sync::Mutex::new(None));
         let expected_environment = Arc::new(std::sync::Mutex::new(options.expected_environment));
+        let active_transport = Arc::new(AtomicU8::new(transport_to_u8(
+            TransportKind::WebSocketJsonV2,
+        )));
         rt.spawn(driver::run(
             config,
             Arc::clone(&bearer),
@@ -316,6 +361,8 @@ impl Connection {
                 auth_seen: Arc::clone(&auth_rejected),
                 expected_environment: Arc::clone(&expected_environment),
                 mismatch: Arc::clone(&identity_mismatch),
+                protocol: options.protocol,
+                active_transport: Arc::clone(&active_transport),
             },
         ));
         let conn = Self {
@@ -329,9 +376,17 @@ impl Connection {
             auth_rejected,
             identity_mismatch,
             expected_environment,
+            active_transport,
             panels: Arc::default(),
         };
         (conn, events_rx)
+    }
+
+    /// The transport currently active for this connection (`ws-v2-json`, `ws-v3-binary`, or
+    /// `quic-v3`).
+    #[must_use]
+    pub fn active_transport(&self) -> TransportKind {
+        transport_from_u8(self.active_transport.load(Ordering::Acquire))
     }
 
     /// True once the server refused the WebSocket handshake with 401 or 403.

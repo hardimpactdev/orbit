@@ -514,8 +514,30 @@ pub async fn serve_with_instances(
             host.settlement_wake.clone(),
         )
     });
+    let table = Arc::new(method_table(&deps));
+    let quic_listener = if !inert && crate::quic::enabled() {
+        match crate::quic::QuicListener::start(
+            &state_dir,
+            addr,
+            table.clone(),
+            auth.clone(),
+            Some(engine.clone()),
+            environment.environment_id().to_owned(),
+        ) {
+            Ok(listener) => {
+                deps.quic = Some(listener.endpoint_info());
+                Some(listener)
+            }
+            Err(error) => {
+                eprintln!("conn-server: QUIC listener unavailable (falling back to WS): {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let state = AppState {
-        table: Arc::new(method_table(&deps)),
+        table,
         auth: auth.clone(),
         descriptor: environment.subscribe_descriptor(),
         engine: Some(engine.clone()),
@@ -643,6 +665,7 @@ pub async fn serve_with_instances(
         }
     }
     stop_in_order(StopParts {
+        quic_listener,
         managed_server,
         settlement,
         worktree_cleanup,
@@ -665,6 +688,7 @@ pub async fn serve_with_instances(
 }
 
 struct StopParts<'a> {
+    quic_listener: Option<crate::quic::QuicListener>,
     managed_server: Option<tokio::task::JoinHandle<()>>,
     settlement: Option<tokio::task::JoinHandle<()>>,
     worktree_cleanup: Option<crate::worktree_cleanup::Running>,
@@ -681,6 +705,7 @@ struct StopParts<'a> {
 /// told the listener to stop.
 async fn stop_in_order(parts: StopParts<'_>) {
     let StopParts {
+        quic_listener,
         managed_server,
         settlement,
         worktree_cleanup,
@@ -690,6 +715,10 @@ async fn stop_in_order(parts: StopParts<'_>) {
         engine,
         laravel_app,
     } = parts;
+    // Stop QUIC ingress before draining settlement/engine so no new QUIC RPC enters shutdown.
+    if let Some(quic) = quic_listener {
+        quic.stop();
+    }
     if let Some(managed) = managed_server {
         managed.abort();
     }

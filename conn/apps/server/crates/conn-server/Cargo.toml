@@ -21,6 +21,7 @@ conn-text-generation.workspace = true
 conn-pull-requests.workspace = true
 conn-preview.workspace = true
 conn-ws.workspace = true
+conn-proto.workspace = true
 conn-contract.workspace = true
 # The Gateway's typed operations and models (`gen` stays off: no generator crates).
 conn-gateway-api.workspace = true
@@ -71,6 +72,8 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 futures-util = { workspace = true, features = ["sink"] }
 # The main `/ws` socket with permessage-deflate (RFC 7692), which tungstenite lacks. No TLS
