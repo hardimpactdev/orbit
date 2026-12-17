@@ -416,8 +416,9 @@ pub struct Hooks {
     /// Starts again the replica refreshes on a Node that failed because a Node was not ready, once it came online,
     /// newly reported its settings applied, or finished a blocking Node Operation.
     pub retry_replicas: Option<fn(AppState, String)>,
-    /// Starts again any enabled replica refresh that missed a deployment or was deferred behind a Gateway release.
-    pub retry_all_replicas: Option<fn(AppState)>,
+    /// Starts again enabled replica refreshes that missed a deployment or failed with a readiness error
+    /// after a blocking Gateway release settles (never bypassing the non-startup readiness allowlist).
+    pub retry_deferred_replicas: Option<fn(AppState)>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
     pub converge_runtimes: Option<ConvergeRuntimes>,
 }

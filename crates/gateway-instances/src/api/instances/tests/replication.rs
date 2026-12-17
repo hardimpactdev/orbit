@@ -6,7 +6,7 @@ fn replica_app() -> Application {
     crate::app::testing_with(|s| {
         s.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
         s.hooks.retry_replicas = Some(crate::api::instances::replicas::retry_on);
-        s.hooks.retry_all_replicas = Some(crate::api::instances::replicas::retry_all);
+        s.hooks.retry_deferred_replicas = Some(crate::api::instances::replicas::retry_deferred_all);
         let fail_retire = std::sync::atomic::AtomicBool::new(true);
         let agent = crate::bus::fake::Agent::new(move |kind, p| {
             let mut identity = json!({"container":"c".repeat(64),"inner":null});
@@ -1282,4 +1282,64 @@ async fn replica_refresh_and_retry_defer_during_gateway_release_and_node_converg
     let after_converge = refreshed(&s, id, "remote", &after_gw["operation_id"]).await;
     assert_eq!(after_converge["readiness"], "ready", "{after_converge}");
     assert_eq!(after_converge["verified_version"], "9999999");
+}
+
+#[laravel::test(app=replica_app)]
+async fn deferred_wakeup_and_gateway_release_settlement_respect_non_readiness_and_timeout_guards(
+    app: Application,
+) {
+    use crate::api::instances::replicas::{retry, retry_deferred};
+    let s = state(&app).await;
+    let (id, cluster) = fixture(&s).await;
+
+    // 1. Non-readiness errors on the current seed (`instance.replica_capacity`, `instance.replica_lan`)
+    //    must NOT be retried by `retry_deferred` or by `gateway.release` settlement.
+    for code in ["instance.replica_capacity", "instance.replica_lan"] {
+        let failed_id = ended_refresh(id, "remote", cluster, code).await;
+        retry_deferred(&s).await.unwrap();
+        assert_eq!(
+            row(&s, id, "remote").await["operation_id"],
+            failed_id,
+            "retry_deferred must not retry permanent error {code}"
+        );
+
+        let mut gw_release = crate::operations::record(
+            "dev",
+            crate::operations::kinds::GATEWAY_RELEASE,
+            json!({"commit": "2".repeat(40), "trigger": "deploy", "restore_database": false}),
+        )
+        .await
+        .unwrap();
+        gw_release.status = db::Status::Succeeded;
+        gw_release.finished_at = Some(Utc::now());
+        db::finish_operation(&gw_release).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            row(&s, id, "remote").await["operation_id"],
+            failed_id,
+            "gateway.release settlement must not retry permanent error {code}"
+        );
+    }
+
+    // 2. A repeated node-retried timeout (`retry: "node"` + `operation.timed_out`) must ALSO not
+    //    be retried by `retry_deferred` or `gateway.release` settlement, while Gateway boot
+    //    (`retry(&s, None)`) still retries it.
+    let timed_out_again = ended_refresh(id, "remote", cluster, "operation.timed_out").await;
+    db::sql("UPDATE operations SET params = json_set(params, '$.retry', 'node') WHERE id = ?1")
+        .unwrap()
+        .bind(timed_out_again.as_str().unwrap())
+        .update()
+        .await
+        .unwrap();
+    retry_deferred(&s).await.unwrap();
+    assert_eq!(
+        row(&s, id, "remote").await["operation_id"],
+        timed_out_again,
+        "retry_deferred must respect the timed_out_again guard"
+    );
+
+    // Gateway boot (`startup = true`) still retries all non-verified failures.
+    retry(&s, None).await.unwrap();
+    let ready = refreshed(&s, id, "remote", &timed_out_again).await;
+    assert_eq!(ready["readiness"], "ready", "{ready}");
 }

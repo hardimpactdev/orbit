@@ -934,7 +934,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     } else {
         false
     };
-    let retry_all_replicas = gateway_release && !auto_handover_pending;
+    let retry_deferred_replicas = gateway_release && !auto_handover_pending;
     let wake_reason = if matches!(
         op.kind.as_str(),
         crate::operations::kinds::instances::DEPLOY | crate::operations::kinds::INSTANCE_ROLLBACK
@@ -971,8 +971,10 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
                     retry((*state).clone(), node);
                 }
             }
-            if retry_all_replicas && let Some(retry_all) = state.hooks.retry_all_replicas {
-                retry_all((*state).clone());
+            if retry_deferred_replicas
+                && let Some(retry_deferred) = state.hooks.retry_deferred_replicas
+            {
+                retry_deferred((*state).clone());
             }
             if let Some(wake) = state.hooks.wake_auto_deploy {
                 for instance in instances {

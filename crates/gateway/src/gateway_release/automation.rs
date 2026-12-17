@@ -690,9 +690,28 @@ async fn darwin_migration_commit_eligible(
     }
 }
 
+/// Returns the running Gateway commit when an automatic handover fleet rollout is still pending
+/// for it (the exact state where `finish_operation_in_tx` defers `retry_deferred_replicas` so a
+/// handover `node.converge` can start first).
+async fn pending_auto_handover_sha(release: &super::Service) -> Option<String> {
+    let sha = release.settings.current().ok()?.commit;
+    let before = state().await.ok()?;
+    if !before.running() || !before.fleet.gateway_changed(&sha) {
+        return None;
+    }
+    records::verified(&sha)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.trigger == Trigger::Auto)
+        .then_some(sha)
+}
+
 pub(crate) async fn run(gateway: AppState, release: super::Service) {
     let mut fallback = None;
+    let mut woke_handover_replicas_for: Option<String> = None;
     loop {
+        let handover_sha = pending_auto_handover_sha(&release).await;
         let webhook_configured =
             match db::github::webhook_events_ready(db::github::RELEASE_EVENTS).await {
                 Ok(configured) => configured,
@@ -996,6 +1015,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
             },
         )
         .await;
+        let mut wake_handover_replicas = false;
         let pending = match result {
             Ok(Work::Gateway(operation)) => {
                 super::start(&gateway, operation);
@@ -1008,24 +1028,27 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
             }
             Ok(Work::Recheck) => continue,
             Ok(work) => {
-                // If an automatic Gateway handover tick did not start a Linux fleet converge (e.g.
-                // no eligible Linux nodes or a transient source error), release any replica
-                // refreshes that deferred behind the Gateway release.
-                if !matches!(work, Work::WaitForFleet(_))
-                    && let Some(retry_all) = gateway.hooks.retry_all_replicas
-                {
-                    retry_all(gateway.clone());
-                }
+                wake_handover_replicas = !matches!(work, Work::WaitForFleet(_));
                 work_to_wait_for(work)
             }
             Err(err) => {
                 tracing::error!(%err, "check automatic Gateway releases");
-                if let Some(retry_all) = gateway.hooks.retry_all_replicas {
-                    retry_all(gateway.clone());
-                }
+                wake_handover_replicas = true;
                 None
             }
         };
+        // Only when an actual automatic Gateway handover tick did not launch a Linux fleet
+        // converge (e.g. no eligible Linux nodes or a transient source error), wake deferred
+        // replica refreshes at most once per handover SHA — never on steady-state ticks or timers.
+        if wake_handover_replicas
+            && let Some(sha) = handover_sha
+            && woke_handover_replicas_for.as_deref() != Some(sha.as_str())
+        {
+            woke_handover_replicas_for = Some(sha);
+            if let Some(retry_deferred) = gateway.hooks.retry_deferred_replicas {
+                retry_deferred(gateway.clone());
+            }
+        }
         if let Some(pending) = pending {
             tokio::select! {
                 () = wait(&release.wake, &mut fallback, webhook_configured) => {}
