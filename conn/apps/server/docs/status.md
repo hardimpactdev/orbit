@@ -421,39 +421,50 @@ that is the root of another registered project, as written or as it resolves; an
 `delegate_task` with `isolation: "worktree"` from a bound thread. A refusal makes no thread, run or
 folder. The engine never registers a project, creates a folder or falls back to scratch.
 
-A shared `delegate_task` child and a fork of a bound thread inherit the folder, after the engine
-checks the switch and the parent's folder. So does a `create_threads` child, through
+A shared `delegate_task` child, a fork and a bound agent's own subagent launch inherit the folder
+after the engine checks the switch, the parent's exact saved path (a path that now resolves
+elsewhere is refused, never followed) and that no other project owns the folder. So does a `create_threads` child, through
 `Engine::create_thread_in_folder`, which the switch guards and which validates like a launch.
 Every turn and every restart check the folder again. A folder that was removed or retargeted keeps its saved binding and refuses the turn before any provider session. A warm
-session must still be in the folder, and a folder replaced at its path (another device and inode)
-ends the warm session so the next one opens there. A cold resume starts in the folder. Grok and
+session must still be in the folder. Every session records the folder's device and inode when it
+opens (turn start, pre-warm, recovery); a folder replaced at its path ends that session so the
+next one opens there. Before a launch sends its first message, the thread's committed binding
+must be the one this launch chose, so an overlapping launch with the same ids never runs in
+another directory. A cold resume starts in the folder. Grok and
 Antigravity start their agent process in the folder. Codex gets it as the thread's `cwd` on its shared app-server,
 and Claude as the SDK host's `cwd`, as the T3 server does.
 
 Proof (all synthetic, no model):
-- `engine_tests::folder_launch` (17): two folders, non-Git, nested Git, an existing worktree,
-  trailing separator and symlink; launch, retry, warm follow-up and cold resume; shared, forked
-  and isolated children; a removed folder warm and cold; refusals that leave threads, runs,
-  sessions, folders and projects unchanged; the switch off; other-strategy retries and
-  delegations; a replaced folder; root, worktree and legacy controls.
-- conn-mcp `tests::folder_launch` (9): launch, retry, `create_threads` children, shared,
-  isolated and subagent-launch children, refusals and controls.
-- conn-server `tests/folder_launch_acp_lifecycle.rs` (18) and `folder_launch_codex_lifecycle.rs`
-  (6): the real engine drives the real Grok, Antigravity (resume and load agents) and Codex
-  providers. A stub agent logs its own process cwd (Grok, Antigravity); the Codex stub
-  app-server starts a worker process in each turn's `cwd`, and the worker logs `pwd -P`. Both
-  cover two folders, nested Git, an existing worktree, launch retry, warm follow-up, cold
-  resume, a shared child, a missing target and a removed folder.
-- `directory::tests` (12 new), the provider `folder_cwd` tests (8, fresh and cold resume) and
-  one conn-contract test.
+- `engine_tests::folder_launch` (19) and `engine_tests::folder_identity` (2): two folders, non-Git,
+  nested Git, an existing worktree, trailing separator and symlink; launch, retry, warm
+  follow-up and cold resume; shared, forked and isolated children, which keep the exact path and
+  the project; a removed folder warm and cold; refusals that leave threads, runs, sessions,
+  folders and projects unchanged; the switch off; other-strategy retries and delegations;
+  overlapping same-id launches in both orders; a folder replaced before the first turn of a
+  pre-warmed session and after a warm turn; root, worktree and legacy controls.
+- conn-mcp `tests::folder_launch` (9) and `tests::folder_launch_children` (4): launch, retry,
+  `create_threads` children, shared, isolated and subagent-launch children (a retargeted or
+  removed parent folder refused), refusals and controls.
+- conn-server `tests/folder_launch_{acp,codex,claude}_lifecycle.rs` (27, 9, 7): the real engine
+  drives the real Grok, Antigravity (resume and load agents), Codex and Claude providers. The
+  Claude case also runs the real SDK host. Evidence of the actual process directory: a stub
+  agent logs its own process cwd (Grok, Antigravity). The Codex stub app-server and the stub
+  Claude CLI start a worker process in the turn's directory, and the worker logs `pwd -P`. The
+  tests cover two folders, nested Git, an existing worktree, launch retry, warm follow-up, cold
+  resume, a shared child, batch children, a missing target and a removed folder. They also
+  refuse batch children with the switch off and through a retargeted folder.
+- `directory::tests` (12 new), the provider `folder_cwd` tests (Codex 2 and Grok/Antigravity 4,
+  fresh and cold resume; Claude 3 with the real SDK host: fresh, warm, cold) and one conn-contract
+  test.
 
 Base 6be71f91, with the one switch line per test file emptied: 16 of 17 engine, 8 of 9 conn-mcp,
-18 of 18 ACP and 6 of 6 Codex lifecycle tests fail in behavior ("cannot prepare a
-`existing_folder` workspace yet", a shared child of a bound thread made with the switch off, a
-folder beside `root` ignored). The passes are the root, worktree and legacy controls. Claude is
-proven only at the SDK host boundary: the host's `node_modules` cannot be installed offline
-here. `tools/check.sh` passes; `cargo deny` and instances-flow are skipped on this host (tool and
-`npm ci` missing). Left: remote checks (2G-5), terminals and Files (2G-6/7), activation (2G-8), and checkpoints and cleanup (2G-10, owned by #227).
+18 of 18 ACP and 6 of 6 Codex lifecycle tests (the test set at 8d440fc9) fail in behavior
+("cannot prepare a `existing_folder` workspace yet", a shared child of a bound thread made with
+the switch off, a folder beside `root` ignored). The passes are the root, worktree and legacy
+controls. The review-round-4 regressions fail in behavior on 8d440fc9 (with only the test pause
+point added): the pre-warmed session replacement, the overlapping launch, the child ownership
+check, and both retargeted subagent launches. `tools/check.sh` passes all steps, including
+`cargo deny` and instances-flow. Left: remote checks (2G-5), terminals and Files (2G-6/7), activation (2G-8), and checkpoints and cleanup (2G-10, owned by #227).
 Nothing proves the option on an installed server yet (2Z, 2Z-2).
 
 ## Saved thread folders (Phase 2G-2, 2026-12-17)

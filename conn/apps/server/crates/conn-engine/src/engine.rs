@@ -1329,14 +1329,25 @@ impl Inner {
                 crate::directory::FOLDER_LAUNCH_OFF.to_owned(),
             ));
         }
+        // The exact saved path: one that now resolves elsewhere is refused, never followed.
         let folder = crate::directory::resolve(&parent, None)
             .map_err(DispatchError::Rejected)?
             .folder()
             .map(str::to_owned)
             .unwrap_or_default();
-        crate::directory::verify_folder_async(folder)
+        crate::directory::verify_folder_async(folder.clone())
             .await
-            .map_err(DispatchError::Rejected)
+            .map_err(DispatchError::Rejected)?;
+        let project = parent["projectId"].as_str().unwrap_or_default();
+        self.refuse_other_owner(project, &folder)
+            .await
+            .map_err(|(message, internal)| {
+                if internal {
+                    DispatchError::Internal(message)
+                } else {
+                    DispatchError::Rejected(message)
+                }
+            })
     }
 
     async fn delegated_worktree(
@@ -2158,8 +2169,19 @@ impl Inner {
         let folder = crate::directory::canonical_destination_async(folder_path.to_owned())
             .await
             .map_err(|e| (e, false))?;
-        // Every other live project's root, compared as written and as it resolves on disk, so
-        // a project registered through a link still owns its folder.
+        self.refuse_other_owner(project_id, &folder).await?;
+        Ok(folder)
+    }
+
+    /// Refuses `folder` when another live project owns it: its root, compared as written and as
+    /// it resolves on disk, so a project registered through a link still owns its folder. A
+    /// project registered after a thread was bound takes the folder over for new threads too.
+    async fn refuse_other_owner(
+        &self,
+        project_id: &str,
+        folder: &str,
+    ) -> Result<(), (String, bool)> {
+        let folder = folder.to_owned();
         let project = project_id.to_owned();
         let others = self
             .read(move |store| store.projects_snapshot())
@@ -2194,7 +2216,7 @@ impl Inner {
                 false,
             ));
         }
-        Ok(folder)
+        Ok(())
     }
 
     /// T3's `replayCommandReceipt`, before the launch makes anything: a receipt proves
@@ -2528,6 +2550,8 @@ impl Inner {
             if let Some(first) = &first_message {
                 create["initialMessage"] = first.clone();
             }
+            #[cfg(test)]
+            self.test_pause("launch.prepared").await;
             let created = self.dispatch_value(create).await;
             // T3 removes a worktree that no thread recorded.
             self.settle_delegated_worktree(provisioned, &created).await;
@@ -2567,18 +2591,40 @@ impl Inner {
             }
         }
         // The claimed thread must be the launch's project before its first message is sent.
+        // Its committed folder binding must be the one this launch chose, too: an overlapping
+        // launch with the same ids may have committed the thread while this one prepared, and
+        // a replay or reuse must not send this launch's message into another directory.
         let id = thread_id.clone();
-        let claimed_project = self
-            .db(move |store| -> Result<Option<Value>, String> {
+        let claimed = self
+            .db(move |store| -> Result<Option<(Value, Value)>, String> {
                 let tx = store.tx()?;
                 let thread = tx.thread(&id);
                 tx.rollback();
-                Ok(thread?.map(|t| t["projectId"].clone()))
+                Ok(thread?.map(|t| {
+                    let folder = if crate::directory::is_bound(&t) {
+                        t[crate::directory::FOLDER_FIELD].clone()
+                    } else {
+                        Value::Null
+                    };
+                    (t["projectId"].clone(), folder)
+                }))
             })
             .await
             .map_err(|e| (e, true))?;
-        if claimed_project.as_ref() != Some(&input["projectId"]) {
+        let Some((claimed_project, claimed_folder)) = claimed else {
             return Err(("Project identity changed.".into(), false));
+        };
+        if claimed_project != input["projectId"] {
+            return Err(("Project identity changed.".into(), false));
+        }
+        if claimed_folder != launch_folder.as_ref().map_or(Value::Null, |f| json!(f)) {
+            return Err((
+                format!(
+                    "Thread {thread_id} is bound to another folder than this launch chose. \
+                     Conn sends nothing to it."
+                ),
+                false,
+            ));
         }
         let mut resumed = resumed;
         if let Some(mut command) = first_message.filter(|_| separate_message) {

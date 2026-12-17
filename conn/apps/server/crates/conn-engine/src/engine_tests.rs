@@ -52,6 +52,9 @@ mod existing_worktree;
 #[path = "engine_tests/folder_launch.rs"]
 mod folder_launch;
 
+#[path = "engine_tests/folder_identity.rs"]
+mod folder_identity;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);

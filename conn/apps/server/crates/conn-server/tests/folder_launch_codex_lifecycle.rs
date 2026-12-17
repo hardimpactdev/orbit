@@ -205,6 +205,11 @@ impl Rig {
     /// An engine with the folder-launch switch on, over the real Codex provider that starts the
     /// stand-in. The status probe is off, so no check runs a `codex`.
     fn open(&self) -> SqliteEngine {
+        self.open_with_switch(true)
+    }
+
+    /// [`Rig::open`] with the folder-launch switch `on` or off, on the same store.
+    fn open_with_switch(&self, on: bool) -> SqliteEngine {
         let provider: Arc<dyn Provider> = Arc::new(CodexProvider::new(
             "codex".into(),
             CodexConfig {
@@ -221,7 +226,7 @@ impl Rig {
             workspace_root: self.root.to_string_lossy().into_owned(),
         }];
         config.providers = vec![provider];
-        config.folder_launch = true;
+        config.folder_launch = on;
         SqliteEngine::open(config).expect("the engine opens")
     }
 
@@ -817,6 +822,208 @@ async fn codex_a_shared_child_runs_its_worker_in_the_parent_folder() {
     assert!(
         !of_kind(&rig.entries(), "interrupt").is_empty(),
         "Codex was told to interrupt the held turn"
+    );
+    engine.shutdown().await;
+}
+
+/// The `thread.create` of batch child `index` of parent `p1`, as `create_threads` builds it
+/// (`conn-mcp/src/tools/create_threads.rs`): the parent's project, no branch and no worktree
+/// path, created by an agent through MCP, with a first message that names the sending thread.
+fn batch_child(parent: &Value, index: usize, prompt: &str) -> Value {
+    json!({
+        "type": "thread.create", "commandId": format!("batch:{index}"),
+        "threadId": format!("thread:mcp:batch:{index}"),
+        "projectId": parent["thread"]["projectId"], "title": format!("Batch {index}"),
+        "modelSelection": {"instanceId": "codex", "model": "gpt-6-luna"},
+        "runtimeMode": "full-access", "interactionMode": "default",
+        "branch": null, "worktreePath": null,
+        "createdBy": "agent", "creationSource": "mcp",
+        "initialMessage": {
+            "senderThreadId": "p1",
+            "messageId": format!("message:mcp:batch:{index}"),
+            "text": prompt, "attachments": [],
+        },
+    })
+}
+
+/// A batch child created through the engine's folder path. The refusal text, or `None` when
+/// the engine accepted it.
+async fn create_in_folder(engine: &SqliteEngine, command: Value, folder: &str) -> Option<String> {
+    match engine
+        .create_thread_in_folder(from_json(command).unwrap(), folder.to_owned())
+        .await
+    {
+        Ok(_) => None,
+        Err(EngineError::Rejected(e)) => Some(to_json(&e).to_string()),
+        Err(EngineError::Internal(e)) => panic!("internal: {e}"),
+    }
+}
+
+/// A bound parent `p1` whose first turn completed: the engine (switch on) and the parent's
+/// projection.
+async fn finished_parent(rig: &Rig, folder: &str) -> (SqliteEngine, Value) {
+    let engine = rig.open();
+    accepted(&engine, rig.launch("p1", "hi parent", folder)).await;
+    let p = wait_run(&engine, "p1", "run:p1:1", "completed").await;
+    assert_bound(&p, folder, &rig.project);
+    assert_wire_in(&rig.entries(), folder, "parent");
+    assert_workers(&rig.entries(), folder, 1, "parent");
+    (engine, p)
+}
+
+/// Two batch children of a bound parent start in the parent's folder: on the parent's shared
+/// app-server each starts its own thread in the folder, and the worker of each turn runs
+/// there, byte for byte.
+#[tokio::test(flavor = "current_thread")]
+async fn codex_two_batch_children_run_their_workers_in_the_parent_folder() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let rig = Rig::new("batch");
+    let folder = rig.dir("work");
+    let (engine, parent) = finished_parent(&rig, &folder).await;
+    let entries = rig.entries();
+    let app_server = of_kind(&entries, "start");
+    assert_eq!(app_server.len(), 1, "one app-server");
+    let app_server_pid = app_server[0]["pid"].clone();
+
+    let mark = rig.mark();
+    let markers = ["batch-marker-a", "batch-marker-b"];
+    for (index, marker) in markers.iter().enumerate() {
+        let command = batch_child(&parent, index, marker);
+        assert_eq!(create_in_folder(&engine, command, &folder).await, None);
+    }
+    for index in 0..markers.len() {
+        let child = format!("thread:mcp:batch:{index}");
+        let p = wait_run(&engine, &child, &format!("run:{child}:1"), "completed").await;
+        assert_bound(&p, &folder, &rig.project);
+        assert_eq!(p["thread"]["createdBy"], "agent");
+        assert_eq!(p["thread"]["creationSource"], "mcp");
+    }
+    assert_bound(&projection(&engine, "p1").await, &folder, &rig.project);
+
+    let seen = rig.since(mark);
+    assert_wire_in(&seen, &folder, "batch children");
+    assert_workers(&seen, &folder, 2, "batch children");
+    assert!(
+        of_kind(&seen, "start").is_empty(),
+        "the children share the parent's app-server: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|e| e["pid"] == app_server_pid),
+        "every line came from the one app-server: {seen:?}"
+    );
+    assert_eq!(
+        requests(&seen, "thread/start").len(),
+        2,
+        "each child started its own thread: {seen:?}"
+    );
+    assert!(requests(&seen, "thread/resume").is_empty(), "{seen:?}");
+    for marker in markers {
+        assert_eq!(
+            turns_with(&seen, marker).len(),
+            1,
+            "the task {marker} ran in one turn: {seen:?}"
+        );
+    }
+    assert_eq!(shell_threads(&engine).await.as_array().unwrap().len(), 3);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    engine.shutdown().await;
+}
+
+/// With the switch off, a batch child of a bound parent is refused: no thread, no run, no
+/// app-server, no thread request and no worker. The parent's saved binding stays.
+#[tokio::test(flavor = "current_thread")]
+async fn codex_a_batch_child_with_the_switch_off_is_refused_and_starts_no_worker() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let rig = Rig::new("batch-off");
+    let folder = rig.dir("work");
+    let (engine, parent) = finished_parent(&rig, &folder).await;
+    engine.shutdown().await;
+    drop(engine);
+
+    let mark = rig.mark();
+    let engine = rig.open_with_switch(false);
+    let threads = shell_threads(&engine).await;
+    assert_eq!(threads.as_array().unwrap().len(), 1);
+    for index in 0..2 {
+        let command = batch_child(&parent, index, "batch-marker-off");
+        let text = create_in_folder(&engine, command, &folder)
+            .await
+            .expect("a batch child is refused with the switch off");
+        assert!(
+            text.contains(conn_engine::directory::FOLDER_LAUNCH_OFF),
+            "{text}"
+        );
+        assert!(
+            engine
+                .get_thread_projection(ThreadId(format!("thread:mcp:batch:{index}")))
+                .await
+                .is_err(),
+            "a refused child made a thread"
+        );
+    }
+    assert_eq!(shell_threads(&engine).await, threads);
+    assert!(engine.working_threads().await.unwrap().is_empty());
+    assert!(
+        rig.since(mark).is_empty(),
+        "a refused child reached Codex: {:?}",
+        rig.since(mark)
+    );
+    assert_bound(&projection(&engine, "p1").await, &folder, &rig.project);
+    engine.shutdown().await;
+}
+
+/// After the parent's folder is replaced by a symlink to another folder, a batch child is
+/// refused (the engine binds the exact folder, never the one a link resolves to): no thread, no
+/// run, no thread request and no worker, and nothing is written to either folder.
+#[tokio::test(flavor = "current_thread")]
+async fn codex_a_batch_child_after_the_folder_became_a_symlink_is_refused() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let rig = Rig::new("batch-link");
+    let folder = rig.dir("work");
+    let elsewhere = rig.dir("elsewhere");
+    let (engine, parent) = finished_parent(&rig, &folder).await;
+
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+    let threads = shell_threads(&engine).await;
+    assert_eq!(threads.as_array().unwrap().len(), 1);
+    let mark = rig.mark();
+    for index in 0..2 {
+        let command = batch_child(&parent, index, "batch-marker-link");
+        let text = create_in_folder(&engine, command, &folder)
+            .await
+            .expect("a batch child is refused after the folder became a link");
+        assert!(text.contains("now resolves to"), "{text}");
+        assert!(
+            engine
+                .get_thread_projection(ThreadId(format!("thread:mcp:batch:{index}")))
+                .await
+                .is_err(),
+            "a refused child made a thread"
+        );
+    }
+    assert_eq!(shell_threads(&engine).await, threads);
+    assert!(
+        rig.since(mark).is_empty(),
+        "a refused child reached Codex: {:?}",
+        rig.since(mark)
+    );
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    assert!(
+        std::fs::symlink_metadata(&folder)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link stays"
     );
     engine.shutdown().await;
 }

@@ -63,10 +63,13 @@ pub(crate) struct LiveThread {
     /// The folder the session works in. Kept here: archiving deletes the session rows while a
     /// session a fresh run moved aside still runs (worktree cleanup must not remove it).
     pub(crate) cwd: Option<String>,
-    /// For a thread bound to its own folder: the identity (device, inode) of the directory the
-    /// session started in. A folder renamed away and made again at the same path is another
-    /// directory; the session does not continue there.
-    folder_identity: Mutex<Option<(u64, u64)>>,
+    /// For a thread bound to its own folder: the identity (device, inode) of the directory,
+    /// read by `open_live` before the provider opened the session, whoever opened it (a turn,
+    /// a pre-warm or a recovery). A folder renamed away and made again at the same path is
+    /// another directory; the session does not continue there. `None` on a thread that is not
+    /// bound, or when the identity could not be read: a bound thread's session without one
+    /// never continues a turn.
+    folder_identity: Option<(u64, u64)>,
     /// `backgroundTasksEndWithProcess`: releasing the session clears its threads' rosters.
     background_tasks_end_with_process: bool,
     /// The agent tools this session got; revoked when its process ends
@@ -981,6 +984,15 @@ impl Inner {
             host.agent_tools(session)
         });
         drop(grant);
+        // The bound folder's identity, before the provider opens a session in it. It may yield
+        // here: the rule against yielding starts when `open_session` returns. A folder replaced
+        // after this read leaves the session with the older identity, so the next turn reopens.
+        let folder_identity = match crate::directory::resolve(&thread, None) {
+            Ok(crate::directory::ThreadDirectory::Folder(path)) => {
+                crate::directory::folder_identity_async(path).await
+            }
+            _ => None,
+        };
         // A scope answers only for the session that launched it (T3's `agentScope.clear`).
         conn_provider_support::agent_scope::current()
             .clear(thread_id)
@@ -1075,7 +1087,7 @@ impl Inner {
                     .unwrap_or_default()
                     .to_owned(),
                 cwd: provider_session["cwd"].as_str().map(str::to_owned),
-                folder_identity: Mutex::new(None),
+                folder_identity,
                 background_tasks_end_with_process: opened.background_tasks_end_with_process,
                 tools,
                 loaded_key: Mutex::new(None),
@@ -1501,10 +1513,14 @@ impl Inner {
                 || live.instance != instance
                 || context.fresh
                 || context.leaves_side_conversation
-                || lock(&live.folder_identity).is_some_and(|seen| Some(seen) != folder_identity)
+                || (context.folder.is_some()
+                    && live
+                        .folder_identity
+                        .is_none_or(|seen| Some(seen) != folder_identity))
             {
                 // A bound folder replaced at its path is another directory: the warm process
                 // still works in the old one, so it ends and a new session opens at the path.
+                // A session with no identity recorded at open is treated the same way.
                 self.close_session(thread_id).await;
             }
         }
@@ -1530,10 +1546,6 @@ impl Inner {
             }
         };
 
-        // The directory the session works in, the first time it serves this bound folder.
-        if let Some(identity) = folder_identity {
-            lock(&live.folder_identity).get_or_insert(identity);
-        }
         // A warm session must still sit in the bound folder itself.
         if let Some(folder) = &context.folder
             && live.cwd.as_deref() != Some(folder.as_str())

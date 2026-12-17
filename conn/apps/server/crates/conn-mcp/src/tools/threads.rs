@@ -878,12 +878,19 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let strategy = match local_bound_parent(cx, args).await? {
         // A subagent of a thread bound to its own folder works in that folder (Phase 2G-3):
         // the engine checks the folder and its switch as for any folder launch.
+        // The engine canonicalizes a launch folder again, so a saved path that now resolves
+        // elsewhere would bind the child to a different folder than its parent. The saved
+        // folder must still be exactly itself before a launch inherits it.
         Some(folder) => match args.get("workspaceStrategy") {
-            None => json!({"type": "existing_folder", "folderPath": folder}),
+            None => {
+                verify_saved_folder(&folder).await?;
+                json!({"type": "existing_folder", "folderPath": folder})
+            }
             Some(strategy)
                 if strategy["type"] == "existing_folder"
                     && strategy["folderPath"] == folder.as_str() =>
             {
+                verify_saved_folder(&folder).await?;
                 strategy.clone()
             }
             Some(_) => {
@@ -947,6 +954,14 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
         "runId": run.map_or(Value::Null, |r| r["id"].clone()),
         "status": run.map_or(Value::Null, |r| r["status"].clone()),
     }))
+}
+
+/// Refuses a parent's saved folder that no longer resolves to exactly itself, is missing, is
+/// not a directory, cannot be entered, or is empty. Nothing is made before this check.
+async fn verify_saved_folder(folder: &str) -> Result<(), ToolError> {
+    conn_engine::directory::verify_folder_async(folder.to_owned())
+        .await
+        .map_err(|message| fail("invalid_request", message))
 }
 
 /// The folder of the local thread a launch names as its parent (`delegatedFrom` in this

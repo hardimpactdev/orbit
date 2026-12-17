@@ -958,3 +958,126 @@ async fn a_replaced_folder_does_not_reuse_the_warm_session() {
     assert_eq!(cwds(&provider), [json!(folder), json!(folder)]);
     assert_bound(&p, &folder, &rig.project);
 }
+
+/// A shared child or a fork keeps the parent's exact saved path: once that path is a link to
+/// another folder, or another project registers the folder, the request is refused before
+/// any thread, run or session is made.
+#[tokio::test(flavor = "current_thread")]
+async fn children_keep_the_exact_folder_and_its_project() {
+    let rig = Rig::new("child-exact");
+    let folder = rig.dir("work");
+    let elsewhere = rig.dir("elsewhere");
+    let fork = |id: &str, target: &str| {
+        json!({"type": "thread.fork", "commandId": id, "sourceThreadId": "t1",
+            "targetThreadId": target, "sourcePoint": {"type": "run", "runId": "run:t1:1"},
+            "createdBy": "user", "creationSource": "web"})
+    };
+    let (engine, provider) = rig.open(true);
+    accepted(&engine, rig.launch_with("t1", "hang", &folder)).await;
+    until_running(&engine, &provider, "t1").await;
+    let threads = thread_count(&engine).await;
+
+    // Another project registers the folder: neither a shared child nor a fork starts there.
+    engine
+        .call(
+            "projects.mutate",
+            json!({"type": "project.create", "commandId": "p-new", "projectId": "project:new",
+                "title": "New", "workspaceRoot": folder}),
+        )
+        .await
+        .unwrap();
+    let text = refused_dispatch(&engine, delegate("d-owned", "do it", None)).await;
+    assert!(text.contains("is the folder of project"), "{text}");
+    let text = refused_dispatch(&engine, fork("f-owned", "t-owned")).await;
+    assert!(text.contains("is the folder of project"), "{text}");
+    engine
+        .call(
+            "projects.mutate",
+            json!({"type": "project.delete", "commandId": "p-del", "projectId": "project:new"}),
+        )
+        .await
+        .unwrap();
+
+    // The saved path becomes a link to another folder: refused, never followed.
+    std::fs::rename(&folder, rig.path("moved")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+    let text = refused_dispatch(&engine, delegate("d-link", "do it", None)).await;
+    assert!(text.contains("another path"), "{text}");
+    let text = refused_dispatch(&engine, fork("f-link", "t-link")).await;
+    assert!(text.contains("another path"), "{text}");
+
+    for id in [
+        "thread:delegated-task:d-owned",
+        "t-owned",
+        "thread:delegated-task:d-link",
+        "t-link",
+    ] {
+        assert!(
+            engine.get_thread_projection(id.into()).await.is_err(),
+            "{id}"
+        );
+    }
+    assert_eq!(
+        thread_count(&engine).await,
+        threads,
+        "no child or fork thread"
+    );
+    assert_eq!(cwds(&provider).len(), 1, "no session for a refused child");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    assert_bound(&projection(&engine, "t1").await, &folder, &rig.project);
+}
+
+/// Two launches with the same ids overlap: a root launch prepares, a folder launch commits the
+/// idle bound thread meanwhile, then the root launch replays that thread's receipt. Its first
+/// message is not sent into the folder.
+#[tokio::test(flavor = "current_thread")]
+async fn an_overlapping_root_launch_does_not_run_in_a_folder() {
+    let rig = Rig::new("overlap");
+    let folder = rig.dir("work");
+    let (engine, provider) = rig.open(true);
+    let pause = engine.test_pause_at("launch.prepared");
+    let root = engine.launch_thread(rig.root_launch("x"));
+    tokio::pin!(root);
+    tokio::select! {
+        _ = &mut root => panic!("the root launch is held"),
+        () = pause.reached.notified() => {}
+    }
+    accepted(&engine, without_message(rig.launch("x", &folder))).await;
+    pause.resume.notify_one();
+    let text = match root.await {
+        Err(EngineError::Rejected(e)) => e["message"].as_str().unwrap().to_owned(),
+        Ok(done) => panic!("expected a refusal, got {done}"),
+        Err(EngineError::Internal(e)) => panic!("expected a refusal, got {e}"),
+    };
+    assert!(text.contains("bound to another folder"), "{text}");
+    let p = projection(&engine, "x").await;
+    assert_bound(&p, &folder, &rig.project);
+    assert!(run_statuses(&p).is_empty(), "no run in the folder");
+    assert_eq!(session_count(&provider), 0, "no provider session");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!(thread_count(&engine).await, 1);
+
+    // The other order: a folder launch prepares while a root launch commits the thread.
+    let pause = engine.test_pause_at("launch.prepared");
+    let bound = engine.launch_thread(rig.launch("y", &folder));
+    tokio::pin!(bound);
+    tokio::select! {
+        _ = &mut bound => panic!("the folder launch is held"),
+        () = pause.reached.notified() => {}
+    }
+    accepted(&engine, without_message(rig.root_launch("y"))).await;
+    pause.resume.notify_one();
+    let text = match bound.await {
+        Err(EngineError::Rejected(e)) => e["message"].as_str().unwrap().to_owned(),
+        Ok(done) => panic!("expected a refusal, got {done}"),
+        Err(EngineError::Internal(e)) => panic!("expected a refusal, got {e}"),
+    };
+    assert!(text.contains("bound to another folder"), "{text}");
+    let p = projection(&engine, "y").await;
+    assert!(
+        p["thread"]["folderPath"].is_null(),
+        "the root thread stays unbound"
+    );
+    assert!(run_statuses(&p).is_empty(), "no run");
+    assert_eq!(session_count(&provider), 0);
+}
