@@ -34,6 +34,7 @@ pub mod instance_check;
 pub mod instance_publish;
 pub mod jetstream;
 pub mod kv;
+pub mod macos_app_install;
 pub mod macos_signing;
 pub mod maintenance;
 pub mod managed;
@@ -616,6 +617,11 @@ pub mod action {
     /// `.app` ZIP via [`super::macos_signing::AppSignOrder`] or standalone arm64 binary `tar.gz`
     /// via [`super::macos_signing::BinarySignOrder`]).
     pub const MACOS_APP_SIGN: &str = "macos.app_sign";
+    /// Downloads, verifies (SHA-256 + deep `codesign` + Team ID + helpers + optional CEF pin),
+    /// and atomically installs one Gateway-approved signed macOS `.app` release on a managed Mac
+    /// with 1-version local rollback ([`super::macos_app_install::AppInstallOrder`] ->
+    /// [`super::macos_app_install::AppInstallReceipt`]).
+    pub const MACOS_APP_INSTALL: &str = "macos.app_install";
     /// Runs one Hub-approved Conn iOS Polar release phase (`prepare` or `deliver`) on physical
     /// signing host `nick` ([`super::polar_release::PolarOrder`] ->
     /// [`super::polar_release::PolarReceipt`]).
@@ -715,6 +721,7 @@ pub mod action {
         INSTANCE_SPLIT_WORKER_CUTOVER,
         CI_SCALESET_RUN,
         MACOS_APP_SIGN,
+        MACOS_APP_INSTALL,
         MACOS_POLAR_RELEASE,
     ];
 }

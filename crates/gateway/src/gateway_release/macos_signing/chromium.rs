@@ -1176,8 +1176,26 @@ where
                 {
                     Ok(retained) => {
                         let sha = retained.signed.sha256().clone();
-                        let bytes = retained.signed.archive;
+                        let bytes_len = retained.signed.bytes();
                         let op_id = retained.signed.operation.id;
+                        let cef_revision = format!("{}/{}", policy.cef_version, policy.platform);
+                        crate::gateway_release::release_storage::publish_and_prune_after_signing(
+                            &storage_root,
+                            orbit_gateway_core::release_storage::ArtifactKey::MacosChromium,
+                            &cef_revision,
+                            &policy.asset_name,
+                            &retained.retained.artifact,
+                            sha.as_str(),
+                            bytes_len,
+                            op_id,
+                            json!({
+                                "cef_version": policy.cef_version,
+                                "platform": policy.platform,
+                                "source_commit": source_commit,
+                            }),
+                        )
+                        .await;
+                        let bytes = retained.signed.archive;
                         drop(downloaded);
                         (key, op_id, bytes, sha, source_commit, None)
                     }
@@ -1438,6 +1456,23 @@ where
                             &retained.retained.artifact,
                         )
                         .await?;
+                        let cef_revision = format!("{}/{}", policy.cef_version, policy.platform);
+                        crate::gateway_release::release_storage::publish_and_prune_after_signing(
+                            &storage_root,
+                            orbit_gateway_core::release_storage::ArtifactKey::MacosChromium,
+                            &cef_revision,
+                            &policy.asset_name,
+                            &retained.retained.artifact,
+                            sha.as_str(),
+                            bytes_len,
+                            op_id,
+                            json!({
+                                "cef_version": policy.cef_version,
+                                "platform": policy.platform,
+                                "source_commit": candidate.source_commit,
+                            }),
+                        )
+                        .await;
                         (
                             key,
                             op_id,

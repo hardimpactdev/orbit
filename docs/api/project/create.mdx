@@ -24,6 +24,7 @@ description: "Create a Project record in the Gateway."
   - **`generic` Projects**:
     - `node`: optional name of an existing registered node (at most one generic Project per node).
     - `repository_url`, `source_access`, `default_branch`, and `root` are not allowed.
+- **Tasks settings**: `task_orchestration`, `task_pr_mode`, `task_check`, and `task_runner` are not create fields, so sending one returns `422`. Set them with [`project:update`](/api/project/update) once the Project exists.
 - **Idempotent retries**: Repeating `POST /api/v1/projects` with the same `slug` and matching creation fields returns HTTP `200 OK` with the existing Project. An omitted `code` matches the stored code, an omitted `default_branch` matches the stored branch, and an omitted or `null` `instructions` matches whatever is stored. Sending different fields (including different `instructions` text) for an existing `slug` returns `409` (`project.identity_conflict`).
 
 ## Flow
@@ -32,7 +33,7 @@ description: "Create a Project record in the Gateway."
 
 <Accordion title="Changes from Orbit">
 - Replaced `node_id` with `node` name and added the optional `instructions` field directly on the Project record instead of storing agent instructions in Project Documents.
-- Kept the remote repository fact read in the chart as not built yet; task settings (`task_check`, `task_workspace_routed`) are not built yet.
+- Kept the remote repository fact read in the chart as not built yet. `task_check` and `task_workspace_routed` are not built on create: set the Tasks Project settings, including `task_check`, with [`project:update`](/api/project/update).
 - Added the idempotent retry branch (`200 OK`) and built conflict error codes (`project.identity_conflict`, `project.node_conflict`, `project.repository_identity_conflict`, `project.code_conflict`, `project.codes_exhausted`).
 </Accordion>
 

@@ -8,6 +8,7 @@ mod install;
 pub(crate) mod macos_signing;
 pub(crate) mod polar;
 pub(crate) mod records;
+pub(crate) mod release_storage;
 mod swap;
 
 use std::fs;

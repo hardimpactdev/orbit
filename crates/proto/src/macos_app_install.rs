@@ -1,0 +1,920 @@
+//! Shared protocol types, constants, validation, and policy for the `macos.app_install` action.
+//!
+//! `macos.app_install` lets a managed macOS Orbit agent download a signed `.app` release archive
+//! directly from an allowlisted HTTPS presigned object-storage URL, cryptographically verify its
+//! exact byte length, SHA-256 digest, archive containment, deep Apple Developer ID code signature,
+//! bundled helpers, and optional CEF runtime binding, and atomically swap the live `.app` bundle
+//! with 1-version local rollback.
+//!
+//! All order types use `#[serde(deny_unknown_fields)]` with zero arbitrary shell or filesystem
+//! path inputs, and [`AppInstallOrder`] implements a custom [`fmt::Debug`] that always redacts
+//! query parameters and credentials from `download_url`.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::macos_signing::{
+    ApprovedBundle, ApprovedHelper, SignedCefRuntimeBinding, TRUSTED_TEAM_ID,
+    designated_requirement_for, is_valid_source_commit,
+};
+
+/// Maximum compressed `.app` ZIP archive size accepted by `macos.app_install` (1 GiB).
+pub const MAX_APP_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Maximum total uncompressed size permitted across all entries extracted from one `.app` ZIP (2 GiB).
+pub const MAX_APP_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Maximum number of archive entries permitted in one `.app` ZIP.
+pub const MAX_APP_ARCHIVE_ENTRIES: usize = 32_768;
+
+/// Maximum byte length of `download_url`.
+pub const MAX_DOWNLOAD_URL_BYTES: usize = 4096;
+
+/// Maximum number of entries permitted in `allowed_download_hosts`.
+pub const MAX_ALLOWED_DOWNLOAD_HOSTS: usize = 16;
+
+/// Maximum byte length of `release_version`.
+pub const MAX_RELEASE_VERSION_BYTES: usize = 64;
+
+/// Maximum end-to-end budget for one `macos.app_install` order.
+pub const ACTION_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// TCP + TLS connect timeout for direct presigned archive download.
+pub const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Per-chunk read timeout for streaming archive download.
+pub const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Total HTTP download timeout budget for streaming one archive.
+pub const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(420);
+
+/// Exact JSON field names emitted on [`AppInstallReceipt`] when `previous_commit` is present.
+pub const RECEIPT_FIELDS_WITH_PREVIOUS: &[&str] = &[
+    "app",
+    "outcome",
+    "source_commit",
+    "release_version",
+    "archive_sha256",
+    "install_path",
+    "previous_commit",
+    "running_relaunch_needed",
+];
+
+/// Exact JSON field names emitted on [`AppInstallReceipt`] when `previous_commit` is omitted.
+pub const RECEIPT_FIELDS_WITHOUT_PREVIOUS: &[&str] = &[
+    "app",
+    "outcome",
+    "source_commit",
+    "release_version",
+    "archive_sha256",
+    "install_path",
+    "running_relaunch_needed",
+];
+
+/// Stable machine-readable error codes returned by `macos.app_install`.
+pub mod error_code {
+    /// Order JSON or static policy validation failed before touching disk or network.
+    pub const VALIDATION_FAILED: &str = "validation.failed";
+    /// Action arrived on a non-macOS host or a host missing required target scope prerequisites.
+    pub const HOST_REFUSED: &str = "macos_app_install.host_refused";
+    /// Target bundle metadata, destination path, or policy invariants were violated.
+    pub const POLICY_VIOLATION: &str = "macos_app_install.policy_violation";
+    /// Streaming HTTPS download failed, timed out, returned a non-2xx status, or attempted a redirect.
+    pub const DOWNLOAD_FAILED: &str = "macos_app_install.download_failed";
+    /// Downloaded archive byte length or SHA-256 digest did not match the order.
+    pub const DOWNLOAD_MISMATCH: &str = "macos_app_install.download_mismatch";
+    /// Archive structure, entry paths, symlinks, file modes, or bounds violated containment rules.
+    pub const ARCHIVE_INVALID: &str = "macos_app_install.archive_invalid";
+    /// Deep `codesign`, Team ID, authority chain, helper signature, or `Info.plist` verification failed.
+    pub const VERIFY_FAILED: &str = "macos_app_install.verify_failed";
+    /// Atomic swap into the target Applications folder or rollback restoration failed.
+    pub const SWAP_FAILED: &str = "macos_app_install.swap_failed";
+    /// Persisting local install receipt state failed.
+    pub const STATE_FAILED: &str = "macos_app_install.state_failed";
+}
+
+/// Closed set of approved macOS `.app` bundles installable via `macos.app_install`.
+///
+/// New approved apps can be added as new variants without breaking wire compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovedMacApp {
+    /// Conn GPUI desktop Commander (`Conn GPUI.app`, `com.nckrtl.conn`, team `9SVJ4SYB9B`).
+    Commander,
+}
+
+impl ApprovedMacApp {
+    /// Stable lowercase identifier used for local state and rollback paths.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Commander => "commander",
+        }
+    }
+
+    /// Exact `CFBundleIdentifier` and signed CodeDirectory identifier required for this app.
+    #[must_use]
+    pub const fn bundle_id(self) -> &'static str {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui.bundle_id(),
+        }
+    }
+
+    /// Exact top-level `.app` directory name inside the archive and target Applications folder.
+    #[must_use]
+    pub const fn app_name(self) -> &'static str {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui.bundle_name(),
+        }
+    }
+
+    /// Exact Apple Developer TeamIdentifier required on every signed target in this app.
+    #[must_use]
+    pub const fn team_id(self) -> &'static str {
+        match self {
+            Self::Commander => TRUSTED_TEAM_ID,
+        }
+    }
+
+    /// Exact `CFBundleExecutable` value expected in `Contents/Info.plist`.
+    #[must_use]
+    pub const fn executable_name(self) -> &'static str {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui.executable_name(),
+        }
+    }
+
+    /// Bundle-relative path of the main executable (`Contents/MacOS/<CFBundleExecutable>`).
+    #[must_use]
+    pub const fn main_executable_path(self) -> &'static str {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui.main_executable_path(),
+        }
+    }
+
+    /// Exact `Contents/Info.plist` key carrying the immutable 40-character lowercase Git commit SHA.
+    #[must_use]
+    pub const fn source_commit_plist_key(self) -> &'static str {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui.source_commit_plist_key(),
+        }
+    }
+
+    /// Exact nested helpers expected inside this bundle.
+    #[must_use]
+    pub const fn expected_helpers(self) -> &'static [ApprovedHelper] {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui.required_helpers(),
+        }
+    }
+
+    /// Exact bundle-relative paths of all expected nested helper executables.
+    #[must_use]
+    pub const fn expected_helper_paths(self) -> &'static [&'static str] {
+        const COMMANDER_HELPER_PATHS: &[&str] = &[
+            ApprovedHelper::ConnBrowserPanel.relative_path(),
+            ApprovedHelper::ConnDatabaseHelper.relative_path(),
+            ApprovedHelper::ConnCefHelper.relative_path(),
+            ApprovedHelper::ConnCefRenderer.relative_path(),
+        ];
+        match self {
+            Self::Commander => COMMANDER_HELPER_PATHS,
+        }
+    }
+
+    /// Whether `restart_if_running = true` is permitted for this app.
+    ///
+    /// Always `false` for [`Self::Commander`] so an active desktop GUI session is never force-killed.
+    #[must_use]
+    pub const fn allows_restart_if_running(self) -> bool {
+        match self {
+            Self::Commander => false,
+        }
+    }
+
+    /// Strict Apple Developer ID designated requirement for the outer `.app` bundle.
+    #[must_use]
+    pub fn designated_requirement(self) -> String {
+        designated_requirement_for(self.bundle_id())
+    }
+}
+
+impl fmt::Display for ApprovedMacApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+/// Destination Applications folder scope for `macos.app_install`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacAppInstallScope {
+    /// System-wide `/Applications`.
+    Applications,
+    /// Per-user `~/Applications` (resolved from configured `primary_user` home directory).
+    UserApplications,
+}
+
+impl MacAppInstallScope {
+    /// Returns the wire snake_case string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Applications => "applications",
+            Self::UserApplications => "user_applications",
+        }
+    }
+}
+
+impl fmt::Display for MacAppInstallScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed outcome reported by [`AppInstallReceipt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppInstallOutcome {
+    /// Verified release archive was downloaded, checked, and atomically installed.
+    Installed,
+    /// Exact same release commit and archive digest were already installed and verified clean.
+    Unchanged,
+}
+
+impl AppInstallOutcome {
+    /// Returns the wire snake_case string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+impl fmt::Display for AppInstallOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validates a 64-character strictly lowercase hexadecimal SHA-256 digest.
+#[must_use]
+pub fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates a safe release version string (`1..=64` ASCII `[A-Za-z0-9._+-]`, starting and ending
+/// with an alphanumeric character and containing no `..`).
+#[must_use]
+pub fn is_valid_release_version(version: &str) -> bool {
+    if version.is_empty() || version.len() > MAX_RELEASE_VERSION_BYTES || version.contains("..") {
+        return false;
+    }
+    let bytes = version.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// Validates a public DNS hostname suitable for `allowed_download_hosts` and HTTPS URLs.
+///
+/// Rejects IPv4/IPv6 literals, numeric/hex IP shorthands, single-label hostnames, `localhost`,
+/// and local/private DNS suffixes (`.localhost`, `.local`, `.internal`, `.home.arpa`).
+#[must_use]
+pub fn is_valid_public_download_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.ends_with('.') || host.starts_with('.') {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+    }
+    // Reject all-numeric TLDs (also catches shorthand/octal/decimal IPv4 encodings).
+    let Some(tld) = labels.last() else {
+        return false;
+    };
+    if tld.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // Reject 0x... hexadecimal IPv4 label forms.
+    if labels.iter().all(|l| {
+        l.bytes().all(|b| b.is_ascii_digit())
+            || l.strip_prefix("0x")
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) {
+        return false;
+    }
+    true
+}
+
+/// Parses a strict HTTPS download URL and returns its normalized lowercase hostname.
+///
+/// Rejects non-HTTPS schemes, userinfo (`@`), backslashes, whitespace/control chars, fragments
+/// (`#`), empty/invalid ports, IP literals, localhost, and private DNS suffixes.
+pub fn parse_and_validate_https_host(url: &str) -> Result<String, String> {
+    if url.is_empty() || url.len() > MAX_DOWNLOAD_URL_BYTES {
+        return Err(format!(
+            "download_url length must be within 1..={MAX_DOWNLOAD_URL_BYTES} bytes"
+        ));
+    }
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("download_url must not contain whitespace or control characters".into());
+    }
+    if url.contains('#') {
+        return Err("download_url must not contain a URL fragment".into());
+    }
+    if url.contains('\\') {
+        return Err("download_url must not contain backslashes".into());
+    }
+    let Some(after_scheme) = url.strip_prefix("https://") else {
+        return Err("download_url must use the https:// scheme".into());
+    };
+    let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() {
+        return Err("download_url is missing a host".into());
+    }
+    if authority.contains('@') {
+        return Err("download_url must not contain embedded userinfo credentials".into());
+    }
+    if authority.starts_with('[') || authority.contains(']') {
+        return Err("download_url must not target an IPv6 literal".into());
+    }
+    let host_raw = match authority.rsplit_once(':') {
+        Some((host, port_str)) => {
+            if port_str.is_empty()
+                || port_str.starts_with('0')
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().is_err()
+            {
+                return Err("download_url contains an invalid TCP port".into());
+            }
+            host
+        }
+        None => authority,
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if !is_valid_public_download_host(&host) {
+        return Err(
+            "download_url host must be a valid public DNS hostname (IP literals and localhost/private hosts are refused)"
+                .into(),
+        );
+    }
+    Ok(host)
+}
+
+/// Redacts query parameters, fragments, and embedded userinfo credentials from a URL so presigned
+/// object-storage signatures and tokens never appear in `Debug`, logs, errors, or receipts.
+#[must_use]
+pub fn redact_download_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return "<redacted-url>".into();
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return "<redacted-url>".into();
+    }
+    let without_fragment = rest.split('#').next().unwrap_or(rest);
+    let (before_query, has_query) = match without_fragment.split_once('?') {
+        Some((prefix, _)) => (prefix, true),
+        None => (without_fragment, false),
+    };
+    let (authority, path) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx..]),
+        None => (before_query, ""),
+    };
+    if authority.is_empty() {
+        return "<redacted-url>".into();
+    }
+    let safe_authority = match authority.rsplit_once('@') {
+        Some((_, host_port)) if !host_port.is_empty() => format!("<redacted>@{host_port}"),
+        Some(_) => "<redacted>".into(),
+        None => authority.to_owned(),
+    };
+    if has_query {
+        format!("{scheme}://{safe_authority}{path}?<redacted>")
+    } else {
+        format!("{scheme}://{safe_authority}{path}")
+    }
+}
+
+/// Server-approved sealed order payload for [`crate::action::MACOS_APP_INSTALL`].
+///
+/// Rejects unknown fields so callers cannot inject arbitrary paths, shell commands, or flags.
+/// Implements a custom [`fmt::Debug`] that always redacts `download_url` query parameters and
+/// credentials.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppInstallOrder {
+    /// Closed approved macOS `.app` target.
+    pub app: ApprovedMacApp,
+    /// Immutable 40-character lowercase Git commit SHA of the signed release.
+    pub source_commit: String,
+    /// Strict safe release version string matching `CFBundleShortVersionString`.
+    pub release_version: String,
+    /// Presigned HTTPS download URL for the signed `.app` ZIP archive (never logged or echoed).
+    pub download_url: String,
+    /// Exact allowlist of permitted public DNS download hosts for `download_url`.
+    pub allowed_download_hosts: Vec<String>,
+    /// Exact lowercase 64-character hex SHA-256 digest of the signed `.app` ZIP archive.
+    pub expected_archive_sha256: String,
+    /// Exact byte length of the signed `.app` ZIP archive (`1..=MAX_APP_ARCHIVE_BYTES`).
+    pub expected_archive_bytes: u64,
+    /// Expected `CFBundleIdentifier` and signed CodeDirectory identifier (must match `app.bundle_id()`).
+    pub expected_bundle_id: String,
+    /// Expected Apple Developer TeamIdentifier (must match `9SVJ4SYB9B`).
+    pub expected_team_id: String,
+    /// Optional pinned signed CEF runtime metadata verified against `Contents/Info.plist`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_cef_runtime: Option<SignedCefRuntimeBinding>,
+    /// Target Applications folder (`/Applications` or `~/Applications`).
+    pub install_scope: MacAppInstallScope,
+    /// Whether to restart the app if currently running (must be `false` for `Commander`).
+    #[serde(default)]
+    pub restart_if_running: bool,
+}
+
+impl fmt::Debug for AppInstallOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppInstallOrder")
+            .field("app", &self.app)
+            .field("source_commit", &self.source_commit)
+            .field("release_version", &self.release_version)
+            .field("download_url", &self.redacted_download_url())
+            .field("allowed_download_hosts", &self.allowed_download_hosts)
+            .field("expected_archive_sha256", &self.expected_archive_sha256)
+            .field("expected_archive_bytes", &self.expected_archive_bytes)
+            .field("expected_bundle_id", &self.expected_bundle_id)
+            .field("expected_team_id", &self.expected_team_id)
+            .field("expected_cef_runtime", &self.expected_cef_runtime)
+            .field("install_scope", &self.install_scope)
+            .field("restart_if_running", &self.restart_if_running)
+            .finish()
+    }
+}
+
+impl AppInstallOrder {
+    /// Returns a redacted representation of `download_url` safe for logs and diagnostics.
+    #[must_use]
+    pub fn redacted_download_url(&self) -> String {
+        redact_download_url(&self.download_url)
+    }
+
+    /// Validates all static fail-closed policy invariants before touching disk or network.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic (never containing `download_url` query params or
+    /// credentials) when any field violates the sealed install policy.
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_source_commit(&self.source_commit) {
+            return Err(
+                "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+            );
+        }
+        if !is_valid_release_version(&self.release_version) {
+            return Err(
+                "release_version must be 1..=64 safe ASCII version characters ([A-Za-z0-9._+-], no '..')"
+                    .into(),
+            );
+        }
+        if !is_valid_sha256_hex(&self.expected_archive_sha256) {
+            return Err(
+                "expected_archive_sha256 must be a 64-character lowercase hexadecimal SHA-256 digest"
+                    .into(),
+            );
+        }
+        if self.expected_archive_bytes == 0 || self.expected_archive_bytes > MAX_APP_ARCHIVE_BYTES {
+            return Err(format!(
+                "expected_archive_bytes {} must be within 1..={MAX_APP_ARCHIVE_BYTES}",
+                self.expected_archive_bytes
+            ));
+        }
+        let want_bundle_id = self.app.bundle_id();
+        if self.expected_bundle_id != want_bundle_id {
+            return Err(format!(
+                "expected_bundle_id {:?} does not match approved app {:?} ({want_bundle_id})",
+                self.expected_bundle_id, self.app
+            ));
+        }
+        let want_team_id = self.app.team_id();
+        if self.expected_team_id != want_team_id {
+            return Err(format!(
+                "expected_team_id {:?} does not match trusted team {want_team_id:?}",
+                self.expected_team_id
+            ));
+        }
+        if self.restart_if_running && !self.app.allows_restart_if_running() {
+            return Err(format!(
+                "restart_if_running must be false for approved app {:?}",
+                self.app
+            ));
+        }
+        if let Some(cef) = &self.expected_cef_runtime {
+            cef.validate()?;
+        }
+        if self.allowed_download_hosts.is_empty()
+            || self.allowed_download_hosts.len() > MAX_ALLOWED_DOWNLOAD_HOSTS
+        {
+            return Err(format!(
+                "allowed_download_hosts must contain 1..={MAX_ALLOWED_DOWNLOAD_HOSTS} hosts"
+            ));
+        }
+        for allowed in &self.allowed_download_hosts {
+            if !is_valid_public_download_host(allowed) {
+                return Err(format!(
+                    "allowed_download_hosts entry {allowed:?} is not a valid public DNS hostname"
+                ));
+            }
+        }
+        let host = parse_and_validate_https_host(&self.download_url)?;
+        let host_allowed = self
+            .allowed_download_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&host));
+        if !host_allowed {
+            return Err(format!(
+                "download_url host {host:?} is not in allowed_download_hosts"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Sanitized typed receipt returned by [`crate::action::MACOS_APP_INSTALL`].
+///
+/// Never carries download URLs, presigned tokens, credentials, or raw tool output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppInstallReceipt {
+    /// Approved macOS app that was installed or verified unchanged.
+    pub app: ApprovedMacApp,
+    /// Closed install outcome (`"installed"` or `"unchanged"`).
+    pub outcome: AppInstallOutcome,
+    /// Verified 40-character lowercase Git commit SHA installed on disk.
+    pub source_commit: String,
+    /// Verified release version string installed on disk.
+    pub release_version: String,
+    /// Verified lowercase 64-hex SHA-256 digest of the installed release archive.
+    pub archive_sha256: String,
+    /// Canonical destination `.app` bundle path on the macOS host.
+    pub install_path: String,
+    /// Previously installed commit SHA recorded before this install, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_commit: Option<String>,
+    /// True when the app is currently running and requires a user relaunch to pick up the new binary.
+    pub running_relaunch_needed: bool,
+}
+
+impl AppInstallReceipt {
+    /// Verifies this receipt matches the Hub-approved [`AppInstallOrder`] and static policy.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic when any receipt field disagrees with `order` or
+    /// violates static sanitization/path bounds.
+    pub fn validate_against(&self, order: &AppInstallOrder) -> Result<(), String> {
+        if self.app != order.app {
+            return Err(format!(
+                "receipt app {:?} does not match order app {:?}",
+                self.app, order.app
+            ));
+        }
+        if self.source_commit != order.source_commit {
+            return Err("receipt source_commit does not match order".into());
+        }
+        if self.release_version != order.release_version {
+            return Err("receipt release_version does not match order".into());
+        }
+        if self.archive_sha256 != order.expected_archive_sha256 {
+            return Err("receipt archive_sha256 does not match order".into());
+        }
+        if let Some(prev) = &self.previous_commit
+            && !is_valid_source_commit(prev)
+        {
+            return Err("receipt previous_commit must be a 40-char lowercase Git SHA".into());
+        }
+        let expected_suffix = format!("/Applications/{}", order.app.app_name());
+        match order.install_scope {
+            MacAppInstallScope::Applications => {
+                if self.install_path != expected_suffix {
+                    return Err(format!(
+                        "receipt install_path {:?} does not match {expected_suffix:?}",
+                        self.install_path
+                    ));
+                }
+            }
+            MacAppInstallScope::UserApplications => {
+                if !self.install_path.starts_with('/')
+                    || !self.install_path.ends_with(&expected_suffix)
+                    || self.install_path.contains("..")
+                {
+                    return Err(format!(
+                        "receipt install_path {:?} is invalid for user_applications scope",
+                        self.install_path
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::macos_signing::{CEF_PLATFORM, CEF_VERSION, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex};
+
+    const SAMPLE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const PREV_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SAMPLE_CEF_SHA: &str = "11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff";
+    const SECRET_SIG: &str = "SUPER_SECRET_PRESIGNED_SIGNATURE_VALUE_999";
+
+    fn sample_order() -> AppInstallOrder {
+        AppInstallOrder {
+            app: ApprovedMacApp::Commander,
+            source_commit: SAMPLE_COMMIT.into(),
+            release_version: "0.4.2-main.12".into(),
+            download_url: format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/commander/Conn-GPUI.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
+            ),
+            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
+            expected_archive_sha256: SAMPLE_SHA.into(),
+            expected_archive_bytes: 42_000_000,
+            expected_bundle_id: "com.nckrtl.conn".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: Some(
+                SignedCefRuntimeBinding::new(
+                    CEF_VERSION,
+                    CEF_PLATFORM,
+                    Sha256Hex::parse(SAMPLE_CEF_SHA).expect("cef sha"),
+                    MIN_CEF_SIGNED_ZIP_BYTES,
+                )
+                .expect("cef binding"),
+            ),
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        }
+    }
+
+    #[test]
+    fn valid_order_round_trips_and_validates() {
+        let order = sample_order();
+        order.validate().expect("valid order");
+
+        let wire = serde_json::to_value(&order).expect("serialize");
+        assert_eq!(wire["app"], json!("commander"));
+        assert_eq!(wire["install_scope"], json!("applications"));
+        assert_eq!(wire["restart_if_running"], json!(false));
+
+        let decoded: AppInstallOrder = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(decoded, order);
+        decoded.validate().expect("decoded order valid");
+    }
+
+    #[test]
+    fn debug_and_redaction_never_expose_presigned_query_or_credentials() {
+        let order = sample_order();
+        let debug_str = format!("{order:?}");
+        assert!(
+            !debug_str.contains(SECRET_SIG),
+            "Debug must never expose presigned signature: {debug_str}"
+        );
+        assert!(
+            !debug_str.contains("X-Amz-Signature"),
+            "Debug must never expose query parameter names: {debug_str}"
+        );
+        assert!(
+            debug_str.contains("https://orbit-releases.eu-central.upcloudobjects.com/commander/Conn-GPUI.zip?<redacted>"),
+            "Debug must show redacted URL: {debug_str}"
+        );
+
+        assert_eq!(
+            redact_download_url("https://user:supersecret@example.com/a/b.zip?token=xyz#frag"),
+            "https://<redacted>@example.com/a/b.zip?<redacted>"
+        );
+        assert_eq!(
+            redact_download_url("https://example.com/a/b.zip"),
+            "https://example.com/a/b.zip"
+        );
+        assert_eq!(redact_download_url("not a url"), "<redacted-url>");
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_invalid_policy_inputs() {
+        let base_wire = serde_json::to_value(sample_order()).expect("serialize");
+
+        for extra_key in ["shell", "install_dir", "script", "extra"] {
+            let mut wire = base_wire.clone();
+            wire[extra_key] = json!("injected");
+            assert!(
+                serde_json::from_value::<AppInstallOrder>(wire).is_err(),
+                "unknown field {extra_key} must be rejected"
+            );
+        }
+
+        // Unknown app variant rejected.
+        let mut bad_app = base_wire.clone();
+        bad_app["app"] = json!("arbitrary_app");
+        assert!(serde_json::from_value::<AppInstallOrder>(bad_app).is_err());
+
+        // Uppercase or short commit rejected.
+        let mut bad_commit = sample_order();
+        bad_commit.source_commit = SAMPLE_COMMIT.to_ascii_uppercase();
+        assert!(bad_commit.validate().is_err());
+        bad_commit.source_commit = "0123456".into();
+        assert!(bad_commit.validate().is_err());
+
+        // Bad release_version rejected.
+        for bad_ver in ["", "../1.0", "1.0;rm", "1.0 2.0", "-1.0", "1.0-", "1..0"] {
+            let mut order = sample_order();
+            order.release_version = bad_ver.into();
+            assert!(
+                order.validate().is_err(),
+                "bad release_version {bad_ver:?} must fail"
+            );
+        }
+
+        // Uppercase or short SHA-256 rejected.
+        let mut bad_sha = sample_order();
+        bad_sha.expected_archive_sha256 = SAMPLE_SHA.to_ascii_uppercase();
+        assert!(bad_sha.validate().is_err());
+        bad_sha.expected_archive_sha256 = "abcd".into();
+        assert!(bad_sha.validate().is_err());
+
+        // Zero or oversized archive bytes rejected.
+        let mut bad_bytes = sample_order();
+        bad_bytes.expected_archive_bytes = 0;
+        assert!(bad_bytes.validate().is_err());
+        bad_bytes.expected_archive_bytes = MAX_APP_ARCHIVE_BYTES + 1;
+        assert!(bad_bytes.validate().is_err());
+
+        // Mismatched bundle_id or team_id rejected.
+        let mut bad_bundle = sample_order();
+        bad_bundle.expected_bundle_id = "com.evil.app".into();
+        assert!(bad_bundle.validate().is_err());
+
+        let mut bad_team = sample_order();
+        bad_team.expected_team_id = "EVILTEAM01".into();
+        assert!(bad_team.validate().is_err());
+
+        // Commander must never allow restart_if_running = true.
+        let mut bad_restart = sample_order();
+        bad_restart.restart_if_running = true;
+        assert!(bad_restart.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_non_https_private_ip_localhost_and_unlisted_download_urls() {
+        let bad_urls = [
+            "http://orbit-releases.eu-central.upcloudobjects.com/app.zip",
+            "file:///tmp/app.zip",
+            "https://127.0.0.1/app.zip",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/app.zip",
+            "https://[::1]/app.zip",
+            "https://localhost/app.zip",
+            "https://sub.localhost/app.zip",
+            "https://mini.local/app.zip",
+            "https://service.internal/app.zip",
+            "https://user:pass@orbit-releases.eu-central.upcloudobjects.com/app.zip",
+            "https://orbit-releases.eu-central.upcloudobjects.com/app.zip#frag",
+            "https://orbit-releases.eu-central.upcloudobjects.com\\evil.com/app.zip",
+            "https://orbit-releases.eu-central.upcloudobjects.com:0/app.zip",
+            "https://evil.example.com/app.zip",
+        ];
+
+        for url in bad_urls {
+            let mut order = sample_order();
+            order.download_url = url.into();
+            assert!(order.validate().is_err(), "URL {url:?} must be rejected");
+        }
+
+        // Empty or private allowlist entries rejected.
+        let mut empty_allow = sample_order();
+        empty_allow.allowed_download_hosts.clear();
+        assert!(empty_allow.validate().is_err());
+
+        for bad_host in [
+            "127.0.0.1",
+            "localhost",
+            "mini.local",
+            "*.example.com",
+            "singlelabel",
+        ] {
+            let mut order = sample_order();
+            order.allowed_download_hosts = vec![bad_host.into()];
+            assert!(
+                order.validate().is_err(),
+                "allowlist host {bad_host:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_round_trips_validates_and_carries_no_urls_or_secrets() {
+        let order = sample_order();
+        let receipt = AppInstallReceipt {
+            app: ApprovedMacApp::Commander,
+            outcome: AppInstallOutcome::Installed,
+            source_commit: SAMPLE_COMMIT.into(),
+            release_version: "0.4.2-main.12".into(),
+            archive_sha256: SAMPLE_SHA.into(),
+            install_path: "/Applications/Conn GPUI.app".into(),
+            previous_commit: Some(PREV_COMMIT.into()),
+            running_relaunch_needed: true,
+        };
+        receipt.validate_against(&order).expect("valid receipt");
+
+        let wire = serde_json::to_value(&receipt).expect("serialize");
+        let keys: BTreeSet<&str> = wire
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, RECEIPT_FIELDS_WITH_PREVIOUS.iter().copied().collect());
+        assert_eq!(wire["outcome"], json!("installed"));
+        let serialized_text = serde_json::to_string(&receipt).expect("json");
+        assert!(!serialized_text.contains("https://"));
+        assert!(!serialized_text.contains(SECRET_SIG));
+
+        let decoded: AppInstallReceipt = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(decoded, receipt);
+
+        // Receipt without previous_commit omits the optional key.
+        let unchanged = AppInstallReceipt {
+            outcome: AppInstallOutcome::Unchanged,
+            previous_commit: None,
+            running_relaunch_needed: false,
+            ..receipt.clone()
+        };
+        unchanged.validate_against(&order).expect("valid unchanged");
+        let wire2 = serde_json::to_value(&unchanged).expect("serialize");
+        let keys2: BTreeSet<&str> = wire2
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys2,
+            RECEIPT_FIELDS_WITHOUT_PREVIOUS.iter().copied().collect()
+        );
+
+        // Mismatched receipt fields fail validation.
+        let mut wrong_path = receipt;
+        wrong_path.install_path = "/tmp/Conn GPUI.app".into();
+        assert!(wrong_path.validate_against(&order).is_err());
+    }
+
+    #[test]
+    fn approved_commander_metadata_matches_signing_policy() {
+        let app = ApprovedMacApp::Commander;
+        assert_eq!(app.bundle_id(), "com.nckrtl.conn");
+        assert_eq!(app.app_name(), "Conn GPUI.app");
+        assert_eq!(app.team_id(), "9SVJ4SYB9B");
+        assert_eq!(app.expected_helpers().len(), 4);
+        assert_eq!(app.expected_helper_paths().len(), 4);
+        assert!(!app.allows_restart_if_running());
+    }
+}

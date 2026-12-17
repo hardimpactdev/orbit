@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for disk/tmpfs checks in fanout-guard.sh, stale target pruning in fanout-prune.sh,
-# and tmpfs target refusal in dev/cargo.sh.
+# and tmpfs target refusal in dev/cargo.sh, with and without build slots.
 #   bash dev/fanout/tests/disk-guard.test.sh
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -112,5 +112,44 @@ check "dev/cargo.sh explains tmpfs refusal" "$(grep -c 'RAM-backed tmpfs' <<<"$o
 
 out=$(env MIG_PROC_MOUNTS="$fake_proc/mounts" bash "$REPO/dev/cargo.sh" check --target-dir=/tmp/bad-target 2>&1); rc=$?
 check "dev/cargo.sh refuses --target-dir=/tmp on tmpfs" "$rc" 2
+
+# --- 4. without build slots (no flock), dev/cargo.sh still refuses tmpfs /tmp before running plain cargo ---
+noslot_bin="$tmp/noslot-bin"
+mkdir -p "$noslot_bin"
+for tool in awk dirname getent id uname; do
+  tool_path=$(command -v "$tool") && ln -s "$tool_path" "$noslot_bin/$tool"
+done
+printf '#!/bin/sh\nprintf "%%s|" "$#" "$@"\nexit 7\n' >"$noslot_bin/cargo"
+chmod +x "$noslot_bin/cargo"
+echo "/dev/sda1 /tmp ext4 rw 0 0" >"$tmp/disk-mounts"
+bash_bin=$(command -v bash)
+run_noslot() { env PATH="$noslot_bin" MIG_PROC_MOUNTS="$1" "$bash_bin" "$REPO/dev/cargo.sh" "${@:2}"; }
+
+out=$(run_noslot "$fake_proc/mounts" build --target-dir /tmp/bad-target 2>&1); rc=$?
+check "dev/cargo.sh without flock refuses --target-dir on tmpfs /tmp" "$rc" 2
+check "dev/cargo.sh without flock skips cargo after the tmpfs refusal" "$(grep -c 'no build slots' <<<"$out")" 0
+
+out=$(run_noslot "$tmp/disk-mounts" build --target-dir /tmp/ok "a b" "" 2>/dev/null); rc=$?
+check "dev/cargo.sh without flock runs plain cargo off tmpfs" "$out" "5|build|--target-dir|/tmp/ok|a b||"
+check "dev/cargo.sh without flock keeps cargo's exit status" "$rc" 7
+
+out=$(run_noslot "$fake_proc/mounts" 2>/dev/null); rc=$?
+check "dev/cargo.sh without flock passes zero arguments" "$out" "0|"
+check "dev/cargo.sh without flock keeps the zero-argument exit status" "$rc" 7
+
+# --- 5. a --target-dir after `--` belongs to the program cargo runs, so dev/cargo.sh passes it through ---
+out=$(run_noslot "$fake_proc/mounts" run -- --target-dir /tmp/output --target-dir=/tmp/output "" 2>/dev/null); rc=$?
+check "dev/cargo.sh ignores --target-dir after --" "$out" "6|run|--|--target-dir|/tmp/output|--target-dir=/tmp/output||"
+check "dev/cargo.sh keeps cargo's exit status after --" "$rc" 7
+
+out=$(run_noslot "$fake_proc/mounts" run --target-dir /tmp/output -- --target-dir /tmp/output 2>&1); rc=$?
+check "dev/cargo.sh refuses --target-dir on tmpfs before --" "$rc" 2
+
+out=$(run_noslot "$fake_proc/mounts" run --target-dir=/tmp/output -- x 2>&1); rc=$?
+check "dev/cargo.sh refuses --target-dir= on tmpfs before --" "$rc" 2
+
+out=$(run_noslot "$fake_proc/mounts" run --target-dir -- --target-dir=/tmp/output 2>/dev/null); rc=$?
+check "dev/cargo.sh stops at -- even right after --target-dir" "$out" "4|run|--target-dir|--|--target-dir=/tmp/output|"
+check "dev/cargo.sh keeps cargo's exit status at --target-dir --" "$rc" 7
 
 exit "$fail"
