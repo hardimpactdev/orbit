@@ -11,7 +11,10 @@ use orbit_incus::{DeviceRequest, FileOwner, FilePath, Inner, Local, Session, Sta
 use super::{AGENT_UID, WORKSPACE, incus::incus_error};
 
 const GIT_HELPER: &str = "credential.https://github.com.helper";
+const GIT_HELPER_PATHS: &str = "credential.https://github.com.useHttpPath";
 const GH_WRAPPER: &str = "/usr/local/bin/gh";
+/// What `gh` says in a restricted clone, which has no GitHub credential.
+const GH_DISABLED: &str = "gh is disabled inside Orbit task instances; commit locally on the task branch and Orbit publishes for you.";
 const WAIT: Duration = Duration::from_secs(60);
 
 /// The mount contains only the listener. It lives in a stable location across agent restarts and Instance transfers.
@@ -64,6 +67,11 @@ export GH_TOKEN
 exec /usr/bin/gh "$@"
 "#
     )
+}
+
+/// The `gh` of a restricted clone: it refuses every call with [`GH_DISABLED`] instead of a failed socket request.
+fn gh_disabled() -> String {
+    format!("#!/bin/sh\necho '{GH_DISABLED}' >&2\nexit 1\n")
 }
 
 /// Converges the read-only mount of the agent's socket directory into this development Instance.
@@ -206,26 +214,12 @@ fn write_helpers(
     name: &str,
 ) -> Result<String, String> {
     let deadline = Instant::now() + WAIT;
-    for directory in ["/usr/local/libexec", "/usr/local/bin"] {
-        let path = FilePath::new(project, name, directory).map_err(incus_error)?;
-        if client
-            .stat_file(path, deadline)
-            .map_err(incus_error)?
-            .is_none()
-        {
-            client
-                .make_dir(
-                    path,
-                    FileOwner {
-                        uid: 0,
-                        gid: 0,
-                        mode: 0o755,
-                    },
-                    deadline,
-                )
-                .map_err(incus_error)?;
-        }
-    }
+    make_directories(
+        client,
+        project,
+        name,
+        &["/usr/local/libexec", "/usr/local/bin"],
+    )?;
     let helper_path = format!("/usr/local/libexec/{prefix}-git-credential");
     for (path, body) in [(&*helper_path, helper()), (GH_WRAPPER, gh_wrapper())] {
         let path = FilePath::new(project, name, path).map_err(incus_error)?;
@@ -246,6 +240,53 @@ fn write_helpers(
     Ok(helper_path)
 }
 
+/// Makes each missing folder of `directories`, root-owned `0755`.
+fn make_directories(
+    client: &Local,
+    project: &str,
+    name: &str,
+    directories: &[&str],
+) -> Result<(), String> {
+    let deadline = Instant::now() + WAIT;
+    for directory in directories {
+        let path = FilePath::new(project, name, directory).map_err(incus_error)?;
+        if client
+            .stat_file(path, deadline)
+            .map_err(incus_error)?
+            .is_none()
+        {
+            client
+                .make_dir(
+                    path,
+                    FileOwner {
+                        uid: 0,
+                        gid: 0,
+                        mode: 0o755,
+                    },
+                    deadline,
+                )
+                .map_err(incus_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Publishes [`gh_disabled`] over the seed's `gh` wrapper in a restricted clone: a fresh root-owned `0755` file renamed
+/// into place in one step, so whatever the clone left at that path (another owner or mode, a link elsewhere) is never
+/// written through. A link there is refused.
+fn refuse_gh(client: &Local, project: &str, name: &str) -> Result<(), String> {
+    make_directories(client, project, name, &["/usr/local/bin"])?;
+    let path = FilePath::new(project, name, GH_WRAPPER).map_err(incus_error)?;
+    let owner = FileOwner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
+    client
+        .publish_file(path, owner, gh_disabled().as_bytes(), Instant::now() + WAIT)
+        .map_err(incus_error)
+}
+
 /// Installs the guest entry points and updates origin for create, resumed create and deploy.
 pub(super) fn converge(prefix: &str, project: &str, name: &str, url: &str) -> Result<(), String> {
     let files = Local::default();
@@ -253,9 +294,12 @@ pub(super) fn converge(prefix: &str, project: &str, name: &str, url: &str) -> Re
     let guest = Guest::new(project, name)?;
     let instance =
         super::incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
-    if !restricted(&instance) {
+    if restricted(&instance) {
+        guest.disable_clients(&files)?;
+    } else {
         guest.install_clients(&files, prefix)?;
     }
+    guest.configure_identity()?;
     guest.configure_origin(url)
 }
 
@@ -314,6 +358,50 @@ impl<'a> Guest<'a> {
         Ok(())
     }
 
+    /// Gives every checkout in the container [`orbit_git::DEFAULT_USER_NAME`] and [`orbit_git::DEFAULT_USER_EMAIL`] in
+    /// the system Git configuration, where a value is not already set. A global or repository value still wins.
+    fn configure_identity(&self) -> Result<(), String> {
+        let root = Session::default();
+        for (key, value) in [
+            ("user.name", orbit_git::DEFAULT_USER_NAME),
+            ("user.email", orbit_git::DEFAULT_USER_EMAIL),
+        ] {
+            let held = ["/usr/bin/git", "config", "--system", "--get", key];
+            match self.run(&root, &held, WAIT)?.code {
+                0 => continue,
+                // `--get` answers 1 for a key that is not set.
+                1 => {}
+                _ => return Err(format!("github.credentials: cannot read {key}")),
+            }
+            let set = ["/usr/bin/git", "config", "--system", key, value];
+            if self.run(&root, &set, WAIT)?.code != 0 {
+                return Err(format!("github.credentials: cannot configure {key}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A restricted clone keeps its seed's `gh` wrapper and Git helper, whose socket it no longer has: `gh` becomes a
+    /// clear refusal ([`refuse_gh`]) and the helper leaves the system Git configuration, so Git reports no failed
+    /// credential request.
+    fn disable_clients(&self, files: &Local) -> Result<(), String> {
+        refuse_gh(files, self.project, self.name)?;
+        self.remove_credential_helper()
+    }
+
+    /// Removes the GitHub credential helper and its `useHttpPath` from the system Git configuration; nothing else.
+    fn remove_credential_helper(&self) -> Result<(), String> {
+        let root = Session::default();
+        for key in [GIT_HELPER, GIT_HELPER_PATHS] {
+            let command = ["/usr/bin/git", "config", "--system", "--unset-all", key];
+            // `--unset-all` answers 5 for a key that is not set.
+            if !matches!(self.run(&root, &command, WAIT)?.code, 0 | 5) {
+                return Err(format!("github.credentials: cannot remove {key}"));
+            }
+        }
+        Ok(())
+    }
+
     fn install_clients(&self, files: &Local, prefix: &str) -> Result<(), String> {
         let root = Session::default();
         let packages = self.run(
@@ -363,11 +451,7 @@ impl<'a> Guest<'a> {
         for args in [
             ["--replace-all", GIT_HELPER, ""],
             ["--add", GIT_HELPER, helper_path.as_str()],
-            [
-                "--replace-all",
-                "credential.https://github.com.useHttpPath",
-                "true",
-            ],
+            ["--replace-all", GIT_HELPER_PATHS, "true"],
         ] {
             let [option, key, value] = args;
             let command = ["/usr/bin/git", "config", "--system", option, key, value];

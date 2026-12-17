@@ -42,9 +42,10 @@ orbit_git rev-parse --verify "$3^{commit}"
 "#;
 
 /// Makes the workspace (`$PWD`) a checkout of the bundle `$1` (a plain name in the guest's home): `$2`, the base branch,
-/// lands at its tracking ref, and the new branch `$3` starts at `$4`, the pinned commit. `origin` becomes `$5`, the plain
-/// repository URL. The checkout's own `user.name` and `user.email` let the task agent commit without a global Git
-/// identity in the template. Answers HEAD's commit. Every `[[ ]]` ends in `|| exit 1`: macOS bash 3.2 does not stop on a failed
+/// lands at its tracking ref and, unless it is the task branch, at a local branch of the same name, so `git diff
+/// <base>...HEAD` reads as on Linux. The new branch `$3` starts at `$4`, the pinned commit. `origin` becomes `$5`, the
+/// plain repository URL. The checkout's own `user.name` `$6` and `user.email` `$7` let the task agent commit without a
+/// global Git identity in the template. Answers HEAD's commit. Every `[[ ]]` ends in `|| exit 1`: macOS bash 3.2 does not stop on a failed
 /// `[[ ]]` under `-e`.
 const FIRST_CHECKOUT_SCRIPT: &str = r#"
 bundle="$(cd ~ && pwd)/$1"
@@ -54,10 +55,13 @@ orbit_git init --quiet
 orbit_git_with_protocol file -c gc.auto=0 -c maintenance.auto=false bundle verify --quiet -- "$bundle"
 orbit_git_with_protocol file -c gc.auto=0 -c maintenance.auto=false fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules --force -- "$bundle" "+refs/heads/$2:refs/remotes/origin/$2"
 orbit_git checkout --quiet -B "$3" "$4"
+if [[ "$3" != "$2" ]]; then
+  orbit_git update-ref "refs/heads/$2" "refs/remotes/origin/$2"
+fi
 orbit_git config remote.origin.url "$5"
 orbit_git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
-orbit_git config user.name Orbit
-orbit_git config user.email orbit@orbit.test
+orbit_git config user.name "$6"
+orbit_git config user.email "$7"
 head=$(orbit_git rev-parse --verify 'HEAD^{commit}')
 [[ "$head" == "$4" ]] || exit 1
 printf '%s\n' "$head"
@@ -403,6 +407,8 @@ pub(crate) fn first_checkout(
                 source.branch,
                 &commit,
                 source.repository_url,
+                orbit_git::DEFAULT_USER_NAME,
+                orbit_git::DEFAULT_USER_EMAIL,
             ],
             SCRIPT_TIMEOUT,
         )?;
@@ -707,6 +713,8 @@ mod tests {
             guest.git(&["rev-parse", "refs/remotes/origin/main"]),
             pinned
         );
+        // The base is a local branch too, so `git diff main...HEAD` works as on Linux.
+        assert_eq!(guest.git(&["rev-parse", "refs/heads/main"]), pinned);
         assert_eq!(guest.git(&["config", "remote.origin.url"]), url);
         // The task agent commits here without a global identity in the template.
         assert_eq!(guest.git(&["config", "--local", "user.name"]), "Orbit");
@@ -738,6 +746,22 @@ mod tests {
             &json!({"instance_id": 7, "branch": "orbit/task-7", "commit": pinned}),
         )
         .expect("verified");
+    }
+
+    #[test]
+    fn the_first_checkout_of_the_base_branch_itself_lands_on_the_pinned_commit() {
+        let (_, origin, _, pinned) = fixture();
+        let guest = LocalGuest::new();
+        let mut source = first("https://github.com/acme/shop.git");
+        source.branch = "main";
+        let commit = first_checkout(&guest, &origin, None, 7, &source).expect("checkout");
+        assert_eq!(commit, pinned);
+        assert_eq!(guest.git(&["symbolic-ref", "HEAD"]), "refs/heads/main");
+        assert_eq!(guest.git(&["rev-parse", "refs/heads/main"]), pinned);
+        assert_eq!(
+            guest.git(&["rev-parse", "refs/remotes/origin/main"]),
+            pinned
+        );
     }
 
     #[test]
