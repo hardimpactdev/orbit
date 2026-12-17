@@ -34,7 +34,7 @@ An answer that GitHub computed for an older base commit counts as unknown. When 
 
 ## Which tasks qualify
 
-These conditions admit a new round. The Gateway checks them under the task lock, after it has looked for a saved round, so a request and an event racing for the same conflict act once. A saved round that is running or done is replayed, and one that needs recovery follows its own checks (see [Repeats, recovery and publication retry](#repeats-recovery-and-publication-retry)):
+These conditions admit a new round. The Gateway checks them under the task lock, after it has looked for a saved round, so a request and an event racing for the same conflict act once. A saved round that is still active on the current publication is replayed, and one that needs recovery follows its own checks (see [Repeats, recovery and publication retry](#repeats-recovery-and-publication-retry)):
 
 - The record is a top-level task that is `waiting_for_review`, with an approved commit that is also its recorded publication.
 - The pull request is the one this task published: open, not a draft, opened by the Orbit GitHub App on the task's branch.
@@ -56,7 +56,9 @@ No new task, Instance, branch or pull request is created. The round never merges
 
 ## Repeats, recovery and publication retry
 
-A repeat is safe. The Gateway looks for a saved round first. When the task's current pull request has a round for that head and base that is running or done, `task:resolve-conflicts` returns the round's Operation with `outcome: existing` and `replayed: true`, whichever path started it. It sends nothing, reads nothing from GitHub and records nothing. The loser of a race between a signed event and a request ends the same way.
+A repeat is safe. The Gateway looks for a saved round first, keyed by task, pull request, pinned head and pinned base, using the task's recorded publication as the head without reading GitHub. When the current pull request has a round that is pending, running or reviewing and whose pinned head is still the recorded publication, `task:resolve-conflicts` returns the round's Operation with `outcome: existing` and `replayed: true`, whichever path started it. It sends nothing, reads nothing from GitHub and records nothing. The loser of a race between a signed event and a request ends the same way.
+
+A completed round is never replayed this way. Its approved commit is now the publication, so a request after it goes through the new-round checks. When the default branch has moved again and GitHub reports a new conflict on the new head, that request starts a new round; otherwise it gets GitHub's answer, such as `409 tasks.no_conflict`. A repeat with the same `Idempotency-Key` still replays its original Operation.
 
 When the saved round needs recovery, only an explicit `task:resolve-conflicts` resumes it; an event changes nothing. The round's own `turn_failed` or `publish_failed` flag does not count as a hold here, because recovery is what clears it:
 

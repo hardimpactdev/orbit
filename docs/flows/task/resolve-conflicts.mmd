@@ -35,16 +35,19 @@ sequenceDiagram
   %%> Checks:
   %%> - no start, cancel, complete, finish, publication, correction or other round step holds the task (`409 extension.busy`); an event waits for the lock instead
   %%> - everything below is checked again under the lock, so a racing event and request, or two requests, act once
-  alt a saved round for this conflict is active or done
+  alt an active saved round for this pull request
     G->>D: Read the saved round<br/>key · Operation · step
     %%> Checks:
-    %%> - a request matches the task's saved round for its current pull request; an event matches when its pull request, head and base are the round's key, or when the round is still active for that pull request
-    %%> - the round is pending, running, reviewing or completed and needs no recovery: its implementer turn is accepted or done, or its approved commit is published
+    %%> - the round is pending, running or reviewing on the task's current pull request, and its pinned head is still the task's recorded publication head; it needs no recovery: its implementer turn is accepted or done
+    %%> - a request matches on the full key with the locally recorded publication as the head and does not read GitHub: while a round is active the publication has not moved, so its base is the round's pinned base, and one pull request runs at most one round at a time
+    %%> - an event matches when its pull request and head are the round's
+    %%> - a completed round never matches: its approved commit replaced the pinned head as the publication, so a later conflict on the new head, after the default branch moves again, falls through to the new-round checks and starts its own round
     G-->>C: 202 Accepted<br/>the round's Operation · outcome existing · replayed true
     %%> Result:
     %%> - nothing is sent, read from GitHub or recorded again: no second implementer turn, no second fetch, no new round, whichever path started the saved one
     %%> - this is how the loser of a race between a signed event and a request, or a repeated request, ends; an event gets no reply of its own, and the webhook answers GitHub as `github/webhook` describes
     %%> - it comes before the new-round checks below, which a running round would fail with `409 tasks.merge_round_unavailable`
+    %%> - a repeat after the round completed goes through the new-round checks and gets GitHub's answer for the new head, usually `409 tasks.no_conflict`; an `Idempotency-Key` repeat still replays its original Operation (see `operation/show`)
   else a saved round needs recovery
     G->>D: Read the saved round<br/>step · dispatch record · approved commit
     %%> Checks:
