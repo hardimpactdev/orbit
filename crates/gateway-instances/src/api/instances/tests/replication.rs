@@ -1,5 +1,11 @@
 use super::*;
-use crate::{api::tests::finished, db::clusters};
+use crate::{
+    api::{
+        instances::replicas::refresh_enabled,
+        tests::{finished, operation_count},
+    },
+    db::clusters,
+};
 use orbit_proto::action;
 
 fn replica_app() -> Application {
@@ -215,41 +221,171 @@ async fn replicas_gate_remote_creates_and_preserve_local_placement(app: Applicat
     assert_eq!(code(&refused), "instance.replica_ineligible");
 }
 
-#[laravel::test(app=replica_app)]
-async fn replica_completion_cannot_publish_across_a_retake_or_disable(app: Application) {
-    let s = state(&app).await;
-    let (id, _) = fixture(&s).await;
+/// Release one receipt and keep the next step (possibly the next generation) held.
+async fn advance(s: &TestState) {
     let agent = s.bus.agent().unwrap();
-    for (nth, change) in [(4, "retake"), (7, "commit"), (7, "disable")] {
-        let sent = agent
-            .runs()
-            .iter()
-            .filter(|r| r.kind == action::INSTANCE_REPLICA)
-            .count();
-        agent.hold_nth_kind(action::INSTANCE_REPLICA, sent + nth);
-        let op = set(&s, id, "remote", true).await;
-        agent.wait_for_held_receipt().await;
+    assert!(s.bus.release_order(&agent.runs().last().unwrap().order));
+    agent.wait_for_held_receipt().await;
+}
+
+async fn held_transfer(s: &TestState, nth: usize) -> (i64, Value) {
+    let (id, _) = fixture(s).await;
+    let agent = s.bus.agent().unwrap();
+    agent.hold_nth_kind(action::INSTANCE_REPLICA, nth);
+    let op = set(s, id, "remote", true).await;
+    agent.wait_for_held_receipt().await;
+    (id, op)
+}
+
+// The test app has no cleanup worker. Each replica commit signals this Notify.
+async fn replica_committed(s: &TestState) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        s.replica_cleanup.notified(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn assert_follow_up(s: &TestState, id: i64, old: &Value, commit: &str, count: i64) {
+    let agent = s.bus.agent().unwrap();
+    let runs = agent.runs();
+    let probe = &runs.last().unwrap().params;
+    assert_eq!(probe["action"]["step"], "probe");
+    assert_eq!(probe["plan"]["snapshot"], format!("seed-{commit}"));
+    let next = row(s, id, "remote").await;
+    assert_ne!(next["operation_id"], old["id"]);
+    assert_eq!(next["operation_id"], probe["plan"]["generation"]);
+    assert_eq!(next["intended_version"], commit);
+    assert_eq!(operation_count().await, count);
+    replica_committed(s).await;
+    let failed = done(s, old).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["error_code"], "instance.replica_stale");
+    assert_eq!(
+        code(&create(s, feature("remote")).await.1),
+        "instance.default_elsewhere"
+    );
+    s.bus.release_held();
+    replica_committed(s).await;
+    let result = finished(s, next["operation_id"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(operation_count().await, count);
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_coalesces_deployments_and_manual_enable_through_finish(app: Application) {
+    let s = state(&app).await;
+    let (id, op) = held_transfer(&s, 4).await;
+    let initial = db::replicas::revision(id).await.unwrap();
+    for commit in ["abc1234", "def5678"] {
+        idb::set_seed(id, &format!("seed-{commit}"), commit, Utc::now())
+            .await
+            .unwrap();
+        refresh_enabled(&s, id).await.unwrap();
         assert_eq!(set(&s, id, "remote", true).await["id"], op["id"]);
-        if change == "commit" {
-            idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
-                .await
-                .unwrap();
-        } else if change == "disable" {
-            set(&s, id, "remote", false).await;
-        } else {
-            idb::set_seed(id, "seed-abc1234", "abc1234", Utc::now())
-                .await
-                .unwrap();
-        }
-        s.bus.release_held();
-        let result = done(&s, &op).await;
-        assert_eq!(result["status"], "failed", "{result}");
-        assert_eq!(
-            code(&create(&s, feature("remote")).await.1),
-            "instance.default_elsewhere"
-        );
+        let selected = db::replicas::list(id, None).await.unwrap().pop().unwrap();
+        assert_eq!(json!(selected.operation), op["id"]);
+        assert_eq!(selected.revision, initial);
+        assert_eq!(operation_count().await, 1);
     }
-    assert_eq!(list(&s, id).await[0]["readiness"], "disabled");
+    advance(&s).await;
+    assert_eq!(
+        s.bus.agent().unwrap().runs().last().unwrap().params["action"]["step"],
+        "finish"
+    );
+    advance(&s).await; // No second inspect or verify for the stale transfer.
+    assert_follow_up(&s, id, &op, "def5678", 2).await;
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_completion_cannot_publish_across_a_same_commit_retake(app: Application) {
+    let s = state(&app).await;
+    let (id, op) = held_transfer(&s, 7).await;
+    idb::set_seed(id, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    refresh_enabled(&s, id).await.unwrap();
+    assert_eq!(row(&s, id, "remote").await["operation_id"], op["id"]);
+    advance(&s).await;
+    assert_follow_up(&s, id, &op, "abc1234", 2).await;
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_disable_immediately_fences_a_verification(app: Application) {
+    let s = state(&app).await;
+    let (id, op) = held_transfer(&s, 7).await;
+    let disabled = set(&s, id, "remote", false).await;
+    replica_committed(&s).await;
+    assert_eq!(row(&s, id, "remote").await["readiness"], "disabled");
+    s.bus.release_held();
+    replica_committed(&s).await;
+    assert_eq!(
+        done(&s, &op).await["error_code"],
+        "instance.replica_ineligible"
+    );
+    refresh_enabled(&s, id).await.unwrap();
+    assert_eq!(row(&s, id, "remote").await["operation_id"], disabled["id"]);
+    assert_eq!(operation_count().await, 2);
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_reenable_waits_for_the_fenced_transfer_even_on_the_same_seed(app: Application) {
+    let s = state(&app).await;
+    let (id, op) = held_transfer(&s, 7).await;
+    let disabled = set(&s, id, "remote", false).await;
+    replica_committed(&s).await;
+    assert_eq!(done(&s, &disabled).await["status"], "succeeded");
+    assert_eq!(set(&s, id, "remote", true).await["id"], op["id"]);
+    let pending = row(&s, id, "remote").await;
+    assert_eq!(pending["readiness"], "refreshing");
+    assert_eq!(pending["operation_id"], op["id"]);
+    crate::api::instances::replicas::retry(&s, None)
+        .await
+        .unwrap();
+    refresh_enabled(&s, id).await.unwrap();
+    assert_eq!(operation_count().await, 2);
+    advance(&s).await;
+    assert_follow_up(&s, id, &op, "abc1234", 3).await;
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_failure_on_the_current_revision_waits_for_a_retry_signal(app: Application) {
+    let s = state(&app).await;
+    let (id, cluster) = fixture(&s).await;
+    let failed = ended_refresh(id, "remote", cluster, "node.offline").await;
+    refresh_enabled(&s, id).await.unwrap();
+    assert_eq!(row(&s, id, "remote").await["operation_id"], failed);
+    assert_eq!(operation_count().await, 1);
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_waits_for_deploy_to_release_its_committed_seed(app: Application) {
+    let s = state(&app).await;
+    let (id, op) = held_transfer(&s, 7).await;
+    let i = idb::get(id).await.unwrap().unwrap();
+    let mut deploy = crate::operations::instances::record_deploy(&i, None, "manual")
+        .await
+        .unwrap();
+    idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    assert!(s.bus.release_order(&agent.runs().last().unwrap().order));
+    replica_committed(&s).await;
+    refresh_enabled(&s, id).await.unwrap();
+    assert_eq!(operation_count().await, 2);
+    // A later deployment step can fail after the new seed committed.
+    deploy.status = db::Status::Failed;
+    deploy.finished_at = Some(Utc::now());
+    db::finish_operation(&deploy).await.unwrap();
+    agent.wait_for_held_receipt().await;
+    assert_eq!(done(&s, &op).await["error_code"], "instance.replica_stale");
+    assert_eq!(row(&s, id, "remote").await["intended_version"], "def5678");
+    s.bus.release_held();
+    replica_committed(&s).await;
+    assert_eq!(row(&s, id, "remote").await["readiness"], "ready");
+    assert_eq!(operation_count().await, 3);
 }
 
 #[laravel::test(app=replica_app)]

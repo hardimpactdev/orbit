@@ -47,7 +47,7 @@ struct Body {
     enabled: bool,
 }
 
-fn ineligible() -> ApiError {
+pub(crate) fn ineligible() -> ApiError {
     ApiError::conflict(
         "instance.replica_ineligible",
         "Replication requires an active development default with a private LAN address and a different managed app-dev Node in its Cluster.",
@@ -137,13 +137,16 @@ pub(crate) async fn current(
     row: &records::Replica,
 ) -> ApiResult<Plan> {
     let (cluster, plan) = eligible(state, i, &row.destination, row.operation).await?;
-    if row.invalid
-        || !row.enabled
-        || row.cluster_id != cluster
-        || row.source != i.node
-        || i.seed_commit.as_ref() != Some(&row.intended_version)
-        || records::revision(i.id).await? != row.revision
-    {
+    if row.invalid || !row.enabled || row.cluster_id != cluster || row.source != i.node {
+        return Err(ineligible());
+    }
+    if records::revision(i.id).await? != row.revision {
+        return Err(ApiError::conflict(
+            "instance.replica_stale",
+            "The source seed changed.",
+        ));
+    }
+    if i.seed_commit.as_ref() != Some(&row.intended_version) {
         return Err(ineligible());
     }
     Ok(plan)
@@ -195,6 +198,13 @@ async fn list(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
         let op = db::get_operation(row.operation)
             .await?
             .ok_or_else(ineligible)?;
+        let op = if row.enabled && op.input["enabled"] == false {
+            records::open_transfer(i.id, &row.destination)
+                .await?
+                .unwrap_or(op)
+        } else {
+            op
+        };
         let readiness = if !row.enabled {
             "disabled"
         } else if op.status.is_open() {
@@ -216,7 +226,7 @@ async fn list(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
         };
         result.push(json!({"source":row.source,"source_instance_id":i.id,"destination":row.destination,
             "cluster_id":row.cluster_id,"enabled":row.enabled,"intended_version":row.intended_version,
-            "verified_version":row.verified_version,"readiness":readiness,"operation_id":row.operation,
+            "verified_version":row.verified_version,"readiness":readiness,"operation_id":op.id,
             "error_code":error_code,"error":error}));
     }
     Ok(data(result))
@@ -250,10 +260,12 @@ async fn set(
         let (cluster, _) = eligible(&state, &i, &body.destination, Uuid::nil()).await?;
         settled_seed(&i).await?;
         if let Some(row) = records::list(i.id, Some(&body.destination)).await?.pop()
-            && current(&state, &i, &row).await.is_ok()
-            && let Some(op) = db::get_operation(row.operation).await?
+            && let Some(op) = transfer(i.id, &row).await?
             && (op.status.is_open() || verified(&state, &i, &row).await.is_ok())
         {
+            if !row.enabled {
+                records::reenable(i.id, &body.destination).await?;
+            }
             return Ok((op, false));
         }
         Ok((enable(&i, &body.destination, cluster).await?, true))
@@ -311,7 +323,7 @@ async fn rollout_blocks_replica(source: &str, destination: &str) -> db::Result<b
         || db::has_running_node_operation(destination).await?)
 }
 
-/// Called only after the deploy commits and releases its locks. Intent is re-read under the
+/// Called after deployment or replica completion releases its locks. Intent is re-read under the
 /// write transaction, so an operator disabling a destination always wins over a late wake.
 pub fn refresh(state: AppState, id: i64) {
     laravel::task::spawn(async move {
@@ -321,7 +333,7 @@ pub fn refresh(state: AppState, id: i64) {
     });
 }
 
-async fn refresh_enabled(state: &AppState, id: i64) -> db::Result<()> {
+pub(super) async fn refresh_enabled(state: &AppState, id: i64) -> db::Result<()> {
     for row in records::list(id, None)
         .await?
         .into_iter()
@@ -336,9 +348,16 @@ async fn refresh_enabled(state: &AppState, id: i64) -> db::Result<()> {
             };
             if !latest.enabled
                 || latest.source != i.node
-                || latest.revision == records::revision(id).await?
-                || rollout_blocks_replica(&i.node, &latest.destination).await?
+                || operations::instances::busy(id, &[operations::instances::DEPLOY]).await
             {
+                return Ok(None);
+            }
+            if let Some(op) = transfer(id, &latest).await?
+                && (op.status.is_open() || latest.revision == records::revision(id).await?)
+            {
+                return Ok(None);
+            }
+            if rollout_blocks_replica(&i.node, &latest.destination).await? {
                 return Ok(None);
             }
             enable(&i, &latest.destination, latest.cluster_id)
@@ -353,6 +372,18 @@ async fn refresh_enabled(state: &AppState, id: i64) -> db::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A disable fences the old transfer even after re-enable. Once it ends, an enabled
+/// row with no selected transfer needs a fresh generation, even for the same seed.
+async fn transfer(id: i64, row: &records::Replica) -> db::Result<Option<db::Operation>> {
+    let op = db::get_operation(row.operation)
+        .await?
+        .ok_or_else(|| laravel::Error::msg("missing replica Operation"))?;
+    if op.input["enabled"] == false {
+        return records::open_transfer(id, &row.destination).await;
+    }
+    Ok(Some(op))
 }
 
 /// Error codes of a refresh that failed because a Node was not ready. Such a refresh runs again when either Node comes
@@ -415,16 +446,18 @@ async fn retry_with(state: &AppState, node: Option<&str>, startup: bool) -> db::
             let Some(row) = records::list(id, Some(&destination)).await?.pop() else {
                 return Ok(None);
             };
-            let Some(op) = db::get_operation(row.operation).await? else {
+            if !row.enabled || row.source != i.node {
                 return Ok(None);
-            };
-            // One refresh per replica: a running one is left to finish.
-            if !row.enabled || row.source != i.node || op.status.is_open() {
+            }
+            let transfer = transfer(id, &row).await?;
+            if transfer.as_ref().is_some_and(|op| op.status.is_open()) {
                 return Ok(None);
             }
             // A missed deployment always counts. Otherwise the last refresh is for the current seed: retry only one
             // that did not verify, and outside Gateway startup only one that failed because a Node was not ready.
-            if row.revision == records::revision(id).await? {
+            if let Some(op) = transfer
+                && row.revision == records::revision(id).await?
+            {
                 let unready = op
                     .error_code
                     .as_deref()

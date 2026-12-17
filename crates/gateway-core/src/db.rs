@@ -951,8 +951,15 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         orbit_proto::action::INSTANCE_REPLICA | crate::operations::kinds::instances::DESTROY
     ) || crate::operations::kinds::instances::seed_instance(&op.kind, &op.input)
         .is_some();
-    let deployed =
-        op.kind == crate::operations::kinds::instances::DEPLOY && op.status == Status::Succeeded;
+    // A deploy can commit its seed before releasing its hold. Recheck deferred work
+    // even if a later deployment step failed.
+    let refresh_source = match op.kind.as_str() {
+        crate::operations::kinds::instances::DEPLOY => seeded,
+        orbit_proto::action::INSTANCE_REPLICA if op.input["enabled"] == true => {
+            op.input["source_instance_id"].as_i64()
+        }
+        _ => None,
+    };
     // A pre-cutover failure/cancellation of a restricted Linux task transfer frees the slot that
     // `incoming_task_transfer_count` reserved on the destination node; wake queued Linux tasks once
     // this transaction commits and holds have been released.
@@ -973,8 +980,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             if cleanup {
                 state.replica_cleanup.notify_one();
             }
-            if deployed
-                && let Some(source) = seeded
+            if let Some(source) = refresh_source
                 && let Some(refresh) = state.hooks.refresh_replicas
             {
                 refresh((*state).clone(), source);
