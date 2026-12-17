@@ -472,10 +472,10 @@ impl SignedCefRuntimeBinding {
 
 /// Closed set of approved macOS `.app` bundles in the `macos.app_sign` schema.
 ///
-/// Both [`Self::Station`] and [`Self::ConnGpui`] are operable `.app` release signing targets.
-/// [`Self::ConnGpui`] requires its exact four flat helpers under `Contents/MacOS/` and a
-/// Hub-verified [`SignedCefRuntimeBinding`]. Standalone Chromium (CEF) runtime signing is gated
-/// separately via [`ApprovedChromium`].
+/// [`Self::Station`], [`Self::ConnGpui`], and [`Self::OrbitAgent`] are operable `.app` release
+/// signing targets. [`Self::ConnGpui`] requires its exact four flat helpers under
+/// `Contents/MacOS/` and a Hub-verified [`SignedCefRuntimeBinding`]. Standalone Chromium (CEF)
+/// runtime signing is gated separately via [`ApprovedChromium`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedBundle {
@@ -484,6 +484,9 @@ pub enum ApprovedBundle {
     /// Conn GPUI release bundle (`Conn GPUI.app`, `com.nckrtl.conn`) — operable `.app` signing
     /// target gated on a Hub-verified [`SignedCefRuntimeBinding`].
     ConnGpui,
+    /// Orbit Agent Darwin Technician bundle (`Orbit Agent.app`, `dev.hardimpact.orbit-agent`) —
+    /// operable `.app` signing target (zero helpers, zero entitlements).
+    OrbitAgent,
 }
 
 /// Closed set of approved nested helper executables that may be signed inside an [`ApprovedBundle`].
@@ -551,6 +554,7 @@ impl ApprovedBundle {
         match self {
             Self::Station => "Conn Server.app",
             Self::ConnGpui => "Conn GPUI.app",
+            Self::OrbitAgent => "Orbit Agent.app",
         }
     }
 
@@ -560,6 +564,7 @@ impl ApprovedBundle {
         match self {
             Self::Station => "com.nckrtl.conn-server",
             Self::ConnGpui => "com.nckrtl.conn",
+            Self::OrbitAgent => ORBIT_AGENT_IDENTIFIER,
         }
     }
 
@@ -569,6 +574,7 @@ impl ApprovedBundle {
         match self {
             Self::Station => "conn-server",
             Self::ConnGpui => "conn-app",
+            Self::OrbitAgent => ORBIT_AGENT_BINARY_NAME,
         }
     }
 
@@ -578,6 +584,7 @@ impl ApprovedBundle {
         match self {
             Self::Station => "Contents/MacOS/conn-server",
             Self::ConnGpui => "Contents/MacOS/conn-app",
+            Self::OrbitAgent => "Contents/MacOS/orbit-agent",
         }
     }
 
@@ -587,6 +594,7 @@ impl ApprovedBundle {
         match self {
             Self::Station => "AppIcon",
             Self::ConnGpui => "Conn",
+            Self::OrbitAgent => "Orbit",
         }
     }
 
@@ -596,6 +604,7 @@ impl ApprovedBundle {
         match self {
             Self::Station => "Contents/Resources/AppIcon.icns",
             Self::ConnGpui => "Contents/Resources/Conn.icns",
+            Self::OrbitAgent => "Contents/Resources/Orbit.icns",
         }
     }
 
@@ -614,6 +623,7 @@ impl ApprovedBundle {
         match self {
             Self::Station => "ConnServerCommit",
             Self::ConnGpui => "OrbitSourceCommit",
+            Self::OrbitAgent => "OrbitAgentCommit",
         }
     }
 
@@ -621,7 +631,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn permitted_helpers(self) -> &'static [ApprovedHelper] {
         match self {
-            Self::Station => &[],
+            Self::Station | Self::OrbitAgent => &[],
             Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
@@ -644,7 +654,7 @@ impl ApprovedBundle {
         self,
     ) -> &'static [(ApprovedHelper, ApprovedHelper)] {
         match self {
-            Self::Station => &[],
+            Self::Station | Self::OrbitAgent => &[],
             Self::ConnGpui => &[(
                 ApprovedHelper::ConnCefHelper,
                 ApprovedHelper::ConnCefRenderer,
@@ -664,7 +674,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn cef_distribution_plist_keys(self) -> Option<CefDistributionPlistKeys> {
         match self {
-            Self::Station => None,
+            Self::Station | Self::OrbitAgent => None,
             Self::ConnGpui => Some(COMMANDER_CEF_PLIST_KEYS),
         }
     }
@@ -678,12 +688,12 @@ impl ApprovedBundle {
 
     /// Whether `.app` release signing execution is currently enabled for this bundle.
     ///
-    /// Both Agent Station ([`Self::Station`]) and Commander ([`Self::ConnGpui`], gated on a
-    /// Hub-verified [`SignedCefRuntimeBinding`]) are enabled. Standalone Chromium runtime signing
-    /// remains gated separately via [`ApprovedChromium`].
+    /// Agent Station ([`Self::Station`]), Commander ([`Self::ConnGpui`], gated on a Hub-verified
+    /// [`SignedCefRuntimeBinding`]), and Orbit Agent ([`Self::OrbitAgent`]) are enabled.
+    /// Standalone Chromium runtime signing remains gated separately via [`ApprovedChromium`].
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
-        matches!(self, Self::Station | Self::ConnGpui)
+        matches!(self, Self::Station | Self::ConnGpui | Self::OrbitAgent)
     }
 
     /// Strict Apple Developer ID designated requirement for this bundle.
@@ -2696,6 +2706,114 @@ mod tests {
         assert!(
             bad_cef_bytes
                 .validate_against(&cef_order, "orbit-out-mini")
+                .is_err()
+        );
+    }
+
+    fn orbit_agent_order() -> AppSignOrder {
+        AppSignOrder {
+            bundle: ApprovedBundle::OrbitAgent,
+            helpers: Vec::new(),
+            expected_bundle_id: ORBIT_AGENT_IDENTIFIER.into(),
+            release_version: "1.2.3".into(),
+            source_commit: SAMPLE_COMMIT.into(),
+            signed_cef_runtime: None,
+            input: InputArchive {
+                object: ObjectKey::parse("sign-in-00000004").expect("valid key"),
+                sha256: Sha256Hex::parse(SAMPLE_SHA).expect("valid sha"),
+                bytes: 4096,
+            },
+            output_object: ObjectKey::parse("sign-out-0000004").expect("valid key"),
+        }
+    }
+
+    #[test]
+    fn orbit_agent_bundle_policy_order_and_receipt_match_contract() {
+        let bundle = ApprovedBundle::OrbitAgent;
+        assert_eq!(bundle.bundle_name(), "Orbit Agent.app");
+        assert_eq!(bundle.bundle_id(), "dev.hardimpact.orbit-agent");
+        assert_eq!(bundle.executable_name(), "orbit-agent");
+        assert_eq!(bundle.main_executable_path(), "Contents/MacOS/orbit-agent");
+        assert_eq!(bundle.icon_name(), "Orbit");
+        assert_eq!(bundle.icon_relative_path(), "Contents/Resources/Orbit.icns");
+        assert!(bundle.matches_icon_plist_value("Orbit"));
+        assert!(bundle.matches_icon_plist_value("Orbit.icns"));
+        assert!(!bundle.matches_icon_plist_value("AppIcon"));
+        assert!(!bundle.matches_icon_plist_value("Orbit.png"));
+        assert!(!bundle.matches_icon_plist_value("Orbit.icns.icns"));
+        assert!(!bundle.matches_icon_plist_value(""));
+        assert_eq!(bundle.source_commit_plist_key(), "OrbitAgentCommit");
+        assert!(bundle.permitted_helpers().is_empty());
+        assert!(bundle.required_helpers().is_empty());
+        assert!(bundle.identical_presign_helper_pairs().is_empty());
+        assert!(bundle.allowed_entitlements().is_empty());
+        assert!(bundle.cef_distribution_plist_keys().is_none());
+        assert!(!bundle.requires_signed_cef_runtime());
+        assert!(bundle.is_release_signing_enabled());
+        assert_eq!(
+            bundle.designated_requirement(),
+            r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+        );
+
+        let order = orbit_agent_order();
+        order.validate().expect("orbit_agent order valid");
+        let wire = serde_json::to_value(&order).expect("serialize orbit_agent order");
+        assert_eq!(wire["bundle"], json!("orbit_agent"));
+        assert!(
+            wire.get("signed_cef_runtime").is_none(),
+            "OrbitAgent wire JSON must omit signed_cef_runtime"
+        );
+        let back: AppSignOrder = serde_json::from_value(wire.clone()).expect("deserialize");
+        assert_eq!(back, order);
+        let union: SignOrder = serde_json::from_value(wire).expect("deserialize SignOrder");
+        assert_eq!(union, SignOrder::App(order.clone()));
+
+        let mut wrong_id = order.clone();
+        wrong_id.expected_bundle_id = "dev.hardimpact.orbit".into();
+        assert!(wrong_id.validate().is_err());
+
+        let mut with_helper = order.clone();
+        with_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel];
+        assert!(with_helper.validate().is_err());
+
+        let mut with_cef = order.clone();
+        with_cef.signed_cef_runtime = Some(sample_signed_cef_binding());
+        assert!(with_cef.validate().is_err());
+
+        let receipt = AppSignReceipt {
+            bundle: ApprovedBundle::OrbitAgent,
+            bundle_id: ORBIT_AGENT_IDENTIFIER.into(),
+            team_id: TRUSTED_TEAM_ID.into(),
+            signed_helpers: Vec::new(),
+            signed_cef_runtime: None,
+            sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+            bytes: 123_456,
+            output: OutputObjectRef {
+                bucket: "orbit-out-mini".into(),
+                object: order.output_object.clone(),
+            },
+        };
+        receipt
+            .validate_against(&order, "orbit-out-mini")
+            .expect("orbit_agent receipt valid");
+        let receipt_wire = serde_json::to_value(&receipt).expect("serialize receipt");
+        assert_eq!(receipt_wire["bundle"], json!("orbit_agent"));
+        let keys: BTreeSet<&str> = receipt_wire
+            .as_object()
+            .expect("receipt object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            APP_RECEIPT_FIELDS.iter().copied().collect::<BTreeSet<_>>()
+        );
+
+        let mut bad_receipt = receipt;
+        bad_receipt.signed_cef_runtime = Some(sample_signed_cef_binding());
+        assert!(
+            bad_receipt
+                .validate_against(&order, "orbit-out-mini")
                 .is_err()
         );
     }

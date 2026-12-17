@@ -108,14 +108,35 @@ pub trait Host {
     fn flip(&mut self, root: &Path, version: &str) -> std::io::Result<()> {
         runtime::flip(root, version)
     }
-    /// Verifies a candidate binary before activating it into `<root>/live/bin/orbit-agent`.
+    /// Verifies a candidate bare binary before activating it into `<root>/live/bin/orbit-agent`.
     /// On macOS this enforces the strict Developer ID Application signature policy.
     fn verify_fixed_binary(&mut self, _binary: &Path) -> Result<(), crate::ToolError> {
         Ok(())
     }
+    /// Verifies a candidate `Orbit Agent.app` bundle before activating it into
+    /// `<root>/live/Orbit Agent.app`. On macOS this enforces deep strict Developer ID Application
+    /// signing, `Info.plist`, and `Orbit.icns` policy.
+    fn verify_fixed_app_bundle(&mut self, _app_dir: &Path) -> Result<(), crate::ToolError> {
+        Ok(())
+    }
+    /// Prepares platform launch configuration after target activation and before restarting the
+    /// agent (e.g., on macOS `Orbit Agent.app`, runs best-effort `lsregister` and reconciles the
+    /// LaunchDaemon plist so `bootout` + `bootstrap` refreshes Login Items).
+    fn prepare_launch_environment(
+        &mut self,
+        _root: &Path,
+        _unit: &str,
+    ) -> Result<(), crate::ToolError> {
+        Ok(())
+    }
+    /// Reverts any launch configuration change made by [`Self::prepare_launch_environment`] when
+    /// rolling back after a failed swap or health check.
+    fn rollback_launch_environment(&mut self, _unit: &str) -> Result<(), crate::ToolError> {
+        Ok(())
+    }
     /// Activates `version` using `mode`: flips `current -> version` for `Versioned`, or atomically
-    /// installs `<root>/<version>/bin/orbit-agent` into `<root>/live/bin/orbit-agent` and points
-    /// `current -> live` for `FixedLive`.
+    /// installs `<root>/<version>` (legacy bare binary or signed `Orbit Agent.app` bundle) into
+    /// `<root>/live` and points `current -> live` for `FixedLive`.
     fn activate(
         &mut self,
         root: &Path,
@@ -128,8 +149,11 @@ pub trait Host {
                 .flip(root, version)
                 .map_err(|err| crate::ToolError::new("tool.agent_replace_failed", err.to_string())),
             runtime::ActivationMode::FixedLive => {
-                runtime::activate_live(root, version, expected_binary_sha256, |bin| {
-                    self.verify_fixed_binary(bin)
+                runtime::activate_live_checked(root, version, expected_binary_sha256, |target| {
+                    match target {
+                        runtime::VerifyTarget::BareBinary(bin) => self.verify_fixed_binary(bin),
+                        runtime::VerifyTarget::AppBundle(app) => self.verify_fixed_app_bundle(app),
+                    }
                 })
                 .map(|_| ())
             }
@@ -291,6 +315,45 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
             ),
         };
     }
+    if let Err(err) = host.prepare_launch_environment(&plan.root, &plan.unit) {
+        let code = err.code;
+        let error = format!(
+            "{code}: prepare launch for {}: {}",
+            plan.version, err.detail
+        );
+        let rollback_env = host.rollback_launch_environment(&plan.unit);
+        let restore_disk = restore_previous(plan, host);
+        return match (rollback_env, restore_disk) {
+            (Ok(()), Ok(())) => (
+                InstallOutcome::RolledBack,
+                Some(orbit_proto::ActionError::from(error).with_code(code)),
+            ),
+            (env_res, disk_res) => {
+                let mut detail = String::new();
+                if let Err(env_err) = env_res {
+                    detail.push_str(&format!("launch environment restore failed: {env_err}"));
+                }
+                if let Err(disk_err) = disk_res {
+                    if !detail.is_empty() {
+                        detail.push_str("; ");
+                    }
+                    detail.push_str(&format!(
+                        "previous {} could not be restored: {disk_err}",
+                        plan.previous
+                    ));
+                }
+                (
+                    InstallOutcome::RollbackFailed,
+                    Some(
+                        orbit_proto::ActionError::from(format!(
+                            "{error}; tool.agent_rollback_failed: {detail}"
+                        ))
+                        .with_code("tool.agent_rollback_failed"),
+                    ),
+                )
+            }
+        };
+    }
     tracing::info!(
         version = %plan.version,
         mode = ?plan.target_mode,
@@ -356,12 +419,24 @@ fn rollback(
         plan.previous_mode,
         plan.previous_binary_sha256.as_deref(),
     ) {
+        let _ = host.rollback_launch_environment(&plan.unit);
         return (
             InstallOutcome::RollbackFailed,
             Some(
                 orbit_proto::ActionError::from(format!(
                     "{error}; tool.agent_rollback_failed: restore {}: {err}",
                     plan.previous
+                ))
+                .with_code("tool.agent_rollback_failed"),
+            ),
+        );
+    }
+    if let Err(err) = host.rollback_launch_environment(&plan.unit) {
+        return (
+            InstallOutcome::RollbackFailed,
+            Some(
+                orbit_proto::ActionError::from(format!(
+                    "{error}; tool.agent_rollback_failed: restore launch environment: {err}"
                 ))
                 .with_code("tool.agent_rollback_failed"),
             ),
@@ -522,7 +597,7 @@ fn restore_previous(plan: &Plan, host: &mut impl Host) -> Result<(), String> {
                 == Some(runtime::LIVE)
                 && runtime::live_version(&plan.root).as_deref() == Some(plan.previous.as_str())
                 && plan.previous_binary_sha256.as_deref().is_none_or(|sha| {
-                    runtime::sha256_file(&runtime::live_agent(&plan.root))
+                    runtime::sha256_file(&runtime::live_executable(&plan.root))
                         .ok()
                         .as_deref()
                         == Some(sha)
@@ -578,7 +653,7 @@ fn exe_matches(
                 && runtime::current(&plan.root).ok().flatten().as_deref() == Some(runtime::LIVE)
                 && runtime::live_version(&plan.root).as_deref() == Some(version)
                 && expected_binary_sha256.is_none_or(|sha| {
-                    runtime::sha256_file(&runtime::live_agent(&plan.root))
+                    runtime::sha256_file(&runtime::live_executable(&plan.root))
                         .ok()
                         .as_deref()
                         == Some(sha)
