@@ -141,7 +141,7 @@ def open_requests(host, port, token):
         def lines():
             read = 0
             while True:
-                raw = response.fp.readline(65536)
+                raw = response.readline(65536)
                 if not raw:
                     return
                 read += len(raw)

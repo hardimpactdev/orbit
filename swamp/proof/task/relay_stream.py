@@ -564,16 +564,32 @@ def cmd_read(args, nats, prefix):
 def cmd_tap(args, nats, prefix):
     subject = observation_subject(prefix, args.node)
     count = 0
-    with open(args.out, 'a', encoding='utf-8') as out:
-        nats.send(f'SUB {subject} 2\r\n'.encode())
+    # A PONG acknowledges the subscription. The final PONG drains every publication
+    # already queued on this connection before the runner asked us to stop.
+    ready = draining = False
+    with open(args.out, 'x', encoding='utf-8') as out:
+        nats.send(f'SUB {subject} 2\r\nPING\r\n'.encode())
         deadline = time.monotonic() + args.seconds
         while True:
+            if args.controlled and ready and not draining and os.path.exists(args.out + '.stop'):
+                nats.send(b'PING\r\n')
+                draining = True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if args.controlled or not ready:
+                    raise Refused('tap timed out before the subscription or drain completed')
                 break
-            frame = nats.next_frame(remaining)
+            frame = nats.next_frame(min(remaining, 0.25) if args.controlled else remaining)
             if frame is None:
-                break
+                continue
+            if frame.kind == 'PONG':
+                if draining:
+                    break
+                ready = True
+                if args.controlled:
+                    with open(args.out + '.ready', 'x', encoding='ascii'):
+                        pass
+                continue
             if frame.kind == '-ERR':
                 raise Refused(f'NATS error: {frame.text}')
             if frame.kind == 'PING':
@@ -586,7 +602,7 @@ def cmd_tap(args, nats, prefix):
                 if not matches_instance(observation, args.instance):
                     continue
                 received = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                out.write(json.dumps({'received_at': received, 'observation': observation}, separators=(',', ':')) + '\n')
+                out.write(json.dumps({'received_at': received, 'observation': {'event_id': observation['event_id']}}, separators=(',', ':')) + '\n')
                 out.flush()
                 count += 1
     return {'count': count}
@@ -608,6 +624,7 @@ def build_parser():
     tap = commands.add_parser('tap', parents=[common, node], help='record live observations of one instance')
     tap.add_argument('--out', required=True)
     tap.add_argument('--seconds', required=True, type=float)
+    tap.add_argument('--controlled', action='store_true', help='signal readiness and drain on the runner stop marker')
     commands.add_parser('check', parents=[common], help='connect and report the stream')
     return parser
 

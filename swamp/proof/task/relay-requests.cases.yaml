@@ -31,19 +31,15 @@ batches:
     summary: >-
       Clean clone with app-dev (app-dev role) and app-prod (app-prod role) enrolled, for one interactive web task whose
       agent opens a question and an approval through the scripted provider.
-    budget_seconds: 3600
-    setup:
-      - node_enroll:
-          nodes: [app-dev, app-prod]
-          roles:
-            app-dev: [app-dev]
-            app-prod: [app-prod]
+    budget_seconds: 5700
+    # The disposable clone is already converged. Do not reset or enroll before checking isolation.
+    setup: []
 
 cases:
   - id: relay-keeps-every-open-request-across-a-reconnect-and-replay
     batch: relay-requests
     exclusive: true
-    timeout: 3600
+    timeout: 5400
     covers:
       - "filing and renaming a task store no Conn observation"
       - "task:start of an interactive web task: the Station holds one question and one approval on the run; the stream stores exactly their two waits and the Hub holds both requests"
@@ -57,6 +53,17 @@ cases:
       Station through the Technician and the clone's NATS into the Hub, and check exact event identities and open
       requests after every transition.
     setup:
+      - relay_guard: {as: relay}
+      - api:
+          method: GET
+          path: gateway/status
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.database_ok, equals: true}
+              - {path: data.nats_connected, equals: true}
+      - relay_transition: {relay: relay, transition: startup, expect_new: [], expect_open: []}
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - api:
@@ -65,11 +72,9 @@ cases:
           expect:
             status: 200
             json:
-              - {path: data.agent.state, equals: online}
-      # Fails closed unless NATS is the clone's own; sets the stream cursor before anything is filed.
-      - relay_guard: {as: relay}
+              - {path: data.online, equals: true}
       # One assistant message with two tool calls: AskUserQuestion opens the question, and the `cat` call matches the
-      # `ask` rule below, so the Station also opens an approval on the same run.
+      # seeded `ask` rule, so the Station also opens an approval on the same run.
       - model_stub:
           as: model
           rules:
@@ -100,20 +105,17 @@ cases:
             status: 200
             json:
               - {path: data.enabled, equals: true}
+      - api: {method: PUT, path: nodes/gateway/access/app-dev, expect: {status: 200}}
+      - relay_seed: {relay: relay}
       - project_fixture: {as: proj, type: laravel-app, root: public}
-      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
-      # A managed Claude setting in the default, which the task copy inherits: the proof's `cat` asks for approval
-      # even in the task's full-access mode. Nothing else in the copy changes.
-      - node_sh:
-          on: app-dev
-          cmd: incus exec --project orbit-instances "${def.container}" -- sh -es
-          stdin: |
-            mkdir -p /etc/claude-code
-            test ! -e /etc/claude-code/managed-settings.json
-            printf '%s\n' '{"permissions":{"ask":["Bash(cat /tmp/orbit-proof-approval-:*)","Bash(cat /tmp/orbit-proof-approval-*)"]}}' > /etc/claude-code/managed-settings.json
-            chmod 0644 /etc/claude-code/managed-settings.json
-            echo ask-rule-set
-          contains: [ask-rule-set]
+      - instance_fixture:
+          as: def
+          project: "${proj.slug}"
+          node: app-dev
+          name: default
+          seed_archive: "${relay.seed}"
+          timeout: 900
+      - relay_verify: {relay: relay, instance: "${def.id}"}
       - api:
           method: PATCH
           path: nodes/app-dev/settings
@@ -185,19 +187,22 @@ cases:
                   - {path: status, equals: succeeded}
                   - {path: result.task_id, equals: "${task.id}"}
                   - {path: result.instance_id, not_null: true}
+          - relay_verify: {relay: relay, instance: "${copy_id}"}
           - station_requests: {relay: relay, instance: "${copy_id}", as: req, until_seconds: 900}
-        expect:
+          # Refuse the reverse order before cutting the link. It would leave q1 as the last remembered wait.
           - relay_transition:
               relay: relay
               transition: start
+              run: "${req.run}"
               instance: "${copy_id}"
               thread: "${req.thread}"
-              order: any
               until_seconds: 300
               expect_new: ["${req.first}", "${req.second}"]
               expect_open: [["${req.input}", input], ["${req.approval}", approval]]
+        expect:
           - hub_requests:
               task: "${task.id}"
+              run: "${req.run}"
               expect_open: [["${req.input}", input], ["${req.approval}", approval]]
           - api:
               method: GET
@@ -228,6 +233,7 @@ cases:
               expect_open: [["${req.input}", input], ["${req.approval}", approval]]
           - hub_requests:
               task: "${task.id}"
+              run: "${req.run}"
               expect_open: [["${req.input}", input], ["${req.approval}", approval]]
       # Reconnect: the question's resolution reaches the Hub exactly once; the approval stays open.
       - act:
@@ -240,9 +246,11 @@ cases:
               thread: "${req.thread}"
               until_seconds: 120
               expect_new: ["${req.thread}:input_resolved:${req.input}"]
+              expect_wire: ["${req.thread}:input_resolved:${req.input}"]
               expect_open: [["${req.approval}", approval]]
           - hub_requests:
               task: "${task.id}"
+              run: "${req.run}"
               expect_open: [["${req.approval}", approval]]
           - api:
               method: GET
@@ -258,19 +266,20 @@ cases:
           - technician_restart:
               relay: relay
               instance: "${copy_id}"
-              forbid:
-                - "${req.thread}:waiting_for_input:${req.input}"
-                - "${req.thread}:input_resolved:${req.input}"
+          - relay_verify: {relay: relay, instance: "${copy_id}"}
         expect:
           - relay_transition:
               relay: relay
               transition: replay
+              # One continuous subscription spans both reconnects, ahead of JetStream deduplication.
+              expect_wire: ["${req.thread}:input_resolved:${req.input}", "${req.second}"]
               instance: "${copy_id}"
               thread: "${req.thread}"
               expect_new: []
               expect_open: [["${req.approval}", approval]]
           - hub_requests:
               task: "${task.id}"
+              run: "${req.run}"
               expect_open: [["${req.approval}", approval]]
           - station_requests:
               relay: relay

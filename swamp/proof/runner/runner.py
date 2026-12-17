@@ -422,6 +422,16 @@ def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filt
 
     if fleet is None and planned:
         fleet = fleet_module.from_environment(outer_clone=outer_clone)
+    if planned and spec.command == 'task:relay-requests':
+        # The relay case requires the converged binaries throughout. Never restore an older
+        # snapshot or let the runner contact a redirected Gateway before checking the clone.
+        if not no_reset:
+            raise spec_module.SpecError('task:relay-requests requires a fresh converged clone and --no-reset')
+        from step_ops import relay_requests
+        try:
+            relay_requests.preflight(fleet)
+        except steps.Infra as error:
+            raise spec_module.SpecError(str(error)) from error
     if fleet is not None:
         # The spec check keeps writes out of read_only cases; the transport refuses any that still reach it.
         fleet.read_only = bool(read_only)

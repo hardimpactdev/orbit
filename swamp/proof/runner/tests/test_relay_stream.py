@@ -465,6 +465,26 @@ class TapTests(Base):
         self.assertEqual(server.errors, [])
         self.assert_no_secrets(out, err, out_file.read_text())
 
+    def test_controlled_tap_acknowledges_subscription_and_drains_before_success(self):
+        server = self.server(push=[(SUBJECT, json.dumps(observation(7, 'a')).encode(), True)])
+        out_file = self.dir / 'tap.jsonl'
+        Path(str(out_file) + '.stop').touch()
+        code, out, err = self.run_cli('tap', '--env', self.env(server), '--node', NODE, '--instance', '7',
+                                      '--out', str(out_file), '--controlled', '--seconds', '2',
+                                      '--allow-host', '127.0.0.1')
+        self.assertEqual(code, 0, err)
+        self.assertTrue(Path(str(out_file) + '.ready').exists())
+        self.assertEqual(json.loads(out), {'count': 1})
+        self.assertEqual(json.loads(out_file.read_text())['observation'], {'event_id': 'a'})
+
+    def test_controlled_tap_timeout_is_not_a_success(self):
+        server = self.server()
+        code, out, err = self.run_cli('tap', '--env', self.env(server), '--node', NODE, '--instance', '7',
+                                      '--out', str(self.dir / 'tap.jsonl'), '--controlled', '--seconds', '0.2',
+                                      '--allow-host', '127.0.0.1')
+        self.assertEqual(code, 2)
+        self.assertIn('timed out', err)
+
     def test_tap_guard_refuses_before_writing(self):
         out_file = self.dir / 'tap.jsonl'
         code, _, err = self.run_cli('tap', '--env', self.env(url='nats://203.0.113.9:4222'), '--node', NODE,

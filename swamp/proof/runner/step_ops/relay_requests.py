@@ -45,41 +45,95 @@ def nats_host(url):
     """The host of a `nats://host:port` URL, or None for any other shape."""
     if not url:
         return None
-    parts = urlsplit(url.strip().strip('"\''))
-    if parts.scheme != 'nats' or not parts.hostname:
+    try:
+        parts = urlsplit(url.strip().strip('"\''))
+        if (parts.scheme != 'nats' or not parts.hostname or parts.port not in (None, 4222)
+                or parts.username is not None or parts.password is not None or parts.path or parts.query
+                or parts.fragment or len(url.splitlines()) != 1):
+            return None
+        return parts.hostname
+    except ValueError:
         return None
-    return parts.hostname
 
 
-def isolation_problems(marker_text, hostname, gateway_url, gateway_nats, agent_nats, gateway_ip):
-    """Why this run may not treat NATS as the disposable clone's own, isolated server. Empty: it may.
-
-    `gateway_nats` is the Gateway's ORBIT_NATS_URL (None or empty: its default, nats://127.0.0.1:4222);
-    `agent_nats` is the Technician's.
-    """
+def target_problems(marker_text, hostname, gateway_url, gateway_ip):
     problems = []
     if marker_text is None:
         problems.append(f'the runner is not inside a fan-out clone ({MARKER} is missing)')
     else:
         settings = dict(line.split('=', 1) for line in marker_text.splitlines() if '=' in line)
-        if settings.get('FANOUT_CONTAINER') != hostname or not settings.get('FANOUT_BASE'):
-            problems.append('the fan-out clone marker does not name this clone')
+        base = settings.get('FANOUT_BASE')
+        if (settings.get('FANOUT_CONTAINER') != hostname or not base or base == hostname
+                or not re.fullmatch(r'orbit-2d6-proof-[a-z0-9][a-z0-9-]*', hostname)
+                or settings.get('FANOUT_HOST') not in ('beast', 'shark')
+                or not re.fullmatch(re.escape(base) + r'/[^/\s]+', settings.get('FANOUT_FROM', ''))):
+            problems.append('the fan-out marker does not name this clone and its source snapshot on a proof host')
     try:
         private = ipaddress.ip_address(gateway_ip).is_private
     except ValueError:
         private = False
     if not private:
-        problems.append(f'the inner gateway address {gateway_ip!r} is not a private address')
-    if urlsplit(gateway_url or '').hostname != gateway_ip:
+        problems.append('the inner gateway does not have a private address')
+    if gateway_url != f'http://{gateway_ip}:8080':
         problems.append('the runner does not talk to the inner gateway guest')
-    if nats_host(gateway_nats or 'nats://127.0.0.1:4222') not in ('127.0.0.1', 'localhost', gateway_ip):
+    return problems
+
+
+def isolation_problems(marker_text, hostname, gateway_url, gateway_nats, agent_nats, gateway_ip):
+    """Only the disposable clone's inner server on the standard NATS port is admissible."""
+    problems = target_problems(marker_text, hostname, gateway_url, gateway_ip)
+    if nats_host(gateway_nats or 'nats://127.0.0.1:4222') not in ('127.0.0.1', gateway_ip):
         problems.append('the Gateway NATS URL is not the inner gateway guest')
     if nats_host(agent_nats) != gateway_ip:
         problems.append('the Technician NATS URL is not the inner gateway guest')
     return problems
 
 
-def hub_open_requests(state_text):
+# Read the public INFO greeting without authenticating. Nothing but the server ID leaves the guest.
+SERVER_ID = """
+import json, socket, sys
+with socket.create_connection((sys.argv[1], 4222), timeout=4) as sock:
+    line = sock.makefile('rb').readline(32768)
+    if not line.startswith(b'INFO '):
+        sys.exit(1)
+    info = json.loads(line[5:])
+    if info.get('cluster') or info.get('connect_urls') or info.get('leafnode_urls'):
+        sys.exit(1)
+    print(info.get('server_id') or '')
+"""
+
+
+def preflight(fleet):
+    """Refuse the wrong target before guest writes, node setup or any Gateway API call."""
+    if fleet.outer_clone or fleet.incus_project not in (None, 'default'):
+        raise steps.Infra('relay_guard: run inside the disposable clone without Incus overrides')
+    ip = fleet.nodes['gateway']['ip']
+    marker = MARKER.read_text() if MARKER.is_file() else None
+    target = marker, socket.gethostname(), fleet.gateway_url
+    problems = target_problems(*target, ip)
+    if problems:
+        raise steps.Infra('relay_guard: ' + '; '.join(problems))
+    endpoints = []
+    for node, env in (('gateway', GATEWAY_ENV), (NODE, AGENT_ENV)):
+        result = fleet.sh(node, f"sed -n 's/^ORBIT_NATS_URL=//p' {env}", timeout=10, read=True)
+        if result.returncode:
+            raise steps.Infra('relay_guard: the NATS URLs could not be read')
+        endpoints.append(result.stdout.strip())
+    problems = isolation_problems(*target, *endpoints, ip)
+    if problems:
+        raise steps.Infra('relay_guard: ' + '; '.join(problems))
+    servers = set()
+    for node, host in (('gateway', '127.0.0.1'), (NODE, ip)):
+        result = fleet.sh(node, shlex.join(['python3', '-I', '-c', SERVER_ID, host]), timeout=10, read=True)
+        if result.returncode or not re.fullmatch(r'N[A-Z2-7]{55}', result.stdout.strip()):
+            raise steps.Infra(f'relay_guard: no isolated NATS server ID on {node}')
+        servers.add(result.stdout.strip())
+    if len(servers) != 1:
+        raise steps.Infra('relay_guard: the Gateway and Technician see different NATS servers')
+    return servers.pop()
+
+
+def hub_open_requests(state_text, expected_run=None):
     """The open requests the Hub holds for a task's accepted turn, as {request_id: kind}, from `task_workflows.state`.
 
     Raises ValueError unless the state holds exactly one accepted turn (an object with `run_id` and `requests`), or
@@ -91,7 +145,7 @@ def hub_open_requests(state_text):
     def walk(value):
         if isinstance(value, dict):
             if isinstance(value.get('requests'), list) and 'run_id' in value:
-                found.append(value['requests'])
+                found.append(value)
             for item in value.values():
                 walk(item)
         elif isinstance(value, list):
@@ -100,8 +154,10 @@ def hub_open_requests(state_text):
     walk(state)
     if len(found) != 1:
         raise ValueError(f'the workflow holds {len(found)} accepted turns')
+    if expected_run is not None and found[0]['run_id'] != expected_run:
+        raise ValueError(f"the Hub accepted run {found[0]['run_id']}, expected {expected_run}")
     open_now = {}
-    for request in found[0]:
+    for request in found[0]['requests']:
         if not isinstance(request, dict) or request.get('reason') not in REASONS or not isinstance(request.get('id'), str):
             raise ValueError(f'unreadable Hub request {request!r}')
         if request['id'] in open_now:
@@ -148,23 +204,11 @@ def open_problems(where, got, want):
     return problems
 
 
-def in_observed_order(expect_new, records):
-    """`expect_new` in the order the records carry those IDs, when both name the same IDs once each; else unchanged.
-
-    For a transition whose events the Station announces in an order the proof cannot choose (two requests that open
-    together). Missing, extra or repeated IDs reach the checker unchanged, so it reports them.
-    """
-    got = [record.get('observation', {}).get('event_id') for record in records if isinstance(record, dict)]
-    if len(set(got)) == len(got) and sorted(got, key=str) == sorted(expect_new, key=str):
-        return got
-    return list(expect_new)
-
-
 def station_pair(open_rows):
     """The one question and one approval the Station holds open together, on one thread and run.
 
     Returns ({'thread', 'run', 'input', 'approval', 'first', 'second'}, problems); `first` and `second` are the wait
-    event IDs in the Station's order.
+    event IDs in the required delivery order, question before approval.
     """
     kinds = sorted(str(row.get('kind')) for row in open_rows)
     if kinds != sorted(KINDS):
@@ -175,8 +219,12 @@ def station_pair(open_rows):
         return None, ['the question and the approval are not on one thread and run']
     pair = {'thread': threads.pop(), 'run': runs.pop()}
     for row in open_rows:
+        if not row.get('request_id') or row.get('event_id') != f"{pair['thread']}:waiting_for_input:{row['request_id']}":
+            return None, ['the Station wait has no matching event identity']
         pair[row['kind']] = row['request_id']
-    pair['first'], pair['second'] = (row['event_id'] for row in open_rows)
+        pair['first' if row['kind'] == 'input' else 'second'] = row['event_id']
+    if pair['input'] == pair['approval']:
+        return None, ['the Station used the same ID for both requests']
     return pair, []
 
 
@@ -314,15 +362,7 @@ def _wait_links(run, host, port, want, seconds):
 def relay_guard(run, args):
     """Fail closed unless NATS is the clone's own; install the guest scripts and set the stream cursor."""
     gateway_ip = run.fleet.nodes['gateway']['ip']
-    marker = MARKER.read_text() if MARKER.is_file() else None
-    gateway_nats = run.fleet.sh('gateway', f"sed -n 's/^ORBIT_NATS_URL=//p' {GATEWAY_ENV}", timeout=10, read=True)
-    agent_nats = run.fleet.sh(NODE, f"sed -n 's/^ORBIT_NATS_URL=//p' {AGENT_ENV}", timeout=10, read=True)
-    if gateway_nats.returncode or agent_nats.returncode:
-        raise steps.Infra('relay_guard: the NATS URLs could not be read')
-    problems = isolation_problems(marker, socket.gethostname(), run.fleet.gateway_url,
-                                  gateway_nats.stdout.strip(), agent_nats.stdout.strip(), gateway_ip)
-    if problems:
-        raise steps.Infra('relay_guard: ' + '; '.join(problems))
+    server_id = preflight(run.fleet)
     run.background.append(fleet_module.Background(run.fleet, 'gateway', f'rm -rf {FOLDER}'))
     run.background.append(fleet_module.Background(run.fleet, NODE, f'rm -rf {FOLDER}'))
     _install(run, 'gateway', STREAM_SCRIPT)
@@ -334,6 +374,8 @@ def relay_guard(run, args):
     run.relays[args['as']] = state
     checked = _guest_json(run, 'gateway', ['python3', '-I', f'{FOLDER}/{STREAM_SCRIPT.name}', 'check', '--env',
                                            GATEWAY_ENV, *_allow(state)], 'stream check')
+    if checked.get('server_id') != server_id:
+        raise steps.Infra('relay_guard: the stream is on a different NATS server')
     _, state['after'] = _read(run, state)
     _evidence(run, 'relay-guard', {'stream': checked.get('stream'), 'messages': checked.get('messages'),
                                    'cursor': state['after'], 'allow': state['allow']})
@@ -341,14 +383,14 @@ def relay_guard(run, args):
 
 
 @registry.step(
-    'relay_transition', ('act', 'expect'), {'relay', 'transition', 'expect_new', 'expect_open'},
-    {'instance', 'thread', 'order', 'until_seconds', 'settle_seconds'}, lock='global')
+    'relay_transition', ('setup', 'act', 'expect'), {'relay', 'transition', 'expect_new', 'expect_open'},
+    {'instance', 'thread', 'run', 'expect_wire', 'until_seconds', 'settle_seconds'}, lock='global')
 def relay_transition(run, args):
     """Check the exact events one transition stored in the stream, and the open requests after it.
 
     Before the task has an Instance (no `instance`), the transition must store nothing on app-dev's subject. With
-    `instance`, the relay's ledger takes that Instance's records since the last transition. `order: any` lets events
-    that open together come in the order the Station announced them.
+    `instance`, the relay's ledger takes that Instance's records since the last transition. The initial waits must arrive
+    in the prescribed order, even when the Station lists its snapshot in a different order.
     """
     state = _state(run, args['relay'])
     name, expect_new = args['transition'], [str(item) for item in args['expect_new'] or []]
@@ -375,11 +417,16 @@ def relay_transition(run, args):
             state['ledger'], state['instance'] = relay_events.Ledger(instance, args.get('thread')), instance
         elif state['instance'] != instance:
             raise steps.Infra(f'{name}: the relay ledger follows Instance {state["instance"]}, not {instance}')
-        if args.get('order') == 'any':
-            expect_new = in_observed_order(expect_new, records)
         problems = state['ledger'].advance(name, records, expect_new, expect_open)
+        if 'run' in args:
+            for record in records:
+                obs = record.get('observation', {})
+                if obs.get('type') in KINDS and obs.get('run_id') != args['run']:
+                    problems.append(f"{name}: {obs.get('event_id')} did not belong to run {args['run']}")
         state['transitions'].append({'name': name, 'records': records, 'expect_new': expect_new,
                                      'expect_open': expect_open, 'thread': args.get('thread')})
+    if 'expect_wire' in args:
+        problems += check_wire(run, state, name, args['expect_wire'], finish=name == 'replay')
     state['after'] = max(state['after'], last)
     _evidence(run, 'relay-transition', {
         'transition': name, 'instance': instance, 'cursor': state['after'], 'expect_new': expect_new,
@@ -463,6 +510,7 @@ def relay_restore(run, args):
     cut = state['cut']
     if cut is None:
         return ['relay_restore: the relay is not cut']
+    start_tap(run, state)
     done = run.fleet.sh(NODE, cut['resume'].stop_cmd)
     if done.returncode:
         return [f'relay_restore: resume exited {done.returncode}']
@@ -473,47 +521,68 @@ def relay_restore(run, args):
     return []
 
 
-@registry.step('technician_restart', ('act',), {'relay', 'instance'}, {'forbid', 'tap_seconds'}, lock='global')
-def technician_restart(run, args):
-    """Restart the Technician so it replays the Station from an empty memory, while a NATS tap on the gateway
-    records every observation it publishes for the Instance. No `forbid` event ID may appear on the wire."""
-    state = _state(run, args['relay'])
-    instance = int(args['instance'])
-    host, port = _published(run, state, instance)
-    seconds = int(args.get('tap_seconds', 60))
-    unit = f'orbit-proof-relay-tap-{instance}-{int(time.time())}'
+def start_tap(run, state):
+    """Subscribe before resuming the Technician. Keep one subscription through the cold replay."""
+    instance = state['instance']
+    unit = f'orbit-proof-relay-tap-{instance}-{time.time_ns()}'
     out = f'{FOLDER}/{unit}.jsonl'
-    tap = ['systemd-run', '--quiet', f'--unit={unit}', 'python3', '-I', f'{FOLDER}/{STREAM_SCRIPT.name}', 'tap',
-           '--env', GATEWAY_ENV, *_allow(state), '--node', NODE, '--instance', str(instance), '--out', out,
-           '--seconds', str(seconds)]
+    command = ['python3', '-I', f'{FOLDER}/{STREAM_SCRIPT.name}', 'tap', '--env', GATEWAY_ENV, *_allow(state),
+               '--node', NODE, '--instance', str(instance), '--out', out, '--seconds', '900', '--controlled']
+    # The success marker requires a clean exit, including a final PONG. A partial file is never sufficient.
+    tap = ['systemd-run', '--quiet', f'--unit={unit}', 'sh', '-ec', shlex.join(command) + f' && touch {out}.done']
     run.background.append(fleet_module.Background(run.fleet, 'gateway', f'systemctl stop {unit} 2>/dev/null || true'))
     started = run.fleet.sh('gateway', shlex.join(tap), timeout=30)
     if started.returncode:
-        raise steps.Infra(f'technician_restart: the tap did not start: {started.stderr.strip()[-160:]}')
-    time.sleep(2)
+        raise steps.Infra('relay: cannot launch NATS tap')
+    _wait_marker(run, out + '.ready', unit)
+    state['tap'] = unit, out
+
+
+def _wait_marker(run, path, unit):
+    for _ in range(60):
+        result = run.fleet.sh('gateway', f'test -e {path} && exit 0; systemctl is-active --quiet {unit} && exit 1; '
+                             f'test -e {path} || exit 2', read=True, timeout=5)
+        if result.returncode == 0:
+            return
+        if result.returncode != 1:
+            break
+        time.sleep(0.25)
+    raise steps.Infra(f'relay: NATS tap failed before {path.rsplit(".", 1)[-1]}')
+
+
+def check_wire(run, state, transition, expected, finish):
+    unit, out = state['tap']
+    if finish:
+        if run.fleet.sh('gateway', f'touch {out}.stop', timeout=10).returncode:
+            raise steps.Infra('relay: could not request the NATS tap drain')
+        _wait_marker(run, out + '.done', unit)
+    elif run.fleet.sh('gateway', f'systemctl is-active --quiet {unit}', timeout=10, read=True).returncode:
+        raise steps.Infra('relay: NATS tap ended before replay')
+    captured = run.fleet.sh('gateway', f'cat {out}', timeout=30, read=True)
+    if captured.returncode:
+        raise steps.Infra('relay: missing NATS tap output')
+    ids, bad = tap_ids(captured.stdout)
+    _evidence(run, 'relay-wire', {'transition': transition, 'expected': expected, 'observed': ids,
+                                  'unreadable': bad, 'drained': finish})
+    if bad or ids != expected:
+        return [f'{transition}: expected wire IDs {expected}, observed {ids}, unreadable records {bad}']
+    return []
+
+
+@registry.step('technician_restart', ('act',), {'relay', 'instance'}, lock='global')
+def technician_restart(run, args):
+    """Restart only under the live tap. The replay transition verifies the approval on the wire."""
+    state = _state(run, args['relay'])
+    instance = int(args['instance'])
+    if instance != state['instance'] or 'tap' not in state:
+        raise steps.Infra('technician_restart: no active capture for this Instance')
+    host, port = _published(run, state, instance)
     done = run.fleet.sh(NODE, 'systemctl restart orbit-agent.service', timeout=90)
     if done.returncode:
         return [f'technician_restart: restart exited {done.returncode}']
-    problems = []
     if not _wait_links(run, host, port, True, 90):
-        problems.append(f'technician_restart: the Technician did not reconnect to the Station at {host}:{port}')
-    deadline = time.monotonic() + seconds + 30
-    while run.fleet.sh('gateway', f'systemctl is-active --quiet {unit}', timeout=10, read=True).returncode == 0:
-        if time.monotonic() > deadline:
-            raise steps.Infra('technician_restart: the tap did not end')
-        time.sleep(2)
-    read = run.fleet.sh('gateway', f'cat {shlex.quote(out)}', timeout=30, read=True)
-    if read.returncode:
-        raise steps.Infra('technician_restart: the tap wrote no file')
-    ids, bad = tap_ids(read.stdout)
-    if bad:
-        problems.append(f'technician_restart: the tap wrote {bad} unreadable lines')
-    for forbidden in args.get('forbid') or []:
-        if forbidden in ids:
-            problems.append(f'technician_restart: the replay published {forbidden} again ({ids.count(forbidden)}x)')
-    _evidence(run, 'technician-restart', {'instance': instance, 'tap_seconds': seconds, 'wire': ids,
-                                          'forbid': args.get('forbid') or [], 'problems': problems})
-    return problems
+        return [f'technician_restart: the Technician did not reconnect to the Station at {host}:{port}']
+    return []
 
 
 STATION_NAMES = ('thread', 'run', 'input', 'approval', 'first', 'second')
@@ -525,7 +594,7 @@ STATION_NAMES = ('thread', 'run', 'input', 'approval', 'first', 'second')
     binds=lambda args: tuple(f"{args['as']}.{key}" for key in STATION_NAMES) if args.get('as') else ())
 def station_requests(run, args):
     """What the Station holds open now. With `as`, wait until it holds one question and one approval together and
-    save their thread, run, request IDs and wait event IDs (in the Station's order); with `expect_open`, the open set
+    save their thread, run, request IDs and wait event IDs (question first); with `expect_open`, the open set
     must be exactly that."""
     state = _state(run, args['relay'])
     instance = int(args['instance'])
@@ -559,7 +628,7 @@ def station_answer(run, args):
     return [] if reply.get('answered') == str(args['request']) else ['station_answer: the Station did not answer it']
 
 
-@registry.step('hub_requests', ('expect',), {'task', 'expect_open'}, {'ended'}, lock='read')
+@registry.step('hub_requests', ('expect',), {'task', 'expect_open'}, {'ended', 'run'}, lock='read')
 def hub_requests(run, args):
     """The open requests the Hub keeps for the task's accepted turn must be exactly `expect_open`. With `ended`, the
     task has ended and the Hub keeps no workflow for it, so it holds no request at all."""
@@ -576,7 +645,7 @@ def hub_requests(run, args):
     if len(rows) != 1:
         return [f"hub_requests: task {args['task']} has {len(rows)} workflows"]
     try:
-        got = hub_open_requests(rows[0]['state'])
+        got = hub_open_requests(rows[0]['state'], args.get('run'))
     except (ValueError, KeyError, TypeError) as error:
         return [f'hub_requests: {error}']
     want = _open_arg(args)

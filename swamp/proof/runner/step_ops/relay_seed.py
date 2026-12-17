@@ -354,7 +354,7 @@ done
 incus --project "$project" export "$stage" "$work/seed.tar.zst" --instance-only --compression zstd >&2
 sha256sum "$work/seed.tar.zst" | cut -d' ' -f1
 curl --silent --show-error --noproxy '*' --header 'Content-Type: application/octet-stream' \
-  --data-binary "@$work/seed.tar.zst" --write-out '\n%{http_code}' "$url"
+  --request POST --upload-file "$work/seed.tar.zst" --write-out '\n%{http_code}' "$url"
 '''.strip()
 
 
@@ -401,7 +401,7 @@ def relay_seed(run, args):
     state['seed'] = {**seed, 'entries': entries}
 
     # The source default, through the API, as the proof's own Project and default are made.
-    source = f"{args['relay']}_seed_source"
+    source = 'relay-seed'
     found = steps.project_fixture(run, {'as': source, 'type': args.get('type', 'laravel-app'),
                                         'root': args.get('root', 'public')})
     if not found:
