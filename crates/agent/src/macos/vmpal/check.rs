@@ -617,6 +617,13 @@ mod tests {
         assert_eq!(error.code(), "git.read_failed");
         std::fs::remove_file(&alternates).expect("remove");
         assert_eq!(round(&merged).expect("answer")["exit_code"], 0);
+        // A warning on standard error is Git not answering cleanly, even for a commit it would call missing.
+        guest.git(&["config", "core.fsyncObjectFiles", "true"]);
+        for candidate in [merged.clone(), "1".repeat(40)] {
+            let error = round(&candidate).expect_err("a warning");
+            assert_eq!(error.code(), "git.read_failed", "{candidate}");
+        }
+        guest.git(&["config", "--unset", "core.fsyncObjectFiles"]);
         // No repository is an error.
         std::fs::rename(guest.workspace.join(".git"), guest.home.join("moved.git")).expect("move");
         let error = round(&merged).expect_err("no repository");

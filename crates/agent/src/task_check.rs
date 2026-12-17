@@ -232,21 +232,29 @@ pub fn output_text(bytes: &[u8]) -> String {
 /// script that defines `orbit_git` and runs in the checkout. It prints `merged` or `unmerged` and exits 0. A commit
 /// the checkout does not hold (an ID of the other object format's length, or `cat-file -e` exiting 1 without a word,
 /// which an all-zero ID does too) is not merged,
-/// and neither is one `merge-base --is-ancestor` answers 1 for. Git exiting otherwise or writing anything to standard
-/// error (no repository, an unavailable alternate object store) exits non-zero instead, as Git or the host failing.
+/// and neither is one `merge-base --is-ancestor` answers 1 for, both with empty output. Git exiting otherwise or writing
+/// anything to standard error (no repository, an unavailable alternate object store, a deprecation warning) exits
+/// non-zero instead, as Git or the host failing. Standard error goes to a private temporary file, as bash 3.2 cannot
+/// capture both streams apart in variables.
 ///
 /// It runs under the macOS guest's `/bin/bash` 3.2 too.
 pub const MERGED_BODY: &str = r#"
+errors=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/orbit-merged.XXXXXX")
+trap '/bin/rm -f -- "$errors"' EXIT
 orbit_merge_git() {
-  local err rc=0
-  err=$(orbit_git "$@" 2>&1 >/dev/null) || rc=$?
-  if [[ -n "$err" ]]; then
+  local rc=0
+  out=$(orbit_git "$@" 2>"$errors") || rc=$?
+  if [[ -s "$errors" ]]; then
     return 3
   fi
   return "$rc"
 }
-format=$(orbit_git rev-parse --show-object-format 2>/dev/null) || exit 3
-case "$format" in
+rc=0
+orbit_merge_git rev-parse --show-object-format || rc=$?
+if [[ "$rc" != 0 ]]; then
+  exit 3
+fi
+case "$out" in
   sha1) digits=40 ;;
   sha256) digits=64 ;;
   *) exit 3 ;;
@@ -258,15 +266,19 @@ for commit in "$1" "$2" "$3"; do
   fi
   rc=0
   orbit_merge_git cat-file -e "$commit" || rc=$?
-  if [[ "$rc" == 1 ]]; then
+  if [[ "$rc" == 1 && -z "$out" ]]; then
     echo unmerged
     exit 0
   fi
   if [[ "$rc" != 0 ]]; then
     exit 3
   fi
-  kind=$(orbit_git cat-file -t "$commit" 2>/dev/null) || exit 3
-  if [[ "$kind" != commit ]]; then
+  rc=0
+  orbit_merge_git cat-file -t "$commit" || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    exit 3
+  fi
+  if [[ "$out" != commit ]]; then
     echo unmerged
     exit 0
   fi
@@ -274,7 +286,7 @@ done
 for parent in "$1" "$2"; do
   rc=0
   orbit_merge_git merge-base --is-ancestor "$parent" "$3" || rc=$?
-  if [[ "$rc" == 1 ]]; then
+  if [[ "$rc" == 1 && -z "$out" ]]; then
     echo unmerged
     exit 0
   fi

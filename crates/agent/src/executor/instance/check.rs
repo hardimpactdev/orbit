@@ -14,7 +14,7 @@ use orbit_proto::{
 };
 use serde_json::{Value, json};
 
-use super::{Context, WORKSPACE, conn, container_name, in_workspace, parse, project_of};
+use super::{Context, WORKSPACE, conn, container_name, git_at, in_workspace, parse, project_of};
 use crate::executor::cancellation;
 
 use task_check::OUTPUT_BYTES;
@@ -138,6 +138,21 @@ fn merged(
     })
 }
 
+/// `orbit_git`'s admission of the checkout as a repository, as every history read makes it: its own folder, with no
+/// refused configuration (`diff.external`, `core.fsmonitor` and the rest). One empty `holds` query reads nothing more and
+/// names no commit, so it validates no ID.
+fn admitted(repository: &str, at: Option<orbit_git::At>) -> Result<(), ActionError> {
+    orbit_git::HistoryInput::new(repository, vec![orbit_git::HistoryQuery::Holds(Vec::new())])
+        .and_then(|input| orbit_git::history_read(&orbit_git::NodeSystem::new(), &input.at(at)))
+        .map(drop)
+        .map_err(|failure| {
+            ActionError::coded(
+                failure.code,
+                "Could not read the merge round's commits in the task checkout.",
+            )
+        })
+}
+
 pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let order: Check = parse(params)?;
     if !in_workspace(&order.application) {
@@ -152,6 +167,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     let project = project_of(&ctx.roles, order.instance_id)?;
     let name = container_name(order.instance_id);
     if let Some(round) = &order.merge_round {
+        admitted(WORKSPACE, Some(git_at(&project, &name)?))?;
         let run = |script: &str, [head, base, candidate]: [&str; 3]| {
             let argv = agent_argv(script, &["orbit-merged", head, base, candidate]);
             let cmd = LocalCommand {
@@ -768,6 +784,22 @@ mod tests {
         .unwrap();
         let error = merged(folder, &merged_commit).expect_err("unreachable alternates");
         assert_eq!(error.code(), "git.read_failed");
+        // `orbit_git` refuses a checkout whose configuration could run a program, before any ID is read; a clean one is
+        // admitted, and an all-zero candidate in it stays a failed check rather than `git.input_invalid`.
+        std::fs::remove_file(folder.join(".git/objects/info/alternates")).unwrap();
+        let repository = folder.display().to_string();
+        super::admitted(&repository, None).unwrap();
+        assert!(!merged(folder, &"0".repeat(40)).unwrap());
+        // A warning on standard error is Git not answering cleanly, even for a commit it would call missing.
+        git(folder, &["config", "core.fsyncObjectFiles", "true"]);
+        for candidate in [merged_commit.clone(), "1".repeat(40)] {
+            let warned = merged(folder, &candidate).expect_err("a warning");
+            assert_eq!(warned.code(), "git.read_failed", "{candidate}");
+        }
+        git(folder, &["config", "--unset", "core.fsyncObjectFiles"]);
+        git(folder, &["config", "diff.external", "/bin/true"]);
+        let refused = super::admitted(&repository, None).expect_err("refused configuration");
+        assert_eq!(refused.code(), "git.repository_refused");
         // The Instance failing to run the read is its own error.
         let refused = super::merged(
             |_, _| Err(ActionError::coded("incus.api_failed", "exec failed")),
