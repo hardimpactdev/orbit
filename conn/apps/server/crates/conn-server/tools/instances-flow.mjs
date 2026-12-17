@@ -65,7 +65,7 @@ const stub = (name) => {
     [
       "#!/bin/sh",
       `out=${JSON.stringify(NodePath.join(dir, "records"))}/$$.json`,
-      `exec ${JSON.stringify(process.execPath)} -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({argv: process.argv.slice(2), env: process.env}))' "$out" "$@"; exit 1`,
+      `exec ${JSON.stringify(process.execPath)} -e 'const fs = require("fs"); const out = process.argv[1]; const tmp = out + ".tmp"; fs.writeFileSync(tmp, JSON.stringify({argv: process.argv.slice(2), env: process.env})); fs.renameSync(tmp, out);' "$out" "$@"; exit 1`,
       "",
     ].join("\n"),
     { mode: 0o755 },
@@ -87,7 +87,12 @@ const codexStub = (name) => {
     `const fs = require("fs");
 const out = ${JSON.stringify(NodePath.join(dir, "records"))} + "/" + process.pid + ".json";
 const record = { pid: process.pid, argv: process.argv.slice(2), env: process.env, methods: [] };
-const save = () => fs.writeFileSync(out, JSON.stringify(record));
+let seq = 0;
+const save = () => {
+  const tmp = out + "." + (++seq) + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(record));
+  fs.renameSync(tmp, out);
+};
 save();
 const answers = {
   initialize: { userAgent: "codex_cli_rs/0.166.0 (flow) T3 Code", codexHome: process.env.CODEX_HOME || "", platformFamily: "unix", platformOs: "macos" },

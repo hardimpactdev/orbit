@@ -5,7 +5,6 @@ use conn_contract::{
     ThreadStreamItem, rpc::pull_requests as rpc,
 };
 use conn_engine::{BoxFuture, EngineError, Subscription};
-use std::os::unix::fs::PermissionsExt;
 use tokio::sync::mpsc;
 struct TestDir(PathBuf);
 impl TestDir {
@@ -122,8 +121,8 @@ fn shell(root: &std::path::Path) -> Arc<Shell> {
 }
 fn panel(engine: Arc<Shell>, dir: &TestDir, endpoint: &str) -> Arc<Panel> {
     let gh = dir.0.join("gh");
-    std::fs::write(&gh, "#!/bin/sh\nprintf '%s\\n' fake-pr-token\n").expect("stub gh");
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    conn_support::test_util::executable(&gh, "#!/bin/sh\nprintf '%s\\n' fake-pr-token\n")
+        .expect("stub gh");
     let mut path = dir.0.as_os_str().to_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());
@@ -311,7 +310,8 @@ fn panel_capabilities_follow_t3_except_the_explicitly_unserved_features() {
 async fn github_actions_register_and_fail_unsigned_as_t3_does() {
     let dir = TestDir::new();
     let panel = panel(shell(&dir.0), &dir, "http://127.0.0.1:1");
-    std::fs::write(dir.0.join("gh"), "#!/bin/sh\nexit 1\n").expect("signed-out gh");
+    conn_support::test_util::executable(&dir.0.join("gh"), "#!/bin/sh\nexit 1\n")
+        .expect("signed-out gh");
     let mut table = MethodTable::new();
     register_panel(&mut table, panel);
     for (method, fields) in [
@@ -1790,8 +1790,8 @@ async fn list_and_stats_share_reads_until_refresh() {
             before + 2,
             "{method} expires at T3's TTL"
         );
-        std::fs::write(
-            dir.0.join("gh"),
+        conn_support::test_util::executable(
+            &dir.0.join("gh"),
             "#!/bin/sh\nprintf '%s\\n' changed-pr-token\n",
         )
         .expect("switch login");
@@ -1801,8 +1801,8 @@ async fn list_and_stats_share_reads_until_refresh() {
             before + 3,
             "{method} never reuses another credential's cache"
         );
-        std::fs::write(
-            dir.0.join("gh"),
+        conn_support::test_util::executable(
+            &dir.0.join("gh"),
             "#!/bin/sh\nprintf '%s\\n' fake-pr-token\n",
         )
         .expect("restore login");
@@ -1919,7 +1919,7 @@ async fn identity_is_shared_by_credential_expires_and_routes_through_forbidden_u
         .await
         .expect("expired identity");
     assert_eq!(identities.load(Ordering::Relaxed), 2, "ten-minute TTL");
-    std::fs::write(dir.0.join("gh"), "#!/bin/sh\necho switched-token\n")
+    conn_support::test_util::executable(&dir.0.join("gh"), "#!/bin/sh\necho switched-token\n")
         .expect("switch credential");
     panel
         .call("routing", reference())
@@ -1932,8 +1932,11 @@ async fn identity_is_shared_by_credential_expires_and_routes_through_forbidden_u
     );
     let before = resident_kib();
     for n in 0..10 {
-        std::fs::write(dir.0.join("gh"), format!("#!/bin/sh\necho identity-{n}\n"))
-            .expect("credential");
+        conn_support::test_util::executable(
+            &dir.0.join("gh"),
+            &format!("#!/bin/sh\necho identity-{n}\n"),
+        )
+        .expect("credential");
         panel
             .call("routing", reference())
             .await
@@ -3121,12 +3124,11 @@ fn guide_repo(dir: &TestDir) -> (PathBuf, String) {
     std::fs::create_dir_all(&work).expect("work");
     git_in(&dir.0, &["init", "-q", "--bare", "b.git"]);
     let ssh = dir.0.join("ssh");
-    std::fs::write(
+    conn_support::test_util::executable(
         &ssh,
-        format!("#!/bin/sh\nexec git-upload-pack '{}'\n", bare.display()),
+        &format!("#!/bin/sh\nexec git-upload-pack '{}'\n", bare.display()),
     )
     .expect("ssh stub");
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("executable");
     git_in(&work, &["init", "-q", "-b", "main"]);
     for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com")] {
         git_in(&work, &["config", key, value]);

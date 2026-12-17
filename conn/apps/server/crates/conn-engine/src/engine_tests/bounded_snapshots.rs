@@ -47,8 +47,13 @@ async fn seed_single_run_5k(db: &TempDb, mode: SnapshotMode) -> (SqliteEngine, A
     engine.shutdown().await;
     drop(engine);
 
-    let conn = rusqlite::Connection::open(db.path()).unwrap();
-    let tx = conn.unchecked_transaction().unwrap();
+    let mut conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.busy_timeout(Duration::from_secs(10)).unwrap();
+    // Acquire the write reservation up front (BEGIN IMMEDIATE) so SQLite honors busy_timeout
+    // instead of failing immediately with SQLITE_BUSY when upgrading a deferred read snapshot.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
     let base_ordinal: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(ordinal), 0) FROM entities WHERE thread_id = 't1' AND kind = 'turnItems'",
