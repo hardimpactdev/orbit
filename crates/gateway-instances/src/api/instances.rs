@@ -1099,6 +1099,12 @@ pub async fn clone_restricted(
     }
     // A macOS runner clones its typed VMPal template on its own node; no default, seed or Linux role is involved.
     if let Some(runner) = clone.runner {
+        if clone.preview {
+            return Err(ApiError::validation(
+                "runner",
+                "a macOS runner takes no Linux preview",
+            ));
+        }
         let request = Create {
             project: project.slug,
             node: runner.node.clone(),
@@ -1115,6 +1121,11 @@ pub async fn clone_restricted(
         };
         return create_instance(state, request, Some(clone.files)).await;
     }
+    // The preview is the copy's own private Route under the configured suffix, named after its reserved name, so no
+    // caller picks a public or foreign domain and every retry asks for the same one.
+    let domain = clone
+        .preview
+        .then(|| format!("{}.{}", clone.name, state.domain_suffix));
     let request = Create {
         project: project.slug,
         // Resolved atomically inside `create_instance`'s transaction.
@@ -1122,7 +1133,7 @@ pub async fn clone_restricted(
         name: clone.name,
         branch: None,
         root: None,
-        domain: None,
+        domain,
         seed_archive: None,
         databases: Vec::new(),
         php_version: None,

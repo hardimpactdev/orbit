@@ -2,6 +2,7 @@
 //! whose task instance refuses each step while it sleeps, as the Gateway's do.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -43,6 +44,12 @@ struct Fake {
     /// The error the next wake fails with; `None` wakes the task instance.
     wake_error: Mutex<Option<String>>,
     calls: Mutex<Vec<&'static str>>,
+    /// The prompt of each agent turn sent, in order.
+    prompts: Mutex<Vec<String>>,
+    /// How the Conn Server refuses the next agent turns, while set.
+    turn_refusal: Mutex<Option<Refusal>>,
+    /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
+    wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     operations: Mutex<Vec<Run>>,
 }
 
@@ -288,7 +295,11 @@ impl Host for Fake {
     ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>> {
         Box::pin(async move {
             self.awake("conn.instance_unavailable")?;
+            self.prompts.lock().unwrap().push(call.prompt.clone());
             let turn = self.called("task_turn");
+            if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
             Ok(AcceptedTaskTurn {
                 environment_id: "env".into(),
                 thread_id: format!("thread-{}", call.request_id),
@@ -543,9 +554,15 @@ impl Host for Fake {
     fn start_internal_operation(
         &self,
         kind: &'static str,
-        _lock: HostLock,
+        lock: HostLock,
         job: BoxFuture<'static, HostResult<()>>,
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        // The Operation holds its lock until its job ends.
+        let job = Box::pin(async move {
+            let result = job.await;
+            drop(lock);
+            result
+        });
         Box::pin(async move {
             let facts = OperationFacts {
                 id: Uuid::new_v4(),
@@ -595,9 +612,24 @@ impl Host for Fake {
     fn lock<'a>(
         &'a self,
         _extension: &'static str,
-        _key: &str,
+        key: &str,
     ) -> BoxFuture<'a, HostResult<HostLock>> {
-        Box::pin(async { Ok(HostLock::new(())) })
+        // Only a task's wake lock is real here: one wake runs per task at a time.
+        let wake = key.starts_with("wake:").then(|| {
+            Arc::clone(
+                self.wake_locks
+                    .lock()
+                    .unwrap()
+                    .entry(key.to_owned())
+                    .or_default(),
+            )
+        });
+        Box::pin(async move {
+            Ok(match wake {
+                Some(lock) => HostLock::new(lock.lock_owned().await),
+                None => HostLock::new(()),
+            })
+        })
     }
 
     fn extension_enabled<'a>(&'a self, _slug: &'a str) -> BoxFuture<'a, HostResult<bool>> {
@@ -1159,4 +1191,255 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
     assert!(!workflow.review.held);
     assert_eq!(workflow.review.count, REVIEW_LIMIT);
     assert!(turn_accepted(&workflow));
+}
+
+/// An interactive task on its task instance with its first turn queued, as `task:start` leaves it.
+async fn interactive_started() -> Row {
+    tasks_store::sql(
+        "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent: None,
+            title: "Edit the page",
+            brief: "Add the proof markers",
+            status: "running",
+            deliverables: None,
+            issue: None,
+            pr_mode: None,
+            runner: None,
+            mode: Some(crate::model::TaskMode::Interactive),
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tasks_store::reserve_instance(id, NAME).await.unwrap();
+    tasks_store::provisioned(id, INSTANCE, Utc::now())
+        .await
+        .unwrap();
+    assert!(prepare_start(id).await.unwrap());
+    tasks::find(id).await.unwrap()
+}
+
+/// An interactive task idle on its task instance after its first turn, as `task:turn` finds it.
+async fn interactive_idle() -> Row {
+    let id = interactive_started().await.id;
+    let mut workflow = store::workflow(id).await.unwrap().unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the first turn")
+    };
+    workflow.step = Step::InteractiveIdle {
+        agent_id: active.id,
+        candidate: None,
+    };
+    store::save(id, &workflow).await.unwrap();
+    tasks::find(id).await.unwrap()
+}
+
+fn edit(request_id: Uuid) -> InteractiveTurnInput {
+    InteractiveTurnInput {
+        prompt: "PROOF-EDIT-B: add marker B.".into(),
+        request_id: Some(request_id),
+    }
+}
+
+/// No turn was recorded: the task is still idle and no request was taken.
+async fn no_turn_recorded(task: i64) {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(workflow.step, Step::InteractiveIdle { .. }));
+    assert!(workflow.interactive.unwrap().last_request.is_none());
+}
+
+#[laravel::test(app = app)]
+async fn an_interactive_turn_to_a_sleeping_task_instance_is_refused_waking_and_its_replay_runs(
+    _app: Application,
+) {
+    let group = interactive_idle().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let request = Uuid::new_v4();
+
+    // task:turn's check refuses before its Operation: the wake is requested, nothing is recorded or sent.
+    let refused = check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code),
+        (409, "tasks.instance_waking")
+    );
+    // The caller must send the turn again: nothing says it runs by itself after the wake.
+    assert!(refused.message.contains("Send the same turn again"));
+    assert!(!refused.message.contains("runs once it is awake"));
+    no_turn_recorded(group.id).await;
+    // The turn's Operation refuses the same way, should the task instance fall asleep after the check.
+    let refused = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.instance_waking");
+    no_turn_recorded(group.id).await;
+
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    no_turn_recorded(group.id).await;
+
+    // The replay of the same turn runs and carries its text.
+    let group = tasks::find(group.id).await.unwrap();
+    check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert_eq!(outcome.request_id, request);
+    assert_eq!(outcome.run_id.as_deref(), Some("run-1"));
+    assert!(!outcome.deduplicated);
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].starts_with("PROOF-EDIT-B: add marker B."));
+}
+
+#[laravel::test(app = app)]
+async fn two_interactive_turns_during_one_wake_cause_one_wake(_app: Application) {
+    let group = interactive_idle().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let request = Uuid::new_v4();
+
+    let first = check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(first.code, "tasks.instance_waking");
+    // The node is still carrying out that wake when the caller sends the turn again.
+    for _ in 0..400 {
+        if fake.calls().contains(&"instance_wake") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    let second = check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(second.code, "tasks.instance_waking");
+    no_turn_recorded(group.id).await;
+
+    gate.notify_one();
+    woken(&fake).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    assert_eq!(
+        fake.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.facts.kind == wake::KIND)
+            .count(),
+        1
+    );
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    no_turn_recorded(group.id).await;
+}
+
+#[laravel::test(app = app)]
+async fn an_interactive_turn_to_an_awake_task_instance_is_sent_without_a_wake(_app: Application) {
+    let group = interactive_idle().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+
+    check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert_eq!(outcome.run_id.as_deref(), Some("run-1"));
+    assert_eq!(fake.calls(), ["task_turn"]);
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn a_replayed_interactive_turn_that_was_sent_needs_no_wake(_app: Application) {
+    let group = interactive_idle().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+    interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+
+    // Deduplicated: it sends nothing, so a sleeping task instance neither refuses nor wakes for it.
+    *fake.power.lock().unwrap() = "asleep";
+    let group = tasks::find(group.id).await.unwrap();
+    check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert!(outcome.deduplicated);
+    assert_eq!(fake.calls(), ["task_turn"]);
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+}
+
+/// #304 on an interactive task: the Conn Server refuses the first turn for its model. The start still ends with the
+/// task running on its task instance, the refusal is the task's `turn_failed` message, the interactive phase is
+/// `dispatch_failed` with the first turn kept, and `task:start` resends it.
+#[laravel::test(app = app)]
+async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and_start_resends_it(
+    _app: Application,
+) {
+    const TEXT: &str = "The Conn Server cannot run the task's model on its provider instance.";
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        orbit_proto::rpc::TASK_MODEL_REFUSED,
+        TEXT,
+    ));
+
+    start(&host, group.id).await.unwrap();
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert_eq!(
+        task.attention.as_ref().unwrap().message.as_deref(),
+        Some(format!("model_refused {TEXT}").as_str())
+    );
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Running);
+    assert_eq!(
+        interactive_view(&task).await.unwrap()["phase"],
+        "dispatch_failed"
+    );
+    assert!(turn_pending(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(fake.calls(), ["task_turn"]);
+
+    // The Conn Server takes it now: task:start resends the same first turn, and the task is working.
+    *fake.turn_refusal.lock().unwrap() = None;
+    start(&host, group.id).await.unwrap();
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), None);
+    assert_eq!(interactive_view(&task).await.unwrap()["phase"], "working");
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(fake.calls(), ["task_turn", "task_turn"]);
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts[0], prompts[1]);
 }

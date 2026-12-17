@@ -2,6 +2,7 @@
 
 Declarative HTTP API, MCP, NATS/agent, SQLite, and local fixture steps for Orbit's Gateway -> NATS -> agent stack.
 """
+import copy
 import json
 import os
 import random
@@ -16,6 +17,7 @@ API_EXPECT = {'status', 'code', 'headers', 'json', 'text', 'operation', 'request
 MCP_EXPECT = {'status', 'code', 'headers', 'json', 'operation', 'request', 'request_id'}
 API_OPERATION_SECONDS = 180
 API_UNTIL_INTERVAL = 2
+API_BUSY_BACKOFF = (0.1, 0.25, 0.5, 1.0, 2.0)
 CLEANUP_SECONDS = 30
 BASELINE_PROVIDERS = ('operations',)
 
@@ -198,6 +200,19 @@ def assertions_problems(assertions):
     return [f'[{index}] {problem}' for index, item in enumerate(assertions) for problem in matcher_problems(item)]
 
 
+def _is_extension_busy(answer):
+    """True only for an HTTP 409 JSON error envelope with code `extension.busy` and no Operation."""
+    if not isinstance(answer, dict) or type(answer.get('status')) is not int or answer['status'] != 409:
+        return False
+    if answer.get('operation') is not None or answer.get('operation_error') is not None or answer.get('text') is not None:
+        return False
+    body = answer.get('body')
+    error = body.get('error') if isinstance(body, dict) and set(body) == {'error'} else None
+    return (isinstance(error, dict) and set(error) <= {'code', 'message', 'details'}
+            and error.get('code') == 'extension.busy'
+            and isinstance(error.get('message'), str) and bool(error['message'].strip()))
+
+
 def step_assertion_problems(name, args):
     """Problems in the `check_json` assertions a step's arguments hold, so `validate` refuses a typo before any run."""
     problems = []
@@ -210,6 +225,8 @@ def step_assertion_problems(name, args):
         headers = expect.get('headers')
         if isinstance(headers, dict):
             single += [(f'expect.headers.{header}', want) for header, want in headers.items() if isinstance(want, dict)]
+    if name == 'api' and 'retry_on_extension_busy' in args and not isinstance(args['retry_on_extension_busy'], bool):
+        problems.append('retry_on_extension_busy must be true or false')
     if name == 'mcp':
         lists.append(('rpc_error', args.get('rpc_error')))
     if name in ('env_file', 'sqlite_facts'):
@@ -411,7 +428,7 @@ def _op_ids(run):
     ('setup', 'act', 'expect'),
     {'method', 'path'},
     {'query', 'body', 'raw_body', 'headers', 'as', 'key', 'expect', 'save', 'follow_path', 'operation_seconds',
-     'until_seconds'},
+     'until_seconds', 'retry_on_extension_busy'},
 )
 def api(run, args):
     """Send one HTTP request to the inner Gateway API (or root path starting with `/`)."""
@@ -448,19 +465,39 @@ def api(run, args):
     # The wait covers work the Gateway does on its own, which may start Operations of its own meanwhile.
     if until is not None and 'request' in expect:
         raise Infra(f'{label}: until_seconds waits on background work and cannot expect request: none')
+    retry_busy = args.get('retry_on_extension_busy', False)
+    if not isinstance(retry_busy, bool):
+        raise Infra(f'{label}: retry_on_extension_busy must be a boolean')
+    if retry_busy and (until is not None or 'operation' in expect):
+        raise Infra(f'{label}: retry_on_extension_busy cannot be combined with until_seconds or expect.operation')
     deadline = time.monotonic() + int(until or 0)
+    delays = iter(API_BUSY_BACKOFF) if retry_busy else ()
+    attempts = 0
     while True:
+        attempts += 1
         try:
-            answer = run.fleet.api(request)
+            answer = run.fleet.api(copy.deepcopy(request) if retry_busy else request)
         except fleet_module.FleetError as error:
             raise Infra(str(error)) from error
+        if retry_busy:
+            record_evidence(run, 'api', request, answer)
+            if _is_extension_busy(answer):
+                delay = next(delays, None)
+                if delay is not None:
+                    time.sleep(delay)
+                    continue
+                no_save = {key: value for key, value in args.items() if key != 'save'}
+                failures = check_reply(run, label, no_save, answer, answer.get('body'))
+                failures.append(f'{label}: still HTTP 409 extension.busy after {attempts} attempts')
+                break
         failures = check_reply(run, label, args, answer, answer.get('body'))
         # A read-only wait for a condition the Gateway reaches on its own, such as a resumed start: retry until the
         # expectations hold or the bound passes, then report the last answer.
         if not failures or until is None or time.monotonic() >= deadline:
             break
         time.sleep(API_UNTIL_INTERVAL)
-    record_evidence(run, 'api', request, answer)
+    if not retry_busy:
+        record_evidence(run, 'api', request, answer)
     if expect.get('lacks_value'):
         value = environment_value(request)
         if not value:
@@ -700,7 +737,7 @@ TASK_BRIEF = ('**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It work
     'task_fixture',
     ('setup',),
     {'as', 'project_id'},
-    {'title'},
+    {'title', 'mode', 'brief'},
     lock='global',
     binds=lambda args: (f"{args['as']}.id",),
 )
@@ -710,9 +747,11 @@ def task_fixture(run, args):
         'project_id': args['project_id'],
         'title': str(args.get('title') or f"Proof {args['as']}"),
         'status': 'todo',
-        'brief': TASK_BRIEF,
+        'brief': str(args.get('brief') or TASK_BRIEF),
         'deliverables': [{'id': 'tests', 'type': 'command', 'description': 'Tests pass.', 'command': 'true'}],
     }
+    if args.get('mode'):
+        body['mode'] = str(args['mode'])
     request = {'method': 'POST', 'path': '/api/v1/tasks', 'body': body}
     reply = run.fleet.api(request)
     record_evidence(run, 'task-fixture', request, reply)
@@ -1136,3 +1175,4 @@ import step_ops.slice4  # noqa: E402, F401
 
 import step_ops.slice5  # noqa: E402, F401
 import step_ops.process_egress  # noqa: E402, F401
+import step_ops.scripted_model  # noqa: E402, F401

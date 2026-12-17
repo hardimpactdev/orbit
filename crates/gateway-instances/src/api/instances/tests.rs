@@ -2840,6 +2840,7 @@ fn restricted(project: i64, name: &str) -> orbit_extension::RestrictedClone {
             executable: false,
         }],
         runner: None,
+        preview: false,
     }
 }
 

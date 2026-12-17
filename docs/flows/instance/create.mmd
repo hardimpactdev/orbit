@@ -176,6 +176,7 @@ sequenceDiagram
       %%> - finishes `instance.create` as `succeeded` with phase timings (including `attach`, `schedules`, and `route`) and the resulting `power`/`sleep` state for an authoritative default
       %%> - a copy's end (succeeded or failed) releases its hold on the default's seed and wakes the default's automatic deployment worker, which starts a manual deploy queued behind the copies once no copy holds the seed, and retries an automatic deploy whose last tick was `busy`
       %%> - for a Project's `default`, once the Operation's holds are released, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts); a failed create sends it too
+      %%> - a copy created with a `domain` (such as an interactive task's private preview `{reserved name}.{private suffix}`) publishes that Route bound to the copy only; `instance:destroy` of the copy withdraws it
     else order, schedule, or Route fails
       opt macOS Instance (VMPal)
         G->>N: Publish rollback instance.destroy order<br/>&lt;op&gt;.instance.destroy.rollback-destroy · checkpointed

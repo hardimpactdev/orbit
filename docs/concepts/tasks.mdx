@@ -116,11 +116,19 @@ The Gateway orchestrates each active task through `task_orchestration`, reacting
 
 If a gate cannot proceed automatically, the task is flagged `needs_attention` so an operator can inspect it and intervene.
 
-## Interactive macOS tasks
+## Interactive tasks
 
-Opt a task into interactive mode by setting `mode: interactive` on [`task:create`](/api/task/create) (or [`task:update`](/api/task/update) while in `backlog`) with a macOS runner configured on the task or its Project. Interactive tasks always start on a macOS runner and never fall back to a Linux Instance (`422 tasks.macos_runner_required` when no macOS runner is set).
+Opt a task into interactive mode by setting `mode: interactive` on [`task:create`](/api/task/create) (or [`task:update`](/api/task/update) while in `backlog`). An interactive task with a macOS runner on the task or its Project always starts on that runner and never falls back to a Linux Instance. Without one, a web-serving Project's interactive task starts on Linux with a private preview. Any other Project is refused (`422 tasks.macos_runner_required`).
 
-After [`task:start`](/api/task/start) provisions one disposable macOS VM clone and runs the initial implementer turn in `/srv/workspace`, the task pauses in `interactive.phase: idle` instead of running checks, review, publication, or cleanup automatically. Call [`task:turn`](/api/task/turn) to send repeated user-directed follow-up edits to the same guest Instance and Conn agent thread, inspect progress and readiness via [`task:show`](/api/task/show), and call [`task:finish`](/api/task/finish) once edits are done to hand the verified delivery receipt commit to the normal guarded check, independent reviewer, and pull request flow.
+After [`task:start`](/api/task/start) provisions the task's Instance and runs the initial implementer turn in `/srv/workspace`, the task pauses in `interactive.phase: idle` instead of running checks, review, publication, or cleanup automatically. Call [`task:turn`](/api/task/turn) to send repeated user-directed follow-up edits to the same Instance and Conn agent thread, inspect progress and readiness via [`task:show`](/api/task/show), and call [`task:finish`](/api/task/finish) once edits are done to hand the latest verified delivery receipt commit to the normal guarded check, independent reviewer, and pull request flow. Finish keeps the task's `pr_mode` and the Project's merge policy: with `auto_merge` off, only a person merges.
+
+### Website preview on Linux
+
+An interactive Linux task gets one restricted, writable copy of the Project's development `default`, like an automated task, and core places it the same way: on an opted-in Linux node with a free task slot, the default's or one holding a ready replica. The copy counts against that node's `task_slots`, and when every eligible node is full the start waits in the Linux first-in, first-out queue like any other Linux task. See [`task:start`](/api/task/start).
+
+The copy serves a private HTTPS preview at `https://{reserved name}.{private suffix}`, such as `https://task-42-<uuid>.orbit`. The name is the task's stable reserved Instance name under the Gateway's configured private suffix, and its Route belongs to the task's copy alone. `interactive.preview.url` appears only once the copy is active and its Route is live. Every turn edits the same copy, so the same URL shows each change. The copy may sleep between turns and wakes on the next request. A [`task:turn`](/api/task/turn) sent while the copy is asleep wakes it and is refused `409 tasks.instance_waking`; send the same turn again once it is awake.
+
+The preview lives as long as the task's Instance: through Finish, check, review and an open pull request. [`task:cancel`](/api/task/cancel) or [`task:complete`](/api/task/complete) destroys the Instance and withdraws its Route. Packages, macOS runners, production Instances and public domains never get a task preview.
 
 ## Pull-only usage and model pricing
 

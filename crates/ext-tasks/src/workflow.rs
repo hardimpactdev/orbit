@@ -2578,13 +2578,33 @@ async fn plan_interactive_turn(task: &Row, input: &InteractiveTurnInput) -> Host
     }
 }
 
-/// Validates whether `task` can accept `input` as a follow-up interactive turn.
+/// Validates whether `task` can accept `input` as a follow-up interactive turn now. Called with the task lock.
 pub(crate) async fn check_interactive_turn(
+    host: &dyn Host,
     task: &Row,
     input: &InteractiveTurnInput,
 ) -> HostResult<()> {
-    let _ = plan_interactive_turn(task, input).await?;
+    let plan = plan_interactive_turn(task, input).await?;
+    ready_for_turn(host, task.id, &plan).await
+}
+
+/// A follow-up turn's prompt is never stored, so a turn that would send it to a task instance that is not ready is
+/// refused `tasks.instance_waking` once the wake is requested, before anything is recorded or sent: the caller sends
+/// the same turn again when the task instance is awake. A deduplicated turn sends nothing and needs no task instance.
+async fn ready_for_turn(host: &dyn Host, task: i64, plan: &TurnPlan) -> HostResult<()> {
+    if !matches!(plan, TurnPlan::Deduplicated { .. }) && !wake::ready(host, task).await? {
+        return Err(turn_waking());
+    }
     Ok(())
+}
+
+/// [`wake::waking`]'s code for a turn, whose text is dropped and must be sent again: unlike a publication or merge
+/// round, it does not run by itself after the wake.
+fn turn_waking() -> Refusal {
+    Refusal::conflict(
+        "tasks.instance_waking",
+        "The task instance is being woken; nothing was recorded. Send the same turn again once it is awake.",
+    )
 }
 
 /// Executes an interactive follow-up turn under the task lock.
@@ -2595,6 +2615,7 @@ pub(crate) async fn interactive_turn(
 ) -> HostResult<TurnOutcome> {
     let group = tasks::find(task).await?;
     let plan = plan_interactive_turn(&group, &input).await?;
+    ready_for_turn(&**host, task, &plan).await?;
     match plan {
         TurnPlan::Deduplicated {
             agent_id,
@@ -3003,6 +3024,8 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
         "pending_request_id": pending_request_id,
         "last_run_id": last_run_id,
         "agent": implementer,
+        // Only an authorized task read fills it in, and only for this task's active copy and live private Route.
+        "preview": null,
     }))
 }
 
