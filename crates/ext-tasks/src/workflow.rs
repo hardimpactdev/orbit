@@ -1782,6 +1782,10 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 }
                 workflow.review_approval_id = Some(approval);
                 workflow.step = Step::Approved(receipt.commit);
+                // A merge held while this round ran ends the task now that it only waits (`crate::merged`).
+                if group.merged_at.is_some() {
+                    crate::merged::schedule(task);
+                }
             }
         }
     }

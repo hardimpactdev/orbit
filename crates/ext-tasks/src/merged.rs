@@ -27,7 +27,8 @@ use crate::{
 /// The internal Operation that ends a task whose pull request merged.
 pub(crate) const KIND: &str = "tasks.complete";
 
-const HELD: &str = "The pull request merged while the task was still at work. Its agents were not stopped and nothing more is published. Use task:complete to end the task and remove its Instance, or task:cancel.";
+/// The flag of a merge held while the task is still at work; its end follows once the task only waits.
+pub(crate) const HELD: &str = "The pull request merged while the task was still at work. Its agents were not stopped and nothing more is published; the task ends once they finish. Use task:complete to end it now and remove its Instance, or task:cancel.";
 
 pub(super) struct PullRequests;
 
@@ -36,9 +37,10 @@ impl TaskPullRequests for PullRequests {
         &self,
         project: i64,
         number: u64,
+        base: Option<String>,
         merged_at: DateTime<Utc>,
     ) -> BoxFuture<'_, HostResult<usize>> {
-        Box::pin(merged(project, number, merged_at))
+        Box::pin(merged(project, number, base, merged_at))
     }
 }
 
@@ -49,9 +51,26 @@ async fn host() -> HostResult<Arc<dyn Host>> {
         .into())
 }
 
-/// Records the merge on each open task that published pull request `number` and starts its end.
-async fn merged(project: i64, number: u64, merged_at: DateTime<Utc>) -> HostResult<usize> {
-    if !host().await?.extension_enabled(SLUG).await? {
+/// Records the merge on each open task that published pull request `number` into the Project's default branch, and
+/// starts its end. A pull request merged into another branch (its base was retargeted) changes nothing: the work is not
+/// on the default branch. A Project with no recorded default branch, or a delivery without its base, is not checked.
+async fn merged(
+    project: i64,
+    number: u64,
+    base: Option<String>,
+    merged_at: DateTime<Utc>,
+) -> HostResult<usize> {
+    let host = host().await?;
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(0);
+    }
+    if let Some(base) = base
+        && let Some(default) = host
+            .project_by_id(project)
+            .await?
+            .and_then(|project| project.default_branch)
+        && base != default
+    {
         return Ok(0);
     }
     let Ok(number) = i64::try_from(number) else {
@@ -141,7 +160,8 @@ async fn run(task: i64) -> HostResult<()> {
     };
     let status = tasks::status_of(&row)?;
     let held = held(task).await?;
-    if status == TaskStatus::WaitingForReview && !held {
+    // A task that only waits ends, also one whose merge was held while its agents finished their round.
+    if status == TaskStatus::WaitingForReview {
         let worker = Arc::clone(&host);
         host.start_internal_operation(
             KIND,

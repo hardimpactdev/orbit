@@ -34,7 +34,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `review_limit` | The reviewer requested changes three times on the same piece of work. The implementer's next turn is held with the reviewer's last findings, shown in the message. `task:start` sends it for one more round. |
 | `ci_failed` | CI stayed red after three fixup rounds in a row on the open pull request. |
 | `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`; the Gateway also retries at its next start. |
-| `pull_request_merged` | The pull request merged while the task was still `running` or `reviewing`. Its agents keep working and nothing more is published. End the task with `task:complete`, or `task:cancel`. |
+| `pull_request_merged` | The pull request merged while the task was still `running` or `reviewing`. Its agents keep working and nothing more is published; the task ends by itself once their round is approved. End it sooner with `task:complete`, or `task:cancel`. |
 
 ### Review rounds have a limit
 
@@ -52,7 +52,7 @@ The count and the rejected commit are saved with the task's workflow, so a nudge
 
 Opening a pull request never completes a task or destroys its task instance. CI can still fail, a reviewer can still request changes, and the default branch can move under the pull request, and each of these needs the same task instance, branch and agents to fix. The task stays `waiting_for_review` with its task instance until one of these ends it:
 
-- **The pull request merges.** Whoever merged it (Orbit's merge step, GitHub's merge queue or a person), and whatever head it merged at, the Gateway records `merged_at`, destroys the task Instance and its model guard without waking a parked one, releases its macOS VM slot, and marks the task `completed`. Nothing is published, and a `publish_failed` flag does not stop it. A teardown that fails keeps the task `waiting_for_review` and flags it `needs_attention` with reason `cleanup_failed`. A merge recorded while the Gateway was stopping ends the task at the next Gateway start. A task still `running` or `reviewing` when its pull request merges is not stopped: it is flagged `pull_request_merged` and waits for `task:complete` or `task:cancel`.
+- **The pull request merges.** Whoever merged it (Orbit's merge step, GitHub's merge queue or a person), and whatever head it merged at, the Gateway records `merged_at`, destroys the task Instance and its model guard without waking a parked one, releases its macOS VM slot, and marks the task `completed`. Nothing is published, and a `publish_failed` flag does not stop it. A teardown that fails keeps the task `waiting_for_review` and flags it `needs_attention` with reason `cleanup_failed`. A merge recorded while the Gateway was stopping ends the task at the next Gateway start. A task still `running` or `reviewing` when its pull request merges is not stopped: it is flagged `pull_request_merged`, and it ends once its agents' round is approved, or sooner with `task:complete` or `task:cancel`. A pull request merged into another branch than the Project's default branch, for example after its base was retargeted, changes nothing.
 - **The pull request closes without merging.** The Gateway tears the task down the same way and marks it `cancelled`.
 - **[`task:cancel`](/api/task/cancel)** ends the task from any status before `completed`. It closes an open pull request on GitHub, and withdraws it from the merge queue, before it destroys the Instance.
 

@@ -74,10 +74,20 @@ fn app() -> Application {
 
 /// Delivers a signed `pull_request` `closed` event for [`PR`], merged at `head`.
 async fn merged(s: &TestState, head: &str) -> Value {
+    merged_into(s, head, None).await
+}
+
+/// [`merged`] into the base branch `base`, when the delivery names one.
+async fn merged_into(s: &TestState, head: &str, base: Option<&str>) -> Value {
+    let mut pull =
+        json!({"number": PR, "head": {"sha": head}, "merged": true, "merged_at": Utc::now()});
+    if let Some(base) = base {
+        pull["base"] = json!({"ref": base, "sha": RECORDED});
+    }
     let body = json!({
         "action": "closed",
         "repository": {"full_name": "acme/shop"},
-        "pull_request": {"number": PR, "head": {"sha": head}, "merged": true, "merged_at": Utc::now()},
+        "pull_request": pull,
     })
     .to_string();
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
@@ -527,6 +537,65 @@ async fn a_merge_while_the_task_runs_is_held_for_the_operator(app: Application) 
         orbit_extension::OperationStatus::Succeeded,
         "{done:?}"
     );
+    completed(&s, task).await;
+}
+
+/// A Gateway restart after a held task's agents finished (its approval recorded, the end not run yet) ends it at start,
+/// whether or not the hold's flag is still shown.
+#[laravel::test(app = app)]
+async fn gateway_start_ends_a_held_task_whose_agents_finished(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let mut tasks = Vec::new();
+    for flagged in [false, true] {
+        let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+        db::sql("UPDATE tasks SET merged_at = ?2, merge_held_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(db::ts(Utc::now()))
+            .statement()
+            .await
+            .unwrap();
+        if flagged {
+            flag(
+                task,
+                "pull_request_merged",
+                "The pull request merged while the task was still at work.",
+            )
+            .await;
+        }
+        tasks.push((task, instance));
+    }
+
+    crate::extensions::reconcile_runtime("tasks").await;
+    for (task, instance) in tasks {
+        completed(&s, task).await;
+        assert!(instances::get(instance).await.unwrap().is_none());
+    }
+    assert_eq!(
+        operations("tasks.complete").await,
+        [db::Status::Succeeded, db::Status::Succeeded]
+    );
+}
+
+/// A pull request merged into another branch than the Project's default (its base was retargeted) leaves the task as it
+/// is; the same pull request merged into the default branch ends it.
+#[laravel::test(app = app)]
+async fn a_pull_request_merged_into_another_branch_leaves_the_task_open(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    branch_from_main().await;
+    let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+
+    merged_into(&s, MERGED, Some("release")).await;
+    crate::extensions::settle_background().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let shown = show(&s, &json!(task)).await;
+    assert_eq!(shown["status"], "waiting_for_review", "{shown}");
+    assert_eq!(shown["attention"], Value::Null, "{shown}");
+    assert_eq!(shown["pull_request"]["number"], PR, "{shown}");
+    assert!(merged_at(task).await.is_none());
+    assert!(instances::get(instance).await.unwrap().is_some());
+
+    merged_into(&s, MERGED, Some("main")).await;
     completed(&s, task).await;
 }
 

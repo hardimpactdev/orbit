@@ -159,6 +159,7 @@ sequenceDiagram
     end
     %%> Checks:
     %%> - the merged pull request is this task's: its recorded number, or, when no publication was recorded, the one pull request the Orbit GitHub App opened on the task's branch
+    %%> - it merged into the Project's default branch: a pull request whose base was retargeted to another branch records nothing, and the task stays as it was, with its pull request shown; a Project with no recorded default branch is not checked
     %%> - who merged it does not matter: Orbit's merge step, GitHub's merge queue or a person
     %%> - its merged head does not have to be the recorded publication: a branch repaired by hand, or a round whose record lagged, still ends the task; nothing is published, and a `publish_failed` flag does not stop the end
     %%> - the end runs as the internal Operation `tasks.complete` and waits for the task lock, so a running publication or fixup step ends first; it holds no lock while a park or a wake runs on the node, and a destroy that park or wake refuses flags `cleanup_failed` and runs again once it ends
@@ -169,8 +170,9 @@ sequenceDiagram
     alt the task is still at work: running or reviewing
       G->>D: Hold the merge and flag it<br/>needs_attention pull_request_merged
       %%> What it does:
-      %%> - a merge that comes while a fixup, merge or correction round runs does not stop its agents: the task keeps its status, Instance and agents, nothing more is published, and the flag says "The pull request merged while the task was still at work. … Use task:complete to end the task and remove its Instance, or task:cancel."
-      %%> - the held merge is not ended at Gateway start or when the round finishes; `task:show` offers `complete` and `cancel`
+      %%> - a merge that comes while a fixup, merge or correction round runs does not stop its agents: the task keeps its status, Instance and agents, nothing more is published, and the flag says "The pull request merged while the task was still at work. … the task ends once they finish. Use task:complete to end it now and remove its Instance, or task:cancel."
+      %%> - the flag stays shown while the agents work: a finished turn never clears it, and when another flag (an agent's question) is cleared, it shows again
+      %%> - the hold lasts until the task only waits: when the round's approval returns it to `waiting_for_review`, the task ends as above, and so does Gateway start for a held task that already waits; `task:show` offers `complete` and `cancel` meanwhile
       %%> - open point for the owner: this chart earlier ended the task at once, the round's work dying with the Instance
     end
     %% not built yet: `merged_at` and a `completing` phase on `task:show`; today the flag carries the state
