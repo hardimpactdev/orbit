@@ -1052,6 +1052,7 @@ pub(crate) fn record_selection(
         &instances::Runtime::Selected(selection.clone()),
         &super::roles::egress::origin(&gateway),
         pkg_cache,
+        flavor,
     ) {
         if incus::push_file_changed(project, name, &path, 0, 0, "0644", content.as_bytes())? {
             changed = true;
@@ -1333,6 +1334,8 @@ fn teardown(
         application,
         dev_env: None,
         pkg_cache: false,
+        // The container goes next.
+        log: None,
     };
     let mut report = Vec::new();
     for step in &p.teardown_steps {
@@ -1602,7 +1605,10 @@ mod tests {
                 "op.0",
                 Box::new(move |p| seen.lock().expect("seen").push((p.phase, p.state))),
             );
-            teardown_step(&step, || Err(phases::StepFailure::Exit(1))).unwrap_err()
+            teardown_step(&step, || {
+                Err(phases::StepFailure::Exit { code: 1, log: None })
+            })
+            .unwrap_err()
         };
         assert_eq!(err.code(), "instance.teardown_step_failed");
         let seen = seen.lock().expect("seen");
@@ -1623,7 +1629,14 @@ mod tests {
             (1, "instance.teardown_step_failed"),
         ] {
             assert_eq!(
-                teardown_error("a", &phases::StepFailure::Exit(status)).code(),
+                teardown_error(
+                    "a",
+                    &phases::StepFailure::Exit {
+                        code: status,
+                        log: None,
+                    },
+                )
+                .code(),
                 code
             );
         }
