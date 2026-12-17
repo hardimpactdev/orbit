@@ -67,6 +67,10 @@ struct CreateParams {
     /// The branch to check out; none means the repository's default branch.
     #[serde(default)]
     branch: Option<String>,
+    /// The branch a copy's `branch` starts from when the origin lacks it, such as a new task instance's: the Project's
+    /// default branch. None starts it at the seed's commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_branch: Option<String>,
     /// The default's seed to copy; none makes the container from the Instance image.
     #[serde(default)]
     source: Option<Source>,
@@ -264,6 +268,9 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if p.branch.as_deref().is_some_and(|b| !valid_branch(b)) {
         return Err("params.branch is not a branch name".into());
     }
+    if p.base_branch.as_deref().is_some_and(|b| !valid_branch(b)) {
+        return Err("params.base_branch is not a branch name".into());
+    }
     if p.source.as_ref().is_some_and(|s| !valid_seed(&s.snapshot)) {
         return Err("params.source.snapshot is not seed-<commit>".into());
     }
@@ -331,6 +338,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.token = p.source_token;
     m.conn = Some(p.conn);
     m.branch = p.branch;
+    m.base_branch = p.base_branch;
     m.source = p.source;
     m.agent_home_files = p.agent_home_files;
     m.seed_archive = p.seed_archive;
@@ -521,6 +529,8 @@ struct Container<'a> {
     /// The GitHub App token the node fetches with, and at create the one the workspace gets.
     token: Option<String>,
     branch: Option<String>,
+    /// A create's base branch, where a copy's branch the origin lacks starts ([`CreateParams::base_branch`]).
+    base_branch: Option<String>,
     deploy_origin: DeployOrigin,
     source: Option<Source>,
     agent_home_files: Option<Vec<AgentHomeFile>>,
@@ -581,6 +591,7 @@ impl<'a> Container<'a> {
             url,
             token: None,
             branch: None,
+            base_branch: None,
             deploy_origin: DeployOrigin::Manual,
             source: None,
             agent_home_files: None,
@@ -1236,12 +1247,16 @@ impl Machine for Container<'_> {
                 self.token.as_deref(),
             )?,
         };
+        // A copy's branch the origin lacks starts at the base branch's fresh head, not at the seed's commit.
+        let start = super::checkout_start(&branch, fetched, self.base_branch.as_deref(), |base| {
+            fetch(&self.mirror, &self.url, base, false, self.token.as_deref())
+        })?;
         let commit = checkout(
             &self.project,
             &self.name,
             &self.mirror,
             &branch,
-            fetched.as_deref(),
+            start.as_ref(),
             fresh,
         )?;
         mark_checkout(&self.ctx.roles, &self.project, &self.name, self.id, &commit)?;
@@ -2983,5 +2998,43 @@ mod tests {
             create(&ctx, &bad_label).unwrap_err().message(),
             "params.conn.label is not <instance>.<project>"
         );
+    }
+
+    #[test]
+    fn a_create_takes_an_optional_base_branch_and_refuses_one_that_is_no_branch_name() {
+        let ctx = crate::executor::tests::ctx();
+        let conn =
+            json!({"listen": "10.44.0.10", "port": 4800, "label": "x.shop", "title": "Shop"});
+        let order = json!({"instance_id": 1, "instance_name": "x", "repository_url": "https://x/y",
+            "branch": "task-7", "application": "/srv/workspace", "environment": {"content": ""},
+            "conn": conn});
+        // An older Gateway sends none; the copy then starts a branch the origin lacks at its seed's commit.
+        assert_eq!(parse::<CreateParams>(&order).unwrap().base_branch, None);
+        let mut based = order.clone();
+        based["base_branch"] = json!("main");
+        assert_eq!(
+            parse::<CreateParams>(&based)
+                .unwrap()
+                .base_branch
+                .as_deref(),
+            Some("main")
+        );
+        for bad in [
+            "",
+            "-main",
+            "a..b",
+            "main~1",
+            "refs/heads/x:y",
+            "x@{1}",
+            "HEAD",
+        ] {
+            let mut order = order.clone();
+            order["base_branch"] = json!(bad);
+            assert_eq!(
+                create(&ctx, &order).unwrap_err().message(),
+                "params.base_branch is not a branch name",
+                "{bad:?}"
+            );
+        }
     }
 }
