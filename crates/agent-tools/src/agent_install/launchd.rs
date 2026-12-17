@@ -840,6 +840,50 @@ fn reconcile_launchd_plist_converged(xml: &str, expected_program: &str) -> Resul
     }
 }
 
+/// Reconciles an existing LaunchDaemon XML plist when downgrading/activating a legacy bare
+/// `bin/orbit-agent` build.
+///
+/// Only touches the plist when `ProgramArguments[0]` still points at the `Orbit Agent.app`
+/// executable (e.g., after a previous upgrade to `Orbit Agent.app`). In that case, rewrites
+/// `ProgramArguments[0]` back to `bare_program` (preserving trailing arguments and all other
+/// keys verbatim). Bare -> Bare stays a zero-touch no-op (`Ok(None)`).
+pub(crate) fn reconcile_launchd_plist_for_bare(
+    xml: &str,
+    bundle_current_program: &str,
+    bundle_live_program: &str,
+    bare_program: &str,
+) -> Result<Option<String>, String> {
+    let (entries, _) = parse_root_dict(xml)?;
+    let Some(prog_entry) = entries.iter().find(|e| e.key == "ProgramArguments") else {
+        return Err("LaunchDaemon plist is missing ProgramArguments".into());
+    };
+    if prog_entry.val_tag != "array" {
+        return Err("LaunchDaemon plist ProgramArguments is not an <array>".into());
+    }
+    let prog_args = parse_string_array(xml, prog_entry.val_start, prog_entry.val_end)?;
+    let Some((first_arg, first_start, first_end)) = prog_args.first() else {
+        return Err("LaunchDaemon plist ProgramArguments array is empty".into());
+    };
+    if first_arg != bundle_current_program && first_arg != bundle_live_program {
+        return Ok(None);
+    }
+    let mut updated = xml.to_owned();
+    updated.replace_range(
+        *first_start..*first_end,
+        &format!("<string>{}</string>", xml_escape(bare_program)),
+    );
+    let (recheck_entries, _) = parse_root_dict(&updated)?;
+    let Some(recheck_prog) = recheck_entries.iter().find(|e| e.key == "ProgramArguments") else {
+        return Err("reconciled bare LaunchDaemon plist failed self-consistency check".into());
+    };
+    let recheck_args = parse_string_array(&updated, recheck_prog.val_start, recheck_prog.val_end)?;
+    if recheck_args.first().map(|(s, _, _)| s.as_str()) == Some(bare_program) {
+        Ok(Some(updated))
+    } else {
+        Err("reconciled bare LaunchDaemon plist failed self-consistency check".into())
+    }
+}
+
 /// Reloads `unit` by booting out its current registration, waiting until launchd unloads it, and
 /// bootstrapping `plist_path` so macOS refreshes Login Items (`AssociatedBundleIdentifiers`) and
 /// `ProgramArguments`.
@@ -867,7 +911,12 @@ fn reload_launchd_job(unit: &str, plist_path: &Path) -> bool {
 impl LaunchdHost {
     /// Reconciles the LaunchDaemon plist inside `self.launch_daemons_dir` for `root`/`unit`
     /// without invoking `lsregister` (shared between production and unit tests).
-    fn reconcile_plist_file(&mut self, root: &Path, unit: &str) -> Result<bool, ToolError> {
+    fn reconcile_plist_file(
+        &mut self,
+        root: &Path,
+        unit: &str,
+        is_app_bundle: bool,
+    ) -> Result<bool, ToolError> {
         if !valid_label(unit) {
             return Err(ToolError::new(
                 "tool.agent_replace_failed",
@@ -875,33 +924,62 @@ impl LaunchdHost {
             ));
         }
         let plist_file = self.launch_daemons_dir.join(format!("{unit}.plist"));
-        let original_bytes = read_regular_plist(&plist_file).map_err(|err| {
-            ToolError::new(
-                "tool.agent_replace_failed",
-                format!("read LaunchDaemon plist {}: {err}", plist_file.display()),
-            )
-        })?;
+        let original_bytes = match read_regular_plist(&plist_file) {
+            Ok(bytes) => bytes,
+            Err(err) if !is_app_bundle && err.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(err) => {
+                return Err(ToolError::new(
+                    "tool.agent_replace_failed",
+                    format!("read LaunchDaemon plist {}: {err}", plist_file.display()),
+                ));
+            }
+        };
         let xml = plist_bytes_to_xml(&plist_file, &original_bytes).map_err(|err| {
             ToolError::new(
                 "tool.agent_replace_failed",
                 format!("parse LaunchDaemon plist: {err}"),
             )
         })?;
-        let expected_program = root.join(runtime::CURRENT).join(runtime::APP_BUNDLE_AGENT);
-        let expected_program_str = expected_program.to_str().ok_or_else(|| {
+        let bundle_current = root.join(runtime::CURRENT).join(runtime::APP_BUNDLE_AGENT);
+        let bundle_current_str = bundle_current.to_str().ok_or_else(|| {
             ToolError::new(
                 "tool.agent_replace_failed",
                 "expected app bundle path is not valid UTF-8",
             )
         })?;
-        let Some(updated_xml) =
-            reconcile_launchd_plist(&xml, expected_program_str).map_err(|err| {
+        let updated_xml = if is_app_bundle {
+            reconcile_launchd_plist(&xml, bundle_current_str)
+        } else {
+            let bundle_live = runtime::live_app_bundle_agent(root);
+            let bundle_live_str = bundle_live.to_str().ok_or_else(|| {
                 ToolError::new(
                     "tool.agent_replace_failed",
-                    format!("reconcile LaunchDaemon plist: {err}"),
+                    "expected live app bundle path is not valid UTF-8",
                 )
-            })?
-        else {
+            })?;
+            let bare_current = root.join(runtime::CURRENT).join(runtime::AGENT);
+            let bare_current_str = bare_current.to_str().ok_or_else(|| {
+                ToolError::new(
+                    "tool.agent_replace_failed",
+                    "expected bare binary path is not valid UTF-8",
+                )
+            })?;
+            reconcile_launchd_plist_for_bare(
+                &xml,
+                bundle_current_str,
+                bundle_live_str,
+                bare_current_str,
+            )
+        }
+        .map_err(|err| {
+            ToolError::new(
+                "tool.agent_replace_failed",
+                format!("reconcile LaunchDaemon plist: {err}"),
+            )
+        })?;
+        let Some(updated_xml) = updated_xml else {
             return Ok(false);
         };
         write_launchd_plist_atomic(&plist_file, updated_xml.as_bytes()).map_err(|err| {
@@ -976,16 +1054,23 @@ impl Host for LaunchdHost {
     }
 
     fn prepare_launch_environment(&mut self, root: &Path, unit: &str) -> Result<(), ToolError> {
-        if !runtime::live_has_app_bundle(root) {
-            return Ok(());
+        let has_bundle = runtime::live_has_app_bundle(root);
+        if has_bundle {
+            register_app_bundle(&runtime::live_app_bundle(root));
         }
-        register_app_bundle(&runtime::live_app_bundle(root));
-        let changed = self.reconcile_plist_file(root, unit)?;
+        let changed = self.reconcile_plist_file(root, unit, has_bundle)?;
         if changed {
-            tracing::info!(
-                unit,
-                "updated LaunchDaemon plist for Orbit Agent.app; will reload via bootout + bootstrap"
-            );
+            if has_bundle {
+                tracing::info!(
+                    unit,
+                    "updated LaunchDaemon plist for Orbit Agent.app; will reload via bootout + bootstrap"
+                );
+            } else {
+                tracing::info!(
+                    unit,
+                    "reverted LaunchDaemon plist ProgramArguments to bin/orbit-agent; will reload via bootout + bootstrap"
+                );
+            }
         }
         Ok(())
     }
@@ -1277,7 +1362,7 @@ mod tests {
 
         // First reconcile updates file, saves backup, marks pending_reload.
         assert!(
-            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT)
+            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, true)
                 .unwrap()
         );
         assert!(host.pending_reload);
@@ -1295,7 +1380,7 @@ mod tests {
         host.pending_reload = false;
         assert!(
             !host
-                .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT)
+                .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, true)
                 .unwrap()
         );
         assert!(!host.pending_reload);
@@ -1308,13 +1393,61 @@ mod tests {
             LEGACY_LAUNCHDAEMON_PLIST
         );
 
+        // Bare -> Bare is a zero-touch no-op when ProgramArguments[0] already points at bin/orbit-agent.
+        host.pending_reload = false;
+        assert!(
+            !host
+                .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
+                .unwrap()
+        );
+        assert!(!host.pending_reload);
+        assert!(host.plist_backup.is_none());
+
+        // AppBundle -> Bare downgrade rewrites ProgramArguments[0] back to bin/orbit-agent,
+        // saves backup, arms pending_reload, and rollback restores the AppBundle plist.
+        let bundle_plist = reconcile_launchd_plist(
+            LEGACY_LAUNCHDAEMON_PLIST,
+            "/opt/orbit-agent/current/Orbit Agent.app/Contents/MacOS/orbit-agent",
+        )
+        .unwrap()
+        .unwrap();
+        fs::write(&plist_path, &bundle_plist).unwrap();
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
+                .unwrap()
+        );
+        assert!(host.pending_reload);
+        let downgraded = fs::read_to_string(&plist_path).unwrap();
+        assert!(downgraded.contains("<string>/opt/orbit-agent/current/bin/orbit-agent</string>"));
+        assert!(!downgraded.contains("Orbit Agent.app/Contents/MacOS/orbit-agent"));
+        assert!(downgraded.contains("<string>--state-dir</string>"));
+        assert!(downgraded.contains("<key>ORBIT_NODE</key>\n        <string>mini</string>"));
+
+        // Repeating Bare reconcile on the downgraded plist is a zero-touch no-op.
+        host.pending_reload = false;
+        assert!(
+            !host
+                .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
+                .unwrap()
+        );
+        assert!(!host.pending_reload);
+
+        // If downgrade health check fails, rollback restores the exact AppBundle plist!
+        assert!(host.restore_plist_backup().unwrap());
+        assert!(host.pending_reload);
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), bundle_plist);
+
         // Symlinked plist is refused.
         let target = dir.join("elsewhere.plist");
         fs::write(&target, LEGACY_LAUNCHDAEMON_PLIST).unwrap();
         fs::remove_file(&plist_path).unwrap();
         std::os::unix::fs::symlink(&target, &plist_path).unwrap();
         assert!(
-            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT)
+            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, true)
+                .is_err()
+        );
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
                 .is_err()
         );
 

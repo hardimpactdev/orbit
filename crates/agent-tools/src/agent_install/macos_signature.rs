@@ -205,10 +205,12 @@ pub(super) fn verify_app_bundle_with(
     )?;
 
     // 3. Inspect signature metadata: reject ad-hoc signatures and require exact Identifier,
-    //    TeamIdentifier, hardened runtime, secure timestamp, and 3-cert Apple Developer ID chain.
+    //    TeamIdentifier, hardened runtime, secure timestamp, 3-cert Apple Developer ID chain,
+    //    and sealed app-bundle Format/Info.plist/Sealed Resources bindings.
     let details = run_checked(&mut run, &[OsStr::new("-dvv"), target_arg], "codesign -dvv")?;
     let combined_details = format!("{}\n{}", details.stdout, details.stderr);
     verify_signature_details(&combined_details, expected_identifier)?;
+    verify_app_bundle_signature_details(&combined_details)?;
 
     // 4. Verify the embedded designated requirement matches the approved canonical requirement.
     let req = run_checked(
@@ -332,8 +334,33 @@ fn verify_app_bundle_contents(app_dir: &Path, target: ApprovedBundle) -> Result<
     check_real_dir(app_dir, "bundle root")?;
     let contents = app_dir.join("Contents");
     check_real_dir(&contents, "Contents")?;
-    check_real_dir(&contents.join("MacOS"), "Contents/MacOS")?;
+    let macos_dir = contents.join("MacOS");
+    check_real_dir(&macos_dir, "Contents/MacOS")?;
     check_real_dir(&contents.join("Resources"), "Contents/Resources")?;
+    let code_sig_dir = contents.join("_CodeSignature");
+    check_real_dir(&code_sig_dir, "Contents/_CodeSignature")?;
+    check_nonempty_regular_file(
+        &code_sig_dir.join("CodeResources"),
+        "Contents/_CodeSignature/CodeResources",
+        false,
+    )?;
+
+    // Enforce zero nested helpers: Contents/MacOS must contain strictly the single approved
+    // executable (`orbit-agent`).
+    let mut macos_entries = Vec::new();
+    let entries = fs::read_dir(&macos_dir)
+        .map_err(|_| invalid("Orbit Agent.app Contents/MacOS could not be read"))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|_| invalid("Orbit Agent.app Contents/MacOS entry could not be read"))?;
+        macos_entries.push(entry.file_name());
+    }
+    if macos_entries.len() != 1 || macos_entries[0] != OsStr::new(target.executable_name()) {
+        return Err(invalid(format!(
+            "Orbit Agent.app Contents/MacOS must contain only {}",
+            target.executable_name()
+        )));
+    }
 
     let main_exe = app_dir.join(target.main_executable_path());
     check_nonempty_regular_file(&main_exe, target.main_executable_path(), true)?;
@@ -590,6 +617,56 @@ fn verify_signature_details(details: &str, expected_identifier: &str) -> Result<
     Ok(())
 }
 
+/// Enforces app-bundle-specific `codesign -dvv` bindings so a standalone Mach-O signature
+/// (`Format=Mach-O ...`, `Info.plist=not bound`, `Sealed Resources=none`) can never satisfy
+/// `verify_app_bundle_with`.
+fn verify_app_bundle_signature_details(details: &str) -> Result<(), ToolError> {
+    let mut formats = Vec::new();
+    let mut info_plist_lines = Vec::new();
+    let mut sealed_resource_lines = Vec::new();
+
+    for raw in details.lines() {
+        let line = raw.trim();
+        if let Some(fmt) = line.strip_prefix("Format=") {
+            formats.push(fmt);
+        } else if line.starts_with("Info.plist") {
+            info_plist_lines.push(line);
+        } else if line.starts_with("Sealed Resources") {
+            sealed_resource_lines.push(line);
+        }
+    }
+
+    if formats.len() != 1 || !formats[0].starts_with("app bundle") {
+        return Err(invalid(
+            "Orbit Agent.app signature Format is not an app bundle",
+        ));
+    }
+
+    let info_bound_ok = info_plist_lines.len() == 1
+        && info_plist_lines[0]
+            .strip_prefix("Info.plist entries=")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|num| num.parse::<usize>().ok())
+            .is_some_and(|count| count > 0);
+    if !info_bound_ok {
+        return Err(invalid(
+            "Orbit Agent.app signature does not bind Contents/Info.plist",
+        ));
+    }
+
+    let sealed_ok = sealed_resource_lines.len() == 1
+        && sealed_resource_lines[0]
+            .strip_prefix("Sealed Resources version=2")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    if !sealed_ok {
+        return Err(invalid(
+            "Orbit Agent.app signature does not carry v2 Sealed Resources",
+        ));
+    }
+
+    Ok(())
+}
+
 fn has_codesign_flag(line: &str, wanted: &str) -> bool {
     let Some(idx) = line.find("flags=0x") else {
         return false;
@@ -815,7 +892,11 @@ Internal requirements count=1 size=216\n",
                 "Format=Mach-O thin (arm64)",
                 "Format=app bundle with Mach-O thin (arm64)",
             )
-            .replace("Info.plist=not bound", "Info.plist entries=9");
+            .replace("Info.plist=not bound", "Info.plist entries=9")
+            .replace(
+                "Sealed Resources=none",
+                "Sealed Resources version=2 rules=13 files=2",
+            );
         let req = valid_designated_requirement();
         let ent = entitlements_stdout.to_owned();
         let exe_stderr = format!("Executable={}\n", exe.display());
@@ -1166,10 +1247,16 @@ TeamIdentifier=not set\n";
         let app = root.join("Orbit Agent.app");
         fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        fs::create_dir_all(app.join("Contents/_CodeSignature")).unwrap();
         let exe = app.join("Contents/MacOS/orbit-agent");
         fs::write(&exe, b"signed orbit-agent").unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        fs::write(
+            app.join("Contents/_CodeSignature/CodeResources"),
+            b"<plist version=\"1.0\"><dict/></plist>\n",
+        )
+        .unwrap();
         if let Some(icon_bytes) = icon {
             fs::write(app.join("Contents/Resources/Orbit.icns"), icon_bytes).unwrap();
         }
@@ -1306,6 +1393,112 @@ TeamIdentifier=not set\n";
         )
         .unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_bundle_rejects_bare_macho_signature_missing_code_resources_and_extra_macos_files() {
+        // 1. Missing or empty Contents/_CodeSignature/CodeResources rejected before codesign.
+        let root = make_test_app_bundle(&valid_app_plist("Orbit"), Some(b"icns-bytes"));
+        let app = root.join("Orbit Agent.app");
+        fs::remove_file(app.join("Contents/_CodeSignature/CodeResources")).unwrap();
+        let err = verify_app_bundle_with(&app, |_| {
+            panic!("must fail before codesign when CodeResources is missing")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, SIGNATURE_INVALID);
+        fs::write(app.join("Contents/_CodeSignature/CodeResources"), b"").unwrap();
+        let err = verify_app_bundle_with(&app, |_| {
+            panic!("must fail before codesign when CodeResources is empty")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, SIGNATURE_INVALID);
+        let _ = fs::remove_dir_all(&root);
+
+        // 2. Extra helper or file under Contents/MacOS/ rejected before codesign.
+        let root = make_test_app_bundle(&valid_app_plist("Orbit"), Some(b"icns-bytes"));
+        let app = root.join("Orbit Agent.app");
+        let extra = app.join("Contents/MacOS/extra-helper");
+        fs::write(&extra, b"extra").unwrap();
+        fs::set_permissions(&extra, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = verify_app_bundle_with(&app, |_| {
+            panic!("must fail before codesign when extra Contents/MacOS file exists")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, SIGNATURE_INVALID);
+        let _ = fs::remove_dir_all(&root);
+
+        // 3. Bare Mach-O codesign -dvv output (Format=Mach-O, Info.plist=not bound,
+        //    Sealed Resources=none) and partial drifts are rejected by verify_app_bundle_with.
+        let root = make_test_app_bundle(&valid_app_plist("Orbit"), Some(b"icns-bytes"));
+        let app = root.join("Orbit Agent.app");
+        let exe = app.join("Contents/MacOS/orbit-agent");
+        let valid_bundle_dvv = valid_details(&exe)
+            .replace(
+                "Format=Mach-O thin (arm64)",
+                "Format=app bundle with Mach-O thin (arm64)",
+            )
+            .replace("Info.plist=not bound", "Info.plist entries=9")
+            .replace(
+                "Sealed Resources=none",
+                "Sealed Resources version=2 rules=13 files=2",
+            );
+
+        for (label, bad_dvv) in [
+            ("bare mach-o dvv", valid_details(&exe)),
+            (
+                "wrong Format",
+                valid_bundle_dvv.replace(
+                    "Format=app bundle with Mach-O thin (arm64)",
+                    "Format=Mach-O thin (arm64)",
+                ),
+            ),
+            (
+                "Info.plist not bound",
+                valid_bundle_dvv.replace("Info.plist entries=9", "Info.plist=not bound"),
+            ),
+            (
+                "Info.plist entries=0",
+                valid_bundle_dvv.replace("Info.plist entries=9", "Info.plist entries=0"),
+            ),
+            (
+                "Sealed Resources=none",
+                valid_bundle_dvv.replace(
+                    "Sealed Resources version=2 rules=13 files=2",
+                    "Sealed Resources=none",
+                ),
+            ),
+            (
+                "Sealed Resources version=1",
+                valid_bundle_dvv.replace(
+                    "Sealed Resources version=2 rules=13 files=2",
+                    "Sealed Resources version=1 rules=4 files=2",
+                ),
+            ),
+        ] {
+            let req = valid_designated_requirement();
+            let exe_stderr = format!("Executable={}\n", exe.display());
+            let err = verify_app_bundle_with(&app, |args| {
+                let strs: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
+                match strs.as_slice() {
+                    [
+                        "--verify",
+                        "--deep",
+                        "--strict",
+                        "--verbose=2",
+                        "--test-requirement",
+                        _,
+                        _,
+                    ] => ok("", "valid on disk\n"),
+                    ["-dvv", _] => ok("", &bad_dvv),
+                    ["-d", "-r-", _] => ok(&req, &exe_stderr),
+                    ["-d", "--entitlements", "-", "--xml", _] => ok("", &exe_stderr),
+                    other => Err(format!("unexpected args: {other:?}")),
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.code, SIGNATURE_INVALID, "{label}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

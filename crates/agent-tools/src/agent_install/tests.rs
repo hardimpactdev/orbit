@@ -1677,6 +1677,7 @@ fn orbit_agent_app_zip(body: &str) -> (Vec<u8>, String) {
         ("Orbit Agent.app/Contents/", 0o040_755, b""),
         ("Orbit Agent.app/Contents/MacOS/", 0o040_755, b""),
         ("Orbit Agent.app/Contents/Resources/", 0o040_755, b""),
+        ("Orbit Agent.app/Contents/_CodeSignature/", 0o040_755, b""),
         (
             "Orbit Agent.app/Contents/Info.plist",
             0o100_644,
@@ -1691,6 +1692,11 @@ fn orbit_agent_app_zip(body: &str) -> (Vec<u8>, String) {
             "Orbit Agent.app/Contents/Resources/Orbit.icns",
             0o100_644,
             b"icns-orbit-icon-bytes",
+        ),
+        (
+            "Orbit Agent.app/Contents/_CodeSignature/CodeResources",
+            0o100_644,
+            b"<plist version=\"1.0\"><dict/></plist>\n",
         ),
     ])
 }
@@ -2013,7 +2019,100 @@ fn hardened_app_bundle_zip_rejects_traversal_symlinks_outside_root_and_missing_i
     .unwrap_err();
     assert_eq!(err.code, "tool.release_layout_mismatch");
 
-    // 5. ZIP rejected in Linux Versioned mode.
+    // 5. Case-insensitive APFS path collisions (file/file, file/dir, ancestor dir).
+    for (label, entries) in [
+        (
+            "file_file_case_collision",
+            vec![
+                (
+                    "Orbit Agent.app/Contents/Info.plist",
+                    0o100_644,
+                    app_bundle_plist().as_bytes(),
+                ),
+                (
+                    "Orbit Agent.app/Contents/info.plist",
+                    0o100_644,
+                    b"evil-plist".as_slice(),
+                ),
+                (
+                    "Orbit Agent.app/Contents/MacOS/orbit-agent",
+                    0o100_755,
+                    b"bin".as_slice(),
+                ),
+                (
+                    "Orbit Agent.app/Contents/Resources/Orbit.icns",
+                    0o100_644,
+                    b"icns".as_slice(),
+                ),
+            ],
+        ),
+        (
+            "file_dir_case_collision",
+            vec![
+                (
+                    "Orbit Agent.app/Contents/Resources/",
+                    0o040_755,
+                    b"".as_slice(),
+                ),
+                (
+                    "Orbit Agent.app/Contents/resources",
+                    0o100_644,
+                    b"evil".as_slice(),
+                ),
+                (
+                    "Orbit Agent.app/Contents/Info.plist",
+                    0o100_644,
+                    app_bundle_plist().as_bytes(),
+                ),
+                (
+                    "Orbit Agent.app/Contents/MacOS/orbit-agent",
+                    0o100_755,
+                    b"bin".as_slice(),
+                ),
+            ],
+        ),
+        (
+            "ancestor_dir_case_collision",
+            vec![
+                (
+                    "Orbit Agent.app/Contents/Info.plist",
+                    0o100_644,
+                    app_bundle_plist().as_bytes(),
+                ),
+                (
+                    "Orbit Agent.app/contents/Extra.txt",
+                    0o100_644,
+                    b"evil".as_slice(),
+                ),
+                (
+                    "Orbit Agent.app/Contents/MacOS/orbit-agent",
+                    0o100_755,
+                    b"bin".as_slice(),
+                ),
+                (
+                    "Orbit Agent.app/Contents/Resources/Orbit.icns",
+                    0o100_644,
+                    b"icns".as_slice(),
+                ),
+            ],
+        ),
+    ] {
+        let (colliding, sha) = build_zip_bytes(&entries);
+        *fake.tarball.borrow_mut() = Some(colliding);
+        let err = prepare_with_verifiers(
+            &fake,
+            &b.node,
+            &runtime::live_agent(b.root()),
+            &app_bundle_tool("v2", &sha),
+            runtime::ActivationMode::FixedLive,
+            no_check,
+            no_check,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "tool.release_layout_mismatch", "{label}: {err}");
+    }
+
+    // 6. ZIP rejected in Linux Versioned mode.
     let (valid_zip, sha) = orbit_agent_app_zip("signed B1");
     *fake.tarball.borrow_mut() = Some(valid_zip);
     let b_linux = Box_::new();

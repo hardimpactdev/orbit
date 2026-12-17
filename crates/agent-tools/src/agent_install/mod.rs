@@ -684,7 +684,10 @@ fn unpack_app_bundle_zip(
     }
 
     let mut remaining = MAX_EXTRACTED_BYTES;
-    let mut seen: HashMap<PathBuf, bool> = HashMap::new();
+    // Keyed by Unicode-case-folded relative path so case-insensitive APFS collisions
+    // (file/file, file/dir, or differently-cased ancestor directories) fail closed on both
+    // Linux and macOS.
+    let mut seen: HashMap<String, (PathBuf, bool)> = HashMap::new();
     for index in 0..zip.len() {
         let mut entry = zip
             .by_index_with_options(
@@ -747,10 +750,33 @@ fn unpack_app_bundle_zip(
             }
         }
         let is_dir = entry.is_dir();
-        if let Some(was_dir) = seen.insert(relative.clone(), is_dir)
-            && !(was_dir && is_dir)
-        {
-            return Err(mismatch(format!("zip entry {raw_name:?} appears twice")));
+        let mut ancestor = PathBuf::new();
+        for part in relative.parent().into_iter().flat_map(Path::components) {
+            ancestor.push(part);
+            let folded_ancestor = ancestor.to_string_lossy().to_lowercase();
+            match seen.get(&folded_ancestor) {
+                Some((prev_path, was_dir)) if *was_dir && *prev_path == ancestor => {}
+                Some(_) => {
+                    return Err(mismatch(format!(
+                        "zip entry {raw_name:?} collides case-insensitively with an existing path"
+                    )));
+                }
+                None => {
+                    seen.insert(folded_ancestor, (ancestor.clone(), true));
+                }
+            }
+        }
+        let folded = relative.to_string_lossy().to_lowercase();
+        match seen.get(&folded) {
+            Some((prev_path, was_dir)) if *was_dir && is_dir && *prev_path == relative => {}
+            Some(_) => {
+                return Err(mismatch(format!(
+                    "zip entry {raw_name:?} appears twice or collides case-insensitively"
+                )));
+            }
+            None => {
+                seen.insert(folded, (relative.clone(), is_dir));
+            }
         }
 
         // Refuse writing through any symlink component.
