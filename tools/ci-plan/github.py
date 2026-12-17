@@ -38,7 +38,7 @@ TRUSTED = (
     "conn/apps/gpui/panels/bundled-panels.txt",
 )
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
-PROOF_VERSION = "v2"
+PROOF_VERSION = "v3"
 # Only Linux publishes a Gateway. The agent also builds for Apple silicon Macs, whose pre-signing
 # tarball is validated as a release input and consumed by apple-signing-inputs.yml rather than
 # uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).

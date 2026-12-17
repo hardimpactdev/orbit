@@ -191,11 +191,15 @@ impl RemotePolicy {
     }
 
     /// How long until the next background read (`activeInterval`).
-    fn poll_interval(self) -> Duration {
+    pub fn poll_interval(self) -> Duration {
+        self.poll_interval_with_idle(REMOTE_INTERVAL)
+    }
+
+    fn poll_interval_with_idle(self, idle_interval: Duration) -> Duration {
         if self.fetches() {
             self.fetch_interval
         } else {
-            REMOTE_INTERVAL
+            idle_interval
         }
     }
 }
@@ -209,10 +213,23 @@ pub trait RemotePolicySource: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RemotePolicy> + Send + 'a>>;
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct VcsHub {
     state: Arc<Mutex<State>>,
     policy: Arc<std::sync::OnceLock<Arc<dyn RemotePolicySource>>>,
+    tick: Duration,
+    idle_poll_interval: Duration,
+}
+
+impl Default for VcsHub {
+    fn default() -> Self {
+        Self {
+            state: Arc::default(),
+            policy: Arc::default(),
+            tick: TICK,
+            idle_poll_interval: REMOTE_INTERVAL,
+        }
+    }
 }
 
 /// `realpath`, falling back to the path as given.
@@ -252,6 +269,17 @@ async fn watched_paths(cwd: &Path) -> Vec<PathBuf> {
 impl VcsHub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Constructs a hub with custom tick and idle-poll intervals for deterministic tests.
+    /// Production callers must use [`VcsHub::new`].
+    #[doc(hidden)]
+    pub fn with_poll_timings(tick: Duration, idle_poll_interval: Duration) -> Self {
+        Self {
+            tick,
+            idle_poll_interval,
+            ..Self::default()
+        }
     }
 
     /// Sets where remote refreshes read their settings, once; without it they use
@@ -577,7 +605,7 @@ impl VcsHub {
 
     async fn tick_loop(&self) {
         loop {
-            tokio::time::sleep(TICK).await;
+            tokio::time::sleep(self.tick).await;
             let work = self.with(|s| {
                 s.entries.retain(|_, e| {
                     e.prune();
@@ -660,7 +688,9 @@ impl VcsHub {
             self.with(|s| {
                 if let Some(entry) = s.entries.get_mut(&cwd) {
                     entry.remote_busy = false;
-                    entry.next_remote = Some(Instant::now() + policy.poll_interval());
+                    entry.next_remote = Some(
+                        Instant::now() + policy.poll_interval_with_idle(self.idle_poll_interval),
+                    );
                 }
             });
             return;
@@ -692,7 +722,7 @@ impl VcsHub {
                 self.publish_remote(&cwd, branch, remote);
             }
         }
-        let interval = policy.poll_interval();
+        let interval = policy.poll_interval_with_idle(self.idle_poll_interval);
         self.with(|s| {
             if let Some(entry) = s.entries.get_mut(&cwd) {
                 entry.remote_busy = false;

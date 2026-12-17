@@ -519,7 +519,7 @@ class GitHubTests(unittest.TestCase):
 
     def test_proof_names_are_versioned_and_bound_to_the_plan(self):
         name = github.proof_name("1" * 40, "2" * 40, self.DIGEST)
-        self.assertEqual(name, f"ci-tree-v2-{'1' * 40}-{'2' * 40}-{self.DIGEST}")
+        self.assertEqual(name, f"ci-tree-v3-{'1' * 40}-{'2' * 40}-{self.DIGEST}")
         for digest in ("", None, "XYZ", "0123"):
             with self.subTest(digest=digest), self.assertRaises(ValueError):
                 github.proof_name("1" * 40, "2" * 40, digest)

@@ -40,6 +40,62 @@ INCLUDE = re.compile(
     r'\binclude_(?:str|bytes)!\s*\(\s*'
     r'(?:(concat!\s*\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*))?"([^"\\]+)"'
 )
+DOC_LINE = re.compile(r'^\s*//[!/](.*)$')
+DOC_INCLUDE = re.compile(r'#\[doc\s*=\s*(?:include_str!|[^\]]*```)')
+BLOCK_DOC = re.compile(r'/\*[*!][\s\S]*?\*/')
+NON_RUST_DOC_TAGS = frozenset({
+    "text", "txt", "plain", "sh", "bash", "shell", "zsh", "console",
+    "json", "yaml", "yml", "toml", "sql", "html", "css", "js", "ts",
+    "md", "markdown", "diff", "xml", "http", "ini", "csv", "mermaid",
+    "ignore",
+})
+
+
+def has_rust_doctests(root, folder):
+    """True if `folder` has a doc comment with an executable/compiled Rust code block.
+
+    Falls back to True when `folder` has no `.rs` files on disk (synthetic unit-test metadata)."""
+    base = Path(root) / folder
+    if not base.is_dir():
+        return True
+    sources = list(base.rglob("*.rs"))
+    if not sources:
+        return True
+    for source in sources:
+        try:
+            text = source.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if DOC_INCLUDE.search(text):
+            return True
+        for block in BLOCK_DOC.finditer(text):
+            if "```" in block.group(0):
+                return True
+        in_fence = False
+        prev_blank_doc = False
+        for line in text.splitlines():
+            m = DOC_LINE.match(line)
+            if not m:
+                in_fence = False
+                prev_blank_doc = False
+                continue
+            body = m.group(1)
+            stripped = body.strip()
+            if stripped.startswith("```"):
+                if in_fence:
+                    in_fence = False
+                else:
+                    in_fence = True
+                    tags = {t.strip().lower() for t in re.split(r"[,\s]+", stripped[3:]) if t.strip()}
+                    if not (tags & NON_RUST_DOC_TAGS):
+                        return True
+                prev_blank_doc = False
+                continue
+            if not in_fence:
+                if prev_blank_doc and body.startswith("     ") and stripped:
+                    return True
+                prev_blank_doc = stripped == ""
+    return False
 
 
 def run(*args, cwd=None):
@@ -100,8 +156,9 @@ class Workspace:
         }
         self.paths = dict(self.members.values())
         self.doctests = {
-            name for pk, (name, _) in self.members.items()
+            name for pk, (name, folder) in self.members.items()
             if any(target["doctest"] for target in packages[pk].get("targets", []))
+            and has_rust_doctests(root, folder)
         }
         self.normal = defaultdict(set)
         self.dev = defaultdict(set)
@@ -141,10 +198,16 @@ class Workspace:
             for dep in self.packages[pk]["dependencies"] if dep["kind"] != "dev"
         ]
 
-    def includes(self, changed):
-        tests, release, nightly = set(), set(), False
+    def _include_entries(self):
+        cached = getattr(self, "_cached_include_entries", None)
+        if cached is not None:
+            return cached
+        entries = []
         for name, path in self.paths.items():
-            for source in (self.root / path).rglob("*.rs"):
+            base_dir = self.root / path
+            if not base_dir.is_dir():
+                continue
+            for source in base_dir.rglob("*.rs"):
                 relative = source.relative_to(self.root).as_posix()
                 text = source.read_text()
                 spans = None
@@ -152,19 +215,32 @@ class Workspace:
                     folder = path if match[1] else posixpath.dirname(relative)
                     file = match[2].lstrip("/") if match[1] else match[2]
                     included = posixpath.normpath(posixpath.join(folder, file))
-                    if included in changed and relative.startswith(NIGHTLY_SOURCES):
-                        nightly = True  # read only by the nightly updater
-                    elif included in changed:
-                        tests.add(name)
-                        # Test fixtures are also included inside inline test modules.
-                        # README and the node-add docs are read by access.rs's tests.
-                        if test_path(relative) or test_path(included) \
-                                or included in {"README.md", "docs/api/node/add.mdx"}:
-                            continue
+                    is_nightly = relative.startswith(NIGHTLY_SOURCES)
+                    is_release = False
+                    if not is_nightly and not (
+                        test_path(relative) or test_path(included)
+                        or included in {"README.md", "docs/api/node/add.mdx"}
+                    ):
                         if spans is None:
                             spans = inline_test_spans(text)
-                        if not any(start <= match.start() < end for start, end in spans):
-                            release.add(name)
+                        is_release = not any(start <= match.start() < end for start, end in spans)
+                    entries.append((included, name, is_nightly, is_release))
+        self._cached_include_entries = entries
+        return entries
+
+    def includes(self, changed):
+        tests, release, nightly = set(), set(), False
+        if not changed:
+            return tests, release, nightly
+        for included, name, is_nightly, is_release in self._include_entries():
+            if included not in changed:
+                continue
+            if is_nightly:
+                nightly = True  # read only by the nightly updater
+            else:
+                tests.add(name)
+                if is_release:
+                    release.add(name)
         return tests, release, nightly
 
 
@@ -224,7 +300,10 @@ def plan(current, base, changed, full=False):
         sources.add("orbit-gateway")
         release.add("orbit-gateway")
     all_tests = bool(changed & (CONFIG | TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}))
-    all_tests |= full or any(p.startswith("tools/ci-plan/") for p in changed)
+    all_tests |= full or any(
+        p.startswith("tools/ci-plan/") and not PurePosixPath(p).name.startswith("test_")
+        for p in changed
+    )
     if any(p.startswith(NODE_FILES) and not p.endswith(".md") for p in changed):
         sources.add(AGENT)
     if all_tests:
@@ -300,15 +379,16 @@ def changed_paths(root, base):
 
 def orbit_jobs(result):
     outputs = result.outputs()
+    rust = outputs["rust"] or outputs["core_yaml_nightly"]
     return {job for job, run in (
-        ("rust", outputs["rust"] or outputs["core_yaml_nightly"]), ("nats", bool(outputs["nats_packages"])),
+        ("rust", rust), ("rust-clippy", rust), ("nats", bool(outputs["nats_packages"])),
         ("macos-agent", outputs["macos_agent"]), ("docs", outputs["docs"]), ("swamp", outputs["swamp"]),
     ) if run}
 
 
 def outputs(orbit, selection):
     """Everything the CI workflow reads. `selected` is the only list of check jobs that run."""
-    selected = sorted(orbit_jobs(orbit) | selection.jobs())
+    selected = sorted(orbit_jobs(orbit) | selection.jobs() | {"lint"})
     assert set(selected) <= set(surfaces.CHECK_JOBS), selected
     result = {
         **orbit.outputs(),

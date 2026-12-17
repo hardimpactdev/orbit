@@ -165,9 +165,28 @@ def typescript_steps() -> list[Step]:
     ]
 
 
-def selection(paths: list[str]):
-    sel = surfaces.select(set(paths), ROOT)
-    orbit = ci_plan.plan(ci_plan.metadata(ROOT), None, sel.orbit_paths, bool(sel.full))
+_ROOT_GRAPHS = None
+_ROOT_WORKSPACE = None
+
+
+def _root_graphs():
+    global _ROOT_GRAPHS
+    if _ROOT_GRAPHS is None:
+        _ROOT_GRAPHS = surfaces.load_graphs(ROOT)
+    return _ROOT_GRAPHS
+
+
+def _root_workspace():
+    global _ROOT_WORKSPACE
+    if _ROOT_WORKSPACE is None:
+        _ROOT_WORKSPACE = ci_plan.metadata(ROOT)
+    return _ROOT_WORKSPACE
+
+
+def selection(paths: list[str], *, graphs=None, workspace=None):
+    sel = surfaces.select(set(paths), ROOT, graphs if graphs is not None else _root_graphs)
+    orbit = ci_plan.plan(workspace if workspace is not None else _root_workspace(),
+                         None, sel.orbit_paths, bool(sel.full))
     return orbit, sel
 
 
@@ -183,8 +202,8 @@ def cargo_group(group: str, cwd: str, packages: list[str] | None, linux: bool, c
     ]
 
 
-def plan(paths: list[str]) -> tuple[list[Step], dict]:
-    orbit, sel = selection(paths)
+def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], dict]:
+    orbit, sel = selection(paths, graphs=graphs, workspace=workspace)
     steps: list[Step] = []
     if orbit.packages:
         steps += cargo_group("orbit", ".", orbit.packages, True, orbit_cargo(), ("--tests",))

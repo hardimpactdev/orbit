@@ -412,8 +412,12 @@ class Inventory(unittest.TestCase):
 class RealTree(unittest.TestCase):
     """This checkout, statically: the document, the registering source, Swamp and the historical fixture agree."""
 
+    @classmethod
+    def setUpClass(cls):
+        cls.inventory, cls.problems = inv.build(inv.ROOT, inv.ROOT / "docs/openapi.json", None, True)
+
     def test_the_checkout_has_no_static_problem(self):
-        inventory, problems = inv.build(inv.ROOT, inv.ROOT / "docs/openapi.json", None, False)
+        inventory, problems = self.inventory, self.problems
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
@@ -426,7 +430,7 @@ class RealTree(unittest.TestCase):
     def test_the_checkout_joins_its_real_callers(self):
         """The callers' real data, joined: these counts are this tree's (callers.md, State at this tree), read from
         source and never from traffic. Change them with the callers' rows, not to make this pass."""
-        inventory, problems = inv.build(inv.ROOT, inv.ROOT / "docs/openapi.json", None, True)
+        inventory, problems = self.inventory, self.problems
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],

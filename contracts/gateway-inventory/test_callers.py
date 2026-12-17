@@ -45,11 +45,17 @@ def problems(root: Path) -> list[str]:
 
 
 class RealTree(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = callers.document_from(ROOT)
+        cls.calls, cls.other, cls.loose = callers.inventory(ROOT, cls.doc)
+
     def test_the_checked_in_tree_passes(self):
-        self.assertEqual(problems(ROOT), [])
+        found = [p for r in self.calls + self.other for p in r["problems"]] + self.loose
+        self.assertEqual(found, [])
 
     def test_the_join_returns_one_record_per_call_and_no_problem(self):
-        records = callers.validate(ROOT, callers.document_from(ROOT))
+        records = callers.validate(ROOT, self.doc)
         self.assertTrue(records)
         self.assertEqual([r for r in records if r["problems"]], [])
         for r in records:
@@ -57,16 +63,14 @@ class RealTree(unittest.TestCase):
             self.assertRegex(r["source"], r"^(conn|apps|crates)/.+:\d+$")
 
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
-        calls, other, _ = callers.inventory(ROOT, callers.document_from(ROOT))
-        counts = callers.counts(calls, other)
+        counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
                           counts["use_records_test_only"]), (18, 59, 1))
         self.assertEqual(counts["served_ids_called"], 31)
         self.assertEqual(counts["served_ids_called_by"], {"conn": 27, "orbit": 4, "orbit_local": 2})
 
     def test_the_known_gaps_and_their_states(self):
-        calls, other, _ = callers.inventory(ROOT, callers.document_from(ROOT))
-        state = {(c["method"], c["path"]): (c["status"], c["id"]) for c in calls
+        state = {(c["method"], c["path"]): (c["status"], c["id"]) for c in self.calls
                  if c["kind"] != "allowlist"}
         self.assertEqual(state[("GET", "/api/v1/instances/resolve")], ("supported", "instance-resolve"))
         self.assertNotIn("repair", {s for s, _ in state.values()})
@@ -78,11 +82,11 @@ class RealTree(unittest.TestCase):
         self.assertEqual(state[("GET", "/api/v1/conn/environments/{environment}/pairings/{pairing}")],
                          ("retirement-candidate", "conn-pairing-show"))
         self.assertEqual(state[("GET", "/api/v1/conn/panels")], ("test-only", None))
-        self.assertEqual({o["consumer"]: o["status"] for o in other
+        self.assertEqual({o["consumer"]: o["status"] for o in self.other
                           if o["kind"] == "classified"},
                          {"native attention sender": "inactive",
                           "OrbitProfileClient::list_panels": "test-only"})
-        arms = [c for c in calls if c["kind"] == "allowlist"]
+        arms = [c for c in self.calls if c["kind"] == "allowlist"]
         self.assertEqual(len(arms), 18)
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
 
@@ -113,12 +117,16 @@ class Matching(unittest.TestCase):
 
 
 class Mutations(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._input_files = [(rel, (ROOT / rel).read_bytes()) for rel in callers.inputs(ROOT)]
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="callers-"))
-        for rel in callers.inputs(ROOT):
+        for rel, content in self._input_files:
             dst = self.tmp / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / rel, dst)
+            dst.write_bytes(content)
 
     def tearDown(self):
         shutil.rmtree(self.tmp)

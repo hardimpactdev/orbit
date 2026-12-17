@@ -397,7 +397,7 @@ class ScenarioTests(unittest.TestCase):
     def test_the_mac_icon_selects_the_mac_bundles_though_ci_selects_no_check(self):
         result = select("conn/apps/gpui/icons/Conn.icns")
         self.assertSelects(result, {COMMANDER_MACOS, STATION_DARWIN})
-        self.assertEqual(result["checks"], [])  # CI's own selection misses the path; the release does not
+        self.assertEqual(result["checks"], ["lint"])  # CI runs only always-on lint; the release selects both bundles
         self.assertEqual(set(result["manifest_simulation"]["artifacts"]), {COMMANDER_MACOS, STATION_DARWIN})
 
     def test_every_tracked_embedded_asset_selects_only_the_mac_client_and_the_rest_says_why_not(self):

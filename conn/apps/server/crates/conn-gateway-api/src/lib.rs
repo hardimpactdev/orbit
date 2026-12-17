@@ -34,8 +34,6 @@ pub mod ops;
 )]
 pub mod types;
 
-pub use ops::OPENAPI_SHA256;
-
 /// The HTTP method of an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
