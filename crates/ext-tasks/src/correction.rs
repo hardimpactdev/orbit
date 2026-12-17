@@ -330,7 +330,7 @@ fn refusal(code: &'static str, message: &'static str) -> Refusal {
 }
 
 /// Whether the task's Instance is its own active restricted copy in its Project.
-async fn own_copy(host: &dyn Host, task: &Row) -> HostResult<bool> {
+pub(crate) async fn own_copy(host: &dyn Host, task: &Row) -> HostResult<bool> {
     let Some(binding) = store::task_instance(task.id).await? else {
         return Ok(false);
     };

@@ -237,7 +237,22 @@ impl Host for Fake {
     }
 
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
-        unreachable!("node")
+        let name = name.to_owned();
+        Box::pin(async move {
+            Ok(Some(NodeFacts {
+                name,
+                platform: "linux".into(),
+                online: true,
+                private_address: None,
+                wireguard_peer: false,
+                wireguard_address: None,
+                serves_routes: false,
+                roles: vec!["app-dev".into()],
+                max_concurrent_vms: 2,
+                task_instances: Some(true),
+                task_slots: None,
+            }))
+        })
     }
 
     fn conn_environment_access<'a>(
@@ -271,7 +286,17 @@ impl Host for Fake {
     }
 
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
-        unreachable!("project_by_id")
+        Box::pin(async move {
+            Ok(Some(ProjectFacts {
+                id,
+                slug: "p".into(),
+                name: "p".into(),
+                repository_url: None,
+                github_repository: Some("acme/shop".into()),
+                default_branch: Some("main".into()),
+                serves_web: false,
+            }))
+        })
     }
 
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
@@ -649,7 +674,11 @@ impl Host for Fake {
         admit: AdmitOperation,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
-        unreachable!("start_admitted_operation")
+        Box::pin(async move {
+            let id = Uuid::new_v4();
+            admit(id).await?;
+            self.start_operation_with_output(kind, lock, job).await
+        })
     }
 
     fn accepted_operation(
@@ -754,11 +783,11 @@ impl Host for Fake {
     }
 }
 
-/// The merge queue as Factory runs it for a published task: when it looks at the task's pull request it starts the
-/// merge round it was given, if any.
+/// The merge queue as Factory runs it for a published task.
 #[derive(Default)]
 struct MergeQueue {
-    round: Mutex<Option<MergeRound>>,
+    /// The live pull request `conflict_pull` answers with, if a test sets one.
+    live: Mutex<Option<orbit_extension::task_merge::LivePullRequest>>,
     /// Each task the queue was told was published, in order.
     published: Mutex<Vec<i64>>,
 }
@@ -775,13 +804,26 @@ impl TaskMergeQueue for MergeQueue {
     fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             self.published.lock().unwrap().push(task);
-            let round = self.round.lock().unwrap().clone();
-            if let Some(round) = round {
-                let host = laravel::resolve::<dyn Host>().await.unwrap();
-                start_merge_round(&*host, task, round).await?;
-            }
             Ok(())
         })
+    }
+
+    fn conflict_pull(
+        &self,
+        _project: i64,
+        _number: u64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::LivePullRequest>> {
+        Box::pin(async move {
+            self.live
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| Refusal::new(503, "github.unavailable", "No live pull request."))
+        })
+    }
+
+    fn withdraw(&self, _project: i64, _number: u64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn start(&self, _task: i64, _pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
@@ -1131,20 +1173,53 @@ async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
         base: commit(BASE),
         base_branch: "main".into(),
     };
-    // The round records nothing and asks for the wake; the merge queue looks at the pull request again after it.
-    let refused = start_merge_round(&*fake.host(), group.id, round.clone())
+    tasks_store::sql(
+        "INSERT INTO task_conflict_rounds (task_id, pull_request, head, base, base_branch, operation_id, source,
+             request_id, created_at)
+         VALUES (?1, 7, ?2, ?3, 'main', ?4, 'request', ?4, ?5)",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(HEAD)
+    .bind(BASE)
+    .bind(Uuid::new_v4().to_string())
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    let implementer = store::agent_for(
+        group.id,
+        group.id,
+        Role::Implementer,
+        Role::Implementer.scope(TaskOrchestration::default()),
+    )
+    .await
+    .unwrap();
+    tasks::transaction(begin_merge_round(
+        group.id,
+        implementer,
+        round.clone(),
+        Uuid::new_v4(),
+        "Merge the base.",
+    ))
+    .await
+    .unwrap();
+    // The round stays recorded with its turn pending and asks for the wake; the end of the wake fetches the pinned
+    // base, then sends the turn.
+    let started = start_merge_round(&fake.host(), group.id, round.clone())
         .await
-        .unwrap_err();
-    assert_eq!(refused.code, "tasks.instance_waking");
-    let queue = laravel::container::resolve::<MergeQueue>().await.unwrap();
-    *queue.round.lock().unwrap() = Some(round);
+        .unwrap()
+        .unwrap();
+    assert!(started.is_none());
+    assert_eq!(fake.calls(), Vec::<&str>::new());
     woken(&fake).await;
 
-    // The merge queue starts the round before parking is looked at, so the woken task instance stays awake for it.
+    // The wake resumes the recorded round before parking is looked at, so the woken task instance stays awake for it.
     assert_eq!(
-        fake.calls(),
+        fake.calls()[..3],
         ["instance_wake", "prepare_task_merge", "task_turn"]
     );
+    assert!(crate::conflict::prepared(group.id, &round).await.unwrap());
     assert_eq!(fake.power(), "awake");
 }
 

@@ -86,7 +86,7 @@ sequenceDiagram
       G->>D: Record the wake request and keep the step pending<br/>wake_requested_at · turn queued · check pending · release not started
       %%> What it does:
       %%> - the step returns and its caller lets go of the task lock: a second GitHub delivery, `task:cancel` and `task:start` take the lock as usual, and a node's power notice for the task instance is never refused because of the step
-      %%> - a fix-up round's turn stays queued, a correction keeps its round, a pending check and an unstarted publication stay pending; a merge round records nothing and answers `409 tasks.instance_waking`, so its base is not marked tried
+      %%> - a fix-up round's turn stays queued, a correction keeps its round, a pending check and an unstarted publication stay pending; a conflict round stays recorded with its turn queued and fetches its pinned base only after the wake (see `task/resolve-conflicts`)
       %%> - `task:start` answers once the wake is requested; `task:complete` that must publish a held approval fails with `409 tasks.instance_waking` and is repeated once the task instance is awake
       G-)G: Start the wake as its own Operation<br/>tasks.wake · holds only the task's wake key
       %%> What it does:
@@ -104,7 +104,7 @@ sequenceDiagram
         G->>D: Clear a wake_failed flag<br/>task.updated
         G->>T: Carry on with the pending step<br/>pending check · publication · queued turn
         %%> What it does:
-        %%> - after it lets go of the task lock, the wake asks the merge queue to look at a waiting task's pull request again, which starts a merge round the wake held back
+        %%> - the resumed step of a conflict round fetches its pinned base first; after it lets go of the task lock, the wake asks the merge queue to look at a waiting task's pull request again
         %%> - the node's Conn relay follows the task instance again once it is recorded awake: a turn sent right after the wake is observed to its settle, because the relay's first read of the Conn Server replays the turn's end and then waits for its work to settle
         %%> - once the step ends with the task only waiting again, the park above runs again
       else wake fails or the task instance is not ready

@@ -6,7 +6,6 @@ sequenceDiagram
   %% not built yet: folding the `factory` extension into `tasks`: one `tasks` extension owns every reaction to its own open pull requests (merged, closed without merging, red CI, trusted feedback and merge conflicts), and `auto_merge` and `maintenance` stay separate per-Project settings of that extension; today these GitHub events reach the task through Factory's merge queue (`TaskMergeQueue`), so trusted feedback, merge rounds and `merged_at` need the `factory` extension on, and merge rounds also need `auto_merge`
   %% not built yet: red CI reactions, at most three red CI fixup rounds in a row before `needs_attention` with the new reason `ci_failed`; today the webhook passes only green check conclusions (`success`, `neutral`, `skipped`) and `status` `success`, and a red head simply never merges
   %% not built yet: completion on merge and cancellation on close; today `pull_request` `closed` is passed on only when merged, and then only records `merged_at`
-  %% not built yet: conflict detection on a `push` to the default branch, with or without `auto_merge`; today GitHub's `push` only wakes automatic deployment, and only Factory's auto-merge admission reads `mergeable: false`
   %% not built yet: the new `needs_attention` reason `cleanup_failed` when the teardown after a merge fails; today a merge only records `merged_at` and nothing is torn down
   %% not built yet: `task:start` on a `waiting_for_review` task flagged `publish_failed` retries the publication (see `task/start`); today the flag's message says "Use task:complete to retry it", and `task:complete` publishes the approved commit before it destroys the Instance
   autonumber
@@ -68,16 +67,18 @@ sequenceDiagram
       G->>GH: Withdraw the pull request from the merge queue<br/>only when it is queued
       %%> What it does:
       %%> - the webhook answers once the round is recorded and the pull request is withdrawn; the round's turn goes out in its own internal Operation, `tasks.feedback_dispatch`, under the task lock; when the task instance sleeps it only records a wake request and lets go of the lock, so a second delivery is recorded at once and the wake's end sends the round or flags `wake_failed`
-    else merge conflict with the default branch
-      GH-)G: push to the default branch<br/>new base commit
+    else confirmed merge conflict with the default branch
+      GH-)G: A later relevant signed event<br/>default-branch push · pull_request · check · publication
       %%> What it does:
-      %%> - GitHub sends no pull request event when the default branch moves, so the default branch's `push` webhook starts the check, with or without `auto_merge`; nothing polls
-      G->>GH: Read each open task pull request<br/>mergeable · base commit · head
-      GH-->>G: mergeable false<br/>for this task's pull request
+      %%> - GitHub sends no pull request event when the default branch moves and may send none when it finishes computing mergeability, so a signed `push` to the default branch considers every eligible publication of the Project, a `pull_request` or check event and the task's own publication consider their pull request; `task:resolve-conflicts` runs the same checks on request; nothing polls, and it works the same with `auto_merge` off
+      G->>GH: Read the task's pull request<br/>state · head · base · mergeable
+      GH-->>G: mergeable false<br/>for the published, approved head
       %%> Checks:
-      %%> - only `mergeable: false` starts a merge round; `true`, or no answer yet while GitHub still computes it, starts nothing until the next push to the default branch
-      %%> - the task is `waiting_for_review` with the published head approved, and this base was not tried in an earlier round (`409 tasks.merge_round_unavailable`)
-      G->>I: Fetch the base commit and wake the Instance<br/>merge round · node fetch
+      %%> - only an explicit `mergeable: false` starts a conflict round; a red check alone never does
+      %%> - the repository, Project, pull request, branch, expected target branch, live head and current reviewed publication all match; a stale, duplicate, untrusted or unrelated event, a draft, closed or held pull request, a moved head or base, a missing Instance, no room to run or an operator hold starts nothing (see `task/resolve-conflicts`)
+      %%> - `null` while GitHub still computes, or `true`, starts nothing: the task stays as it is until a later relevant event or an explicit Resolve conflicts
+      %%> - one round per task, pull request, head and base: a racing event or a repeated request finds the saved round
+      G->>I: Fetch the pinned base and wake the implementer<br/>original Instance · same conversation · see task/resolve-conflicts
     else red CI on the published head
       GH-)G: Check suite or run completed red<br/>failure · timed_out · cancelled
       %%> Checks:
@@ -95,7 +96,7 @@ sequenceDiagram
       G-)I: Wake a sleeping task instance first<br/>tasks.wake · no task lock held · see task/park-and-wake
       %%> What it does:
       %%> - a task instance that is awake needs no wake; for a sleeping one the round records a wake request and returns, so the task lock goes at once; the wake runs as its own Operation and its end sends the round's turn
-      %%> - a merge round records nothing and answers `409 tasks.instance_waking`; the wake's end asks the merge queue to look at the pull request again, which starts the round
+      %%> - a conflict round is recorded before the wake and fetches its pinned base only once the task instance is awake; the wake's end fetches it and sends the round's implementer turn
       alt wake fails or the task instance is not ready
         I--xG: 503 instance.wake_failed
         G->>D: Flag needs_attention<br/>wake_failed · round kept · no turn sent
@@ -106,6 +107,7 @@ sequenceDiagram
         %%> What it does:
         %%> - the implementer gets the feedback, the base to merge, or the failing checks; its delivery runs the Project check, and the reviewer reviews the new commit, as in the first round
         %%> - the task shows `running` while the implementer works and `reviewing` while the reviewer works; the pull request stays open
+        %%> - a conflict round's candidate must have both pinned commits as ancestors, and its push succeeds only over the pinned head, so a racing push is never overwritten; when that push fails, `task:resolve-conflicts` retries only the publication (see `task/resolve-conflicts`)
         %%> - the fixup subtask is its own piece of work for the review round guard: it starts at zero, a delivery that names the commit its reviewer last rejected is refused as a failed check, and its third `changes_requested` stops the round with `needs_attention` `review_limit` instead of a fourth implementer turn (see `task/lifecycle`); nothing is pushed and the pull request stays open
         I-->>G: Approved review receipt<br/>new commit
         G->>GH: Push the new commit to the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready

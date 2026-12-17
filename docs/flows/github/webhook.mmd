@@ -3,7 +3,7 @@ sequenceDiagram
   %% deviation: new webhook endpoint (`POST /api/v1/github/webhook`) guarded by `X-Hub-Signature-256` instead of `github:app:sync`; reuses the same GitHub installation sync on installation events
   %% command: github:webhook
   %% kind: github.webhook
-  %% not built yet: with `factory` folded into `tasks`, task pull request events go to the tasks extension of each Project that uses the App for that repository, not to Factory's task merge queue; red check conclusions (`failure`, `timed_out`, `cancelled`) and `pull_request` `closed` without a merge are passed on too, and a `push` to the default branch re-reads the open task pull requests for `mergeable: false` (see `task/publish-and-merge`)
+  %% not built yet: with `factory` folded into `tasks`, task pull request events go to the tasks extension of each Project that uses the App for that repository, not to Factory's task merge queue; red check conclusions (`failure`, `timed_out`, `cancelled`) and `pull_request` `closed` without a merge are passed on too
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -72,6 +72,9 @@ sequenceDiagram
       %%> Task pull requests:
       %%> - `check_suite` and `check_run` (`completed` with `success`, `neutral`, or `skipped`), `status` (`success`), `pull_request` (`opened`, `reopened`, `ready_for_review`, `synchronize`, or `closed` when merged), and `merge_group` (`checks_requested`) go to the task merge queue of each Project that uses the App for that repository
       %%> - `pull_request_review` (`submitted` with `changes_requested`) and a `pull_request_review_comment` or `issue_comment` that starts with `/fix` followed by a request can start a fix-up
+      %%> Conflict rounds:
+      %%> - a `push` to a Project's default branch, and a `pull_request` or check event on a task pull request (a red check included), read each eligible task pull request it concerns; only GitHub's explicit `mergeable: false` on the published, approved head starts one conflict round, with or without `auto_merge` (see `task/resolve-conflicts`)
+      %%> - a red check alone, an unknown or clean answer, or a stale, held or unrelated pull request starts nothing and leaves the task as it is; the reply is the same either way
       %%> Deployments:
       %%> - `push`, `check_suite`, `check_run`, and `status` wake automatic deployment for the Instances that deploy that repository: a push to the Instance's deployment branch, or a check the Instance waits for
       %%> - a successful check on the release branch, or a published release with the build tag, wakes Gateway release automation when the repository is the release source

@@ -5,10 +5,37 @@ use sha2::Sha256;
 
 use super::*;
 
-const SECRET: &str = "whsec-factory-0123456789abcdef";
+pub(super) const SECRET: &str = "whsec-factory-0123456789abcdef";
 const REPO: &str = "Acme/Probe-Project";
 
 async fn deliver(s: &TestState, event: &str, payload: &Value, signed: bool) -> (StatusCode, Value) {
+    signed_delivery(s, event, payload, signed, None).await
+}
+
+/// The body of a signed delivery that GitHub answered with `202 Accepted`.
+pub(super) async fn deliver_signed(s: &TestState, event: &str, payload: &Value) -> Value {
+    let (status, body) = deliver(s, event, payload, true).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    body
+}
+
+/// A signed delivery with GitHub's delivery GUID, which makes a redelivery a duplicate.
+async fn deliver_as(
+    s: &TestState,
+    event: &str,
+    payload: &Value,
+    guid: &str,
+) -> (StatusCode, Value) {
+    signed_delivery(s, event, payload, true, Some(guid)).await
+}
+
+async fn signed_delivery(
+    s: &TestState,
+    event: &str,
+    payload: &Value,
+    signed: bool,
+    guid: Option<&str>,
+) -> (StatusCode, Value) {
     let mut payload = payload.clone();
     payload["repository"] = json!({"full_name": REPO});
     let body = payload.to_string();
@@ -18,14 +45,16 @@ async fn deliver(s: &TestState, event: &str, payload: &Value, signed: bool) -> (
         "sha256={}",
         data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
     );
-    let response = s
+    let mut request = s
         .app
         .request(Method::POST, "/api/v1/github/webhook")
         .header("x-github-event", event)
         .header("x-hub-signature-256", signature)
-        .header("content-type", "application/json")
-        .body(body)
-        .await;
+        .header("content-type", "application/json");
+    if let Some(guid) = guid {
+        request = request.header("x-github-delivery", guid);
+    }
+    let response = request.body(body).await;
     (
         response.status(),
         serde_json::from_str(&response.text()).unwrap(),
@@ -52,7 +81,7 @@ fn pull_event(action: &str, number: u64, head: &str, merged: bool) -> Value {
     })
 }
 
-async fn operations(kind: &str) -> Vec<db::OperationSummary> {
+pub(super) async fn operations(kind: &str) -> Vec<db::OperationSummary> {
     db::list_operations(
         &db::OperationFilter {
             kind: Some(kind),
@@ -268,52 +297,151 @@ async fn factory_webhook_advances_dependency_group_on_confirmed_merges() {
     .await;
 }
 
+/// Readies the first task of [`group`] for a conflict round: its node online, its Instance's Conn environment, and an
+/// approved, published head that an implementer delivered in its own conversation and a reviewer approved in another.
+pub(super) async fn conflict_task(
+    s: &TestState,
+    github: &MockGitHub,
+    secret: Option<&str>,
+) -> (i64, i64) {
+    let [(task, instance), ..] = group(s, github, secret).await;
+    let now = Utc::now();
+    let node = s.bus.agent().unwrap();
+    db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE))
+        .await
+        .unwrap();
+    assert!(
+        crate::presence::test_seen(BUILD_NODE, "0.1.0", now)
+            .await
+            .unwrap()
+    );
+    db::conn::reserve(instance, BUILD_NODE, "127.0.0.1", (3800, 3999), now)
+        .await
+        .unwrap();
+    db::conn::set_environment_id(instance, "factory-task", now)
+        .await
+        .unwrap();
+    instances::set_container(
+        instance,
+        "instance-fixture",
+        "10.44.0.42",
+        &format!("{BRANCH}-61"),
+        PENDING,
+        now,
+    )
+    .await
+    .unwrap();
+    db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
+        .unwrap()
+        .bind(task)
+        .bind(json!({
+            "work": task,
+            "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
+            "checked_mode": "pr_when_done",
+            "step": {"Approved": HEAD}
+        }).to_string())
+        .statement()
+        .await
+        .unwrap();
+    let implementer: i64 = db::sql(
+        "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state,
+             environment_id, conversation_id, created_at)
+         VALUES (?1, ?1, 'implementer', 'per_subtask', 'claudeAgent', 'claude-opus-5-5', 'medium', 'done',
+             'factory-task', 'implementer', ?2) RETURNING id",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(db::ts(now))
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    db::sql(
+        "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+         VALUES (?1, ?1, ?2, 'delivered', 'delivery', ?3, ?4, ?5)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(implementer)
+    .bind(HEAD)
+    .bind(json!({"candidate_commit": HEAD, "check_results": [], "verification_summary": "Delivered"}).to_string())
+    .bind(db::ts(now))
+    .statement()
+    .await
+    .unwrap();
+    // The reviewer that approved the conflicted head keeps its own conversation.
+    db::sql("UPDATE task_agents SET environment_id = 'factory-task', conversation_id = 'approved-head' WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    (task, instance)
+}
+
+/// [`node_order`], with no bundle store: a publication fails at its export, as one that never reached GitHub does.
+pub(super) fn conflict_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_TASK_EXPORT => Err(ActionError::coded(
+            "tasks.bundle_failed",
+            "The fixture has no bundle store.",
+        )),
+        _ => node_order(kind, params),
+    }
+}
+
+/// The node orders sent so far, by kind.
+pub(super) fn runs(s: &TestState, kind: &str) -> Vec<Value> {
+    s.bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .filter(|run| run.kind == kind)
+        .map(|run| run.params)
+        .collect()
+}
+
+/// Implementer turns: each names the conversation of the agent that delivered the published commit.
+fn implementer_turns(s: &TestState) -> usize {
+    runs(s, rpc::kind::TASK_TURN)
+        .iter()
+        .filter(|turn| {
+            !turn["prompt"]
+                .as_str()
+                .unwrap()
+                .starts_with("Independently review")
+        })
+        .inspect(|turn| assert_eq!(turn["target"]["thread_id"], "implementer", "{turn}"))
+        .count()
+}
+
+/// Waits until the task needs attention, while a background publication settles.
+pub(super) async fn flagged(app: &Application, s: &TestState, task: i64) -> Value {
+    let state = app.resolve::<crate::AppState>().await;
+    let mut releases = state.locks.releases(Some(Duration::from_secs(10)));
+    loop {
+        let (_, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        if body["data"]["needs_attention"] == true {
+            return body["data"].clone();
+        }
+        assert!(releases.next().await, "the task was never flagged: {body}");
+    }
+}
+
+/// Waits for a conflict round's publication to fail, then lets its approved head land on the pull request.
+pub(super) async fn flagged_publication(app: &Application, s: &TestState, task: i64) {
+    let failed = flagged(app, s, task).await;
+    assert_eq!(failed["attention"]["reason"], "publish_failed", "{failed}");
+}
+
 #[tokio::test]
-async fn factory_webhook_starts_a_merge_round_for_a_conflicted_pr_with_red_ci() {
+async fn factory_webhook_starts_a_conflict_round_for_a_conflicted_pr_with_red_ci() {
     let github = MockGitHub::default();
     let app = factory_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
-        let group = group(&s, &github, Some(SECRET)).await;
-        let (task, instance) = group[0];
-        let now = Utc::now();
-        let node = s.bus.agent().unwrap();
-        db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE))
-            .await
-            .unwrap();
-        assert!(
-            crate::presence::test_seen(BUILD_NODE, "0.1.0", now)
-                .await
-                .unwrap()
-        );
-        db::conn::reserve(instance, BUILD_NODE, "127.0.0.1", (3800, 3999), now)
-            .await
-            .unwrap();
-        db::conn::set_environment_id(instance, "factory-task", now)
-            .await
-            .unwrap();
-        instances::set_container(
-            instance,
-            "instance-fixture",
-            "10.44.0.42",
-            &format!("{BRANCH}-61"),
-            PENDING,
-            now,
-        )
-        .await
-        .unwrap();
-        db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
-            .unwrap()
-            .bind(task)
-            .bind(json!({
-                "work": task,
-                "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
-                "checked_mode": "pr_when_done",
-                "step": {"Approved": HEAD}
-            }).to_string())
-            .statement()
-            .await
-            .unwrap();
+        let (task, _) = conflict_task(&s, &github, Some(SECRET)).await;
         {
             // CI stays red until the branch merges the default branch.
             let mut github = github.lock().unwrap();
@@ -321,23 +449,231 @@ async fn factory_webhook_starts_a_merge_round_for_a_conflicted_pr_with_red_ci() 
             github.pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
         }
 
-        let leader = completed_check("check_suite", 61, HEAD);
-        accepted(&s, "check_suite", &leader, "scheduled").await;
-        let op = operations("tasks.pr_merge").await.remove(0);
+        let mut red = completed_check("check_suite", 61, HEAD);
+        red["check_suite"]["conclusion"] = json!("failure");
+        accepted(&s, "check_suite", &red, "scheduled").await;
+        let op = operations("tasks.resolve_conflicts").await.remove(0);
         assert_eq!(
             settled(&app, op.id, task).await.status,
             db::Status::Succeeded
         );
-        // The conflict goes straight to a merge round without waiting for green CI.
+        // A confirmed conflict goes to its round without reading CI and never to the queue, even with auto_merge on.
         assert_eq!(github.lock().unwrap().ci_reads, 0);
         assert!(github.lock().unwrap().queued.is_empty());
+        assert!(operations("tasks.pr_merge").await.is_empty());
         assert_eq!(
-            node.runs()
+            s.bus
+                .agent()
+                .unwrap()
+                .runs()
                 .iter()
                 .map(|run| run.kind.as_str())
                 .collect::<Vec<_>>(),
             [action::INSTANCE_TASK_MERGE_BASE, rpc::kind::TASK_TURN]
         );
+        accepted(
+            &s,
+            "check_suite",
+            &completed_check("check_suite", 61, HEAD),
+            "ignored",
+        )
+        .await;
+        assert_eq!(operations("tasks.resolve_conflicts").await.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn factory_webhook_signed_default_branch_push_and_resolve_conflicts_start_one_round_with_auto_merge_off()
+ {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = conflict_task(&s, &github, Some(SECRET)).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        let instances_before = db::sql("SELECT COUNT(*) FROM instances")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap();
+        {
+            // Red or missing CI never matters: only GitHub's explicit `mergeable: false` confirms the conflict.
+            let mut github = github.lock().unwrap();
+            github.failing_ci = true;
+            github.pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        }
+        let push =
+            json!({"ref": "refs/heads/main", "before": HEAD, "after": BASE, "deleted": false});
+
+        // Untrusted, or for another branch: nothing is read, recorded or sent.
+        assert_eq!(
+            deliver(&s, "push", &push, false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let elsewhere = json!({"ref": "refs/heads/feature", "after": BASE});
+        accepted(&s, "push", &elsewhere, "ignored").await;
+        assert!(s.bus.agent().unwrap().runs().is_empty());
+
+        // A signed push to the default branch and Resolve conflicts race for the same confirmed conflict.
+        let path = format!("/api/v1/tasks/{task}/resolve-conflicts");
+        let (event, request) = tokio::join!(
+            deliver_as(&s, "push", &push, "push-1"),
+            call(&s, Method::POST, &path, None),
+        );
+        assert_eq!(event.0, StatusCode::ACCEPTED, "{}", event.1);
+        let rounds = operations("tasks.resolve_conflicts").await;
+        assert_eq!(rounds.len(), 1, "exactly one round");
+        let round = rounds[0].id;
+        match request.0 {
+            StatusCode::ACCEPTED => assert_eq!(request.1["data"]["id"], json!(round)),
+            StatusCode::CONFLICT => assert_eq!(code(&request.1), "extension.busy"),
+            status => panic!("{status}: {}", request.1),
+        }
+        let started = settled(&app, round, task).await;
+        assert_eq!(started.status, db::Status::Succeeded, "{:?}", started.error);
+        let result = started.result.unwrap();
+        assert_eq!(
+            (
+                &result["pull_request"],
+                &result["head"],
+                &result["base"],
+                &result["outcome"]
+            ),
+            (&json!(61), &json!(HEAD), &json!(BASE), &json!("started"))
+        );
+        assert_eq!(runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
+        assert_eq!(implementer_turns(&s), 1);
+
+        // Repeats find the saved round: the same Operation, no second turn, no second fetch.
+        let (status, again) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(
+            (status, &again["data"]["id"]),
+            (StatusCode::ACCEPTED, &json!(round)),
+            "{again}"
+        );
+        let duplicate = deliver_as(&s, "push", &push, "push-1").await;
+        assert_eq!(duplicate.1["data"]["handled"], "duplicate");
+        let later = deliver_as(&s, "push", &push, "push-2").await;
+        assert_eq!(later.1["data"]["handled"], "ignored");
+        accepted(
+            &s,
+            "check_run",
+            &completed_check("check_run", 61, HEAD),
+            "ignored",
+        )
+        .await;
+        assert_eq!(operations("tasks.resolve_conflicts").await.len(), 1);
+        assert_eq!(runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
+        assert_eq!(implementer_turns(&s), 1);
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["status"], "running");
+
+        // The implementer merges the pinned base; the check runs on the merge, then a fresh reviewer reviews it.
+        observe(&s, instance, "implementer", json!({
+            "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged main"
+        })).await;
+        let check = operations("tasks.check").await.remove(0);
+        assert_eq!(
+            settled(&app, check.id, task).await.status,
+            db::Status::Succeeded
+        );
+        let checks = runs(&s, action::INSTANCE_CHECK);
+        assert_eq!(checks.len(), 1);
+        let review = runs(&s, rpc::kind::TASK_TURN).pop().unwrap();
+        assert!(
+            review["prompt"]
+                .as_str()
+                .unwrap()
+                .starts_with("Independently review")
+        );
+        assert!(
+            review["target"]["thread_id"].is_null(),
+            "a fresh reviewer conversation: {review}"
+        );
+        assert!(
+            review["target"]["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("Reviewer agent")
+        );
+        observe(
+            &s,
+            instance,
+            "reviewer",
+            json!({
+                "commit": MOVED, "verdict": "approved", "blocking_findings": [],
+                "title": "Resolve the conflict with main", "body": "Reviewed the merge"
+            }),
+        )
+        .await;
+
+        // The publication fails before it reaches GitHub. Only Resolve conflicts retries it.
+        let failed = flagged(&app, &s, task).await;
+        assert_eq!(failed["attention"]["reason"], "publish_failed", "{failed}");
+        let message = failed["attention"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("task:resolve-conflicts") && !message.contains("task:complete"),
+            "{message}"
+        );
+        accepted(&s, "push", &push, "ignored").await;
+
+        // The approved commit landed on the same pull request before Orbit recorded it: record it, push nothing.
+        {
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(MOVED);
+            pull["mergeable"] = Value::Null;
+        }
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        let recovered = settled(&app, id, task).await;
+        assert_eq!(recovered.result.unwrap()["outcome"], "already_published");
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        let shown = &shown["data"];
+        assert_eq!(
+            (
+                &shown["status"],
+                &shown["needs_attention"],
+                &shown["pull_request"]["number"],
+                &shown["pull_request"]["commit"]
+            ),
+            (
+                &json!("waiting_for_review"),
+                &json!(false),
+                &json!(61),
+                &json!(MOVED)
+            ),
+            "{shown}"
+        );
+
+        // Repair never queues, merges or adds a task instance, even after republication with green CI.
+        github.lock().unwrap().failing_ci = false;
+        github.lock().unwrap().moved_green = true;
+        accepted(
+            &s,
+            "check_run",
+            &completed_check("check_run", 61, MOVED),
+            "ignored",
+        )
+        .await;
+        assert!(github.lock().unwrap().queued.is_empty());
+        assert!(operations("tasks.pr_merge").await.is_empty());
+        assert_eq!(
+            db::sql("SELECT COUNT(*) FROM instances")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap(),
+            instances_before
+        );
+        assert_eq!(implementer_turns(&s), 1);
+        assert_eq!(runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
+        assert_operations_hold_none_of(&[TOKEN, READ_TOKEN]).await;
     })
     .await;
 }
