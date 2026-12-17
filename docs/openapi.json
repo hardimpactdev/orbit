@@ -4398,6 +4398,58 @@
         }
       }
     },
+    "/api/v1/instances/resolve": {
+      "get": {
+        "operationId": "instance-resolve",
+        "summary": "Resolve a host name to its Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Returns only the numeric ID of the active Instance whose active, published Route binds this exact host name, when the caller may read that Instance now (grants to its node and to its worker node when it has one, or Gateway authority). The domain is trimmed and lowercased and matched exactly: no suffix, wildcard, parent-domain or Instance-name guess, and the Instance's own `domain` field never matches without its Route. A sleeping Instance answers with its ID and stays asleep. No node contact, Operation or cache. No match, an unsafe match and no access all answer the same `404`. Activity never keeps `domain`.",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "required": true,
+            "description": "The exact host name a browser shows: at least two labels of letters, digits and `-`, at most 253 characters, with no scheme, port, path or wildcard. Sent once.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "ludix.test"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The ID of the Instance that serves the host name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/InstanceResolution"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        },
+        "x-orbit-http-only": false
+      }
+    },
     "/api/v1/instances/{instance}": {
       "get": {
         "operationId": "instance-show",
@@ -20933,7 +20985,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic shared capacity accounting against all awake/creating non-default development copies on each node; if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) requires a macOS runner (`422 tasks.macos_runner_required`) and never falls back to a Linux Instance; when its first turn completes, it pauses in interactive idle until `task:turn` or `task:finish`.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) requires a macOS runner (`422 tasks.macos_runner_required`) and never falls back to a Linux Instance; when its first turn completes, it pauses in interactive idle until `task:turn` or `task:finish`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -23848,9 +23900,11 @@
             "enum": [
               "busy",
               "running",
+              "deferred",
               "succeeded",
               "failed"
-            ]
+            ],
+            "description": "`busy` waits for a held target without an Operation; `deferred` waits to retry a busy agent swap."
           },
           "operation_id": {
             "type": [
@@ -23900,6 +23954,82 @@
               "string",
               "null"
             ]
+          },
+          "attempts": {
+            "type": "array",
+            "description": "Fleet converges of a deferred or failed busy-swap attempt, in order.",
+            "items": {
+              "type": "object",
+              "required": [
+                "operation_id",
+                "finished_at",
+                "error_code",
+                "nodes"
+              ],
+              "properties": {
+                "operation_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "finished_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "error_code": {
+                  "type": "string"
+                },
+                "nodes": {
+                  "type": "object",
+                  "description": "Each failed or held Node's structured outcome.",
+                  "additionalProperties": {
+                    "type": "object",
+                    "required": [
+                      "error_code"
+                    ],
+                    "properties": {
+                      "error_code": {
+                        "type": "string"
+                      },
+                      "busy_reason": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "enum": [
+                          "replica_transfer",
+                          "swap_pending",
+                          null
+                        ]
+                      },
+                      "held_by": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "The Node of the same Operation that held this one."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "retries": {
+            "type": "object",
+            "description": "Busy-swap retries used per Node for this Agent commit, out of 3.",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3
+            }
+          },
+          "next_retry_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a deferred attempt retries."
           }
         }
       },
@@ -27458,6 +27588,19 @@
         },
         "description": "The calling node and the Conn profile it is bound to."
       },
+      "InstanceResolution": {
+        "type": "object",
+        "required": [
+          "instance_id"
+        ],
+        "properties": {
+          "instance_id": {
+            "type": "integer",
+            "description": "Numeric ID of the active Instance whose published Route binds the host name."
+          }
+        },
+        "description": "The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else."
+      },
       "GitHubToken": {
         "type": "object",
         "required": [
@@ -29544,7 +29687,7 @@
             ],
             "minimum": 1,
             "maximum": 64,
-            "description": "Maximum number of awake or creating non-default development Instances (shared across task Instances and feature Instances) allowed before new Linux task Instances stop admitting onto this node (`1` to `64`, or `null` to clear). Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without `node:converge`; lowering the cap only governs future admissions and never stops existing running Instances."
+            "description": "Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting onto it; feature Instances, default Instances and sleeping task Instances never count (`1` to `64`, or `null` to clear). Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without `node:converge`; lowering the cap only governs future admissions and never stops existing running Instances."
           }
         }
       },
@@ -30623,7 +30766,7 @@
           "since",
           "position"
         ],
-        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default is at its shared `task_slots` ceiling, offline, missing a ready replica, or out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Gateway startup, draining without head-of-line blocking across Projects. `instance.vm_limit_reached`: the task's macOS runner node has no free VM slot (`max_concurrent_vms`) or starts queued ahead, or the host refused the VM at its own limit; the start waits in the node's first-in, first-out queue and the next release of a slot (a task that ends, fails or is cancelled) or a higher cap starts it, never a timer.",
+        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default is at its `task_slots` ceiling of awake task Instances, offline, missing a ready replica, or out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit task Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Gateway startup, draining without head-of-line blocking across Projects. `instance.vm_limit_reached`: the task's macOS runner node has no free VM slot (`max_concurrent_vms`) or starts queued ahead, or the host refused the VM at its own limit; the start waits in the node's first-in, first-out queue and the next release of a slot (a task that ends, fails or is cancelled) or a higher cap starts it, never a timer.",
         "properties": {
           "code": {
             "type": "string",

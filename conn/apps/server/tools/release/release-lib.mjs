@@ -1213,7 +1213,7 @@ function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
 
 /**
  * The seven reviewed non-hosted `runs-on` exceptions for macOS CI/build jobs (all routed via
- * `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`, temporarily `orbit-mini-vm` for GPUI):
+ * `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
  * - `.github/workflows/ci.yml` `macos-agent`
  * - `.github/workflows/ci.yml` `release-agent-darwin`
  * - `.github/workflows/macos-ipc.yml` `swift`
@@ -1254,7 +1254,7 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/conn-gpui-checks.yml",
     job: "macos",
     allowWorkflowCall: true,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-mini-vm"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
   }),
   Object.freeze({
     workflow: ".github/workflows/conn-ios-checks.yml",
@@ -1361,7 +1361,7 @@ export function hostedRunsOn(runsOn) {
 /**
  * Problems of one workflow file: every job that a `pull_request` or `pull_request_target` event
  * can start must run on a GitHub-hosted runner, same-repository pull requests included, except the
- * seven reviewed macOS CI opt-in routing expressions (`REVIEWED_PR_SELF_HOSTED_RUNS_ON`, none
+ * seven reviewed `orbit-nick` opt-in routing expressions (`REVIEWED_PR_SELF_HOSTED_RUNS_ON`, none
  * of which is ever counted as GitHub-hosted). A reusable workflow (`workflow_call`) counts as one
  * a pull request can start. A job that calls a reusable workflow of this repository's
  * `.github/workflows` is checked through that file; any other `uses:` is refused. A job whose

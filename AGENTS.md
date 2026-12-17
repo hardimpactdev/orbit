@@ -5,5 +5,6 @@ Start at the [documentation index](README.md#documentation). Use a Linux feature
 - For Orbit files at the root, including `crates/`, `dev/`, `docs/` and `swamp/`, follow [Orbit instructions](AGENTS.orbit.md). Orbit owns the charter, operation charts, Swamp proofs and `dev/cargo.sh`.
 - For `conn/`, follow [Conn instructions](conn/AGENTS.md) and the affected app's guide. Conn paths in those guides are relative to `conn/` unless they name another starting directory.
 - For shared files such as this index, `monorepo/` and cross-product CI, follow the [cross-product verification guide](monorepo/README.md). Apply product rules within each product's files.
+- When `docs/openapi.json` changes, regenerate its pins as [Gateway API pins](AGENTS.orbit.md#gateway-api-pins) says, also after every rebase or merge of `main`.
 
 Keep both products independently buildable. Run commands in the owning workspace with its toolchain and lockfile. Keep secrets out of the tree, logs and command arguments.

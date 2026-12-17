@@ -19,6 +19,9 @@ mod production;
 mod promote;
 mod rename;
 pub mod replicas;
+mod resolve;
+#[cfg(test)]
+mod resolve_tests;
 pub mod setup;
 pub use orbit_gateway_projects::api::projects::setup_steps;
 pub use orbit_gateway_projects::api::projects::teardown_steps;
@@ -56,6 +59,11 @@ use super::projects::rules::{self, Errors, ProjectType};
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("instance:list", "/instances", list);
     route.post("instance:create", "/instances", create);
+    // The literal path comes before the numeric Instance routes, so `resolve` is never an Instance ID.
+    route.defined(
+        &orbit_gateway_operations::instance_resolve::OPERATION,
+        resolve::resolve,
+    );
     route.get("instance:show", "/instances/{instance}", show);
     route.delete("instance:destroy", "/instances/{instance}", destroy);
     route.post("instance:deploy", "/instances/{instance}/deploy", deploy);
@@ -627,7 +635,7 @@ async fn select_linux_task_placement(
             nested_ready(state, &node)?;
         }
         if let Some(cap) = node.settings.task_slots {
-            let occupied = idb::awake_dev_copy_count(&node.name).await?;
+            let occupied = idb::awake_task_copy_count(&node.name).await?;
             if occupied >= usize::from(cap) {
                 return Err(ApiError::new(
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -684,7 +692,7 @@ async fn select_linux_task_placement(
             {
                 continue;
             }
-            let occupied = idb::awake_dev_copy_count(&node.name).await?;
+            let occupied = idb::awake_task_copy_count(&node.name).await?;
             if occupied >= usize::from(cap) {
                 continue;
             }
@@ -729,7 +737,7 @@ async fn select_linux_task_placement(
     Ok((placed, selected, seed, nested))
 }
 
-/// Enforces live readiness and shared `task_slots` capacity on the pinned node before retrying a
+/// Enforces live readiness and `task_slots` capacity (awake task Instances) on the pinned node before retrying a
 /// `failed` restricted Linux copy (`status::FAILED -> status::CREATING`). A copy already in
 /// `creating` or `active` already holds its slot and replays without calling this.
 async fn enforce_pinned_linux_task_capacity(
@@ -758,7 +766,7 @@ async fn enforce_pinned_linux_task_capacity(
         ));
     }
     if let Some(cap) = node.settings.task_slots {
-        let occupied = idb::awake_dev_copy_count(&node.name).await?;
+        let occupied = idb::awake_task_copy_count(&node.name).await?;
         if occupied >= usize::from(cap) {
             return Err(ApiError::new(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,

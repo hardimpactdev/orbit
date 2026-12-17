@@ -579,7 +579,8 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
     problems += [f"contract but not defined in {SHARED_OPERATIONS}: {o}" for o in contract if o not in defined]
     problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
     if not pinned or pinned.group(1) != digest:
-        problems.append("conn-gateway-api's pin is not the sha256 of the document")
+        problems.append("conn-gateway-api's pin is not the sha256 of the document; from the repository root run "
+                        "dev/regenerate-gateway-api-pins.sh (AGENTS.orbit.md#gateway-api-pins)")
     # The joined inventory of every Gateway operation (contracts/gateway_inventory.py): counts here, the full JSON from
     # its `report`. Without a catalogue it checks the document against the registering source; with the one the
     # Gateway's route export test wrote, against the real router too.

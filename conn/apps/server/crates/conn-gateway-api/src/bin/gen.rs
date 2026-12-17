@@ -97,7 +97,9 @@ fn run() -> Result<()> {
     if source.sha256 != digest {
         return Err(format!(
             "openapi.source pins sha256 {}, {} is {digest}: the Gateway document changed. \
-             Review the change, set the new digest in openapi.source and regenerate.",
+             Review the change, set the new digest in openapi.source and regenerate: from the \
+             repository root, dev/regenerate-gateway-api-pins.sh does both and repins the \
+             TypeScript export (AGENTS.orbit.md#gateway-api-pins).",
             source.sha256,
             document_path.display()
         ));
@@ -122,7 +124,8 @@ fn run() -> Result<()> {
             .collect();
         if !stale.is_empty() {
             return Err(format!(
-                "stale generation: {}. Run `cargo run -p conn-gateway-api --features gen`.",
+                "stale generation: {}. Run `cargo run -p conn-gateway-api --features gen`, or \
+                 dev/regenerate-gateway-api-pins.sh from the repository root.",
                 stale.join(", ")
             ));
         }

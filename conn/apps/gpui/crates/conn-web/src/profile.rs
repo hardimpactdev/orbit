@@ -1,7 +1,7 @@
 //! Which Chromium profile a view's page runs in.
 //!
 //! Browser tabs and the app's own embedded pages (chat documents, video, Files previews) share
-//! CEF's global profile, which Chromium keeps in the root's `Default/` folder as it always has, so
+//! CEF's global profile, which Chromium keeps in the root's `browser/` folder as it always has, so
 //! their logins carry across tabs and restarts. Each web panel gets a profile of its own, keyed by
 //! its panel id: its cookies, storage and cache are invisible to other panels and to Browser
 //! tabs, and Chromium never puts its page in their processes. Every host of one panel id shares

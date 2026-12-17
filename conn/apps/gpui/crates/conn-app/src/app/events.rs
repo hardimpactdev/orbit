@@ -5,6 +5,16 @@ use gpui_kit::{Context, Window};
 
 use super::{ConnApp, PanelOrigin, PanelReply, thread_stream_item_kind};
 
+/// The shortest gap between two batches of primary connection events on the main thread. An event
+/// that arrives after a quiet spell applies at once; a streaming flood waits out the rest of the
+/// gap, so all of it drains into one batch that syncs and redraws once (~60 Hz).
+#[cfg(not(test))]
+const PRIMARY_BATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+/// Tests apply every batch at once: their executor's timers wait on a clock only a test moves,
+/// while the gap is measured on the wall clock, so a wait could hold a batch for good.
+#[cfg(test)]
+const PRIMARY_BATCH_INTERVAL: std::time::Duration = std::time::Duration::ZERO;
+
 impl ConnApp {
     /// The child thread of each subagent card of `thread` (open as `selected`), from the shell,
     /// with the catalog of the environment it runs on. A local child lives on the parent's
@@ -328,7 +338,9 @@ impl ConnApp {
         self.settle_question_reconciles(cx);
     }
 
-    /// Moves connection events onto the GPUI thread, one batch per wake.
+    /// Moves connection events onto the GPUI thread, coalescing rapid bursts to ~60 Hz so
+    /// token-by-token streaming does not trigger back-to-back layout passes while keeping the
+    /// first event of an idle burst instant.
     pub(super) fn pump_events(
         generation: u64,
         orbit_server_id: Option<String>,
@@ -336,7 +348,14 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         cx.spawn(async move |this, cx| {
+            let mut last_apply: Option<std::time::Instant> = None;
             while let Some(first) = events.recv().await {
+                if let Some(wait) = last_apply
+                    .map(|at| PRIMARY_BATCH_INTERVAL.saturating_sub(at.elapsed()))
+                    .filter(|wait| !wait.is_zero())
+                {
+                    cx.background_executor().timer(wait).await;
+                }
                 let mut batch = vec![first];
                 while let Ok(more) = events.try_recv() {
                     batch.push(more);
@@ -353,9 +372,25 @@ impl ConnApp {
                 if !keep_going {
                     break;
                 }
+                last_apply = Some(std::time::Instant::now());
             }
         })
         .detach();
+    }
+
+    /// Snapshot of the selected thread's fields that [`ConnApp`] itself renders in window chrome
+    /// (sidebar badges, header status). When these are unchanged by a batch of selected-thread
+    /// streaming events, only the `ChatView` entity needs to redraw — not the whole shell.
+    fn selected_chrome_fingerprint(&self) -> Option<(bool, bool, bool, usize, usize)> {
+        let selected = self.layout.selected_thread_id.as_deref()?;
+        let thread = self.thread(selected)?;
+        Some((
+            thread.working,
+            thread.synchronized,
+            thread.deleted,
+            thread.pending_requests.len(),
+            thread.subagents.len(),
+        ))
     }
 
     /// Applies one batch of the primary connection's events. A run of shell items is applied
@@ -369,6 +404,15 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let shows = batch.iter().any(|event| self.event_shows(event));
+        let selected_id = self.layout.selected_thread_id.as_deref();
+        let selected_unlisted = selected_id.is_some_and(|id| self.shell.find_thread(id).is_none());
+        let mut needs_chrome_notify = self.thread_details.open
+            || selected_unlisted
+            || batch.iter().any(|event| match event {
+                ClientEvent::Thread { thread_id, .. } => selected_id != Some(thread_id.as_str()),
+                _ => true,
+            });
+        let chrome_before = (!needs_chrome_notify).then(|| self.selected_chrome_fingerprint());
         let mut status_changed = false;
         let mut shell_changed = false;
         for event in batch {
@@ -392,10 +436,25 @@ impl ConnApp {
         if status_changed {
             self.refresh_settings_orbit_info(cx);
         }
-        self.finish_event_batch(shows, cx);
+        if let Some(before) = chrome_before
+            && self.selected_chrome_fingerprint() != before
+        {
+            needs_chrome_notify = true;
+        }
+        self.finish_event_batch_with_chrome(shows, needs_chrome_notify, cx);
     }
 
+    #[cfg(test)]
     pub(super) fn finish_event_batch(&mut self, shows: bool, cx: &mut Context<'_, Self>) {
+        self.finish_event_batch_with_chrome(shows, true, cx);
+    }
+
+    fn finish_event_batch_with_chrome(
+        &mut self,
+        shows: bool,
+        needs_chrome_notify: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
         let subagents_changed = std::mem::take(&mut self.threads.subagents_changed);
         let probe_settled = std::mem::take(&mut self.threads.probe_settled);
         if subagents_changed || probe_settled {
@@ -406,7 +465,9 @@ impl ConnApp {
         }
         if shows {
             self.sync_chat(cx);
-            cx.notify();
+            if needs_chrome_notify || subagents_changed {
+                cx.notify();
+            }
         } else if subagents_changed && self.layout.sidebar_open {
             cx.notify();
         }

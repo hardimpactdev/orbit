@@ -327,6 +327,14 @@ pub struct BrowserPanel {
     filled: RefCell<Vec<VaultLoginField>>,
     #[cfg(any(test, feature = "test-support"))]
     sent_pointer: Vec<(&'static str, i32, i32)>,
+    /// The load error view's Retry, a tab stop.
+    load_error_retry_focus: FocusHandle,
+    /// A main-frame load error standing in for Chromium's, for headless tests of the error view.
+    #[cfg(any(test, feature = "test-support"))]
+    load_error_for_test: Option<conn_web::LoadError>,
+    /// The addresses the error view's Retry loaded.
+    #[cfg(any(test, feature = "test-support"))]
+    retries_for_test: Vec<String>,
 }
 
 impl EventEmitter<AnnotationAction> for BrowserPanel {}
@@ -492,6 +500,11 @@ impl BrowserPanel {
             filled: RefCell::new(Vec::new()),
             #[cfg(any(test, feature = "test-support"))]
             sent_pointer: Vec::new(),
+            load_error_retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            #[cfg(any(test, feature = "test-support"))]
+            load_error_for_test: None,
+            #[cfg(any(test, feature = "test-support"))]
+            retries_for_test: Vec::new(),
         }
         .with_reported_title()
     }
@@ -2325,6 +2338,35 @@ impl BrowserPanel {
         let bounds = self.last_bounds.get()?;
         Some(gpui_kit::point(px(bounds.x), px(bounds.y)))
     }
+
+    /// Shows `error` as the page's load error, as Chromium's would be shown.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_load_error_for_test(
+        &mut self,
+        error: Option<conn_web::LoadError>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.load_error_for_test = error;
+        cx.notify();
+    }
+
+    /// The addresses the error view's Retry loaded.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retries_for_test(&self) -> &[String] {
+        &self.retries_for_test
+    }
+
+    /// Why the main frame's last load failed, until the next load starts.
+    fn page_load_error(&self) -> Option<conn_web::LoadError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(error) = &self.load_error_for_test {
+            return Some(error.clone());
+        }
+        self.view
+            .borrow()
+            .as_ref()
+            .and_then(BrowserView::load_error)
+    }
 }
 
 impl crate::web_pointer::WebPointer for BrowserPanel {
@@ -3237,13 +3279,7 @@ impl Render for BrowserPanel {
             let hit_tester_for_prepaint = self.hit_tester.clone();
             let annotator_id = self.annotator_id.clone();
             let annotator = self.annotator_state.clone();
-            let show_cef_surface = !self.recent_page_visible()
-                && self
-                    .view
-                    .borrow()
-                    .as_ref()
-                    .and_then(BrowserView::load_error)
-                    .is_none();
+            let show_cef_surface = !self.recent_page_visible() && self.page_load_error().is_none();
             let last_bounds = self.last_bounds.clone();
             let last_scale = self.last_scale.clone();
             let should_create = matches!(self.phase, RuntimePhase::Running) && !has_view;
@@ -3357,63 +3393,34 @@ impl Render for BrowserPanel {
                 .child(page_canvas);
 
             // A page that failed to load: say why, in the page area, with a way to try again.
-            let load_error = self
-                .view
-                .borrow()
-                .as_ref()
-                .and_then(BrowserView::load_error);
-            if let Some(error) = load_error {
+            if let Some(error) = self.page_load_error() {
                 let retry_url = error.url.clone();
-                container = container.child(
-                    v_flex()
-                        .id("browser-load-error")
-                        .a11y_group("browser.load-error", "Page failed to load")
-                        .absolute()
-                        .inset_0()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(10.0))
-                        .bg(to_hsla(self.tokens.background))
-                        .child(
-                            div()
-                                .text_size(px(UI_TEXT_PX))
-                                .line_height(px(UI_LINE_HEIGHT_PX))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(fg)
-                                .child(error.message()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(UI_TEXT_PX))
-                                .line_height(px(UI_LINE_HEIGHT_PX))
-                                .text_color(muted)
-                                .child(error.name()),
-                        )
-                        .child(
-                            div()
-                                .id("browser-load-error-retry")
-                                .a11y_button("browser.load-error.retry", "Retry")
-                                .h(px(28.0))
-                                .px(px(12.0))
-                                .flex()
-                                .items_center()
-                                .rounded(px(9999.0))
-                                .bg(tile_bg)
-                                .border_1()
-                                .border_color(tile_border)
-                                .text_size(px(UI_TEXT_PX))
-                                .text_color(fg)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.user_load = true;
-                                    if let Some(view) = this.view.borrow().as_ref() {
-                                        view.load_url(&retry_url);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("Retry"),
-                        ),
-                );
+                let failure = conn_web::PageFailure::Network(error);
+                container = container.child(crate::load_error_view::render_load_error(
+                    crate::load_error_view::LoadErrorIds {
+                        view: "browser-load-error".into(),
+                        view_ax: "browser.load-error".into(),
+                        view_label: "Page failed to load".into(),
+                        retry: "browser-load-error-retry".into(),
+                        retry_ax: "browser.load-error.retry".into(),
+                    },
+                    crate::load_error_view::LoadErrorText {
+                        message: failure.message(),
+                        detail: failure.detail(),
+                        address: None,
+                    },
+                    &self.load_error_retry_focus,
+                    &self.tokens,
+                    cx.listener(move |this, _, _, cx| {
+                        this.user_load = true;
+                        #[cfg(any(test, feature = "test-support"))]
+                        this.retries_for_test.push(retry_url.clone());
+                        if let Some(view) = this.view.borrow().as_ref() {
+                            view.load_url(&retry_url);
+                        }
+                        cx.notify();
+                    }),
+                ));
             }
 
             if self.recent_page_visible() {

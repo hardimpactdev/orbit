@@ -73,6 +73,7 @@ sequenceDiagram
       Note over GW: Converge one of them first<br/>wait for its new agent
       %%> What it does:
       %%> - the other nodes get the agent change only when this node succeeds; otherwise they fail with `node.converge_held` (`not converged`)
+      %%> - each held node's `result.nodes.<node>` records `held_by` with the first node's name, `error_code` and `busy_reason`, read from that node's outcome in this Operation; a hold carries no other cause
     end
     alt everything matches and the listener is configured
       %% path: unchanged
@@ -130,6 +131,13 @@ sequenceDiagram
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
         %%> What it does:
         %%> - records each Tool's result. For an agent swap, waits for the presence put that reports it
+        alt agent swap refused while busy
+          Note over N: Keep the running agent<br/>tool.agent_update_busy · no restart
+          %%> What it does:
+          %%> - a live development replica transfer keeps the swap from starting: the agent drops the plan, keeps serving the transfer and reports the install record `rolled_back` with `error_code` `tool.agent_update_busy` and `busy_reason` `replica_transfer`
+          %%> - a second pending swap reports `busy_reason` `swap_pending`; an install already running refuses the order itself with no `busy_reason`
+          %%> - the Gateway never forces a restart; the node fails this Operation with `tool.agent_update_busy` and its `busy_reason` in `result.nodes.<node>`
+        end
       end
     end
     opt VPN hub is converged
@@ -167,6 +175,7 @@ sequenceDiagram
       Note over GW: Record failure<br/>status: failed
       %%> Result:
       %%> - the error names each failed node; the other nodes still converge
+      %%> - each failed node's `result.nodes.<node>` holds `status` `failed` or `held`, `error_code`, and, when present, `busy_reason` and `held_by`; release automation reads only these fields
       %%> - the first failing role stops the run; an `active` role stays `active`, a `failed` role stays `failed`
       %%> - conflicting host paths or packages report `role.prerequisite_conflict`
       %%> - the role's mark holds no digest, so the next converge runs it again

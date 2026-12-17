@@ -16,6 +16,7 @@ pub mod browser_passkeys;
 pub mod declarative_browser;
 mod input;
 pub mod isolated_surface;
+pub mod load_error_view;
 pub mod local_page;
 #[cfg(feature = "panel-api")]
 pub mod nodes_relay;

@@ -2,7 +2,7 @@ name: Conn GPUI checks
 
 # The shared Rust core (conn/) on GitHub-hosted Linux, and the macOS GPUI desktop workspace
 # (conn/apps/gpui) with its `early_malloc_zone` and `sqlite_across_cef` integration tests on
-# GitHub-hosted `xcode-27` (or the dedicated `orbit-mini-vm` runners when `ORBIT_NICK_CI_ENABLED`
+# GitHub-hosted `xcode-27` (or the dedicated `orbit-nick` runners when `ORBIT_NICK_CI_ENABLED`
 # is `'true'` on hardimpactdev/orbit for trusted human same-repo PRs, official
 # `orbit-nckrtl[bot]` same-repo PRs, human pushes to main, or verified
 # `github-merge-queue[bot]` pushes to main). Nothing here signs, uses secrets
@@ -121,13 +121,12 @@ jobs:
   macos:
     name: GPUI desktop (macos-arm64)
     if: github.event_name == 'workflow_dispatch' || inputs.macos
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-mini-vm` when
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
     # `ORBIT_NICK_CI_ENABLED` is `'true'` on hardimpactdev/orbit for trusted human same-repo PRs,
     # same-repo PRs from `orbit-nckrtl[bot]` (user ID 331678173, type Bot) including reruns
     # by owner `nckrtl`, human pushes to main, or verified `github-merge-queue[bot]`
     # (user ID 118344674, type Bot) pushes to main (including reruns by owner `nckrtl`); hosted xcode-27 otherwise (unsigned, no
     # keychain, no secrets).
-    # Temporary: return to orbit-nick once GPUI slowness on the physical Mac is fixed.
     runs-on: >-
       ${{
       vars.ORBIT_NICK_CI_ENABLED == 'true'
@@ -170,7 +169,7 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674))
-      && 'orbit-mini-vm' || 'xcode-27'
+      && 'orbit-nick' || 'xcode-27'
       }}
     timeout-minutes: 90
     env:

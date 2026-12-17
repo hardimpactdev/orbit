@@ -496,9 +496,38 @@ impl ConnApp {
         if self.saved_drafts_json.as_deref() == Some(json.as_str()) {
             return;
         }
-        match conn_ui::prefs::write_private_file(path, &json) {
-            Ok(()) => self.saved_drafts_json = Some(json),
-            Err(err) => eprintln!("drafts: could not save {}: {err}", path.display()),
+        #[cfg(test)]
+        {
+            match conn_ui::prefs::write_private_file(path, &json) {
+                Ok(()) => self.saved_drafts_json = Some(json),
+                Err(err) => eprintln!("drafts: could not save {}: {err}", path.display()),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::{Mutex, OnceLock};
+
+            static WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+            static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+            self.saved_drafts_json = Some(json.clone());
+            let path = path.clone();
+            let generation = WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            cx.background_executor()
+                .spawn(async move {
+                    let _guard = WRITE_LOCK
+                        .get_or_init(|| Mutex::new(()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if WRITE_GEN.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    if let Err(err) = conn_ui::prefs::write_private_file(&path, &json) {
+                        eprintln!("drafts: could not save {}: {err}", path.display());
+                    }
+                })
+                .detach();
         }
     }
 

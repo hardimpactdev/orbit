@@ -1,0 +1,327 @@
+//! `instance:resolve` through the Gateway's real router: the admission middleware, HTTP dispatch ahead of the numeric
+//! Instance routes, the read-only MCP tool, and Activity. Every fixture is synthetic and in memory; no node answers.
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use laravel::Application;
+use orbit_gateway_operations::{InstanceResolution, Reply, instance_resolve};
+use serde_json::{Value, json};
+
+use super::tests::{GatewayRequests, SERVING_NODE, instance_on, operation_count};
+use crate::db::{self, activities, instances as idb, routes as rdb};
+
+const ADMIN_IP: [u8; 4] = [10, 44, 0, 31];
+const ADMIN: &str = "admin";
+const DEV_PEER_IP: [u8; 4] = [10, 44, 0, 32];
+const DEV_PEER: &str = "dev-peer";
+const NO_GRANT_IP: [u8; 4] = [10, 44, 0, 33];
+const STRANGER_IP: [u8; 4] = [192, 0, 2, 41];
+
+async fn peer(node: &str, ip: &str, grants: &[&str]) {
+    let now = Utc::now();
+    assert!(
+        db::access::insert_operator_node(node, ip, "macos", now)
+            .await
+            .unwrap()
+    );
+    for grant in grants {
+        assert!(db::access::add_grant(node, grant, now).await.unwrap());
+    }
+}
+
+/// An active Instance on `dev` behind `ludix.test`, an asleep one behind `treadmill-website.test`, and the peers.
+async fn fixture() -> (i64, i64) {
+    super::tests::record_serving().await;
+    db::insert_node("dev", "10.0.0.9", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    peer(ADMIN, "10.44.0.31", &[SERVING_NODE]).await;
+    peer(DEV_PEER, "10.44.0.32", &["dev"]).await;
+    peer("no-grant", "10.44.0.33", &[]).await;
+    let mut ids = Vec::new();
+    for (slug, domain) in [
+        ("ludix", "ludix.test"),
+        ("treadmill", "treadmill-website.test"),
+    ] {
+        let id = instance_on("dev", slug, "laravel-app", idb::status::ACTIVE).await;
+        let route = rdb::insert(
+            &rdb::NewRoute {
+                domain: domain.into(),
+                publication: "private".into(),
+                node: "dev".into(),
+                instance_id: Some(id),
+                web_root: None,
+                upstream: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route, "active", Utc::now()).await.unwrap();
+        ids.push(id);
+    }
+    idb::set_power(ids[1], idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    (ids[0], ids[1])
+}
+
+struct Http {
+    status: StatusCode,
+    json: Value,
+    bytes: Vec<u8>,
+    request_id: String,
+}
+
+async fn get(app: &Application, uri: &str, ip: [u8; 4], headers: &[(&str, &str)]) -> Http {
+    let mut request = app.request(Method::GET, uri).with_ip(ip);
+    for (name, value) in headers {
+        request = request.header(name, *value);
+    }
+    let response = request.await;
+    let text = response.text();
+    Http {
+        status: response.status(),
+        request_id: response
+            .header(super::audit::REQUEST_ID_HEADER)
+            .expect("every answer carries its request ID")
+            .to_owned(),
+        json: serde_json::from_str(&text).unwrap_or(Value::Null),
+        bytes: text.into_bytes(),
+    }
+}
+
+fn uri(domain: &str) -> String {
+    format!("/api/v1/instances/resolve?domain={domain}")
+}
+
+async fn tool_call(app: &Application, ip: [u8; 4], arguments: Value) -> (bool, Value) {
+    let reply: Value = app
+        .post("/mcp")
+        .with_ip(ip)
+        .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": "instance-resolve", "arguments": arguments}}))
+        .await
+        .json();
+    let result = &reply["result"];
+    (
+        result["isError"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("a tool result: {reply}")),
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+    )
+}
+
+/// The registered route is the definition's, ahead of `instance:show`, an audited read and a read-only MCP tool with
+/// one required argument.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn resolve_is_registered_as_defined_and_listed_read_only(app: Application) {
+    let catalogue = crate::api::catalogue();
+    let registered = catalogue
+        .iter()
+        .find(|op| op.name == instance_resolve::OPERATION.name)
+        .expect("instance:resolve is registered");
+    assert_eq!(
+        (registered.method.as_str(), registered.path.as_str()),
+        ("GET", "/api/v1/instances/resolve")
+    );
+    assert!(registered.tool && registered.audit && registered.extension.is_none());
+    let position = |name: &str| catalogue.iter().position(|op| op.name == name).unwrap();
+    assert!(position("instance:resolve") < position("instance:show"));
+    assert_eq!(
+        crate::access::scope(&Method::GET, "/api/v1/instances/resolve", &[]),
+        crate::access::Scope::Collection
+    );
+
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.31", &[SERVING_NODE]).await;
+    let reply: Value = app
+        .post("/mcp")
+        .with_ip(ADMIN_IP)
+        .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .await
+        .json();
+    let tool = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "instance-resolve")
+        .expect("listed");
+    assert_eq!(tool["inputSchema"]["required"], json!(["domain"]), "{tool}");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["domain"]["type"],
+        "string"
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        tool["annotations"],
+        json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
+    );
+}
+
+/// HTTP dispatch: the frozen answer Desktop reads, the shared decoder's reading, the same 404 for a miss and a
+/// sleeping Instance that stays asleep. MCP answers the same.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn resolve_answers_alike_over_http_and_mcp(app: Application) {
+    let (ludix, asleep) = fixture().await;
+    for (host, id) in [("ludix.test", ludix), ("treadmill-website.test", asleep)] {
+        let answer = get(&app, &uri(host), DEV_PEER_IP, &[]).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.json);
+        // Desktop's frozen shape, read as plain JSON: `data.instance_id`, no `node_id` or other field.
+        assert_eq!(answer.json, json!({"data": {"instance_id": id}}));
+        assert_eq!(
+            instance_resolve::decode(200, &answer.bytes).unwrap(),
+            Reply::Answer(InstanceResolution { instance_id: id })
+        );
+        let (error, text) = tool_call(&app, ADMIN_IP, json!({"domain": host})).await;
+        assert!(!error, "{text}");
+        assert_eq!(text, answer.json);
+    }
+    assert_eq!(
+        idb::get(asleep).await.unwrap().unwrap().power,
+        idb::power::ASLEEP
+    );
+
+    let miss = get(&app, &uri("unserved.test"), DEV_PEER_IP, &[]).await;
+    assert_eq!(miss.status, StatusCode::NOT_FOUND, "{}", miss.json);
+    assert!(matches!(
+        instance_resolve::decode(404, &miss.bytes),
+        Ok(Reply::Refusal(code, _)) if *code == orbit_gateway_operations::NOT_FOUND
+    ));
+    let (error, text) = tool_call(&app, ADMIN_IP, json!({"domain": "unserved.test"})).await;
+    assert!(error);
+    assert_eq!(
+        (&text["status"], &text["error"]),
+        (&json!(404), &miss.json["error"])
+    );
+
+    let invalid = get(&app, &uri("not_a_host"), DEV_PEER_IP, &[]).await;
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid.json["error"]["code"], "validation.failed");
+    let (error, text) = tool_call(&app, ADMIN_IP, json!({"domain": "not_a_host"})).await;
+    assert!(error);
+    assert_eq!(text["error"]["code"], "validation.failed");
+    assert_eq!(operation_count().await, 0, "no Operation, no wake");
+}
+
+/// The ordinary admission refusals stay on and come before `domain` is read.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn admission_refuses_before_the_lookup(app: Application) {
+    fixture().await;
+    let stranger = get(&app, &uri("ludix.test"), STRANGER_IP, &[]).await;
+    assert_eq!(
+        (stranger.status, stranger.json["error"]["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("peer.identity_unknown"))
+    );
+    let none = get(&app, &uri("ludix.test"), NO_GRANT_IP, &[]).await;
+    assert_eq!(
+        (none.status, none.json["error"]["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("node_access.required"))
+    );
+    // The refusal does not depend on `domain`: a malformed one is refused the same.
+    let malformed = get(&app, &uri("x"), NO_GRANT_IP, &[]).await;
+    assert_eq!(malformed.json["error"]["code"], "node_access.required");
+    let cross = get(
+        &app,
+        &uri("ludix.test"),
+        DEV_PEER_IP,
+        &[
+            ("sec-fetch-site", "cross-site"),
+            ("origin", "https://evil.test"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        (cross.status, cross.json["error"]["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("peer.origin_forbidden"))
+    );
+}
+
+/// Activity: the literal path and no host anywhere; one successful read per 60 seconds per command, caller IP and path,
+/// across domains, found with `include_reads=true`; every refusal recorded with its code.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn activity_samples_successes_across_domains_and_keeps_no_host(app: Application) {
+    let (ludix, asleep) = fixture().await;
+    let first = get(&app, &uri("ludix.test"), DEV_PEER_IP, &[]).await;
+    assert_eq!(first.json, json!({"data": {"instance_id": ludix}}));
+    let second = get(&app, &uri("treadmill-website.test"), DEV_PEER_IP, &[]).await;
+    assert_eq!(second.json, json!({"data": {"instance_id": asleep}}));
+    let miss = get(&app, &uri("unserved.test"), DEV_PEER_IP, &[]).await;
+    assert_eq!(miss.status, StatusCode::NOT_FOUND);
+    let invalid = get(&app, &uri("bad_host.test"), DEV_PEER_IP, &[]).await;
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let rows = activities::list(
+        &activities::Filter {
+            command: Some("instance:resolve"),
+            caller_node: Some(DEV_PEER),
+            include_reads: true,
+            ..activities::Filter::default()
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    let mut seen: Vec<(&str, Option<&str>, &str)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.status.as_str(),
+                row.error_code.as_deref(),
+                row.request_id.as_str(),
+            )
+        })
+        .collect();
+    seen.reverse();
+    assert_eq!(
+        seen,
+        [
+            ("succeeded", None, first.request_id.as_str()),
+            ("failed", Some("not_found"), miss.request_id.as_str()),
+            (
+                "failed",
+                Some("validation.failed"),
+                invalid.request_id.as_str()
+            ),
+        ],
+        "the second success shares the first's sample window"
+    );
+    for row in &rows {
+        assert_eq!(row.properties["method"], "GET");
+        assert_eq!(row.properties["path"], "/api/v1/instances/resolve");
+        assert_eq!(row.properties["query"], json!({}));
+        let stored = serde_json::to_string(&(&row.properties, &row.message)).unwrap();
+        for host in ["ludix", "treadmill", "unserved", "bad_host"] {
+            assert!(!stored.contains(host), "{stored}");
+        }
+    }
+
+    // The same read through the API, as an owner checks it.
+    let listed = get(
+        &app,
+        &format!(
+            "/api/v1/activities?include_reads=true&caller_node={DEV_PEER}&command=instance:resolve&status=succeeded&request_id={}",
+            first.request_id
+        ),
+        ADMIN_IP,
+        &[],
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.json);
+    let found = listed.json["data"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{}", listed.json);
+    let shown = get(
+        &app,
+        &format!("/api/v1/activities/{}", found[0]["id"]),
+        ADMIN_IP,
+        &[],
+    )
+    .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.json);
+    assert_eq!(
+        shown.json["data"]["properties"]["path"],
+        "/api/v1/instances/resolve"
+    );
+    assert!(!shown.json.to_string().contains("ludix"), "{}", shown.json);
+}
