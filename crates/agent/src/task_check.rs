@@ -1,75 +1,23 @@
-//! What `instance.check` shares between the Linux launcher (`executor/instance/check.rs`) and the macOS one
-//! (`macos/vmpal/check.rs`): the checkout comparison both run before and after the Project command, the bytes that frame
-//! the launcher's output, and how that output reads.
+//! `instance.check` as plain stages, shared by the Linux executor (`executor/instance/check.rs`) and the macOS one
+//! (`macos/vmpal/check.rs`), which each provide the [`Steps`]:
 //!
-//! A task instance's checkout must be at the delivery's commit, on its branch when the Gateway names one, with a clean
-//! work tree, before the command runs and still after it. A checkout that differs is the task agent's to fix, so it is a
-//! failed check (`exit_code: 1`) whose output says what differs. A launcher that could not get that far or finish (no
-//! repository, Git unreadable before or after the command, an application folder that is missing or resolves outside
-//! the workspace, an exec that never ran or was stopped) gives no verdict: the caller answers an error instead, so the
-//! Gateway does not ask the task agent to repair the host.
+//! 1. Resolve the workspace and the application folder physically; the folder must be inside the workspace.
+//! 2. Read the checkout: the delivery's commit at HEAD, on its branch when the order names one, with a clean work tree.
+//! 3. On a merge round, the candidate must be a new commit holding both the prior PR head and the pinned base.
+//! 4. Run the Project command, if any, as the task agent's account.
+//! 5. Read the checkout again: a command that exited 0 but changed it fails the check.
 //!
-//! # Output framing
-//!
-//! - A refusal: [`REFUSED`], then what differs. Nothing of the Project's ran, so nothing can forge it.
-//! - A run: [`VERIFIED`] and a fresh [`NONCE_LEN`]-digit hex nonce, then the command's output and any drift after it,
-//!   then the footer `\n\x02<nonce>:ok:<status>\x03` or `\n\x02<nonce>:infra\x03` as the launcher's last write. The nonce lives
-//!   only in an unexported launcher variable, so the command cannot print a footer that passes for the launcher's. A run
-//!   without its footer was stopped before the launcher finished.
+//! A checkout that differs is the task agent's to fix: a failed check (`exit_code: 1`) that says what differs. A step that
+//! cannot run or read (no repository, Git or the host failing, a missing application folder) is an error, so the Gateway
+//! does not ask the task agent to repair the host.
 
-/// The launcher's first byte once the checkout matches: the nonce, then the Project command's output, follow.
-pub const VERIFIED: u8 = 1;
-/// The launcher's first byte when the checkout differs from the delivery: what differs follows, and nothing ran.
-pub const REFUSED: u8 = 2;
-/// The hex digits of the per-run nonce after [`VERIFIED`].
-pub const NONCE_LEN: usize = 32;
-/// The longest footer: `\n\x02`, the nonce, `:ok:255` and the closing `\x03`.
-pub const FOOTER_MAX: usize = 2 + NONCE_LEN + 7 + 1;
+use orbit_proto::ActionError;
+use orbit_proto::instance_check::{Check, Checked, Commit, MergeRound};
+
 /// The most output an answer carries, from the end.
 pub const OUTPUT_BYTES: usize = 16 * 1024;
-
-/// How many `git status --porcelain` lines a diagnostic lists.
-pub const STATUS_PREVIEW_LINES: usize = 20;
-
-/// The shell function `orbit_checkout_drift COMMIT BRANCH`, for a launcher that defines `orbit_git`
-/// ([`orbit_git::HardenedGit::SHELL_PREAMBLE`]) and runs in the checkout. It prints one line for each way the checkout
-/// differs from `COMMIT` and, when not empty, `BRANCH`, followed by a bounded preview of the changed files; it prints
-/// nothing when the checkout matches. It returns 3, without printing, when Git cannot read the checkout: no repository,
-/// a HEAD that names no commit, or a status that fails.
-///
-/// It runs under the macOS guest's `/bin/bash` 3.2 too: no `mapfile`, no associative arrays, no pipelines.
-pub const CHECKOUT_DRIFT: &str = r#"
-orbit_checkout_drift() {
-  local head ref status count
-  orbit_git rev-parse --git-dir >/dev/null 2>&1 || return 3
-  if [[ -n "$2" ]]; then
-    if ref=$(orbit_git symbolic-ref --quiet HEAD 2>/dev/null); then
-      if [[ "$ref" != "refs/heads/$2" ]]; then
-        printf "expected branch '%s', got '%s'\n" "$2" "${ref#refs/heads/}"
-      fi
-    elif [[ $? == 1 ]]; then
-      printf "expected branch '%s', but HEAD is detached\n" "$2"
-    else
-      return 3
-    fi
-  fi
-  head=$(orbit_git rev-parse --verify --quiet HEAD) || return 3
-  if [[ "$head" != "$1" ]]; then
-    printf 'expected HEAD %s, got %s\n' "$1" "$head"
-  fi
-  status=$(orbit_git -c core.excludesFile=/dev/null status --porcelain --untracked-files=normal --ignore-submodules=none) || return 3
-  if [[ -n "$status" ]]; then
-    count=$(/usr/bin/wc -l <<<"$status")
-    count=$((count))
-    printf 'the work tree has %d uncommitted or untracked paths (git status --porcelain):\n' "$count"
-    /usr/bin/head -n 20 <<<"$status"
-    if [[ "$count" -gt 20 ]]; then
-      printf '... and %d more\n' "$((count - 20))"
-    fi
-  fi
-  return 0
-}
-"#;
+/// How many changed paths a diagnostic lists.
+pub const PREVIEW_PATHS: usize = 20;
 
 /// The heading of a refusal before the command ran.
 pub const BEFORE_HEADING: &str =
@@ -79,142 +27,176 @@ pub const AFTER_PASS_HEADING: &str =
     "The check command exited 0 but left the task checkout changed, so the check fails:";
 /// The heading when a failing command also left the checkout changed.
 pub const AFTER_FAIL_HEADING: &str = "The check command also left the task checkout changed:";
+/// The answer when a merge round's candidate does not hold both parents.
+pub const MERGE_ROUND_REFUSED: &str = "The merge round must deliver a new commit containing the prior PR head and the pinned default-branch commit.";
 
-/// The launcher lines before the command. `$1` is the commit, `$branch` the branch or empty and `$app` the application
-/// folder. They resolve the workspace and the application folder physically and require the folder inside the
-/// workspace, then compare the checkout: a differing one prints [`REFUSED`] and what differs, then exits 1. Only then
-/// do they draw the nonce, print [`VERIFIED`] and the nonce, and enter the folder. Any failure before a verdict byte
-/// (an unreadable workspace, a missing folder or one outside the workspace, Git that cannot read the checkout, no
-/// random source) exits without a byte.
-pub fn before_command() -> String {
-    format!(
-        r#"
-workspace=$PWD
-real_ws=$(cd -- "$workspace" && pwd -P)
-real_app=$(cd -- "$app" && pwd -P)
-case "$real_app" in
-  "$real_ws" | "$real_ws"/*) ;;
-  *) exit 1 ;;
-esac
-drift=$(orbit_checkout_drift "$1" "$branch")
-if [[ -n "$drift" ]]; then
-  printf '\002%s\n%s\n' '{BEFORE_HEADING}' "$drift"
-  exit 1
-fi
-nonce=$(/usr/bin/od -An -N16 -tx1 /dev/urandom)
-nonce=${{nonce//[!0-9a-f]/}}
-if [[ ${{#nonce}} != {NONCE_LEN} ]]; then
-  exit 1
-fi
-cd -- "$real_app"
-printf '\001%s' "$nonce"
-"#
-    )
+/// A shell body for `bash -c BODY name WORKSPACE FOLDER`: the two folders' physical paths, one per line, or a failure
+/// when either cannot be entered.
+pub const RESOLVE: &str = r#"cd -- "$1" && pwd -P && cd -- "$2" && pwd -P"#;
+
+/// What a read of the checkout found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Checkout {
+    /// The commit HEAD names, `None` before the first commit.
+    pub head: Option<String>,
+    /// The branch HEAD names, `None` when detached.
+    pub branch: Option<String>,
+    /// How many paths differ from HEAD or are untracked.
+    pub changed: usize,
+    /// Some of them, each as `modified: <path>` or `untracked: <path>`.
+    pub paths: Vec<String>,
 }
 
-/// The launcher lines after the command, whose status is in `$code`. They compare the checkout again and print what
-/// changed; a command that exited 0 but changed the checkout ends with status 1. They set `$outcome` to `ok:<status>`,
-/// or to `infra` when the workspace or Git can no longer be read.
-pub fn after_command() -> String {
-    format!(
-        r#"
-if cd -- "$workspace" && drift=$(orbit_checkout_drift "$1" "$branch"); then
-  if [[ -n "$drift" ]]; then
-    if [[ "$code" == 0 ]]; then
-      printf '\n%s\n%s\n' '{AFTER_PASS_HEADING}' "$drift"
-      code=1
-    else
-      printf '\n%s\n%s\n' '{AFTER_FAIL_HEADING}' "$drift"
-    fi
-  fi
-  outcome="ok:$code"
-else
-  outcome=infra
-fi
-"#
-    )
+impl Checkout {
+    /// One line for each way the checkout differs from `commit` and, when named, `branch`, then a bounded preview of the
+    /// changed paths. Empty when it matches.
+    pub fn drift(&self, commit: &str, branch: Option<&str>) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(expected) = branch {
+            match self.branch.as_deref() {
+                Some(actual) if actual == expected => {}
+                Some(actual) => lines.push(format!("expected branch '{expected}', got '{actual}'")),
+                None => lines.push(format!(
+                    "expected branch '{expected}', but HEAD is detached"
+                )),
+            }
+        }
+        if self.head.as_deref() != Some(commit) {
+            let head = self.head.as_deref().unwrap_or("no commit");
+            lines.push(format!("expected HEAD {commit}, got {head}"));
+        }
+        if self.changed > 0 {
+            lines.push(format!(
+                "the work tree has {} uncommitted or untracked paths:",
+                self.changed
+            ));
+            lines.extend(self.paths.iter().take(PREVIEW_PATHS).cloned());
+            let shown = self.paths.len().min(PREVIEW_PATHS);
+            if self.changed > shown {
+                lines.push(format!("... and {} more", self.changed - shown));
+            }
+        }
+        lines
+    }
 }
 
-/// The launcher's last write: the footer for `$outcome` ([`after_command`]).
-pub const FOOTER: &str = r#"
-printf '\n\002%s:%s\003' "$nonce" "$outcome"
-"#;
+/// What each platform provides for the stages.
+pub trait Steps {
+    /// The physical paths of the workspace and of `application`. An error when either cannot be entered.
+    fn resolve(&self, application: &str) -> Result<(String, String), ActionError>;
+    /// The checkout as it is now. An error when Git or the host cannot read it.
+    fn read(&self) -> Result<Checkout, ActionError>;
+    /// Whether `candidate` holds both of `round`'s parents. A parent the checkout does not hold is `false`; Git or the
+    /// host failing to answer is an error.
+    fn merged(&self, round: &MergeRound, candidate: &Commit) -> Result<bool, ActionError>;
+    /// Runs `command` in `folder` as the task agent's account: its exit status and the end of its combined output. An
+    /// error when it could not be run to an exit status (the host, a timeout).
+    fn run(&self, folder: &str, command: &str) -> Result<(i64, Vec<u8>), ActionError>;
+    /// Stops when the order was cancelled.
+    fn checkpoint(&self) -> Result<(), ActionError> {
+        Ok(())
+    }
+}
 
-/// The order's branch for the launcher: empty when the order names none.
+/// The order's branch, validated.
 ///
 /// # Errors
-/// When the order names a branch that is not a valid Git branch name ([`orbit_proto::is_valid_branch`]).
-pub fn branch_argument(branch: Option<&str>) -> Result<&str, InvalidBranch> {
-    match branch {
-        None => Ok(""),
-        Some(b) if orbit_proto::is_valid_branch(b) => Ok(b),
-        Some(_) => Err(InvalidBranch),
+/// `instance.check_input_invalid` when the order names a branch that is not a valid Git branch name
+/// ([`orbit_proto::is_valid_branch`]).
+pub fn branch(order: &Check) -> Result<Option<&str>, ActionError> {
+    match order.branch.as_deref() {
+        Some(b) if !orbit_proto::is_valid_branch(b) => Err(ActionError::coded(
+            "instance.check_input_invalid",
+            "Invalid task branch.",
+        )),
+        branch => Ok(branch),
     }
 }
 
-/// The order names a branch Git would refuse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidBranch;
-
-/// What the launcher's output says.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Verdict<'a> {
-    /// The checkout matched, the command ran and the launcher finished: the status it reported and the output without
-    /// the frame, with any drift after the command at the end.
-    Ran { exit_code: i64, output: &'a [u8] },
-    /// The checkout differed from the delivery and nothing ran; what differs follows.
-    Refused(&'a [u8]),
-    /// The command ran, but the launcher could not read the checkout after it.
-    Unreadable,
-    /// The command started, but the launcher never wrote its footer: it was stopped (a timeout, a transport failure, a
-    /// kill).
-    Unfinished,
-    /// The launcher stopped before any verdict.
-    Unverified,
-}
-
-/// Reads the launcher's output by its first byte, which only the launcher writes, and a run by its footer.
-pub fn verdict(stdout: &[u8]) -> Verdict<'_> {
-    match stdout.split_first() {
-        Some((&VERIFIED, rest)) => ran(rest),
-        Some((&REFUSED, rest)) => Verdict::Refused(rest),
-        _ => Verdict::Unverified,
+/// Runs the stages for `order`.
+///
+/// # Errors
+/// What a step answers, and `instance.check_candidate_unavailable` for an application folder outside the workspace.
+pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
+    let branch = branch(order)?;
+    let commit = order.candidate_commit.as_str();
+    let (workspace, folder) = steps.resolve(&order.application)?;
+    if !inside(&workspace, &folder) {
+        return Err(unavailable());
     }
-}
-
-fn ran(rest: &[u8]) -> Verdict<'_> {
-    let Some((nonce, body)) = rest.split_at_checked(NONCE_LEN) else {
-        return Verdict::Unfinished;
-    };
-    if !nonce
-        .iter()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    let drift = steps.read()?.drift(commit, branch);
+    if !drift.is_empty() {
+        let text = format!("{BEFORE_HEADING}\n{}\n", drift.join("\n"));
+        return Ok(Checked {
+            exit_code: 1,
+            output: output_text(text.as_bytes()),
+        });
+    }
+    if let Some(round) = &order.merge_round
+        && (order.candidate_commit == round.head
+            || !steps.merged(round, &order.candidate_commit)?)
     {
-        return Verdict::Unfinished;
+        return Ok(Checked {
+            exit_code: 1,
+            output: MERGE_ROUND_REFUSED.into(),
+        });
     }
-    let marker = [b"\n\x02", nonce, b":"].concat();
-    let Some(at) = body
-        .windows(marker.len())
-        .rposition(|window| window == marker)
-    else {
-        return Verdict::Unfinished;
+    steps.checkpoint()?;
+    let (exit_code, output) = match &order.command {
+        Some(command) => steps.run(&folder, command)?,
+        None => (0, Vec::new()),
     };
-    let (output, trailer) = (&body[..at], &body[at + marker.len()..]);
-    // The footer ends the output exactly, closed by `\x03`: a cut-off footer (`ok:1` of `ok:124`) is no footer.
-    let Some(trailer) = trailer.strip_suffix(b"\x03") else {
-        return Verdict::Unfinished;
-    };
-    if trailer == b"infra" {
-        return Verdict::Unreadable;
+    steps.checkpoint()?;
+    let after = steps.read()?.drift(commit, branch);
+    Ok(finish(exit_code, output, &after))
+}
+
+/// The answer: the command's status and output, failed and with what changed appended when it left the checkout
+/// changed.
+fn finish(mut exit_code: i64, mut output: Vec<u8>, after: &[String]) -> Checked {
+    if !after.is_empty() {
+        let heading = if exit_code == 0 {
+            exit_code = 1;
+            AFTER_PASS_HEADING
+        } else {
+            AFTER_FAIL_HEADING
+        };
+        output.extend(format!("\n{heading}\n{}\n", after.join("\n")).into_bytes());
     }
-    trailer
-        .strip_prefix(b"ok:")
-        .filter(|digits| (1..=3).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit))
-        .and_then(|digits| std::str::from_utf8(digits).ok()?.parse::<u8>().ok())
-        .map_or(Verdict::Unfinished, |status| Verdict::Ran {
-            exit_code: i64::from(status),
-            output,
-        })
+    Checked {
+        exit_code,
+        output: output_text(&output),
+    }
+}
+
+/// Whether the physical `folder` is `workspace` or inside it.
+pub fn inside(workspace: &str, folder: &str) -> bool {
+    folder == workspace
+        || folder
+            .strip_prefix(workspace)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The two physical paths [`RESOLVE`] printed.
+pub fn resolved(stdout: &[u8]) -> Option<(String, String)> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let mut lines = text.strip_suffix('\n')?.split('\n');
+    match (lines.next(), lines.next(), lines.next()) {
+        (Some(workspace), Some(folder), None)
+            if workspace.starts_with('/') && folder.starts_with('/') =>
+        {
+            Some((workspace.to_owned(), folder.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// The error for an application folder that is missing, cannot be entered, or lies outside the workspace.
+pub fn unavailable() -> ActionError {
+    ActionError::coded(
+        "instance.check_candidate_unavailable",
+        "The application folder is missing, cannot be entered, or lies outside the task checkout.",
+    )
 }
 
 /// `bytes`' last [`OUTPUT_BYTES`] as text, still at most [`OUTPUT_BYTES`] once a character the cut split becomes
@@ -228,243 +210,261 @@ pub fn output_text(bytes: &[u8]) -> String {
     text[start..].to_owned()
 }
 
-/// Whether the checkout's `$3` holds both the prior PR head (`$1`) and the pinned default-branch commit (`$2`), for a
-/// script that defines `orbit_git` and runs in the checkout. It prints `merged` or `unmerged` and exits 0. A commit
-/// the checkout does not hold (an ID of the other object format's length, or `cat-file -e` exiting 1 without a word,
-/// which an all-zero ID does too) is not merged,
-/// and neither is one `merge-base --is-ancestor` answers 1 for, both with empty output. Git exiting otherwise or writing
-/// anything to standard error (no repository, an unavailable alternate object store, a deprecation warning) exits
-/// non-zero instead, as Git or the host failing. Standard error goes to a private temporary file, as bash 3.2 cannot
-/// capture both streams apart in variables.
-///
-/// It runs under the macOS guest's `/bin/bash` 3.2 too.
-pub const MERGED_BODY: &str = r#"
-errors=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/orbit-merged.XXXXXX")
-trap '/bin/rm -f -- "$errors"' EXIT
-orbit_merge_git() {
-  local rc=0
-  out=$(orbit_git "$@" 2>"$errors") || rc=$?
-  if [[ -s "$errors" ]]; then
-    return 3
-  fi
-  return "$rc"
-}
-rc=0
-orbit_merge_git rev-parse --show-object-format || rc=$?
-if [[ "$rc" != 0 ]]; then
-  exit 3
-fi
-case "$out" in
-  sha1) digits=40 ;;
-  sha256) digits=64 ;;
-  *) exit 3 ;;
-esac
-for commit in "$1" "$2" "$3"; do
-  if [[ "${#commit}" != "$digits" ]]; then
-    echo unmerged
-    exit 0
-  fi
-  rc=0
-  orbit_merge_git cat-file -e "$commit" || rc=$?
-  if [[ "$rc" == 1 && -z "$out" ]]; then
-    echo unmerged
-    exit 0
-  fi
-  if [[ "$rc" != 0 ]]; then
-    exit 3
-  fi
-  rc=0
-  orbit_merge_git cat-file -t "$commit" || rc=$?
-  if [[ "$rc" != 0 ]]; then
-    exit 3
-  fi
-  if [[ "$out" != commit ]]; then
-    echo unmerged
-    exit 0
-  fi
-done
-for parent in "$1" "$2"; do
-  rc=0
-  orbit_merge_git merge-base --is-ancestor "$parent" "$3" || rc=$?
-  if [[ "$rc" == 1 && -z "$out" ]]; then
-    echo unmerged
-    exit 0
-  fi
-  if [[ "$rc" != 0 ]]; then
-    exit 3
-  fi
-done
-echo merged
-"#;
-
-/// What [`MERGED_BODY`]'s run answers: `Some(merged)` for its exact word on a successful run, `None` otherwise.
-pub fn merged_answer(success: bool, stdout: &[u8]) -> Option<bool> {
-    match (success, stdout) {
-        (true, b"merged\n") => Some(true),
-        (true, b"unmerged\n") => Some(false),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    use orbit_proto::ActionError;
+    use orbit_proto::instance_check::{Check, Checked, Commit, MergeRound};
+    use serde_json::json;
+
     use super::{
-        InvalidBranch, NONCE_LEN, OUTPUT_BYTES, STATUS_PREVIEW_LINES, Verdict, branch_argument,
-        merged_answer, output_text, verdict,
+        AFTER_FAIL_HEADING, AFTER_PASS_HEADING, BEFORE_HEADING, Checkout, MERGE_ROUND_REFUSED,
+        OUTPUT_BYTES, Steps, check, inside, output_text, resolved,
     };
 
-    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    fn framed(body: &str, footer: &str) -> Vec<u8> {
-        format!("\x01{NONCE}{body}\n\x02{NONCE}:{footer}\x03").into_bytes()
-    }
-
-    fn unterminated(body: &str, footer: &str) -> Vec<u8> {
-        format!("\x01{NONCE}{body}\n\x02{NONCE}:{footer}").into_bytes()
-    }
-
-    #[test]
-    fn a_branch_is_optional_and_must_be_a_git_branch_name() {
-        assert_eq!(branch_argument(None), Ok(""));
-        assert_eq!(branch_argument(Some("task/7-fix")), Ok("task/7-fix"));
-        for bad in [
-            "", "../foo", "-bad", "a\nb", "a b", "HEAD", "a..b", "x.lock", "a~1", "a:b", "/a",
-        ] {
-            assert_eq!(branch_argument(Some(bad)), Err(InvalidBranch), "{bad:?}");
+    fn clean() -> Checkout {
+        Checkout {
+            head: Some(HEAD.into()),
+            branch: Some("task/7".into()),
+            ..Checkout::default()
         }
     }
 
-    #[test]
-    fn a_run_reads_its_status_from_the_footer_and_drops_the_frame() {
-        assert_eq!(NONCE.len(), NONCE_LEN);
-        assert_eq!(
-            verdict(&framed("out", "ok:124")),
-            Verdict::Ran {
-                exit_code: 124,
-                output: b"out"
+    /// Steps that answer as told and record what ran.
+    struct Fake {
+        folder: (String, String),
+        reads: RefCell<Vec<Checkout>>,
+        merged: Result<bool, &'static str>,
+        ran: Result<(i64, Vec<u8>), &'static str>,
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl Fake {
+        fn new(before: Checkout, after: Checkout) -> Self {
+            Self {
+                folder: ("/srv/workspace".into(), "/srv/workspace/app".into()),
+                reads: RefCell::new(vec![after, before]),
+                merged: Ok(true),
+                ran: Ok((0, b"ok\n".to_vec())),
+                calls: RefCell::default(),
             }
+        }
+    }
+
+    impl Steps for Fake {
+        fn resolve(&self, _: &str) -> Result<(String, String), ActionError> {
+            self.calls.borrow_mut().push("resolve");
+            Ok(self.folder.clone())
+        }
+        fn read(&self) -> Result<Checkout, ActionError> {
+            self.calls.borrow_mut().push("read");
+            self.reads
+                .borrow_mut()
+                .pop()
+                .ok_or_else(|| ActionError::coded("git.read_failed", "unreadable"))
+        }
+        fn merged(&self, _: &MergeRound, _: &Commit) -> Result<bool, ActionError> {
+            self.calls.borrow_mut().push("merged");
+            self.merged
+                .map_err(|code| ActionError::coded(code, "merged"))
+        }
+        fn run(&self, folder: &str, _: &str) -> Result<(i64, Vec<u8>), ActionError> {
+            assert_eq!(folder, self.folder.1);
+            self.calls.borrow_mut().push("run");
+            self.ran
+                .clone()
+                .map_err(|code| ActionError::coded(code, "run"))
+        }
+    }
+
+    fn order(branch: Option<&str>) -> Check {
+        serde_json::from_value(json!({
+            "instance_id": 7,
+            "candidate_commit": HEAD,
+            "application": "/srv/workspace/app",
+            "command": "true",
+            "branch": branch,
+        }))
+        .unwrap()
+    }
+
+    fn checked(fake: &Fake, order: &Check) -> Checked {
+        check(fake, order).unwrap()
+    }
+
+    #[test]
+    fn a_clean_checkout_runs_the_command_and_keeps_its_status_and_output() {
+        let fake = Fake::new(clean(), clean());
+        let answer = checked(&fake, &order(Some("task/7")));
+        assert_eq!((answer.exit_code, answer.output.as_str()), (0, "ok\n"));
+        assert_eq!(*fake.calls.borrow(), ["resolve", "read", "run", "read"]);
+        let mut failing = Fake::new(clean(), clean());
+        failing.ran = Ok((124, b"slow\n".to_vec()));
+        assert_eq!(checked(&failing, &order(None)).exit_code, 124);
+        // No command: the checkout is verified twice and nothing runs.
+        let fake = Fake::new(clean(), clean());
+        let mut quiet = order(None);
+        quiet.command = None;
+        assert_eq!(checked(&fake, &quiet).exit_code, 0);
+        assert!(!fake.calls.borrow().contains(&"run"));
+    }
+
+    #[test]
+    fn a_differing_checkout_is_a_failed_check_that_says_how_and_runs_nothing() {
+        let mut other = clean();
+        other.branch = Some("other".into());
+        other.head = Some("f".repeat(40));
+        other.changed = 23;
+        other.paths = (0..21).map(|n| format!("untracked: f{n}")).collect();
+        let fake = Fake::new(other, clean());
+        let answer = checked(&fake, &order(Some("task/7")));
+        assert_eq!(answer.exit_code, 1);
+        let expected = format!(
+            "{BEFORE_HEADING}\nexpected branch 'task/7', got 'other'\nexpected HEAD {HEAD}, got {}\n\
+             the work tree has 23 uncommitted or untracked paths:\n{}\n... and 3 more\n",
+            "f".repeat(40),
+            (0..20)
+                .map(|n| format!("untracked: f{n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
         );
-        // The command's own trailing newline stays; the footer's leading one goes.
+        assert_eq!(answer.output, expected);
+        assert_eq!(*fake.calls.borrow(), ["resolve", "read"]);
+
+        let mut detached = clean();
+        detached.branch = None;
+        let answer = checked(
+            &Fake::new(detached.clone(), clean()),
+            &order(Some("task/7")),
+        );
+        assert!(
+            answer
+                .output
+                .contains("expected branch 'task/7', but HEAD is detached\n")
+        );
+        // Without a branch the order keeps the older contract.
         assert_eq!(
-            verdict(&framed("out\n", "ok:0")),
-            Verdict::Ran {
-                exit_code: 0,
-                output: b"out\n"
-            }
+            checked(&Fake::new(detached, clean()), &order(None)).exit_code,
+            0
         );
-        assert_eq!(verdict(&framed("out", "infra")), Verdict::Unreadable);
     }
 
     #[test]
-    fn a_run_without_the_launchers_footer_is_unfinished() {
-        let nonce_only = format!("\x01{NONCE}partial").into_bytes();
-        assert_eq!(verdict(&nonce_only), Verdict::Unfinished);
-        assert_eq!(verdict(b"\x01short"), Verdict::Unfinished);
-        for footer in ["ok:", "ok:1000", "ok:-1", "ok:0 ", "fine"] {
-            assert_eq!(
-                verdict(&framed("out", footer)),
-                Verdict::Unfinished,
-                "{footer}"
-            );
-        }
-        // A footer under another nonce is the command's own output, whatever it claims.
-        let forged = format!("\x01{NONCE}\n\x02ffffffffffffffffffffffffffffffff:ok:0").into_bytes();
-        assert_eq!(verdict(&forged), Verdict::Unfinished);
-        let forged_then_real = framed("fail\n\x02ffffffffffffffffffffffffffffffff:ok:0", "ok:1");
+    fn a_passing_command_that_changes_the_checkout_fails_and_a_failing_one_keeps_its_status() {
+        let mut dirty = clean();
+        dirty.changed = 1;
+        dirty.paths = vec!["untracked: artifact".into()];
+        let answer = checked(&Fake::new(clean(), dirty.clone()), &order(None));
+        assert_eq!(answer.exit_code, 1);
         assert_eq!(
-            verdict(&forged_then_real),
-            Verdict::Ran {
-                exit_code: 1,
-                output: b"fail\n\x02ffffffffffffffffffffffffffffffff:ok:0"
-            }
+            answer.output,
+            format!(
+                "ok\n\n{AFTER_PASS_HEADING}\nthe work tree has 1 uncommitted or untracked paths:\nuntracked: artifact\n"
+            )
+        );
+        let mut failing = Fake::new(clean(), dirty);
+        failing.ran = Ok((7, b"boom\n".to_vec()));
+        let answer = checked(&failing, &order(None));
+        assert_eq!(answer.exit_code, 7);
+        assert!(answer.output.contains(AFTER_FAIL_HEADING));
+        let mut moved = clean();
+        moved.branch = Some("elsewhere".into());
+        let answer = checked(&Fake::new(clean(), moved), &order(Some("task/7")));
+        assert_eq!(answer.exit_code, 1);
+        assert!(
+            answer
+                .output
+                .contains("expected branch 'task/7', got 'elsewhere'")
         );
     }
 
     #[test]
-    fn the_footer_status_is_a_byte_and_the_footer_must_be_closed() {
-        for (footer, status) in [("ok:0", 0), ("ok:124", 124), ("ok:255", 255)] {
-            assert_eq!(
-                verdict(&framed("out", footer)),
-                Verdict::Ran {
-                    exit_code: status,
-                    output: b"out"
-                },
-                "{footer}"
-            );
-        }
-        for footer in ["ok:256", "ok:999", "ok:+1", "ok:1a"] {
-            assert_eq!(
-                verdict(&framed("out", footer)),
-                Verdict::Unfinished,
-                "{footer}"
-            );
-        }
-        // Cut off before the closing byte: `ok:1` of `ok:124`, or `infra`, is no footer.
-        for footer in ["ok:1", "ok:124", "infra"] {
-            assert_eq!(
-                verdict(&unterminated("out", footer)),
-                Verdict::Unfinished,
-                "{footer}"
-            );
-        }
-        // Anything after the closing byte means the footer was not the last write.
-        let mut trailing = framed("out", "ok:0");
-        trailing.push(b'x');
-        assert_eq!(verdict(&trailing), Verdict::Unfinished);
+    fn host_failures_and_a_folder_outside_the_workspace_are_errors() {
+        let mut outside = Fake::new(clean(), clean());
+        outside.folder.1 = "/srv/workspace2/app".into();
+        assert_eq!(
+            check(&outside, &order(None)).unwrap_err().code(),
+            "instance.check_candidate_unavailable"
+        );
+        // The second read failing (Git cannot read the checkout after the command) is an error, whatever the status.
+        let unreadable = Fake::new(clean(), clean());
+        unreadable.reads.borrow_mut().remove(0);
+        assert_eq!(
+            check(&unreadable, &order(None)).unwrap_err().code(),
+            "git.read_failed"
+        );
+        let mut stopped = Fake::new(clean(), clean());
+        stopped.ran = Err("instance.exec_failed");
+        assert_eq!(
+            check(&stopped, &order(None)).unwrap_err().code(),
+            "instance.exec_failed"
+        );
+        let mut bad = order(None);
+        bad.branch = Some("../x".into());
+        assert_eq!(
+            check(&Fake::new(clean(), clean()), &bad)
+                .unwrap_err()
+                .code(),
+            "instance.check_input_invalid"
+        );
     }
 
     #[test]
-    fn output_text_stays_within_the_bound_after_a_split_character() {
+    fn a_merge_round_needs_both_parents_and_a_new_commit() {
+        let mut round = order(None);
+        round.merge_round = Some(
+            serde_json::from_value(
+                json!({"head": "a".repeat(40), "base": "b".repeat(40), "base_branch": "main"}),
+            )
+            .unwrap(),
+        );
+        assert_eq!(checked(&Fake::new(clean(), clean()), &round).exit_code, 0);
+        let mut unmerged = Fake::new(clean(), clean());
+        unmerged.merged = Ok(false);
+        let answer = checked(&unmerged, &round);
+        assert_eq!(
+            (answer.exit_code, answer.output.as_str()),
+            (1, MERGE_ROUND_REFUSED)
+        );
+        assert!(!unmerged.calls.borrow().contains(&"run"));
+        let mut broken = Fake::new(clean(), clean());
+        broken.merged = Err("git.read_failed");
+        assert_eq!(
+            check(&broken, &round).unwrap_err().code(),
+            "git.read_failed"
+        );
+        let mut same = round;
+        same.merge_round.as_mut().unwrap().head = Commit::parse(HEAD).unwrap();
+        assert_eq!(checked(&Fake::new(clean(), clean()), &same).exit_code, 1);
+    }
+
+    #[test]
+    fn folders_and_output_stay_within_their_bounds() {
+        assert!(inside("/srv/workspace", "/srv/workspace"));
+        assert!(inside("/srv/workspace", "/srv/workspace/app"));
+        assert!(!inside("/srv/workspace", "/srv/workspace2"));
+        assert!(!inside("/srv/workspace", "/srv"));
+        assert_eq!(
+            resolved(b"/a\n/a/b\n"),
+            Some(("/a".to_owned(), "/a/b".to_owned()))
+        );
+        assert_eq!(resolved(b"/a\n"), None);
+        assert_eq!(resolved(b"/a\nb\n"), None);
         // The cut leaves the second byte of `é`, which becomes the three-byte U+FFFD.
-        let mut bytes = vec![0xc3];
-        bytes.push(0xa9);
+        let mut bytes = vec![0xc3, 0xa9];
         bytes.extend(std::iter::repeat_n(b'a', OUTPUT_BYTES - 1));
-        let text = output_text(&bytes);
-        assert!(text.len() <= OUTPUT_BYTES, "{}", text.len());
-        assert_eq!(text, "a".repeat(OUTPUT_BYTES - 1));
-        assert_eq!(output_text("é".as_bytes()), "é");
-    }
-
-    #[test]
-    fn only_the_exact_merge_words_answer() {
-        assert_eq!(merged_answer(true, b"merged\n"), Some(true));
-        assert_eq!(merged_answer(true, b"unmerged\n"), Some(false));
-        for (success, stdout) in [
-            (false, &b"merged\n"[..]),
-            (true, b"merged"),
-            (true, b" merged\n"),
-            (true, b"merged\nmerged\n"),
-            (true, b""),
-        ] {
-            assert_eq!(merged_answer(success, stdout), None, "{stdout:?}");
-        }
-    }
-
-    #[test]
-    fn only_the_first_byte_decides_a_refusal() {
-        assert_eq!(verdict(b"\x02drift"), Verdict::Refused(b"drift"));
-        assert_eq!(verdict(b""), Verdict::Unverified);
-        assert_eq!(verdict(b"out"), Verdict::Unverified);
-    }
-
-    #[test]
-    fn the_headings_fit_in_single_quotes() {
-        for heading in [
-            super::BEFORE_HEADING,
-            super::AFTER_PASS_HEADING,
-            super::AFTER_FAIL_HEADING,
-        ] {
-            assert!(!heading.contains(['\'', '\\']), "{heading}");
-        }
-    }
-
-    #[test]
-    fn the_shell_matches_the_documented_bounds() {
-        let bound = STATUS_PREVIEW_LINES.to_string();
-        assert!(super::CHECKOUT_DRIFT.contains(&format!("head -n {bound} ")));
-        assert!(super::CHECKOUT_DRIFT.contains(&format!("-gt {bound} ]]")));
-        assert!(super::CHECKOUT_DRIFT.contains(&format!("count - {bound}")));
-        // od prints one hex pair per byte.
-        assert!(super::before_command().contains(&format!("-N{} ", NONCE_LEN / 2)));
+        assert_eq!(output_text(&bytes), "a".repeat(OUTPUT_BYTES - 1));
+        // A flood keeps the drift after it.
+        let mut dirty = clean();
+        dirty.changed = 1;
+        dirty.paths = vec!["untracked: artifact".into()];
+        let mut flood = Fake::new(clean(), dirty);
+        flood.ran = Ok((0, vec![b'a'; 1_000_000]));
+        let answer = checked(&flood, &order(None));
+        assert_eq!(answer.output.len(), OUTPUT_BYTES);
+        assert!(answer.output.ends_with("untracked: artifact\n"));
     }
 }
