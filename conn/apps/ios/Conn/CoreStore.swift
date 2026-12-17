@@ -236,6 +236,31 @@ final class CoreStore {
         _ = try? await orbit.refreshPullRequestsJson(project: project)
     }
 
+    func hubPostPullRequestWrite(
+        project: String?,
+        repository: String,
+        host: String?,
+        number: Int,
+        endpoint: String,
+        payload: [String: Any]
+    ) async throws {
+        let orbit = try orbitCore()
+        let resolvedProject: String
+        if let project, !project.isEmpty {
+            resolvedProject = project
+        } else {
+            resolvedProject = try await hubResolveProjectSlug(repository: repository, number: number, host: host)
+        }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let json = String(decoding: data, as: UTF8.self)
+        _ = try await orbit.postPullRequestWriteJson(
+            project: resolvedProject,
+            number: Int64(number),
+            endpoint: endpoint,
+            payloadJson: json
+        )
+    }
+
     func pullRequest<T: Decodable>(_ operation: FfiPullRequestOperation, input: [String: Any], as: T.Type) async throws -> T {
         guard let core else { throw URLError(.notConnectedToInternet) }
         let data = try JSONSerialization.data(withJSONObject: input)

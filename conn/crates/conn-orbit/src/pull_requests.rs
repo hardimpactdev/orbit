@@ -83,6 +83,32 @@ const ERROR_REASONS: [(u16, &str, TasksErrorReason); 5] = [
     (404, "not_found", TasksErrorReason::NotFound),
 ];
 
+/// Non-secret GitHub auth & write readiness status from `GET /api/v1/github/oauth/status`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubGitHubAuthStatus {
+    pub connected: bool,
+    pub oauth_connected: bool,
+    pub personal_auth_configured: bool,
+    pub app_oauth_configured: bool,
+    #[serde(default)]
+    pub login: Option<String>,
+    #[serde(default)]
+    pub personal_login: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    pub node: String,
+    pub node_write_granted: bool,
+    pub can_write: bool,
+}
+
+/// Start-OAuth reply from `POST /api/v1/github/oauth/start`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HubGitHubOAuthStart {
+    pub authorize_url: String,
+    pub expires_at: String,
+}
+
 /// Client for Orbit Hub's Pull Requests API.
 #[derive(Clone)]
 pub struct OrbitPullRequestsClient {
@@ -235,6 +261,65 @@ impl OrbitPullRequestsClient {
         let request = GatewayRequest::post("/pull-requests/refresh")
             .at_root()
             .with_body(body.to_string());
+        self.read_data(request).await
+    }
+
+    /// Reads the caller's GitHub OAuth / personal auth & write readiness (`GET /api/v1/github/oauth/status`).
+    pub async fn github_auth_status(&self) -> TasksResult<HubGitHubAuthStatus> {
+        self.read_data(GatewayRequest::get("/github/oauth/status").at_root())
+            .await
+    }
+
+    /// Starts user-to-server GitHub OAuth with PKCE (`POST /api/v1/github/oauth/start`),
+    /// returning the browser `authorize_url` (HTTP-only; never relayed through CEF).
+    pub async fn start_github_oauth(&self) -> TasksResult<HubGitHubOAuthStart> {
+        self.read_data(
+            GatewayRequest::post("/github/oauth/start")
+                .at_root()
+                .with_body("{}".to_owned()),
+        )
+        .await
+    }
+
+    /// Disconnects the caller profile's GitHub OAuth credentials (`DELETE /api/v1/github/oauth`).
+    pub async fn disconnect_github_oauth(&self) -> TasksResult<Value> {
+        self.read_data(GatewayRequest::delete("/github/oauth").at_root())
+            .await
+    }
+
+    /// Saves encrypted personal GitHub credentials on Hub for non-App projects
+    /// (`PUT /api/v1/github/personal-auth`).
+    pub async fn set_github_personal_auth(&self, value: &str) -> TasksResult<Value> {
+        self.read_data(
+            GatewayRequest::put("/github/personal-auth")
+                .at_root()
+                .with_body(json!({ "value": value }).to_string()),
+        )
+        .await
+    }
+
+    /// Deletes stored personal GitHub credentials on Hub (`DELETE /api/v1/github/personal-auth`).
+    pub async fn delete_github_personal_auth(&self) -> TasksResult<Value> {
+        self.read_data(GatewayRequest::delete("/github/personal-auth").at_root())
+            .await
+    }
+
+    /// Executes a pull request write mutation (`actions`, `comment`, `review`, `reply`,
+    /// `resolution`, `reaction`, `edit`) via `POST /api/v1/pull-requests/{project}/{number}/{endpoint}`.
+    pub async fn post_pull_request_write(
+        &self,
+        project: &str,
+        number: i64,
+        endpoint: &str,
+        payload: &Value,
+    ) -> TasksResult<Value> {
+        let encoded_project = orbit_github_pr::normalize::encode_component(project);
+        let encoded_endpoint = orbit_github_pr::normalize::encode_component(endpoint);
+        let request = GatewayRequest::post(format!(
+            "/pull-requests/{encoded_project}/{number}/{encoded_endpoint}"
+        ))
+        .at_root()
+        .with_body(payload.to_string());
         self.read_data(request).await
     }
 }

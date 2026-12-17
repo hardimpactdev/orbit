@@ -368,6 +368,21 @@ export async function hubRefreshPullRequests(
   );
 }
 
+export async function hubPullRequestWrite<T = unknown>(
+  bridge: ConnPanelBridgeConfig,
+  projectSlug: string,
+  number: number,
+  endpoint: "actions" | "comment" | "review" | "reply" | "resolution" | "reaction" | "edit",
+  payload: Record<string, unknown>,
+): Promise<T> {
+  return orbitGatewayRequest<T>(
+    bridge,
+    "POST",
+    `/api/v1/pull-requests/${encodeURIComponent(projectSlug)}/${number}/${endpoint}`,
+    payload,
+  );
+}
+
 export async function dispatchHostAction(
   bridge: ConnPanelBridgeConfig,
   action: Record<string, unknown>,

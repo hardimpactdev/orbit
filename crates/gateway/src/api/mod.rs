@@ -13,6 +13,7 @@ mod gateway_releases;
 mod release_storage;
 pub use orbit_gateway_projects::api::ci_inventory;
 pub use orbit_gateway_projects::api::github;
+pub use orbit_gateway_projects::api::github_oauth;
 pub use orbit_gateway_projects::api::github_token;
 pub use orbit_gateway_projects::api::scaleset;
 pub(crate) mod idempotency;
@@ -112,6 +113,7 @@ pub fn routes(route: &mut Router) {
                 crate::gateway_release::agent_assets::download,
             );
             api.http_only("gateway:agent-asset:download");
+            github_oauth::callback_routes(api);
         });
     route
         .prefix(PREFIX)
@@ -128,6 +130,7 @@ pub fn routes(route: &mut Router) {
             gateway_releases::routes(route);
             release_storage::routes(route);
             github::routes(route);
+            github_oauth::routes(route);
             ci_inventory::routes(route);
             github_token::routes(route);
             pull_requests::routes(route);

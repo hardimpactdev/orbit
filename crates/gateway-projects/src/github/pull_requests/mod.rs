@@ -2,6 +2,7 @@
 //! normalizing all responses via `orbit-github-pr`.
 
 pub mod observe;
+pub mod writes;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

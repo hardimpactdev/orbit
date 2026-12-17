@@ -121,6 +121,62 @@ pub async fn github_app_projects(repository: &str) -> Result<Vec<i64>> {
     .collect()
 }
 
+/// Reads the PR actor mode (`"github_app"` or `"personal"`) for one project.
+pub async fn project_pr_actor(project_id: i64) -> Result<String> {
+    let actor: Option<String> = sql("SELECT pr_actor FROM projects WHERE id = ?1")?
+        .bind(project_id)
+        .scalar()
+        .await?;
+    Ok(actor.unwrap_or_else(|| "github_app".to_owned()))
+}
+
+/// Updates `projects.pr_actor` (`"github_app"` or `"personal"`).
+pub async fn set_project_pr_actor(
+    project_id: i64,
+    pr_actor: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let changed = sql("UPDATE projects SET pr_actor = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(project_id)
+        .bind(pr_actor)
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(changed > 0)
+}
+
+/// Lists GitHub projects configured to use the Hub owner's personal GitHub auth (`pr_actor = 'personal'`).
+pub async fn personal_pr_projects() -> Result<Vec<Project>> {
+    sql(
+        "SELECT id, name, slug, code, type, repository_url, repository_identity, source_access,
+                default_branch, root, node, created_at, updated_at, instructions, mail,
+                php_version, bun_version
+         FROM projects
+         WHERE pr_actor = 'personal' AND repository_identity LIKE 'github.com/%'
+         ORDER BY id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(project_row)
+    .collect()
+}
+
+/// Finds project IDs matching a `github.com/owner/repo` identity tracked via either `github_app`
+/// or `pr_actor = 'personal'`.
+pub async fn tracked_pr_projects(repository: &str) -> Result<Vec<i64>> {
+    sql("SELECT id FROM projects
+         WHERE (source_access = 'github_app' OR pr_actor = 'personal')
+           AND repository_identity = ?1 COLLATE NOCASE
+         ORDER BY id")?
+    .bind(repository)
+    .select()
+    .await?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect()
+}
+
 /// The slug of the Project that holds `value` in `column`, other than Project `except`.
 pub async fn project_holding(
     column: ProjectUnique,

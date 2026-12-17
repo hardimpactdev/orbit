@@ -76,10 +76,10 @@ pub use projects::{
     find_project, find_project_by_name, find_project_by_slug,
 };
 pub use pull_requests::{
-    HubPullRequestEntry, HubPullRequestListResponse, HubPullRequestLookupResponse,
-    HubPullRequestRefreshResponse, HubPullRequestViewResponse, HubPullRequestsSyncStatus,
-    OrbitPullRequestsClient, PullRequestActor, PullRequestLabel, PullRequestState,
-    PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery,
+    HubGitHubAuthStatus, HubGitHubOAuthStart, HubPullRequestEntry, HubPullRequestListResponse,
+    HubPullRequestLookupResponse, HubPullRequestRefreshResponse, HubPullRequestViewResponse,
+    HubPullRequestsSyncStatus, OrbitPullRequestsClient, PullRequestActor, PullRequestLabel,
+    PullRequestState, PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery,
 };
 pub use realtime::{
     OrbitRealtimeEvent, TasksFollower, TasksLiveStatus, follow_orbit_tasks, orbit_realtime_event,

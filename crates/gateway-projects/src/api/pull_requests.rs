@@ -2,13 +2,14 @@
 //! `pull-request:refresh`) backed by `pr_sources` / `pull_requests` + `PrObserver` + `ReadCache`.
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use laravel::container::Inject;
+use orbit_gateway_core::access::Caller;
 use orbit_github_pr::wire::{
     HubPullRequestListResponse, HubPullRequestLookupResponse, HubPullRequestRefreshResponse,
     HubPullRequestViewResponse,
@@ -16,20 +17,23 @@ use orbit_github_pr::wire::{
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Api, ApiError, ApiResult, data};
+use super::{Api, ApiError, ApiResult, data, github_oauth::caller_profile_id};
 use crate::AppState;
 use crate::db::{
-    projects,
+    github_auth, projects,
     pull_requests::{self as store, ListFilter, PrSource, SourceState},
 };
 use crate::github::{
     Repository,
     pull_requests::{
         DiffParams, FileContentsParams, PrReadError, fetch_pr_activity, fetch_pr_detail,
-        fetch_pr_diff, fetch_pr_file_contents, fetch_pr_summary, observe::PrObserver,
+        fetch_pr_diff, fetch_pr_file_contents, fetch_pr_summary,
+        observe::PrObserver,
+        writes::{self, InlineReviewCommentInput, PrWriteError},
     },
     read_cache::ReadCache,
     token::project_repository,
+    user_auth::{UserAuthError, resolve_user_token},
 };
 
 pub fn routes(route: &mut Api<'_>) {
@@ -41,6 +45,107 @@ pub fn routes(route: &mut Api<'_>) {
         "/pull-requests/{project}/{number}",
         show,
     );
+    route.post(
+        "pull-request:action",
+        "/pull-requests/{project}/{number}/actions",
+        pr_action,
+    );
+    route.post(
+        "pull-request:comment",
+        "/pull-requests/{project}/{number}/comment",
+        pr_comment,
+    );
+    route.post(
+        "pull-request:review",
+        "/pull-requests/{project}/{number}/review",
+        pr_review,
+    );
+    route.post(
+        "pull-request:reply",
+        "/pull-requests/{project}/{number}/reply",
+        pr_reply,
+    );
+    route.post(
+        "pull-request:resolution",
+        "/pull-requests/{project}/{number}/resolution",
+        pr_resolution,
+    );
+    route.post(
+        "pull-request:reaction",
+        "/pull-requests/{project}/{number}/reaction",
+        pr_reaction,
+    );
+    route.post(
+        "pull-request:edit",
+        "/pull-requests/{project}/{number}/edit",
+        pr_edit,
+    );
+}
+
+fn map_write_error(error: PrWriteError) -> ApiError {
+    match error {
+        PrWriteError::Conflict(msg) => ApiError::new(StatusCode::CONFLICT, "github.conflict", msg),
+        PrWriteError::Forbidden(msg) => {
+            ApiError::new(StatusCode::FORBIDDEN, "github.forbidden", msg)
+        }
+        PrWriteError::NotFound(msg) => ApiError::new(StatusCode::NOT_FOUND, "not_found", msg),
+        PrWriteError::Validation(msg) => {
+            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", msg)
+        }
+        PrWriteError::Unavailable(msg) => {
+            ApiError::new(StatusCode::BAD_GATEWAY, "github.unavailable", msg)
+        }
+    }
+}
+
+fn map_user_auth_error(error: UserAuthError) -> ApiError {
+    match error {
+        UserAuthError::NotConfigured(msg) => {
+            ApiError::new(StatusCode::CONFLICT, "github.oauth_unconfigured", msg)
+        }
+        UserAuthError::NotConnected(msg) => {
+            ApiError::new(StatusCode::UNAUTHORIZED, "github.auth_required", msg)
+        }
+        UserAuthError::ReconnectRequired(msg) => {
+            ApiError::new(StatusCode::UNAUTHORIZED, "github.reconnect_required", msg)
+        }
+        UserAuthError::InvalidToken(msg) => {
+            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "github.invalid_auth", msg)
+        }
+        UserAuthError::Unavailable(msg) => {
+            ApiError::new(StatusCode::BAD_GATEWAY, "github.unavailable", msg)
+        }
+    }
+}
+
+fn github_repo_for_project(
+    project: &projects::Project,
+    prefer_personal: bool,
+) -> Option<Repository> {
+    if !prefer_personal {
+        return project_repository(project);
+    }
+    if let Some(repo) = project_repository(project) {
+        return Some(repo);
+    }
+    let identity = project.repository_identity.as_deref()?;
+    let rest = identity.strip_prefix("github.com/")?;
+    Repository::parse(rest).ok()
+}
+
+async fn caller_viewer_summary(caller: Option<&Caller>) -> ApiResult<(Option<String>, bool, i64)> {
+    let Some(caller) = caller else {
+        return Ok((None, false, 0));
+    };
+    let profile_id = caller_profile_id(caller).await?;
+    let user = github_auth::get_user_token(profile_id).await?;
+    let personal = github_auth::get_personal_token(profile_id).await?;
+    let login = user
+        .as_ref()
+        .map(|u| u.github_login.clone())
+        .or_else(|| personal.as_ref().map(|p| p.github_login.clone()));
+    let can_write = login.is_some() && github_auth::node_can_write_github(&caller.node).await?;
+    Ok((login, can_write, profile_id))
 }
 
 fn map_pr_error(error: PrReadError) -> ApiError {
@@ -73,7 +178,7 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-async fn list(Query(query): Query<ListQuery>) -> ApiResult {
+async fn list(caller: Option<Extension<Caller>>, Query(query): Query<ListQuery>) -> ApiResult {
     if let Some(ref st) = query.state
         && !matches!(st.as_str(), "open" | "closed" | "merged" | "all")
     {
@@ -90,14 +195,24 @@ async fn list(Query(query): Query<ListQuery>) -> ApiResult {
         limit: query.limit.unwrap_or(50),
         cursor: query.cursor,
     };
-    let page = store::list_pull_requests(&filter).await?;
+    let mut page = store::list_pull_requests(&filter).await?;
     let sync = store::sync_summary().await?;
+    let (viewer_login, can_write, _) =
+        caller_viewer_summary(caller.as_ref().map(|Extension(c)| c)).await?;
+    if let Some(ref login) = viewer_login {
+        for entry in &mut page.entries {
+            entry.viewer_review_requested = entry
+                .requested_reviewers
+                .iter()
+                .any(|reviewer| reviewer.eq_ignore_ascii_case(login));
+        }
+    }
     let payload = HubPullRequestListResponse {
         entries: page.entries,
         truncated: page.truncated,
         next_cursor: page.next_cursor,
-        viewer_login: None,
-        can_write: false,
+        viewer_login,
+        can_write,
         sync,
     };
     Ok(data(payload))
@@ -211,6 +326,7 @@ async fn show(
     state: Inject<AppState>,
     read_cache: Inject<ReadCache>,
     observer: Inject<PrObserver>,
+    caller: Option<Extension<Caller>>,
     Path((project_slug, number)): Path<(String, i64)>,
     Query(query): Query<ShowQuery>,
 ) -> ApiResult {
@@ -228,18 +344,19 @@ async fn show(
             format!("Project '{project_slug}' not found."),
         )
     })?;
-    let repo = project_repository(&project).ok_or_else(|| {
+    let prefer_personal = projects::project_pr_actor(project.id).await? == "personal";
+    let repo = github_repo_for_project(&project, prefer_personal).ok_or_else(|| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "source.github_app_required",
-            "The Project does not use a GitHub App repository.",
+            "The Project does not have a GitHub repository.",
         )
     })?;
     let view = query.view.as_deref().unwrap_or("detail");
     let api = state.github_api.as_ref();
     let detail_cache = observer.detail_cache();
 
-    let payload = match view {
+    let mut payload = match view {
         "detail" => fetch_pr_detail(&read_cache, detail_cache, api, project.id, &repo, number)
             .await
             .map_err(map_pr_error)?,
@@ -285,6 +402,16 @@ async fn show(
         }
     };
 
+    let (_login, can_write, profile_id) =
+        caller_viewer_summary(caller.as_ref().map(|Extension(c)| c)).await?;
+    if view == "detail"
+        && can_write
+        && let Ok(resolved) =
+            resolve_user_token(&state.locks, api, profile_id, prefer_personal, Utc::now()).await
+    {
+        writes::apply_viewer_overlay(api, &resolved.token, &repo, number, &mut payload).await;
+    }
+
     Ok(data(HubPullRequestViewResponse {
         project_slug: project.slug,
         project_id: project.id.to_string(),
@@ -292,9 +419,278 @@ async fn show(
         repository: format!("{}/{}", repo.owner, repo.name),
         number,
         view: view.to_owned(),
-        can_write: false,
+        can_write,
         data: payload,
     }))
+}
+
+async fn authorize_write(
+    state: &AppState,
+    caller: &Caller,
+    project_slug: &str,
+    number: i64,
+) -> ApiResult<(projects::Project, Repository, String)> {
+    if number < 1 {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "number must be a positive integer",
+        ));
+    }
+    if !github_auth::node_can_write_github(&caller.node).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "github.write_denied",
+            format!(
+                "Device '{}' is not authorized for personal GitHub writes. Grant can_write_github on Hub first.",
+                caller.node
+            ),
+        ));
+    }
+    let project = projects::get_project(project_slug).await?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Project '{project_slug}' not found."),
+        )
+    })?;
+    let prefer_personal = projects::project_pr_actor(project.id).await? == "personal";
+    let repo = github_repo_for_project(&project, prefer_personal).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "source.github_app_required",
+            "The Project does not have a GitHub repository.",
+        )
+    })?;
+    let profile_id = caller_profile_id(caller).await?;
+    let resolved = resolve_user_token(
+        &state.locks,
+        state.github_api.as_ref(),
+        profile_id,
+        prefer_personal,
+        Utc::now(),
+    )
+    .await
+    .map_err(map_user_auth_error)?;
+    Ok((project, repo, resolved.token))
+}
+
+async fn post_write_invalidate(observer: &PrObserver, project_id: i64, number: i64) {
+    observer.detail_cache().invalidate_pr(project_id, number);
+    if let Ok(sources) = store::list_sources().await
+        && let Some(src) = sources.into_iter().find(|s| s.project_id == project_id)
+    {
+        observer.hint_pr(src.repository_id, number);
+        return;
+    }
+    observer.refresh_project(project_id);
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActionBody {
+    action: String,
+    merge_method: Option<String>,
+    expected_head: Option<String>,
+}
+
+async fn pr_action(
+    state: Inject<AppState>,
+    observer: Inject<PrObserver>,
+    Extension(caller): Extension<Caller>,
+    Path((project_slug, number)): Path<(String, i64)>,
+    Json(body): Json<ActionBody>,
+) -> ApiResult {
+    let (project, repo, token) = authorize_write(&state, &caller, &project_slug, number).await?;
+    let res = writes::run_pr_action(
+        state.github_api.as_ref(),
+        &token,
+        &repo,
+        number,
+        body.action.trim(),
+        body.merge_method.as_deref(),
+        body.expected_head.as_deref(),
+    )
+    .await
+    .map_err(map_write_error)?;
+    post_write_invalidate(&observer, project.id, number).await;
+    Ok(data(res))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommentBody {
+    body: String,
+}
+
+async fn pr_comment(
+    state: Inject<AppState>,
+    observer: Inject<PrObserver>,
+    Extension(caller): Extension<Caller>,
+    Path((project_slug, number)): Path<(String, i64)>,
+    Json(body): Json<CommentBody>,
+) -> ApiResult {
+    let (project, repo, token) = authorize_write(&state, &caller, &project_slug, number).await?;
+    let res = writes::add_pr_comment(state.github_api.as_ref(), &token, &repo, number, &body.body)
+        .await
+        .map_err(map_write_error)?;
+    post_write_invalidate(&observer, project.id, number).await;
+    Ok(data(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReviewBody {
+    verdict: String,
+    #[serde(default)]
+    body: String,
+    commit_id: Option<String>,
+    #[serde(default)]
+    comments: Vec<InlineReviewCommentInput>,
+}
+
+async fn pr_review(
+    state: Inject<AppState>,
+    observer: Inject<PrObserver>,
+    Extension(caller): Extension<Caller>,
+    Path((project_slug, number)): Path<(String, i64)>,
+    Json(body): Json<ReviewBody>,
+) -> ApiResult {
+    let (project, repo, token) = authorize_write(&state, &caller, &project_slug, number).await?;
+    let res = writes::submit_pr_review(
+        state.github_api.as_ref(),
+        &token,
+        &repo,
+        number,
+        &body.verdict,
+        &body.body,
+        body.commit_id.as_deref(),
+        &body.comments,
+    )
+    .await
+    .map_err(map_write_error)?;
+    post_write_invalidate(&observer, project.id, number).await;
+    Ok(data(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReplyBody {
+    thread_id: String,
+    body: String,
+}
+
+async fn pr_reply(
+    state: Inject<AppState>,
+    observer: Inject<PrObserver>,
+    Extension(caller): Extension<Caller>,
+    Path((project_slug, number)): Path<(String, i64)>,
+    Json(body): Json<ReplyBody>,
+) -> ApiResult {
+    let (project, repo, token) = authorize_write(&state, &caller, &project_slug, number).await?;
+    let res = writes::reply_review_thread(
+        state.github_api.as_ref(),
+        &token,
+        &repo,
+        number,
+        body.thread_id.trim(),
+        &body.body,
+    )
+    .await
+    .map_err(map_write_error)?;
+    post_write_invalidate(&observer, project.id, number).await;
+    Ok(data(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResolutionBody {
+    thread_id: String,
+    resolved: bool,
+}
+
+async fn pr_resolution(
+    state: Inject<AppState>,
+    observer: Inject<PrObserver>,
+    Extension(caller): Extension<Caller>,
+    Path((project_slug, number)): Path<(String, i64)>,
+    Json(body): Json<ResolutionBody>,
+) -> ApiResult {
+    let (project, repo, token) = authorize_write(&state, &caller, &project_slug, number).await?;
+    let res = writes::resolve_review_thread(
+        state.github_api.as_ref(),
+        &token,
+        &repo,
+        number,
+        body.thread_id.trim(),
+        body.resolved,
+    )
+    .await
+    .map_err(map_write_error)?;
+    post_write_invalidate(&observer, project.id, number).await;
+    Ok(data(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReactionBody {
+    subject_id: Option<String>,
+    content: String,
+    reacted: bool,
+}
+
+async fn pr_reaction(
+    state: Inject<AppState>,
+    observer: Inject<PrObserver>,
+    Extension(caller): Extension<Caller>,
+    Path((project_slug, number)): Path<(String, i64)>,
+    Json(body): Json<ReactionBody>,
+) -> ApiResult {
+    let (project, repo, token) = authorize_write(&state, &caller, &project_slug, number).await?;
+    let res = writes::toggle_reaction(
+        state.github_api.as_ref(),
+        &token,
+        &repo,
+        number,
+        body.subject_id.as_deref(),
+        body.content.trim(),
+        body.reacted,
+    )
+    .await
+    .map_err(map_write_error)?;
+    post_write_invalidate(&observer, project.id, number).await;
+    Ok(data(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EditBody {
+    title: Option<String>,
+    body: Option<String>,
+    comment_id: Option<String>,
+}
+
+async fn pr_edit(
+    state: Inject<AppState>,
+    observer: Inject<PrObserver>,
+    Extension(caller): Extension<Caller>,
+    Path((project_slug, number)): Path<(String, i64)>,
+    Json(body): Json<EditBody>,
+) -> ApiResult {
+    let (project, repo, token) = authorize_write(&state, &caller, &project_slug, number).await?;
+    let res = writes::edit_pr_or_comment(
+        state.github_api.as_ref(),
+        &token,
+        &repo,
+        number,
+        body.title.as_deref(),
+        body.body.as_deref(),
+        body.comment_id.as_deref(),
+    )
+    .await
+    .map_err(map_write_error)?;
+    post_write_invalidate(&observer, project.id, number).await;
+    Ok(data(res))
 }
 
 #[derive(Debug, Default, Deserialize)]

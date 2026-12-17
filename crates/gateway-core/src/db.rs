@@ -21,6 +21,7 @@ pub mod deployments;
 pub mod extensions;
 pub mod firewall;
 pub mod github;
+pub mod github_auth;
 pub mod idempotency;
 pub mod instances;
 pub mod macos_app_deliveries;
