@@ -257,6 +257,10 @@ jobs:
         run: |
           python3 docs/flows/build.py
           git diff --exit-code --stat -- docs
+      - name: Shared renderer copy and site adapter
+        run: |
+          node tools/sequence-diagram/build.mjs --check
+          node --test tools/sequence-diagram/test/conn-site.test.mjs
       - run: npm install --global mint@4.3.153
       - name: Mintlify
         working-directory: conn/docs
