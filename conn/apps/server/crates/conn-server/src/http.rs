@@ -1731,6 +1731,221 @@ mod tests {
         );
     }
 
+    /// A ticket is no grant of its own: `/ws` looks the session up again when it is used. A
+    /// ticket issued while the session could enter stops working once that session is an
+    /// ordinary pairing grant or a peer link (a ticket from before the rule), and the refusal
+    /// changes nothing the server holds. The grant is flipped in the store, as an upgrade
+    /// from an older server would leave it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_rechecks_the_session_when_a_ticket_is_used() {
+        let server = Incoming::start("ticket-recheck", true).await;
+        for (what, change) in [
+            ("an ordinary pairing grant", "subject = 'one-time-token'"),
+            ("a peer link", "peer_link = 1"),
+        ] {
+            let token = server.cli(None, "Phone", Incoming::standard());
+            let session_id = server
+                .auth
+                .authenticate_bearer(&token)
+                .unwrap()
+                .unwrap()
+                .session_id;
+            let (status, ticket) = server.ticket(Some(&token)).await;
+            assert_eq!(status, 200, "{what}: the ticket while it could enter");
+            let ticket = ticket.unwrap();
+            assert_eq!(server.ws(Some(&ticket), None).await, 101, "{what}: before");
+            assert_eq!(server.ws(None, Some(&token)).await, 101, "{what}: before");
+            server
+                .auth
+                .exec_sql_for_test(&format!(
+                    "UPDATE auth_sessions SET {change} WHERE session_id = '{session_id}';
+                     UPDATE auth_meta SET int_value = int_value + 1 WHERE key = 'revision'"
+                ))
+                .unwrap();
+            let before = server.grants();
+            assert_eq!(
+                server.ws(Some(&ticket), None).await,
+                401,
+                "{what}: the earlier ticket"
+            );
+            assert_eq!(
+                server.ws(None, Some(&token)).await,
+                401,
+                "{what}: the bearer"
+            );
+            assert_eq!(
+                server.ticket(Some(&token)).await.0,
+                401,
+                "{what}: a new ticket"
+            );
+            assert_eq!(
+                server
+                    .http("GET /api/auth/clients", Some(&token), "")
+                    .await
+                    .0,
+                401,
+                "{what}: native HTTP"
+            );
+            assert_eq!(
+                server.grants(),
+                before,
+                "{what}: the refusal changed access"
+            );
+        }
+    }
+
+    /// A refused caller opens no MCP session and cannot use another principal's: not an ordinary
+    /// pairing session (even one that names itself the Gateway), not a stored peer link, with
+    /// or without an `mcp-session-id`. The Hub session whose id they name stays usable.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_gives_refused_callers_no_mcp_session_and_no_hold_on_anothers() {
+        let server = Incoming::start("mcp-refused", true).await;
+        let admin = server.gateway();
+        let host = server
+            .host_held(&admin, r#"{"orbitHeld":true}"#, "nick via Orbit 1a2b3c4d")
+            .await;
+        let (status, hub_session, reply) = server.mcp(Some(&host), None, INCOMING_INIT).await;
+        assert_eq!(status, 200, "{reply}");
+        let hub_session = hub_session.unwrap();
+        let ordinary = server.paired("Orbit Gateway").await;
+        let link = server
+            .auth
+            .issue_mcp_client_session(
+                "nick via Orbit",
+                "full-access",
+                true,
+                ClientInfo::default(),
+                60_000,
+            )
+            .unwrap()
+            .token;
+        let before = server.grants();
+        for (what, token) in [("ordinary", &ordinary), ("peer link", &link)] {
+            let (status, session, reply) = server.mcp(Some(token), None, INCOMING_INIT).await;
+            assert_eq!(status, 401, "{what}: initialize: {reply}");
+            assert!(session.is_none(), "{what}: an MCP session was opened");
+            for named in [hub_session.as_str(), "no-such-session"] {
+                let (status, opened, reply) =
+                    server.mcp(Some(token), Some(named), INCOMING_LIST).await;
+                assert_eq!(status, 401, "{what}: tools/list: {reply}");
+                assert!(opened.is_none(), "{what}: an MCP session was opened");
+            }
+        }
+        assert_eq!(server.grants(), before, "a refusal changed access");
+        let (status, _, reply) = server
+            .mcp(Some(&host), Some(&hub_session), INCOMING_LIST)
+            .await;
+        assert_eq!(status, 200, "the Hub session lost its MCP session: {reply}");
+    }
+
+    /// The desktop's route opens only for its validated bootstrap credential: loopback proves
+    /// nothing, a wrong, absent, expired or unexchanged credential gets nothing, and a desktop
+    /// session that names itself the Gateway still mints no held code.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_gives_the_desktop_route_only_to_its_credential() {
+        let server = Incoming::start("desktop", true).await;
+        let before = server.grants();
+        // No bootstrap is set yet.
+        let (status, reply) = server.exchange(&auth::random_hex(32), "Conn").await;
+        assert_eq!(status, 401, "no desktop credential is set: {reply}");
+        for credential in ["desktop-bootstrap", "orbit-held-session", "loopback"] {
+            let (status, _) = server.exchange(credential, "Conn").await;
+            assert_ne!(status, 200, "{credential}");
+        }
+        assert_eq!(server.grants(), before);
+
+        // An expired credential is no credential.
+        let credential = auth::random_hex(32);
+        let mut expired = auth::DesktopBootstrap::new(credential.clone(), None, false);
+        expired.expires_at_ms = 1;
+        server.auth.set_desktop_bootstrap(expired);
+        let (status, reply) = server.exchange(&credential, "Conn").await;
+        assert_eq!(status, 401, "an expired desktop credential: {reply}");
+        assert_eq!(server.grants(), before);
+
+        // A valid one is spent at the exchange; as a bearer it is nothing.
+        server
+            .auth
+            .set_desktop_bootstrap(auth::DesktopBootstrap::new(credential.clone(), None, false));
+        assert_eq!(
+            server
+                .http("GET /api/auth/clients", Some(&credential), "")
+                .await
+                .0,
+            401
+        );
+        assert_eq!(
+            server.mcp(Some(&credential), None, INCOMING_INIT).await.0,
+            401
+        );
+        assert_eq!(server.ws(None, Some(&credential)).await, 401);
+        assert_eq!(server.ticket(Some(&credential)).await.0, 401);
+        assert_eq!(server.grants(), before);
+        let (status, reply) = server.exchange(&credential, "Orbit Gateway").await;
+        assert_eq!(status, 200, "{reply}");
+        let desktop = serde_json::from_str::<Value>(&reply).unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(server.signed_in(&desktop).await);
+        let after_exchange = server.grants();
+        let (status, reply) = server.mint(&desktop, r#"{"orbitHeld":true}"#).await;
+        assert_eq!(status, 403, "a desktop session minted a held code: {reply}");
+        assert!(reply.contains("orbit_gateway_session_required"), "{reply}");
+        assert_eq!(server.grants(), after_exchange);
+    }
+
+    /// A session is the Hub's by how it was issued, never by its label: a CLI session whose
+    /// subject only resembles a Hub subject (wrong length, uppercase hex, the prefix alone, a
+    /// stray character), with any label, is not held and mints no held code. The well-formed
+    /// subject is, so it waits while Linked environments is off.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_reads_hub_issuance_from_the_subject_only() {
+        let server = Incoming::start("subjects", false).await;
+        let hex = |n: usize| {
+            "0123456789abcdef"
+                .chars()
+                .cycle()
+                .take(n)
+                .collect::<String>()
+        };
+        let valid = format!("orbit-held-{}", hex(32));
+        let held = server.cli(Some(&valid), "nick via Orbit", Incoming::standard());
+        let (status, _, reply) = server.mcp(Some(&held), None, INCOMING_INIT).await;
+        assert_eq!(status, 403, "a well-formed instance subject: {reply}");
+        assert!(reply.contains("linked_environments_off"), "{reply}");
+        let lookalikes = [
+            "orbit-held-".to_owned(),
+            format!("orbit-held-{}", hex(31)),
+            format!("orbit-held-{}", hex(33)),
+            format!("orbit-held-{}", hex(32).to_uppercase()),
+            format!("orbit-held-{}g", hex(31)),
+            format!("orbit-held-{} ", hex(31)),
+            format!(" orbit-held-{}", hex(32)),
+            format!("Orbit-Held-{}", hex(32)),
+            format!("orbit-held-session-{}", hex(32)),
+            "orbit-held-session ".to_owned(),
+            "ORBIT-HELD-SESSION".to_owned(),
+        ];
+        for subject in &lookalikes {
+            for label in ["nick via Orbit", "Orbit Gateway"] {
+                let token = server.cli(Some(subject), label, Incoming::standard());
+                let (status, _, reply) = server.mcp(Some(&token), None, INCOMING_INIT).await;
+                assert_ne!(status, 403, "{subject:?} {label:?} waited as held: {reply}");
+                let before = server.grants();
+                let (status, reply) = server.mint(&token, r#"{"orbitHeld":true}"#).await;
+                assert_eq!(status, 403, "{subject:?} {label:?} minted: {reply}");
+                assert!(
+                    serde_json::from_str::<Value>(&reply)
+                        .ok()
+                        .is_none_or(|body| body["credential"].is_null()),
+                    "{subject:?} {label:?}: a code came back"
+                );
+                assert_eq!(server.grants(), before, "{subject:?} {label:?}");
+            }
+        }
+    }
+
     /// One HTTP/1.1 request; returns the status and the body.
     async fn call(addr: std::net::SocketAddr, head: &str, body: &str) -> (u16, String) {
         let (status, _, body) = call_full(addr, head, body).await;
