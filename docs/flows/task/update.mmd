@@ -2,6 +2,8 @@ sequenceDiagram
   %% command: task:update
   %% kind: tasks.update
   %% not built yet: `pr_mode` leaves `task:update`, `task:create`, `task:show` and the Project's `task_pr_mode` setting, because every approved task publishes its pull request, and `task:request-changes`, which needs the `review_before_pr` hold, leaves with it (see `task/request-changes`); today `task:update` still accepts `pr_mode` (`review_before_pr`, `pr_when_done` or `null`), takes the task lock for it (`409 extension.busy`) and refuses it once the task has ended or has a pull request (`409 tasks.publish_mode_locked`)
+  %% not built yet: moving a task to `todo` queues its start, and Orbit starts it when a task slot is free (see `task/queue`), decided by the owner on 2026-12-16 and 2026-12-17; today a `todo` task waits until someone calls `task:start`
+  %% not built yet: a `todo` task still waiting in the queue moves back to `backlog`, which withdraws its start, and takes `deliverables` and `runner` edits; today any `todo` task that has reserved its Instance refuses every change (`409 tasks.provisioning`)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -24,11 +26,11 @@ sequenceDiagram
   else a task
     Note over G: Check the change against the status<br/>reservation · backlog · deliverables · runner
     %%> Checks:
-    %%> - a `todo` task that has reserved its Instance (a start ran or waits) takes no change (`409 tasks.provisioning`); retry the start or cancel the task
+    %%> - a `todo` task that Orbit has picked up (its copy is being made) takes no change (`409 tasks.provisioning`); cancel it instead. A `todo` task still waiting in the queue holds nothing, so it takes the changes below and keeps its place
     %%> - `title`, `brief` and `mode` change only in `backlog` (`409 tasks.not_in_backlog`); an interactive task cannot have subtasks (`422 validation_failed`)
     %%> - the task's own `deliverables` change only when it has no subtasks, and only in `backlog` or `todo` (`409 tasks.deliverables_locked`); in `todo` the new list must not be empty (`422 tasks.subtask_deliverables_missing`) and needs a `command` deliverable unless the brief has a `Proof` section (`422 tasks.command_deliverable_required`)
     %%> - `runner` changes only in `backlog` or `todo` (`409 tasks.runner_locked`); a runner whose node is unknown or not macOS, or whose `vm_template` is invalid, is refused (`422 validation.failed`)
-    %%> - `status` moves only between `backlog` and `todo` (`422 tasks.status_move_refused`): `task:start`, `task:cancel` and the pull request move a task from there
+    %%> - `status` moves only between `backlog` and `todo` (`422 tasks.status_move_refused`): Orbit's start queue (see `task/queue`), `task:cancel` and the pull request move a task from there
     alt refused
       G--xC: Error reply<br/>409 · 422
     else backlog to todo
@@ -41,13 +43,17 @@ sequenceDiagram
       alt contract not met
         G--xC: Error reply<br/>422 · issues · required_template
       else contract met
-        G->>D: Save the task in todo<br/>ready_at on the first move · task.updated
-        G-->>C: 200 OK<br/>task · status todo
+        G->>D: Save the task in todo and queue its start<br/>ready_at on the first move · entered todo now · task.updated
+        %%> What it does:
+        %%> - entering `todo` is the request to start: the task's place in the queue is the time it entered `todo`, and `start_waiting` shows its position until Orbit picks it up
+        G-->>C: 200 OK<br/>task · status todo · start_waiting
+        G-)G: Look at the start queue<br/>after the change commits · see task/queue
       end
     else todo to backlog, or an edit
       G->>D: Save the task<br/>ready_at kept · task.updated
       %%> What it does:
-      %%> - moving back to `backlog` keeps the first `ready_at`; `todo_readiness` shows again
+      %%> - moving back to `backlog` withdraws the start: the task leaves the queue and its wait clears; it keeps the first `ready_at`, and `todo_readiness` shows again. Returning to `todo` later queues it at the end
+      %%> - a `runner` edit on a waiting `todo` task moves it to the new runner's queue at the same time in `todo`
       G-->>C: 200 OK<br/>task
     end
   else a subtask

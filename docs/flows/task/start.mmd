@@ -4,6 +4,8 @@ sequenceDiagram
   %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
   %% not built yet: `task:start` on a `waiting_for_review` task flagged `needs_attention` `publish_failed` retries the publication; today `task:start` refuses it `409 tasks.not_ready`, and the flag's message points to `task:complete`
   %% not built yet: stage 3 builds the macOS runner code; `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and `docs/flows/node/update.mmd` (`max_concurrent_vms` validation and the wake signal) now define the core and agent contracts it implements
+  %% not built yet: `task:start` is no longer how a `todo` task starts: entering `todo` queues it and Orbit picks it up when a task slot is free (see `task/queue`), decided by the owner on 2026-12-16 and 2026-12-17; on a `todo` task `task:start` answers its place and moves nothing, or queues again a task whose start failed for good; today it runs `tasks.provision` for any `todo` task
+  %% not built yet: every resumed or drained start follows the queue order, the time its task entered `todo`; today a start waiting for `instance.default_seed_in_flight`, or one a restart cut off, resumes by task ID and all at once (see `task/queue`)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -32,6 +34,15 @@ sequenceDiagram
   %%> - an interactive task (`mode: interactive`) requires a macOS runner (`422 tasks.macos_runner_required`) and never falls back to a Linux Instance
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
+  else todo task, queued or waiting
+    G-->>C: 200 OK<br/>start_waiting · position · nothing moves
+    %%> What it does:
+    %%> - the task keeps its place and never jumps the queue; the start queue is looked at once (see `task/queue`)
+  else todo task whose start failed for good
+    G->>D: Queue it again<br/>original time in todo · start_failed cleared
+    G-->>C: 200 OK<br/>start_waiting · position
+    %%> What it does:
+    %%> - a task flagged `start_failed` left the queue; after the cause is fixed, `task:start` puts it back at the place it had, and the queue picks it up (see `task/queue`)
   else admitted
     G-->>C: 202 Accepted<br/>tasks.provision · or tasks.sync for a publication retry
     alt waiting_for_review flagged wake_failed
@@ -65,7 +76,7 @@ sequenceDiagram
         G->>D: Flag needs_attention<br/>publish_failed · Instance kept
         G--xC: Operation failed<br/>tasks.publish_failed
       end
-    else todo, or running or reviewing with its Instance
+    else picked up by the start queue, or running or reviewing with its Instance
       G->>D: Reserve the task's Instance name and record the request<br/>task_instances · start_requested_at
       %%> What it does:
       %%> - reserves one `task-{id}-{uuid}` name on the first start; every later start, resumed start and retry reuses it, so the task and all its subtasks share one copy
@@ -161,13 +172,13 @@ sequenceDiagram
           G-->>C: Operation succeeded<br/>result.waiting · code · message
           %%> Result:
           %%> - `tasks.provision` ends and the task lock goes: nothing the task holds blocks the default's deploy, and the copy is never taken from a stale seed
-          %%> - only a start that was requested waits; a `todo` task nobody started is never picked up
+          %%> - every `todo` task is queued (see `task/queue`); the wait keeps its place in the queue
           opt copy admission may have reopened
             I-)G: Copy admission may have reopened<br/>Project · after the change commits
             %%> What it does:
             %%> - core sends this typed signal after the change commits, and only for a Project's `default`: its `instance.create` or `instance.deploy` ended (succeeded or failed); the public result of its automatic deployment's tick changed (for example `deploying` to `up_to_date` or `gate_pending`); or its automatic deployment was turned on or off or its merge check changed; or `instance:promote` made another Instance the default (a promotion or a rollback)
             %%> - the signal only says admission may have changed; the clone admission decides, so a failed refresh or a seed behind the branch keeps the task waiting
-            %%> - at Gateway start the extension resumes every requested start once, so a wait that outlived a restart, or a start a restart interrupted, still resumes
+            %%> - at Gateway start the extension resumes every requested start once, in queue order, so a wait that outlived a restart, or a start a restart interrupted, still resumes and keeps its place
             G->>D: Waits for the task lock<br/>still todo · start still requested
             %%> What it does:
             %%> - one resume runs per task; a signal that comes while it runs makes it read the task again once the current attempt ends

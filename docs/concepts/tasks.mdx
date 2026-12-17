@@ -47,6 +47,12 @@ The count and the rejected commit are saved with the task's workflow, so a nudge
 
 <div className="flow-at" data-chart="task/lifecycle"></div>
 
+### Orbit starts tasks from todo
+
+People and the planning agent decide when a task is ready and move it to `todo`. Orbit decides when it starts. Moving a task to `todo` asks for its start, and Orbit takes `todo` tasks in the order they arrived whenever a task slot is free, with nobody calling `task:start`. A task that waits stays `todo` and shows `start_waiting` with its reason and position. A task shows `running` only once Orbit has made its task instance. Moving a waiting task back to `backlog`, or cancelling it, gives up its place. This part is being built.
+
+<div className="flow-at" data-chart="task/queue"></div>
+
 ### The task instance lives until the pull request merges
 
 Opening a pull request never completes a task or destroys its task instance. CI can still fail, a reviewer can still request changes, and the default branch can move under the pull request, and each of these needs the same task instance, branch and agents to fix. The task stays `waiting_for_review` with its task instance until one of these ends it:

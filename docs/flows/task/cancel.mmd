@@ -49,7 +49,7 @@ sequenceDiagram
     end
     G->>D: Read the task's Instance<br/>reservation · recorded ID or reserved name
     %%> What it does:
-    %%> - a `backlog` task, or a `todo` task that never started, has no reservation and nothing to tear down
+    %%> - a `backlog` task, or a `todo` task still waiting in the start queue (see `task/queue`), has no copy and nothing to tear down; the cancel removes its place in the queue
     %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded
     opt the Instance exists
       G->>I: Destroy the task Instance<br/>instance.destroy · a parked Instance is not woken

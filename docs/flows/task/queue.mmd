@@ -1,0 +1,145 @@
+sequenceDiagram
+  %% kind: tasks.queue
+  %% internal: `tasks.queue` names the tasks extension's own reaction that starts `todo` tasks when a task slot is free; it is not a public API command, HTTP endpoint or MCP tool. Each pickup runs the same `tasks.provision` Operation as `task/start`, which owns the detail of making the copy
+  %% not built yet: the whole of this chart, decided by the owner on 2026-12-16 and 2026-12-17: `todo` is the queue, entering it is the start request, and Orbit starts the next task when a slot is free, with nobody calling `task:start`; today a `todo` task starts only when someone calls `task:start`, and only a start that was requested waits and resumes
+  %% not built yet: one queue order for every wait, the time the task entered `todo`; today a Linux start waiting for `instance.task_capacity_reached` sorts by `queued_at`, but a start waiting for `instance.default_seed_in_flight`, or one a restart cut off, resumes from `store::requested_starts` sorted by task ID (`crates/ext-tasks/src/store.rs:649`), all at once (`join_all`, `crates/ext-tasks/src/lifecycle.rs:303`), and skips the check that puts a fresh start behind older waiters (`crates/ext-tasks/src/lifecycle.rs:604`, `Requested` only); a seed wait also replaces the capacity code, so the task leaves the FIFO list (`crates/ext-tasks/src/store.rs:559`)
+  %% not built yet: moving a waiting `todo` task back to `backlog`; today `task:update` refuses every change to a `todo` task that has reserved its Instance (`409 tasks.provisioning`, `crates/ext-tasks/src/tasks.rs:1094`)
+  %% not built yet: open for the owner: the per-Project pause below (`task_auto_start`), the order (time entered `todo`, or a position someone can rearrange), whether a picked-up task shows In progress while its copy is made, and what happens to `todo` tasks that exist when this ships
+  %% source: `todo` becomes `running` only in `store::provisioned` (`crates/ext-tasks/src/store.rs:672`), after the copy's `instance.create` succeeded (`crates/ext-tasks/src/lifecycle.rs:733`); the Conn tasks panel puts `todo` in the To do lane and shows "Waiting to start" when `start_waiting` is set (`conn/apps/gpui/panels/tasks/src/lib/board.ts:34`, `lib/status.ts:146`)
+  %% source: a node's replica of the default is refreshed only after the default's `instance.deploy` succeeds (`crates/gateway-core/src/db.rs:930`, `crates/gateway-instances/src/api/instances/replicas.rs:296`); a refresh that fails is not tried again until someone sets the replica again with `instance:replica:set`, so that node takes no task of the Project (a separate defect, see `instance/replica-set`)
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane S icon=workflow pill=trigger tone=green
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=core tone=amber
+  participant C as People · planning agent<br/>task:create · task:update · task:cancel · task:start
+  participant S as Fleet signals<br/>slot freed · node online · Gateway start
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>tasks · start queue
+  participant I as Instance family<br/>Linux placement · macOS VM slots
+  Note over C,G: Todo is the queue<br/>people decide a task is ready · Orbit decides when it starts
+  %%> What it does:
+  %%> - `backlog` holds only tasks that are not ready; a person or the planning agent moves a ready task to `todo`, and that move is the request to start it
+  %%> - only a top-level task queues; its subtasks run inside it once it starts
+  %%> - a task never shows In progress (`running`) before Orbit has made its task instance; until then it is To do, queued or waiting with a reason
+  alt a task enters todo
+    alt created ready
+      C->>G: task:create with status todo<br/>POST /api/v1/tasks
+    else moved from backlog
+      C->>G: task:update status todo<br/>PATCH /api/v1/tasks/{task}
+    end
+    Note over G: Check the task is ready<br/>todo brief contract · see task/update
+    %%> Checks:
+    %%> - the todo brief contract: deliverables of its own or at least two subtasks with an open one, each open subtask with deliverables; `Problem`, `Expected outcome` and `Guardrails` sections and no unresolved `<Owner:` marker; a `command` deliverable or a `Proof` section (see `task/update`)
+    %%> - `todo_readiness` on a `backlog` task runs the same checks, so `ready: true` means the move passes
+    alt not ready
+      G--xC: Error reply<br/>422 · issues · required_template
+      %%> Result:
+      %%> - nothing is queued: a new task is not created, and a moved task stays in `backlog` with its `todo_readiness` issues
+    else ready
+      G->>D: Save the task in todo and queue its start<br/>one transaction · entered todo now · To do · queued
+      %%> What it does:
+      %%> - the status and the start request are saved together, so there is never a `todo` task that is not queued
+      %%> - the queue place is the time the task entered `todo`; a task that goes back to `backlog` and returns later queues again at the end
+      %%> - no Instance name is reserved yet and nothing is held: the task holds no slot and no copy while it waits
+      G-->>C: 200 or 201<br/>status todo · start_waiting with position
+      G-)G: Look at the queue<br/>typed signal after the change commits
+    end
+  end
+  opt something may have freed a task slot
+    S-)G: A slot may be free<br/>post-commit signal · no timer
+    %%> What it does:
+    %%> - Linux: a task instance is destroyed, goes to sleep or fails; `task_slots` or `task_instances` changes on a node; a Linux node comes online; a replica of a Project's default is verified and published; the Project's default finishes a create or deploy, or its automatic deployment changes (see `task/start`)
+    %%> - macOS: a task VM is removed, or a host's `max_concurrent_vms` is raised (see `task/slot-release`)
+    %%> - a task enters `todo`, a `task:start` on a `todo` task, the `tasks` switch turned on, and a Project's pause turned off
+    %%> - Gateway start: every queue is looked at once, so a signal a restart or deploy lost still runs
+    %%> - each signal is sent only after its change commits; nothing polls and no timer runs (Hard Invariant 1)
+  end
+  loop pick the next task while one is queued and a slot may be free
+    G->>D: Take the oldest queued task<br/>entered todo first · then lowest task ID
+    %%> What it does:
+    %%> - one queue for all Linux task starts, and one for each macOS host; one worker per queue, and a signal that comes while it works makes it read the queue again once it ends
+    %%> - every waiting task keeps its place whatever it waits for: a full node, the Project's default refreshing, or a start a restart cut off
+    %%> - a task that waits for something only its own Project lacks (its default refreshing, its nodes full) keeps its place and lets the next task of another Project start in the same pass, so one Project never blocks the others
+    %%> - the worker takes the task lock and reads the task again: a task cancelled or moved back to `backlog` meanwhile has left the queue and is skipped
+    opt the Project's automatic starts are paused
+      G->>D: Keep the task's place<br/>To do · waiting · tasks.start_paused
+      %%> What it does:
+      %%> - a per-Project switch (`task_auto_start`, on by default) stops pickups without moving tasks out of `todo`; turning it on again looks at the queue
+    end
+    alt macOS runner
+      G->>D: Check the host's VM slots<br/>max_concurrent_vms · slots held
+      alt no free slot
+        G->>D: Keep the task's place<br/>To do · waiting · instance.vm_limit_reached · position
+        %%> What it does:
+        %%> - `task:show` and `task:list` show `start_waiting` with its code, message, since and position, and a `task.updated` live event goes out
+      else slot free
+        G->>D: Take the slot and pick the task up<br/>reserved name · still To do · starting
+      end
+    else Linux runner
+      G->>I: Ask for a copy on a node with a free slot<br/>default node and its ready replicas · task_slots
+      %%> What it does:
+      %%> - core counts the awake task instances on each node against its `task_slots` and picks the least busy ready node (see `instance/create`)
+      %%> - a node whose replica of the Project's default is out of date takes no task of that Project; the start waits until the replica is refreshed and published
+      alt every eligible node is full, offline or not ready
+        I--xG: 429 instance.task_capacity_reached
+        G->>D: Keep the task's place<br/>To do · waiting · reason · position
+      else the Project's default is refreshing
+        I--xG: 409 instance.default_seed_in_flight
+        G->>D: Keep the task's place<br/>To do · waiting · reason · position
+      else copy admitted
+        I-->>G: Instance ID · instance.create Operation
+        G->>D: Pick the task up<br/>wait cleared · still To do · starting
+      else refused for good
+        I--xG: 409 · 422 · 500
+        G->>D: Take the task out of the queue<br/>To do · needs_attention start_failed
+        %%> Errors:
+        %%> - for example `instance.no_eligible_task_node` or `instance.default_missing`; the task stays `todo` without a queue place until someone fixes the cause and calls `task:start`, or moves it back to `backlog`
+      end
+    end
+    opt picked up
+      G->>I: Make the task instance<br/>tasks.provision · see task/start
+      alt copy ready
+        I-->>G: Instance active
+        G->>D: Mark running<br/>In progress · instance_id · started_at
+        G->>I: Start the implementer agent<br/>first turn
+      else copy failed
+        I--xG: Operation failed
+        G->>D: Take the task out of the queue<br/>To do · needs_attention start_failed
+        %%> Errors:
+        %%> - a macOS host at its own VM limit (`instance.vm_limit_reached`) is no failure: the slot goes back and the task returns to its own place (see `task/slot-release`)
+      end
+    end
+  end
+  opt the task leaves todo before it is picked up
+    alt moved back to backlog
+      C->>G: task:update status backlog<br/>PATCH /api/v1/tasks/{task}
+      alt waiting in the queue
+        G->>D: Withdraw the start<br/>queue place and wait removed · Backlog
+        G-->>C: 200 OK<br/>status backlog · todo_readiness
+      else already picked up
+        G--xC: 409 tasks.provisioning<br/>Orbit has started the task · cancel it instead
+      end
+    else cancelled
+      C->>G: task:cancel<br/>see task/cancel
+      G->>D: Withdraw the start and end the task<br/>queue place removed · cancelled
+    end
+  end
+  opt someone calls task:start on a todo task
+    C->>G: task:start<br/>POST /api/v1/tasks/{task}/start
+    alt queued or waiting
+      G-->>C: 200 OK<br/>start_waiting · position · nothing moves
+      %%> What it does:
+      %%> - harmless: the task keeps its place and never jumps the queue, and the queue is looked at once
+    else its start failed for good
+      G->>D: Queue it again<br/>original time entered todo · attention cleared
+      G-->>C: 200 OK<br/>start_waiting · position
+    end
+    %%> What it does:
+    %%> - `task:start` stays the recovery action for a task that has its Instance: a `running` task flagged `turn_failed`, `missing_receipt`, `check_failed` or `review_limit`, and a `waiting_for_review` task flagged `publish_failed` or `wake_failed` (see `task/start`)
+  end
+  Note over G,D: Gateway restart or deploy<br/>nothing lost · order kept
+  %%> What it does:
+  %%> - the queue is the task records: each `todo` task's request, its time in `todo`, its wait and any reserved name survive a restart
+  %%> - at Gateway start each queue is looked at once in the same order; a task whose copy core had admitted before the restart is picked up again under its reserved name and never loses its node or slot (see `task/start`)
