@@ -91,3 +91,13 @@ python3 -m unittest discover -s docs/flows && node --test docs/flows/render_test
 ```
 
 `docs/flows/check.py` fails when `docs/flows-data.js` is out of date, when a chart has a line `docs/flow.js` does not draw, or when a proof spec names a chart that does not exist.
+
+### Gateway API pins
+
+A change to an API route, schema, error code or attention reason changes `docs/openapi.json`, and two generated files pin its sha256: Conn's `conn/apps/server/crates/conn-gateway-api/openapi.source` (with its generated `src/`) and `contracts/typescript/gateway-bridge.export.ts`. CI fails until both match. When a Rust API definition changed, including anything under `contracts/gateway-operations`, first export the document with `cargo run --locked -p orbit-gateway-openapi -- --write` from `contracts/`; the script does not. After every change to the document, and again after every rebase or merge of `main`, run from the repository root:
+
+```sh
+dev/regenerate-gateway-api-pins.sh
+```
+
+It sets the new sha256 in `openapi.source`, runs `cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen` in `conn/apps/server/`, runs `bun install --frozen-lockfile` and `node export.mjs` in `contracts/typescript/`, and updates the digest quoted in `contracts/README.md` and `monorepo/README.md`. Commit what it changes, then run `contracts/check-gateway-api.sh`, `contracts/typescript/check.sh` and `conn/apps/server/tools/check.sh --group rust`.

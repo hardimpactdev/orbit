@@ -4398,6 +4398,58 @@
         }
       }
     },
+    "/api/v1/instances/resolve": {
+      "get": {
+        "operationId": "instance-resolve",
+        "summary": "Resolve a host name to its Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Returns only the numeric ID of the active Instance whose active, published Route binds this exact host name, when the caller may read that Instance now (grants to its node and to its worker node when it has one, or Gateway authority). The domain is trimmed and lowercased and matched exactly: no suffix, wildcard, parent-domain or Instance-name guess, and the Instance's own `domain` field never matches without its Route. A sleeping Instance answers with its ID and stays asleep. No node contact, Operation or cache. No match, an unsafe match and no access all answer the same `404`. Activity never keeps `domain`.",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "required": true,
+            "description": "The exact host name a browser shows: at least two labels of letters, digits and `-`, at most 253 characters, with no scheme, port, path or wildcard. Sent once.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "ludix.test"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The ID of the Instance that serves the host name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/InstanceResolution"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        },
+        "x-orbit-http-only": false
+      }
+    },
     "/api/v1/instances/{instance}": {
       "get": {
         "operationId": "instance-show",
@@ -23848,9 +23900,11 @@
             "enum": [
               "busy",
               "running",
+              "deferred",
               "succeeded",
               "failed"
-            ]
+            ],
+            "description": "`busy` waits for a held target without an Operation; `deferred` waits to retry a busy agent swap."
           },
           "operation_id": {
             "type": [
@@ -23900,6 +23954,82 @@
               "string",
               "null"
             ]
+          },
+          "attempts": {
+            "type": "array",
+            "description": "Fleet converges of a deferred or failed busy-swap attempt, in order.",
+            "items": {
+              "type": "object",
+              "required": [
+                "operation_id",
+                "finished_at",
+                "error_code",
+                "nodes"
+              ],
+              "properties": {
+                "operation_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "finished_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "error_code": {
+                  "type": "string"
+                },
+                "nodes": {
+                  "type": "object",
+                  "description": "Each failed or held Node's structured outcome.",
+                  "additionalProperties": {
+                    "type": "object",
+                    "required": [
+                      "error_code"
+                    ],
+                    "properties": {
+                      "error_code": {
+                        "type": "string"
+                      },
+                      "busy_reason": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "enum": [
+                          "replica_transfer",
+                          "swap_pending",
+                          null
+                        ]
+                      },
+                      "held_by": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "The Node of the same Operation that held this one."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "retries": {
+            "type": "object",
+            "description": "Busy-swap retries used per Node for this Agent commit, out of 3.",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3
+            }
+          },
+          "next_retry_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a deferred attempt retries."
           }
         }
       },
@@ -27458,6 +27588,19 @@
         },
         "description": "The calling node and the Conn profile it is bound to."
       },
+      "InstanceResolution": {
+        "type": "object",
+        "required": [
+          "instance_id"
+        ],
+        "properties": {
+          "instance_id": {
+            "type": "integer",
+            "description": "Numeric ID of the active Instance whose published Route binds the host name."
+          }
+        },
+        "description": "The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else."
+      },
       "GitHubToken": {
         "type": "object",
         "required": [
@@ -30355,7 +30498,8 @@
               "turn_failed",
               "check_failed",
               "publish_failed",
-              "start_failed"
+              "start_failed",
+              "review_limit"
             ]
           },
           "message": {

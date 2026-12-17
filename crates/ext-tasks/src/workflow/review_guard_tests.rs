@@ -1,0 +1,524 @@
+//! The review round guard: an unchanged candidate is refused, and the third `changes_requested` on one piece of work
+//! stops the task with `review_limit` until `task:start`.
+
+use laravel::Application;
+use orbit_extension::task_merge::FeedbackSource;
+
+use super::tests::{
+    accept, app, finished, insert_task, observation, observe_receipt, project, recovery_of, settled,
+};
+use super::*;
+
+fn sha(n: u8) -> Commit {
+    Commit::parse(&format!("{n:040x}")).unwrap()
+}
+
+fn delivery_of(commit: &Commit) -> Value {
+    json!({
+        "candidate_commit": commit.as_str(),
+        "check_results": [{"command": "cargo test", "status": "passed"}],
+        "verification_summary": "The targeted tests passed.",
+    })
+}
+
+fn changes_on(commit: &Commit, finding: &str) -> Value {
+    json!({
+        "verdict": "changes_requested",
+        "commit": commit.as_str(),
+        "blocking_findings": [{"category": "regression", "description": finding}],
+    })
+}
+
+fn approval_of(commit: &Commit) -> Value {
+    json!({
+        "verdict": "approved",
+        "commit": commit.as_str(),
+        "blocking_findings": [],
+        "title": "Fix checkout",
+        "body": "Describe what changed.",
+    })
+}
+
+/// The task's attention reason and message.
+async fn flagged(task: i64) -> Option<(String, String)> {
+    tasks::find(task).await.unwrap().attention.map(|attention| {
+        (
+            attention.reason.as_str().to_owned(),
+            attention.message.unwrap_or_default(),
+        )
+    })
+}
+
+/// The implementer delivers `commit` in run `run`.
+async fn deliver(task: i64, run: &str, commit: &Commit) {
+    let turn = accept(task, run, Role::Implementer, "").await;
+    observe_receipt(task, &turn, run, &delivery_of(commit)).await;
+}
+
+/// The check Operation as `check::start` runs it, minus the node: a refused delivery fails with the refusal, any
+/// other passes. Returns the check's failure.
+async fn run_check(task: i64) -> Option<Refusal> {
+    let pending = pending_check(task).await.unwrap().expect("a pending check");
+    let refused = check::refusal(task, &pending).await.unwrap();
+    let result = Ok(Checked {
+        exit_code: i64::from(refused.is_some()),
+        output: refused.unwrap_or("ok").into(),
+    });
+    Box::pin(tasks::transaction(async {
+        Box::pin(settle_check(
+            task,
+            pending.handoff_id,
+            pending.commit,
+            result,
+        ))
+        .await
+    }))
+    .await
+    .unwrap()
+}
+
+/// The reviewer answers in run `run` with `verdict`.
+async fn review(task: i64, run: &str, verdict: &Value) {
+    let turn = accept(task, run, Role::Reviewer, "").await;
+    observe_receipt(task, &turn, run, verdict).await;
+}
+
+/// One full round: deliver `commit`, pass the check, and get `verdict` on it.
+async fn round(task: i64, n: &str, commit: &Commit, verdict: &Value) {
+    deliver(task, &format!("deliver-{n}"), commit).await;
+    assert!(
+        run_check(task).await.is_none(),
+        "round {n}: the check passes"
+    );
+    review(task, &format!("review-{n}"), verdict).await;
+}
+
+/// The queued prompt of the active implementer turn.
+async fn implementer_prompt(task: i64) -> String {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        id,
+        turn: Turn::Pending {
+            prompt: Some(prompt),
+            ..
+        },
+        ..
+    }) = workflow.step
+    else {
+        panic!("expected a queued agent turn, found {:?}", workflow.step)
+    };
+    assert_eq!(store::agent(id).await.unwrap().role, Role::Implementer);
+    prompt
+}
+
+async fn start(task: i64) -> bool {
+    tasks::transaction(async { prepare_start(task).await })
+        .await
+        .unwrap()
+}
+
+async fn group_task() -> Row {
+    project().await;
+    let group = insert_task(None).await;
+    let initial = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Implement first.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    group
+}
+
+fn assert_review_limit(flag: Option<(String, String)>, finding: &str) {
+    let (reason, message) = flag.expect("the task needs attention");
+    assert_eq!(reason, "review_limit");
+    assert!(
+        message.contains("The reviewer requested changes three times on this work."),
+        "{message}"
+    );
+    assert!(message.contains(finding), "{message}");
+}
+
+/// deliver(A) → `changes_requested`(A) → deliver(A): the check is refused without running and no reviewer turn is
+/// queued; the refusals count as failed checks and end in `check_failed`.
+#[laravel::test(app = app)]
+async fn a_delivery_of_the_rejected_commit_is_refused_and_ends_in_check_failed(_app: Application) {
+    let group = group_task().await;
+    let a = sha(0xa);
+    round(group.id, "1", &a, &changes_on(&a, "Empty carts crash.")).await;
+
+    // The first refusal and three failed repairs, the existing limit of failed checks.
+    for n in 2..=4 {
+        deliver(group.id, &format!("deliver-{n}"), &a).await;
+        let failure = run_check(group.id).await.expect("the delivery is refused");
+        assert_eq!(failure.code, "tasks.check_failed");
+        assert!(
+            failure.message.contains("Nothing changed since the review"),
+            "{}",
+            failure.message
+        );
+        let prompt = implementer_prompt(group.id).await;
+        assert!(
+            prompt.contains("Nothing changed since the review"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Empty carts crash."), "{prompt}");
+        assert!(flagged(group.id).await.is_none());
+    }
+    deliver(group.id, "deliver-5", &a).await;
+    let failure = run_check(group.id).await.expect("the delivery is refused");
+    assert!(failure.message.contains("Nothing changed since the review"));
+    let (reason, message) = flagged(group.id).await.expect("check_failed");
+    assert_eq!(reason, "check_failed");
+    assert!(
+        message.contains("Nothing changed since the review"),
+        "{message}"
+    );
+    assert!(matches!(
+        store::workflow(group.id).await.unwrap().unwrap().step,
+        Step::Checking { .. }
+    ));
+}
+
+/// `task:start` after the unchanged candidate's `check_failed` sends one implementer turn with the refusal and the
+/// findings, instead of checking the same commit again; the next new commit is checked and reviewed.
+#[laravel::test(app = app)]
+async fn task_start_after_the_unchanged_refusal_sends_a_new_implementer_turn(_app: Application) {
+    let group = group_task().await;
+    let a = sha(0xa);
+    round(group.id, "1", &a, &changes_on(&a, "Empty carts crash.")).await;
+    for n in 2..=5 {
+        deliver(group.id, &format!("deliver-{n}"), &a).await;
+        run_check(group.id).await.expect("the delivery is refused");
+    }
+    assert_eq!(flagged(group.id).await.unwrap().0, "check_failed");
+
+    assert!(start(group.id).await);
+    assert!(pending_check(group.id).await.unwrap().is_none());
+    let prompt = implementer_prompt(group.id).await;
+    assert!(
+        prompt.contains("Nothing changed since the review"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Empty carts crash."), "{prompt}");
+    assert_eq!(recovery_of(group.id).await, Recovery::Dispatch);
+
+    // The failed check count is back to zero: a failed check of a new commit is repaired, not flagged.
+    let b = sha(0xb);
+    deliver(group.id, "deliver-6", &b).await;
+    assert!(run_check(group.id).await.is_none());
+    review(group.id, "review-6", &approval_of(&b)).await;
+    assert_eq!(
+        tasks::find(group.id).await.unwrap().status,
+        "waiting_for_review"
+    );
+}
+
+/// Three `changes_requested` verdicts on new commits: the third flags `review_limit`, keeps the findings, and sends
+/// nothing, also after a Gateway restart. `request-changes` still refuses the capped task.
+#[laravel::test(app = app)]
+async fn the_third_changes_requested_stops_the_task_with_review_limit(_app: Application) {
+    let group = group_task().await;
+    round(group.id, "1", &sha(1), &changes_on(&sha(1), "First.")).await;
+    assert!(flagged(group.id).await.is_none());
+    round(group.id, "2", &sha(2), &changes_on(&sha(2), "Second.")).await;
+    assert!(flagged(group.id).await.is_none());
+    assert_eq!(recovery_of(group.id).await, Recovery::Dispatch);
+    round(
+        group.id,
+        "3",
+        &sha(3),
+        &changes_on(&sha(3), "Last finding."),
+    )
+    .await;
+
+    assert_review_limit(flagged(group.id).await, "Last finding.");
+    // The held turn carries the last findings, and a restart's recovery does not send it.
+    assert!(implementer_prompt(group.id).await.contains("Last finding."));
+    assert_eq!(recovery_of(group.id).await, Recovery::None);
+    assert_eq!(tasks::find(group.id).await.unwrap().status, "running");
+    assert!(held_approval(group.id).await.unwrap().is_none());
+}
+
+/// `task:start` after the limit sends the held turn for exactly one more round. A rejection in it stops the task
+/// again; an approval completes the piece of work and the next subtask starts at zero; an approval of the last piece
+/// proceeds to publication.
+#[laravel::test(app = app)]
+async fn task_start_after_the_limit_sends_one_more_round(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    let first = insert_task(Some((group.id, 1))).await;
+    let second = insert_task(Some((group.id, 2))).await;
+    let initial = queue(
+        &group,
+        &first,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Implement first.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    for n in 1..=3 {
+        let commit = sha(n);
+        round(
+            group.id,
+            &format!("1-{n}"),
+            &commit,
+            &changes_on(&commit, "Again."),
+        )
+        .await;
+    }
+    assert_review_limit(flagged(group.id).await, "Again.");
+
+    // One more round, and its rejection stops the task again without a further turn.
+    assert!(start(group.id).await);
+    assert_eq!(recovery_of(group.id).await, Recovery::Dispatch);
+    let turn = accept(group.id, "deliver-1-4", Role::Implementer, "Again.").await;
+    tasks_store::clear(group.id, Utc::now()).await.unwrap();
+    observe_receipt(group.id, &turn, "deliver-1-4", &delivery_of(&sha(4))).await;
+    assert!(run_check(group.id).await.is_none());
+    review(group.id, "review-1-4", &changes_on(&sha(4), "Still.")).await;
+    assert_review_limit(flagged(group.id).await, "Still.");
+    assert_eq!(recovery_of(group.id).await, Recovery::None);
+
+    // Another start, another single round: it ends in an approval, and the next subtask starts at zero.
+    assert!(start(group.id).await);
+    assert_eq!(recovery_of(group.id).await, Recovery::Dispatch);
+    let turn = accept(group.id, "deliver-1-5", Role::Implementer, "Still.").await;
+    tasks_store::clear(group.id, Utc::now()).await.unwrap();
+    observe_receipt(group.id, &turn, "deliver-1-5", &delivery_of(&sha(5))).await;
+    assert!(run_check(group.id).await.is_none());
+    review(group.id, "review-1-5", &approval_of(&sha(5))).await;
+    assert_eq!(tasks::find(first.id).await.unwrap().status, "completed");
+    assert_eq!(tasks::find(second.id).await.unwrap().status, "running");
+    assert!(flagged(group.id).await.is_none());
+
+    for n in 6..=7 {
+        let commit = sha(n);
+        round(
+            group.id,
+            &format!("2-{n}"),
+            &commit,
+            &changes_on(&commit, "Two."),
+        )
+        .await;
+        assert!(
+            flagged(group.id).await.is_none(),
+            "round {n} of the second subtask"
+        );
+    }
+    round(group.id, "2-8", &sha(8), &changes_on(&sha(8), "Three.")).await;
+    assert_review_limit(flagged(group.id).await, "Three.");
+
+    // An approval in the extra round of the last piece of work proceeds to publication.
+    assert!(start(group.id).await);
+    let turn = accept(group.id, "deliver-2-9", Role::Implementer, "Three.").await;
+    tasks_store::clear(group.id, Utc::now()).await.unwrap();
+    observe_receipt(group.id, &turn, "deliver-2-9", &delivery_of(&sha(9))).await;
+    assert!(run_check(group.id).await.is_none());
+    review(group.id, "review-2-9", &approval_of(&sha(9))).await;
+    assert_eq!(
+        tasks::find(group.id).await.unwrap().status,
+        "waiting_for_review"
+    );
+    assert!(matches!(
+        store::workflow(group.id).await.unwrap().unwrap().step,
+        Step::Approved(commit) if commit == sha(9)
+    ));
+}
+
+/// A fix-up round after publication is its own piece of work: it starts at zero, whatever the rounds before it.
+#[laravel::test(app = app)]
+async fn a_fixup_round_counts_its_review_rounds_on_its_own(_app: Application) {
+    let group = group_task().await;
+    round(group.id, "1", &sha(1), &changes_on(&sha(1), "One.")).await;
+    round(group.id, "2", &sha(2), &changes_on(&sha(2), "Two.")).await;
+    round(group.id, "3", &sha(3), &approval_of(&sha(3))).await;
+    assert_eq!(
+        tasks::find(group.id).await.unwrap().status,
+        "waiting_for_review"
+    );
+
+    // GitHub feedback opens a fix-up subtask on the approved commit, as `record_feedback` does.
+    let feedback = GitHubFeedback {
+        repository: "owner/name".into(),
+        source: FeedbackSource::Review(1),
+        reviewer: 7,
+        url: "https://github.com/owner/name/pull/1#review-1".into(),
+        body: "Rename the helper.".into(),
+        location: None,
+        commit: Some(sha(3)),
+    };
+    tasks::transaction(async {
+        let current = store::workflow(group.id).await?.unwrap();
+        let work = feedback::append(&group, &feedback).await?;
+        let Step::Approved(commit) = current.step else {
+            panic!("expected the approved commit")
+        };
+        let next = queue_fixup(&group, &work, current.orchestration, commit).await?;
+        store::save(group.id, &next).await
+    })
+    .await
+    .unwrap();
+    for n in 4..=5 {
+        let commit = sha(n);
+        round(
+            group.id,
+            &n.to_string(),
+            &commit,
+            &changes_on(&commit, "Fix-up."),
+        )
+        .await;
+        assert!(flagged(group.id).await.is_none(), "fix-up round {n}");
+    }
+    round(
+        group.id,
+        "6",
+        &sha(6),
+        &changes_on(&sha(6), "Fix-up three."),
+    )
+    .await;
+    assert_review_limit(flagged(group.id).await, "Fix-up three.");
+    assert_eq!(recovery_of(group.id).await, Recovery::None);
+}
+
+/// The count and the rejected commit live in the saved workflow: a nudged delivery of the rejected commit is still
+/// refused, the count survives a reload, and saved state written before the guard still loads.
+#[laravel::test(app = app)]
+async fn the_round_count_survives_a_nudge_and_a_reload(_app: Application) {
+    let group = group_task().await;
+    let a = sha(0xa);
+    round(group.id, "1", &a, &changes_on(&a, "One.")).await;
+
+    // The implementer's turn ends without a receipt and is nudged; the nudged delivery names the rejected commit.
+    let turn = accept(group.id, "deliver-2", Role::Implementer, "One.").await;
+    let ended = observation(&turn.1, "finished-deliver-2", finished("deliver-2"));
+    assert!(super::tests::apply(group.id, &ended).await);
+    let missing = observation(
+        &turn.1,
+        "settled-deliver-2",
+        settled("deliver-2", &[("deliver-2", ReceiptFile::Missing)]),
+    );
+    assert!(super::tests::apply(group.id, &missing).await);
+    let nudged = accept(
+        group.id,
+        "nudge-2",
+        Role::Implementer,
+        "without a valid delivery",
+    )
+    .await;
+    observe_receipt(group.id, &nudged, "nudge-2", &delivery_of(&a)).await;
+    let failure = run_check(group.id)
+        .await
+        .expect("the nudged delivery is refused");
+    assert!(failure.message.contains("Nothing changed since the review"));
+
+    deliver(group.id, "deliver-3", &sha(0xb)).await;
+    assert!(run_check(group.id).await.is_none());
+    review(group.id, "review-3", &changes_on(&sha(0xb), "Two.")).await;
+
+    // A reload reads the count back from the saved state.
+    let saved = tasks_store::sql("SELECT state FROM task_workflows WHERE task_id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    let state: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(state["review"]["count"], 2, "{state}");
+    assert_eq!(state["review"]["rejected"], sha(0xb).as_str(), "{state}");
+    let reloaded: Workflow = serde_json::from_str(&saved).unwrap();
+    store::save(group.id, &reloaded).await.unwrap();
+
+    round(group.id, "4", &sha(0xc), &changes_on(&sha(0xc), "Three.")).await;
+    assert_review_limit(flagged(group.id).await, "Three.");
+
+    // Saved state written before the guard has no count: it loads, and its piece of work starts at zero.
+    let mut old = state.clone();
+    old.as_object_mut().unwrap().remove("review");
+    let old: Workflow = serde_json::from_value(old).unwrap();
+    assert_eq!(serde_json::to_value(&old).unwrap().get("review"), None);
+}
+
+/// An interactive task's user-directed edit turns are not review rounds; the review after `task:finish` is.
+#[laravel::test(app = app)]
+async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_app: Application) {
+    project().await;
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent: None,
+            title: "Interactive Mac edit",
+            brief: "Edit the macOS app",
+            status: "running",
+            deliverables: None,
+            issue: None,
+            pr_mode: None,
+            runner: None,
+            mode: Some(crate::model::TaskMode::Interactive),
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(prepare_start(id).await.unwrap());
+
+    // Four edit turns, each delivering a commit, as task:turn sends them.
+    for n in 1..=4u8 {
+        if n > 1 {
+            let mut workflow = store::workflow(id).await.unwrap().unwrap();
+            let Step::InteractiveIdle { agent_id, .. } = workflow.step else {
+                panic!("expected the interactive task idle")
+            };
+            workflow.step = Step::Agent(ActiveAgent {
+                id: agent_id,
+                candidate: None,
+                nudged: false,
+                settled: Vec::new(),
+                runs: Vec::new(),
+                turn: Turn::Pending {
+                    request_id: Uuid::new_v4(),
+                    prompt: Some("Make the button blue.".into()),
+                    event_id: None,
+                    buffered: Vec::new(),
+                },
+            });
+            store::save(id, &workflow).await.unwrap();
+        }
+        deliver(id, &format!("edit-{n}"), &sha(n)).await;
+        assert!(flagged(id).await.is_none());
+    }
+
+    // task:finish hands the last candidate to the check, as `interactive_finish` does.
+    let mut workflow = store::workflow(id).await.unwrap().unwrap();
+    let Step::InteractiveIdle {
+        candidate: Some(candidate),
+        ..
+    } = workflow.step
+    else {
+        panic!("expected a ready candidate")
+    };
+    workflow.interactive.as_mut().unwrap().finished_commit = Some(candidate.commit.clone());
+    workflow.step = Step::Checking {
+        handoff: candidate.handoff,
+        commit: candidate.commit,
+        operation: None,
+    };
+    store::save(id, &workflow).await.unwrap();
+    assert!(run_check(id).await.is_none());
+    review(id, "review-1", &changes_on(&sha(4), "One.")).await;
+    assert!(flagged(id).await.is_none());
+    round(id, "2", &sha(5), &changes_on(&sha(5), "Two.")).await;
+    assert!(flagged(id).await.is_none());
+    round(id, "3", &sha(6), &changes_on(&sha(6), "Three.")).await;
+    assert_review_limit(flagged(id).await, "Three.");
+}

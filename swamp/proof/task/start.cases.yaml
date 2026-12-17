@@ -1,5 +1,13 @@
 # Tasks extension `task:start` (`tasks.provision`): a start requested while the Project's default refreshes its seed
 # waits on the task record without holding a lock, and resumes with the same reserved copy once the deploy succeeds.
+#
+# The review round guard (`review_limit`) is proven here only as its published contract: the served API document names
+# the reason, and a task the guard never stopped shows no attention and still refuses `task:request-changes`. Not
+# proven here, and an explicit gap until an isolated agent provider can drive an implementer and a reviewer: the loop
+# itself. The unchanged candidate refusal, the third `changes_requested` stopping the task, `task:start` sending one
+# more round or a new implementer turn after the refusal's `check_failed`, the per-subtask and per-fixup counts, an
+# interactive task counting only after `task:finish`, and the count kept across a nudge, a reload and a restart are
+# proven by the Tasks workflow tests in crates/ext-tasks/src/workflow/review_guard_tests.rs.
 command: task:start
 chart: task/start
 target: gateway
@@ -601,3 +609,45 @@ cases:
               path: nodes/app-dev/settings
               body: {task_instances: null, task_slots: null}
               expect: {status: 200}
+
+  - id: start-review-round-guard-contract
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "GET /api/v1/openapi.json lists review_limit among the TaskAttention reasons"
+      - "a task the review round guard never stopped shows needs_attention false and no attention"
+      - "POST /api/v1/tasks/{task}/request-changes still refuses a task that holds no approval with 409 tasks.not_correctable"
+    summary: >-
+      Read the served API document for the review_limit attention reason, and check that a task outside the review
+      loop carries no attention and is refused a correction, with no Operation started.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-review-guard}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof review round guard}
+    act:
+      - api:
+          method: GET
+          path: openapi.json
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: components.schemas.TaskAttention.properties.reason.enum, contains: review_limit}
+              - {path: components.schemas.TaskAttention.properties.reason.enum, contains: check_failed}
+      - api:
+          method: POST
+          path: "tasks/${task.id}/request-changes"
+          body: {review_approval_id: proof, feedback: Fix it, request_id: 3c5e7a91-0b2d-4f68-9a1e-7d4c2b6f8e10}
+          expect: {status: 409, code: tasks.not_correctable, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: "tasks/${task.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.needs_attention, equals: false}
+              - {path: data.attention, is_null: true}

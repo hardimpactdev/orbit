@@ -786,3 +786,136 @@ class RunnerExecutionTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BusySwapRetryFixtureTest(unittest.TestCase):
+    """Fixtures of the busy agent swap proofs (gateway/release-automation, node/converge)."""
+
+    CASES = (
+        'command: gateway:status\n'
+        'chart: gateway/status\n'
+        'target: gateway\n'
+        'sources: [gateway]\n'
+        'cases:\n'
+        '  - id: transfer\n'
+        '    batch: fresh-fleet\n'
+        '{pending}'
+        '    covers: [busy-swap]\n'
+        '    summary: Holds a replica relay.\n'
+        '    setup:\n'
+        '      - replica_relay_hold: {{as: relay, on: app-dev, destination: app-dev-2}}\n'
+        '    act:\n'
+        '      - replica_relay_finish: {{relay: relay}}\n'
+        '    expect: []\n'
+    )
+
+    def load(self, pending):
+        with tempfile.TemporaryDirectory() as tmp:
+            cases_file = Path(tmp) / 'busy.cases.yaml'
+            cases_file.write_text(self.CASES.format(pending=pending))
+            return spec_module.load(cases_file, PROOF_ROOT / 'batches.yaml')
+
+    def test_an_unbuilt_fixture_runs_only_in_a_pending_case_that_names_it(self):
+        with self.assertRaisesRegex(spec_module.SpecError, r"not built yet; mark the case pending"):
+            self.load('')
+        with self.assertRaisesRegex(spec_module.SpecError, r"must name the missing fixtures \['replica_relay_finish'\]"):
+            self.load('    pending: replica_relay_hold needs a second app-dev node\n')
+        loaded = self.load('    pending: replica_relay_hold and replica_relay_finish need app-dev-2\n')
+        self.assertEqual(loaded.cases, [])
+        self.assertEqual(list(loaded.pending), ['transfer'])
+
+    def test_every_busy_swap_case_that_cannot_run_reports_its_missing_fixture(self):
+        table = steps.registry.table()
+        unbuilt = {name for name, item in table.items() if item.function is None}
+        self.assertTrue({'replica_relay_hold', 'release_source_fixture'} <= unbuilt)
+        names = set()
+        for family, file in (('gateway', 'release-automation-busy-swap'), ('node', 'converge-busy-swap'),
+                             ('gateway', 'release-automation'), ('node', 'converge')):
+            loaded = spec_module.load(PROOF_ROOT / family / f'{file}.cases.yaml', PROOF_ROOT / 'batches.yaml')
+            for case in loaded.cases:
+                self.assertFalse({s.name for s in spec_module.case_steps(case)} & unbuilt, case.id)
+            for case in loaded.pending.values():
+                used = {s.name for s in spec_module.case_steps(case)} & unbuilt
+                names |= used
+                self.assertTrue(all(name in case.pending for name in used), case.id)
+        self.assertEqual(names, unbuilt)
+
+    def rollout_db(self, tmp, latest):
+        import sqlite3
+
+        path = str(Path(tmp) / 'gateway.db')
+        with sqlite3.connect(path) as connection:
+            connection.execute('CREATE TABLE gateway_fleet_rollout (id INTEGER PRIMARY KEY, latest TEXT, '
+                               'last_rolled_out_gateway_sha TEXT, last_rolled_out_agent_sha TEXT)')
+            connection.execute("INSERT INTO gateway_fleet_rollout VALUES (1, ?, 'g0', 'a0')", (json.dumps(latest),))
+        return path
+
+    def read_rollout(self, path):
+        import sqlite3
+
+        with sqlite3.connect(path) as connection:
+            latest, gateway_sha, agent_sha = connection.execute(
+                'SELECT latest, last_rolled_out_gateway_sha, last_rolled_out_agent_sha FROM gateway_fleet_rollout').fetchone()
+        return json.loads(latest), gateway_sha, agent_sha
+
+    def test_retry_due_moves_only_the_wait_of_a_deferred_retry(self):
+        from datetime import datetime, timezone
+
+        import step_ops.slice5 as slice5
+
+        deferred = {
+            'status': 'deferred', 'gateway_sha': 'g1', 'agent_sha': 'a1', 'nodes': ['app-dev'],
+            'operation_id': 'op-1', 'error_code': 'tool.agent_update_busy', 'retries': {'app-dev': 2},
+            'attempts': [{'operation_id': 'op-0'}, {'operation_id': 'op-1'}],
+            'next_retry_at': '2999-01-01T00:00:00Z',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.rollout_db(tmp, deferred)
+            before = datetime.now(timezone.utc)
+            done = subprocess.run([sys.executable, '-I', '-c', slice5.RETRY_DUE, path], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            latest, gateway_sha, agent_sha = self.read_rollout(path)
+            due = datetime.fromisoformat(latest.pop('next_retry_at'))
+            self.assertLessEqual(abs((due - before).total_seconds()), 5)
+            self.assertEqual(latest, {k: v for k, v in deferred.items() if k != 'next_retry_at'})
+            self.assertEqual((gateway_sha, agent_sha), ('g0', 'a0'))
+
+    def test_retry_due_refuses_anything_but_a_stored_deferred_retry(self):
+        import step_ops.slice5 as slice5
+
+        for latest in ({'status': 'failed', 'error_code': 'tool.agent_update_busy', 'next_retry_at': None},
+                       {'status': 'busy'},
+                       {'status': 'deferred'}):
+            with self.subTest(latest=latest), tempfile.TemporaryDirectory() as tmp:
+                path = self.rollout_db(tmp, latest)
+                done = subprocess.run([sys.executable, '-I', '-c', slice5.RETRY_DUE, path], capture_output=True, text=True)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn('no deferred busy-swap retry is stored', done.stderr)
+                self.assertEqual(self.read_rollout(path)[0], latest)
+
+    def test_gateway_restart_makes_the_retry_due_while_the_gateway_is_stopped(self):
+        import step_ops.slice5 as slice5
+
+        with tempfile.TemporaryDirectory() as evidence:
+            fleet = FakeFleet()
+            with self.assertRaises(steps.Infra):
+                slice5.gateway_restart(runner.Run(fleet, None, evidence, target='gateway'), {})
+            fleet.slice5_clone = True
+            run = runner.Run(fleet, None, evidence, target='gateway')
+            self.assertEqual(slice5.gateway_restart(run, {'retry_due': True}), [])
+            node, command, _ = fleet.sh_calls[0]
+            self.assertEqual(node, 'gateway')
+            stop, due, start = command.split(' && ')
+            self.assertEqual((stop, start), ('systemctl stop orbit-gateway.service', 'systemctl start orbit-gateway.service'))
+            self.assertIn('gateway_fleet_rollout', due)
+            self.assertTrue(due.endswith('/var/lib/orbit/gateway.db'))
+
+            fleet.sh_calls.clear()
+            self.assertEqual(slice5.gateway_restart(run, {}), [])
+            self.assertNotIn('gateway_fleet_rollout', fleet.sh_calls[0][1])
+
+            fleet.sh_calls.clear()
+            fleet.sh_responses = [subprocess.CompletedProcess([], 1, '', 'no deferred busy-swap retry is stored')]
+            failed = slice5.gateway_restart(run, {'retry_due': True})
+            self.assertIn('no deferred busy-swap retry is stored', failed[0])
+            self.assertEqual(fleet.sh_calls[-1][1], 'systemctl start orbit-gateway.service')

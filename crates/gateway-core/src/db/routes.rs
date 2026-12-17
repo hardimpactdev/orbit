@@ -551,6 +551,61 @@ pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
     }))
 }
 
+/// What the Route that binds a host name serves, read in one statement so every fact comes from one view of the records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainBinding {
+    /// The Route's status.
+    pub route_status: String,
+    /// The Instance the Route names, when it is an app Route.
+    pub instance_id: Option<i64>,
+    /// No upstream, proxy policy, Mailpit or webhook ownership: the Route forwards to its Instance and nothing else.
+    pub app_route: bool,
+    /// The Route sits on the node the Instance lives on.
+    pub same_node: bool,
+    /// The Instance's status, when the Instance exists.
+    pub instance_status: Option<String>,
+    /// The Instance's Project serves web pages.
+    pub serves_web: bool,
+    /// The Instance's node, and its worker node when it has one, are fleet nodes.
+    pub placed: bool,
+}
+
+/// The Routes whose domain is exactly `domain`, with their Instance's state; at most two, so a caller can refuse more
+/// than one.
+pub async fn bindings(domain: &str) -> Result<Vec<DomainBinding>> {
+    let rows = sql(
+        "SELECT r.status, r.instance_id,
+                r.upstream IS NULL AND r.restricted_proxy IS NULL AND r.mailpit = 0 AND r.github_webhook = 0,
+                i.id IS NOT NULL AND r.node = i.node,
+                i.status, p.type,
+                i.id IS NOT NULL AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = i.node)
+                    AND (i.worker_node IS NULL OR EXISTS (SELECT 1 FROM nodes w WHERE w.name = i.worker_node))
+         FROM routes r
+         LEFT JOIN instances i ON i.id = r.instance_id
+         LEFT JOIN projects p ON p.id = i.project_id
+         WHERE r.domain = ?1
+         LIMIT 2",
+    )?
+    .bind(domain)
+    .select()
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(DomainBinding {
+                route_status: r.try_get(0)?,
+                instance_id: r.try_get(1)?,
+                app_route: r.try_get::<i64>(2)? != 0,
+                same_node: r.try_get::<i64>(3)? != 0,
+                instance_status: r.try_get(4)?,
+                serves_web: r
+                    .try_get::<Option<String>>(5)?
+                    .is_some_and(|kind| crate::operations::instances::serves_web_kind(&kind)),
+                placed: r.try_get::<i64>(6)? != 0,
+            })
+        })
+        .collect()
+}
+
 /// Every Route that serves the Instance.
 pub async fn for_instance(instance_id: i64) -> Result<Vec<Route>> {
     sql(select_routes!("WHERE instance_id = ?1 ORDER BY id"))?

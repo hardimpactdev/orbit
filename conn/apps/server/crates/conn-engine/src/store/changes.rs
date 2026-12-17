@@ -53,6 +53,13 @@ pub(super) const SHELL_CHANGES_KEEP: i64 = 1024;
 pub(super) const STREAMING_EVENTS_KEEP: u64 = 1024;
 /// Bound per-maintenance deletion so a large backlog of old streaming rows drains smoothly.
 pub(super) const STREAMING_PRUNE_BATCH: i64 = 1024;
+/// Superseded non-streaming row-events older than this many sequences behind high water are
+/// pruned in bounded PK-ordered windows so `events` cannot grow without bound. Any client
+/// resuming from a cursor at or below `events_pruned_through` cleanly falls back to a snapshot.
+pub(super) const SUPERSEDED_EVENTS_KEEP: u64 = 50_000;
+/// Maximum PK-ordered event rows inspected per maintenance pass when draining superseded
+/// historical events.
+pub(super) const SUPERSEDED_PRUNE_BATCH: i64 = 1024;
 
 /// Retention runs when the sequence crosses a multiple of this, not on every commit.
 pub(super) const PRUNE_EVERY: u64 = 256;
@@ -165,6 +172,19 @@ impl Store {
 }
 
 impl StoreRead<'_> {
+    /// Highest sequence through which superseded non-streaming events have been pruned.
+    pub(crate) fn events_pruned_through(&self) -> StoreResult<u64> {
+        let through: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT COALESCE((SELECT value FROM meta WHERE key = 'events_pruned_through'), 0)",
+            )
+            .map_err(err)?
+            .query_row([], |row| row.get(0))
+            .map_err(err)?;
+        Ok(through.max(0) as u64)
+    }
+
     /// Stored events recorded for one command, in order.
     #[cfg(test)]
     pub(crate) fn command_events(&self, command_id: &str) -> StoreResult<Vec<Value>> {
@@ -394,5 +414,92 @@ pub(super) fn prune(conn: &Connection, high: u64) -> StoreResult<()> {
             .execute(params![cutoff as i64, STREAMING_PRUNE_BATCH])
             .map_err(err)?;
     }
+    if let Some(cutoff) = high.checked_sub(SUPERSEDED_EVENTS_KEEP)
+        && cutoff > 0
+    {
+        prune_superseded_events(conn, cutoff, SUPERSEDED_PRUNE_BATCH)?;
+    }
     Ok(())
+}
+
+/// Inspects at most `batch` primary-key-ordered events past `events_prune_cursor` up to `cutoff`,
+/// deleting superseded non-streaming row-events no longer referenced by `entities.seq`. Never
+/// deletes `run.created` (used by `created_runs_by_command`), checkpoint history events
+/// (`checkpoint-scope.created`, `checkpoint.captured`, used by `Tx::checkpoint_capture_folder` and
+/// `Tx::has_scope_event`), or rowless events (`thread.deleted`, `thread.created`, etc.). Advances
+/// `events_pruned_through` whenever rows are removed so `afterSequence` replays safely fall back
+/// to a snapshot.
+pub(super) fn prune_superseded_events(
+    conn: &Connection,
+    cutoff: u64,
+    batch: i64,
+) -> StoreResult<usize> {
+    let cursor: i64 = conn
+        .prepare_cached(
+            "SELECT COALESCE((SELECT value FROM meta WHERE key = 'events_prune_cursor'), 0)",
+        )
+        .map_err(err)?
+        .query_row([], |row| row.get(0))
+        .map_err(err)?;
+    let cutoff = cutoff as i64;
+    if cursor >= cutoff {
+        return Ok(0);
+    }
+    let window_end: Option<i64> = conn
+        .prepare_cached(
+            "SELECT MAX(seq) FROM (
+               SELECT seq FROM events
+               WHERE seq > ?1 AND seq <= ?2
+               ORDER BY seq
+               LIMIT ?3
+             )",
+        )
+        .map_err(err)?
+        .query_row(params![cursor, cutoff, batch], |row| row.get(0))
+        .map_err(err)?;
+    let Some(window_end) = window_end else {
+        conn.prepare_cached(
+            "INSERT INTO meta (key, value) VALUES ('events_prune_cursor', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+        )
+        .map_err(err)?
+        .execute([cutoff])
+        .map_err(err)?;
+        return Ok(0);
+    };
+    let deleted = conn
+        .prepare_cached(concat!(
+            "DELETE FROM events
+             WHERE seq > ?1 AND seq <= ?2
+               AND streaming = 0
+               AND type IN (",
+            row_event_types!(),
+            ")
+               AND type NOT IN ('run.created', 'checkpoint-scope.created', 'checkpoint.captured')
+               AND NOT EXISTS (
+                 SELECT 1 FROM entities INDEXED BY entities_by_seq
+                 WHERE entities.thread_id = events.thread_id
+                   AND entities.seq = events.seq
+               )"
+        ))
+        .map_err(err)?
+        .execute(params![cursor, window_end])
+        .map_err(err)?;
+    conn.prepare_cached(
+        "INSERT INTO meta (key, value) VALUES ('events_prune_cursor', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+    )
+    .map_err(err)?
+    .execute([window_end])
+    .map_err(err)?;
+    if deleted > 0 {
+        conn.prepare_cached(
+            "INSERT INTO meta (key, value) VALUES ('events_pruned_through', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+        )
+        .map_err(err)?
+        .execute([window_end])
+        .map_err(err)?;
+    }
+    Ok(deleted)
 }

@@ -156,13 +156,13 @@ fn view(app: Option<&App>, now: DateTime<Utc>) -> Value {
             "status": "pending",
             "name": null, "slug": null, "app_id": null, "owner": null, "url": null, "settings_url": null,
             "webhook_configured": false,
-            "events": null, "webhook_events_ok": false, "missing_events": gdb::DEPLOYMENT_EVENTS,
+            "events": null, "webhook_events_ok": false, "missing_events": gdb::APP_EVENTS,
             "webhook_domain": null, "webhook_url": null, "webhook_route_id": null,
             "installations": [], "installations_status": "unknown", "observed_at": null,
         });
     };
     let id = &app.identity;
-    let missing = gdb::missing_events(app.webhook_events.as_deref(), gdb::DEPLOYMENT_EVENTS);
+    let missing = gdb::missing_events(app.webhook_events.as_deref(), gdb::APP_EVENTS);
     json!({
         "status": "registered",
         "name": id.name,

@@ -222,6 +222,7 @@
               "api/instance/list",
               "api/instance/create",
               "api/instance/show",
+              "api/instance/resolve",
               "api/instance/update",
               "api/instance/destroy",
               "api/instance/deploy",

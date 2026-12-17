@@ -65,7 +65,8 @@ needs the Developer ID identity.
   treated as GitHub-hosted): `.github/workflows/ci.yml` `macos-agent` and `release-agent-darwin`,
   `.github/workflows/macos-ipc.yml` `swift`, `.github/workflows/conn-gpui-checks.yml` `macos`,
   `.github/workflows/conn-ios-checks.yml` `apple`, and `.github/workflows/apple-signing-inputs.yml`
-  `build-station` and `build-commander` (all gated by `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
+  `build-station` and `build-commander` (all gated by `ORBIT_NICK_CI_ENABLED`, with GPUI
+  temporarily on `orbit-mini-vm` and the other six on `orbit-nick`),
   plus **two** release macOS jobs under `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON`
   (`.github/workflows/conn-server-release.yml` `macos` and `verify-signed`, gated by
   `ORBIT_NICK_CI_ENABLED` -> `orbit-nick` only for `workflow_dispatch` or `conn-server-v*` tag
@@ -76,9 +77,10 @@ needs the Developer ID identity.
   unsigned CI/build job routes to its fixed repo-level self-hosted label only under its exact reviewed
   routing expression on `hardimpactdev/orbit` for trusted human same-repo pull requests (`OWNER`,
   `MEMBER`, `COLLABORATOR`, or the verified human account ID `18613261` matching PR author, actor
-  and triggering actor), same-repo pull requests authored and triggered by the official
+  and triggering actor), same-repo pull requests from the official
   `orbit-nckrtl[bot]` GitHub App (immutable bot user ID `331678173`, `type: Bot`, matching PR
-  author, actor, `actor_id`, `triggering_actor` and `sender`), human pushes to `refs/heads/main`,
+  author, `actor`, `actor_id` and `sender`, with `triggering_actor` matching `orbit-nckrtl[bot]`
+  or owner `nckrtl` on reruns), human pushes to `refs/heads/main`,
   or verified `github-merge-queue[bot]` pushes to `refs/heads/main` (immutable bot user ID
   `118344674`, `type: Bot`, matching `actor`, `actor_id` and `sender`, with `triggering_actor`
   matching `github-merge-queue[bot]` or owner `nckrtl` on reruns), and

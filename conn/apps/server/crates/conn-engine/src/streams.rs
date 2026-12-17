@@ -485,6 +485,9 @@ pub(crate) async fn subscribe_command_events(
 /// `thread.created` of a thread that exists now (deleted and created again under its ID); or
 /// more than 1 MiB of items once streamed updates are coalesced.
 fn replay(store: &StoreRead<'_>, id: &str, after: u64) -> Result<Option<Vec<Value>>, String> {
+    if after < store.events_pruned_through()? {
+        return Ok(None);
+    }
     let stats = store.thread_replay_stats(id, after, MAX_REPLAY_EVENTS + 1)?;
     if stats.events > MAX_REPLAY_EVENTS as u64 || stats.payload_bytes > MAX_REPLAY_BYTES {
         return Ok(None);
