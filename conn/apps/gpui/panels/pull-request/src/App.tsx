@@ -83,7 +83,7 @@ function contextsEqual(a: ConnPanelContext | null, b: ConnPanelContext): boolean
 export function App() {
   const [bridge, setBridge] = useState<ConnPanelBridgeConfig | null>(null);
   const [context, setContext] = useState<ConnPanelContext | null>(null);
-  const [viewMode, setViewMode] = useState<PanelViewMode>("detail");
+  const [viewMode, setViewMode] = useState<PanelViewMode>("inbox");
   const [activeTab, setActiveTab] = useState<DetailTab>("description");
   const [explicitTarget, setExplicitTarget] = useState<ResolvedPullRequestTarget | null>(null);
   const [resolvedTarget, setResolvedTarget] = useState<ResolvedPullRequestTarget | null>(null);
