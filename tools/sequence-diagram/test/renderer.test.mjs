@@ -22,21 +22,46 @@ test('committed assets match the sources and checks never repair bad copies', (t
   const dir = mkdtempSync(join(tmpdir(), 'sequence-diagram-'));
   t.after(() => rmSync(dir, { recursive: true }));
   mkdirSync(join(dir, 'docs'));
+  mkdirSync(join(dir, 'conn/docs'), { recursive: true });
   mkdirSync(join(dir, 'tools/sequence-diagram/dist'), { recursive: true });
   const css = join(dir, 'docs/flow.css');
+  const connJs = join(dir, 'conn/docs/sequence-diagram.js');
   const distJs = join(dir, 'tools/sequence-diagram/dist/diagram.js');
   writeFileSync(css, 'stale');
+  writeFileSync(connJs, 'stale');
   writeFileSync(distJs, 'stale');
   assert.deepEqual(checkTargets(dir), [
     'docs/sequence-diagram.js is missing',
     'docs/flow.css is stale',
+    'conn/docs/sequence-diagram.js is stale',
+    'conn/docs/flow.css is missing',
     'tools/sequence-diagram/dist/diagram.js is stale',
     'tools/sequence-diagram/dist/diagram.css is missing',
   ]);
   assert.deepEqual(readdirSync(join(dir, 'docs')), ['flow.css']);
+  assert.deepEqual(readdirSync(join(dir, 'conn/docs')), ['sequence-diagram.js']);
+  assert.equal(readFileSync(connJs, 'utf8'), 'stale');
   assert.deepEqual(readdirSync(join(dir, 'tools/sequence-diagram/dist')), ['diagram.js']);
   assert.equal(readFileSync(css, 'utf8'), 'stale');
   assert.equal(readFileSync(distJs, 'utf8'), 'stale');
+});
+
+test('both docs sites ship the same generated bundle and stylesheet', (t) => {
+  const generated = ['docs/sequence-diagram.js', 'docs/flow.css', 'conn/docs/sequence-diagram.js', 'conn/docs/flow.css',
+    'tools/sequence-diagram/dist/diagram.js', 'tools/sequence-diagram/dist/diagram.css'];
+  assert.equal(read('conn/docs/sequence-diagram.js'), read('docs/sequence-diagram.js'));
+  assert.equal(read('conn/docs/flow.css'), read('docs/flow.css'));
+  // One changed byte in any single copy is reported for that copy alone and left as it is.
+  for (const changed of generated) {
+    const dir = mkdtempSync(join(tmpdir(), 'sequence-diagram-'));
+    t.after(() => rmSync(dir, { recursive: true }));
+    for (const file of generated) {
+      mkdirSync(join(dir, file, '..'), { recursive: true });
+      writeFileSync(join(dir, file), read(file) + (file === changed ? ' ' : ''));
+    }
+    assert.deepEqual(checkTargets(dir), [`${changed} is stale`]);
+    assert.equal(readFileSync(join(dir, changed), 'utf8'), read(changed) + ' ');
+  }
 });
 
 for (const site of ['docs', 'conn/docs']) {
