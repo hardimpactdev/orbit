@@ -516,12 +516,13 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
         "all 320 items must be loaded at the top"
     );
 
-    // Scrolling back down must keep every loaded message in memory with zero Newer refetches.
-    for step in 0..80 {
+    // Scrolling back down must keep every loaded message in memory with zero Newer refetches
+    // and clear `reading_position()` (hiding the "Latest" pill) once back at the bottom.
+    for step in 0..200 {
         cx.update_window(window, |_, window, cx| {
             window.scroll(
                 "chat-timeline-scroll",
-                ScrollDelta::Pixels(point(px(0.0), px(-160.0))),
+                ScrollDelta::Pixels(point(px(0.0), px(-320.0))),
                 cx,
             );
             window.render_frame(cx);
@@ -538,10 +539,17 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
             "down step {step}: scrolling down must never evict already-loaded messages"
         );
         assert!(!has_more && !has_newer);
+        if cx.read(|cx| chat.read(cx).reading_position().is_none()) {
+            break;
+        }
     }
     assert_eq!(
         newer_requests.get(),
         0,
         "scrolling back down through loaded messages must issue zero Newer refetches"
+    );
+    assert!(
+        cx.read(|cx| chat.read(cx).reading_position().is_none()),
+        "scrolling back to the bottom must re-engage tail-follow and hide the Latest pill"
     );
 }

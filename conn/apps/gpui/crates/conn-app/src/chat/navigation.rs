@@ -384,25 +384,41 @@ impl ChatView {
         height_above <= runway_px
     }
 
+    /// True when the last item of the loaded timeline is fully at or above the viewport bottom.
+    ///
+    /// `ListState::is_scrolled_to_end` returns `None` whenever *any* off-screen item above has an
+    /// unknown height (common on long threads or after prepending older pages) or when the list
+    /// fits inside the viewport, so checking the last item's laid-out bottom against the viewport
+    /// bottom handles both cases accurately.
+    pub(super) fn viewport_at_end(&self) -> bool {
+        let len = self.cache.items().len();
+        if len == 0 {
+            return true;
+        }
+        if self.list_state.is_scrolled_to_end() == Some(true) {
+            return true;
+        }
+        let viewport = self.list_state.viewport_bounds();
+        if viewport.size.height <= px(0.0) {
+            return false;
+        }
+        self.list_state
+            .bounds_for_item(len - 1)
+            .is_some_and(|bounds| bounds.bottom() <= viewport.bottom() + px(4.0))
+    }
+
     /// Only actual user scrolling requests pages. Layout, opening and a page arriving don't.
     /// Older pages are requested early enough (by turns or estimated vertical runway above the
     /// reader, including inside an oversized partial turn) that delayed pages normally land
-    /// before the top is reached, without evicting the page the reader is currently viewing.
+    /// before the top is reached.
     pub(super) fn timeline_scrolled(&mut self, cx: &mut Context<'_, Self>) {
         if !self.has_thread || self.draft.is_some() {
             return;
         }
         self.anchored_prompt = None;
         *self.pending_anchor.get_mut() = None;
-        let top = self.list_state.logical_scroll_top();
-        // Re-engage tail-follow only on an explicit downward scroll back to the bottom of the
-        // live tail (never on an upward scroll or while sitting at item 0 of a short tail with
-        // older history still above).
-        if !self.last_scroll_up
-            && !self.has_newer_history
-            && self.list_state.is_scrolled_to_end() == Some(true)
-            && (!self.has_more_history || top.item_ix > 0 || top.offset_in_item > px(0.0))
-        {
+        // Re-engage tail-follow on an explicit downward scroll back to the bottom of the live tail.
+        if !self.last_scroll_up && !self.has_newer_history && self.viewport_at_end() {
             self.scroll_pinned_away = false;
             self.list_state.set_follow_mode(FollowMode::Tail);
         }
@@ -432,7 +448,7 @@ impl ChatView {
         }
         self.cache.items().is_empty()
             || self.list_state.is_following_tail()
-            || self.list_state.is_scrolled_to_end() == Some(true)
+            || self.viewport_at_end()
     }
 
     /// Index into the displayed outline for the turn at the top of the viewport.

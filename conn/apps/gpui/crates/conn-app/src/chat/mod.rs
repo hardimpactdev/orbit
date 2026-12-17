@@ -609,8 +609,7 @@ impl ChatView {
                     if view.last_scroll_up
                         && view.has_thread
                         && view.draft.is_none()
-                        && (view.has_more_history
-                            || view.list_state.is_scrolled_to_end() != Some(true))
+                        && (view.has_more_history || !view.viewport_at_end())
                     {
                         view.scroll_pinned_away = true;
                         view.list_state.set_follow_mode(FollowMode::Normal);
@@ -1374,6 +1373,7 @@ impl ChatView {
                                 }
                             }
                             view.timeline_scrolled(cx);
+                            cx.notify();
                         }
                         view.stop_selection_autoscroll();
                     });

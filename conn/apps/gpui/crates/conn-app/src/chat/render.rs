@@ -977,6 +977,14 @@ impl Render for ChatView {
                             this.timeline_scrolled(cx);
                         }
                         cx.notify();
+                    } else if dy < px(0.0) {
+                        this.last_scroll_up = false;
+                        if !this.has_newer_history && this.viewport_at_end() {
+                            this.scroll_pinned_away = false;
+                            this.list_state.set_follow_mode(gpui_kit::FollowMode::Tail);
+                            this.timeline_scrolled(cx);
+                            cx.notify();
+                        }
                     }
                 }))
                 .on_mouse_down(
