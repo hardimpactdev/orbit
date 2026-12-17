@@ -179,19 +179,21 @@ impl<'a> Management<'a> {
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        // A saved URL may end in either prefix. CLIProxyAPI retires `/v0/management` on 2027-01-01.
         let origin = self
             .config
             .url
             .trim_end_matches('/')
-            .trim_end_matches("/v0/management");
+            .trim_end_matches("/v0/management")
+            .trim_end_matches("/v8/management");
         self.http
-            .request(method, format!("{origin}/v0/management/{path}"))
+            .request(method, format!("{origin}/v8/management/{path}"))
             .bearer_auth(self.config.management_key.expose())
             .header("Accept", "application/json")
     }
 
     async fn auth_files(&self) -> Result<AuthFiles, FetchError> {
-        response(self.request(Method::GET, "auth-files")).await
+        response(self.request(Method::GET, "credentials")).await
     }
 
     pub(crate) async fn switch_account(
@@ -210,7 +212,7 @@ impl<'a> Management<'a> {
             })
             .ok_or(FetchError::AccountMissing)?;
         checked(
-            self.request(Method::PATCH, "auth-files/status")
+            self.request(Method::PATCH, "credentials/status")
                 .json(&AuthFileStatus {
                     name: &file.name,
                     disabled: switch.disabled(),
@@ -236,7 +238,7 @@ impl<'a> Management<'a> {
         for file in files.iter().filter(|file| !file.name.is_empty()) {
             let provider = file.provider();
             let request = self
-                .request(Method::GET, "auth-files/models")
+                .request(Method::GET, "credentials/models")
                 .query(&[("name", &file.name)]);
             let FileModels {
                 models: file_models,
@@ -378,7 +380,7 @@ impl<'a> Management<'a> {
 
     async fn proxy(&self, call: &ProxyCall<'_>) -> Result<Value, FetchError> {
         let reply: ProxyResponse =
-            response(self.request(Method::POST, "api-call").json(call)).await?;
+            response(self.request(Method::POST, "requests/api-call").json(call)).await?;
         let status = StatusCode::from_u16(reply.status_code).map_err(|_| FetchError::Response)?;
         if !status.is_success() {
             return Err(FetchError::Status(status));

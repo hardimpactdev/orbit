@@ -698,24 +698,28 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
     }
     let mock = std::sync::Arc::new(Mock::default());
     let router = Router::new()
-        .route("/v0/management/auth-files", get(|State(mock): State<std::sync::Arc<Mock>>, headers: HeaderMap| async move {
+        .route("/v8/management/credentials", get(|State(mock): State<std::sync::Arc<Mock>>, headers: HeaderMap| async move {
             authorized(&headers);
             Json(json!({"files": [{
                 "name": AUTH_FILE, "auth_index": "codex-1", "provider": "openai", "label": "Nick",
-                "disabled": mock.disabled.load(Ordering::SeqCst), "access_token": TOKEN
+                "disabled": mock.disabled.load(Ordering::SeqCst), "access_token": TOKEN,
+                // Fields the v8 credentials list adds; the collector must ignore them.
+                "observed_at": "2026-12-17T00:00:00Z", "requires_sign_in": false,
+                "renewal_state": "idle", "recovery_stage": null, "refresh_error": null,
+                "access_token_expires_at": "2026-12-18T00:00:00Z"
             }]}))
         }))
-        .route("/v0/management/auth-files/models", get(|headers: HeaderMap| async move {
+        .route("/v8/management/credentials/models", get(|headers: HeaderMap| async move {
             authorized(&headers);
             Json(json!({"models": [{"id": "gpt-live", "owned_by": "OpenAI"}]}))
         }))
-        .route("/v0/management/api-call", post(|headers: HeaderMap| async move {
+        .route("/v8/management/requests/api-call", post(|headers: HeaderMap| async move {
             authorized(&headers);
             Json(json!({"status_code": 200, "body": {"rate_limit": {"primary_window": {
                 "limit_window_seconds": 18_000, "used_percent": 20
             }}, "refresh_token": TOKEN}}))
         }))
-        .route("/v0/management/auth-files/status", patch(|State(mock): State<std::sync::Arc<Mock>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+        .route("/v8/management/credentials/status", patch(|State(mock): State<std::sync::Arc<Mock>>, headers: HeaderMap, Json(body): Json<Value>| async move {
             authorized(&headers);
             let disabled = body["disabled"].as_bool().unwrap();
             assert_eq!(body, json!({"name": AUTH_FILE, "disabled": disabled}));
@@ -1105,9 +1109,9 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
         blocked,
     };
     let router = Router::new()
-        .route("/proxy/v0/management/auth-files", get(auth_files))
-        .route("/proxy/v0/management/auth-files/models", get(models))
-        .route("/proxy/v0/management/api-call", post(quota))
+        .route("/proxy/v8/management/credentials", get(auth_files))
+        .route("/proxy/v8/management/credentials/models", get(models))
+        .route("/proxy/v8/management/requests/api-call", post(quota))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let input = json!({
