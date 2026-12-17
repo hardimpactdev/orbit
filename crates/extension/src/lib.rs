@@ -52,7 +52,8 @@ pub use host::{
     GitHubRunner, Host, HostLock, HostResult, InstanceFacts, MacRunner, NodeFacts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
     PublishedPullRequest, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
-    RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest, Transactions,
+    RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest, TaskTurnStatus,
+    Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 #[cfg(feature = "testing")]

@@ -1553,3 +1553,86 @@ async fn linux_task_admitted_after_a_stale_replica_refreshes_by_itself(app: Appl
     settle_linux_wakeups().await;
     assert_eq!(wait_task_copy(project, &task).await.node, "shark");
 }
+
+/// Non-task node convergence (`ingress`, `app-prod`, `macos`, or non-opted-in `app-dev`) and
+/// capacity wakeups while every eligible Linux task node is full must create 0 spurious
+/// `tasks.provision` Operations.
+#[laravel::test(app = linux_app)]
+async fn linux_queue_ignores_non_task_node_convergence_and_full_capacity_wakes(app: Application) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    let now = Utc::now();
+    // Non-task nodes: ingress, app-prod, macos runner, and a non-opted-in app-dev node.
+    for (name, ip, role, platform) in [
+        ("ingress", "10.44.0.10", "ingress", "linux"),
+        ("app-prod", "10.44.0.11", "app-prod", "linux"),
+        ("nick", "10.44.0.12", "app-dev", "macos"),
+        ("unopted", "10.44.0.13", "app-dev", "linux"),
+    ] {
+        db::insert_node(name, ip, &[role.into()], now)
+            .await
+            .unwrap();
+        db::set_role(name, role, "active", now).await.unwrap();
+        if platform != "linux" {
+            db::node_settings::set_platform(name, platform)
+                .await
+                .unwrap();
+        }
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    let held = add_active_task_copy(project, default_id, "beast", "held-1").await;
+
+    // Queue a Linux start while beast is 1/1 full.
+    let queued_task = todo_task(&s, project).await;
+    let op = begin_start(&app, &s, &queued_task).await;
+    assert_eq!(
+        op.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED
+    );
+
+    let count_provisions = || async {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.provision'")
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap_or(0)
+    };
+    let before = count_provisions().await;
+
+    // Converging non-task nodes and firing capacity wakeups while full must create 0 new ops.
+    for node in ["ingress", "app-prod", "nick", "unopted"] {
+        orbit_gateway_core::extensions::node_converged(node).await;
+    }
+    orbit_gateway_core::extensions::linux_task_capacity_changed()
+        .await
+        .unwrap();
+    orbit_gateway_core::extensions::node_converged("beast").await;
+    settle_linux_wakeups().await;
+
+    assert_eq!(
+        count_provisions().await,
+        before,
+        "spurious tasks.provision ops were created while full or on non-task node convergence"
+    );
+
+    // Free beast's single slot -> queued_task now provisions cleanly onto beast.
+    let (st, body) = call(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/instances/{held}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    settle_linux_wakeups().await;
+    assert_eq!(wait_task_copy(project, &queued_task).await.node, "beast");
+}

@@ -222,7 +222,19 @@ async fn drain_linux(host: &Arc<dyn Host>) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
     }
-    for task in store::linux_queued_starts().await? {
+    let queued = store::linux_queued_starts().await?;
+    if queued.is_empty() {
+        return Ok(());
+    }
+    // Avoid creating doomed `tasks.provision` Operations when every eligible Linux task node is
+    // already at or above `task_slots`.
+    if !host.has_free_linux_task_slot().await? {
+        return Ok(());
+    }
+    for task in queued {
+        if !host.has_free_linux_task_slot().await? {
+            break;
+        }
         if let Err(error) = lifecycle::start_linux_queued(host, task).await {
             tracing::warn!(
                 task,

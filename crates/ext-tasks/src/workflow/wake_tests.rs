@@ -17,7 +17,7 @@ use orbit_extension::{
     GitHubRunner, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
     PublishedPullRequest, Refusal, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
-    Secret, StartProcess, TaskPullRequest, Transactions,
+    Secret, StartProcess, TaskPullRequest, TaskTurnStatus, Transactions,
     live::PendingEvent,
     task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback, TaskMergeQueue},
     testing::TestTransactions,
@@ -71,6 +71,12 @@ struct Fake {
     publish_refusal: Mutex<Option<Refusal>>,
     /// While set, a transaction that leaves a task publication recorded rolls back, as a failed commit would.
     rollback_publication: Mutex<bool>,
+    /// Optional `task_slots` reported for the fake Linux node (`None` = uncapped).
+    node_task_slots: Mutex<Option<u16>>,
+    /// Simulated `awake_task_copy_count` reported for the fake Linux node.
+    awake_task_copies: Mutex<usize>,
+    /// Simulated live status returned by `Host::task_turn_status` (defaults to `TaskTurnStatus::Unknown`).
+    turn_status: Mutex<Option<TaskTurnStatus>>,
 }
 
 /// A task lock the Fake counts while it is held; it does not exclude anyone.
@@ -243,6 +249,7 @@ impl Host for Fake {
 
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
         let name = name.to_owned();
+        let task_slots = *self.node_task_slots.lock().unwrap();
         Box::pin(async move {
             Ok(Some(NodeFacts {
                 name,
@@ -255,7 +262,7 @@ impl Host for Fake {
                 roles: vec!["app-dev".into()],
                 max_concurrent_vms: 2,
                 task_instances: Some(true),
-                task_slots: None,
+                task_slots,
             }))
         })
     }
@@ -434,6 +441,33 @@ impl Host for Fake {
                 "No metrics.",
             ))
         })
+    }
+
+    fn task_turn_status<'a>(
+        &'a self,
+        _instance_id: i64,
+        _environment_id: &'a str,
+        _thread_id: &'a str,
+        _run_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<TaskTurnStatus>> {
+        let status = self
+            .turn_status
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(TaskTurnStatus::Unknown);
+        Box::pin(async move { Ok(status) })
+    }
+
+    fn awake_task_copy_count<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<usize>> {
+        let count = *self.awake_task_copies.lock().unwrap();
+        Box::pin(async move { Ok(count) })
+    }
+
+    fn has_free_linux_task_slot(&self) -> BoxFuture<'_, HostResult<bool>> {
+        let cap = *self.node_task_slots.lock().unwrap();
+        let count = *self.awake_task_copies.lock().unwrap();
+        Box::pin(async move { Ok(cap.is_none_or(|slots| count < usize::from(slots))) })
     }
 
     fn export_task_branch(
@@ -1695,6 +1729,373 @@ async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and
     assert_eq!(fake.calls(), ["task_turn", "task_turn"]);
     let prompts = fake.prompts.lock().unwrap().clone();
     assert_eq!(prompts[0], prompts[1]);
+}
+
+fn sample_usage(thread: &str, turns: u64, turns_without_usage: u64, output_tokens: u64) -> Usage {
+    Usage {
+        thread_id: thread.into(),
+        totals: orbit_proto::conn::Tokens {
+            input_tokens: output_tokens.saturating_mul(10),
+            cached_input_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens,
+            reasoning_tokens: 0,
+            other_input_tokens: 0,
+            other_output_tokens: 0,
+            turns,
+        },
+        models: Vec::new(),
+        turns_without_usage,
+        cost_usd: None,
+        cost_source: orbit_proto::conn::CostSource::Unreported,
+    }
+}
+
+#[laravel::test(app = app)]
+async fn reconcile_drives_missed_work_settled_to_checking(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    let agent = store::agents(group.id, None).await.unwrap()[0].id;
+    let record = store::agent(agent).await.unwrap();
+    assert!(record.conversation_id.is_some());
+    fake.calls.lock().unwrap().clear();
+
+    let delivery_json = json!({
+        "candidate_commit": HEAD,
+        "check_results": [],
+        "verification_summary": "All checks passed."
+    })
+    .to_string();
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Settled {
+        run_id: "run-1".into(),
+        receipts: vec![orbit_proto::conn::RunReceipt {
+            run_id: "run-1".into(),
+            receipt: ReceiptFile::Present(delivery_json),
+        }],
+    });
+
+    reconcile(&host).await.unwrap();
+    let op_ids: Vec<Uuid> = fake
+        .operations
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|run| run.facts.id)
+        .collect();
+    assert!(!op_ids.is_empty(), "expected tasks.check operation");
+    for id in op_ids {
+        let settled = fake.settle(id).await.unwrap();
+        assert_eq!(settled.status, OperationStatus::Succeeded, "{settled:?}");
+    }
+    // Missed `work_settled` was reconciled directly into `Step::Checking` and ran `instance_check`.
+    assert!(
+        fake.calls().contains(&"instance_check"),
+        "expected check to start after reconciled settle: {:?}",
+        fake.calls()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn reconcile_drives_missed_reviewer_work_settled_to_approved_and_publishes(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review the checked commit.",
+    )
+    .await
+    .unwrap();
+    workflow.checked_mode = Some(publish::Mode::PrWhenDone);
+    store::save(group.id, &workflow).await.unwrap();
+    dispatch_with_host(&host, group.id).await.unwrap();
+    fake.calls.lock().unwrap().clear();
+
+    let review_json = json!({
+        "verdict": "approved",
+        "commit": HEAD,
+        "blocking_findings": [],
+        "title": "Reconciled approval",
+        "body": "Approved after missed settle."
+    })
+    .to_string();
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Settled {
+        run_id: "run-1".into(),
+        receipts: vec![orbit_proto::conn::RunReceipt {
+            run_id: "run-1".into(),
+            receipt: ReceiptFile::Present(review_json),
+        }],
+    });
+
+    reconcile(&host).await.unwrap();
+    for _ in 0..400 {
+        if fake.calls().contains(&"ready_task_pull_request") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(
+        tasks::status_of(&task).unwrap(),
+        TaskStatus::WaitingForReview
+    );
+    assert_eq!(attention(&task), None);
+    assert!(fake.calls().contains(&"export_task_branch"));
+    assert!(fake.calls().contains(&"push_task_branch"));
+    assert!(fake.calls().contains(&"ready_task_pull_request"));
+}
+
+#[laravel::test(app = app)]
+async fn reconcile_flags_turn_failed_and_parks_when_conn_reports_missing_thread(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    fake.calls.lock().unwrap().clear();
+
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Failed {
+        message: "The agent's Conn thread no longer exists on the task Instance.".into(),
+    });
+
+    reconcile(&host).await.unwrap();
+    crate::park::settled().await;
+    for _ in 0..400 {
+        if fake.power() == "asleep" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert!(
+        task.attention
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Conn thread no longer exists")
+    );
+    assert_eq!(fake.power(), "asleep");
+    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    let wf = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(matches!(
+        wf.step,
+        Step::Agent(ActiveAgent {
+            turn: Turn::Accepted { terminal: true, .. },
+            ..
+        })
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn reconcile_watchdog_flags_stalls_without_killing_active_or_waiting_turns(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread = agent.conversation_id.clone().unwrap();
+    let base_now = Utc::now();
+
+    // 1. Fresh zero-progress turn (10m elapsed < 25m): stays active, never killed.
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+        usage: Some(sample_usage(&thread, 0, 1, 0)),
+        line_diff: None,
+    });
+    assert!(
+        !reconcile_active_turn(&host, group.id, base_now + TimeDelta::minutes(10))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+
+    // 2. Actively progressing turn (tokens/turns advance at 30m): updates `last_progress_at`, never killed.
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+        usage: Some(sample_usage(&thread, 1, 0, 4200)),
+        line_diff: None,
+    });
+    assert!(
+        !reconcile_active_turn(&host, group.id, base_now + TimeDelta::minutes(30))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+
+    // 3. Same metrics 20m later (total 50m since start, only 20m since last progress < 45m): still active!
+    assert!(
+        !reconcile_active_turn(&host, group.id, base_now + TimeDelta::minutes(50))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+
+    // 4. Waiting on an operator question in Conn: even 3 hours later, watchdog never kills it.
+    let mut wf = store::workflow(group.id).await.unwrap().unwrap();
+    if let Step::Agent(active) = &mut wf.step
+        && let Turn::Accepted { requests, .. } = &mut active.turn
+    {
+        requests.push(Request {
+            id: "req-1".into(),
+            reason: AttentionReason::AgentQuestion,
+        });
+    }
+    store::save(group.id, &wf).await.unwrap();
+    assert!(
+        !reconcile_active_turn(&host, group.id, base_now + TimeDelta::hours(3))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+
+    // Clear the operator question -> now 50m since last progress (30m) >= 45m inactivity threshold -> flags TurnFailed!
+    let mut wf = store::workflow(group.id).await.unwrap().unwrap();
+    if let Step::Agent(active) = &mut wf.step
+        && let Turn::Accepted { requests, .. } = &mut active.turn
+    {
+        requests.clear();
+    }
+    store::save(group.id, &wf).await.unwrap();
+    assert!(
+        reconcile_active_turn(&host, group.id, base_now + TimeDelta::minutes(80))
+            .await
+            .unwrap()
+    );
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert!(
+        task.attention
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("stalled with no further progress")
+    );
+}
+
+#[laravel::test(app = app)]
+async fn reconcile_watchdog_flags_zero_progress_turn_and_parks(_app: Application) {
+    // Zero-progress stall (`turns=0, turns_without_usage=1, output_tokens=0` past 25m).
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread = agent.conversation_id.clone().unwrap();
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+        usage: Some(sample_usage(&thread, 0, 1, 0)),
+        line_diff: None,
+    });
+    fake.calls.lock().unwrap().clear();
+
+    reconcile_active_turns(&host, Utc::now() + TimeDelta::minutes(30))
+        .await
+        .unwrap();
+    crate::park::settled().await;
+    for _ in 0..400 {
+        if fake.power() == "asleep" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert!(
+        task.attention
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("made no observable progress")
+    );
+    assert_eq!(fake.power(), "asleep");
+}
+
+#[laravel::test(app = app)]
+async fn reconcile_watchdog_flags_ended_turn_whose_work_settled_never_arrived(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    let now = Utc::now();
+    let mut wf = store::workflow(group.id).await.unwrap().unwrap();
+    if let Step::Agent(active) = &mut wf.step
+        && let Turn::Accepted {
+            ended, ended_at, ..
+        } = &mut active.turn
+    {
+        *ended = true;
+        *ended_at = Some(now);
+    }
+    store::save(group.id, &wf).await.unwrap();
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
+    assert!(
+        reconcile_active_turn(&host, group.id, now + TimeDelta::minutes(16))
+            .await
+            .unwrap()
+    );
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert!(
+        task.attention
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("never settled")
+    );
+}
+
+#[laravel::test(app = app)]
+async fn wake_respects_task_slots_when_full_and_wakes_once_a_slot_opens(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    // Simulate a full Linux node (`task_slots = 2`, `awake_task_copy_count = 2`).
+    *fake.node_task_slots.lock().unwrap() = Some(2);
+    *fake.awake_task_copies.lock().unwrap() = 2;
+
+    feedback_round(&fake.host(), &group).await;
+    wake::settled().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Must NOT oversubscribe the full node and must NOT flag `wake_failed`: defers cleanly.
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert_eq!(fake.power(), "asleep");
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+
+    // Once a slot opens (`awake_task_copy_count` drops to 1) and capacity changes, deferred wake runs.
+    *fake.awake_task_copies.lock().unwrap() = 1;
+    wake::wake_deferred(&fake.host()).await.unwrap();
+    wake::settled().await;
+    woken(&fake).await;
+
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert_eq!(fake.power(), "awake");
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
 }
 
 #[path = "park_tests.rs"]

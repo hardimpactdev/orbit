@@ -8,7 +8,10 @@
 //! task's wake key. When the wake ends, it takes the task lock again and resumes the pending step, or flags
 //! `wake_failed` and keeps the step for `task:start`.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use chrono::Utc;
 use orbit_extension::{Host, HostResult, Refusal, task_merge::TaskMergeQueue};
@@ -22,6 +25,68 @@ use crate::{
 
 /// The internal Operation that wakes a task's task instance for its waiting steps.
 pub(crate) const KIND: &str = "tasks.wake";
+
+/// How many background wake admission attempts [`start`] launched that have not yet started their
+/// Operation or deferred.
+static PENDING: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// Serializes the `awake_task_copy_count + in_flight < task_slots` check per Linux node so
+/// concurrent wakes cannot oversubscribe `task_slots`.
+static NODE_WAKE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
+
+/// In-flight Linux wakes per node whose `instance_wake` has not yet committed `power = 'awake'`.
+static IN_FLIGHT_WAKES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+
+struct Pending;
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        PENDING.send_modify(|pending| *pending -= 1);
+    }
+}
+
+/// Holds one in-flight wake reservation on `node` until `host.instance_wake` settles.
+struct WakeSlotGuard {
+    node: String,
+}
+
+impl Drop for WakeSlotGuard {
+    fn drop(&mut self) {
+        let mut counts = IN_FLIGHT_WAKES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.node) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.node);
+            }
+        }
+    }
+}
+
+enum SlotAdmission {
+    Ready(Option<WakeSlotGuard>),
+    Deferred,
+}
+
+/// Waits until every background wake admission started so far has either launched its Operation or
+/// deferred due to full `task_slots`.
+pub(crate) async fn settled() {
+    let _ = PENDING.subscribe().wait_for(|pending| *pending == 0).await;
+}
+
+/// Retries every deferred task instance wake after Linux task capacity changed.
+pub(crate) async fn wake_deferred(host: &Arc<dyn Host>) -> HostResult<()> {
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    for task in store::requested_wakes().await? {
+        start(task);
+    }
+    Ok(())
+}
 
 /// A step that cannot run until its task instance is awake: the wake was requested, and the step runs again then.
 pub(crate) fn waking() -> Refusal {
@@ -72,7 +137,9 @@ async fn request(task: i64) -> HostResult<()> {
 /// Starts the wake of `task`'s requested wake in the background. One wake runs per task at a time; a later start waits
 /// for it and then finds nothing left to wake.
 pub(crate) fn start(task: i64) {
+    PENDING.send_modify(|pending| *pending += 1);
     laravel::task::spawn(async move {
+        let _pending = Pending;
         if let Err(error) = run(task).await {
             tracing::warn!(
                 task,
@@ -81,6 +148,66 @@ pub(crate) fn start(task: i64) {
             );
         }
     });
+}
+
+fn node_wake_lock(node: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = NODE_WAKE_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        locks
+            .entry(node.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+/// Enforces `awake_task_copy_count + in_flight < task_slots` before waking a sleeping Linux task
+/// instance, so waking parked tasks cannot oversubscribe a full node.
+async fn claim_wake_slot(host: &dyn Host, task: i64) -> HostResult<SlotAdmission> {
+    let Some(binding) = store::task_instance(task).await? else {
+        return Ok(SlotAdmission::Ready(None));
+    };
+    if binding.host.is_some() {
+        return Ok(SlotAdmission::Ready(None));
+    }
+    let Some(instance) = binding.instance_id else {
+        return Ok(SlotAdmission::Ready(None));
+    };
+    let Some(facts) = host.instance(instance).await? else {
+        return Ok(SlotAdmission::Ready(None));
+    };
+    // Only a sleeping Linux restricted task instance consumes a new slot when waking.
+    if !facts.restricted || facts.production || facts.power == "awake" {
+        return Ok(SlotAdmission::Ready(None));
+    }
+    let Some(node) = host.node(&facts.node).await? else {
+        return Ok(SlotAdmission::Ready(None));
+    };
+    let Some(cap) = node.task_slots else {
+        return Ok(SlotAdmission::Ready(None));
+    };
+    let node_lock = node_wake_lock(&facts.node);
+    let _guard = node_lock.lock().await;
+    let occupied = host.awake_task_copy_count(&facts.node).await?;
+    let mut in_flight_map = IN_FLIGHT_WAKES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let in_flight = in_flight_map.get(&facts.node).copied().unwrap_or(0);
+    if occupied.saturating_add(in_flight) >= usize::from(cap) {
+        tracing::info!(
+            task,
+            node = %facts.node,
+            occupied,
+            in_flight,
+            cap,
+            "Deferring task instance wake: node is at task_slots capacity"
+        );
+        return Ok(SlotAdmission::Deferred);
+    }
+    *in_flight_map.entry(facts.node.clone()).or_insert(0) += 1;
+    Ok(SlotAdmission::Ready(Some(WakeSlotGuard {
+        node: facts.node,
+    })))
 }
 
 async fn run(task: i64) -> HostResult<()> {
@@ -92,11 +219,15 @@ async fn run(task: i64) -> HostResult<()> {
     if !store::wake_requested(task).await? {
         return Ok(());
     }
+    let slot = match claim_wake_slot(&*host, task).await? {
+        SlotAdmission::Ready(slot) => slot,
+        SlotAdmission::Deferred => return Ok(()),
+    };
     let worker = Arc::clone(&host);
     host.start_internal_operation(
         KIND,
         lock,
-        Box::pin(async move { wake(&worker, task).await }),
+        Box::pin(async move { wake(&worker, task, slot).await }),
     )
     .await?;
     Ok(())
@@ -104,13 +235,17 @@ async fn run(task: i64) -> HostResult<()> {
 
 /// The `tasks.wake` Operation: wakes the task instance without the task lock, then takes the lock and resumes the
 /// steps that waited, or flags `wake_failed`. An end of a merged task that the wake held off runs once it is over.
-async fn wake(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
-    let woken = wake_and_resume(host, task).await;
+async fn wake(host: &Arc<dyn Host>, task: i64, slot: Option<WakeSlotGuard>) -> HostResult<()> {
+    let woken = wake_and_resume(host, task, slot).await;
     crate::merged::after_hold(task).await?;
     woken
 }
 
-async fn wake_and_resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+async fn wake_and_resume(
+    host: &Arc<dyn Host>,
+    task: i64,
+    slot: Option<WakeSlotGuard>,
+) -> HostResult<()> {
     let instance = store::task_instance(task)
         .await?
         .and_then(|binding| binding.instance_id);
@@ -118,6 +253,12 @@ async fn wake_and_resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
         Some(instance) => host.instance_wake(instance).await,
         None => Ok(()),
     };
+    let had_slot = slot.is_some();
+    drop(slot);
+    if woken.is_err() && had_slot {
+        // Release the failed wake's reservation and allow another deferred wake on the node to try.
+        let _ = wake_deferred(host).await;
+    }
     let lock = host.lock(SLUG, &task.to_string()).await?;
     // A cancel or completion that ran meanwhile ended the request with the task.
     if !store::wake_requested(task).await? {

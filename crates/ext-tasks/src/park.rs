@@ -160,16 +160,29 @@ fn refused(task: i64, instance: i64, code: &str) {
     );
 }
 
-/// Task `task`'s awake Linux task instance when the task only waits on its open pull request, read under the task
-/// lock; `None` when anything is pending or running, or the task must stay awake.
+/// Task `task`'s awake Linux task instance when the task only waits on its open pull request or on
+/// human attention with no active turn/check/publication in flight, read under the task lock;
+/// `None` when anything is pending or running, or the task must stay awake.
 async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
     let Some(row) = store::get(task).await? else {
         return Ok(None);
     };
-    if !only_waiting(&row)?
+    if row.parent_id.is_some()
+        || row.ended_at.is_some()
         || row.merged_at.is_some()
-        || !workflow::waits_on_pull_request(task).await?
+        || row.mode.is_interactive()
     {
+        return Ok(None);
+    }
+    let waiting = if only_waiting(&row)? {
+        workflow::waits_on_pull_request(task).await?
+    } else if let Some(attention) = &row.attention {
+        tasks::status_of(&row)?.active()
+            && workflow::parkable_attention(host, task, attention.reason).await?
+    } else {
+        false
+    };
+    if !waiting {
         return Ok(None);
     }
     let Some(binding) = store::task_instance(task).await? else {
@@ -193,9 +206,7 @@ async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
     Ok(ready.then_some(instance))
 }
 
-/// Whether `task` is an automated top-level task that waits for review and is not flagged: a task flagged for any
-/// reason (an agent's question, a failed turn, check, publication or wake, the review limit) stays awake for the
-/// operator.
+/// Whether `task` is an automated top-level task that waits for review and is not flagged.
 fn only_waiting(task: &Row) -> HostResult<bool> {
     Ok(task.parent_id.is_none()
         && task.ended_at.is_none()

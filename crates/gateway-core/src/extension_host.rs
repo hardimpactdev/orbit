@@ -13,7 +13,8 @@ use orbit_extension::{
     ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
     Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationOutput,
     OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal, RestrictedClone,
-    RouteCreate, RouteFacts, Secret, StartProcess, Transactions, live::PendingEvent,
+    RouteCreate, RouteFacts, Secret, StartProcess, TaskTurnStatus, Transactions,
+    live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -721,6 +722,180 @@ impl<S: Resources> Host for GatewayHost<S> {
         Box::pin(async move {
             outside_transaction()?;
             crate::conn_relay::metrics(&self.state, environment_id, &call).await
+        })
+    }
+
+    fn task_turn_status<'a>(
+        &'a self,
+        instance_id: i64,
+        environment_id: &'a str,
+        thread_id: &'a str,
+        _run_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<TaskTurnStatus>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let Some(instance) = instances::get(instance_id).await.map_err(db_error)? else {
+                return Ok(TaskTurnStatus::Failed {
+                    message: "The task Instance no longer exists.".into(),
+                });
+            };
+            if instance.is_production() || instance.status != instances::status::ACTIVE {
+                return Ok(TaskTurnStatus::Failed {
+                    message: format!(
+                        "The task Instance is no longer active (status: {}).",
+                        instance.status
+                    ),
+                });
+            }
+            if !instances::restricted_guest(instance_id)
+                .await
+                .map_err(db_error)?
+            {
+                return Ok(TaskTurnStatus::Failed {
+                    message: "The task Instance is no longer a restricted guest.".into(),
+                });
+            }
+            if instance.power != instances::power::AWAKE {
+                return Ok(TaskTurnStatus::Unknown);
+            }
+            if !self.state.presence.is_online(&instance.node) {
+                return Ok(TaskTurnStatus::Unknown);
+            }
+            let Some(env) = db::conn::get(instance_id).await.map_err(db_error)? else {
+                return Ok(TaskTurnStatus::Failed {
+                    message: "The task Instance has no registered Conn environment.".into(),
+                });
+            };
+            if env.environment_id.as_deref() != Some(environment_id) {
+                return Ok(TaskTurnStatus::Failed {
+                    message:
+                        "The task Instance's Conn environment changed while the turn was running."
+                            .into(),
+                });
+            }
+            let Ok(uid) = u64::try_from(instance_id) else {
+                return Ok(TaskTurnStatus::Unknown);
+            };
+            match crate::conn_relay::metrics(
+                &self.state,
+                environment_id,
+                &orbit_proto::rpc::TaskMetrics {
+                    instance_id: uid,
+                    thread_id: thread_id.to_owned(),
+                },
+            )
+            .await
+            {
+                Ok(reply) => {
+                    let missing_usage = reply
+                        .usage
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| error.contains("HTTP 404"));
+                    let missing_diff = reply
+                        .line_diff
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| error.contains("HTTP 404"));
+                    if missing_usage && missing_diff {
+                        return Ok(TaskTurnStatus::Failed {
+                            message:
+                                "The agent's Conn thread no longer exists on the task Instance."
+                                    .into(),
+                        });
+                    }
+                    let usage = reply
+                        .usage
+                        .ok()
+                        .filter(|usage| usage.thread_id == thread_id);
+                    let line_diff = reply
+                        .line_diff
+                        .ok()
+                        .filter(|diff| diff.thread_id == thread_id);
+                    Ok(TaskTurnStatus::Active { usage, line_diff })
+                }
+                Err(_) => Ok(TaskTurnStatus::Unknown),
+            }
+        })
+    }
+
+    fn awake_task_copy_count<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<usize>> {
+        Box::pin(async move {
+            instances::awake_task_copy_count(node)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn has_free_linux_task_slot(&self) -> BoxFuture<'_, HostResult<bool>> {
+        Box::pin(async move {
+            let mut nodes = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let page = db::list_nodes(after.as_deref(), 256)
+                    .await
+                    .map_err(db_error)?;
+                let done = page.len() < 256;
+                if let Some(last) = page.last() {
+                    after = Some(last.name.clone());
+                }
+                nodes.extend(page);
+                if done {
+                    break;
+                }
+            }
+            let linux_dev: Vec<_> = nodes
+                .into_iter()
+                .filter(|node| {
+                    node.agent
+                        && node.platform == "linux"
+                        && node
+                            .roles
+                            .iter()
+                            .any(|role| role.role == "app-dev" && role.status == "active")
+                })
+                .collect();
+            let any_opted_in = linux_dev
+                .iter()
+                .any(|node| node.settings.task_instances == Some(true));
+            for node in linux_dev {
+                if !self.state.presence.is_online(&node.name) {
+                    continue;
+                }
+                if any_opted_in {
+                    if node.settings.task_instances != Some(true) {
+                        continue;
+                    }
+                    let Some(cap) = node.settings.task_slots.filter(|&slots| slots >= 1) else {
+                        continue;
+                    };
+                    if instances::awake_task_copy_count(&node.name)
+                        .await
+                        .map_err(db_error)?
+                        < usize::from(cap)
+                    {
+                        return Ok(true);
+                    }
+                } else {
+                    if node.settings.task_instances == Some(false) {
+                        continue;
+                    }
+                    match node.settings.task_slots {
+                        None => return Ok(true),
+                        Some(0) => continue,
+                        Some(cap) => {
+                            if instances::awake_task_copy_count(&node.name)
+                                .await
+                                .map_err(db_error)?
+                                < usize::from(cap)
+                            {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(false)
         })
     }
 

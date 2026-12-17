@@ -5,9 +5,10 @@ pub(crate) mod store;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use orbit_extension::{
     AcceptedTaskTurn, Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest,
+    TaskTurnStatus,
     live::{self, Audience, LiveEvent, RecordId},
     task_merge::{FeedbackAdmission, GitHubFeedback},
 };
@@ -239,6 +240,13 @@ struct Workflow {
     orchestration: TaskOrchestration,
     #[serde(default)]
     check_failures: u8,
+    /// The commit that failed the previous Project check in this repair streak, used to fail fast
+    /// when the implementer submits the exact same failing HEAD SHA consecutively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_failed_check_commit: Option<Commit>,
+    /// Consecutive failed checks naming `last_failed_check_commit`.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    same_failed_commit_streak: u8,
     #[serde(default)]
     checked_mode: Option<publish::Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +297,29 @@ impl ReviewRounds {
 
 /// The `changes_requested` verdict on one piece of work that stops the task instead of queuing the implementer.
 const REVIEW_LIMIT: u8 = 3;
+/// Consecutive check failures on the exact same unchanged HEAD SHA before failing fast to `check_failed`.
+const SAME_COMMIT_CHECK_FAILURE_LIMIT: u8 = 2;
+
+/// Period of the periodic active-turn reconciliation & stall watchdog (`Extension::scheduled_work`).
+pub(crate) const ACTIVE_TURN_RECONCILE_PERIOD: std::time::Duration =
+    std::time::Duration::from_mins(5);
+/// Bounded startup window before an accepted turn with zero observable token/diff progress is
+/// flagged `turn_failed` (prevents silent `turns=0, outputTokens=0` freezes from holding slots).
+const ZERO_PROGRESS_STALL: TimeDelta = TimeDelta::minutes(25);
+/// Bounded window after `TurnFinished` (`ended = true`) before a missing `WorkSettled` is flagged
+/// `turn_failed`.
+const SETTLE_STALL: TimeDelta = TimeDelta::minutes(15);
+/// Bounded inactivity window before a turn that previously made progress but stopped advancing
+/// metrics or emitting Conn events is flagged `turn_failed`.
+const INACTIVITY_STALL: TimeDelta = TimeDelta::minutes(45);
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
 
 /// The refusal of a delivery that names the commit the reviewer last requested changes on.
 pub(crate) const NOTHING_CHANGED: &str =
@@ -424,6 +455,63 @@ fn push_buffered(buffered: &mut Vec<BufferedObservation>, observation: &Observat
     true
 }
 
+/// Snapshot of Conn thread metrics used to tell whether an accepted turn is still actively
+/// progressing or has silently stalled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TurnProgress {
+    turns: u64,
+    turns_without_usage: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+    line_diff_turns: u64,
+    line_diff_files: u64,
+    line_diff_additions: u64,
+    line_diff_deletions: u64,
+}
+
+impl TurnProgress {
+    fn from_metrics(usage: Option<&Usage>, line_diff: Option<&LineDiff>) -> Option<Self> {
+        if usage.is_none() && line_diff.is_none() {
+            return None;
+        }
+        Some(Self {
+            turns: usage.map_or(0, |u| u.totals.turns),
+            turns_without_usage: usage.map_or(0, |u| u.turns_without_usage),
+            input_tokens: usage.map_or(0, |u| u.totals.input_tokens),
+            output_tokens: usage.map_or(0, |u| u.totals.output_tokens),
+            reasoning_tokens: usage.map_or(0, |u| u.totals.reasoning_tokens),
+            line_diff_turns: line_diff.map_or(0, |d| d.turns),
+            line_diff_files: line_diff.map_or(0, |d| d.files),
+            line_diff_additions: line_diff.map_or(0, |d| d.additions),
+            line_diff_deletions: line_diff.map_or(0, |d| d.deletions),
+        })
+    }
+
+    /// Whether the thread has produced any token or line-diff progress (`turns_without_usage` alone
+    /// with 0 turns and 0 tokens is not progress).
+    fn has_token_progress(&self) -> bool {
+        self.turns > 0
+            || self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.reasoning_tokens > 0
+            || self.line_diff_turns > 0
+            || self.line_diff_files > 0
+    }
+
+    /// Whether observable token, completed-turn, or diff metrics advanced relative to `earlier`.
+    fn advanced_since(&self, earlier: &Self) -> bool {
+        self.turns > earlier.turns
+            || self.input_tokens > earlier.input_tokens
+            || self.output_tokens > earlier.output_tokens
+            || self.reasoning_tokens > earlier.reasoning_tokens
+            || self.line_diff_turns > earlier.line_diff_turns
+            || self.line_diff_files != earlier.line_diff_files
+            || self.line_diff_additions != earlier.line_diff_additions
+            || self.line_diff_deletions != earlier.line_diff_deletions
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 enum Turn {
     Pending {
@@ -447,6 +535,21 @@ enum Turn {
         /// Runs of the thread that ended after `run_id` did (the wakes it started).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         later: Vec<String>,
+        /// When Conn accepted this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepted_at: Option<DateTime<Utc>>,
+        /// Last time this turn showed observable progress (acceptance, Conn event, or changed metrics).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_progress_at: Option<DateTime<Utc>>,
+        /// Metrics snapshot when this turn was accepted (to detect zero progress on reused threads).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        baseline_progress: Option<Box<TurnProgress>>,
+        /// Latest Conn metrics snapshot observed during this turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<Box<TurnProgress>>,
+        /// When `TurnFinished` was observed (`ended = true`), to bound waiting on `WorkSettled`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at: Option<DateTime<Utc>>,
     },
 }
 
@@ -496,6 +599,7 @@ impl ActiveAgent {
             terminal,
             ended,
             later,
+            ..
         } = &mut self.turn
         else {
             return Transition::Ignore;
@@ -770,6 +874,8 @@ async fn queue_with(
         work: work.id,
         orchestration,
         check_failures: 0,
+        last_failed_check_commit: None,
+        same_failed_commit_streak: 0,
         checked_mode: None,
         merge_round: None,
         feedback_base: None,
@@ -1108,6 +1214,7 @@ pub(crate) async fn start_merge_round(
                 changed(task).await
             })
             .await?;
+            crate::park::schedule(task);
             return Ok(Err(error));
         }
         crate::conflict::mark_prepared(task, &round).await?;
@@ -1349,6 +1456,10 @@ fn dispatch_inner<'a>(
                     if first_accepted.is_none() {
                         first_accepted = Some(accepted.clone());
                     }
+                    let accepted_now = Utc::now();
+                    let baseline =
+                        TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref())
+                            .map(Box::new);
                     let (replayed_finish, last_event_id, advanced) = Box::pin(tasks::transaction(async {
                     let Some(mut workflow) = store::workflow(task).await? else {
                         return Err(store::invalid_record("missing task workflow during accept"));
@@ -1363,6 +1474,11 @@ fn dispatch_inner<'a>(
                                     terminal: false,
                                     ended: false,
                                     later: Vec::new(),
+                                    accepted_at: Some(accepted_now),
+                                    last_progress_at: Some(accepted_now),
+                                    baseline_progress: baseline.clone(),
+                                    progress: baseline.clone(),
+                                    ended_at: None,
                                 };
                                 remember(&mut active.runs, &accepted.run_id);
                                 taken
@@ -1461,6 +1577,8 @@ fn dispatch_inner<'a>(
                         && let Some(arc) = arc_host
                     {
                         publish::schedule(Arc::clone(arc), task);
+                    } else if advanced && needs_park_after_attention(task).await? {
+                        crate::park::schedule(task);
                     }
                     return Ok(Ok(first_accepted));
                 }
@@ -1591,6 +1709,8 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
         && !publish::already_published(task, commit).await?
     {
         publish::schedule(host, task);
+    } else if advanced && needs_park_after_attention(task).await? {
+        crate::park::schedule(task);
     }
     Ok(())
 }
@@ -1638,6 +1758,19 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             "task observation has no active agent",
         ));
     };
+    let observed_now = Utc::now();
+    if let Turn::Accepted {
+        last_progress_at,
+        ended,
+        ended_at,
+        ..
+    } = &mut active.turn
+    {
+        *last_progress_at = Some(observed_now);
+        if *ended && ended_at.is_none() {
+            *ended_at = Some(observed_now);
+        }
+    }
     match transition {
         Transition::Ignore => return Ok(()),
         Transition::Attention(reason) => attention(task, active.id, reason).await?,
@@ -2001,6 +2134,84 @@ pub(crate) async fn waits_on_pull_request(task: i64) -> HostResult<bool> {
     Ok(publish::already_published(task, commit).await? && !feedback::pending(task).await?)
 }
 
+/// Whether `reason` is an idle human-intervention attention state whose Linux task instance can
+/// safely freeze-park while waiting for the operator (`task:start`, `task:complete`,
+/// `task:resolve-conflicts`, or `task:cancel`).
+///
+/// `AgentQuestion` and `Approval` stay awake so the operator can answer directly in Conn.
+/// `WakeFailed`, `CleanupFailed`, `PullRequestMerged`, and `StartFailed` never park.
+pub(crate) fn is_parkable_attention_reason(reason: AttentionReason) -> bool {
+    matches!(
+        reason,
+        AttentionReason::CheckFailed
+            | AttentionReason::PublishFailed
+            | AttentionReason::ReviewLimit
+            | AttentionReason::TurnFailed
+            | AttentionReason::MissingReceipt
+    )
+}
+
+/// Whether task `task`, currently flagged with a parkable `reason`, has no active agent turn,
+/// running Project check, or running publication in flight and can safely freeze-park.
+pub(crate) async fn parkable_attention(
+    host: &dyn Host,
+    task: i64,
+    reason: AttentionReason,
+) -> HostResult<bool> {
+    if !is_parkable_attention_reason(reason) {
+        return Ok(false);
+    }
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    if workflow.interactive.is_some() {
+        return Ok(false);
+    }
+    if let Some(op_id) = workflow.publish_operation
+        && host
+            .operation(op_id)
+            .await?
+            .is_some_and(|op| op.status == OperationStatus::Running)
+    {
+        return Ok(false);
+    }
+    match &workflow.step {
+        Step::Agent(active) => Ok(match &active.turn {
+            Turn::Accepted { terminal: true, .. } => true,
+            Turn::Accepted {
+                terminal: false, ..
+            } => false,
+            // Only park a `Turn::Pending` when it was never sent to Conn (`review.held`).
+            // An unacknowledged dispatch leaves Conn delivery uncertain and must not be frozen.
+            Turn::Pending { .. } => workflow.review.held,
+        }),
+        Step::Checking { operation, .. } => match operation {
+            None => Ok(true),
+            Some(op_id) => Ok(!host
+                .operation(*op_id)
+                .await?
+                .is_some_and(|op| op.status == OperationStatus::Running)),
+        },
+        Step::Approved(_) => Ok(true),
+        Step::InteractiveIdle { .. } => Ok(false),
+    }
+}
+
+/// Whether `task` is currently flagged with a parkable attention reason (used after state
+/// transitions to schedule a background freeze-park).
+async fn needs_park_after_attention(task: i64) -> HostResult<bool> {
+    Ok(tasks_store::get(task).await?.is_some_and(|row| {
+        row.parent_id.is_none()
+            && row.ended_at.is_none()
+            && row.merged_at.is_none()
+            && !row.mode.is_interactive()
+            && row
+                .attention
+                .as_ref()
+                .is_some_and(|attention| is_parkable_attention_reason(attention.reason))
+    }))
+}
+
 /// The approval a top-level task's workflow holds, as `task:request-changes` and its read see it.
 #[derive(Debug)]
 pub(crate) struct HeldApproval {
@@ -2212,8 +2423,9 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
     })
 }
 
-/// Looks at parking each open task whose task instance runs on `node`, once, after the node's agent came back.
-pub(crate) async fn park_on_node(host: &dyn Host, node: &str) -> HostResult<()> {
+/// Reconciles active accepted turns on `node` after its agent returns, then schedules parking.
+pub(crate) async fn reconcile_on_node(host: &Arc<dyn Host>, node: &str) -> HostResult<()> {
+    let now = Utc::now();
     for task in store::active_workflows().await? {
         let Some(instance) = tasks_store::task_instance(task)
             .await?
@@ -2224,12 +2436,488 @@ pub(crate) async fn park_on_node(host: &dyn Host, node: &str) -> HostResult<()> 
         if host
             .instance(instance)
             .await?
-            .is_some_and(|facts| facts.node == node)
+            .is_none_or(|facts| facts.node != node)
         {
-            crate::park::schedule(task);
+            continue;
         }
+        if let Ok(_lock) = host.try_lock(SLUG, &task.to_string()) {
+            let _ = reconcile_active_turn(host, task, now).await?;
+        }
+        crate::park::schedule(task);
     }
     Ok(())
+}
+
+/// Periodic watchdog (`Extension::scheduled_work`) that reconciles every active
+/// `Step::Agent(Turn::Accepted { terminal: false })` turn against live Conn state and bounded
+/// progress/stall windows.
+pub(crate) async fn reconcile_active_turns_tick() -> HostResult<()> {
+    let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(crate::database_error)?
+        .into();
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    reconcile_active_turns(&host, Utc::now()).await
+}
+
+pub(crate) async fn reconcile_active_turns(
+    host: &Arc<dyn Host>,
+    now: DateTime<Utc>,
+) -> HostResult<()> {
+    let mut to_park = Vec::new();
+    for task in store::active_workflows().await? {
+        let _lock = match host.try_lock(SLUG, &task.to_string()) {
+            Ok(lock) => lock,
+            Err(error) if error.code == "extension.busy" => continue,
+            Err(error) => return Err(error),
+        };
+        if reconcile_active_turn(host, task, now).await? {
+            to_park.push(task);
+        }
+    }
+    for task in to_park {
+        crate::park::schedule(task);
+    }
+    Ok(())
+}
+
+/// Marks an active accepted turn terminal + failed with a diagnostic `TurnFailed` attention flag.
+async fn fail_active_turn(task: i64, agent_id: i64, message: &str) -> HostResult<()> {
+    tasks::transaction(async {
+        let Some(mut workflow) = store::workflow(task).await? else {
+            return Ok(());
+        };
+        if let Step::Agent(active) = &mut workflow.step
+            && let Turn::Accepted { terminal, .. } = &mut active.turn
+        {
+            *terminal = true;
+        }
+        store::state(agent_id, AgentState::Failed).await?;
+        tasks_store::flag(task, AttentionReason::TurnFailed, Some(message), Utc::now()).await?;
+        store::save(task, &workflow).await?;
+        changed(task).await
+    })
+    .await
+}
+
+/// Reconciles one task's active `Step::Agent(Turn::Accepted { terminal: false })` turn against live
+/// Conn state and bounded stall thresholds. Called under the task lock.
+///
+/// Returns `true` when the turn settled or failed (so the caller should schedule parking once the
+/// task lock is released), and `false` when the turn is still progressing or untouched.
+pub(crate) async fn reconcile_active_turn(
+    host: &Arc<dyn Host>,
+    task: i64,
+    now: DateTime<Utc>,
+) -> HostResult<bool> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    let Step::Agent(active) = &workflow.step else {
+        return Ok(false);
+    };
+    let Turn::Accepted {
+        run_id,
+        requests,
+        terminal: false,
+        ended,
+        accepted_at,
+        last_progress_at,
+        baseline_progress,
+        progress,
+        ended_at,
+        ..
+    } = &active.turn
+    else {
+        return Ok(false);
+    };
+    // An agent explicitly waiting on an operator question or approval in Conn is not stalled.
+    if !requests.is_empty() {
+        return Ok(false);
+    }
+    let run_id = run_id.clone();
+    let agent_id = active.id;
+    let ended = *ended;
+    let accepted_at = *accepted_at;
+    let last_progress_at = *last_progress_at;
+    let baseline_progress = baseline_progress.as_deref().cloned();
+    let stored_progress = progress.as_deref().cloned();
+    let ended_at = *ended_at;
+
+    let group = tasks::find(task).await?;
+    if !tasks::status_of(&group)?.active() {
+        return Ok(false);
+    }
+    let Some(instance_id) = tasks_store::task_instance(task)
+        .await?
+        .and_then(|binding| binding.instance_id)
+    else {
+        fail_active_turn(
+            task,
+            agent_id,
+            "The task has no active Instance while an agent turn was running. Use task:start to retry.",
+        )
+        .await?;
+        return Ok(true);
+    };
+    let agent = store::agent(agent_id).await?;
+    let Some((environment_id, thread_id)) = agent
+        .environment_id
+        .clone()
+        .zip(agent.conversation_id.clone())
+    else {
+        fail_active_turn(
+            task,
+            agent_id,
+            "The active agent turn is missing its Conn thread reference. Use task:start to retry.",
+        )
+        .await?;
+        return Ok(true);
+    };
+    let agent_metrics_before =
+        TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref());
+
+    match host
+        .task_turn_status(instance_id, &environment_id, &thread_id, &run_id)
+        .await?
+    {
+        TaskTurnStatus::Settled {
+            run_id: settled_run,
+            receipts,
+        } => {
+            tracing::info!(
+                task,
+                run_id = %run_id,
+                settled_run = %settled_run,
+                "Reconciling already-settled Conn turn"
+            );
+            let uid = u64::try_from(instance_id).unwrap_or(0);
+            let observation = Observation {
+                instance_id: uid,
+                event_id: format!("{thread_id}:reconcile_settled:{settled_run}"),
+                thread_id: thread_id.clone(),
+                project_id: String::new(),
+                delegated: false,
+                occurred_at: now,
+                initial: false,
+                event: Event::WorkSettled {
+                    run_id: settled_run,
+                    receipts,
+                },
+            };
+            let settled = Box::pin(tasks::transaction(async {
+                let Some(mut workflow) = store::workflow(task).await? else {
+                    return Ok(None);
+                };
+                let mode = if workflow.is_interactive_editing() {
+                    ObserveMode::InteractiveEditing
+                } else {
+                    ObserveMode::Automated
+                };
+                let Step::Agent(active) = &mut workflow.step else {
+                    return Ok(None);
+                };
+                // Even if `TurnFinished` was lost across a restart, Conn reported work settled.
+                if let Turn::Accepted {
+                    ended: turn_ended,
+                    ended_at: turn_ended_at,
+                    ..
+                } = &mut active.turn
+                {
+                    *turn_ended = true;
+                    if turn_ended_at.is_none() {
+                        *turn_ended_at = Some(now);
+                    }
+                }
+                let agent = store::agent(active.id).await?;
+                let transition = active.observe(&observation.event, mode);
+                if matches!(transition, Transition::Ignore) {
+                    return Ok(None);
+                }
+                let work = workflow.work;
+                let approved_subtask = work != task
+                    && matches!(
+                        &transition,
+                        Transition::Review(_, review)
+                            if matches!(review.verdict, Verdict::Approved { .. })
+                    );
+                advance(
+                    task,
+                    &observation,
+                    ObservedTurn {
+                        workflow,
+                        agent,
+                        transition,
+                    },
+                )
+                .await?;
+                changed(task).await?;
+                Ok(Some((work, approved_subtask)))
+            }))
+            .await?;
+
+            if let Some((work, approved_subtask)) = settled {
+                if let Ok(uid) = u64::try_from(instance_id) {
+                    if approved_subtask {
+                        let agents = store::agents(task, Some(work)).await?;
+                        metrics::refresh(&**host, uid, &agents, Pull::Checkpoint).await?;
+                    } else {
+                        let refreshed = store::agent(agent_id).await?;
+                        metrics::refresh(
+                            &**host,
+                            uid,
+                            std::slice::from_ref(&refreshed),
+                            Pull::Checkpoint,
+                        )
+                        .await?;
+                    }
+                }
+                if let Some(pending) = pending_check(task)
+                    .await?
+                    .filter(|pending| pending.operation.is_none())
+                {
+                    check::start(host, task, pending).await?;
+                } else if let Some(workflow) = store::workflow(task).await? {
+                    if matches!(
+                        &workflow.step,
+                        Step::Agent(ActiveAgent {
+                            turn: Turn::Pending { event_id: Some(id), .. },
+                            ..
+                        }) if id == &observation.event_id
+                    ) {
+                        dispatch_with_host(host, task).await?;
+                    } else if let Some(commit) = workflow.publication_candidate()
+                        && !publish::already_published(task, commit).await?
+                    {
+                        publish::schedule(Arc::clone(host), task);
+                    }
+                }
+                return needs_park_after_attention(task).await;
+            }
+            Ok(false)
+        }
+        TaskTurnStatus::Failed { message } => {
+            let trimmed = message.trim_end();
+            let diagnostic = if trimmed.contains("task:start") {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed} Use task:start to retry.")
+            };
+            tracing::warn!(
+                task,
+                run_id = %run_id,
+                message = %trimmed,
+                "Active Conn turn failed during reconciliation"
+            );
+            fail_active_turn(task, agent_id, &diagnostic).await?;
+            Ok(true)
+        }
+        TaskTurnStatus::Active {
+            mut usage,
+            line_diff,
+        } => {
+            if let Some(usage) = &mut usage {
+                crate::pricing::estimate_missing(usage, now).await?;
+            }
+            if usage.is_some() || line_diff.is_some() {
+                store::save_metrics(agent_id, usage.as_ref(), line_diff.as_ref()).await?;
+            }
+            let fresh = TurnProgress::from_metrics(usage.as_ref(), line_diff.as_ref());
+            evaluate_turn_progress(
+                &TurnStallContext {
+                    task,
+                    agent_id,
+                    run_id: &run_id,
+                    ended,
+                    fallback_time: group.updated_at,
+                    accepted_at,
+                    last_progress_at,
+                    ended_at,
+                    baseline_progress: baseline_progress.as_ref(),
+                    stored_progress: stored_progress.as_ref(),
+                    agent_metrics_before: agent_metrics_before.as_ref(),
+                    now,
+                },
+                fresh,
+            )
+            .await
+        }
+        TaskTurnStatus::Unknown | _ => {
+            evaluate_turn_progress(
+                &TurnStallContext {
+                    task,
+                    agent_id,
+                    run_id: &run_id,
+                    ended,
+                    fallback_time: group.updated_at,
+                    accepted_at,
+                    last_progress_at,
+                    ended_at,
+                    baseline_progress: baseline_progress.as_ref(),
+                    stored_progress: stored_progress.as_ref(),
+                    agent_metrics_before: agent_metrics_before.as_ref(),
+                    now,
+                },
+                None,
+            )
+            .await
+        }
+    }
+}
+
+struct TurnStallContext<'a> {
+    task: i64,
+    agent_id: i64,
+    run_id: &'a str,
+    ended: bool,
+    fallback_time: DateTime<Utc>,
+    accepted_at: Option<DateTime<Utc>>,
+    last_progress_at: Option<DateTime<Utc>>,
+    ended_at: Option<DateTime<Utc>>,
+    baseline_progress: Option<&'a TurnProgress>,
+    stored_progress: Option<&'a TurnProgress>,
+    agent_metrics_before: Option<&'a TurnProgress>,
+    now: DateTime<Utc>,
+}
+
+async fn evaluate_turn_progress(
+    ctx: &TurnStallContext<'_>,
+    fresh: Option<TurnProgress>,
+) -> HostResult<bool> {
+    let previous = ctx.stored_progress.or(ctx.agent_metrics_before);
+    let progressed = match (&fresh, previous) {
+        (Some(current), Some(prev)) => current.advanced_since(prev),
+        (Some(current), None) => current.has_token_progress(),
+        (None, _) => false,
+    };
+    if progressed {
+        tasks::transaction(async {
+            if let Some(mut workflow) = store::workflow(ctx.task).await?
+                && let Step::Agent(active) = &mut workflow.step
+                && let Turn::Accepted {
+                    accepted_at: stored_accepted,
+                    last_progress_at: stored_last,
+                    progress: stored,
+                    ..
+                } = &mut active.turn
+            {
+                if stored_accepted.is_none() {
+                    *stored_accepted = Some(ctx.fallback_time);
+                }
+                *stored_last = Some(ctx.now);
+                *stored = fresh.map(Box::new);
+                store::save(ctx.task, &workflow).await?;
+            }
+            Ok(())
+        })
+        .await?;
+        return Ok(false);
+    }
+
+    let since = ctx
+        .last_progress_at
+        .or(ctx.accepted_at)
+        .unwrap_or(ctx.fallback_time);
+    let elapsed = ctx.now.signed_duration_since(since);
+
+    if ctx.ended {
+        let ended_since = ctx.ended_at.unwrap_or(since);
+        let settle_elapsed = ctx.now.signed_duration_since(ended_since);
+        if settle_elapsed >= SETTLE_STALL {
+            let message = format!(
+                "The agent turn finished in Conn but never settled after {}m (run {}). Use task:start to retry.",
+                settle_elapsed.num_minutes().max(1),
+                ctx.run_id,
+            );
+            tracing::warn!(
+                task = ctx.task,
+                run_id = ctx.run_id,
+                minutes = settle_elapsed.num_minutes(),
+                "Flagging turn whose WorkSettled never arrived"
+            );
+            fail_active_turn(ctx.task, ctx.agent_id, &message).await?;
+            return Ok(true);
+        }
+    }
+
+    let current = fresh.as_ref().or(previous);
+    let zero_progress = match (current, ctx.baseline_progress) {
+        (Some(curr), Some(base)) => !curr.advanced_since(base),
+        (Some(curr), None) => !curr.has_token_progress(),
+        (None, _) => true,
+    };
+    if zero_progress && elapsed >= ZERO_PROGRESS_STALL {
+        let turns = current.map_or(0, |c| c.turns);
+        let out = current.map_or(0, |c| c.output_tokens);
+        let message = format!(
+            "The agent turn made no observable progress for {}m (turns={turns}, output_tokens={out}, run {}). Use task:start to retry.",
+            elapsed.num_minutes().max(1),
+            ctx.run_id,
+        );
+        tracing::warn!(
+            task = ctx.task,
+            run_id = ctx.run_id,
+            minutes = elapsed.num_minutes(),
+            turns,
+            output_tokens = out,
+            "Flagging zero-progress stalled agent turn"
+        );
+        fail_active_turn(ctx.task, ctx.agent_id, &message).await?;
+        return Ok(true);
+    }
+    if !zero_progress && elapsed >= INACTIVITY_STALL {
+        let turns = current.map_or(0, |c| c.turns);
+        let out = current.map_or(0, |c| c.output_tokens);
+        let message = format!(
+            "The agent turn stalled with no further progress for {}m (turns={turns}, output_tokens={out}, run {}). Use task:start to retry.",
+            elapsed.num_minutes().max(1),
+            ctx.run_id,
+        );
+        tracing::warn!(
+            task = ctx.task,
+            run_id = ctx.run_id,
+            minutes = elapsed.num_minutes(),
+            turns,
+            output_tokens = out,
+            "Flagging inactive stalled agent turn"
+        );
+        fail_active_turn(ctx.task, ctx.agent_id, &message).await?;
+        return Ok(true);
+    }
+
+    // Seed timestamps/snapshot on legacy workflows so future ticks detect progress accurately.
+    let should_seed = ctx.accepted_at.is_none()
+        || ctx.last_progress_at.is_none()
+        || (fresh.is_some() && ctx.stored_progress != fresh.as_ref());
+    if should_seed {
+        tasks::transaction(async {
+            if let Some(mut workflow) = store::workflow(ctx.task).await?
+                && let Step::Agent(active) = &mut workflow.step
+                && let Turn::Accepted {
+                    accepted_at: stored_accepted,
+                    last_progress_at: stored_last,
+                    progress: stored,
+                    ..
+                } = &mut active.turn
+            {
+                if stored_accepted.is_none() {
+                    *stored_accepted = Some(ctx.fallback_time);
+                }
+                if stored_last.is_none() {
+                    *stored_last = Some(since);
+                }
+                if let Some(snapshot) = fresh {
+                    *stored = Some(Box::new(snapshot));
+                }
+                store::save(ctx.task, &workflow).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(false)
 }
 
 pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
@@ -2240,6 +2928,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
     }
     // Each open task that only waits parks once the loop let go of its lock; the Gateway's start does not wait for it.
     let mut settled = Vec::new();
+    let now = Utc::now();
     for task in store::active_workflows().await? {
         if waking.contains(&task) {
             continue;
@@ -2259,7 +2948,10 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
         };
         let group = tasks::find(task).await?;
         match recovery(task, &workflow, &group).await? {
-            Recovery::None => settled.push(task),
+            Recovery::None => {
+                let _ = reconcile_active_turn(host, task, now).await?;
+                settled.push(task);
+            }
             Recovery::Dispatch => {
                 tracing::info!(task, "Resending an unacknowledged task agent prompt");
                 // A conflict round's first turn needs its pinned base in the checkout before it goes out.
@@ -2290,6 +2982,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                     continue;
                 }
                 crate::flag_attention(task, reason, Some(message)).await?;
+                settled.push(task);
             }
         }
     }
@@ -2326,6 +3019,9 @@ pub(crate) async fn check_finished(
     })
     .await?;
     dispatch_with_host(host, task).await?;
+    if failure.is_some() && needs_park_after_attention(task).await? {
+        crate::park::schedule(task);
+    }
     failure.map_or(Ok(()), Err)
 }
 
@@ -2337,7 +3033,7 @@ async fn settle_check(
     commit: Commit,
     result: HostResult<Checked>,
 ) -> HostResult<Option<Refusal>> {
-    let workflow = checking(task, handoff, &commit).await?;
+    let mut workflow = checking(task, handoff, &commit).await?;
     let failure = match result {
         Ok(Checked { exit_code: 0, .. }) => {
             checked_delivery(task, workflow, commit).await?;
@@ -2346,10 +3042,29 @@ async fn settle_check(
         Ok(checked) => {
             // The delivery named the commit the reviewer last rejected: the check was refused, not run.
             let unchanged = workflow.review.rejected.as_ref() == Some(&commit);
+            let same_streak = if workflow.last_failed_check_commit.as_ref() == Some(&commit) {
+                workflow.same_failed_commit_streak.saturating_add(1)
+            } else {
+                1
+            };
+            let repeated_same_commit = same_streak >= SAME_COMMIT_CHECK_FAILURE_LIMIT;
             let message = if unchanged {
+                if repeated_same_commit {
+                    format!(
+                        "{NOTHING_CHANGED} The delivery named {} twice consecutively without advancing HEAD.",
+                        commit.as_str()
+                    )
+                } else {
+                    format!(
+                        "{NOTHING_CHANGED} The delivery named {} again.",
+                        commit.as_str()
+                    )
+                }
+            } else if repeated_same_commit {
                 format!(
-                    "{NOTHING_CHANGED} The delivery named {} again.",
-                    commit.as_str()
+                    "The Project check on {} failed twice consecutively with the same unchanged commit (exit code {}).",
+                    commit.as_str(),
+                    checked.exit_code
                 )
             } else {
                 format!(
@@ -2358,8 +3073,10 @@ async fn settle_check(
                     checked.exit_code
                 )
             };
-            // ADR 0223 gives the implementer three consecutive repair attempts per subtask.
-            if workflow.check_failures < 3 {
+            // ADR 0223 gives the implementer up to three consecutive repair attempts per subtask,
+            // but submitting the exact same failing HEAD SHA twice consecutively fails fast so
+            // unchanged-commit loops cannot burn four full rounds.
+            if workflow.check_failures < 3 && !repeated_same_commit {
                 let group = tasks::find(task).await?;
                 let work = tasks::find(workflow.work).await?;
                 let prompt = if unchanged {
@@ -2382,6 +3099,8 @@ async fn settle_check(
                 )
                 .await?;
                 next.check_failures = workflow.check_failures + 1;
+                next.last_failed_check_commit = Some(commit);
+                next.same_failed_commit_streak = same_streak;
                 next.conflict_implementer = workflow.conflict_implementer;
                 next.merge_round = workflow.merge_round;
                 next.feedback_base = workflow.feedback_base;
@@ -2390,11 +3109,21 @@ async fn settle_check(
                 next.review = workflow.review;
                 store::save(task, &next).await?;
             } else {
+                if let Step::Checking { operation, .. } = &mut workflow.step {
+                    *operation = None;
+                }
+                workflow.last_failed_check_commit = Some(commit);
+                workflow.same_failed_commit_streak = same_streak;
+                store::save(task, &workflow).await?;
                 check_attention(task, &message).await?;
             }
             Some(Refusal::conflict("tasks.check_failed", message))
         }
         Err(error) => {
+            if let Step::Checking { operation, .. } = &mut workflow.step {
+                *operation = None;
+            }
+            store::save(task, &workflow).await?;
             check_attention(task, &error.message).await?;
             Some(error)
         }

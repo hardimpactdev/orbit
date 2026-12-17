@@ -654,12 +654,12 @@ async fn a_node_whose_agent_comes_back_parks_its_waiting_tasks_once(_app: Applic
 
     // Another node's agent coming back changes nothing here.
     *fake.sleep_refusal.lock().unwrap() = None;
-    park_on_node(&*fake.host(), "other").await.unwrap();
+    reconcile_on_node(&fake.host(), "other").await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sleeps(&fake), 1);
 
     // The task instance's node runs the new agent: the waiting task parks.
-    park_on_node(&*fake.host(), "dev").await.unwrap();
+    reconcile_on_node(&fake.host(), "dev").await.unwrap();
     parked(&fake).await;
     assert_eq!(sleeps(&fake), 2);
 }
@@ -671,7 +671,7 @@ async fn a_flapping_agent_starts_no_second_sleep_while_one_runs(_app: Applicatio
     let fake = fake("awake").await;
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.sleep_gate.lock().unwrap() = Some(Arc::clone(&gate));
-    park_on_node(&*fake.host(), "dev").await.unwrap();
+    reconcile_on_node(&fake.host(), "dev").await.unwrap();
     for _ in 0..400 {
         if sleeps(&fake) == 1 {
             break;
@@ -679,8 +679,8 @@ async fn a_flapping_agent_starts_no_second_sleep_while_one_runs(_app: Applicatio
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     // The agent drops off and comes back while the node still freezes the task instance.
-    park_on_node(&*fake.host(), "dev").await.unwrap();
-    park_on_node(&*fake.host(), "dev").await.unwrap();
+    reconcile_on_node(&fake.host(), "dev").await.unwrap();
+    reconcile_on_node(&fake.host(), "dev").await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sleeps(&fake), 1);
     gate.notify_one();
@@ -701,7 +701,7 @@ async fn an_agent_coming_back_parks_no_task_that_must_stay_awake(_app: Applicati
     .await
     .unwrap();
     let fake = fake("awake").await;
-    park_on_node(&*fake.host(), "dev").await.unwrap();
+    reconcile_on_node(&fake.host(), "dev").await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sleeps(&fake), 0);
 }
@@ -779,4 +779,220 @@ async fn a_round_that_starts_during_the_usage_reading_keeps_the_task_awake(_app:
     assert!(!parking.await.unwrap());
     assert_eq!(sleeps(&fake), 0);
     assert_eq!(fake.power(), "awake");
+}
+
+#[laravel::test(app = app)]
+async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    let agent = store::agents(group.id, None).await.unwrap()[0].id;
+    let delivery: Delivery = serde_json::from_value(json!({
+        "candidate_commit": HEAD,
+        "check_results": [],
+        "verification_summary": "Ready.",
+    }))
+    .unwrap();
+    let handoff = store::handoff(
+        group.id,
+        group.id,
+        agent,
+        "run-1",
+        Receipt::Delivery(&delivery),
+    )
+    .await
+    .unwrap();
+    edit(group.id, |workflow| {
+        workflow.check_failures = 3;
+        workflow.step = Step::Checking {
+            handoff,
+            commit: commit(HEAD),
+            operation: None,
+        };
+    })
+    .await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::CheckFailed,
+        Some("The Project check failed."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    fake.calls.lock().unwrap().clear();
+
+    assert!(consider(&fake, group.id).await);
+    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.power(), "asleep");
+
+    // `task:start` wakes the parked `check_failed` task and re-runs the pending check.
+    start(&host, group.id).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.power(), "awake");
+    assert!(fake.calls().contains(&"instance_wake"));
+    assert!(fake.calls().contains(&"instance_check"));
+}
+
+#[laravel::test(app = app)]
+async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    edit(group.id, |workflow| {
+        let Step::Agent(active) = &mut workflow.step else {
+            panic!("expected active agent");
+        };
+        if let Turn::Accepted { terminal, .. } = &mut active.turn {
+            *terminal = true;
+        }
+    })
+    .await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::TurnFailed,
+        Some("The agent turn failed in Conn."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    fake.calls.lock().unwrap().clear();
+
+    assert!(consider(&fake, group.id).await);
+    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.power(), "asleep");
+
+    // `task:start` wakes the parked instance and retries the failed turn.
+    start(&host, group.id).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(
+        fake.calls(),
+        ["instance_sleep_frozen", "instance_wake", "task_turn"]
+    );
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn a_publish_failed_task_parks_and_cancels_without_waking_or_resumes_on_complete(
+    _app: Application,
+) {
+    // 1. Background publish failure automatically parks and frees its slot, and cancel destroys without waking.
+    let group = task_with_instance().await;
+    approved(&group).await;
+    let fake = fake("awake").await;
+    *fake.publish_refusal.lock().unwrap() = Some(Refusal::conflict(
+        "tasks.publish_failed",
+        "GitHub rejected the push.",
+    ));
+    publish::schedule(fake.host(), group.id);
+    parked(&fake).await;
+    assert_eq!(
+        attention(&tasks::find(group.id).await.unwrap()),
+        Some(AttentionReason::PublishFailed)
+    );
+    assert_eq!(fake.power(), "asleep");
+
+    // Cancelling a parked `publish_failed` task destroys it without waking.
+    let before = fake.calls().len();
+    lifecycle::close(&fake.host(), group.id, lifecycle::End::Cancel)
+        .await
+        .unwrap();
+    let after = &fake.calls()[before..];
+    assert!(!after.contains(&"instance_wake"), "{after:?}");
+    assert!(after.contains(&"instance_destroy"), "{after:?}");
+    assert_eq!(
+        tasks::status_of(&tasks::find(group.id).await.unwrap()).unwrap(),
+        TaskStatus::Cancelled
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_parked_publish_failed_task_wakes_and_publishes_on_retry(_app: Application) {
+    let group = task_with_instance().await;
+    approved(&group).await;
+    let fake = fake("awake").await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::PublishFailed,
+        Some("Temporary GitHub error."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(consider(&fake, group.id).await);
+    assert_eq!(fake.power(), "asleep");
+
+    // `task:complete` asks `publish::release`, which requests a wake and returns `tasks.instance_waking`;
+    // the wake then publishes the approved commit and re-parks.
+    let err = publish::release(&fake.host(), group.id).await.unwrap_err();
+    assert_eq!(err.code, "tasks.instance_waking");
+    woken(&fake).await;
+    assert!(fake.calls().contains(&"instance_wake"));
+    assert!(fake.calls().contains(&"ready_task_pull_request"));
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Fix review findings.",
+    )
+    .await
+    .unwrap();
+    workflow.review.count = REVIEW_LIMIT;
+    workflow.review.held = true;
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::ReviewLimit,
+        Some(REVIEW_LIMIT_MESSAGE),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    fake.calls.lock().unwrap().clear();
+
+    assert!(consider(&fake, group.id).await);
+    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.power(), "asleep");
+
+    start(&host, group.id).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(
+        fake.calls(),
+        ["instance_sleep_frozen", "instance_wake", "task_turn"]
+    );
+    assert_eq!(fake.power(), "awake");
+}
+
+#[laravel::test(app = app)]
+async fn an_approval_flag_stays_awake_for_the_operator(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::Approval,
+        Some("Approval needed in Conn."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("awake").await;
+    stays_awake(&fake, group.id).await;
 }
