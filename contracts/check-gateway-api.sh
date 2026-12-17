@@ -258,7 +258,7 @@ printf '   served header  %s\n   served body    %s\n   fresh export   %s\n   doc
   "$header" "$(sha "$served")" "$digest" "$(sha "$repo/docs/openapi.json")" "$pinned" "$ts_pinned"
 for value in "$header" "$(sha "$served")" "$(sha "$repo/docs/openapi.json")" "$pinned" "$ts_pinned"; do
   [ "$value" = "$digest" ] ||
-    fail "the served document, the export, docs/openapi.json, conn-gateway-api's pin and the TypeScript export's pin differ"
+    fail "the served document, the export, docs/openapi.json, conn-gateway-api's pin and the TypeScript export's pin differ. $repin_hint"
 done
 
 say "2b. join the router's catalogue, the document, the inventory and Conn's real callers"

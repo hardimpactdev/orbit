@@ -151,9 +151,9 @@ pub struct RoleSettings {
     /// `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_instances: Option<bool>,
-    /// Maximum number of awake or creating non-default development Instances (shared across task Instances and feature
-    /// Instances) allowed before new Linux task Instances stop admitting onto this node (`1..=64`). The Gateway reads it
-    /// on admission, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
+    /// Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting
+    /// onto it (`1..=64`). Feature Instances, defaults and sleeping task Instances never count. The Gateway reads it on
+    /// admission, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_slots: Option<u16>,
 }

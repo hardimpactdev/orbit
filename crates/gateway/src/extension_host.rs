@@ -269,6 +269,13 @@ impl Resources for GatewayResources {
         })
     }
 
+    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(api::instances::wake_for_task(&self.state, id).await?)
+        })
+    }
+
     fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
             outside_transaction()?;

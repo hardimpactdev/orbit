@@ -1,6 +1,7 @@
 sequenceDiagram
   %% command: task:cancel
   %% kind: tasks.cancel
+  %% not built yet: completing or cancelling a task whose Instance is parked (see `task/park-and-wake`) without waking it, except for the Project's teardown steps
   %% not built yet: closing the task's open pull request on GitHub, and withdrawing it from the merge queue, before the Instance is destroyed; today `task:cancel` leaves the pull request open, and Factory's merge queue then treats it as outside any task
   %% not built yet: the refusal of a task whose recorded merge (`merged_at`) awaits cleanup (`409 tasks.not_cancellable`); today such a task can be cancelled
   %% not built yet: the same teardown runs when the task's pull request closes without merging (see `task/publish-and-merge`)
@@ -51,10 +52,11 @@ sequenceDiagram
     %%> - a `backlog` task, or a `todo` task that never started, has no reservation and nothing to tear down
     %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded
     opt the Instance exists
-      G->>I: Destroy the task Instance<br/>instance.destroy
+      G->>I: Destroy the task Instance<br/>instance.destroy · a parked Instance is not woken
       %%> What it does:
       %%> - destroying the Instance stops its agents and their Conn Server turns; core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
       %%> - core's destroy also withdraws the Instance's own Routes, so an interactive web task's private preview stops answering with its copy; only the Route bound to this Instance goes, never a Route of the default, a replica or another task
+      %%> - a parked Instance runs no check and no agent, so it is destroyed asleep; core's destroy wakes it only to run the Project's teardown steps, and a wake that fails fails the destroy (see `task/park-and-wake`)
     end
     alt destroy fails
       I--xG: Operation failed

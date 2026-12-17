@@ -67,7 +67,7 @@ The new approval is held even if the Project switched to `pr_when_done` during t
 
 `request_id` makes the request safe to repeat. The same `request_id` with the same `feedback` and `review_approval_id` returns the original Operation and result, after a lost response, a Gateway restart or even a later round, and sends nothing again. The same `request_id` with a different `feedback` or `review_approval_id` returns `409 tasks.idempotency_conflict`.
 
-When the implementer turn cannot be delivered, the check fails three times in a row, or a turn fails, the task keeps its correction and is flagged `needs_attention`. [`task:start`](/api/task/start) resumes the same round with the same feedback and prior candidate. After a Gateway restart the round resumes from its recorded step. Recovery never approves, publishes or completes the task. [`task:cancel`](/api/task/cancel) still ends the task at any point.
+When the task instance sleeps, the round wakes it before its first turn. When the implementer turn cannot be delivered, the task instance cannot be woken (`wake_failed`), the check fails three times in a row, or a turn fails, the task keeps its correction and is flagged `needs_attention`. [`task:start`](/api/task/start) resumes the same round with the same feedback and prior candidate. After a Gateway restart the round resumes from its recorded step. Recovery never approves, publishes or completes the task. [`task:cancel`](/api/task/cancel) still ends the task at any point.
 
 ## Behavior
 

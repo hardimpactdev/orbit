@@ -20,7 +20,7 @@ use crate::{
     model::{AttentionReason, TaskStatus},
     publish, queue, runner,
     store::{self, Admission, Row},
-    tasks, workflow,
+    tasks, wake, workflow,
 };
 
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
@@ -107,6 +107,8 @@ pub(crate) fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
     let status = tasks::status_of(task)?;
     if status == TaskStatus::Todo
         || (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
+        // A step whose task instance could not be woken: the start wakes it again and resumes the step.
+        || (status == TaskStatus::WaitingForReview && instance.is_some() && wake::flagged(task))
     {
         return Ok(());
     }

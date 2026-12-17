@@ -625,7 +625,11 @@ pub async fn vm_template(id: i64) -> Result<Option<String>> {
         .await
 }
 
-macro_rules! counted_linux_dev_copy {
+/// The `instances AS i` filter for an awake Linux task Instance holding a `task_slots` slot. The
+/// restricted marker (`instance_restricted_guests`) is what makes it a task Instance: core writes it
+/// in the create transaction only for the tasks extension's restricted clone, so a feature Instance
+/// never matches. Binds `?2` production kind, `?3` default name, `?4..?6` counted statuses, `?7` awake.
+macro_rules! counted_linux_task_copy {
     () => {
         "i.kind != ?2
          AND i.name != ?3
@@ -642,11 +646,15 @@ macro_rules! counted_linux_dev_copy {
          AND NOT EXISTS (
              SELECT 1 FROM instance_vm_templates AS v
              WHERE v.instance_id = i.id
+         )
+         AND EXISTS (
+             SELECT 1 FROM instance_restricted_guests AS r
+             WHERE r.instance_id = i.id
          )"
     };
 }
 
-/// Whether `status` keeps an awake Linux development copy occupying a shared `task_slots` slot.
+/// Whether `status` keeps an awake Linux task Instance occupying a `task_slots` slot.
 fn status_counts_linux_slot(value: &str) -> bool {
     matches!(
         value,
@@ -654,10 +662,10 @@ fn status_counts_linux_slot(value: &str) -> bool {
     )
 }
 
-async fn is_counted_linux_dev_copy(id: i64) -> Result<bool> {
+async fn is_counted_linux_task_copy(id: i64) -> Result<bool> {
     Ok(sql(concat!(
         "SELECT 1 FROM instances AS i WHERE i.id = ?1 AND ",
-        counted_linux_dev_copy!()
+        counted_linux_task_copy!()
     ))?
     .bind(id)
     .bind(kind::PRODUCTION)
@@ -674,7 +682,7 @@ async fn is_counted_linux_dev_copy(id: i64) -> Result<bool> {
 pub async fn set_status(id: i64, next_status: &str, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
         let freed_linux_slot = if !status_counts_linux_slot(next_status) {
-            is_counted_linux_dev_copy(id).await?
+            is_counted_linux_task_copy(id).await?
         } else {
             false
         };
@@ -909,7 +917,7 @@ pub async fn set_environment(
 pub async fn set_power(id: i64, next_power: &str, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
         let freed_linux_slot = if next_power != power::AWAKE {
-            is_counted_linux_dev_copy(id).await?
+            is_counted_linux_task_copy(id).await?
         } else {
             false
         };
@@ -1028,6 +1036,10 @@ pub async fn delete(id: i64) -> Result<()> {
                AND NOT EXISTS (
                    SELECT 1 FROM instance_vm_templates AS v
                    WHERE v.instance_id = i.id
+               )
+               AND EXISTS (
+                   SELECT 1 FROM instance_restricted_guests AS r
+                   WHERE r.instance_id = i.id
                )")?
         .bind(id)
         .bind(kind::PRODUCTION)
@@ -1057,13 +1069,15 @@ pub async fn delete(id: i64) -> Result<()> {
     .await
 }
 
-/// Counts awake non-default, non-staged-default, non-previous-default Linux development copies on
-/// `node` across all Projects and owners (`creating`, `active`, and `destroying` until deletion
-/// commits or status transitions to an uncounted state such as `failed`).
-pub async fn awake_dev_copy_count(node: &str) -> Result<usize> {
+/// Counts the awake Linux task Instances on `node` across all Projects: the restricted copies the
+/// tasks extension clones (marked in `instance_restricted_guests` in their create transaction), in
+/// `creating`, `active`, or `destroying` until deletion commits or the status turns uncounted such as
+/// `failed`. Feature Instances, defaults, staged and previous defaults, production Instances, macOS
+/// VMs and sleeping task Instances never count.
+pub async fn awake_task_copy_count(node: &str) -> Result<usize> {
     let count: i64 = sql(concat!(
         "SELECT COUNT(*) FROM instances AS i WHERE i.node = ?1 AND ",
-        counted_linux_dev_copy!()
+        counted_linux_task_copy!()
     ))?
     .bind(node)
     .bind(kind::PRODUCTION)
@@ -1295,8 +1309,7 @@ mod unit_tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn awake_dev_copy_count_counts_shared_awake_copies_and_excludes_defaults_prod_staged_failed_and_asleep()
-     {
+    async fn awake_task_copy_count_counts_awake_task_instances_only() {
         let now = Utc::now();
         db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
         db::insert_node("n2", "10.44.0.6", &[], now).await.unwrap();
@@ -1319,47 +1332,77 @@ mod unit_tests {
             .unwrap();
         set_status(prod.id, status::ACTIVE, now).await.unwrap();
 
-        // Counted (#1): creating feature copy in project 1.
+        // Excluded: feature Instances on n1, creating, active and nested, however many.
         let creating_feat = insert(&new(p1, "feat-creating", Some(def.id)), now)
             .await
             .unwrap();
-        // Counted (#2): active restricted task copy in project 2.
-        let active_task = insert(&new(p2, "task-1-abc", Some(def.id)), now)
+        let mut features = vec![creating_feat.id];
+        for name in ["feat-a", "feat-b", "feat-c"] {
+            let feat = insert(&new(p1, name, Some(def.id)), now).await.unwrap();
+            set_status(feat.id, status::ACTIVE, now).await.unwrap();
+            features.push(feat.id);
+        }
+        let nested_feat = insert(&new(p1, "feat-nested", Some(def.id)), now)
+            .await
+            .unwrap();
+        db::nested_fleets::mark(nested_feat.id, false)
+            .await
+            .unwrap();
+        set_status(nested_feat.id, status::ACTIVE, now)
+            .await
+            .unwrap();
+        features.push(nested_feat.id);
+
+        // Counted (#1): creating task Instance in project 1.
+        let creating_task = insert(&new(p1, "task-1-creating", Some(def.id)), now)
+            .await
+            .unwrap();
+        restrict_guest(creating_task.id).await.unwrap();
+        // Counted (#2): active task Instance in project 2.
+        let active_task = insert(&new(p2, "task-2-abc", Some(def.id)), now)
             .await
             .unwrap();
         restrict_guest(active_task.id).await.unwrap();
         set_status(active_task.id, status::ACTIVE, now)
             .await
             .unwrap();
-        // Counted (#3): active nested non-candidate copy on n1.
-        let nested_copy = insert(&new(p1, "feat-nested", Some(def.id)), now)
+        // Counted (#3): active nested non-candidate task Instance on n1.
+        let nested_task = insert(&new(p1, "task-3-nested", Some(def.id)), now)
             .await
             .unwrap();
-        db::nested_fleets::mark(nested_copy.id, false)
+        restrict_guest(nested_task.id).await.unwrap();
+        db::nested_fleets::mark(nested_task.id, false)
             .await
             .unwrap();
-        set_status(nested_copy.id, status::ACTIVE, now)
+        set_status(nested_task.id, status::ACTIVE, now)
             .await
             .unwrap();
 
-        // Excluded: asleep active copy on n1.
-        let asleep = insert(&new(p1, "feat-asleep", Some(def.id)), now)
+        // Excluded: asleep task Instance on n1.
+        let asleep = insert(&new(p1, "task-4-asleep", Some(def.id)), now)
             .await
             .unwrap();
+        restrict_guest(asleep.id).await.unwrap();
         set_status(asleep.id, status::ACTIVE, now).await.unwrap();
         set_power(asleep.id, power::ASLEEP, now).await.unwrap();
 
-        // Excluded: failed copy on n1.
-        let failed = insert(&new(p1, "feat-failed", Some(def.id)), now)
+        // Excluded: failed task Instance on n1.
+        let failed = insert(&new(p1, "task-5-failed", Some(def.id)), now)
             .await
             .unwrap();
+        restrict_guest(failed.id).await.unwrap();
         set_status(failed.id, status::FAILED, now).await.unwrap();
 
-        // Excluded: active copy on another node n2.
-        let mut on_n2 = new(p1, "feat-n2", Some(def.id));
+        // Counted on n2 only: an active task Instance and a feature Instance there.
+        let mut on_n2 = new(p1, "task-6-n2", Some(def.id));
         on_n2.node = "n2".into();
         let other = insert(&on_n2, now).await.unwrap();
+        restrict_guest(other.id).await.unwrap();
         set_status(other.id, status::ACTIVE, now).await.unwrap();
+        let mut feat_n2 = new(p1, "feat-n2", Some(def.id));
+        feat_n2.node = "n2".into();
+        let feat_n2 = insert(&feat_n2, now).await.unwrap();
+        set_status(feat_n2.id, status::ACTIVE, now).await.unwrap();
 
         // Excluded: awake `previous_default` (`default-<id>` in `project_previous_defaults`).
         let prev_def = insert(&new(p2, DEFAULT, None), now).await.unwrap();
@@ -1379,26 +1422,45 @@ mod unit_tests {
             Some(prev_def.id)
         );
 
-        assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 3);
-        assert_eq!(awake_dev_copy_count("n2").await.unwrap(), 1);
+        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
+        assert_eq!(awake_task_copy_count("n2").await.unwrap(), 1);
 
-        // `active -> destroying` stays counted until deletion commits or destroy fails.
-        set_status(nested_copy.id, status::DESTROYING, now)
-            .await
-            .unwrap();
-        assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 3);
-
-        // `destroying -> failed` releases the slot; failing a creating copy and sleeping an active copy release theirs.
-        set_status(nested_copy.id, status::FAILED, now)
-            .await
-            .unwrap();
-        assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 2);
+        // A feature Instance never holds a slot, so its sleep, wake, failure or destroy frees none and never signals.
+        for &id in &features {
+            assert!(!is_counted_linux_task_copy(id).await.unwrap());
+        }
+        set_power(features[1], power::ASLEEP, now).await.unwrap();
+        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
+        set_power(features[1], power::AWAKE, now).await.unwrap();
+        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
+        delete(features[2]).await.unwrap();
         set_status(creating_feat.id, status::FAILED, now)
             .await
             .unwrap();
-        assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 1);
+        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
+        assert!(is_counted_linux_task_copy(active_task.id).await.unwrap());
+
+        // `active -> destroying` stays counted until deletion commits or destroy fails.
+        set_status(nested_task.id, status::DESTROYING, now)
+            .await
+            .unwrap();
+        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
+
+        // `destroying -> failed` releases the slot; failing a creating task Instance and sleeping an active one release
+        // theirs.
+        set_status(nested_task.id, status::FAILED, now)
+            .await
+            .unwrap();
+        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 2);
+        set_status(creating_task.id, status::FAILED, now)
+            .await
+            .unwrap();
+        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 1);
         set_power(active_task.id, power::ASLEEP, now).await.unwrap();
-        assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 0);
+        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 0);
+        // Waking it takes its slot back.
+        set_power(active_task.id, power::AWAKE, now).await.unwrap();
+        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 1);
     }
 
     #[laravel::test(app = crate::testing::testing)]

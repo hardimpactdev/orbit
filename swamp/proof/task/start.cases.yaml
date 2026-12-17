@@ -237,6 +237,7 @@ cases:
   # default. The start that a Gateway restart cuts off between core's succeeded create and the task's binding cannot be
   # driven through the public API; the Gateway regression in crates/gateway/src/api/tasks_extension_tests.rs holds that
   # replay. The waiting-start cases above stay the control for a requested start with no created copy.
+
   - id: requested-start-retains-allocated-copy
     batch: enrolled-nodes
     exclusive: true
@@ -495,16 +496,19 @@ cases:
     timeout: 1800
     covers:
       - "setting task_instances: false on the only Linux app-dev candidate causes task:start to fail fast with instance.no_eligible_task_node without queueing"
-      - "enabling task_instances: true with task_slots: 1 admits the first task and queues the second with start_waiting.code instance.task_capacity_reached and position 1"
+      - "enabling task_instances: true with task_slots: 1 admits the first task although an awake feature Instance already runs on the node, because task_slots counts task Instances only"
+      - "with that one task Instance awake, the second task queues with start_waiting.code instance.task_capacity_reached and position 1"
       - "cancelling the first task destroys its Instance and post-commit wakes the Linux FIFO queue so the waiting task provisions without timers"
     summary: >-
-      Verify Linux task opt-in fail-fast refusal (instance.no_eligible_task_node), shared task_slots admission cap,
-      durable Linux FIFO wait (instance.task_capacity_reached), and post-commit destroy wakeup on app-dev.
+      Verify Linux task opt-in fail-fast refusal (instance.no_eligible_task_node), the task_slots admission cap
+      counting awake task Instances only (an awake feature Instance never takes a slot), durable Linux FIFO wait
+      (instance.task_capacity_reached), and post-commit destroy wakeup on app-dev.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
       - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - instance_fixture: {as: feat, project: "${proj.slug}", node: app-dev, name: slots-feature}
       - task_fixture: {as: first, project_id: "${proj.id}", title: Proof Linux slot holder}
       - task_fixture: {as: second, project_id: "${proj.id}", title: Proof Linux FIFO waiter}
     stages:
@@ -577,6 +581,15 @@ cases:
                   - {path: data.instance_id, is_null: true}
                   - {path: data.start_waiting.code, equals: instance.task_capacity_reached}
                   - {path: data.start_waiting.position, equals: 1}
+          - api:
+              method: GET
+              path: "instances/${feat.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: active}
+                  - {path: data.power, equals: awake}
       - act:
           - api:
               method: POST
@@ -611,6 +624,150 @@ cases:
               path: nodes/app-dev/settings
               body: {task_instances: null, task_slots: null}
               expect: {status: 200}
+
+  - id: start-wakes-a-sleeping-task-instance-before-it-resumes
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 7200
+    covers:
+      - "once the first turn failed (the model upstream refuses) and the task is flagged, nothing automatic reaches the task instance, so the operator's sleep stays until task:start"
+      - "a running task whose task instance an operator put to sleep is accepted by task:start, which records a wake request and answers without waiting; the wake runs as its own Operation and resends the turn after it"
+      - "the wake is an instance.wake Operation on the task instance, and the task instance is awake afterwards"
+      - "the start's Operation succeeds and the task stays running: nothing failed against the sleeping task instance"
+    summary: >-
+      With AI Router's upstream refusing model requests so the task stays running on its task instance, start a task,
+      put its task instance to sleep, start the task again and see the start wake the task instance first.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      # The implementer's only model path is the AI Router bridge; this upstream refuses every model request, so no
+      # turn writes a receipt and the task stays `running` on its task instance until it is cancelled.
+      - http_stub:
+          as: cliproxy
+          on: gateway
+          routes:
+            "POST /v1/messages": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/responses": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "POST /v1/chat/completions": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "*": {status: 200, body: {}}
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${cliproxy.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: sleeper, project_id: "${proj.id}", title: Proof wake before resume}
+    stages:
+      # Reads in this case carry no `request: none`: a running task's workflow may start Operations of its own.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/start"
+              operation_seconds: 5400
+              save: {data.id: first_start}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.instance_id, not_null: true}
+          - api:
+              method: GET
+              path: "operations/${first_start}"
+              save: {data.result.instance_id: copy}
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: succeeded}
+          # Deterministic sleep: wait until the refused first turn flagged the task (turn_failed, or missing_receipt
+          # after its one nudge). A flagged task gets no automatic turn, so no nudge wakes the task instance early.
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              until_seconds: 1800
+              expect:
+                status: 200
+                json:
+                  - {path: data.needs_attention, equals: true}
+          - api:
+              method: POST
+              path: "instances/${copy}/sleep"
+              operation_seconds: 600
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+        expect:
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.power, equals: asleep}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.hub.power, equals: asleep}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/start"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.instance_id, equals: "${copy}"}
+        expect:
+          # The start answers before the wake ends: the wake runs in its own Operation.
+          - api:
+              method: GET
+              path: operations
+              query: {kind: instance.wake, limit: 1}
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.input.instance_id, equals: "${copy}"}
+                  - {path: data.0.status, equals: succeeded}
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.power, equals: awake}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/cancel"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+        expect:
+          - api: {method: GET, path: "instances/${copy}", expect: {status: 404}}
 
   - id: start-admits-interactive-linux-only-for-web-projects
     batch: enrolled-nodes

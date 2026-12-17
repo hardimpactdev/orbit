@@ -43,7 +43,7 @@ async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<db::
         if kind == power::SLEEP {
             power::sleep(s, id).await
         } else {
-            power::wake(s, id).await
+            power::wake(s, id, false).await
         }
     });
     Ok(op)
@@ -75,31 +75,97 @@ pub(super) async fn wake_held(
 ) -> ApiResult<Result<(), String>> {
     let op = crate::api::transaction(async || {
         if crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
-            return Err(ApiError::conflict(
-                "instance.lifecycle_busy",
-                "The Instance is busy with another lifecycle operation.",
-            ));
+            return Err(busy());
         }
-        let now = idb::get(i.id)
-            .await?
-            .ok_or_else(|| ApiError::not_found("No Instance matches this identifier."))?;
-        if now.power != idb::power::ASLEEP {
-            return Ok(None);
-        }
-        Ok(Some(
-            operations::record(&now.node, power::WAKE, json!({"instance_id": now.id})).await?,
-        ))
+        record_wake(i.id).await
     })
     .await?;
-    let Some(op) = op else {
-        return Ok(Ok(()));
+    match op {
+        Some(op) => run_wake(state, op, false).await,
+        None => Ok(Ok(())),
+    }
+}
+
+/// How long a task step's wake waits for another Operation that holds the task Instance: as long as Tasks waits for
+/// the task Instance's own create.
+const TASK_HOLD_WAIT: Duration = Duration::from_hours(2);
+
+/// Wakes sleeping task Instance `id` for a Tasks step that needs it (`task/park-and-wake`). Unlike [`wake_held`], it
+/// waits for an Operation that holds the Instance to end, on the lock map, before it wakes; and the wake waits until the
+/// Instance's Conn Server answers, so the step's first turn, check or export is not refused. An Instance that is not
+/// asleep needs no wake. `503 instance.wake_failed` with the wake's error when it fails, and when the Instance stayed
+/// held for [`TASK_HOLD_WAIT`].
+pub async fn wake_for_task(state: &AppState, id: i64) -> ApiResult<()> {
+    let op = loop {
+        if !ops::wait_until_free(state, id, &ops::busy_kinds(), TASK_HOLD_WAIT).await {
+            return Err(wake_failed(format!(
+                "instance {id} stayed busy with another lifecycle operation"
+            )));
+        }
+        // The hold is checked again with the record, so a holder that started meanwhile is waited for too.
+        let recorded = crate::api::transaction(async || {
+            if crate::operations::instances::busy(id, &ops::busy_kinds()).await {
+                return Ok(None);
+            }
+            Ok(Some(record_wake(id).await?))
+        })
+        .await?;
+        if let Some(op) = recorded {
+            break op;
+        }
     };
-    let (op_id, instance) = (op.id, i.id);
-    // The wake's end is a release of the lock map.
-    let mut ended = state
-        .locks
-        .releases(Some(Duration::from_secs(power::READY_SECONDS + 15)));
-    operations::run(state, op, move |s| power::wake(s, instance));
+    let Some(op) = op else {
+        return Ok(());
+    };
+    run_wake(state, op, true).await?.map_err(wake_failed)
+}
+
+fn busy() -> ApiError {
+    ApiError::conflict(
+        "instance.lifecycle_busy",
+        "The Instance is busy with another lifecycle operation.",
+    )
+}
+
+fn wake_failed(message: String) -> ApiError {
+    ApiError::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "instance.wake_failed",
+        message,
+    )
+}
+
+/// Records an `instance.wake` of Instance `id` when it sleeps, inside the caller's admission transaction; `None` when
+/// it does not sleep.
+async fn record_wake(id: i64) -> ApiResult<Option<db::Operation>> {
+    let now = idb::get(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No Instance matches this identifier."))?;
+    if now.power != idb::power::ASLEEP {
+        return Ok(None);
+    }
+    Ok(Some(
+        operations::record(&now.node, power::WAKE, json!({"instance_id": now.id})).await?,
+    ))
+}
+
+/// Runs recorded wake `op` and answers once it ended, with the wake's error when it failed. `conn`: the wake also waits
+/// for the Instance's Conn Server ([`power::wake`]).
+async fn run_wake(
+    state: &AppState,
+    op: db::Operation,
+    conn: bool,
+) -> ApiResult<Result<(), String>> {
+    let (op_id, instance) = (op.id, op.input["instance_id"].as_i64().unwrap_or_default());
+    // The wake's end is a release of the lock map. A task step waits for the wake to end, however long the node takes
+    // within its answer timeout; a request waits as long as a visit.
+    let wait = if conn {
+        orbit_gateway_core::operations::POWER_ACTION_TIMEOUT + Duration::from_secs(15)
+    } else {
+        Duration::from_secs(power::READY_SECONDS + 15)
+    };
+    let mut ended = state.locks.releases(Some(wait));
+    operations::run(state, op, move |s| power::wake(s, instance, conn));
     loop {
         let op = db::get_operation(op_id)
             .await?
