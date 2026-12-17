@@ -47,6 +47,10 @@ pub struct Check {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_round: Option<MergeRound>,
+    /// The task branch the checkout must have checked out, when the Gateway names it. Older Gateways omit it and
+    /// older agents ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// The check's exit status and redacted output tail.
@@ -54,4 +58,36 @@ pub struct Check {
 pub struct Checked {
     pub exit_code: i64,
     pub output: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::Check;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn the_branch_is_optional_on_the_wire_both_ways() {
+        let older = json!({
+            "instance_id": 7,
+            "candidate_commit": SHA,
+            "application": "/srv/workspace",
+            "command": "true",
+        });
+        let check: Check = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(check.branch, None);
+        assert_eq!(
+            serde_json::to_value(&check).unwrap(),
+            older,
+            "no branch key"
+        );
+
+        let mut newer = older;
+        newer["branch"] = json!("task/7");
+        let check: Check = serde_json::from_value(newer.clone()).unwrap();
+        assert_eq!(check.branch.as_deref(), Some("task/7"));
+        assert_eq!(serde_json::to_value(&check).unwrap(), newer);
+    }
 }

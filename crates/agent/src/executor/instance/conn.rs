@@ -124,13 +124,28 @@ fn label(l: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
 }
 
+/// The environment the unit sets for the server besides the runtime's `DefaultEnvironment`. It holds no secret: the model
+/// key reaches the server only through the drop-in's `EnvironmentFile`. `tasks.check` gives its command the same
+/// ([`super::check`]).
+pub(super) fn unit_environment() -> [(&'static str, String); 4] {
+    [
+        ("HOME", HOME.to_owned()),
+        ("XDG_RUNTIME_DIR", format!("/run/user/{AGENT_UID}")),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", "true".to_owned()),
+        ("CARGO_BUILD_JOBS", CARGO_BUILD_JOBS.to_string()),
+    ]
+}
+
 /// The unit that runs the server as `agent`.
 pub fn unit(id: u64, conn: &Conn) -> String {
+    let environment: String = unit_environment()
+        .iter()
+        .map(|(key, value)| format!("Environment={key}={value}\n"))
+        .collect();
     format!(
         "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter=network.target user@{AGENT_UID}.service\n\
          Requires=user@{AGENT_UID}.service\n\n\
-         [Service]\nUser={USER}\nEnvironment=HOME={HOME}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{AGENT_UID}\n\
-         Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={CARGO_BUILD_JOBS}\n\
+         [Service]\nUser={USER}\n{environment}\
          WorkingDirectory={WORKSPACE}\nOOMPolicy=continue\n\
          ExecStart={BINARY} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
          ExecStartPost=/bin/sh -c 'i=0; while [ \"$i\" -lt 550 ]; do /usr/bin/curl -q --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:{PORT}{ENVIRONMENT_PATH} && exit 0; sleep 0.1; i=$((i+1)); done; exit 1'\nTimeoutStartSec=60\n\
@@ -636,6 +651,46 @@ mod tests {
         assert!(u.contains("User=agent\n"));
         assert!(u.contains("WantedBy=multi-user.target"));
         assert_ne!(unit(13, &conn()), u, "a copy has its own state folder");
+    }
+
+    #[test]
+    fn the_unit_keeps_its_bytes_so_running_servers_are_not_restarted() {
+        // `write_unit` rewrites and restarts the server when these bytes change.
+        assert_eq!(
+            unit(12, &conn()),
+            "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter=network.target user@2750.service\n\
+             Requires=user@2750.service\n\n\
+             [Service]\nUser=agent\nEnvironment=HOME=/home/agent\nEnvironment=XDG_RUNTIME_DIR=/run/user/2750\n\
+             Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS=2\n\
+             WorkingDirectory=/srv/workspace\nOOMPolicy=continue\n\
+             ExecStart=/opt/conn-server/current/conn-server serve --host 127.0.0.1 --port 3773 --base-dir /home/agent/.conn/instance-12 --label feature.shop --no-browser\n\
+             ExecStartPost=/bin/sh -c 'i=0; while [ \"$i\" -lt 550 ]; do /usr/bin/curl -q --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:3773/.well-known/t3/environment && exit 0; sleep 0.1; i=$((i+1)); done; exit 1'\nTimeoutStartSec=60\n\
+             Restart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n"
+        );
+    }
+
+    #[test]
+    fn the_unit_environment_is_shared_with_the_check_and_holds_no_secret() {
+        let environment = unit_environment();
+        let keys: Vec<&str> = environment.iter().map(|(key, _)| *key).collect();
+        assert_eq!(
+            keys,
+            [
+                "HOME",
+                "XDG_RUNTIME_DIR",
+                "AGY_CLI_DISABLE_AUTO_UPDATE",
+                "CARGO_BUILD_JOBS"
+            ]
+        );
+        let u = unit(12, &conn());
+        assert!(
+            !u.contains("EnvironmentFile"),
+            "the model key stays in the drop-in"
+        );
+        for (key, value) in environment {
+            assert!(!key.contains("KEY") && !key.contains("TOKEN"), "{key}");
+            assert!(u.contains(&format!("\nEnvironment={key}={value}\n")));
+        }
     }
 
     #[test]

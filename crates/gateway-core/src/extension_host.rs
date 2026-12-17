@@ -686,6 +686,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 application,
                 command,
                 merge_round,
+                branch: None,
             };
             let output = crate::operations::send_action(
                 &self.state,

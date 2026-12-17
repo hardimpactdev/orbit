@@ -1,10 +1,13 @@
 //! `instance.check`: the Project's `task_check` command, run in the task clone with `vmpal exec --cwd`.
 //!
-//! The same contract as the Linux executor (`executor/instance/check.rs`): the command runs only when the guest's HEAD is
-//! the candidate commit and its work tree is clean, and the answer is the command's exit status with the last 16 KiB of its
-//! combined output. The guest's own Git configuration cannot run a program before that verification
-//! ([`HardenedGit`]). VMPal's `exec` has no standard input, so the command is one more argument of the launcher.
+//! The same contract as the Linux executor (`executor/instance/check.rs`, through [`task_check`]): the command runs only
+//! when the guest's HEAD is the candidate commit, on the order's branch when it names one, and its work tree is clean;
+//! the answer is the command's exit status with the last 16 KiB of its combined output. A checkout that differs, before
+//! the command or after a command that exited 0, is a failed check that says what differs, for the task agent to fix.
+//! The guest's own Git configuration cannot run a program before that verification ([`HardenedGit`]). VMPal's `exec`
+//! has no standard input, so the command is one more argument of the launcher.
 
+use orbit_agent::task_check;
 use orbit_git::HardenedGit;
 use orbit_proto::ActionError;
 use orbit_proto::instance_check::{Check, Checked, TIMEOUT};
@@ -14,28 +17,48 @@ use super::git::parse;
 use super::guest::{GuestVm, SCRIPT_TIMEOUT, in_workspace};
 use super::lifecycle::{CmdOutput, Host};
 
-/// What the launcher prints once the guest is verified, before the Project command runs.
-const VERIFIED: char = '\u{1}';
+/// `$1` is the candidate commit, `$2` the application folder, `$3` the Project command and `$4` the branch or empty.
+const LAUNCH_HEAD: &str = r#"
+branch=$4
+"#;
 
-/// `$1` is the candidate commit, `$2` the application folder and `$3` the Project command. The command writes to a
-/// private file whose tail is printed after the verification byte, so a command that closes or floods its output cannot
-/// hide the status and the answer stays bounded. Git runs through `orbit_git`: the workspace's own configuration cannot
-/// start a program (`core.fsmonitor`, hooks) before the verification, nor hide changes behind `core.worktree` or
-/// `core.excludesFile`.
-const LAUNCH_BODY: &str = r#"
-candidate=$(orbit_git rev-parse --verify "$1^{commit}")
-head=$(orbit_git rev-parse --verify HEAD)
-status=$(orbit_git -c core.excludesFile=/dev/null status --porcelain --untracked-files=normal --ignore-submodules=none)
-[[ "$candidate" == "$1" && "$head" == "$1" && -z "$status" ]] || exit 1
+/// The command writes to a private file whose tail is printed after the verification byte, so a command that closes or
+/// floods its output cannot hide the status and the answer stays bounded. It runs in a child, never `exec`, so the
+/// launcher always compares the checkout again after it, and that comparison goes to the same file. The command's `PATH`
+/// adds the guest account's tool folders and Homebrew's, as the host's user `PATH` does.
+const LAUNCH_RUN: &str = r#"
 cd -- "$2"
 log=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/orbit-check.XXXXXX")
 trap '/bin/rm -f -- "$log"' EXIT
 printf '\001'
 code=0
-/bin/bash -e -c "$3" >"$log" 2>&1 || code=$?
+(
+  home=${HOME:-$(cd ~ && pwd)}
+  PATH="$home/.vite-plus/bin:$home/.local/bin:$home/.cargo/bin:$home/.bun/bin:/opt/homebrew/bin:/opt/homebrew/sbin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+  export PATH
+  exec /bin/bash -e -c "$3"
+) >"$log" 2>&1 || code=$?
+{
+"#;
+
+const LAUNCH_TAIL: &str = r#"
+} >>"$log"
 /usr/bin/tail -c 16384 "$log"
 exit "$code"
 "#;
+
+/// The launcher: [`HardenedGit::SHELL_PREAMBLE`], [`task_check::CHECKOUT_DRIFT`], the comparison before the command, the
+/// command, and the comparison after it. Git runs through `orbit_git`: the workspace's own configuration cannot start a
+/// program (`core.fsmonitor`, hooks) before the verification, nor hide changes behind `core.worktree` or
+/// `core.excludesFile`.
+fn launch_script() -> String {
+    HardenedGit::script(&format!(
+        "{}{LAUNCH_HEAD}{}{LAUNCH_RUN}{}{LAUNCH_TAIL}",
+        task_check::CHECKOUT_DRIFT,
+        task_check::before_command(),
+        task_check::after_command(),
+    ))
+}
 
 /// Whether the guest's `$3` holds both the prior PR head (`$1`) and the pinned default-branch commit (`$2`).
 const MERGED_BODY: &str = r#"
@@ -51,13 +74,22 @@ fn invalid() -> ActionError {
 }
 
 /// What the launcher's run means: the command ran (the verification byte leads), the guest was not as the delivery
-/// names it (nothing ran), or VMPal could not run the launcher at all.
+/// names it (the refusal byte leads, and nothing ran), or the launcher or VMPal stopped before a verdict.
 fn interpret(output: &CmdOutput) -> Result<Checked, ActionError> {
-    if let Some(tail) = output.stdout.strip_prefix(VERIFIED) {
-        return Ok(Checked {
-            exit_code: i64::from(output.code.unwrap_or(1)),
-            output: tail.to_owned(),
-        });
+    match task_check::verdict(output.stdout.as_bytes()) {
+        task_check::Verdict::Ran(tail) => {
+            return Ok(Checked {
+                exit_code: i64::from(output.code.unwrap_or(1)),
+                output: String::from_utf8_lossy(tail).into_owned(),
+            });
+        }
+        task_check::Verdict::Refused(drift) => {
+            return Ok(Checked {
+                exit_code: 1,
+                output: String::from_utf8_lossy(drift).into_owned(),
+            });
+        }
+        task_check::Verdict::Unverified => {}
     }
     // 124 is VMPal's timeout and 125 its failure to run the command: no guest verdict either way.
     if matches!(output.code, Some(124 | 125) | None) {
@@ -68,7 +100,7 @@ fn interpret(output: &CmdOutput) -> Result<Checked, ActionError> {
     }
     Err(ActionError::coded(
         "instance.check_candidate_unavailable",
-        "The delivery must name the current commit in a clean task checkout with an accessible application folder.",
+        "Could not read the task checkout or reach the application folder in the Instance.",
     ))
 }
 
@@ -82,6 +114,8 @@ pub(crate) fn run(host: &dyn Host, params: &Value) -> Result<Value, ActionError>
     if !in_workspace(&order.application) {
         return Err(invalid());
     }
+    let branch = task_check::branch_argument(order.branch.as_deref())
+        .map_err(|_| ActionError::coded("instance.check_input_invalid", "Invalid task branch."))?;
     let guest = GuestVm::new(host, order.instance_id);
     let candidate = order.candidate_commit.as_str();
     if let Some(round) = &order.merge_round {
@@ -100,7 +134,7 @@ pub(crate) fn run(host: &dyn Host, params: &Value) -> Result<Value, ActionError>
         }
     }
     let command = order.command.as_deref().unwrap_or(":");
-    let launch = HardenedGit::script(LAUNCH_BODY);
+    let launch = launch_script();
     let output = guest
         .exec(
             vec![
@@ -111,6 +145,7 @@ pub(crate) fn run(host: &dyn Host, params: &Value) -> Result<Value, ActionError>
                 candidate.into(),
                 order.application.clone(),
                 command.into(),
+                branch.into(),
             ],
             TIMEOUT,
         )
@@ -156,13 +191,131 @@ mod tests {
         let failed = checked(&guest, &first, "echo failure >&2; exit 7").expect("ran");
         assert_eq!((failed.exit_code, failed.output.as_str()), (7, "failure\n"));
 
-        // Neither a dirty tree nor a stale commit runs anything.
+        // Neither a dirty tree nor a stale commit runs anything; each is a failed check that says what differs.
         std::fs::write(guest.workspace.join("app/version"), "second").expect("write");
-        let dirty = checked(&guest, &first, "echo ran").expect_err("dirty");
-        assert_eq!(dirty.code(), "instance.check_candidate_unavailable");
-        guest.git(&["commit", "-qam", "second"]);
-        let stale = checked(&guest, &first, "echo ran").expect_err("stale");
-        assert_eq!(stale.code(), "instance.check_candidate_unavailable");
+        let dirty = checked(&guest, &first, "echo ran").expect("refused");
+        assert_eq!(dirty.exit_code, 1);
+        assert!(dirty.output.starts_with(task_check::BEFORE_HEADING));
+        assert!(
+            dirty.output.contains(" M app/version\n"),
+            "{}",
+            dirty.output
+        );
+        assert!(!dirty.output.contains("ran"), "{}", dirty.output);
+        let second = guest.commit_file("app/version", "second");
+        let stale = checked(&guest, &first, "echo ran").expect("refused");
+        assert_eq!(stale.exit_code, 1);
+        assert!(
+            stale
+                .output
+                .contains(&format!("expected HEAD {first}, got {second}\n")),
+            "{}",
+            stale.output
+        );
+    }
+
+    fn checked_on(
+        host: &LocalGuest,
+        commit: &str,
+        branch: &str,
+        command: &str,
+    ) -> Result<Checked, ActionError> {
+        let mut value = order(commit, Some(command));
+        value["branch"] = json!(branch);
+        Ok(serde_json::from_value(run(host, &value)?).expect("checked"))
+    }
+
+    #[test]
+    fn a_named_branch_must_be_checked_out() {
+        let guest = LocalGuest::new();
+        let first = guest.repository();
+        assert_eq!(
+            checked_on(&guest, &first, "task", "true")
+                .expect("ran")
+                .exit_code,
+            0
+        );
+        guest.git(&["checkout", "-q", "-b", "other"]);
+        let wrong = checked_on(&guest, &first, "task", "echo ran").expect("refused");
+        assert_eq!(wrong.exit_code, 1);
+        assert!(
+            wrong
+                .output
+                .contains("expected branch 'task', got 'other'\n"),
+            "{}",
+            wrong.output
+        );
+        guest.git(&["checkout", "-q", "--detach"]);
+        let detached = checked_on(&guest, &first, "task", "echo ran").expect("refused");
+        assert_eq!(detached.exit_code, 1);
+        assert!(
+            detached
+                .output
+                .contains("expected branch 'task', but HEAD is detached\n"),
+            "{}",
+            detached.output
+        );
+        // Without a branch the order keeps the older contract.
+        assert_eq!(checked(&guest, &first, "true").expect("ran").exit_code, 0);
+        for bad in ["../foo", "-bad", "", "a\nb"] {
+            let error = checked_on(&guest, &first, bad, "true").expect_err(bad);
+            assert_eq!(error.code(), "instance.check_input_invalid", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_passing_command_that_changes_the_checkout_fails_the_check() {
+        let guest = LocalGuest::new();
+        let first = guest.repository();
+        let untracked =
+            checked_on(&guest, &first, "task", "echo built; touch artifact").expect("ran");
+        assert_eq!(untracked.exit_code, 1);
+        assert!(
+            untracked.output.starts_with("built\n"),
+            "{}",
+            untracked.output
+        );
+        assert!(untracked.output.contains(task_check::AFTER_PASS_HEADING));
+        assert!(
+            untracked.output.contains("?? app/artifact\n"),
+            "{}",
+            untracked.output
+        );
+        std::fs::remove_file(guest.workspace.join("app/artifact")).expect("remove");
+
+        let switched =
+            checked_on(&guest, &first, "task", "git switch -q -c elsewhere").expect("ran");
+        assert_eq!(switched.exit_code, 1);
+        assert!(
+            switched
+                .output
+                .contains("expected branch 'task', got 'elsewhere'\n")
+        );
+        guest.git(&["checkout", "-q", "task"]);
+
+        // A failing command keeps its status, with a note.
+        let failed = checked_on(&guest, &first, "task", "touch artifact; exit 7").expect("ran");
+        assert_eq!(failed.exit_code, 7);
+        assert!(failed.output.contains(task_check::AFTER_FAIL_HEADING));
+        std::fs::remove_file(guest.workspace.join("app/artifact")).expect("remove");
+
+        let clean = checked_on(&guest, &first, "task", "echo ok").expect("ran");
+        assert_eq!((clean.exit_code, clean.output.as_str()), (0, "ok\n"));
+    }
+
+    #[test]
+    fn the_command_path_adds_the_guest_tool_folders_and_homebrew() {
+        let guest = LocalGuest::new();
+        let first = guest.repository();
+        let path = checked(&guest, &first, "printf '%s' \"$PATH\"").expect("ran");
+        let home = guest.home.display().to_string();
+        assert!(
+            path.output.starts_with(&format!(
+                "{home}/.vite-plus/bin:{home}/.local/bin:{home}/.cargo/bin:{home}/.bun/bin:/opt/homebrew/bin:/opt/homebrew/sbin:"
+            )),
+            "{}",
+            path.output
+        );
     }
 
     #[test]
@@ -226,8 +379,13 @@ mod tests {
             excludes.to_str().expect("utf8"),
         ]);
         std::fs::write(guest.workspace.join("app/planted"), "x").expect("write");
-        let hidden = checked(&guest, &first, "echo ran").expect_err("planted file");
-        assert_eq!(hidden.code(), "instance.check_candidate_unavailable");
+        let hidden = checked(&guest, &first, "echo ran").expect("planted file");
+        assert_eq!(hidden.exit_code, 1);
+        assert!(
+            hidden.output.contains("?? app/planted\n"),
+            "{}",
+            hidden.output
+        );
     }
 
     #[test]
@@ -288,6 +446,17 @@ mod tests {
         }
         let unverified = interpret(&output(Some(1), "")).expect_err("not verified");
         assert_eq!(unverified.code(), "instance.check_candidate_unavailable");
+        // A refusal is a failed check for the task agent, whatever the exit status.
+        let refused =
+            interpret(&output(Some(1), "\u{2}expected HEAD a, got b\n")).expect("refused");
+        assert_eq!(
+            (refused.exit_code, refused.output.as_str()),
+            (1, "expected HEAD a, got b\n")
+        );
+        // No repository or application folder is no verdict.
+        let guest = LocalGuest::new();
+        let error = checked(&guest, &"0".repeat(40), "true").expect_err("no repository");
+        assert_eq!(error.code(), "instance.check_candidate_unavailable");
         // A timeout after the command started keeps what it printed.
         let late = interpret(&output(Some(124), "\u{1}partial")).expect("ran");
         assert_eq!((late.exit_code, late.output.as_str()), (124, "partial"));
