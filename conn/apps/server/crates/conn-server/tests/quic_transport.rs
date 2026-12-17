@@ -1,7 +1,8 @@
 //! M2.2 integration tests and repeatable same-clock `--state-dir <tmp>` benchmarks for
 //! `conn-server`'s optional `quinn` QUIC transport:
-//! 1. Concurrent 1 MiB bulk transfer on Stream 2 + LiveFrame token stream on Stream 1 +
-//!    urgent `Stop` RPC on Stream 0 (proving zero HoL blocking vs single-stream WS v3).
+//! 1. Head-of-line isolation: urgent `Stop` RPCs on Stream 0 and a LiveFrame token stream on
+//!    Stream 1 complete while a 2 MiB bulk transfer on Stream 2 is held incomplete, unlike
+//!    single-stream WS v3 (deterministic), plus a same-clock Stop latency benchmark.
 //! 2. Pure-Rust `rcgen` cert persistence + SHA-256 cert pinning rejection + bearer auth check.
 //! 3. Sleep/wake TLS 1.3 session-ticket reconnect + live UDP `rebind` connection migration.
 
@@ -12,9 +13,9 @@ use std::{
 };
 
 use conn_proto::{
-    ClientFrame, LENGTH_PREFIX_BYTES, MAX_WIRE_FRAME_BYTES, PROTOCOL_VERSION_V3, QUIC_ALPN,
-    QuicEndpointInfo, RpcExit, RpcRequest, ServerFrame, StreamChunkItem, StreamLane, WireRequestId,
-    decode_frame_with_limit, encode_frame, parse_length_prefix,
+    ClientFrame, LENGTH_PREFIX_BYTES, LiveFrame, MAX_WIRE_FRAME_BYTES, PROTOCOL_VERSION_V3,
+    QUIC_ALPN, QuicEndpointInfo, RpcExit, RpcRequest, ServerFrame, StreamChunkItem, StreamLane,
+    WireRequestId, decode_frame_with_limit, encode_frame, parse_length_prefix,
 };
 use conn_server::{
     AppState,
@@ -36,7 +37,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 use tokio_tungstenite::{
     connect_async,
@@ -52,7 +53,7 @@ fn temp_state_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// Deterministic high-entropy payload so LZ4 does not collapse the 1 MiB bulk flood.
+/// Deterministic high-entropy payload so LZ4 does not compress the bulk data away.
 fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut out = vec![0u8; len];
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -666,17 +667,25 @@ async fn quic_sleep_wake_reconnect_with_session_resumption_and_ip_port_migration
     c2.conn.close(0u32.into(), b"done");
 }
 
-/// Repeatable M2.2 same-clock HoL-blocking benchmark (`--state-dir <tmp>`):
-/// Runs a concurrent 1 MiB incompressible bulk transfer on Stream 2 alongside a live token stream
-/// on Stream 1 and urgent `Stop` (`orchestration.forceStopThread`) RPCs on Stream 0, comparing
-/// 3-stream QUIC against single-stream WS v3 on the same isolated `conn-server`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
-    const BULK_CHUNKS: usize = 8;
-    const BULK_CHUNK_BYTES: usize = 256 * 1024; // 8 * 256 KiB = 2 MiB total bulk flood (> 1 MiB)
-    const STREAM_TOKENS: usize = 40;
-    const URGENT_STOPS: usize = 10;
+// -------------------------------------------------------------------------
+// M2.2 head-of-line (HoL) fixtures shared by the gated proofs and the timing benchmark.
+// -------------------------------------------------------------------------
 
+/// Live tokens the `orchestration.subscribeThread` fixture streams, 2 ms apart.
+const HOL_STREAM_TOKENS: usize = 40;
+/// Bulk flood: 8 x 256 KiB = 2 MiB of incompressible `BulkPayload` data (> 1 MiB).
+const HOL_BULK_CHUNKS: usize = 8;
+const HOL_BULK_CHUNK_BYTES: usize = 256 * 1024;
+const HOL_SUBSCRIBE_ID: i64 = 1000;
+const HOL_BULK_FIRST_ID: i64 = 2000;
+const HOL_STOP_FIRST_ID: i64 = 3000;
+/// Bound on each wait in the gated proofs. Every awaited event happens in milliseconds; the
+/// bound only turns a lost event into a failure instead of a hang.
+const HOL_STEP: Duration = Duration::from_secs(10);
+
+/// `orchestration.forceStopThread` answers `{"stopped":true}`; `orchestration.subscribeThread`
+/// streams [`HOL_STREAM_TOKENS`] live preview deltas that spell [`hol_expected_live_text`].
+fn hol_method_table() -> MethodTable {
     let mut table = MethodTable::new();
     table.unary("orchestration.forceStopThread", |_, _: Value| async {
         Ok(json!({"stopped": true}))
@@ -684,7 +693,7 @@ async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
     table.stream("orchestration.subscribeThread", |_, _: Value| async move {
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            for i in 0..STREAM_TOKENS {
+            for i in 0..HOL_STREAM_TOKENS {
                 let frame = if i == 0 {
                     json!({
                         "kind": "livePreview",
@@ -713,13 +722,364 @@ async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
         });
         Ok(rx)
     });
+    table
+}
 
-    let server = start_quic_and_http_server("hol-bench", table).await;
-    let bulk_blob = Arc::new(incompressible_bytes(BULK_CHUNK_BYTES, 42));
+fn hol_expected_live_text() -> String {
+    let mut text = "tok0 ".to_owned();
+    for i in 1..HOL_STREAM_TOKENS {
+        text.push_str(&format!("t{i:02}  "));
+    }
+    text
+}
 
-    // -------------------------------------------------------------------------
-    // Baseline: Single-stream WS v3 (bulk + live tokens + urgent Stop share 1 TCP stream)
-    // -------------------------------------------------------------------------
+fn hol_subscribe(thread_id: &str) -> ClientFrame {
+    ClientFrame::Request(RpcRequest {
+        id: WireRequestId::Number(HOL_SUBSCRIBE_ID),
+        tag: "orchestration.subscribeThread".to_owned(),
+        payload_json: format!(r#"{{"threadId":"{thread_id}","acceptLivePreviews":true}}"#)
+            .into_bytes(),
+        headers: Vec::new(),
+        is_notification: false,
+        discard: false,
+    })
+}
+
+fn hol_stop(id: i64, thread_id: &str) -> ClientFrame {
+    ClientFrame::Request(RpcRequest {
+        id: WireRequestId::Number(id),
+        tag: "orchestration.forceStopThread".to_owned(),
+        payload_json: format!(r#"{{"threadId":"{thread_id}"}}"#).into_bytes(),
+        headers: Vec::new(),
+        is_notification: false,
+        discard: false,
+    })
+}
+
+/// Encoded `BulkPayload` frame for bulk chunk `index` (request id `2000 + index`).
+fn hol_bulk_frame(index: usize, blob: &[u8]) -> Vec<u8> {
+    encode_frame(&ClientFrame::BulkPayload {
+        request_id: WireRequestId::Number(HOL_BULK_FIRST_ID + index as i64),
+        data: blob.to_vec(),
+    })
+    .expect("encode bulk payload")
+}
+
+fn length_prefix(frame: &[u8]) -> [u8; LENGTH_PREFIX_BYTES] {
+    u32::try_from(frame.len()).expect("len u32").to_be_bytes()
+}
+
+/// Asserts a real `forceStopThread` success: `Exit::Success` carrying `{"stopped":true}`.
+fn assert_stop_succeeded(id: i64, exit: &RpcExit) {
+    let RpcExit::Success { value_json } = exit else {
+        panic!("Stop {id} must succeed, got {exit:?}");
+    };
+    let value: Value = serde_json::from_slice(value_json).expect("Stop result json");
+    assert_eq!(value, json!({"stopped": true}), "Stop {id} result");
+}
+
+/// Live preview text rebuilt from the `LiveFrame`s one subscription delivered.
+#[derive(Debug, Default)]
+struct LiveText {
+    text: String,
+    tokens: usize,
+    frames: usize,
+}
+
+impl LiveText {
+    fn apply(&mut self, frame: LiveFrame, thread_id: &str) {
+        match frame {
+            LiveFrame::Replace {
+                thread_id: frame_thread,
+                item_id,
+                epoch,
+                text,
+                ..
+            } => {
+                assert_eq!(
+                    (frame_thread.as_str(), item_id.as_str(), epoch),
+                    (thread_id, "hol-item", 1),
+                    "live frame must target the subscribed thread's item"
+                );
+                assert!(self.text.is_empty(), "replace must open the live item");
+                self.text = text;
+            }
+            LiveFrame::Append {
+                thread_id: frame_thread,
+                item_id,
+                epoch,
+                offset,
+                delta,
+                ..
+            } => {
+                assert_eq!(
+                    (frame_thread.as_str(), item_id.as_str(), epoch),
+                    (thread_id, "hol-item", 1),
+                    "live frame must target the subscribed thread's item"
+                );
+                assert_eq!(
+                    offset,
+                    self.text.len() as u64,
+                    "append must continue the live text"
+                );
+                self.text.push_str(&delta);
+            }
+            other => panic!("unexpected live frame {other:?}"),
+        }
+        self.tokens += 1;
+    }
+
+    /// Applies a `Live` or all-`Live` `Chunk` server frame and returns its request id.
+    fn apply_server_frame(&mut self, frame: ServerFrame, thread_id: &str) -> WireRequestId {
+        self.frames += 1;
+        match frame {
+            ServerFrame::Live { request_id, frame } => {
+                self.apply(frame, thread_id);
+                request_id
+            }
+            ServerFrame::Chunk { request_id, items } => {
+                for item in items {
+                    let StreamChunkItem::Live(frame) = item else {
+                        panic!("live subscription chunk carried a non-live item: {item:?}");
+                    };
+                    self.apply(frame, thread_id);
+                }
+                request_id
+            }
+            other => panic!("expected a live frame, got {other:?}"),
+        }
+    }
+}
+
+/// Reads one framed message, returning the read error (such as the connection's close code)
+/// instead of panicking, so a reader task can report what it was still waiting for.
+async fn try_read_framed(
+    recv: &mut quinn::RecvStream,
+) -> Result<ServerFrame, quinn::ReadExactError> {
+    let mut len_buf = [0u8; LENGTH_PREFIX_BYTES];
+    recv.read_exact(&mut len_buf).await?;
+    let len = parse_length_prefix(len_buf, MAX_WIRE_FRAME_BYTES).expect("parse len");
+    let mut payload = vec![0u8; len];
+    recv.read_exact(&mut payload).await?;
+    Ok(decode_frame_with_limit(&payload, MAX_WIRE_FRAME_BYTES).expect("decode server frame"))
+}
+
+/// Stream 0 writer: the only owner of the urgent send stream, so `Stop` requests and live
+/// `Ack`s from other tasks share it in the order they are queued.
+///
+/// Dropping the stream sends FIN and the server ends the session on Stream 0 EOF. Keep a
+/// sender through the final `BulkAck`, then return the stream to the test for explicit teardown.
+fn spawn_urgent_writer(
+    mut send: quinn::SendStream,
+) -> (
+    mpsc::Sender<ClientFrame>,
+    tokio::task::JoinHandle<quinn::SendStream>,
+) {
+    let (tx, mut rx) = mpsc::channel::<ClientFrame>(64);
+    let task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            write_framed(&mut send, &frame).await;
+        }
+        send
+    });
+    (tx, task)
+}
+
+#[derive(Debug)]
+struct ObservedExit {
+    id: i64,
+    exit: RpcExit,
+    at: Instant,
+}
+
+/// Stream 0 reader: forwards every `Exit` with the instant the client observed it. When the
+/// stream ends it forwards the read error, so a wait that is cut short names the close code.
+fn spawn_urgent_exit_reader(
+    mut recv: quinn::RecvStream,
+) -> (
+    mpsc::Receiver<Result<ObservedExit, quinn::ReadExactError>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = mpsc::channel(64);
+    let task = tokio::spawn(async move {
+        loop {
+            let frame = match try_read_framed(&mut recv).await {
+                Ok(frame) => frame,
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+            };
+            let ServerFrame::Exit {
+                request_id: WireRequestId::Number(id),
+                exit,
+            } = frame
+            else {
+                panic!("unexpected frame on the urgent stream: {frame:?}");
+            };
+            let observed = ObservedExit {
+                id,
+                exit,
+                at: Instant::now(),
+            };
+            if tx.send(Ok(observed)).await.is_err() {
+                return;
+            }
+        }
+    });
+    (rx, task)
+}
+
+/// Exits observed on Stream 0, looked up by request id in any arrival order.
+struct ExitLog {
+    rx: mpsc::Receiver<Result<ObservedExit, quinn::ReadExactError>>,
+    seen: Vec<ObservedExit>,
+}
+
+impl ExitLog {
+    fn new(rx: mpsc::Receiver<Result<ObservedExit, quinn::ReadExactError>>) -> Self {
+        Self {
+            rx,
+            seen: Vec::new(),
+        }
+    }
+
+    async fn wait(&mut self, id: i64) -> ObservedExit {
+        loop {
+            if let Some(pos) = self.seen.iter().position(|exit| exit.id == id) {
+                return self.seen.remove(pos);
+            }
+            let next = tokio::time::timeout(HOL_STEP, self.rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no Exit for request {id} within {HOL_STEP:?}"))
+                .expect("urgent reader ended");
+            match next {
+                Ok(exit) => self.seen.push(exit),
+                Err(error) => panic!("Stream 0 closed before the Exit for request {id}: {error:?}"),
+            }
+        }
+    }
+
+    /// Ids of every `Exit` the reader has already forwarded, without waiting.
+    fn ready_ids(&mut self) -> Vec<i64> {
+        while let Ok(next) = self.rx.try_recv() {
+            match next {
+                Ok(exit) => self.seen.push(exit),
+                Err(error) => panic!("Stream 0 closed early: {error:?}"),
+            }
+        }
+        self.seen.iter().map(|exit| exit.id).collect()
+    }
+}
+
+#[derive(Debug)]
+struct ObservedAck {
+    request_id: WireRequestId,
+    received_bytes: u64,
+    at: Instant,
+}
+
+/// Stream 2 reader: collects `expected` `BulkAck`s and publishes how many it has seen.
+fn spawn_bulk_ack_reader(
+    mut recv: quinn::RecvStream,
+    expected: usize,
+) -> (
+    watch::Receiver<usize>,
+    tokio::task::JoinHandle<Vec<ObservedAck>>,
+) {
+    let (count_tx, count_rx) = watch::channel(0usize);
+    let task = tokio::spawn(async move {
+        let mut acks = Vec::with_capacity(expected);
+        while acks.len() < expected {
+            let frame = try_read_framed(&mut recv).await.unwrap_or_else(|error| {
+                panic!(
+                    "bulk stream ended after {}/{expected} BulkAcks: {error:?}",
+                    acks.len()
+                )
+            });
+            match frame {
+                ServerFrame::BulkAck {
+                    request_id,
+                    received_bytes,
+                } => acks.push(ObservedAck {
+                    request_id,
+                    received_bytes,
+                    at: Instant::now(),
+                }),
+                other => panic!("unexpected frame on the bulk stream: {other:?}"),
+            }
+            count_tx.send_replace(acks.len());
+        }
+        acks
+    });
+    (count_rx, task)
+}
+
+/// Asserts the server acked every bulk chunk once, in order, byte for byte.
+fn assert_bulk_acks_exact(acks: &[ObservedAck]) {
+    let ids: Vec<_> = acks.iter().map(|ack| ack.request_id.clone()).collect();
+    let expected_ids: Vec<_> = (0..HOL_BULK_CHUNKS)
+        .map(|i| WireRequestId::Number(HOL_BULK_FIRST_ID + i as i64))
+        .collect();
+    assert_eq!(
+        ids, expected_ids,
+        "every bulk chunk must be acked once, in order"
+    );
+    for ack in acks {
+        assert_eq!(
+            ack.received_bytes, HOL_BULK_CHUNK_BYTES as u64,
+            "BulkAck {:?} must count the whole chunk",
+            ack.request_id
+        );
+    }
+}
+
+#[derive(Debug)]
+struct LiveRun {
+    live: LiveText,
+    gaps_ms: Vec<f64>,
+}
+
+/// Stream 1 reader: rebuilds the live text and acks each frame on Stream 0. The server sends at
+/// most 8 unacked frames per subscription, so completing the stream also needs Stream 0.
+fn spawn_live_reader(
+    mut recv: quinn::RecvStream,
+    thread_id: &'static str,
+    acks: mpsc::Sender<ClientFrame>,
+) -> tokio::task::JoinHandle<LiveRun> {
+    tokio::spawn(async move {
+        let mut live = LiveText::default();
+        let mut gaps_ms = Vec::new();
+        let mut last_at: Option<Instant> = None;
+        while live.tokens < HOL_STREAM_TOKENS {
+            let frame = try_read_framed(&mut recv).await.unwrap_or_else(|error| {
+                panic!(
+                    "live stream ended after {}/{HOL_STREAM_TOKENS} tokens: {error:?}",
+                    live.tokens
+                )
+            });
+            let now = Instant::now();
+            if let Some(prev) = last_at {
+                gaps_ms.push(now.duration_since(prev).as_secs_f64() * 1e3);
+            }
+            last_at = Some(now);
+            let request_id = live.apply_server_frame(frame, thread_id);
+            assert_eq!(
+                request_id,
+                WireRequestId::Number(HOL_SUBSCRIBE_ID),
+                "live frames must belong to the subscription"
+            );
+            acks.send(ClientFrame::Ack { request_id })
+                .await
+                .expect("queue live ack");
+        }
+        LiveRun { live, gaps_ms }
+    })
+}
+
+async fn connect_ws_v3(
+    server: &QuicTestServer,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
     let ws_url = format!("ws://{}/ws?orchestrationProtocol=3", server.http_addr);
     let mut req = ws_url.into_client_request().expect("ws url");
     req.headers_mut().insert(
@@ -727,75 +1087,455 @@ async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
         HeaderValue::from_str(&format!("Bearer {}", server.bearer)).expect("auth header"),
     );
     let (ws, _) = connect_async(req).await.expect("connect ws v3");
-    let (mut ws_tx, mut ws_rx) = ws.split();
+    ws
+}
 
-    // Queue 8 x 256 KiB = 2 MiB bulk payloads into the single TCP/WS pipe, immediately followed
-    // by subscribeThread + urgent Stop RPCs so they experience real single-stream HoL queueing.
+/// Deterministic M2.2 HoL isolation proof, with no timing assertion.
+///
+/// The client writes bulk chunks 0-3 in full on Stream 2, then the length prefix and the first
+/// half of chunk 4, and holds the rest. The server's real bulk reader cannot finish chunk 4, so
+/// chunks 4-7 (1 MiB) stay outstanding. While they are held:
+/// - 10 urgent `Stop` RPCs on Stream 0 each return `{"stopped":true}`;
+/// - the subscription delivers all 40 live tokens on Stream 1, with its acks on Stream 0;
+/// - the server acks chunks 0-3 and no later chunk.
+///
+/// Negative control: a `Stop` queued on Stream 2 behind the held remainder is the same RPC on the
+/// same connection, but it is not answered until the gate opens. A gate that leaked bulk bytes
+/// early would fail that check and the outstanding-bulk checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_stop_and_live_complete_while_a_bulk_frame_is_held_incomplete() {
+    const GATED_CHUNK: usize = HOL_BULK_CHUNKS / 2;
+    const URGENT_STOPS: usize = 10;
+    const CONTROL_STOP_ID: i64 = 4000;
+    const THREAD: &str = "t-hol-gated";
+
+    let server = start_quic_and_http_server("hol-gated", hol_method_table()).await;
+    let quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.quic_info.port);
+    let tls = build_client_tls(&server.quic_info.cert_sha256);
+    let ThreeStreamClient {
+        endpoint: _endpoint,
+        conn,
+        urgent_send,
+        urgent_recv,
+        _realtime_send,
+        realtime_recv,
+        bulk_send,
+        bulk_recv,
+    } = connect_three_streams(quic_addr, tls, &server.bearer).await;
+
+    let (urgent_tx, urgent_writer) = spawn_urgent_writer(urgent_send);
+    let (exit_rx, urgent_reader) = spawn_urgent_exit_reader(urgent_recv);
+    let mut exits = ExitLog::new(exit_rx);
+    let (mut acked, bulk_reader) = spawn_bulk_ack_reader(bulk_recv, HOL_BULK_CHUNKS);
+
+    let blob = incompressible_bytes(HOL_BULK_CHUNK_BYTES, 42);
+    let (parked_tx, parked_rx) = oneshot::channel::<usize>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (control_tx, control_rx) = oneshot::channel::<ClientFrame>();
+    let bulk_writer = tokio::spawn(async move {
+        let mut send = bulk_send;
+        let mut parked_tx = Some(parked_tx);
+        let mut release_rx = Some(release_rx);
+        for i in 0..HOL_BULK_CHUNKS {
+            let frame = hol_bulk_frame(i, &blob);
+            send.write_all(&length_prefix(&frame))
+                .await
+                .expect("write bulk length prefix");
+            if i == GATED_CHUNK {
+                let (head, tail) = frame.split_at(frame.len() / 2);
+                send.write_all(head).await.expect("write held chunk head");
+                if let Some(parked) = parked_tx.take() {
+                    parked.send(tail.len()).expect("report parked bulk");
+                }
+                if let Some(release) = release_rx.take() {
+                    release.await.expect("bulk gate release");
+                }
+                send.write_all(tail).await.expect("write held chunk tail");
+            } else {
+                send.write_all(&frame).await.expect("write bulk chunk");
+            }
+        }
+        // Negative control: the same Stop RPC, queued on Stream 2 behind the held remainder.
+        let control = control_rx.await.expect("Stop queued behind bulk");
+        write_framed(&mut send, &control).await;
+        send
+    });
+
+    let held_bytes = tokio::time::timeout(HOL_STEP, parked_rx)
+        .await
+        .expect("bulk writer parks inside chunk 4")
+        .expect("bulk writer alive");
+
+    // Establish that the server is consuming this transfer before testing either other lane.
+    assert!(held_bytes > 0, "the gate must withhold actual bulk bytes");
+    tokio::time::timeout(HOL_STEP, acked.wait_for(|n| *n >= GATED_CHUNK))
+        .await
+        .expect("server acks every chunk before the gate")
+        .expect("bulk reader alive");
+    // Queue the same RPC on the blocked writer before issuing any urgent Stop.
+    control_tx
+        .send(hol_stop(CONTROL_STOP_ID, THREAD))
+        .expect("queue control Stop");
+    let live_reader = spawn_live_reader(realtime_recv, THREAD, urgent_tx.clone());
+    urgent_tx
+        .send(hol_subscribe(THREAD))
+        .await
+        .expect("queue subscribe");
+    for i in 0..URGENT_STOPS {
+        let id = HOL_STOP_FIRST_ID + i as i64;
+        let stop = hol_stop(id, THREAD);
+        assert_eq!(StreamLane::for_client_frame(&stop), StreamLane::Urgent);
+        urgent_tx.send(stop).await.expect("queue Stop");
+        let observed = exits.wait(id).await;
+        assert_stop_succeeded(id, &observed.exit);
+    }
+    let live_run = tokio::time::timeout(HOL_STEP, live_reader)
+        .await
+        .expect("all live tokens arrive while bulk is held")
+        .expect("live reader");
+    assert_eq!(live_run.live.tokens, HOL_STREAM_TOKENS, "live token count");
+    assert_eq!(live_run.live.text, hol_expected_live_text(), "live text");
+    let subscribe_exit = exits.wait(HOL_SUBSCRIBE_ID).await;
+    assert!(
+        matches!(subscribe_exit.exit, RpcExit::Success { .. }),
+        "the live subscription must complete, got {:?}",
+        subscribe_exit.exit
+    );
+
+    // The writer is still parked after all urgent and live responses have arrived.
+    assert_eq!(
+        *acked.borrow(),
+        GATED_CHUNK,
+        "no BulkAck may arrive for the held chunk or later chunks"
+    );
+    assert!(
+        !bulk_writer.is_finished(),
+        "the bulk writer must still hold {held_bytes} bytes of chunk {GATED_CHUNK}"
+    );
+    assert!(
+        !exits.ready_ids().contains(&CONTROL_STOP_ID),
+        "negative control: a Stop queued behind the held bulk bytes on Stream 2 must not be answered while they are held"
+    );
+
+    let released_at = Instant::now();
+    release_tx.send(()).expect("release bulk gate");
+
+    let _bulk_send = tokio::time::timeout(HOL_STEP, bulk_writer)
+        .await
+        .expect("bulk writer finishes after release")
+        .expect("bulk writer");
+    let acks = tokio::time::timeout(HOL_STEP, bulk_reader)
+        .await
+        .expect("every bulk chunk acked after release")
+        .expect("bulk reader");
+    assert_bulk_acks_exact(&acks);
+    let control_exit = exits.wait(CONTROL_STOP_ID).await;
+    assert_stop_succeeded(CONTROL_STOP_ID, &control_exit.exit);
+
+    // All urgent and live replies and the first four acks were awaited before release.
+    for ack in &acks[GATED_CHUNK..] {
+        assert!(
+            ack.at >= released_at,
+            "bulk acknowledgement arrived before release"
+        );
+    }
+    assert!(
+        control_exit.at >= released_at,
+        "control Stop bypassed the bulk gate"
+    );
+
+    println!(
+        "\n=== M2.2 Gated HoL Isolation Proof (isolated --state-dir={}) ===\n[held] chunk {GATED_CHUNK} tail={held_bytes} B + {} later chunks outstanding | Stream 0: {URGENT_STOPS}/{URGENT_STOPS} Stop ok while held | Stream 1: {} tokens in {} frames while held | Stream 2 control Stop: answered only after release\n",
+        server.state_dir.display(),
+        HOL_BULK_CHUNKS - GATED_CHUNK - 1,
+        live_run.live.tokens,
+        live_run.live.frames,
+    );
+
+    // Every required response is read: now finish Stream 0 and surface any writer or reader error.
+    drop(urgent_tx);
+    let _urgent_send = tokio::time::timeout(HOL_STEP, urgent_writer)
+        .await
+        .expect("urgent writer finishes")
+        .expect("urgent writer");
+    conn.close(0u32.into(), b"done");
+    urgent_reader.await.expect("urgent reader");
+}
+
+/// Split one binary WS message at the same offset as the QUIC payload. A second data
+/// message on this connection must wait for the final continuation frame.
+fn ws_bulk_parts(bytes: &[u8]) -> [Message; 2] {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    let (head, tail) = bytes.split_at(bytes.len() / 2);
+    [
+        Message::Frame(Frame::message(
+            head.to_vec(),
+            OpCode::Data(Data::Binary),
+            false,
+        )),
+        Message::Frame(Frame::message(
+            tail.to_vec(),
+            OpCode::Data(Data::Continue),
+            true,
+        )),
+    ]
+}
+
+/// Single-stream WS v3 contrast for the gated QUIC proof: the same Stop, issued while bulk chunk
+/// 4 is held, waits behind it on the one TCP stream. The server answers it only after it has
+/// read and acked every queued bulk chunk, so the order of replies is fixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_v3_single_stream_answers_stop_only_after_the_held_bulk_chunk() {
+    const GATED_CHUNK: usize = HOL_BULK_CHUNKS / 2;
+    const STOP_ID: i64 = HOL_STOP_FIRST_ID;
+
+    #[derive(Debug, PartialEq)]
+    enum Reply {
+        BulkAck(i64, u64),
+        Exit(i64),
+    }
+
+    let server = start_quic_and_http_server("hol-gated-ws", hol_method_table()).await;
+    let (mut ws_tx, mut ws_rx) = connect_ws_v3(&server).await.split();
+
+    let blob = incompressible_bytes(HOL_BULK_CHUNK_BYTES, 42);
+    let (parked_tx, parked_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (queued_tx, mut queued_rx) = mpsc::channel::<ClientFrame>(4);
+    let writer = tokio::spawn(async move {
+        let mut parked_tx = Some(parked_tx);
+        let mut release_rx = Some(release_rx);
+        for i in 0..HOL_BULK_CHUNKS {
+            let frame = hol_bulk_frame(i, &blob);
+            let remaining = if i == GATED_CHUNK {
+                let [head, tail] = ws_bulk_parts(&frame);
+                ws_tx.send(head).await.expect("send held WS chunk head");
+                if let Some(parked) = parked_tx.take() {
+                    parked.send(()).expect("report parked bulk");
+                }
+                if let Some(release) = release_rx.take() {
+                    release.await.expect("bulk gate release");
+                }
+                tail
+            } else {
+                Message::Binary(frame.into())
+            };
+            ws_tx.send(remaining).await.expect("send bulk");
+        }
+        // One ordered stream: frames issued while the gate was closed follow the held bulk.
+        while let Some(frame) = queued_rx.recv().await {
+            let bytes = encode_frame(&frame).expect("encode queued frame");
+            ws_tx
+                .send(Message::Binary(bytes.into()))
+                .await
+                .expect("send queued frame");
+        }
+        ws_tx
+    });
+
+    tokio::time::timeout(HOL_STEP, parked_rx)
+        .await
+        .expect("ws writer parks inside chunk 4")
+        .expect("ws writer alive");
+    queued_tx
+        .send(hol_stop(STOP_ID, "t-hol-gated-ws"))
+        .await
+        .expect("issue Stop while bulk is held");
+    drop(queued_tx);
+
+    let mut next_reply = async || -> Reply {
+        let message = tokio::time::timeout(HOL_STEP, ws_rx.next())
+            .await
+            .expect("ws reply within bound")
+            .expect("ws open")
+            .expect("ws frame");
+        let Message::Binary(bytes) = message else {
+            panic!("expected a binary v3 frame, got {message:?}");
+        };
+        match decode_frame_with_limit(&bytes, MAX_WIRE_FRAME_BYTES).expect("decode ws v3") {
+            ServerFrame::BulkAck {
+                request_id: WireRequestId::Number(id),
+                received_bytes,
+            } => Reply::BulkAck(id, received_bytes),
+            ServerFrame::Exit {
+                request_id: WireRequestId::Number(id),
+                exit,
+            } => {
+                assert_stop_succeeded(id, &exit);
+                Reply::Exit(id)
+            }
+            other => panic!("unexpected ws v3 frame: {other:?}"),
+        }
+    };
+
+    let mut replies = Vec::new();
+    while replies.len() < GATED_CHUNK {
+        replies.push(next_reply().await);
+    }
+    release_tx.send(()).expect("release bulk gate");
+    while replies.last() != Some(&Reply::Exit(STOP_ID)) {
+        replies.push(next_reply().await);
+    }
+
+    let mut expected: Vec<Reply> = (0..HOL_BULK_CHUNKS)
+        .map(|i| Reply::BulkAck(HOL_BULK_FIRST_ID + i as i64, HOL_BULK_CHUNK_BYTES as u64))
+        .collect();
+    expected.push(Reply::Exit(STOP_ID));
+    assert_eq!(
+        replies, expected,
+        "single-stream WS v3 answers the Stop only after every held bulk chunk is acked"
+    );
+
+    let _ws_tx = tokio::time::timeout(HOL_STEP, writer)
+        .await
+        .expect("ws writer finishes")
+        .expect("ws writer");
+}
+
+/// Paired benchmark rounds. Each round runs one WS and one QUIC 2 MiB transfer, so the pooled
+/// comparison has 5 x 8 = 40 matched Stop samples per transport.
+const HOL_BENCH_ROUNDS: usize = 5;
+/// Fewest matched samples the pooled tail check accepts. At 40, the nearest-rank p95 is the 38th
+/// smallest sample, so up to two isolated slow Stops cannot decide it.
+const HOL_MIN_TAIL_SAMPLES: usize = 40;
+
+/// Nearest-rank percentile: the smallest sample with at least `pct` of all samples at or below it.
+fn nearest_rank_ms(samples: &[f64], pct: f64) -> f64 {
+    assert!(!samples.is_empty(), "nearest rank needs samples");
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let rank = (pct * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RelativeStopLatency {
+    ws_p50: f64,
+    ws_p95: f64,
+    quic_p50: f64,
+    quic_p95: f64,
+}
+
+/// Compares matched QUIC and WS Stop latencies. QUIC must be faster at the median and at the
+/// nearest-rank p95. With at least [`HOL_MIN_TAIL_SAMPLES`] samples, a sustained tail regression
+/// (more than 5% of QUIC Stops slower than the WS p95) fails, while one or two isolated stalls
+/// do not.
+fn check_relative_stop_latency(ws: &[f64], quic: &[f64]) -> Result<RelativeStopLatency, String> {
+    if ws.len() != quic.len() || quic.len() < HOL_MIN_TAIL_SAMPLES {
+        return Err(format!(
+            "need {HOL_MIN_TAIL_SAMPLES}+ matched samples, got WS {} and QUIC {}",
+            ws.len(),
+            quic.len()
+        ));
+    }
+    let stats = RelativeStopLatency {
+        ws_p50: nearest_rank_ms(ws, 0.50),
+        ws_p95: nearest_rank_ms(ws, 0.95),
+        quic_p50: nearest_rank_ms(quic, 0.50),
+        quic_p95: nearest_rank_ms(quic, 0.95),
+    };
+    if stats.quic_p50 >= stats.ws_p50 {
+        return Err(format!(
+            "QUIC Stop p50 {:.2}ms is not below single-stream WS p50 {:.2}ms",
+            stats.quic_p50, stats.ws_p50
+        ));
+    }
+    if stats.quic_p95 >= stats.ws_p95 {
+        return Err(format!(
+            "QUIC Stop p95 {:.2}ms is not below single-stream WS p95 {:.2}ms over {} matched samples",
+            stats.quic_p95,
+            stats.ws_p95,
+            quic.len()
+        ));
+    }
+    Ok(stats)
+}
+
+/// Deterministic check of the pooled tail rule, with sample shapes from local runs of the
+/// benchmark (WS 41-56 ms, QUIC 3-6.5 ms).
+#[test]
+fn relative_stop_tail_check_tolerates_isolated_stalls_and_fails_sustained_regressions() {
+    let ws: Vec<f64> = (0..40)
+        .map(|i| 41.0 + ((i * 7) % 40) as f64 * 0.375)
+        .collect();
+    let quic: Vec<f64> = (0..40)
+        .map(|i| 3.0 + ((i * 11) % 40) as f64 * 0.0875)
+        .collect();
+    check_relative_stop_latency(&ws, &quic).expect("typical samples pass");
+
+    let with_stalls = |indices: &[usize], ms: f64| {
+        let mut samples = quic.clone();
+        for &i in indices {
+            samples[i] = ms;
+        }
+        samples
+    };
+    // The 10-sample max failed on one ~60 ms stall; the pooled p95 tolerates one or two.
+    check_relative_stop_latency(&ws, &with_stalls(&[17], 60.0)).expect("one isolated stall");
+    check_relative_stop_latency(&ws, &with_stalls(&[5, 30], 80.0)).expect("two isolated stalls");
+
+    // Three of 40 Stops (7.5%) slower than the WS p95 is a sustained tail regression.
+    let error = check_relative_stop_latency(&ws, &with_stalls(&[5, 17, 30], 60.0))
+        .expect_err("three stalls must fail");
+    assert!(error.contains("p95"), "tail failure names p95: {error}");
+    // One slow Stop per 8-Stop round (12.5%), each 80 ms, still under the absolute 150 ms bound.
+    let error = check_relative_stop_latency(&ws, &with_stalls(&[7, 15, 23, 31, 39], 80.0))
+        .expect_err("a stall in every round must fail");
+    assert!(error.contains("p95"), "tail failure names p95: {error}");
+    // A QUIC that is no faster than WS fails at the median.
+    let regressed: Vec<f64> = ws.iter().map(|ms| ms + 1.0).collect();
+    let error = check_relative_stop_latency(&ws, &regressed).expect_err("median regression");
+    assert!(error.contains("p50"), "median failure names p50: {error}");
+    // Too few samples would turn p95 back into the maximum.
+    check_relative_stop_latency(&ws[..8], &quic[..8]).expect_err("8 samples are refused");
+    check_relative_stop_latency(&ws, &quic[..39]).expect_err("samples must be matched");
+}
+
+/// One transport's Stop latencies for one 2 MiB round, indexed by bulk chunk.
+#[derive(Debug)]
+struct HolRound {
+    stop_ms: Vec<f64>,
+    live_gaps_ms: Vec<f64>,
+    stops_ahead_of_ack: usize,
+    total_ms: f64,
+}
+
+/// One single-stream WS v3 round: bulk, live tokens and urgent Stops share one TCP stream.
+/// Stop `i` is queued once bulk message `i` is half written; its clock starts there, and it can
+/// only be sent after the message's final frame.
+async fn ws_hol_round(server: &QuicTestServer, bulk_frames: &Arc<[Vec<u8>]>) -> HolRound {
+    let expected_bulk = (HOL_BULK_CHUNKS * HOL_BULK_CHUNK_BYTES) as u64;
+    let (mut ws_tx, mut ws_rx) = connect_ws_v3(server).await.split();
+
     let ws_start = Instant::now();
-    let mut ws_stop_sent = Vec::with_capacity(URGENT_STOPS);
-    let mut ws_stop_latencies_ms = Vec::with_capacity(URGENT_STOPS);
+    let mut ws_stop_sent = std::collections::BTreeMap::new();
+    let mut ws_stop_latencies = std::collections::BTreeMap::new();
+    let mut ws_stop_exit_at = Vec::with_capacity(HOL_BULK_CHUNKS);
+    let mut ws_acks = Vec::with_capacity(HOL_BULK_CHUNKS);
 
-    let ws_sender_blob = bulk_blob.clone();
+    let ws_bulk_frames = bulk_frames.clone();
     let (ws_ack_tx, mut ws_ack_rx) = mpsc::channel::<WireRequestId>(64);
     let (ws_sent_tx, mut ws_sent_rx) = mpsc::channel::<(i64, Instant)>(32);
     let ws_write_task = tokio::spawn(async move {
-        // Interleave bulk chunks with urgent Stop RPCs & subscribeThread on the single stream.
-        let sub = encode_frame(&ClientFrame::Request(RpcRequest {
-            id: WireRequestId::Number(1000),
-            tag: "orchestration.subscribeThread".to_owned(),
-            payload_json: br#"{"threadId":"t-hol","acceptLivePreviews":true}"#.to_vec(),
-            headers: Vec::new(),
-            is_notification: false,
-            discard: false,
-        }))
-        .expect("encode sub");
+        let sub = encode_frame(&hol_subscribe("t-hol")).expect("encode sub");
         ws_tx
             .send(Message::Binary(sub.into()))
             .await
             .expect("send sub");
 
-        for i in 0..BULK_CHUNKS {
-            let bulk = encode_frame(&ClientFrame::BulkPayload {
-                request_id: WireRequestId::Number(2000 + i as i64),
-                data: (*ws_sender_blob).clone(),
-            })
-            .expect("encode bulk");
-            ws_tx
-                .send(Message::Binary(bulk.into()))
+        for (i, frame) in ws_bulk_frames.iter().enumerate() {
+            let [head, tail] = ws_bulk_parts(frame);
+            let stop_id = HOL_STOP_FIRST_ID + i as i64;
+            let stop = encode_frame(&hol_stop(stop_id, "t-hol")).expect("encode stop");
+            ws_tx.send(head).await.expect("send WS bulk head");
+            ws_sent_tx
+                .send((stop_id, Instant::now()))
                 .await
-                .expect("send bulk");
-            if i < URGENT_STOPS {
-                let stop_id = 3000 + i as i64;
-                let sent_at = Instant::now();
-                let _ = ws_sent_tx.send((stop_id, sent_at)).await;
-                let stop = encode_frame(&ClientFrame::Request(RpcRequest {
-                    id: WireRequestId::Number(stop_id),
-                    tag: "orchestration.forceStopThread".to_owned(),
-                    payload_json: br#"{"threadId":"t-hol"}"#.to_vec(),
-                    headers: Vec::new(),
-                    is_notification: false,
-                    discard: false,
-                }))
-                .expect("encode stop");
-                ws_tx
-                    .send(Message::Binary(stop.into()))
-                    .await
-                    .expect("send stop");
-            }
-        }
-        for i in BULK_CHUNKS..URGENT_STOPS {
-            let stop_id = 3000 + i as i64;
-            let sent_at = Instant::now();
-            let _ = ws_sent_tx.send((stop_id, sent_at)).await;
-            let stop = encode_frame(&ClientFrame::Request(RpcRequest {
-                id: WireRequestId::Number(stop_id),
-                tag: "orchestration.forceStopThread".to_owned(),
-                payload_json: br#"{"threadId":"t-hol"}"#.to_vec(),
-                headers: Vec::new(),
-                is_notification: false,
-                discard: false,
-            }))
-            .expect("encode stop");
+                .expect("record Stop start");
+            ws_tx.send(tail).await.expect("send WS bulk tail");
             ws_tx
                 .send(Message::Binary(stop.into()))
                 .await
@@ -803,278 +1543,307 @@ async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
         }
         while let Some(ack_id) = ws_ack_rx.recv().await {
             let ack = encode_frame(&ClientFrame::Ack { request_id: ack_id }).expect("ack");
-            if ws_tx.send(Message::Binary(ack.into())).await.is_err() {
-                break;
-            }
+            ws_tx
+                .send(Message::Binary(ack.into()))
+                .await
+                .expect("send live ack");
         }
     });
 
-    let mut ws_bulk_bytes: u64 = 0;
-    let mut ws_live_count: usize = 0;
+    let mut ws_live = LiveText::default();
     let mut ws_live_gaps_ms = Vec::new();
     let mut ws_last_live_at: Option<Instant> = None;
     let mut ws_stream_done = false;
-    while ws_bulk_bytes < (BULK_CHUNKS * BULK_CHUNK_BYTES) as u64
-        || ws_stop_latencies_ms.len() < URGENT_STOPS
+    while ws_acks.len() < HOL_BULK_CHUNKS
+        || ws_stop_latencies.len() < HOL_BULK_CHUNKS
         || !ws_stream_done
     {
-        while let Ok(pair) = ws_sent_rx.try_recv() {
-            ws_stop_sent.push(pair);
-        }
-        let Some(Ok(Message::Binary(bytes))) = ws_rx.next().await else {
-            break;
+        let message = tokio::time::timeout(HOL_STEP, ws_rx.next())
+            .await
+            .expect("WS benchmark reply within bound")
+            .expect("WS closed early")
+            .expect("WS read");
+        let Message::Binary(bytes) = message else {
+            panic!("expected binary v3 frame, got {message:?}");
         };
         let frame: ServerFrame =
             decode_frame_with_limit(&bytes, MAX_WIRE_FRAME_BYTES).expect("decode ws v3");
         match frame {
-            ServerFrame::BulkAck { received_bytes, .. } => ws_bulk_bytes += received_bytes,
-            ServerFrame::Live { request_id, .. } => {
-                let now = Instant::now();
-                if let Some(prev) = ws_last_live_at {
-                    ws_live_gaps_ms.push(now.duration_since(prev).as_secs_f64() * 1e3);
-                }
-                ws_last_live_at = Some(now);
-                ws_live_count += 1;
-                let _ = ws_ack_tx.try_send(request_id);
+            ServerFrame::BulkAck {
+                request_id,
+                received_bytes,
+            } => {
+                ws_acks.push(ObservedAck {
+                    request_id,
+                    received_bytes,
+                    at: Instant::now(),
+                });
             }
-            ServerFrame::Chunk { request_id, items } => {
+            frame @ (ServerFrame::Live { .. } | ServerFrame::Chunk { .. }) => {
                 let now = Instant::now();
                 if let Some(prev) = ws_last_live_at {
                     ws_live_gaps_ms.push(now.duration_since(prev).as_secs_f64() * 1e3);
                 }
                 ws_last_live_at = Some(now);
-                ws_live_count += items
-                    .iter()
-                    .filter(|it| matches!(it, StreamChunkItem::Live(_)))
-                    .count();
-                let _ = ws_ack_tx.try_send(request_id);
+                let request_id = ws_live.apply_server_frame(frame, "t-hol");
+                assert_eq!(
+                    request_id,
+                    WireRequestId::Number(HOL_SUBSCRIBE_ID),
+                    "WS live frames must belong to the subscription"
+                );
+                ws_ack_tx.try_send(request_id).expect("queue WS live ack");
             }
             ServerFrame::Exit {
-                request_id: WireRequestId::Number(1000),
-                ..
-            } => ws_stream_done = true,
+                request_id: WireRequestId::Number(HOL_SUBSCRIBE_ID),
+                exit,
+            } => {
+                assert!(
+                    matches!(exit, RpcExit::Success { .. }),
+                    "WS subscription failed: {exit:?}"
+                );
+                ws_stream_done = true;
+            }
             ServerFrame::Exit {
                 request_id: WireRequestId::Number(id),
-                ..
-            } if id >= 3000 => {
-                while let Ok(pair) = ws_sent_rx.try_recv() {
-                    ws_stop_sent.push(pair);
+                exit,
+            } if id >= HOL_STOP_FIRST_ID => {
+                let now = Instant::now();
+                assert_stop_succeeded(id, &exit);
+                while let Ok((sid, at)) = ws_sent_rx.try_recv() {
+                    ws_stop_sent.insert(sid, at);
                 }
-                if let Some((_, sent_at)) = ws_stop_sent.iter().find(|(sid, _)| *sid == id) {
-                    ws_stop_latencies_ms.push(sent_at.elapsed().as_secs_f64() * 1e3);
-                }
+                let sent_at = ws_stop_sent
+                    .remove(&id)
+                    .expect("unknown or duplicate WS Stop");
+                ws_stop_latencies.insert(id, now.duration_since(sent_at).as_secs_f64() * 1e3);
+                ws_stop_exit_at.push((id, now));
             }
-            _ => {}
+            other => panic!("unexpected WS frame: {other:?}"),
         }
     }
     drop(ws_ack_tx);
-    let _ = ws_write_task.await;
-    let ws_total_ms = ws_start.elapsed().as_secs_f64() * 1e3;
+    tokio::time::timeout(HOL_STEP, ws_write_task)
+        .await
+        .expect("WS writer finishes")
+        .expect("WS writer");
+    let total_ms = ws_start.elapsed().as_secs_f64() * 1e3;
 
-    // -------------------------------------------------------------------------
-    // M2.2 QUIC: 3 prioritized streams (0: Urgent Stop, 1: Realtime LiveFrame, 2: 2 MiB Bulk)
-    // -------------------------------------------------------------------------
+    assert_bulk_acks_exact(&ws_acks);
+    let ws_bulk_bytes: u64 = ws_acks.iter().map(|ack| ack.received_bytes).sum();
+    assert_eq!(ws_bulk_bytes, expected_bulk, "WS bulk bytes must match");
+    assert_eq!(ws_live.tokens, HOL_STREAM_TOKENS, "WS live token count");
+    assert_eq!(ws_live.text, hol_expected_live_text(), "WS live text");
+    let stop_ids: Vec<i64> = ws_stop_latencies.keys().copied().collect();
+    let expected_ids: Vec<i64> = (0..HOL_BULK_CHUNKS)
+        .map(|i| HOL_STOP_FIRST_ID + i as i64)
+        .collect();
+    assert_eq!(stop_ids, expected_ids, "every WS Stop must succeed once");
+
+    let stops_ahead_of_ack = ws_stop_exit_at
+        .iter()
+        .filter(|(id, at)| {
+            let chunk = (*id - HOL_STOP_FIRST_ID) as usize;
+            *at < ws_acks[chunk].at
+        })
+        .count();
+    HolRound {
+        stop_ms: ws_stop_latencies.into_values().collect(),
+        live_gaps_ms: ws_live_gaps_ms,
+        stops_ahead_of_ack,
+        total_ms,
+    }
+}
+
+/// One 3-stream QUIC round (0: Urgent Stop, 1: Realtime LiveFrame, 2: 2 MiB Bulk). Stop `i` is
+/// issued on Stream 0 once bulk chunk `i` is half written on Stream 2; its clock starts there.
+async fn quic_hol_round(server: &QuicTestServer, bulk_frames: &Arc<[Vec<u8>]>) -> HolRound {
+    let expected_bulk = (HOL_BULK_CHUNKS * HOL_BULK_CHUNK_BYTES) as u64;
     let quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.quic_info.port);
     let tls = build_client_tls(&server.quic_info.cert_sha256);
-    let mut qc = connect_three_streams(quic_addr, tls, &server.bearer).await;
-    // Allow server lane acceptor a brief beat to bind Realtime & Bulk lanes before flooding.
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    let ThreeStreamClient {
+        endpoint: _quic_endpoint,
+        conn: quic_conn,
+        urgent_send,
+        urgent_recv,
+        _realtime_send: _quic_realtime_send,
+        realtime_recv,
+        mut bulk_send,
+        bulk_recv,
+    } = connect_three_streams(quic_addr, tls, &server.bearer).await;
 
     let quic_start = Instant::now();
-    // 1. Start Stream 1 LiveFrame subscription on Stream 0 (Urgent) and spawn Realtime reader.
-    write_framed(
-        &mut qc.urgent_send,
-        &ClientFrame::Request(RpcRequest {
-            id: WireRequestId::Number(1000),
-            tag: "orchestration.subscribeThread".to_owned(),
-            payload_json: br#"{"threadId":"t-hol-quic","acceptLivePreviews":true}"#.to_vec(),
-            headers: Vec::new(),
-            is_notification: false,
-            discard: false,
-        }),
-    )
-    .await;
+    let (urgent_tx, urgent_writer) = spawn_urgent_writer(urgent_send);
+    let (exit_rx, urgent_reader) = spawn_urgent_exit_reader(urgent_recv);
+    let mut exits = ExitLog::new(exit_rx);
+    let (_acked, bulk_reader) = spawn_bulk_ack_reader(bulk_recv, HOL_BULK_CHUNKS);
+    let live_reader = spawn_live_reader(realtime_recv, "t-hol-quic", urgent_tx.clone());
+    urgent_tx
+        .send(hol_subscribe("t-hol-quic"))
+        .await
+        .expect("queue subscribe");
 
-    // 2. Flood Stream 2 (Bulk, priority=0) concurrently with 8 x 256 KiB = 2 MiB incompressible data.
-    let mut bulk_send = qc.bulk_send;
-    let mut bulk_recv = qc.bulk_recv;
-    let quic_blob = bulk_blob.clone();
-    let bulk_task = tokio::spawn(async move {
-        let send_task = tokio::spawn(async move {
-            for i in 0..BULK_CHUNKS {
-                write_framed(
-                    &mut bulk_send,
-                    &ClientFrame::BulkPayload {
-                        request_id: WireRequestId::Number(2000 + i as i64),
-                        data: (*quic_blob).clone(),
-                    },
-                )
-                .await;
-            }
-            bulk_send
-        });
-        let mut acked_bytes: u64 = 0;
-        while acked_bytes < (BULK_CHUNKS * BULK_CHUNK_BYTES) as u64 {
-            match read_framed(&mut bulk_recv).await {
-                ServerFrame::BulkAck { received_bytes, .. } => acked_bytes += received_bytes,
-                other => panic!("unexpected frame on Bulk stream: {other:?}"),
-            }
-        }
-        let _bulk_send = send_task.await.expect("bulk send task");
-        acked_bytes
-    });
-
-    // 3. Read Stream 1 (Realtime, priority=50) concurrently while Bulk floods Stream 2.
-    let mut realtime_recv = qc.realtime_recv;
-    let (quic_ack_tx, mut quic_ack_rx) = mpsc::channel::<WireRequestId>(64);
-    let realtime_task = tokio::spawn(async move {
-        let mut live_count = 0usize;
-        let mut gaps_ms = Vec::new();
-        let mut last_at: Option<Instant> = None;
-        while live_count < STREAM_TOKENS {
-            let frame = read_framed(&mut realtime_recv).await;
-            let now = Instant::now();
-            if let Some(prev) = last_at {
-                gaps_ms.push(now.duration_since(prev).as_secs_f64() * 1e3);
-            }
-            last_at = Some(now);
-            match frame {
-                ServerFrame::Live { request_id, .. } => {
-                    live_count += 1;
-                    let _ = quic_ack_tx.try_send(request_id);
-                }
-                ServerFrame::Chunk { request_id, items } => {
-                    live_count += items
-                        .iter()
-                        .filter(|it| matches!(it, StreamChunkItem::Live(_)))
-                        .count();
-                    let _ = quic_ack_tx.try_send(request_id);
-                }
-                _ => {}
-            }
-        }
-        (live_count, gaps_ms)
-    });
-
-    // 4. Issue urgent `Stop` RPCs on Stream 0 (Urgent, priority=100) while Stream 2 is flooding!
-    let mut quic_stop_latencies_ms = Vec::with_capacity(URGENT_STOPS);
-    let mut urgent_send = qc.urgent_send;
-    let mut urgent_recv = qc.urgent_recv;
-    let mut quic_stream_done = false;
-    for i in 0..URGENT_STOPS {
-        // Drain any Realtime acks onto Stream 0 without blocking Stop.
-        while let Ok(ack_id) = quic_ack_rx.try_recv() {
-            write_framed(&mut urgent_send, &ClientFrame::Ack { request_id: ack_id }).await;
-        }
-        let stop_id = 3000 + i as i64;
-        let sent_at = Instant::now();
-        write_framed(
-            &mut urgent_send,
-            &ClientFrame::Request(RpcRequest {
-                id: WireRequestId::Number(stop_id),
-                tag: "orchestration.forceStopThread".to_owned(),
-                payload_json: br#"{"threadId":"t-hol-quic"}"#.to_vec(),
-                headers: Vec::new(),
-                is_notification: false,
-                discard: false,
-            }),
-        )
-        .await;
-        loop {
-            match read_framed(&mut urgent_recv).await {
-                ServerFrame::Exit {
-                    request_id: WireRequestId::Number(id),
-                    exit: RpcExit::Success { .. },
-                } if id == stop_id => {
-                    quic_stop_latencies_ms.push(sent_at.elapsed().as_secs_f64() * 1e3);
-                    break;
-                }
-                ServerFrame::Exit {
-                    request_id: WireRequestId::Number(1000),
-                    ..
-                } => {
-                    quic_stream_done = true;
-                }
-                _ => {}
-            }
-        }
-    }
-    // Keep draining Realtime acks until all 40 live frames arrive.
-    let ack_drain = tokio::spawn(async move {
-        while let Some(ack_id) = quic_ack_rx.recv().await {
-            write_framed(&mut urgent_send, &ClientFrame::Ack { request_id: ack_id }).await;
-        }
-    });
-
-    let (quic_live_count, quic_live_gaps_ms) =
-        tokio::time::timeout(Duration::from_secs(10), realtime_task)
+    let mut quic_stop_sent = Vec::with_capacity(HOL_BULK_CHUNKS);
+    for (i, frame) in bulk_frames.iter().enumerate() {
+        let (head, tail) = frame.split_at(frame.len() / 2);
+        bulk_send
+            .write_all(&length_prefix(frame))
             .await
-            .expect("quic realtime stream timeout")
-            .expect("quic realtime join");
-    let quic_bulk_bytes = tokio::time::timeout(Duration::from_secs(10), bulk_task)
+            .expect("write bulk length prefix");
+        bulk_send.write_all(head).await.expect("write bulk head");
+        let stop_id = HOL_STOP_FIRST_ID + i as i64;
+        quic_stop_sent.push((stop_id, Instant::now()));
+        urgent_tx
+            .send(hol_stop(stop_id, "t-hol-quic"))
+            .await
+            .expect("queue Stop");
+        bulk_send.write_all(tail).await.expect("write bulk tail");
+    }
+
+    let mut stop_ms = Vec::with_capacity(HOL_BULK_CHUNKS);
+    let mut quic_stop_exit_at = Vec::with_capacity(HOL_BULK_CHUNKS);
+    for &(stop_id, sent_at) in &quic_stop_sent {
+        let observed = exits.wait(stop_id).await;
+        assert_stop_succeeded(stop_id, &observed.exit);
+        stop_ms.push(observed.at.duration_since(sent_at).as_secs_f64() * 1e3);
+        quic_stop_exit_at.push((stop_id, observed.at));
+    }
+    let quic_live_run = tokio::time::timeout(HOL_STEP, live_reader)
+        .await
+        .expect("quic realtime stream timeout")
+        .expect("quic realtime join");
+    let quic_acks = tokio::time::timeout(HOL_STEP, bulk_reader)
         .await
         .expect("quic bulk transfer timeout")
         .expect("quic bulk join");
-    let _ = quic_stream_done;
-    ack_drain.abort();
-    let quic_total_ms = quic_start.elapsed().as_secs_f64() * 1e3;
+    let quic_subscribe_exit = exits.wait(HOL_SUBSCRIBE_ID).await;
+    let total_ms = quic_start.elapsed().as_secs_f64() * 1e3;
+    // Every required response, including the last BulkAck, is read: only now finish Stream 0.
+    drop(urgent_tx);
+    let _urgent_send = tokio::time::timeout(HOL_STEP, urgent_writer)
+        .await
+        .expect("quic urgent writer timeout")
+        .expect("quic urgent writer");
 
-    // Assertions: byte-exact bulk completion, all tokens received, urgent Stop RPCs stayed low-latency!
-    let expected_bulk = (BULK_CHUNKS * BULK_CHUNK_BYTES) as u64;
-    assert_eq!(ws_bulk_bytes, expected_bulk, "WS bulk bytes must match");
+    assert_bulk_acks_exact(&quic_acks);
+    let quic_bulk_bytes: u64 = quic_acks.iter().map(|ack| ack.received_bytes).sum();
     assert_eq!(quic_bulk_bytes, expected_bulk, "QUIC bulk bytes must match");
     assert_eq!(
-        ws_live_count, STREAM_TOKENS,
-        "WS live token count must match"
+        quic_live_run.live.tokens, HOL_STREAM_TOKENS,
+        "QUIC live token count"
     );
     assert_eq!(
-        quic_live_count, STREAM_TOKENS,
-        "QUIC live token count must match"
+        quic_live_run.live.text,
+        hol_expected_live_text(),
+        "QUIC live text"
+    );
+    assert!(
+        matches!(quic_subscribe_exit.exit, RpcExit::Success { .. }),
+        "QUIC live subscription must complete"
     );
     assert_eq!(
-        quic_stop_latencies_ms.len(),
-        URGENT_STOPS,
+        stop_ms.len(),
+        HOL_BULK_CHUNKS,
         "all QUIC Stop RPCs must succeed"
     );
 
-    let ws_stop_p50 = percentile_ms(&ws_stop_latencies_ms, 0.50);
-    let ws_stop_p95 = percentile_ms(&ws_stop_latencies_ms, 0.95);
-    let quic_stop_p50 = percentile_ms(&quic_stop_latencies_ms, 0.50);
-    let quic_stop_p95 = percentile_ms(&quic_stop_latencies_ms, 0.95);
-    let ws_gap_p95 = percentile_ms(&ws_live_gaps_ms, 0.95);
-    let quic_gap_p95 = percentile_ms(&quic_live_gaps_ms, 0.95);
+    let stops_ahead_of_ack = quic_stop_exit_at
+        .iter()
+        .filter(|(id, at)| {
+            let chunk = (*id - HOL_STOP_FIRST_ID) as usize;
+            *at < quic_acks[chunk].at
+        })
+        .count();
+
+    quic_conn.close(0u32.into(), b"done");
+    urgent_reader.await.expect("quic urgent reader");
+    HolRound {
+        stop_ms,
+        live_gaps_ms: quic_live_run.gaps_ms,
+        stops_ahead_of_ack,
+        total_ms,
+    }
+}
+
+/// Repeatable M2.2 same-clock HoL timing benchmark (`--state-dir <tmp>`) on one isolated
+/// `conn-server`. Each round carries the same 2 MiB incompressible bulk flood as 8 x 256 KiB
+/// `BulkPayload` frames, the same 40-token live stream, and 8 urgent `Stop`
+/// (`orchestration.forceStopThread`) RPCs on each transport. Stop `i` is paired with bulk chunk `i`
+/// and issued while that chunk is half written. The latency clock starts at that same point on
+/// both transports. WS must finish the message before sending Stop. QUIC can use Stream 0
+/// immediately. Latency ends when the client observes the Stop's `Exit`.
+///
+/// [`HOL_BENCH_ROUNDS`] rounds alternate which transport goes first, giving 40 matched samples
+/// per transport. Each round keeps the original absolute bounds; the pooled samples carry the
+/// relative median and tail checks. The isolation property itself is proven without timing by
+/// `quic_stop_and_live_complete_while_a_bulk_frame_is_held_incomplete`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
+    let server = start_quic_and_http_server("hol-bench", hol_method_table()).await;
+    // Encode every bulk frame before any clock starts, so no sample includes client encoding.
+    let bulk_blob = incompressible_bytes(HOL_BULK_CHUNK_BYTES, 42);
+    let bulk_frames: Arc<[Vec<u8>]> = (0..HOL_BULK_CHUNKS)
+        .map(|i| hol_bulk_frame(i, &bulk_blob))
+        .collect();
 
     println!(
         "\n=== M2.2 Same-Clock 2 MiB Bulk HoL-Blocking Benchmark (isolated --state-dir={}) ===",
         server.state_dir.display()
     );
-    println!(
-        "[Single-Stream WS v3] bulk={} B | Stop RPC p50/p95={ws_stop_p50:.2}/{ws_stop_p95:.2}ms | LiveFrame gap p95={ws_gap_p95:.2}ms | total={ws_total_ms:.2}ms",
-        ws_bulk_bytes,
-    );
-    println!(
-        "[3-Stream QUIC v3]    bulk={} B | Stop RPC p50/p95={quic_stop_p50:.2}/{quic_stop_p95:.2}ms ({:.1}x faster p50) | LiveFrame gap p95={quic_gap_p95:.2}ms | total={quic_total_ms:.2}ms | lanes=0:Urgent(100),1:Realtime(50),2:Bulk(0)\n",
-        quic_bulk_bytes,
-        ws_stop_p50 / quic_stop_p50.max(0.001),
-    );
+    let mut ws_pooled = Vec::with_capacity(HOL_BENCH_ROUNDS * HOL_BULK_CHUNKS);
+    let mut quic_pooled = Vec::with_capacity(HOL_BENCH_ROUNDS * HOL_BULK_CHUNKS);
+    for round in 0..HOL_BENCH_ROUNDS {
+        let (ws, quic) = if round % 2 == 0 {
+            let ws = ws_hol_round(&server, &bulk_frames).await;
+            (ws, quic_hol_round(&server, &bulk_frames).await)
+        } else {
+            let quic = quic_hol_round(&server, &bulk_frames).await;
+            (ws_hol_round(&server, &bulk_frames).await, quic)
+        };
 
-    assert!(
-        quic_stop_p50 < ws_stop_p50,
-        "QUIC Stream 0 Urgent Stop RPC p50 ({quic_stop_p50:.2}ms) must beat single-stream WS p50 ({ws_stop_p50:.2}ms) under 2 MiB Stream 2 bulk load"
-    );
-    // Keep a strict median bound (unaffected by single-sample VM jitter) and a wider p95 bound
-    // (at 10 samples p95 is the max, where shared 4-vCPU CI VMs hit ~75-80ms bursts), while the
-    // strict relative HoL assertion above enforces QUIC < WS at both p50 and p95.
-    assert!(
-        quic_stop_p50 < 60.0,
-        "QUIC Stream 0 Urgent Stop RPC p50 ({quic_stop_p50:.2}ms) must stay bounded under 2 MiB Stream 2 bulk load"
-    );
-    assert!(
-        quic_stop_p95 < 150.0,
-        "QUIC Stream 0 Urgent Stop RPC p95 ({quic_stop_p95:.2}ms) must stay bounded under 2 MiB Stream 2 bulk load"
-    );
+        let ws_stop_p50 = percentile_ms(&ws.stop_ms, 0.50);
+        let ws_stop_p95 = percentile_ms(&ws.stop_ms, 0.95);
+        let quic_stop_p50 = percentile_ms(&quic.stop_ms, 0.50);
+        let quic_stop_p95 = percentile_ms(&quic.stop_ms, 0.95);
+        let ws_gap_p95 = percentile_ms(&ws.live_gaps_ms, 0.95);
+        let quic_gap_p95 = percentile_ms(&quic.live_gaps_ms, 0.95);
+        println!(
+            "[round {round}] WS v3   Stop p50/max={ws_stop_p50:.2}/{ws_stop_p95:.2}ms | Stops answered before their chunk's BulkAck={}/{HOL_BULK_CHUNKS} | LiveFrame gap p95={ws_gap_p95:.2}ms | total={:.2}ms",
+            ws.stops_ahead_of_ack, ws.total_ms,
+        );
+        println!(
+            "[round {round}] QUIC v3 Stop p50/max={quic_stop_p50:.2}/{quic_stop_p95:.2}ms | Stops answered before their chunk's BulkAck={}/{HOL_BULK_CHUNKS} | LiveFrame gap p95={quic_gap_p95:.2}ms | total={:.2}ms",
+            quic.stops_ahead_of_ack, quic.total_ms,
+        );
+        // The original per-run absolute bounds, now applied to every round. With 8 samples the
+        // nearest-rank p95 is the slowest Stop of the round.
+        assert!(
+            quic_stop_p50 < 60.0,
+            "round {round}: QUIC Stream 0 Urgent Stop RPC p50 ({quic_stop_p50:.2}ms) must stay bounded under 2 MiB Stream 2 bulk load"
+        );
+        assert!(
+            quic_stop_p95 < 150.0,
+            "round {round}: QUIC Stream 0 Urgent Stop RPC p95 ({quic_stop_p95:.2}ms) must stay bounded under 2 MiB Stream 2 bulk load"
+        );
+        ws_pooled.extend(ws.stop_ms);
+        quic_pooled.extend(quic.stop_ms);
+    }
 
-    qc.conn.close(0u32.into(), b"done");
+    // Relative median and tail over the pooled matched samples (sample `8r + i` is Stop `i` of
+    // round `r` on both transports).
+    let relative = check_relative_stop_latency(&ws_pooled, &quic_pooled).unwrap_or_else(|error| {
+        panic!(
+            "{error} under 2 MiB Stream 2 bulk load (WS {ws_pooled:.2?}, QUIC {quic_pooled:.2?})"
+        )
+    });
+    println!(
+        "[pooled {} matched Stops] WS p50/p95={:.2}/{:.2}ms | QUIC p50/p95={:.2}/{:.2}ms ({:.1}x faster p50) | lanes=0:Urgent(100),1:Realtime(50),2:Bulk(0)\n",
+        quic_pooled.len(),
+        relative.ws_p50,
+        relative.ws_p95,
+        relative.quic_p50,
+        relative.quic_p95,
+        relative.ws_p50 / relative.quic_p50.max(0.001),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
