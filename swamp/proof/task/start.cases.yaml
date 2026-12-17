@@ -493,16 +493,19 @@ cases:
     timeout: 1800
     covers:
       - "setting task_instances: false on the only Linux app-dev candidate causes task:start to fail fast with instance.no_eligible_task_node without queueing"
-      - "enabling task_instances: true with task_slots: 1 admits the first task and queues the second with start_waiting.code instance.task_capacity_reached and position 1"
+      - "enabling task_instances: true with task_slots: 1 admits the first task although an awake feature Instance already runs on the node, because task_slots counts task Instances only"
+      - "with that one task Instance awake, the second task queues with start_waiting.code instance.task_capacity_reached and position 1"
       - "cancelling the first task destroys its Instance and post-commit wakes the Linux FIFO queue so the waiting task provisions without timers"
     summary: >-
-      Verify Linux task opt-in fail-fast refusal (instance.no_eligible_task_node), shared task_slots admission cap,
-      durable Linux FIFO wait (instance.task_capacity_reached), and post-commit destroy wakeup on app-dev.
+      Verify Linux task opt-in fail-fast refusal (instance.no_eligible_task_node), the task_slots admission cap
+      counting awake task Instances only (an awake feature Instance never takes a slot), durable Linux FIFO wait
+      (instance.task_capacity_reached), and post-commit destroy wakeup on app-dev.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
       - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - instance_fixture: {as: feat, project: "${proj.slug}", node: app-dev, name: slots-feature}
       - task_fixture: {as: first, project_id: "${proj.id}", title: Proof Linux slot holder}
       - task_fixture: {as: second, project_id: "${proj.id}", title: Proof Linux FIFO waiter}
     stages:
@@ -575,6 +578,15 @@ cases:
                   - {path: data.instance_id, is_null: true}
                   - {path: data.start_waiting.code, equals: instance.task_capacity_reached}
                   - {path: data.start_waiting.position, equals: 1}
+          - api:
+              method: GET
+              path: "instances/${feat.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: active}
+                  - {path: data.power, equals: awake}
       - act:
           - api:
               method: POST
