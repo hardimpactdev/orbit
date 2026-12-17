@@ -16,6 +16,12 @@ a compact SQLite index for existing histories. The store tests cover inherited v
 rollback, concurrent appends and reads outside the selected window. Run the larger synthetic
 Linux check with `cargo test -p conn-engine --lib large_history_reads -- --ignored --nocapture`.
 
+Every `existing_worktree` launch binds only the project's root or one of its git worktrees.
+The engine's launch applies the rule MCP used (`assertProjectWorktree`), so the desktop and
+iPhone `orchestration.launchThread` path refuses a missing, unmanaged or other project's
+folder before it makes, claims or rebinds a thread. `engine_tests::existing_worktree` and
+`conn-mcp`'s `every_launch_route_applies_the_same_worktree_rule` prove it.
+
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
