@@ -1,5 +1,6 @@
 //! Receipt-driven transitions. A task group has one active step and one Wave 2 lock.
 
+mod context;
 pub(crate) mod store;
 
 use std::fmt::Write as _;
@@ -21,7 +22,10 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use self::store::Receipt;
+use self::{
+    context::{Facts, Pins},
+    store::Receipt,
+};
 use crate::{
     SLUG, check, feedback,
     metrics::{self, Pull},
@@ -684,12 +688,7 @@ async fn next_subtask(task: i64) -> HostResult<Option<Row>> {
         .find(|row| row.status == "todo"))
 }
 
-fn prompt(
-    group: &Row,
-    work: &Row,
-    instruction: &str,
-    project_instructions: Option<&str>,
-) -> String {
+fn prompt(group: &Row, work: &Row, instruction: &str, facts: &Facts) -> String {
     let mut prompt = format!("{instruction}\n\nTask: {}\n{}\n", group.title, group.brief);
     if work.id != group.id {
         let _ = write!(prompt, "\nSubtask: {}\n{}\n", work.title, work.brief);
@@ -697,7 +696,12 @@ fn prompt(
     if let Some(items) = work.deliverables.as_ref() {
         let _ = write!(prompt, "\nDeliverables:\n{}\n", json!(items));
     }
-    if let Some(instructions) = project_instructions {
+    // A whole-task round of a task with subtasks: the subtasks' deliverables are its acceptance criteria.
+    if work.id == group.id && !facts.completed.is_empty() {
+        let _ = write!(prompt, "\n{}", context::completed(&facts.completed));
+    }
+    let _ = write!(prompt, "\n{}", context::render(facts));
+    if let Some(instructions) = facts.project_instructions.as_deref() {
         let _ = write!(prompt, "\nProject instructions:\n{instructions}\n");
     }
     prompt.push_str("\nFollow ~/.orbit/receipt/SKILL.md and write your receipt with ~/.orbit/orbit-receipt before finishing.");
@@ -720,11 +724,17 @@ async fn queue(
         candidate,
         instruction,
         None,
+        Pins::default(),
     )
     .await
 }
 
-/// [`queue`], with the implementer a conflict round keeps instead of the work's own.
+/// [`queue`], with the implementer a conflict round keeps instead of the work's own, and the commits the turn's
+/// context pins.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each turn sets its role, candidate, kept implementer and pinned commits"
+)]
 async fn queue_with(
     group: &Row,
     work: &Row,
@@ -733,6 +743,7 @@ async fn queue_with(
     candidate: Option<Commit>,
     instruction: &str,
     implementer: Option<i64>,
+    pins: Pins<'_>,
 ) -> HostResult<Workflow> {
     let id = match implementer.filter(|_| role == Role::Implementer) {
         Some(agent) => {
@@ -741,13 +752,8 @@ async fn queue_with(
         }
         None => store::agent_for(group.id, work.id, role, role.scope(orchestration)).await?,
     };
-    let project = tasks_store::project(group.project_id).await?;
-    let prompt = prompt(
-        group,
-        work,
-        instruction,
-        project.as_ref().and_then(|p| p.instructions.as_deref()),
-    );
+    let facts = context::gather(group, work, candidate.as_ref(), pins).await?;
+    let prompt = prompt(group, work, instruction, &facts);
     let step = Step::Agent(ActiveAgent {
         id,
         candidate,
@@ -783,7 +789,7 @@ async fn queue_with(
     })
 }
 
-const INTERACTIVE_START_INSTRUCTION: &str = "This is an interactive task. Work in /srv/workspace on the task branch and stop after this turn so the caller can inspect the result, request follow-up edits, or explicitly finish the task. Commit any ready changes and write a delivery receipt with ~/.orbit/orbit-receipt before ending your turn.";
+const INTERACTIVE_START_INSTRUCTION: &str = "This is an interactive task. Work in /srv/workspace on the task branch and stop after this turn so the caller can inspect the result, request follow-up edits, or explicitly finish the task. Commit any ready changes before ending your turn.";
 
 fn interactive_followup_prompt(caller_prompt: &str) -> String {
     format!(
@@ -855,6 +861,8 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                 .interactive
                 .as_ref()
                 .is_some_and(|state| state.last_request.is_some());
+            let rejected = workflow.review.rejected.clone();
+            let round = workflow.merge_round.is_some() || workflow.correction.is_some();
             if let Some(reason) = retry
                 && let Step::Agent(active) = &mut workflow.step
                 && matches!(active.turn, Turn::Accepted { terminal: true, .. })
@@ -866,7 +874,6 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                     ));
                 }
                 let work = tasks::find(workflow.work).await?;
-                let project = tasks_store::project(group.project_id).await?;
                 let previous = match reason {
                     AttentionReason::MissingReceipt => {
                         "Retry the previous turn, which ended without a valid receipt,"
@@ -891,17 +898,22 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                     ),
                     None => instruction,
                 };
+                let facts = context::gather(
+                    &group,
+                    &work,
+                    active.candidate.as_ref(),
+                    Pins {
+                        round,
+                        rejected: rejected.as_ref(),
+                    },
+                )
+                .await?;
                 active.nudged = false;
                 // A new work prompt: only receipts of runs dispatched from here on count.
                 active.runs.clear();
                 active.turn = Turn::Pending {
                     request_id: Uuid::new_v4(),
-                    prompt: Some(prompt(
-                        &group,
-                        &work,
-                        &instruction,
-                        project.as_ref().and_then(|p| p.instructions.as_deref()),
-                    )),
+                    prompt: Some(prompt(&group, &work, &instruction, &facts)),
                     event_id: None,
                     buffered: Vec::new(),
                 };
@@ -962,6 +974,7 @@ async fn resume_review_guard(task: i64, group: &Row, workflow: &mut Workflow) ->
         None,
         &prompt,
         workflow.conflict_implementer,
+        workflow.pins(),
     )
     .await?;
     next.conflict_implementer = workflow.conflict_implementer.take();
@@ -1054,6 +1067,10 @@ pub(crate) async fn begin_merge_round(
         None,
         instruction,
         Some(implementer),
+        Pins {
+            round: true,
+            ..Pins::default()
+        },
     )
     .await?;
     if let Step::Agent(ActiveAgent {
@@ -1850,6 +1867,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 None,
                 &prompt,
                 workflow.conflict_implementer,
+                workflow.pins(),
             )
             .await?;
             next.conflict_implementer = workflow.conflict_implementer.take();
@@ -1924,6 +1942,14 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
 }
 
 impl Workflow {
+    /// The commits a turn of this workflow's piece of work compares in its context.
+    fn pins(&self) -> Pins<'_> {
+        Pins {
+            round: self.merge_round.is_some() || self.correction.is_some(),
+            rejected: self.review.rejected.as_ref(),
+        }
+    }
+
     fn is_interactive_editing(&self) -> bool {
         self.interactive
             .as_ref()
@@ -2043,13 +2069,18 @@ pub(crate) async fn begin_correction(
     instruction: &str,
 ) -> HostResult<()> {
     let group = tasks::find(task).await?;
-    let mut next = queue(
+    let mut next = queue_with(
         &group,
         &group,
         orchestration,
         Role::Implementer,
         None,
         instruction,
+        None,
+        Pins {
+            round: true,
+            ..Pins::default()
+        },
     )
     .await?;
     next.correction = Some(round);
@@ -2379,6 +2410,7 @@ async fn settle_check(
                     None,
                     &prompt,
                     workflow.conflict_implementer,
+                    workflow.pins(),
                 )
                 .await?;
                 next.check_failures = workflow.check_failures + 1;
@@ -2480,13 +2512,19 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
             store::new_conversation(reviewer).await?;
         }
     }
-    let mut next = queue(
+    let pins = Pins {
+        round: correction.is_some() || workflow.merge_round.is_some(),
+        rejected: workflow.review.rejected.as_ref(),
+    };
+    let mut next = queue_with(
         &group,
         &work,
         workflow.orchestration,
         Role::Reviewer,
         Some(commit),
         &instruction,
+        None,
+        pins,
     )
     .await?;
     // A correction's approval stays held even if the Project or the task now publishes when done.
@@ -3269,3 +3307,6 @@ mod review_guard_tests;
 
 #[cfg(test)]
 mod wake_tests;
+
+#[cfg(test)]
+mod context_tests;
