@@ -322,6 +322,10 @@ struct ActiveAgent {
     /// valid receipt named after any of them hands off; an older run's does not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     runs: Vec<String>,
+    /// The handoff IDs (Conn `clientRequestId`s) of the dispatches in [`Self::runs`], oldest first. Orbit prints a
+    /// dispatch's handoff ID in its prompt; a receipt named after one is matched before one named after a run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handoffs: Vec<String>,
 }
 
 /// Result runs, dispatched runs and later ended runs remembered per agent turn.
@@ -454,8 +458,11 @@ enum Transition {
     Ended,
     /// Conn refused to report when the work settles; its text.
     Refused(String),
-    Nudge,
-    /// A valid receipt, with the dispatched run it is named after.
+    /// No usable receipt after the turn's work settled: why, for the one nudge.
+    Nudge(String),
+    /// Still no usable receipt after the nudge: why, for the `missing_receipt` attention.
+    MissingReceipt(String),
+    /// A valid receipt, with the dispatched handoff or run it is named after.
     Deliver(String, Delivery),
     InteractiveEnded(Option<(String, Delivery)>),
     Review(String, Review),
@@ -465,7 +472,7 @@ impl ActiveAgent {
     fn nudge(&mut self, prompt: String) {
         // Persist this ID with the decision so a retry submits the same Conn request.
         self.turn = Turn::Pending {
-            request_id: Uuid::new_v4(),
+            request_id: Uuid::now_v7(),
             prompt: Some(prompt),
             event_id: None,
             buffered: Vec::new(),
@@ -541,21 +548,26 @@ impl ActiveAgent {
             // The receipt is read when Conn says the agent's work is settled, never at a run's
             // end: a background command or subagent can outlive the run, and a later run writes
             // it. Only a settle after the accepted run ended counts, once per result run, and
-            // the receipt is one named after a run Orbit dispatched to this agent in this step:
-            // the accepted run first, then the earlier ones, newest first.
+            // the receipt is one named after a dispatch Orbit made to this agent in this step:
+            // its handoff ID first (the accepted dispatch, then the earlier ones, newest first),
+            // then, for turns a Gateway before handoff IDs sent, its Conn run in the same order.
             Event::WorkSettled {
                 run_id: result,
                 receipts,
             } if *ended && !self.settled.contains(result) => {
                 remember(&mut self.settled, result);
-                let dispatched = std::iter::once(&*run_id)
+                let legacy = std::iter::once(&*run_id)
                     .chain(self.runs.iter().rev().filter(|run| *run != run_id));
-                let files: Vec<(&String, &ReceiptFile)> = dispatched
-                    .filter_map(|run| {
+                let files: Vec<(&String, &ReceiptFile)> = self
+                    .handoffs
+                    .iter()
+                    .rev()
+                    .chain(legacy)
+                    .filter_map(|id| {
                         receipts
                             .iter()
-                            .find(|receipt| receipt.run_id == *run)
-                            .map(|receipt| (run, &receipt.receipt))
+                            .find(|receipt| receipt.run_id == *id)
+                            .map(|receipt| (id, &receipt.receipt))
                     })
                     .collect();
                 if mode == ObserveMode::InteractiveEditing {
@@ -563,28 +575,51 @@ impl ActiveAgent {
                         return Transition::Ignore;
                     }
                     *terminal = true;
-                    return Transition::InteractiveEnded(files.iter().find_map(|(run, file)| {
-                        receipt::read::<Delivery>(file).map(|delivery| ((*run).clone(), delivery))
+                    // An interactive turn may end without a receipt; an unusable one counts as none.
+                    return Transition::InteractiveEnded(files.iter().find_map(|(id, file)| {
+                        receipt::read::<Delivery>(file)
+                            .ok()
+                            .map(|delivery| ((*id).clone(), delivery))
                     }));
                 }
-                let valid = files.iter().find_map(|(run, file)| match &self.candidate {
-                    None => receipt::read(file).map(|d| Transition::Deliver((*run).clone(), d)),
-                    Some(expected) => receipt::read::<Review>(file)
-                        .filter(|review| &review.commit == expected)
-                        .map(|r| Transition::Review((*run).clone(), r)),
-                });
-                if let Some(valid) = valid {
-                    return valid;
+                // The first receipt that is present but unusable is the one the agent is told about.
+                let mut diagnosis = None;
+                for (id, file) in &files {
+                    let read = match &self.candidate {
+                        None => receipt::read(file).map(|d| Transition::Deliver((*id).clone(), d)),
+                        Some(expected) => receipt::read::<Review>(file).and_then(|review| {
+                            if &review.commit == expected {
+                                Ok(Transition::Review((*id).clone(), review))
+                            } else {
+                                Err(format!(
+                                    "it reviews commit {}, but the review must name commit {}",
+                                    review.commit.as_str(),
+                                    expected.as_str()
+                                ))
+                            }
+                        }),
+                    };
+                    match read {
+                        Ok(valid) => return valid,
+                        Err(reason) if diagnosis.is_none() && **file != ReceiptFile::Missing => {
+                            diagnosis = Some(receipt::bounded(&format!("receipt {id}: {reason}")));
+                        }
+                        Err(_) => {}
+                    }
                 }
                 if *terminal {
                     return Transition::Ignore;
                 }
                 *terminal = true;
+                let diagnosis = diagnosis.unwrap_or_else(|| match self.handoffs.last() {
+                    Some(handoff) => format!("no receipt was written under handoff ID {handoff}"),
+                    None => format!("no receipt was written for run {run_id}"),
+                });
                 if self.nudged {
-                    Transition::Attention(AttentionReason::MissingReceipt)
+                    Transition::MissingReceipt(diagnosis)
                 } else {
                     self.nudged = true;
-                    Transition::Nudge
+                    Transition::Nudge(diagnosis)
                 }
             }
             // Without Conn's answer the turn would wait silently: show the refusal, but only
@@ -684,7 +719,8 @@ fn prompt(group: &Row, work: &Row, instruction: &str, facts: &Facts) -> String {
     if let Some(instructions) = facts.project_instructions.as_deref() {
         let _ = write!(prompt, "\nProject instructions:\n{instructions}\n");
     }
-    prompt.push_str("\nFollow ~/.orbit/receipt/SKILL.md and write your receipt with ~/.orbit/orbit-receipt before finishing.");
+    // Dispatch adds the receipt handoff ID and the command that writes the receipt (`receipt::handoff`).
+    prompt.push_str("\nWrite your receipt before finishing.");
     prompt
 }
 
@@ -740,8 +776,9 @@ async fn queue_with(
         nudged: false,
         settled: Vec::new(),
         runs: Vec::new(),
+        handoffs: Vec::new(),
         turn: Turn::Pending {
-            request_id: Uuid::new_v4(),
+            request_id: Uuid::now_v7(),
             prompt: Some(prompt),
             event_id: None,
             buffered: Vec::new(),
@@ -773,7 +810,7 @@ const INTERACTIVE_START_INSTRUCTION: &str = "This is an interactive task. Work i
 
 fn interactive_followup_prompt(caller_prompt: &str) -> String {
     format!(
-        "{caller_prompt}\n\nContinue working in /srv/workspace on the same task branch. If you commit changes ready for review/finish, follow ~/.orbit/receipt/SKILL.md and write a delivery receipt with ~/.orbit/orbit-receipt before ending your turn."
+        "{caller_prompt}\n\nContinue working in /srv/workspace on the same task branch. If you commit changes ready for review/finish, write a delivery receipt before ending your turn."
     )
 }
 
@@ -891,8 +928,9 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                 active.nudged = false;
                 // A new work prompt: only receipts of runs dispatched from here on count.
                 active.runs.clear();
+                active.handoffs.clear();
                 active.turn = Turn::Pending {
-                    request_id: Uuid::new_v4(),
+                    request_id: Uuid::now_v7(),
                     prompt: Some(prompt(&group, &work, &instruction, &facts)),
                     event_id: None,
                     buffered: Vec::new(),
@@ -1319,6 +1357,8 @@ fn dispatch_inner<'a>(
                 request_id,
             ))
             .await?;
+            // Every prompt names the handoff ID its receipt is written under: this dispatch's Conn request ID.
+            let text = format!("{text}\n\n{}", receipt::handoff(request_id));
             let accepted = match crate::lifecycle::allow_dispatch(host, task, &frozen.model).await {
                 Ok(()) => relay::turn(host, task, request_id, target, text).await,
                 Err(refusal) => Err(refusal),
@@ -1383,6 +1423,7 @@ fn dispatch_inner<'a>(
                                     later: Vec::new(),
                                 };
                                 remember(&mut active.runs, &accepted.run_id);
+                                remember(&mut active.handoffs, &request_id.to_string());
                                 taken
                             }
                             Turn::Accepted { .. } => Vec::new(),
@@ -1676,7 +1717,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             )
             .await?;
         }
-        Transition::Nudge => {
+        Transition::Nudge(diagnosis) => {
             let required = match agent.role {
                 Role::Implementer => "delivery",
                 Role::Reviewer => "review",
@@ -1684,9 +1725,24 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             let commit = active.candidate.as_ref().map_or_else(String::new, |sha| {
                 format!(" The review must name commit {}.", sha.as_str())
             });
+            // Dispatch adds the nudge's own handoff ID and the command (`receipt::handoff`).
             active.nudge(format!(
-                "Your turn ended without a valid {required} receipt.{commit} Follow ~/.orbit/receipt/SKILL.md and write the receipt for this turn with ~/.orbit/orbit-receipt."
+                "Your turn ended without a valid {required} receipt: {diagnosis}.{commit} Write the receipt for this turn now."
             ));
+        }
+        Transition::MissingReceipt(diagnosis) => {
+            let message = format!(
+                "{}: {diagnosis}.",
+                MISSING_RECEIPT_MESSAGE.trim_end_matches('.')
+            );
+            store::state(active.id, AgentState::Failed).await?;
+            tasks_store::flag(
+                task,
+                AttentionReason::MissingReceipt,
+                Some(&message),
+                Utc::now(),
+            )
+            .await?;
         }
         Transition::Deliver(run_id, receipt) => {
             // The handoff names the dispatched run the receipt is named after.
@@ -1770,6 +1826,10 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
     store::save(task, &workflow).await
 }
 
+/// The `missing_receipt` attention message. Tasks adds the receipt's diagnosis when it has one.
+const MISSING_RECEIPT_MESSAGE: &str =
+    "The agent ended its turn without a valid receipt after one nudge.";
+
 /// The longest Conn Server refusal text shown, in UTF-8 bytes, counted before the code is added.
 const MAX_CONN_REFUSAL: usize = 512;
 
@@ -1809,10 +1869,7 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             AgentState::AwaitingApproval,
             "An agent is waiting for approval in Conn.",
         ),
-        AttentionReason::MissingReceipt => (
-            AgentState::Failed,
-            "The agent ended its turn without a valid receipt after one nudge.",
-        ),
+        AttentionReason::MissingReceipt => (AgentState::Failed, MISSING_RECEIPT_MESSAGE),
         AttentionReason::TurnFailed => (AgentState::Failed, "The agent turn failed in Conn."),
         AttentionReason::CheckFailed => (AgentState::Failed, "The Project check failed."),
         AttentionReason::PublishFailed => (AgentState::Failed, "The task publication failed."),
@@ -2828,14 +2885,14 @@ async fn plan_interactive_turn(task: &Row, input: &InteractiveTurnInput) -> Host
     match &workflow.step {
         Step::InteractiveIdle { agent_id, .. } => Ok(TurnPlan::Start {
             agent_id: *agent_id,
-            request_id: input.request_id.unwrap_or_else(Uuid::new_v4),
+            request_id: input.request_id.unwrap_or_else(Uuid::now_v7),
             prompt_sha256,
         }),
         Step::Agent(active) => {
             if terminal_turn_failed(active) {
                 Ok(TurnPlan::Start {
                     agent_id: active.id,
-                    request_id: input.request_id.unwrap_or_else(Uuid::new_v4),
+                    request_id: input.request_id.unwrap_or_else(Uuid::now_v7),
                     prompt_sha256,
                 })
             } else if awaiting_input(task, active) {
@@ -2957,6 +3014,7 @@ pub(crate) async fn interactive_turn(
                     nudged: false,
                     settled: Vec::new(),
                     runs: Vec::new(),
+                    handoffs: Vec::new(),
                     turn: Turn::Pending {
                         request_id,
                         // Never store caller follow-up prompt text in the database; keep only its hash in last_request.

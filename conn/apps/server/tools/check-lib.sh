@@ -13,7 +13,8 @@ monorepo="$(cd "$repo/../.." && pwd)"
 cd "$repo" || exit 1
 . tools/check-timeout.sh
 
-release="$repo/target/release"
+target_dir="${CARGO_TARGET_DIR:-$repo/target}"
+release="$target_dir/release"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/conn-check.XXXXXX")"
 
 # The canary (tools/canary.mjs): every check runs with a decoy HOME, marker variables in the

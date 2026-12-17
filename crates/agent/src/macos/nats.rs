@@ -119,10 +119,12 @@ pub(crate) type MacRelay = Relay<GuestInstances<vmpal::SystemGuest>>;
 
 /// The relay for the clones of `ctx`'s node.
 pub(crate) fn conn_relay(ctx: &MacContext) -> Result<MacRelay, reqwest::Error> {
-    Relay::new(
+    // The receipt handoff IDs the relay prompted with stay in the agent's own state folder, never in a clone.
+    Ok(Relay::new(
         GuestInstances::new(conn_guest(ctx)),
         vmpal::GUEST_CONN_WORKSPACE_ROOT,
-    )
+    )?
+    .with_handoffs(Path::new(&ctx.state_dir).join("conn-handoffs.json")))
 }
 
 /// The clones as the Conn relay reaches them: through the host's forwards and `vmpal exec` as the `primary_user`.
