@@ -128,6 +128,16 @@ struct Session {
 }
 
 #[cfg(unix)]
+enum UdsPostError {
+    /// Request was never handed to the UDS writer (connect failed, serialize failed, or writer
+    /// closed before enqueue): safe to fall back to HTTP/1.1 without risking double execution.
+    NotSent(String),
+    /// Request was already enqueued on the UDS writer and the socket failed mid-flight: do not
+    /// replay over HTTP/1.1 because the server may have already executed a non-idempotent tool.
+    InFlightLost(String),
+}
+
+#[cfg(unix)]
 type PendingReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<HttpReply, String>>>>>;
 
 #[cfg(unix)]
@@ -210,7 +220,7 @@ impl UdsConn {
         sid: Option<String>,
         ver: Option<String>,
         body: &str,
-    ) -> Result<HttpReply, String> {
+    ) -> Result<HttpReply, UdsPostError> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let req = UdsRequest {
             seq,
@@ -219,20 +229,24 @@ impl UdsConn {
             ver,
             body: body.to_owned(),
         };
-        let payload = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        let payload = serde_json::to_vec(&req).map_err(|e| UdsPostError::NotSent(e.to_string()))?;
         let (tx, rx) = oneshot::channel();
         {
-            let mut map = self.pending.lock().map_err(|_| "poisoned".to_owned())?;
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| UdsPostError::NotSent("poisoned".to_owned()))?;
             map.insert(seq, tx);
         }
         if self.write_tx.send(payload).await.is_err() {
             if let Ok(mut map) = self.pending.lock() {
                 map.remove(&seq);
             }
-            return Err("UDS writer closed".to_owned());
+            return Err(UdsPostError::NotSent("UDS writer closed".to_owned()));
         }
         rx.await
-            .map_err(|_| "UDS response channel dropped".to_owned())?
+            .map_err(|_| UdsPostError::InFlightLost("UDS response channel dropped".to_owned()))?
+            .map_err(UdsPostError::InFlightLost)
     }
 }
 
@@ -320,7 +334,7 @@ impl Bridge {
         session_id: Option<String>,
         protocol_version: Option<String>,
         line: &str,
-    ) -> Result<HttpReply, String> {
+    ) -> Result<HttpReply, UdsPostError> {
         let conn = {
             let mut guard = self.uds.lock().await;
             if let Some(existing) = guard
@@ -329,7 +343,9 @@ impl Bridge {
             {
                 Arc::clone(existing)
             } else {
-                let fresh = UdsConn::connect(uds_path.to_owned()).await?;
+                let fresh = UdsConn::connect(uds_path.to_owned())
+                    .await
+                    .map_err(UdsPostError::NotSent)?;
                 *guard = Some(Arc::clone(&fresh));
                 fresh
             }
@@ -370,13 +386,23 @@ impl Bridge {
                 .await
             {
                 Ok(reply) => return Ok(reply),
-                Err(_) => {
-                    // Fall back to HTTP if the UDS socket is unreachable or disappeared.
+                Err(UdsPostError::NotSent(_)) => {
+                    // Request was never queued on the UDS writer: safe to fall back to HTTP.
                     if let Ok(mut session) = self.session.lock()
                         && session.uds_path.as_deref() == Some(path)
                     {
                         session.uds_path = None;
                     }
+                }
+                Err(UdsPostError::InFlightLost(err)) => {
+                    // Request was already sent over UDS: clear the broken path for future calls,
+                    // but do NOT replay over HTTP to avoid double-executing non-idempotent tools.
+                    if let Ok(mut session) = self.session.lock()
+                        && session.uds_path.as_deref() == Some(path)
+                    {
+                        session.uds_path = None;
+                    }
+                    return Err(err);
                 }
             }
         }

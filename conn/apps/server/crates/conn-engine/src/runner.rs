@@ -777,6 +777,7 @@ impl Inner {
             }
             inflight.insert(thread_id.clone(), Arc::new(tokio::sync::Notify::new()));
         }
+        let expected_gen = self.warm_generation.fetch_add(1, Ordering::AcqRel) + 1;
         struct InflightGuard {
             inner: Arc<Inner>,
             thread_id: String,
@@ -796,6 +797,7 @@ impl Inner {
             };
             if inner.shutting_down()
                 || inner.connected_clients.load(Ordering::Acquire) == 0
+                || inner.warm_generation.load(Ordering::Acquire) != expected_gen
                 || inner.live_thread(&thread_id).is_some()
             {
                 return;
@@ -848,15 +850,21 @@ impl Inner {
             else {
                 return;
             };
-            let cwd = thread["worktreePath"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| {
-                    project
-                        .as_ref()
-                        .and_then(|p| p["workspaceRoot"].as_str())
-                        .map(str::to_owned)
-                });
+            let project_root = project
+                .as_ref()
+                .and_then(|p| p["workspaceRoot"].as_str())
+                .map(str::to_owned);
+            let Ok(dir) = crate::directory::resolve(&thread, project_root) else {
+                return;
+            };
+            if let crate::directory::ThreadDirectory::Folder(path) = &dir
+                && crate::directory::verify_folder_async(path.clone())
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            let cwd = dir.cwd().map(str::to_owned);
             let mut runtime_policy: RuntimePolicy = match from_json(json!({
                 "runtimeMode": thread["runtimeMode"],
                 "interactionMode": thread["interactionMode"],
@@ -880,12 +888,13 @@ impl Inner {
             }
             if inner.shutting_down()
                 || inner.connected_clients.load(Ordering::Acquire) == 0
+                || inner.warm_generation.load(Ordering::Acquire) != expected_gen
                 || inner.live_thread(&thread_id).is_some()
             {
                 return;
             }
             let session_id = format!("provider-session:{thread_id}:warm");
-            if let Ok(Some(_)) = inner
+            if let Ok(Some(live)) = inner
                 .open_live(
                     &thread_id,
                     &instance,
@@ -895,7 +904,27 @@ impl Inner {
                 )
                 .await
             {
-                *lock(&inner.warm_thread) = Some(thread_id.clone());
+                let (keep, superseded) = {
+                    let mut warm = lock(&inner.warm_thread);
+                    let still_valid = !inner.shutting_down()
+                        && inner.connected_clients.load(Ordering::Acquire) > 0
+                        && inner.warm_generation.load(Ordering::Acquire) == expected_gen;
+                    if still_valid {
+                        let prev = warm.replace(thread_id.clone()).filter(|p| p != &thread_id);
+                        (true, prev)
+                    } else {
+                        (false, None)
+                    }
+                };
+                if !keep {
+                    if !live.is_busy() {
+                        inner.close_session(&thread_id).await;
+                    }
+                } else if let Some(prev) = superseded
+                    && inner.live_thread(&prev).is_some_and(|l| !l.is_busy())
+                {
+                    inner.close_session(&prev).await;
+                }
             }
         });
     }
