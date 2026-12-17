@@ -12,6 +12,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import {
+  t3AdapterModule,
   t3Root,
   t3ServerFixtureFile,
   t3ServerRelativeImport,
@@ -23,6 +24,8 @@ import { gitEnv, sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 const MONOREPO = t3Root();
 const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
 const VP_BIN = t3VpBin(MONOREPO);
+// CodexAdapter.testkit.ts, or CodexAdapterV2.testkit.ts before upstream #55591.
+const CODEX_TESTKIT = t3AdapterModule("CodexAdapter.testkit.ts", MONOREPO);
 const CRATE = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
 const FIXTURES = [
   "simple",
@@ -56,7 +59,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
-import { CodexOrchestratorReplayHarness } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.testkit.ts", MONOREPO)}";
+import { CodexOrchestratorReplayHarness } from "${t3ServerRelativeImport(TESTKIT_DIR, CODEX_TESTKIT, MONOREPO)}";
 import * as ProviderAdapterRegistry from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/ProviderAdapterRegistry.ts", MONOREPO)}";
 import { itRunsReplayFixtures, runReplayFixture } from "./ProviderReplayFixtures.ts";
 

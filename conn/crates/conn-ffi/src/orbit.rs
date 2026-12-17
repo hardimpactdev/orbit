@@ -33,11 +33,12 @@ use conn_orbit::{
     OrbitBranchPullRequest, OrbitBranchSelection, OrbitBranches, OrbitConnProject,
     OrbitConnProjectCheck, OrbitConnProjectCheckStatus, OrbitFleetClient, OrbitGateway,
     OrbitInstanceNameCheck, OrbitInstanceNameReason, OrbitNode, OrbitProfile, OrbitProfileClient,
-    OrbitProfileSettings, OrbitRealtimeEvent, OrbitReservation, OrbitReservationState,
-    OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient,
+    OrbitProfileSettings, OrbitPullRequestsClient, OrbitRealtimeEvent, OrbitReservation,
+    OrbitReservationState, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient,
     OrbitThreadStartClient, OrbitWorkspace, ProfileAppearance, ProfileAppearanceMode,
-    ProfileCustomTheme, ProfileThemeAppearance, ProfileThemeSlot, TasksFollower, TasksInvalidation,
-    TasksLiveStatus, ThemeSlotSource, check_bearer_session, extract_section, follow_orbit_tasks,
+    ProfileCustomTheme, ProfileThemeAppearance, ProfileThemeSlot, PullRequestViewKind,
+    PullRequestViewQuery, PullRequestsListQuery, TasksFollower, TasksInvalidation, TasksLiveStatus,
+    ThemeSlotSource, check_bearer_session, extract_section, follow_orbit_tasks,
     orbit_thread_instance_name, parse_profile_appearance, select_primary_agent_node,
     workspace_matches_project,
 };
@@ -76,6 +77,8 @@ pub trait OrbitListener: Send + Sync {
     fn on_fleet_changed(&self);
     /// Fired when the bound Orbit profile changed on another device.
     fn on_profile_changed(&self);
+    /// Fired when Orbit Hub updated its fleet-wide pull requests projection.
+    fn on_pull_requests_changed(&self);
 }
 
 // ---------------------------------------------------------------------------
@@ -2018,9 +2021,13 @@ impl OrbitCore {
                     ev = events_rx.recv() => match ev {
                         Ok(OrbitRealtimeEvent::FleetChanged) => listener.on_fleet_changed(),
                         Ok(OrbitRealtimeEvent::ProfileChanged) => listener.on_profile_changed(),
+                        Ok(OrbitRealtimeEvent::PullRequestsInvalidated) => {
+                            listener.on_pull_requests_changed();
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             listener.on_fleet_changed();
                             listener.on_profile_changed();
+                            listener.on_pull_requests_changed();
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
@@ -2054,6 +2061,10 @@ impl OrbitCore {
 
     pub(crate) fn tasks_client(&self) -> OrbitTasksClient {
         OrbitTasksClient::new(Arc::clone(&self.transport))
+    }
+
+    fn pull_requests_client(&self) -> OrbitPullRequestsClient {
+        OrbitPullRequestsClient::new(Arc::clone(&self.transport))
     }
 
     fn thread_start_client(&self) -> OrbitThreadStartClient {
@@ -2887,6 +2898,214 @@ impl OrbitCore {
         self.spawn_on_rt(async move {
             let detail = client.get_task(task_id).await.map_err(FfiError::from)?;
             Ok(FfiTaskDetail::from(&detail))
+        })
+        .await
+    }
+
+    /// Lists projected pull requests from Orbit Hub (`GET /api/v1/pull-requests`), returning
+    /// the serialized `HubPullRequestListResponse` JSON object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn list_pull_requests_json(
+        &self,
+        state: Option<String>,
+        project: Option<String>,
+        query: Option<String>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) -> Result<String, FfiError> {
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let response = client
+                .list_pull_requests(&PullRequestsListQuery {
+                    state,
+                    project,
+                    q: query,
+                    limit,
+                    cursor,
+                })
+                .await
+                .map_err(FfiError::from)?;
+            serde_json::to_string(&response).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                message: format!("Failed to encode Hub pull requests list: {err}"),
+            })
+        })
+        .await
+    }
+
+    /// Resolves one pull request by repository + number via Orbit Hub
+    /// (`GET /api/v1/pull-requests/lookup`), returning the serialized
+    /// `HubPullRequestLookupResponse` JSON object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn lookup_pull_request_json(
+        &self,
+        repository: String,
+        number: i64,
+        host: Option<String>,
+    ) -> Result<String, FfiError> {
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let response = client
+                .lookup_pull_request(&repository, number, host.as_deref())
+                .await
+                .map_err(FfiError::from)?;
+            serde_json::to_string(&response).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                message: format!("Failed to encode Hub pull request lookup: {err}"),
+            })
+        })
+        .await
+    }
+
+    /// Fetches one pull request view (`detail`, `activity`, `diff`, `file_contents`) from Orbit
+    /// Hub (`GET /api/v1/pull-requests/{project}/{number}`), returning the serialized
+    /// `HubPullRequestViewResponse` JSON object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "UniFFI exports flat optional query parameters for Swift callers"
+    )]
+    pub async fn show_pull_request_view_json(
+        &self,
+        project: String,
+        number: i64,
+        view: String,
+        commit: Option<String>,
+        cursor: Option<String>,
+        old_path: Option<String>,
+        new_path: Option<String>,
+        change_type: Option<String>,
+    ) -> Result<String, FfiError> {
+        let view_kind = match view.as_str() {
+            "detail" => PullRequestViewKind::Detail,
+            "activity" => PullRequestViewKind::Activity,
+            "diff" => PullRequestViewKind::Diff,
+            "file_contents" => PullRequestViewKind::FileContents,
+            other => {
+                return Err(FfiError::Orbit {
+                    reason: FfiOrbitErrorReason::Gateway,
+                    message: format!("Unsupported pull request view: {other}"),
+                });
+            }
+        };
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let response = client
+                .show_pull_request_view(
+                    &project,
+                    number,
+                    &PullRequestViewQuery {
+                        view: view_kind,
+                        commit,
+                        cursor,
+                        old_path,
+                        new_path,
+                        change_type,
+                    },
+                )
+                .await
+                .map_err(FfiError::from)?;
+            serde_json::to_string(&response).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                message: format!("Failed to encode Hub pull request view: {err}"),
+            })
+        })
+        .await
+    }
+
+    /// Requests a background refresh of the Orbit Hub pull requests projection
+    /// (`POST /api/v1/pull-requests/refresh`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn refresh_pull_requests_json(
+        &self,
+        project: Option<String>,
+    ) -> Result<String, FfiError> {
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let response = client
+                .refresh_pull_requests(project.as_deref())
+                .await
+                .map_err(FfiError::from)?;
+            serde_json::to_string(&response).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                message: format!("Failed to encode Hub pull request refresh: {err}"),
+            })
+        })
+        .await
+    }
+
+    /// Reads the caller's GitHub auth & write readiness status (`GET /api/v1/github/oauth/status`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn github_auth_status_json(&self) -> Result<String, FfiError> {
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let status = client.github_auth_status().await.map_err(FfiError::from)?;
+            serde_json::to_string(&status).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                message: format!("Failed to encode GitHub auth status: {err}"),
+            })
+        })
+        .await
+    }
+
+    /// Starts user-to-server GitHub OAuth on Hub (`POST /api/v1/github/oauth/start`), returning
+    /// the GitHub `authorize_url` to open in the system browser.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn start_github_oauth_url(&self) -> Result<String, FfiError> {
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let started = client.start_github_oauth().await.map_err(FfiError::from)?;
+            Ok(started.authorize_url)
+        })
+        .await
+    }
+
+    /// Executes a pull request write mutation (`actions`, `comment`, `review`, `reply`,
+    /// `resolution`, `reaction`, `edit`) via Orbit Hub (`POST /api/v1/pull-requests/{project}/{number}/{endpoint}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn post_pull_request_write_json(
+        &self,
+        project: String,
+        number: i64,
+        endpoint: String,
+        payload_json: String,
+    ) -> Result<String, FfiError> {
+        let payload: Value =
+            serde_json::from_str(&payload_json).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::Gateway,
+                message: format!("Invalid pull request write payload JSON: {err}"),
+            })?;
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let result = client
+                .post_pull_request_write(&project, number, &endpoint, &payload)
+                .await
+                .map_err(FfiError::from)?;
+            serde_json::to_string(&result).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                message: format!("Failed to encode Hub pull request write result: {err}"),
+            })
         })
         .await
     }
@@ -4069,6 +4288,7 @@ pub(crate) mod tests {
             }
             fn on_fleet_changed(&self) {}
             fn on_profile_changed(&self) {}
+            fn on_pull_requests_changed(&self) {}
         }
 
         orbit.start_realtime(Arc::new(Observer { status_tx }));
@@ -4229,6 +4449,7 @@ pub(crate) mod tests {
             fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
             fn on_fleet_changed(&self) {}
             fn on_profile_changed(&self) {}
+            fn on_pull_requests_changed(&self) {}
         }
         for _ in 0..50 {
             let starters: Vec<_> = (0..4)

@@ -1,0 +1,619 @@
+//! Durable Hub pull request projection (`pr_sources` + `pull_requests`).
+
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use laravel::db::Row;
+use orbit_github_pr::wire::{
+    HubPullRequestEntry, HubPullRequestsSyncStatus, PullRequestActor, PullRequestLabel,
+    PullRequestState,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{Result, opt_time, sql, time, ts};
+
+/// Health state of one tracked PR source repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceState {
+    Current,
+    Unknown,
+    RateLimited,
+}
+
+impl SourceState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Unknown => "unknown",
+            Self::RateLimited => "rate_limited",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        match s {
+            "current" => Ok(Self::Current),
+            "unknown" => Ok(Self::Unknown),
+            "rate_limited" => Ok(Self::RateLimited),
+            other => Err(laravel::Error::msg(format!(
+                "stored pr_sources state {other:?}"
+            ))),
+        }
+    }
+}
+
+/// One tracked Orbit Project PR source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrSource {
+    pub project_id: i64,
+    pub installation_id: i64,
+    pub repository_id: i64,
+    pub repository: String,
+    pub state: SourceState,
+    pub retry_after: Option<DateTime<Utc>>,
+    pub last_reconciled_at: Option<DateTime<Utc>>,
+    pub degraded_reason: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Input row written by the PR observer or on-demand lookup into `pull_requests`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertPullRequest {
+    pub project_id: i64,
+    pub repository_id: i64,
+    pub number: i64,
+    pub node_id: Option<String>,
+    pub repository: String,
+    pub title: String,
+    pub url: String,
+    pub state: PullRequestState,
+    pub is_draft: bool,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub base_branch: String,
+    pub author: Option<PullRequestActor>,
+    pub labels: Vec<PullRequestLabel>,
+    pub requested_reviewers: Vec<String>,
+    pub requested_teams: Vec<String>,
+    pub review_decision: Option<String>,
+    pub checks_state: Option<String>,
+    pub mergeability: Option<String>,
+    pub additions: i64,
+    pub deletions: i64,
+    pub changed_files: i64,
+    pub comment_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub merged_at: Option<String>,
+    pub closed_at: Option<String>,
+    pub synced_at: DateTime<Utc>,
+}
+
+impl UpsertPullRequest {
+    fn row_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        let fields = serde_json::json!([
+            self.repository_id,
+            self.number,
+            self.repository,
+            self.title,
+            self.url,
+            self.state.as_str(),
+            self.is_draft,
+            self.head_branch,
+            self.head_sha,
+            self.base_branch,
+            self.author,
+            self.labels,
+            self.requested_reviewers,
+            self.requested_teams,
+            self.review_decision,
+            self.checks_state,
+            self.mergeability,
+            self.additions,
+            self.deletions,
+            self.changed_files,
+            self.comment_count,
+            self.created_at,
+            self.updated_at,
+            self.merged_at,
+            self.closed_at,
+        ]);
+        hasher.update(fields.to_string().as_bytes());
+        hex_lower(&hasher.finalize())
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Filter options for `list_pull_requests`.
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    /// `"open"`, `"closed"`, `"merged"`, or `"all"`.
+    pub state: Option<String>,
+    /// Optional Orbit project slug or numeric ID.
+    pub project: Option<String>,
+    /// Optional case-insensitive substring query.
+    pub query: Option<String>,
+    /// Maximum entries per page (clamped to `1..=100`).
+    pub limit: usize,
+    /// Optional opaque keyset cursor from the previous page.
+    pub cursor: Option<String>,
+}
+
+/// Decoded keyset cursor `(updated_at, repository_id, number)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeysetCursor {
+    updated_at: String,
+    repository_id: i64,
+    number: i64,
+}
+
+impl KeysetCursor {
+    fn encode(&self) -> String {
+        let raw = serde_json::to_vec(self).unwrap_or_default();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    }
+
+    fn decode(encoded: &str) -> Option<Self> {
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded)
+            .ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+}
+
+/// Result page from `list_pull_requests`.
+#[derive(Debug, Clone)]
+pub struct ListPage {
+    pub entries: Vec<HubPullRequestEntry>,
+    pub truncated: bool,
+    pub next_cursor: Option<String>,
+}
+
+fn source_row(r: &Row) -> Result<PrSource> {
+    Ok(PrSource {
+        project_id: r.try_get(0)?,
+        installation_id: r.try_get(1)?,
+        repository_id: r.try_get(2)?,
+        repository: r.try_get(3)?,
+        state: SourceState::parse(&r.try_get::<String>(4)?)?,
+        retry_after: opt_time(r, 5)?,
+        last_reconciled_at: opt_time(r, 6)?,
+        degraded_reason: r.try_get(7)?,
+        updated_at: time(r, 8)?,
+    })
+}
+
+/// Upserts a tracked PR source. If `repository_id` changed (project retargeted), old PR rows for the
+/// previous repository ID under this project are immediately purged so stale client PRs never leak.
+pub async fn upsert_source(source: &PrSource) -> Result<()> {
+    sql("DELETE FROM pull_requests WHERE project_id = ?1 AND repository_id != ?2")?
+        .bind(source.project_id)
+        .bind(source.repository_id)
+        .statement()
+        .await?;
+    sql("INSERT INTO pr_sources (
+            project_id, installation_id, repository_id, repository, state,
+            retry_after, last_reconciled_at, degraded_reason, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT (project_id) DO UPDATE SET
+            installation_id = excluded.installation_id,
+            repository_id = excluded.repository_id,
+            repository = excluded.repository,
+            state = excluded.state,
+            retry_after = excluded.retry_after,
+            last_reconciled_at = COALESCE(excluded.last_reconciled_at, pr_sources.last_reconciled_at),
+            degraded_reason = excluded.degraded_reason,
+            updated_at = excluded.updated_at")?
+    .bind(source.project_id)
+    .bind(source.installation_id)
+    .bind(source.repository_id)
+    .bind(&source.repository)
+    .bind(source.state.as_str())
+    .bind(source.retry_after.map(ts))
+    .bind(source.last_reconciled_at.map(ts))
+    .bind(source.degraded_reason.as_deref())
+    .bind(ts(source.updated_at))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Lists all tracked PR sources.
+pub async fn list_sources() -> Result<Vec<PrSource>> {
+    sql(
+        "SELECT project_id, installation_id, repository_id, repository, state,
+                retry_after, last_reconciled_at, degraded_reason, updated_at
+         FROM pr_sources ORDER BY project_id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(source_row)
+    .collect()
+}
+
+/// Finds a tracked PR source by GitHub numeric repository ID.
+pub async fn find_sources_by_repository_id(repository_id: i64) -> Result<Vec<PrSource>> {
+    sql(
+        "SELECT project_id, installation_id, repository_id, repository, state,
+                retry_after, last_reconciled_at, degraded_reason, updated_at
+         FROM pr_sources WHERE repository_id = ?1 ORDER BY project_id",
+    )?
+    .bind(repository_id)
+    .select()
+    .await?
+    .iter()
+    .map(source_row)
+    .collect()
+}
+
+/// Immediately purges a project's PR source and all projected pull requests (e.g., on uninstall or repo removal).
+pub async fn purge_project(project_id: i64) -> Result<u64> {
+    sql("DELETE FROM pr_sources WHERE project_id = ?1")?
+        .bind(project_id)
+        .delete()
+        .await
+}
+
+/// Immediately purges every tracked source whose `installation_id` is not in `active_installation_ids`
+/// (e.g., after an `installation` webhook reports uninstall or suspension).
+pub async fn purge_inactive_installations(active_installation_ids: &[i64]) -> Result<u64> {
+    let sources = list_sources().await?;
+    let mut removed = 0u64;
+    for source in sources {
+        if !active_installation_ids.contains(&source.installation_id) {
+            removed += purge_project(source.project_id).await?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Upserts one pull request row. Returns `Ok(true)` iff the row was newly inserted or its visible
+/// `row_hash` changed (allowing callers to skip no-op invalidation events during check storms).
+pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<bool> {
+    let hash = pr.row_hash();
+    let existing: Option<String> = sql("SELECT row_hash FROM pull_requests
+         WHERE project_id = ?1 AND repository_id = ?2 AND number = ?3")?
+    .bind(pr.project_id)
+    .bind(pr.repository_id)
+    .bind(pr.number)
+    .scalar()
+    .await?;
+    let changed = existing.as_deref() != Some(hash.as_str());
+
+    let author_json = pr
+        .author
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| laravel::Error::msg(format!("encode author_json: {e}")))?;
+    let labels_json = serde_json::to_string(&pr.labels)
+        .map_err(|e| laravel::Error::msg(format!("encode labels_json: {e}")))?;
+    let requested_reviewers_json = serde_json::to_string(&pr.requested_reviewers)
+        .map_err(|e| laravel::Error::msg(format!("encode requested_reviewers_json: {e}")))?;
+    let requested_teams_json = serde_json::to_string(&pr.requested_teams)
+        .map_err(|e| laravel::Error::msg(format!("encode requested_teams_json: {e}")))?;
+
+    sql("INSERT INTO pull_requests (
+            project_id, repository_id, number, node_id, repository, title, url, state, is_draft,
+            head_branch, head_sha, base_branch, author_json, labels_json,
+            requested_reviewers_json, requested_teams_json, review_decision, checks_state,
+            mergeability, additions, deletions, changed_files, comment_count,
+            created_at, updated_at, merged_at, closed_at, synced_at, row_hash
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+            ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22, ?23,
+            ?24, ?25, ?26, ?27, ?28, ?29
+        )
+        ON CONFLICT (project_id, repository_id, number) DO UPDATE SET
+            node_id = excluded.node_id,
+            repository = excluded.repository,
+            title = excluded.title,
+            url = excluded.url,
+            state = excluded.state,
+            is_draft = excluded.is_draft,
+            head_branch = excluded.head_branch,
+            head_sha = excluded.head_sha,
+            base_branch = excluded.base_branch,
+            author_json = excluded.author_json,
+            labels_json = excluded.labels_json,
+            requested_reviewers_json = excluded.requested_reviewers_json,
+            requested_teams_json = excluded.requested_teams_json,
+            review_decision = excluded.review_decision,
+            checks_state = excluded.checks_state,
+            mergeability = excluded.mergeability,
+            additions = excluded.additions,
+            deletions = excluded.deletions,
+            changed_files = excluded.changed_files,
+            comment_count = excluded.comment_count,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            merged_at = excluded.merged_at,
+            closed_at = excluded.closed_at,
+            synced_at = excluded.synced_at,
+            row_hash = excluded.row_hash")?
+    .bind(pr.project_id)
+    .bind(pr.repository_id)
+    .bind(pr.number)
+    .bind(pr.node_id.as_deref())
+    .bind(&pr.repository)
+    .bind(&pr.title)
+    .bind(&pr.url)
+    .bind(pr.state.as_str())
+    .bind(i64::from(pr.is_draft))
+    .bind(&pr.head_branch)
+    .bind(&pr.head_sha)
+    .bind(&pr.base_branch)
+    .bind(author_json.as_deref())
+    .bind(&labels_json)
+    .bind(&requested_reviewers_json)
+    .bind(&requested_teams_json)
+    .bind(pr.review_decision.as_deref())
+    .bind(pr.checks_state.as_deref())
+    .bind(pr.mergeability.as_deref())
+    .bind(pr.additions)
+    .bind(pr.deletions)
+    .bind(pr.changed_files)
+    .bind(pr.comment_count)
+    .bind(&pr.created_at)
+    .bind(&pr.updated_at)
+    .bind(pr.merged_at.as_deref())
+    .bind(pr.closed_at.as_deref())
+    .bind(ts(pr.synced_at))
+    .bind(&hash)
+    .statement()
+    .await?;
+
+    Ok(changed)
+}
+
+/// Returns projected PR numbers currently stored as `open` for `(project_id, repository_id)`.
+pub async fn open_numbers(project_id: i64, repository_id: i64) -> Result<Vec<i64>> {
+    let rows = sql("SELECT number FROM pull_requests
+         WHERE project_id = ?1 AND repository_id = ?2 AND state = 'open'
+         ORDER BY number")?
+    .bind(project_id)
+    .bind(repository_id)
+    .select()
+    .await?;
+    rows.iter().map(|r| r.try_get(0)).collect()
+}
+
+/// Resolves all projected pull requests matching `(repository_id, head_sha)`.
+pub async fn find_numbers_by_head_sha(repository_id: i64, head_sha: &str) -> Result<Vec<i64>> {
+    let rows = sql("SELECT number FROM pull_requests
+         WHERE repository_id = ?1 AND head_sha = ?2
+         ORDER BY number")?
+    .bind(repository_id)
+    .bind(head_sha)
+    .select()
+    .await?;
+    rows.iter().map(|r| r.try_get(0)).collect()
+}
+
+fn entry_from_row(r: &Row) -> Result<HubPullRequestEntry> {
+    let project_id: i64 = r.try_get(0)?;
+    let state_raw: String = r.try_get(9)?;
+    let state = match state_raw.as_str() {
+        "closed" => PullRequestState::Closed,
+        "merged" => PullRequestState::Merged,
+        _ => PullRequestState::Open,
+    };
+    let author_json: Option<String> = r.try_get(14)?;
+    let author = author_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<PullRequestActor>(s).ok());
+    let labels_json: String = r.try_get(15)?;
+    let labels = serde_json::from_str::<Vec<PullRequestLabel>>(&labels_json).unwrap_or_default();
+    let reviewers_json: String = r.try_get(16)?;
+    let requested_reviewers =
+        serde_json::from_str::<Vec<String>>(&reviewers_json).unwrap_or_default();
+    let teams_json: String = r.try_get(17)?;
+    let requested_teams = serde_json::from_str::<Vec<String>>(&teams_json).unwrap_or_default();
+
+    Ok(HubPullRequestEntry {
+        project_id: project_id.to_string(),
+        project_slug: r.try_get(1)?,
+        project_title: r.try_get(2)?,
+        project_code: r.try_get(3)?,
+        repository_id: r.try_get(4)?,
+        host: "github.com".to_owned(),
+        repository: r.try_get(5)?,
+        number: r.try_get(6)?,
+        title: r.try_get(7)?,
+        url: r.try_get(8)?,
+        state,
+        is_draft: r.try_get::<i64>(10)? != 0,
+        head_branch: r.try_get(11)?,
+        head_sha: r.try_get(12)?,
+        base_branch: r.try_get(13)?,
+        author,
+        labels,
+        requested_reviewers,
+        requested_teams,
+        review_decision: r.try_get(18)?,
+        checks_state: r.try_get(19)?,
+        mergeability: r.try_get(20)?,
+        additions: r.try_get(21)?,
+        deletions: r.try_get(22)?,
+        changed_files: r.try_get(23)?,
+        comment_count: r.try_get(24)?,
+        linked_task_ids: Vec::new(),
+        viewer_review_requested: false,
+        created_at: r.try_get(25)?,
+        updated_at: r.try_get(26)?,
+        merged_at: r.try_get(27)?,
+        closed_at: r.try_get(28)?,
+        synced_at: r.try_get(29)?,
+    })
+}
+
+/// Direct lookup of a projected pull request by repository (`owner/name`, case-insensitive) and number.
+pub async fn find_by_repository_and_number(
+    repository: &str,
+    number: i64,
+) -> Result<Option<HubPullRequestEntry>> {
+    let row = sql(
+        "SELECT pr.project_id, p.slug, p.name, p.code, pr.repository_id, pr.repository, pr.number,
+                pr.title, pr.url, pr.state, pr.is_draft, pr.head_branch, pr.head_sha, pr.base_branch,
+                pr.author_json, pr.labels_json, pr.requested_reviewers_json, pr.requested_teams_json,
+                pr.review_decision, pr.checks_state, pr.mergeability,
+                pr.additions, pr.deletions, pr.changed_files, pr.comment_count,
+                pr.created_at, pr.updated_at, pr.merged_at, pr.closed_at, pr.synced_at
+         FROM pull_requests pr
+         JOIN projects p ON p.id = pr.project_id
+         WHERE pr.repository = ?1 COLLATE NOCASE AND pr.number = ?2
+         LIMIT 1",
+    )?
+    .bind(repository)
+    .bind(number)
+    .select_one()
+    .await?;
+    row.as_ref().map(entry_from_row).transpose()
+}
+
+/// Lists projected pull requests with stable keyset pagination ordered by
+/// `(updated_at DESC, repository_id ASC, number DESC)`.
+pub async fn list_pull_requests(filter: &ListFilter) -> Result<ListPage> {
+    let limit = filter.limit.clamp(1, 100);
+    let fetch_limit = (limit + 1) as i64;
+    let state_filter = match filter.state.as_deref() {
+        Some("open") | None => Some("open"),
+        Some("closed") => Some("closed"),
+        Some("merged") => Some("merged"),
+        Some("all") => None,
+        Some(_) => Some("open"),
+    };
+    let cursor = filter.cursor.as_deref().and_then(KeysetCursor::decode);
+    let project_filter = filter
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_filter = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|q| format!("%{}%", q.to_lowercase()));
+
+    let rows = sql(
+        "SELECT pr.project_id, p.slug, p.name, p.code, pr.repository_id, pr.repository, pr.number,
+                pr.title, pr.url, pr.state, pr.is_draft, pr.head_branch, pr.head_sha, pr.base_branch,
+                pr.author_json, pr.labels_json, pr.requested_reviewers_json, pr.requested_teams_json,
+                pr.review_decision, pr.checks_state, pr.mergeability,
+                pr.additions, pr.deletions, pr.changed_files, pr.comment_count,
+                pr.created_at, pr.updated_at, pr.merged_at, pr.closed_at, pr.synced_at
+         FROM pull_requests pr
+         JOIN projects p ON p.id = pr.project_id
+         WHERE (?1 IS NULL OR pr.state = ?1)
+           AND (?2 IS NULL OR p.slug = ?2 COLLATE NOCASE OR CAST(pr.project_id AS TEXT) = ?2)
+           AND (
+               ?3 IS NULL
+               OR LOWER(pr.title) LIKE ?3
+               OR LOWER(pr.repository) LIKE ?3
+               OR LOWER(pr.head_branch) LIKE ?3
+               OR LOWER(p.name) LIKE ?3
+               OR LOWER(COALESCE(pr.author_json, '')) LIKE ?3
+               OR CAST(pr.number AS TEXT) LIKE ?3
+           )
+           AND (
+               ?4 IS NULL
+               OR pr.updated_at < ?4
+               OR (pr.updated_at = ?4 AND pr.repository_id > ?5)
+               OR (pr.updated_at = ?4 AND pr.repository_id = ?5 AND pr.number < ?6)
+           )
+         ORDER BY pr.updated_at DESC, pr.repository_id ASC, pr.number DESC
+         LIMIT ?7",
+    )?
+    .bind(state_filter)
+    .bind(project_filter)
+    .bind(query_filter.as_deref())
+    .bind(cursor.as_ref().map(|c| c.updated_at.as_str()))
+    .bind(cursor.as_ref().map(|c| c.repository_id))
+    .bind(cursor.as_ref().map(|c| c.number))
+    .bind(fetch_limit)
+    .select()
+    .await?;
+
+    let mut entries: Vec<HubPullRequestEntry> = rows
+        .iter()
+        .map(entry_from_row)
+        .collect::<Result<Vec<_>>>()?;
+    let truncated = entries.len() > limit;
+    if truncated {
+        entries.truncate(limit);
+    }
+    let next_cursor = if truncated {
+        entries.last().map(|last| {
+            KeysetCursor {
+                updated_at: last.updated_at.clone(),
+                repository_id: last.repository_id,
+                number: last.number,
+            }
+            .encode()
+        })
+    } else {
+        None
+    };
+
+    Ok(ListPage {
+        entries,
+        truncated,
+        next_cursor,
+    })
+}
+
+/// Computes the aggregate Hub sync freshness across all GitHub App projects.
+pub async fn sync_summary() -> Result<HubPullRequestsSyncStatus> {
+    let tracked_projects: i64 = sql("SELECT COUNT(*) FROM projects
+         WHERE source_access = 'github_app'
+           AND repository_identity IS NOT NULL
+           AND repository_identity LIKE 'github.com/%'")?
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    let sources = list_sources().await?;
+    let synced_projects = sources
+        .iter()
+        .filter(|s| s.last_reconciled_at.is_some())
+        .count();
+    let last_synced_at = sources
+        .iter()
+        .filter_map(|s| s.last_reconciled_at)
+        .max()
+        .map(ts);
+    let degraded_source = sources.iter().find(|s| s.state != SourceState::Current);
+    let degraded = degraded_source.is_some();
+    let notice = degraded_source.map(|s| match (&s.state, &s.degraded_reason) {
+        (_, Some(reason)) => reason.clone(),
+        (SourceState::RateLimited, None) => {
+            format!(
+                "GitHub rate limit active for {}; showing cached pull requests.",
+                s.repository
+            )
+        }
+        (SourceState::Unknown, None) => {
+            format!("GitHub access could not be verified for {}.", s.repository)
+        }
+        (SourceState::Current, None) => String::new(),
+    });
+    Ok(HubPullRequestsSyncStatus {
+        tracked_projects: usize::try_from(tracked_projects.max(0)).unwrap_or(0),
+        synced_projects,
+        last_synced_at,
+        degraded,
+        notice: notice.filter(|s| !s.is_empty()),
+    })
+}

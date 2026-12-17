@@ -22,7 +22,7 @@ const VAULT_TOKEN: &str = "synthetic-vault-token-77aa31";
 const SECRETS: [&str; 4] = [HUB_HELD_SESSION, STATION_BEARER, GITHUB_TOKEN, VAULT_TOKEN];
 
 /// Every listed endpoint by its documented method and path, so each one is named here.
-const NAMED: [(&str, &str, &str); 10] = [
+const NAMED: [(&str, &str, &str); 15] = [
     (
         "conn-environment-session",
         "GET",
@@ -35,6 +35,19 @@ const NAMED: [(&str, &str, &str); 10] = [
         "github-app-webhook-set",
         "PUT",
         "/api/v1/github/app/webhook",
+    ),
+    ("github-app-oauth-set", "PUT", "/api/v1/github/app/oauth"),
+    ("github-oauth-start", "POST", "/api/v1/github/oauth/start"),
+    (
+        "github-oauth-callback",
+        "GET",
+        "/api/v1/github/oauth/callback",
+    ),
+    ("github-oauth-disconnect", "DELETE", "/api/v1/github/oauth"),
+    (
+        "github-personal-auth-set",
+        "PUT",
+        "/api/v1/github/personal-auth",
     ),
     (
         "node-credentials",

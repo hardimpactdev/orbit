@@ -1,12 +1,12 @@
 # Managed CLI Swamp Check
 
-Reusable isolated check for the three Swamp managed CLI verification cases that pin the Orbit runtime Claude Code and Codex CLI versions from [core.yaml](../../../../../crates/core-yaml/core.yaml):
+Reusable isolated check for the three Swamp managed CLI verification cases that pin the Orbit runtime Claude Code and Codex CLI versions from [core.yaml](../../../../crates/core-yaml/core.yaml):
 
-- [ai-router/setup.cases.yaml](../../../../../swamp/proof/ai-router/setup.cases.yaml): `forwarding-serves-codex-its-catalogue-in-a-dev-instance`
-- [instance/create.cases.yaml](../../../../../swamp/proof/instance/create.cases.yaml): `fresh-copy-runs-the-pinned-claude-code`
-- [instance/create.cases.yaml](../../../../../swamp/proof/instance/create.cases.yaml): `nested-default-staged-promoted-two-copies-retry-and-teardown`
+- [ai-router/setup.cases.yaml](../../../../swamp/proof/ai-router/setup.cases.yaml): `forwarding-serves-codex-its-catalogue-in-a-dev-instance`
+- [instance/create.cases.yaml](../../../../swamp/proof/instance/create.cases.yaml): `fresh-copy-runs-the-pinned-claude-code`
+- [instance/create.cases.yaml](../../../../swamp/proof/instance/create.cases.yaml): `nested-default-staged-promoted-two-copies-retry-and-teardown`
 
-The check lives at [swamp/proof/managed-cli/check.sh](../../../../../swamp/proof/managed-cli/check.sh) with helpers in [check.py](../../../../../swamp/proof/managed-cli/check.py) and offline unit tests in [test_check.py](../../../../../swamp/proof/managed-cli/test_check.py).
+The check lives at [swamp/proof/managed-cli/check.sh](../../../../swamp/proof/managed-cli/check.sh) with helpers in [check.py](../../../../swamp/proof/managed-cli/check.py) and offline unit tests in [test_check.py](../../../../swamp/proof/managed-cli/test_check.py).
 
 ## Run the isolated check
 

@@ -20,10 +20,8 @@ use std::time::{Duration, Instant};
 
 use conn_client::Connection;
 use conn_contract::rpc::issues::detail as issue_detail;
-use conn_contract::rpc::pull_requests::preview as pull_request_preview;
 use conn_contract::{
-    IssueActor, IssueDetail, IssueRef, IssueState, IssueStateCategory, PullRequestPreview,
-    PullRequestRef, PullRequestState,
+    IssueActor, IssueDetail, IssueRef, IssueState, IssueStateCategory, PullRequestState,
 };
 use conn_theme::{Tokens, color_mix_srgb};
 use gpui_kit::{
@@ -311,14 +309,27 @@ pub(super) struct CardModel {
 }
 
 #[must_use]
-pub(super) fn card_from_pull_request(preview: &PullRequestPreview) -> CardModel {
+pub(super) fn card_from_hub_pull_request(
+    entry: &conn_desktop::orbit::HubPullRequestEntry,
+) -> CardModel {
+    let state = match entry.state {
+        conn_desktop::orbit::PullRequestState::Open => PullRequestState::Open,
+        conn_desktop::orbit::PullRequestState::Closed => PullRequestState::Closed,
+        conn_desktop::orbit::PullRequestState::Merged => PullRequestState::Merged,
+    };
+    let author = entry.author.as_ref().map(|actor| IssueActor {
+        login: actor.login.clone(),
+        name: actor.name.clone(),
+        avatar_url: actor.avatar_url.clone(),
+        is_bot: actor.is_bot,
+    });
     CardModel {
-        scope: preview.repository.clone(),
-        number: format!("#{}", preview.number),
-        chip: pull_request_chip(preview.state, preview.is_draft),
-        title: preview.title.clone(),
-        author: preview.author.clone(),
-        created_at: preview.created_at.clone(),
+        scope: entry.repository.clone(),
+        number: format!("#{}", entry.number),
+        chip: pull_request_chip(state, entry.is_draft),
+        title: entry.title.clone(),
+        author,
+        created_at: entry.created_at.clone(),
     }
 }
 
@@ -660,18 +671,22 @@ impl ChatView {
 
     /// Reads the card of `url` unless a fresh one is cached.
     fn load_link_preview(&mut self, url: &str, cx: &mut Context<'_, Self>) {
-        let (Some(conn), Some(project_id)) = (self.connection.clone(), self.project_id.clone())
-        else {
-            return;
-        };
         let requests = preview_requests(url);
         if requests.is_empty() || !self.link_preview.cache.needs_fetch(url, Instant::now()) {
+            return;
+        }
+        let has_pr_request = requests
+            .iter()
+            .any(|req| matches!(req, PreviewRequest::PullRequest { .. }));
+        let conn = self.connection.clone();
+        let project_id = self.project_id.clone();
+        if !has_pr_request && (conn.is_none() || project_id.is_none()) {
             return;
         }
         self.link_preview.cache.begin(url);
         let key = url.to_owned();
         cx.spawn(async move |this, cx| {
-            let card = fetch_card(&conn, &project_id, &requests).await;
+            let card = fetch_card(conn.as_ref(), project_id.as_deref(), &requests).await;
             let _ = this.update(cx, |view, cx| {
                 view.link_preview.cache.finish(&key, card, Instant::now());
                 cx.notify();
@@ -715,10 +730,11 @@ impl ChatView {
     }
 }
 
-/// Reads the first request that answers.
+/// Reads the first request that answers. Pull requests resolve via Orbit Hub so hover cards
+/// work across every thread (including `No project` / `agent` threads).
 async fn fetch_card(
-    conn: &Connection,
-    project_id: &str,
+    conn: Option<&Connection>,
+    project_id: Option<&str>,
     requests: &[PreviewRequest],
 ) -> Option<CardModel> {
     for request in requests {
@@ -728,22 +744,25 @@ async fn fetch_card(
                 repository,
                 number,
             } => {
-                let payload = PullRequestRef {
-                    project_id: project_id.to_owned(),
-                    host: Some(host.clone()),
-                    expected_account_id: None,
-                    allow_stale: None,
-                    repository: repository.clone(),
-                    number: *number,
-                };
-                if let Ok(preview) = conn
-                    .call::<pull_request_preview::Payload, pull_request_preview::Success>(
-                        "pullRequests.preview",
-                        &payload,
-                    )
-                    .await
-                {
-                    return Some(card_from_pull_request(&preview));
+                if !conn_ui::in_test() {
+                    let host = host.clone();
+                    let repository = repository.clone();
+                    let number = *number;
+                    let hub_result = conn_ui::RT
+                        .spawn(async move {
+                            let client =
+                                conn_desktop::orbit::OrbitPullRequestsClient::live().ok()?;
+                            client
+                                .lookup_pull_request(&repository, number, Some(&host))
+                                .await
+                                .ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(lookup) = hub_result {
+                        return Some(card_from_hub_pull_request(&lookup.entry));
+                    }
                 }
             }
             PreviewRequest::Issue {
@@ -752,6 +771,9 @@ async fn fetch_card(
                 scope,
                 key,
             } => {
+                let (Some(conn), Some(project_id)) = (conn, project_id) else {
+                    continue;
+                };
                 let payload = IssueRef {
                     project_id: project_id.to_owned(),
                     tracker: (*tracker).to_owned(),

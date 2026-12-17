@@ -30,7 +30,10 @@ use crate::{
         tools::{self, Release, Tool},
     },
     gateway_release::{
-        macos_signing::auto::{MACOS_FIXED_PATH_AUDIT_COMMAND, TRUSTED_BASELINE_SIGNER_COMMIT},
+        macos_signing::auto::{
+            DARWIN_APP_BUNDLE_CAPABLE_COMMIT, MACOS_FIXED_PATH_AUDIT_COMMAND,
+            TRUSTED_BASELINE_SIGNER_COMMIT,
+        },
         polar::polar_lock_key,
     },
     github::release::Platform,
@@ -120,6 +123,10 @@ impl ResolvedPin {
             release,
             binary_sha256: Some(binary_sha256),
         }
+    }
+
+    pub(super) fn is_app_bundle(&self) -> bool {
+        self.release.source == orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE
     }
 }
 
@@ -1510,17 +1517,20 @@ fn outdated(tool: &Tool, sha: &str) -> bool {
 /// - Refuses swaps during active CI, signing, Polar, or other release work.
 /// - Runs a second idempotent same signed SHA+pin `tool.update` after Pass 1 settles to move from
 ///   the legacy `13e0444d` versioned layout to the fixed live path, then upgrades directly thereafter.
-async fn update_macos<M, MF>(
+async fn update_macos<M, MF, B, BF>(
     gateway: &AppState,
     gate: &Gate<'_>,
     sha: &str,
     agents: &[Tool],
     pin: ApiResult<ResolvedPin>,
     mut migration_eligibility: M,
+    mut app_bundle_eligibility: B,
 ) -> Result<MacosWait>
 where
     M: FnMut(String) -> MF + Send,
     MF: Future<Output = Result<MigrationEligibility>> + Send,
+    B: FnMut(String) -> BF + Send,
+    BF: Future<Output = Result<MigrationEligibility>> + Send,
 {
     if !is_valid_source_commit(sha) {
         tracing::warn!(%sha, "refusing macOS agent rollout with non-40-hex commit version");
@@ -1570,6 +1580,7 @@ where
         .is_some_and(|node| node.platform == "macos" && node.agent);
 
     let mut cached_migration_eligibility: Option<MigrationEligibility> = None;
+    let mut cached_app_bundle_eligibility: BTreeMap<String, MigrationEligibility> = BTreeMap::new();
     let mut busy_nodes: Vec<String> = Vec::new();
     let mut watch_presence: Vec<(String, NodePresenceSnapshot)> = Vec::new();
     let mut earliest_deadline: Option<Instant> = None;
@@ -1602,6 +1613,60 @@ where
                 }
                 record_presence(CANARY_MAC_HOST);
                 continue;
+            }
+        }
+
+        // Zero-breakage gate: delivering an `Orbit Agent.app` `.zip` bundle to any macOS node
+        // requires proving that the target Mac's currently running `orbit-agent` equals
+        // `DARWIN_APP_BUNDLE_CAPABLE_COMMIT` or is a proven descendant on protected
+        // `refs/heads/main`. Pre-`858c6883` agents cannot unpack `.zip` bundles and are refused
+        // cleanly without pausing Linux rollouts.
+        if pin.is_app_bundle() {
+            let running_sha = gateway
+                .presence
+                .online_heartbeat(&agent.node)
+                .and_then(|hb| hb.runtime_version)
+                .filter(|v| is_valid_source_commit(v));
+            let bundle_eligibility = match running_sha.as_deref() {
+                None => MigrationEligibility::Ineligible,
+                Some(running) if running == TRUSTED_BASELINE_SIGNER_COMMIT => {
+                    MigrationEligibility::Ineligible
+                }
+                Some(running) if running == DARWIN_APP_BUNDLE_CAPABLE_COMMIT => {
+                    MigrationEligibility::Eligible
+                }
+                Some(running) => {
+                    if let Some(&cached) = cached_app_bundle_eligibility.get(running) {
+                        cached
+                    } else {
+                        let checked = app_bundle_eligibility(running.to_owned()).await?;
+                        cached_app_bundle_eligibility.insert(running.to_owned(), checked);
+                        checked
+                    }
+                }
+            };
+            match bundle_eligibility {
+                MigrationEligibility::Eligible => {}
+                MigrationEligibility::RetryableError => {
+                    let deadline = Instant::now() + MIGRATION_CHECK_RETRY_COOLDOWN;
+                    earliest_deadline = Some(match earliest_deadline {
+                        Some(existing) => existing.min(deadline),
+                        None => deadline,
+                    });
+                    record_presence(&agent.node);
+                    continue;
+                }
+                MigrationEligibility::Ineligible => {
+                    tracing::error!(
+                        node = %agent.node,
+                        target_sha = %sha,
+                        running_sha = ?running_sha,
+                        required_base = DARWIN_APP_BUNDLE_CAPABLE_COMMIT,
+                        "refusing to deliver Orbit Agent.app (.zip) to macOS node: currently running orbit-agent is not proven at or after DARWIN_APP_BUNDLE_CAPABLE_COMMIT on refs/heads/main; upgrade the node to a legacy .tar.gz build at or after 858c68838f4bf2175925e2e641bcad634fed10cd first"
+                    );
+                    record_presence(&agent.node);
+                    continue;
+                }
             }
         }
 
@@ -1747,7 +1812,11 @@ where
 }
 
 /// Resolve any asset before acquiring node locks. Recheck the batch under the admission transaction.
-pub(super) async fn roll_out<P, M, MF>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable pin, migration, and app-bundle ancestry hooks for deterministic tests"
+)]
+pub(super) async fn roll_out<P, M, MF, B, BF>(
     gateway: &AppState,
     fleet: &State,
     gateway_sha: &str,
@@ -1755,11 +1824,14 @@ pub(super) async fn roll_out<P, M, MF>(
     gate: &Gate<'_>,
     mut resolve_pin: impl FnMut(String, Platform) -> P + Send,
     migration_eligibility: M,
+    app_bundle_eligibility: B,
 ) -> Result<RolloutOutcome>
 where
     P: Future<Output = ApiResult<ResolvedPin>> + Send,
     M: FnMut(String) -> MF + Send,
     MF: Future<Output = Result<MigrationEligibility>> + Send,
+    B: FnMut(String) -> BF + Send,
+    BF: Future<Output = Result<MigrationEligibility>> + Send,
 {
     let full = fleet.gateway_changed(gateway_sha);
     let agent_changed = fleet.last_rolled_out_agent_sha.as_deref() != agent_sha;
@@ -1768,7 +1840,16 @@ where
         && !batch.macos.is_empty()
     {
         let pin = resolve_pin(sha.to_owned(), Platform::DarwinArm64).await;
-        update_macos(gateway, gate, sha, &batch.macos, pin, migration_eligibility).await?
+        update_macos(
+            gateway,
+            gate,
+            sha,
+            &batch.macos,
+            pin,
+            migration_eligibility,
+            app_bundle_eligibility,
+        )
+        .await?
     } else {
         MacosWait::Idle
     };

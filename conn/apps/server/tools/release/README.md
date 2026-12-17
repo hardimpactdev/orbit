@@ -450,7 +450,7 @@ disclosure. Deletion cannot recall copies.
 
    - `.github/workflows/conn-server-release.yml` (the only workflow)
    - `conn/apps/server/`
-   - `contracts/gateway-operations/` and `contracts/target-notices/`
+   - `contracts/gateway-operations/`, `contracts/github-pr/` and `contracts/target-notices/`
    - `conn/apps/gpui/icons/Conn.icns`
 
    Exclude agent folders, symlinks and all keys, including the test TLS material under

@@ -35,6 +35,12 @@ NIGHTLY_SOURCES = "crates/core-yaml/src/bin/nightly/"
 # nothing.
 AGENT = "orbit-agent"
 NODE_FILES = "node/"
+# Packaging inputs for the macOS `Orbit Agent.app` bundle built by `release-agent-darwin`.
+# Changing either must rebuild Darwin Technician (and triggers `orbit-agent` release selection).
+DARWIN_AGENT_PACKAGING = frozenset({
+    "scripts/package-orbit-agent-app.sh",
+    "apps/macos/Resources/Orbit.icns",
+})
 TEST_CONFIG = {"clippy.toml", ".clippy.toml", ".config/nextest.toml", ".github/workflows/ci.yml"}
 INCLUDE = re.compile(
     r'\binclude_(?:str|bytes)!\s*\(\s*'
@@ -306,6 +312,8 @@ def plan(current, base, changed, full=False):
     )
     if any(p.startswith(NODE_FILES) and not p.endswith(".md") for p in changed):
         sources.add(AGENT)
+    if changed & DARWIN_AGENT_PACKAGING:
+        release.add(AGENT)
     if all_tests:
         sources.update(current.paths)
     if changed & CONFIG:

@@ -398,6 +398,7 @@ impl AppState {
 pub struct Hooks {
     pub resolve_bootstrap_agent: Option<ResolveBootstrapAgent>,
     pub verify_darwin_agent_pin: Option<VerifyDarwinAgentPin>,
+    pub verify_darwin_app_bundle_capable: Option<VerifyDarwinAppBundleCapable>,
     pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
     pub refresh_vpn: Option<RefreshVpn>,
     pub settle_release: Option<SettleRelease>,
@@ -440,6 +441,8 @@ pub type VerifyDarwinAgentPin =
         &'a str,
         &'a db::tools::Release,
     ) -> BoxFuture<'a, api::ApiResult<crate::release_assets::VerifiedDarwinPin>>;
+pub type VerifyDarwinAppBundleCapable =
+    for<'a> fn(&'a AppState, &'a str, &'a str) -> BoxFuture<'a, api::ApiResult<()>>;
 pub type SettleRelease =
     for<'a> fn(&'a mut db::Operation, JobResult) -> BoxFuture<'a, db::Result<()>>;
 pub type RebindBridge = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, JobResult>;

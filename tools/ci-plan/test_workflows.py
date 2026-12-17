@@ -3119,6 +3119,7 @@ class WorkflowTests(unittest.TestCase):
         import io
         import json
         import tarfile
+        import zipfile
         from unittest import mock
 
         wf = load("apple-signing-inputs.yml")
@@ -3250,9 +3251,12 @@ class WorkflowTests(unittest.TestCase):
                 return buf.getvalue()
 
             linux_name = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
-            darwin_name = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+            darwin_name = f"orbit-agent-{sha}-darwin-arm64.zip"
             linux_bytes_a2 = make_ustar_gz(b"linux-attempt-2")
-            darwin_bytes_a2 = make_ustar_gz(b"darwin-attempt-2")
+            darwin_buf = io.BytesIO()
+            with zipfile.ZipFile(darwin_buf, "w") as zf:
+                zf.writestr("Orbit Agent.app/Contents/MacOS/orbit-agent", b"darwin-attempt-2")
+            darwin_bytes_a2 = darwin_buf.getvalue()
             (linux_dir / linux_name).write_bytes(linux_bytes_a2)
             (linux_dir / f"{linux_name}.sha256").write_text(
                 f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
@@ -3509,17 +3513,41 @@ class WorkflowTests(unittest.TestCase):
                 bin_dir.mkdir()
                 write_gh_stub(bin_dir, fixtures)
 
-                archive_name = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+                archive_name = f"orbit-agent-{sha}-darwin-arm64.zip"
+                plist_obj = {
+                    "CFBundleIdentifier": "dev.hardimpact.orbit-agent",
+                    "CFBundleName": "Orbit Agent",
+                    "CFBundleDisplayName": "Orbit Agent",
+                    "CFBundleExecutable": "orbit-agent",
+                    "CFBundlePackageType": "APPL",
+                    "CFBundleIconFile": "Orbit",
+                    "CFBundleShortVersionString": "0.1.0",
+                    "CFBundleVersion": "0.1.0",
+                    "OrbitAgentCommit": "0" * 40 if mutate == "wrong_commit" else sha,
+                    "LSUIElement": True,
+                }
+                if mutate == "disallowed_orbit_key":
+                    plist_obj["OrbitExtraKey"] = "nope"
+                plist_bytes = plistlib.dumps(plist_obj)
                 buf = io.BytesIO()
-                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-                    payload = b"macho-agent"
-                    info = tarfile.TarInfo("orbit-agent")
-                    info.size = len(payload)
-                    tf.addfile(info, io.BytesIO(payload))
-                    if mutate == "extra_tar_entry":
-                        extra = tarfile.TarInfo("other")
-                        extra.size = 1
-                        tf.addfile(extra, io.BytesIO(b"x"))
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("Orbit Agent.app/Contents/Info.plist", plist_bytes)
+                    zf.writestr("Orbit Agent.app/Contents/MacOS/orbit-agent", b"macho-agent")
+                    if mutate != "missing_icon":
+                        zf.writestr(
+                            "Orbit Agent.app/Contents/Resources/Orbit.icns",
+                            b"BAD!" if mutate == "bad_icon" else b"icns\x00\x00\x00\x08",
+                        )
+                    if mutate == "extra_helper":
+                        zf.writestr("Orbit Agent.app/Contents/MacOS/helper", b"rogue")
+                    if mutate == "codesig":
+                        zf.writestr("Orbit Agent.app/Contents/_CodeSignature/CodeResources", b"sig")
+                    if mutate == "case_collision":
+                        zf.writestr("Orbit Agent.app/Contents/Resources/orbit.icns", b"icns\x00\x00\x00\x08")
+                    if mutate == "symlink":
+                        sym = zipfile.ZipInfo("Orbit Agent.app/Contents/Resources/link")
+                        sym.external_attr = (0o120777 << 16)
+                        zf.writestr(sym, "Orbit.icns")
                 archive_bytes = buf.getvalue()
                 (stage / archive_name).write_bytes(archive_bytes)
                 archive_sha = sha256_bytes(archive_bytes)
@@ -3547,8 +3575,19 @@ class WorkflowTests(unittest.TestCase):
 
         proc, verified_files = run_technician()
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
-        self.assertEqual(verified_files, [f"orbit-agent-{sha}-darwin-arm64.tar.gz"])
-        for bad in ("extra_tar_entry", "bad_sha256_file", "wrong_slsa_workflow"):
+        self.assertEqual(verified_files, [f"orbit-agent-{sha}-darwin-arm64.zip"])
+        for bad in (
+            "extra_helper",
+            "missing_icon",
+            "bad_icon",
+            "wrong_commit",
+            "codesig",
+            "case_collision",
+            "symlink",
+            "disallowed_orbit_key",
+            "bad_sha256_file",
+            "wrong_slsa_workflow",
+        ):
             with self.subTest(technician_negative=bad):
                 proc, _ = run_technician(bad)
                 self.assertNotEqual(proc.returncode, 0, bad)
@@ -3820,7 +3859,7 @@ class WorkflowTests(unittest.TestCase):
                 "technician-darwin-arm64",
                 "### Verified Darwin Technician Signing Input",
                 {
-                    "ARCHIVE_NAME": f"orbit-agent-{sha}-darwin-arm64.tar.gz",
+                    "ARCHIVE_NAME": f"orbit-agent-{sha}-darwin-arm64.zip",
                     "ARCHIVE_SHA256": "c" * 64,
                     "ARCHIVE_BYTES": "1234",
                 },
@@ -4296,7 +4335,7 @@ class StationWorkflowTests(unittest.TestCase):
             self.assertEqual(archive[name]["uses"] if "uses" in archive[name] else archive[name]["run"],
                              release_linux[name]["uses"] if "uses" in release_linux[name] else release_linux[name]["run"], name)
         sparse = archive["Checkout"]["with"]["sparse-checkout"]
-        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/target-notices/"):
+        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/github-pr/", "/contracts/target-notices/"):
             self.assertIn(folder, sparse)
         self.assertEqual(archive["Setup Rust"]["with"]["targets"], "x86_64-unknown-linux-musl")
         self.assertIn("cargo metadata --locked", archive["Version and commit epoch"]["run"])

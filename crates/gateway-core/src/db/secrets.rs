@@ -28,6 +28,13 @@ const CORE_TABLES: &[EncryptedTable] = &[
     EncryptedTable::new("project_dev_deploy_steps", &[Text("command")]),
     EncryptedTable::new("project_teardown_steps", &[Text("command")]),
     EncryptedTable::new("github_app", &[Text("private_key"), Text("webhook_secret")]),
+    EncryptedTable::new("github_app_oauth", &[Text("client_secret")]),
+    EncryptedTable::new(
+        "github_user_tokens",
+        &[Text("access_token"), Text("refresh_token")],
+    ),
+    EncryptedTable::new("github_personal_tokens", &[Text("token")]),
+    EncryptedTable::new("github_oauth_states", &[Text("pkce_verifier")]),
     EncryptedTable::new("fleet_ca", &[Text("private_key")]),
     EncryptedTable::new("node_pki", &[Text("private_key")]),
     EncryptedTable::new("project_schedules", &[Json("spec")]),

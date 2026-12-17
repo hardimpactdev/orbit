@@ -178,9 +178,104 @@ fn make_station_outer_zip(
     ])
 }
 
-fn make_technician_outer_zip(commit: &str, tarball_bytes: &[u8]) -> Vec<u8> {
-    let archive_name = format!("orbit-agent-{commit}-darwin-arm64.tar.gz");
-    make_outer_zip(&[(&archive_name, tarball_bytes, Some(0o100_644))])
+fn make_orbit_agent_inner_zip(
+    version: &str,
+    commit: &str,
+    payload: &[u8],
+    include_icon: bool,
+    icon_bytes: &[u8],
+    extra_plist: &str,
+    extra_entries: &[(&str, &[u8], Option<u32>)],
+) -> Vec<u8> {
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>dev.hardimpact.orbit-agent</string>
+  <key>CFBundleName</key>
+  <string>Orbit Agent</string>
+  <key>CFBundleDisplayName</key>
+  <string>Orbit Agent</string>
+  <key>CFBundleExecutable</key>
+  <string>orbit-agent</string>
+  <key>CFBundleIconFile</key>
+  <string>Orbit</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+  <key>CFBundleVersion</key>
+  <string>{version}</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>OrbitAgentCommit</key>
+  <string>{commit}</string>{extra_plist}
+</dict>
+</plist>
+"#
+    );
+    let mut entries: Vec<(String, Vec<u8>, Option<u32>)> = vec![
+        (
+            "Orbit Agent.app/Contents/Info.plist".into(),
+            plist.into_bytes(),
+            Some(0o100_644),
+        ),
+        (
+            "Orbit Agent.app/Contents/MacOS/orbit-agent".into(),
+            payload.to_vec(),
+            Some(0o100_755),
+        ),
+    ];
+    if include_icon {
+        entries.push((
+            "Orbit Agent.app/Contents/Resources/Orbit.icns".into(),
+            icon_bytes.to_vec(),
+            Some(0o100_644),
+        ));
+    }
+    for &(path, bytes, mode) in extra_entries {
+        entries.push((path.to_owned(), bytes.to_vec(), mode));
+    }
+    let refs: Vec<(&str, &[u8], Option<u32>)> = entries
+        .iter()
+        .map(|(p, d, m)| (p.as_str(), d.as_slice(), *m))
+        .collect();
+    make_outer_zip(&refs)
+}
+
+fn make_technician_unsigned_zip(commit: &str, payload: &[u8]) -> Vec<u8> {
+    make_orbit_agent_inner_zip(
+        "0.1.0",
+        commit,
+        payload,
+        true,
+        b"icns\x00\x00\x00\x08",
+        "",
+        &[],
+    )
+}
+
+fn make_technician_signed_zip(commit: &str, payload: &[u8]) -> Vec<u8> {
+    make_orbit_agent_inner_zip(
+        "0.1.0",
+        commit,
+        payload,
+        true,
+        b"icns\x00\x00\x00\x08",
+        "",
+        &[(
+            "Orbit Agent.app/Contents/_CodeSignature/CodeResources",
+            b"signed-code-resources",
+            Some(0o100_644),
+        )],
+    )
+}
+
+fn make_technician_outer_zip(commit: &str, inner_zip_bytes: &[u8]) -> Vec<u8> {
+    let archive_name = format!("orbit-agent-{commit}-darwin-arm64.zip");
+    make_outer_zip(&[(&archive_name, inner_zip_bytes, Some(0o100_644))])
 }
 
 fn verified_candidate(
@@ -247,12 +342,10 @@ fn make_signing_agent(calls: Arc<AtomicUsize>, signed_tarball: Arc<Vec<u8>>) -> 
         let out_bucket = object::out_bucket("orbit", node);
         match order {
             SignOrder::App(app_order) => {
-                let signed_bytes = match app_order.bundle {
+                let signed_bytes: &[u8] = match app_order.bundle {
                     ApprovedBundle::Station => SIGNED_STATION_ZIP,
                     ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
-                    ApprovedBundle::OrbitAgent => {
-                        unreachable!("OrbitAgent bundle signing is not triggered by Hub tests yet")
-                    }
+                    ApprovedBundle::OrbitAgent => &signed_tarball,
                     ApprovedBundle::Orbit => SIGNED_ORBIT_ZIP,
                 };
                 agent.put_object(
@@ -445,19 +538,10 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
     let (_dir, db_path) = private_test_db_dir();
     let app_key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
     let mini_calls = Arc::new(AtomicUsize::new(0));
-    let unsigned_tarball = make_ustar_tarball(
-        "orbit-agent",
-        0o755,
-        b"unsigned-orbit-agent-macho",
-        false,
-        false,
-    );
-    let signed_tarball = Arc::new(make_ustar_tarball(
-        "orbit-agent",
-        0o755,
+    let unsigned_tarball = make_technician_unsigned_zip(COMMIT_1, b"unsigned-orbit-agent-macho");
+    let signed_tarball = Arc::new(make_technician_signed_zip(
+        COMMIT_1,
         b"signed-orbit-agent-macho",
-        false,
-        false,
     ));
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
@@ -554,8 +638,38 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 SIGNED_STATION_ZIP
             );
             assert_eq!(
-                fs::read(dt_dir.join("signed.tar.gz")).unwrap(),
+                fs::read(dt_dir.join("signed.zip")).unwrap(),
                 *signed_tarball
+            );
+            let retained_tech =
+                lookup_retained_darwin_technician(&gateway, &hub, COMMIT_1, &retained_root)
+                    .await
+                    .unwrap()
+                    .expect("retained Orbit Agent.app found");
+            assert!(retained_tech.is_app_bundle());
+            assert_eq!(retained_tech.policy_id(), "orbit-agent");
+            assert_eq!(
+                retained_tech.release_source(),
+                orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE
+            );
+            assert_eq!(retained_tech.content_type(), "application/zip");
+            assert_eq!(
+                retained_tech.binary_sha256(),
+                &sha256_hex(b"signed-orbit-agent-macho")
+            );
+            assert_ne!(
+                retained_tech.binary_sha256(),
+                retained_tech.archive_sha256()
+            );
+            assert_eq!(
+                crate::gateway_release::release_storage::product_artifact(
+                    SigningProduct::DarwinTechnician,
+                    COMMIT_1
+                ),
+                (
+                    orbit_gateway_core::release_storage::ArtifactKey::MacosTechnician,
+                    format!("orbit-agent-{COMMIT_1}-darwin-arm64.zip"),
+                )
             );
             assert_eq!(fs::metadata(&st_dir).unwrap().mode() & 0o7777, 0o700);
             assert_eq!(
@@ -814,15 +928,8 @@ async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_th
     record_serving().await;
     let (_dir, db_path) = private_test_db_dir();
     let mini_calls = Arc::new(AtomicUsize::new(0));
-    let unsigned_tarball =
-        make_ustar_tarball("orbit-agent", 0o755, b"unsigned-agent-v2", false, false);
-    let signed_tarball = Arc::new(make_ustar_tarball(
-        "orbit-agent",
-        0o755,
-        b"signed-agent-v2",
-        false,
-        false,
-    ));
+    let unsigned_tarball = make_technician_unsigned_zip(COMMIT_2, b"unsigned-agent-v2");
+    let signed_tarball = Arc::new(make_technician_signed_zip(COMMIT_2, b"signed-agent-v2"));
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
     let mut gateway = (*state(&app).await).clone();
@@ -1430,7 +1537,7 @@ fn rejects_prior_proof_bad_outer_zip_bad_manifest_and_non_ustar_or_non_0755_tech
     ));
 
     let symlink_zip = make_outer_zip(&[(
-        &format!("orbit-agent-{COMMIT_1}-darwin-arm64.tar.gz"),
+        &format!("orbit-agent-{COMMIT_1}-darwin-arm64.zip"),
         b"target",
         Some(0o120_777),
     )]);
@@ -1448,31 +1555,22 @@ fn rejects_prior_proof_bad_outer_zip_bad_manifest_and_non_ustar_or_non_0755_tech
         Err(SignError::ArchiveInvalid(_))
     ));
 
-    // 4. Darwin Technician tarball: non-0755 mode, GNU (non-ustar) header, wrong path, or extra entry refused.
-    for bad_tarball in [
-        make_ustar_tarball("orbit-agent", 0o644, b"macho", false, false),
-        make_ustar_tarball("orbit-agent", 0o755, b"macho", false, true),
-        make_ustar_tarball("bin/orbit-agent", 0o755, b"macho", false, false),
-        make_ustar_tarball("orbit-agent", 0o755, b"macho", true, false),
-    ] {
-        let outer = make_technician_outer_zip(COMMIT_1, &bad_tarball);
-        let cand = verified_candidate(
-            SigningProduct::DarwinTechnician,
-            COMMIT_1,
-            3005,
-            1,
-            9405,
-            &outer,
-        );
-        let file = write_downloaded_zip(dir.path(), &outer);
-        assert!(
-            matches!(
-                extract_and_bind_artifact_zip(&cand, file.file.path(), None),
-                Err(SignError::ArchiveInvalid(_))
-            ),
-            "bad Darwin Technician tarball must fail closed"
-        );
-    }
+    // 4. Darwin Technician unsigned ZIP: non-ZIP (tar.gz) rejected cleanly.
+    let legacy_tarball = make_ustar_tarball("orbit-agent", 0o755, b"macho", false, false);
+    let legacy_outer = make_technician_outer_zip(COMMIT_1, &legacy_tarball);
+    let legacy_cand = verified_candidate(
+        SigningProduct::DarwinTechnician,
+        COMMIT_1,
+        3005,
+        1,
+        9405,
+        &legacy_outer,
+    );
+    let legacy_file = write_downloaded_zip(dir.path(), &legacy_outer);
+    assert!(matches!(
+        extract_and_bind_artifact_zip(&legacy_cand, legacy_file.file.path(), None),
+        Err(SignError::ArchiveInvalid(_))
+    ));
 }
 
 #[test]
@@ -3003,19 +3101,10 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
     record_serving().await;
     let (_dir, db_path) = private_test_db_dir();
     let mini_calls = Arc::new(AtomicUsize::new(0));
-    let unsigned_tarball = make_ustar_tarball(
-        "orbit-agent",
-        0o755,
-        b"unsigned-orbit-agent-macho",
-        false,
-        false,
-    );
-    let signed_tarball = Arc::new(make_ustar_tarball(
-        "orbit-agent",
-        0o755,
+    let unsigned_tarball = make_technician_unsigned_zip(COMMIT_1, b"unsigned-orbit-agent-macho");
+    let signed_tarball = Arc::new(make_technician_signed_zip(
+        COMMIT_1,
         b"signed-orbit-agent-macho",
-        false,
-        false,
     ));
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
@@ -4503,14 +4592,11 @@ async fn darwin_technician_bootstrap_post_migration_provenance_and_invalid_signe
     record_serving().await;
     let (_dir, db_path) = private_test_db_dir();
     let mini_calls = Arc::new(AtomicUsize::new(0));
-    let unsigned_1 = make_ustar_tarball("orbit-agent", 0o755, b"unsigned-v1", false, false);
-    let unsigned_2 = make_ustar_tarball("orbit-agent", 0o755, b"unsigned-v2", false, false);
-    let signed_tarball = Arc::new(make_ustar_tarball(
-        "orbit-agent",
-        0o755,
+    let unsigned_1 = make_technician_unsigned_zip(COMMIT_1, b"unsigned-v1");
+    let unsigned_2 = make_technician_unsigned_zip(COMMIT_2, b"unsigned-v2");
+    let signed_tarball = Arc::new(make_technician_signed_zip(
+        COMMIT_1,
         b"signed-orbit-agent-v1-macho",
-        false,
-        false,
     ));
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
@@ -4757,7 +4843,7 @@ async fn darwin_technician_bootstrap_post_migration_provenance_and_invalid_signe
             "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_1}/download?platform=darwin-arm64"
         ),
         sha256: retained_1.archive_sha256().as_str().to_owned(),
-        source: "orbit-agent".into(),
+        source: orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE.into(),
         unit: None,
     };
     tools::set_intent(
@@ -4831,14 +4917,11 @@ async fn darwin_technician_signing_allows_rolled_back_mini_via_confirmed_intent_
     record_serving().await;
     let (_dir, db_path) = private_test_db_dir();
 
-    let unsigned_2 = make_ustar_tarball("orbit-agent", 0o755, b"unsigned-tech-fix-2", false, false);
-    let unsigned_4 = make_ustar_tarball("orbit-agent", 0o755, b"unsigned-tech-fix-4", false, false);
-    let signed_tarball = Arc::new(make_ustar_tarball(
-        "orbit-agent",
-        0o755,
+    let unsigned_2 = make_technician_unsigned_zip(COMMIT_2, b"unsigned-tech-fix-2");
+    let unsigned_4 = make_technician_unsigned_zip(COMMIT_4, b"unsigned-tech-fix-4");
+    let signed_tarball = Arc::new(make_technician_signed_zip(
+        COMMIT_2,
         b"signed-tech-fix-macho",
-        false,
-        false,
     ));
 
     let mini_calls = Arc::new(AtomicUsize::new(0));
@@ -5106,7 +5189,7 @@ async fn darwin_technician_signing_allows_rolled_back_mini_via_confirmed_intent_
             "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_2}/download?platform=darwin-arm64"
         ),
         sha256: "e".repeat(64),
-        source: "orbit-agent".into(),
+        source: orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE.into(),
         unit: None,
     };
     tools::set_intent(
@@ -5552,4 +5635,162 @@ fn orbit_unsigned_zip_extraction_accepts_valid_and_rejects_policy_violations() {
         matches!(err, SignError::ArchiveInvalid(_)),
         "expected ArchiveInvalid for case-colliding ZIP entry, got {err:?}"
     );
+}
+
+#[test]
+fn verify_technician_unsigned_zip_enforces_orbit_agent_policy_and_rejects_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Valid unsigned Orbit Agent.app ZIP extracts, validates, and binds to ReleaseTarget::OrbitAgent.
+    let valid_inner = make_technician_unsigned_zip(COMMIT_1, b"unsigned-orbit-agent-macho");
+    let valid_outer = make_technician_outer_zip(COMMIT_1, &valid_inner);
+    let cand = verified_candidate(
+        SigningProduct::DarwinTechnician,
+        COMMIT_1,
+        4300,
+        1,
+        9430,
+        &valid_outer,
+    );
+    let outer_file = write_downloaded_zip(dir.path(), &valid_outer);
+    let bound = extract_and_bind_artifact_zip(&cand, outer_file.file.path(), None)
+        .expect("valid Orbit Agent.app unsigned ZIP must extract and bind");
+    assert_eq!(bound.input_bytes, valid_inner.len() as u64);
+    assert_eq!(bound.input_sha256, sha256_hex(&valid_inner));
+    match &bound.artifact {
+        ApprovedArtifact::App(release) => {
+            assert_eq!(release.target(), ReleaseTarget::OrbitAgent);
+            assert_eq!(release.release_version(), "0.1.0");
+            assert_eq!(release.source_commit(), COMMIT_1);
+        }
+        other => panic!("expected ApprovedArtifact::App(OrbitAgent), got {other:?}"),
+    }
+
+    // Policy violations: extra helper, missing icon, bad icon magic, wrong OrbitAgentCommit,
+    // _CodeSignature present, disallowed Orbit* plist key.
+    for (label, inner) in [
+        (
+            "extra helper under Contents/MacOS",
+            make_orbit_agent_inner_zip(
+                "0.1.0",
+                COMMIT_1,
+                b"macho",
+                true,
+                b"icns\x00\x00\x00\x08",
+                "",
+                &[(
+                    "Orbit Agent.app/Contents/MacOS/rogue-helper",
+                    b"helper",
+                    Some(0o100_755),
+                )],
+            ),
+        ),
+        (
+            "missing Orbit.icns",
+            make_orbit_agent_inner_zip("0.1.0", COMMIT_1, b"macho", false, b"", "", &[]),
+        ),
+        (
+            "bad Orbit.icns magic",
+            make_orbit_agent_inner_zip(
+                "0.1.0",
+                COMMIT_1,
+                b"macho",
+                true,
+                b"BAD!\x00\x00\x00\x08",
+                "",
+                &[],
+            ),
+        ),
+        (
+            "wrong OrbitAgentCommit",
+            make_orbit_agent_inner_zip(
+                "0.1.0",
+                COMMIT_2,
+                b"macho",
+                true,
+                b"icns\x00\x00\x00\x08",
+                "",
+                &[],
+            ),
+        ),
+        (
+            "_CodeSignature present in unsigned bundle",
+            make_orbit_agent_inner_zip(
+                "0.1.0",
+                COMMIT_1,
+                b"macho",
+                true,
+                b"icns\x00\x00\x00\x08",
+                "",
+                &[(
+                    "Orbit Agent.app/Contents/_CodeSignature/CodeResources",
+                    b"sig",
+                    Some(0o100_644),
+                )],
+            ),
+        ),
+        (
+            "disallowed Orbit* plist key",
+            make_orbit_agent_inner_zip(
+                "0.1.0",
+                COMMIT_1,
+                b"macho",
+                true,
+                b"icns\x00\x00\x00\x08",
+                "\n  <key>OrbitSmuggled</key><string>bad</string>",
+                &[],
+            ),
+        ),
+    ] {
+        let err = verify_technician_unsigned_zip(&inner, COMMIT_1).expect_err(label);
+        assert!(
+            matches!(err, SignError::PolicyViolation(_)),
+            "{label}: expected PolicyViolation, got {err:?}"
+        );
+    }
+
+    // Archive structural violations: APFS case-colliding entries and symlinks.
+    for (label, inner) in [
+        (
+            "case-colliding Orbit.icns / orbit.icns",
+            make_orbit_agent_inner_zip(
+                "0.1.0",
+                COMMIT_1,
+                b"macho",
+                true,
+                b"icns\x00\x00\x00\x08",
+                "",
+                &[(
+                    "Orbit Agent.app/Contents/Resources/orbit.icns",
+                    b"icns\x00\x00\x00\x08",
+                    Some(0o100_644),
+                )],
+            ),
+        ),
+        ("symlink entry inside unsigned bundle", {
+            let mut inner = make_technician_unsigned_zip(COMMIT_1, b"macho");
+            let mut existing =
+                zip::ZipArchive::new(std::io::Cursor::new(&inner)).expect("read valid zip");
+            let mut rebuilt = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for i in 0..existing.len() {
+                let entry = existing.by_index(i).expect("entry");
+                rebuilt.raw_copy_file(entry).expect("copy entry");
+            }
+            rebuilt
+                .add_symlink(
+                    "Orbit Agent.app/Contents/Resources/link",
+                    "Orbit.icns",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .expect("add symlink entry");
+            inner = rebuilt.finish().expect("finish zip").into_inner();
+            inner
+        }),
+    ] {
+        let err = verify_technician_unsigned_zip(&inner, COMMIT_1).expect_err(label);
+        assert!(
+            matches!(err, SignError::ArchiveInvalid(_)),
+            "{label}: expected ArchiveInvalid, got {err:?}"
+        );
+    }
 }

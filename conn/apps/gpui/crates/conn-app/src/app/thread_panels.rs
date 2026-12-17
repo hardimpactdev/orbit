@@ -337,7 +337,7 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
                 } else if *tab == tasks_addon {
                     *tab = RightPanelTab::Tasks;
                 } else if *tab == pull_request_addon {
-                    *tab = RightPanelTab::PullRequest;
+                    *tab = RightPanelTab::PullRequests;
                 }
             }
             let target_idx = if matches!(surface, SavedSurface::Browser { .. }) {
@@ -532,13 +532,13 @@ mod tests {
         );
         assert_eq!(saved_tasks.threads[0].active, Some(1));
 
-        // Addon("pull-request-addon") normalizes to RightPanelTab::PullRequest and deduplicates cleanly.
+        // Addon("pull-request-addon") normalizes to RightPanelTab::PullRequests and deduplicates cleanly.
         let pr_addon =
             RightPanelTab::Addon(crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned());
         let mut saved_pr = saved_with(
             vec![
                 SavedSurface::Panel {
-                    tab: RightPanelTab::PullRequest,
+                    tab: RightPanelTab::PullRequests,
                 },
                 SavedSurface::Panel { tab: pr_addon },
                 SavedSurface::Panel {
@@ -552,7 +552,7 @@ mod tests {
             saved_pr.threads[0].tabs,
             vec![
                 SavedSurface::Panel {
-                    tab: RightPanelTab::PullRequest,
+                    tab: RightPanelTab::PullRequests,
                 },
                 SavedSurface::Panel {
                     tab: RightPanelTab::Files,

@@ -405,6 +405,7 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "duration_ms",
             "created_at",
         ],
+        "pull_request.invalidated" => vec![],
         other => panic!("unknown event type {other}"),
     };
     keys.sort_unstable();
@@ -634,6 +635,12 @@ async fn every_former_trigger_still_sends_its_event_with_the_same_shape(app: App
         ["cluster.created", "cluster.updated", "cluster.deleted"]
             .map(|kind| (kind, json!(cluster_id))),
     );
+
+    // pull_request.invalidated (opaque fleet invalidation).
+    orbit_gateway_core::realtime::pull_request_invalidated()
+        .await
+        .unwrap();
+    expected.push(("pull_request.invalidated", json!("pull-requests")));
 
     // The deletes (record_*_deleted); an Instance's delete takes its Processes with it.
     routes::delete(route).await.unwrap();

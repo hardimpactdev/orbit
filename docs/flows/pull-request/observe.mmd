@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% kind: pull_request.observe
+  %% internal: `pull_request.observe` keeps the Hub's pull request projection current for Orbit Projects using `source_access=github_app`
+  autonumber
+  %% lane T icon=workflow pill=triggers tone=gray
+  %% lane G icon=gateway pill=observes tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane GH icon=cloud pill=external tone=green
+  participant T as Hints and timers<br/>webhooks · startup · refresh · tick
+  participant G as Hub<br/>orbit-gateway
+  participant D as Database<br/>pr_sources · pull_requests
+  participant GH as GitHub<br/>GraphQL & REST API
+  Note over G,D: One source per Orbit Project<br/>project ID · installation ID · repository ID
+  alt installation uninstalled, suspended, or repo removed
+    T->>G: Signed installation webhook<br/>installation · installation_repositories
+    G->>D: Purge removed projects' projections immediately<br/>pr_sources · pull_requests · detail cache
+    G-->>T: 200 Synced (access fenced before reply)
+  else signed PR, check, review, or comment webhook
+    T-)G: Post-record webhook hint<br/>repository ID · PR number or head SHA
+    %%> What it does:
+    %%> - runs only after HMAC verification, delivery handling, and GUID recording
+    %%> - never blocks, retries, or changes the webhook reply
+    %%> - resolves check_run / check_suite / status head SHAs through the head_sha index
+  else Hub startup, manual refresh, or periodic safety tick
+    T-)G: Reconcile all tracked GitHub App projects<br/>startup · POST /api/v1/pull-requests/refresh · scheduled pass
+  end
+  Note over G: Coalesce per repository<br/>dirty PR numbers · dirty SHAs · full flag
+  G->>GH: Reuse or mint repository-scoped ReadCache token<br/>pull_requests:read · checks:read · statuses:read
+  alt authorization lost (401 · 403 · 404 without rate limit)
+    GH--xG: Installation or repository access denied
+    G->>D: Mark source unknown & purge revoked projections
+  else rate limited (403 · 429)
+    GH--xG: Rate limit or Retry-After
+    G->>D: Mark source rate_limited until reset<br/>existing projection kept as stale
+  else authorized
+    G->>GH: Viewer-free GraphQL read<br/>OrbitInstallationPrSummary · OrbitInstallationPrListPage
+    GH-->>G: Authoritative PR summaries & check rollups
+    G->>D: Upsert changed rows & publish opaque pull_request.invalidated<br/>only when row_hash changed
+  end

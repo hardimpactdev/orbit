@@ -11,12 +11,14 @@ pub mod credentials;
 pub mod git_push;
 pub mod inventory;
 pub mod oidc;
+pub mod pull_requests;
 pub mod read_cache;
 pub mod release;
 pub mod repository;
 pub mod runners;
 pub mod scaleset;
 pub mod task_pr;
+pub mod user_auth;
 pub mod webhooks;
 
 pub mod token;
@@ -211,16 +213,26 @@ pub(crate) fn hardened(request: PendingRequest) -> PendingRequest {
     })
 }
 
-/// A request to GitHub's REST API with its version headers.
-fn request(method: client::reqwest::Method, api: &str, path: &str) -> PendingRequest {
+/// A request to GitHub's REST/GraphQL API with an explicit `Accept` header.
+pub(super) fn request_with_accept(
+    method: client::reqwest::Method,
+    api: &str,
+    path: &str,
+    accept: &str,
+) -> PendingRequest {
     hardened(client::request(
         method,
         format!("{}{path}", api.trim_end_matches('/')),
     ))
-    .header("Accept", "application/vnd.github+json")
+    .header("Accept", accept)
     .header("X-GitHub-Api-Version", "2022-11-28")
     .user_agent("orbit-gateway")
     .timeout(15.seconds())
+}
+
+/// A request to GitHub's REST API with its version headers.
+fn request(method: client::reqwest::Method, api: &str, path: &str) -> PendingRequest {
+    request_with_accept(method, api, path, "application/vnd.github+json")
 }
 
 /// GitHub's answer with a body of at most [`BODY_LIMIT`] bytes.
@@ -246,11 +258,20 @@ impl Answer {
     pub(crate) fn json<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
         serde_json::from_slice(&self.body)
     }
+
+    pub(crate) fn body(&self) -> &[u8] {
+        &self.body
+    }
 }
 
 /// Sends a request; any failure to get an answer, or an answer over [`BODY_LIMIT`], is [`GitHubError::Unavailable`].
 /// The body is read as it arrives and the read stops once it passes the limit.
 async fn send(request: PendingRequest) -> Result<Answer> {
+    send_bounded(request, BODY_LIMIT).await
+}
+
+/// Sends a request with an explicit response byte cap (e.g. 8 MiB for raw PR diffs, 1 MiB for file expansion).
+pub(super) async fn send_bounded(request: PendingRequest, limit: usize) -> Result<Answer> {
     let response = request.stream().await.map_err(|err| {
         // The client's error names only the URL, which holds no secret except a manifest code, consumed by then.
         tracing::warn!(timeout = err.is_timeout(), "GitHub request failed");
@@ -261,7 +282,7 @@ async fn send(request: PendingRequest) -> Result<Answer> {
     let length = response
         .header("content-length")
         .and_then(|length| length.parse().ok());
-    let body = orbit_http::read_bounded_stream(length, response.chunks(), BODY_LIMIT)
+    let body = orbit_http::read_bounded_stream(length, response.chunks(), limit)
         .await
         .map_err(|_| GitHubError::Unavailable)?;
     Ok(Answer {
@@ -284,6 +305,8 @@ pub struct Registered {
     pub identity: Identity,
     pub private_key: String,
     pub webhook_secret: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
     pub events: Option<Vec<String>>,
 }
 
@@ -324,10 +347,20 @@ pub async fn convert_manifest(api: &str, code: &str) -> Result<Registered> {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let client_id = data["client_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let client_secret = data["client_secret"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Ok(Registered {
         identity,
         private_key: pem.to_owned(),
         webhook_secret,
+        client_id,
+        client_secret,
         events: app_events(&data)?,
     })
 }

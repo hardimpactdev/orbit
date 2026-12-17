@@ -1,0 +1,18 @@
+sequenceDiagram
+  %% command: pull-request:list
+  %% kind: pull_request.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=reads tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP<br/>Conn Desktop · iOS · API client
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>pr_sources · pull_requests · projects
+  C->>G: List projected pull requests<br/>GET /api/v1/pull-requests
+  Note over G: Check WireGuard peer, Gateway access & query<br/>403 · 422
+  %%> Checks:
+  %%> - requires WireGuard peer identity and Gateway scope (`403`)
+  %%> - accepts `state` (`open|closed|merged|all`), `project`, `q`, `limit` (`1..=100`), and keyset `cursor`
+  G->>D: Read projected PRs joined with Orbit Projects<br/>ordered by updated_at DESC, repository_id ASC, number DESC
+  D-->>G: Page of pull requests & sync freshness
+  G-->>C: 200 Pull request list<br/>entries · truncated · nextCursor · sync

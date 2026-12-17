@@ -3782,6 +3782,7 @@ dependencies = [
  "orbit-command",
  "orbit-extension",
  "orbit-gateway-operations",
+ "orbit-github-pr",
  "orbit-http",
  "orbit-proto",
  "orbit-redact",
@@ -3804,6 +3805,7 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -3922,6 +3924,7 @@ dependencies = [
  "orbit-extension",
  "orbit-gateway-core",
  "orbit-gateway-test-support",
+ "orbit-github-pr",
  "orbit-http",
  "orbit-proto",
  "orbit-redact",
@@ -4046,6 +4049,14 @@ dependencies = [
  "tempfile",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "orbit-github-pr"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

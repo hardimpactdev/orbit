@@ -1,6 +1,6 @@
 # Codex CLI
 
-Use the `codex` pin in [core.yaml](../../../../../crates/core-yaml/core.yaml) and the existing [shared asset resolver](../../../../../crates/core-yaml/src/bin/nightly/asset.rs). Match the [stable `openai/codex` release](https://api.github.com/repos/openai/codex/releases/latest) tag `rust-v<version>`, exact `codex-package-x86_64-unknown-linux-musl.tar.gz` URL and release asset SHA-256. Check the control against the pin at the time of the comparison. Keep the whole package, including helper binaries. Verify `codex-package.json` target, version and entrypoint.
+Use the `codex` pin in [core.yaml](../../../../crates/core-yaml/core.yaml) and the existing [shared asset resolver](../../../../crates/core-yaml/src/bin/nightly/asset.rs). Match the [stable `openai/codex` release](https://api.github.com/repos/openai/codex/releases/latest) tag `rust-v<version>`, exact `codex-package-x86_64-unknown-linux-musl.tar.gz` URL and release asset SHA-256. Check the control against the pin at the time of the comparison. Keep the whole package, including helper binaries. Verify `codex-package.json` target, version and entrypoint.
 
 For the [saved comparison](saved-comparison.md), the current pin `0.177.4` equals the saved candidate. The control `0.177.1` is the prior pin at `3fbc89be^`. A preserved `last_good` / `seen` pair still works with `--from-state`. Never reconstruct the control from today’s pin or reset scan history.
 
@@ -8,7 +8,7 @@ In `crates/conn-provider-codex/src/` follow `launch.rs`, `client.rs` and `sessio
 
 ## Run the isolated release proof
 
-From `conn/apps/server/` use [the launcher](../../../../apps/server/tools/upkeep/codex-proof.sh) on a dedicated Linux x86_64 Orbit feature Instance. It needs the Orbit Node runtime, a Linux x86_64 Station binary (static or linked only against standard glibc/libgcc/libm; read-only binaries such as mode `0400` are staged as a private executable copy), GNU tar and noninteractive sudo for private namespaces and a temporary root. Run the launcher as the ordinary user. If isolation fails, stop and report the gap.
+From `conn/apps/server/` use [the launcher](../../../../conn/apps/server/tools/upkeep/codex-proof.sh) on a dedicated Linux x86_64 Orbit feature Instance. It needs the Orbit Node runtime, a Linux x86_64 Station binary (static or linked only against standard glibc/libgcc/libm; read-only binaries such as mode `0400` are staged as a private executable copy), GNU tar and noninteractive sudo for private namespaces and a temporary root. Run the launcher as the ordinary user. If isolation fails, stop and report the gap.
 
 Always pass **absolute paths** for `STATE`, `STATION`, cache directories and archives.
 
@@ -54,7 +54,7 @@ Every failure is reported in sanitized form (`<release-or-parity> <scenario> [<k
 
 The launcher creates a loopback-only network and a private filesystem with the required binaries, libraries, proof inputs and disposable state. With `--from-state`, it verifies the scanner state checksum, exact pinned `rust-v<version>` GitHub asset URLs and SHA-256 digests on the host before entering the loopback-only namespace; it never queries `releases/latest`. It drops privileges before unpacking inputs and running Node. Each real run checks the mapped `codex app-server` path, version, SHA-256, UID and privilege restrictions during the loopback request and rejects a mismatched child or digest.
 
-The [installer](../../../../../crates/agent/src/executor/roles/runtime/agent_cli.rs) requires a regular manifest and executable regular files at `bin/codex` and `bin/codex-code-mode-host`. The proof rejects all archive links, including internal links, and unsafe paths before extraction. `--self-test` verifies isolation (external canary invisible, `uid=60001`, `no-new-privs`, `setuid(0)` denied, loopback-only network) and rejects:
+The [installer](../../../../crates/agent/src/executor/roles/runtime/agent_cli.rs) requires a regular manifest and executable regular files at `bin/codex` and `bin/codex-code-mode-host`. The proof rejects all archive links, including internal links, and unsafe paths before extraction. `--self-test` verifies isolation (external canary invisible, `uid=60001`, `no-new-privs`, `setuid(0)` denied, loopback-only network) and rejects:
 
 - Missing or non-executable `bin/codex-code-mode-host`, external symlinks and directory entrypoints.
 - Completions for another run ID and duplicate terminal outcomes, including failed then completed, for both the provider turn and run.
@@ -84,7 +84,7 @@ The [installer](../../../../../crates/agent/src/executor/roles/runtime/agent_cli
 - Require explicit `reasoningEffort` through thread start, resume and fork (`config.model_reasoning_effort`), `turn/start` (`effort` and collaboration settings), then `reasoning.effort` in the loopback `POST /v1/responses`. Check the actual model, assistant text and one terminal provider turn and run.
 - The isolated script proves fresh threads against a synthetic loopback Responses server. Cover resume and fork separately, and replay interruption, approval denial, compaction and context restoration across `0.171` when affected. Live service behavior requires separately authorized testing.
 
-From `conn/apps/server/` run the native checks first. The last two commands compare T3 stubs with a prepared checkout.
+From `conn/apps/server/` run the native checks first. The last two commands are the optional [T3 reference check](t3-comparison.md) and need a prepared checkout.
 
 ```sh
 cargo test --locked -p conn-provider-codex replay_tests
