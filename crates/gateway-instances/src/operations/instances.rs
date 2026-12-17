@@ -586,6 +586,8 @@ async fn create_phases(
                 "repository_url": p.repository_url,
                 "source_token": source_token,
                 "branch": i.branch,
+                // A branch the origin lacks, such as a new task instance's, starts at this branch's fresh head.
+                "base_branch": linux_base_branch(&p),
                 "source": source,
                 "application": application(&i, &p),
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
@@ -797,6 +799,14 @@ async fn create_vm(
 }
 
 /// The params of a macOS `instance.create` order. `source_token` is a secret: it goes in the sealed order only.
+/// The branch a Linux `instance.create` starts a branch the origin lacks from: the Project's `default_branch`, as for a
+/// macOS Instance. None when it is unset or no branch name, so the node branches from the origin's `HEAD` as before.
+fn linux_base_branch(p: &Project) -> Option<&str> {
+    p.default_branch
+        .as_deref()
+        .filter(|b| orbit_proto::is_valid_branch(b))
+}
+
 async fn vm_create_params(
     state: &AppState,
     i: &Instance,
@@ -1475,6 +1485,23 @@ mod tests {
             bun_version: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_linux_create_branches_a_missing_branch_from_the_default_branch() {
+        let mut p = project(None, "laravel-app");
+        assert_eq!(linux_base_branch(&p), Some("main"));
+        // Unset, empty or no branch name: the create leaves `base_branch` out and the node keeps its old fallback.
+        for unusable in [
+            None,
+            Some(""),
+            Some("-main"),
+            Some("a..b"),
+            Some("refs/../x"),
+        ] {
+            p.default_branch = unusable.map(str::to_owned);
+            assert_eq!(linux_base_branch(&p), None, "{unusable:?}");
         }
     }
 

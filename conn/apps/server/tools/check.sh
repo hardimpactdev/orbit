@@ -34,7 +34,7 @@ toolchain_pin() {
 }
 
 decode_check() {
-  CARGO_TARGET_DIR="$repo/target" cargo test --locked --manifest-path fixtures/decode-check/Cargo.toml
+  CARGO_TARGET_DIR="$target_dir" cargo test --locked --manifest-path fixtures/decode-check/Cargo.toml
 }
 
 # Optional package scoping (space-separated crate names, or --workspace).
@@ -55,7 +55,7 @@ run lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-
 run test 900 "cargo test" cargo test --locked "${cargo_selection[@]}" --no-fail-fast
 run lint 300 "decode check" decode_check
 gateway_api_check() {
-  CARGO_TARGET_DIR="$repo/target" cargo run --locked -q --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check
+  CARGO_TARGET_DIR="$target_dir" cargo run --locked -q --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check
 }
 
 # The Gateway client types and ops match the pinned openapi.json (crates/conn-gateway-api).

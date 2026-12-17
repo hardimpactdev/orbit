@@ -864,6 +864,12 @@ impl SqliteEngine {
             .await
     }
 
+    /// Every stored thread's folder binding, deleted threads included, as `(thread id,
+    /// folderPath)`: worktree cleanup keeps a checkout that holds any of them.
+    pub async fn folder_bindings(&self) -> Result<Vec<(String, Value)>, String> {
+        self.inner.read(|store| store.folder_bindings()).await
+    }
+
     /// The shells of `ids`, as [`CleanupThreads::threads`] holds them.
     pub async fn cleanup_shells(&self, ids: Vec<String>) -> Result<Vec<Value>, String> {
         self.inner

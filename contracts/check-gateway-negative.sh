@@ -103,7 +103,7 @@ copy_paths=(
   conn/Cargo.toml conn/Cargo.lock conn/rust-toolchain.toml conn/.cargo conn/crates
   conn/apps/server/Cargo.toml conn/apps/server/rust-toolchain.toml
   conn/apps/server/crates/conn-gateway-api conn/apps/server/crates/conn-contract
-  conn/apps/server/crates/conn-ws
+  conn/apps/server/crates/conn-proto conn/apps/server/crates/conn-ws
 )
 # conn_copy <name> [rev]: a copy of copy_paths from this tree, or from <rev> through git archive.
 # Prints the copy's root. Fresh mtimes (-m), so cargo rebuilds what it copied.

@@ -145,32 +145,32 @@ fn assert_review_limit(flag: Option<(String, String)>, finding: &str) {
 }
 
 /// deliver(A) → `changes_requested`(A) → deliver(A): the check is refused without running and no reviewer turn is
-/// queued; the refusals count as failed checks and end in `check_failed`.
+/// queued; repeating the exact same rejected SHA fails fast on the second consecutive refusal (`check_failed`).
 #[laravel::test(app = app)]
 async fn a_delivery_of_the_rejected_commit_is_refused_and_ends_in_check_failed(_app: Application) {
     let group = group_task().await;
     let a = sha(0xa);
     round(group.id, "1", &a, &changes_on(&a, "Empty carts crash.")).await;
 
-    // The first refusal and three failed repairs, the existing limit of failed checks.
-    for n in 2..=4 {
-        deliver(group.id, &format!("deliver-{n}"), &a).await;
-        let failure = run_check(group.id).await.expect("the delivery is refused");
-        assert_eq!(failure.code, "tasks.check_failed");
-        assert!(
-            failure.message.contains("Nothing changed since the review"),
-            "{}",
-            failure.message
-        );
-        let prompt = implementer_prompt(group.id).await;
-        assert!(
-            prompt.contains("Nothing changed since the review"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("Empty carts crash."), "{prompt}");
-        assert!(flagged(group.id).await.is_none());
-    }
-    deliver(group.id, "deliver-5", &a).await;
+    // First refusal queues one repair turn with the refusal and blocking findings.
+    deliver(group.id, "deliver-2", &a).await;
+    let failure = run_check(group.id).await.expect("the delivery is refused");
+    assert_eq!(failure.code, "tasks.check_failed");
+    assert!(
+        failure.message.contains("Nothing changed since the review"),
+        "{}",
+        failure.message
+    );
+    let prompt = implementer_prompt(group.id).await;
+    assert!(
+        prompt.contains("Nothing changed since the review"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Empty carts crash."), "{prompt}");
+    assert!(flagged(group.id).await.is_none());
+
+    // Second consecutive delivery of the exact same unchanged SHA fails fast to `check_failed`.
+    deliver(group.id, "deliver-3", &a).await;
     let failure = run_check(group.id).await.expect("the delivery is refused");
     assert!(failure.message.contains("Nothing changed since the review"));
     let (reason, message) = flagged(group.id).await.expect("check_failed");
@@ -192,7 +192,7 @@ async fn task_start_after_the_unchanged_refusal_sends_a_new_implementer_turn(_ap
     let group = group_task().await;
     let a = sha(0xa);
     round(group.id, "1", &a, &changes_on(&a, "Empty carts crash.")).await;
-    for n in 2..=5 {
+    for n in 2..=3 {
         deliver(group.id, &format!("deliver-{n}"), &a).await;
         run_check(group.id).await.expect("the delivery is refused");
     }
@@ -217,6 +217,77 @@ async fn task_start_after_the_unchanged_refusal_sends_a_new_implementer_turn(_ap
         tasks::find(group.id).await.unwrap().status,
         "waiting_for_review"
     );
+}
+
+/// Submitting the exact same failing HEAD SHA twice consecutively fails fast to `check_failed`
+/// instead of burning four repair rounds.
+#[laravel::test(app = app)]
+async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
+    let same = group_task().await;
+    let a = sha(0xa);
+    deliver(same.id, "d1", &a).await;
+    let pending = pending_check(same.id).await.unwrap().unwrap();
+    let failed = Ok(Checked {
+        exit_code: 1,
+        output: "tests failed".into(),
+    });
+    let err = settle_check(same.id, pending.handoff_id, pending.commit, failed)
+        .await
+        .unwrap()
+        .expect("check failed");
+    assert_eq!(err.code, "tasks.check_failed");
+    assert!(flagged(same.id).await.is_none());
+
+    deliver(same.id, "d2", &a).await;
+    let pending = pending_check(same.id).await.unwrap().unwrap();
+    let failed = Ok(Checked {
+        exit_code: 1,
+        output: "tests failed again".into(),
+    });
+    let err = settle_check(same.id, pending.handoff_id, pending.commit, failed)
+        .await
+        .unwrap()
+        .expect("check failed");
+    assert_eq!(err.code, "tasks.check_failed");
+    let (reason, message) = flagged(same.id).await.expect("fast-failed check_failed");
+    assert_eq!(reason, "check_failed");
+    assert!(message.contains("twice consecutively"), "{message}");
+}
+
+/// Distinct failing commits still receive three consecutive repair turns before flagging `check_failed`.
+#[laravel::test(app = app)]
+async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: Application) {
+    let distinct = group_task().await;
+    for (n, byte) in [(1, 0x1_u8), (2, 0x2), (3, 0x3)] {
+        let c = sha(byte);
+        deliver(distinct.id, &format!("d-{n}"), &c).await;
+        let pending = pending_check(distinct.id).await.unwrap().unwrap();
+        let failed = Ok(Checked {
+            exit_code: 1,
+            output: format!("failure {n}"),
+        });
+        assert!(
+            settle_check(distinct.id, pending.handoff_id, pending.commit, failed)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(flagged(distinct.id).await.is_none(), "round {n}");
+    }
+    let fourth = sha(0x4);
+    deliver(distinct.id, "d-4", &fourth).await;
+    let pending = pending_check(distinct.id).await.unwrap().unwrap();
+    let failed = Ok(Checked {
+        exit_code: 1,
+        output: "failure 4".into(),
+    });
+    assert!(
+        settle_check(distinct.id, pending.handoff_id, pending.commit, failed)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(flagged(distinct.id).await.unwrap().0, "check_failed");
 }
 
 /// Three `changes_requested` verdicts on new commits: the third flags `review_limit`, keeps the findings, and sends
@@ -485,6 +556,7 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
                 nudged: false,
                 settled: Vec::new(),
                 runs: Vec::new(),
+                handoffs: Vec::new(),
                 turn: Turn::Pending {
                     request_id: Uuid::new_v4(),
                     prompt: Some("Make the button blue.".into()),

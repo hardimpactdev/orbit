@@ -99,21 +99,25 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", workflow("  a:\n    runs-on: macos-15\n  b:\n    runs-on: [ubuntu-24.04]\n  c:\n    if: github.event_name != 'pull_request'\n    runs-on: [conn-mac-release]\n")), []);
   NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", `on:\n  push:\n    tags: [x]\njobs:\n  a:\n    runs-on: [conn-mac-release]\n`), []);
 
-  // The seven reviewed self-hosted macOS CI routing exceptions are never treated as GitHub-hosted
-  // labels or expressions, and are scoped strictly to their exact (workflow, job, runsOn, trigger) tuples.
+  // The reviewed self-hosted macOS (orbit-nick) and Linux (orbit-linux) CI routing exceptions are
+  // never treated as GitHub-hosted labels or expressions, and are scoped strictly to their exact
+  // (workflow, job, runsOn, trigger) tuples.
   const reviewedList = R.REVIEWED_PR_SELF_HOSTED_RUNS_ON;
-  NodeAssert.equal(reviewedList.length, 7);
+  NodeAssert.equal(reviewedList.length, 14);
   NodeAssert.equal(R.hostedRunsOn("orbit-mini-vm"), false);
   NodeAssert.equal(R.hostedRunsOn("[orbit-mini-vm]"), false);
   NodeAssert.equal(R.hostedRunsOn("orbit-nick"), false);
   NodeAssert.equal(R.hostedRunsOn("[orbit-nick]"), false);
+  NodeAssert.equal(R.hostedRunsOn("orbit-linux"), false);
+  NodeAssert.equal(R.hostedRunsOn("[orbit-linux]"), false);
 
   const callable = (job) => `name: x\non:\n  workflow_call:\n  workflow_dispatch:\njobs:\n${job}`;
   for (const reviewed of reviewedList) {
-    const flagVar = "ORBIT_NICK_CI_ENABLED";
-    const otherFlagVar = "ORBIT_MINI_VM_ENABLED";
-    const runnerLabel = "orbit-nick";
-    const otherRunnerLabel = "orbit-mini-vm";
+    const isLinux = reviewed.runsOn.includes("'orbit-linux'");
+    const flagVar = isLinux ? "ORBIT_LINUX_CI_ENABLED" : "ORBIT_NICK_CI_ENABLED";
+    const otherFlagVar = isLinux ? "ORBIT_NICK_CI_ENABLED" : "ORBIT_MINI_VM_ENABLED";
+    const runnerLabel = isLinux ? "orbit-linux" : "orbit-nick";
+    const otherRunnerLabel = isLinux ? "orbit-nick" : "orbit-mini-vm";
     NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false, reviewed.workflow);
     const makeDoc = (jobName = reviewed.job, expr = reviewed.runsOn) =>
       (reviewed.allowWorkflowCall ? callable : workflow)(`  ${jobName}:\n    runs-on: ${expr}\n`);
@@ -128,6 +132,9 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       "orbit-nick",
       "[orbit-nick]",
       "[self-hosted, orbit-nick]",
+      "orbit-linux",
+      "[orbit-linux]",
+      "[self-hosted, orbit-linux]",
       "${{ vars.ORBIT_MINI_VM_RUNNER }}",
       "${{ inputs.runner }}",
       "${{ needs.plan.outputs.runner }}",
@@ -135,7 +142,7 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, makeDoc(reviewed.job, raw)).length, 1, `${reviewed.workflow} ${raw}`);
     }
     // Refused: exact expression copied to an unapproved job in the same workflow.
-    for (const otherJob of ["rust", "core", "bindings", "checks", "attest-station", "verify-station", "other"]) {
+    for (const otherJob of ["plan", "lint", "verdict", "required", "publish", "checks", "attest-station", "verify-station", "other"]) {
       if (otherJob === reviewed.job) continue;
       NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, makeDoc(otherJob)).length, 1, `${reviewed.workflow} ${otherJob}`);
     }
@@ -244,13 +251,14 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   }
 });
 
-test("workflows: only the owner can rerun a verified app PR on a self-hosted Mac", () => {
+test("workflows: only the owner can rerun a verified app PR on a self-hosted runner", () => {
   const expressions = new Set();
   for (const reviewed of R.REVIEWED_PR_SELF_HOSTED_RUNS_ON) {
     const { job, runsOn } = reviewed;
-    const trusted = "orbit-nick";
+    const isLinux = runsOn.includes("'orbit-linux'");
+    const trusted = isLinux ? "orbit-linux" : "orbit-nick";
+    const fallback = isLinux ? "ubuntu-24.04" : "xcode-27";
     expressions.add(runsOn);
-    NodeAssert.equal(expressions.size, 1, job);
     // All other checks pass for a verified same-repo app PR. Read its trigger alternatives
     // and runner labels from the reviewed expression, independently of the merge queue.
     const triggers = runsOn.match(/github\.actor_id == '331678173' && \(github\.triggering_actor == '([^']+)' \|\| github\.triggering_actor == '([^']+)'\) && github\.event\.sender\.type/);
@@ -259,12 +267,13 @@ test("workflows: only the owner can rerun a verified app PR on a self-hosted Mac
     for (const [actor, expected] of [
       ["orbit-nckrtl[bot]", trusted],
       ["nckrtl", trusted],
-      ["maintainer", "xcode-27"],
-      ["github-merge-queue[bot]", "xcode-27"],
+      ["maintainer", fallback],
+      ["github-merge-queue[bot]", fallback],
     ]) {
       NodeAssert.equal(triggers.slice(1).includes(actor) ? labels[1] : labels[2], expected, `${job} ${actor}`);
     }
   }
+  NodeAssert.equal(expressions.size, 2);
 });
 
 /** Every workflow file above this folder, by its path from the repository that holds it. */
@@ -295,27 +304,37 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  */
 const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/core-yaml-nightly.yml upgrade",
-  ".github/workflows/ci.yml macos-agent",
   ".github/workflows/ci.yml release-agent-darwin",
-  ".github/workflows/macos-ipc.yml swift",
+  ".github/workflows/ci.yml rust",
+  ".github/workflows/ci.yml rust-clippy",
+  ".github/workflows/ci.yml nats",
+  ".github/workflows/conn-gpui-checks.yml core",
   ".github/workflows/conn-gpui-checks.yml macos",
+  ".github/workflows/conn-ios-checks.yml bindings",
   ".github/workflows/conn-ios-checks.yml apple",
+  ".github/workflows/conn-server-checks.yml check",
+  ".github/workflows/conn-server-ci.yml musl",
+  ".github/workflows/conn-checks.yml api",
+  ".github/workflows/conn-checks.yml contracts",
   ".github/workflows/apple-signing-inputs.yml build-station",
   ".github/workflows/apple-signing-inputs.yml build-commander",
   ".github/workflows/conn-server-release.yml macos",
   ".github/workflows/conn-server-release.yml verify-signed",
 ]);
 
-test("workflows: no self-hosted job outside the reviewed list; attest/draft/intake/publish and Linux stay hosted", () => {
+test("workflows: no self-hosted job outside the reviewed list; attest/draft/intake/publish/release-Linux stay hosted", () => {
   const found = [];
   for (const file of workflowFiles()) {
     const text = NodeFS.readFileSync(file, "utf8");
     const path = rel(file);
     const selfHosted = R.selfHostedJobs(text);
     for (const job of selfHosted) found.push(`${path} ${job}`);
-    if (NodePath.basename(file) === "conn-gpui-checks.yml") NodeAssert.deepEqual(selfHosted, ["macos"], path);
-    if (NodePath.basename(file) === "conn-ios-checks.yml") NodeAssert.deepEqual(selfHosted, ["apple"], path);
-    if (NodePath.basename(file) === "macos-ipc.yml") NodeAssert.deepEqual(selfHosted, ["swift"], path);
+    if (NodePath.basename(file) === "conn-gpui-checks.yml") NodeAssert.deepEqual(selfHosted, ["core", "macos"], path);
+    if (NodePath.basename(file) === "conn-ios-checks.yml") NodeAssert.deepEqual(selfHosted, ["bindings", "apple"], path);
+    if (NodePath.basename(file) === "conn-server-checks.yml") NodeAssert.deepEqual(selfHosted, ["check"], path);
+    if (NodePath.basename(file) === "conn-server-ci.yml") NodeAssert.deepEqual(selfHosted, ["musl"], path);
+    if (NodePath.basename(file) === "conn-checks.yml") NodeAssert.deepEqual(selfHosted, ["api", "contracts"], path);
+    if (NodePath.basename(file) === "macos-ipc.yml") NodeAssert.deepEqual(selfHosted, [], path);
     if (NodePath.basename(file) === "apple-signing-inputs.yml") NodeAssert.deepEqual(selfHosted, ["build-station", "build-commander"], path);
     if (NodePath.basename(file) === "conn-server-release.yml") NodeAssert.deepEqual(selfHosted, ["macos", "verify-signed"], path);
     NodeAssert.ok(!/conn-mac-release/.test(text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), `${path} names the signing Mac's runner`);

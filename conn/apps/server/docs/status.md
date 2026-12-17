@@ -24,6 +24,28 @@ folder before it makes, claims or rebinds a thread. `engine_tests::existing_work
 
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
+**Incoming access requires Hub authorization (2026-12-17, plan 227, 2B-4).** Station refuses
+two kinds of session on every incoming route: `/mcp`, native HTTP, `/ws` (bearer or ticket, v2
+and binary v3), the preview, tunnel and device-hub sockets, ticket issue and use, and the QUIC
+transport. All of them end in `AuthStore::authenticate_mcp_client`, `authenticate_bearer`,
+`issue_ticket` or `authenticate_ticket`, which call `may_enter`. The
+first is a session an ordinary pairing code granted (`one-time-token`), here or carried over
+from T3. The second is a stored peer link's MCP session, which also can no longer extend itself.
+A refused call mints, revokes and extends nothing. Hub held sessions are recognised by how they were issued: a host's
+`orbit-held-session` and an instance's `orbit-held-<UUID>`. Both name their sender on `/mcp` and
+wait while Linked environments is off. The desktop's bootstrap session, CLI sessions (the
+Gateway's registration, the agent relay at its scopes), outside MCP OAuth agents and thread
+tokens keep their routes. Logout still takes any session. Pairing codes are still minted and
+exchanged, but the session they grant enters nowhere, and an MCP OAuth sign-in spends only a
+purpose-bound approval or peer-link code, never an ordinary or held one. Stored sessions are kept. Removing the
+link and pairing commands is 2B-7, and connection recovery is 2B-8. Proof:
+`http::tests::incoming_access_*` fails on the base and passes here. Those tests cover `/mcp`,
+`/ws` by bearer and ticket, ticket issue, the protected HTTP routes and the MCP OAuth
+sign-in. `quic_refuses_an_ordinary_pairing_session` and
+`binary_ws_v3_refuses_an_ordinary_pairing_session` cover QUIC and the binary v3 socket. No test
+opens a preview, tunnel or device-hub socket: those routes share the gated functions, and the
+code proves that, not a test.
+
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
 server-side tools, including headless HTML preview. Their credentials hide Desktop tools
 from both the catalog and tool search, and direct calls return a refusal. Attaching a running
@@ -118,10 +140,10 @@ silent or 401-refused link gives way to Orbit, and a 401 gets one fresh session,
 Linked environments is on by default where Orbit serves the server (`ORBIT_GATEWAY_URL`, the
 `orbit-gateway-url` file, managed provisioning, or a live "Orbit Gateway" session), unless the
 settings turn it off. A session whose pairing Orbit minted with `orbitHeld` (subject
-`orbit-held-session`; only the Gateway's own CLI-issued "Orbit Gateway" session may ask for it)
-names its sender thread and a launch's `delegatedFrom`, waits while
-Linked environments is off on the receiver, and still keeps to `T3-Mode-Limit`; an ordinary
-device session does neither. A held session in memory is reused only after its address answers
+`orbit-held-session`; only the Gateway's own CLI-issued "Orbit Gateway" session may ask for it),
+or an instance's CLI-issued `orbit-held-<UUID>`, names its sender thread and a launch's `delegatedFrom`, waits while
+Linked environments is off on the receiver, and still keeps to `T3-Mode-Limit`. Since 2B-4 an ordinary
+device session no longer enters at all. A held session in memory is reused only after its address answers
 as its environment again; concurrent callers share one Gateway read and its failure; a 401 gets
 one fresh session per call, and one way in, across `conn_*`/`t3_*` names; an ended token is never
 sent; a `link` or `unlink` keeps a Gateway read already running from keeping its session; an
@@ -464,8 +486,25 @@ the switch off, a folder beside `root` ignored). The passes are the root, worktr
 controls. The review-round-4 regressions fail in behavior on 8d440fc9 (with only the test pause
 point added): the pre-warmed session replacement, the overlapping launch, the child ownership
 check, and both retargeted subagent launches. `tools/check.sh` passes all steps, including
-`cargo deny` and instances-flow. Left: remote checks (2G-5), terminals and Files (2G-6/7), activation (2G-8), and checkpoints and cleanup (2G-10, owned by #227).
-Nothing proves the option on an installed server yet (2Z, 2Z-2).
+`cargo deny` and instances-flow. Left: remote checks (2G-5), terminals and Files (2G-6/7) and activation (2G-8). Checkpoints and
+cleanup are in the 2G-10 section below. Nothing proves the option on an installed server yet
+(2Z, 2Z-2).
+
+## Saved thread folders: checkpoints, rewind and cleanup (Phase 2G-10, 2026-12-17)
+
+A thread bound to its own folder (`folderPath`) never has a checkpoint taken, files restored or
+a checkout removed around it. The first turn's early baseline and every run capture skip a bound
+thread: no ref is written in the folder or in a Git checkout around it. The thread still gets a
+checkpoint scope, and its checkpoints are `missing`, so its conversation can be rewound. `checkpoint.rollback` that restores files is refused on a bound thread
+(`BOUND_FOLDER_RESTORE_MESSAGE`). Conversation-only rewind still works and deletes no ref. A
+managed worktree that holds another thread's bound folder, deleted threads included, is no
+isolated restore. Worktree
+cleanup reads every stored binding from the thread records, deleted threads included. Any
+binding at or below a worktree keeps it, and so does a binding that names no path. It checks
+before Git, again under the checkout's lease, and once more right before removal. A bound
+thread's stray `worktreePath` is never a cleanup candidate. Deleting a bound thread changes no
+file. Proof: `engine_tests::bound_checkpoint` and `worktree_cleanup::bound_tests` (both fail on
+the base).
 
 ## Saved thread folders (Phase 2G-2, 2026-12-17)
 
@@ -974,8 +1013,9 @@ An agent here can delegate to, and message, threads in another linked environmen
   is completed the same way.
 - **`delegatedFrom`**: a thread that a link launches keeps the parent named in the launch
   (thread and shell row). Only stamped work gets it, as in T3. `delegate_task_launch` keeps it
-  for any client that may start threads, the one-time-token session Orbit pairs for another
-  Node included, so a remote task's child lists under its parent there. An agent's local launch keeps
+  for any client that may start threads, an Orbit held session included (a peer link and an
+  ordinary device session no longer enter, plan 227), so a remote task's child lists under its
+  parent there. An agent's local launch keeps
   it only when it names the agent's own thread on this server, so the child lists under it.
 - **Orbit link** (`conn-server/src/orbit_link.rs`): `conn-server environment link-orbit <id>
   [--access] [--gateway-url]`. As its own Node, the server asks the Gateway
@@ -1375,7 +1415,8 @@ other in either direction.
 - **Being linked** (`src/oauth.rs`): `POST /oauth/mcp/register`, `/decision` (pairing code
   only), `/token`; peer-link codes from `/api/auth/pairing-token` (`purpose: "peer-link"`).
   `/mcp` takes the MCP client session at its access, narrowed by `T3-Mode-Limit`, and refuses
-  a link with 403 while links are off. The link fence: work a link starts carries its
+  a link with 403 while links are off. Since 2B-4 `/mcp` refuses a stored peer link's session
+  with 401 whatever the setting, and the link can no longer extend itself. The link fence: work a link starts carries its
   `linkOrigin` (also in the shell row); below full access it changes only that work and never
   the environment's links, settings or scheduled tasks. Managed access is untouched.
 - **Advertised:** `peerLinks`, `mcpModeLimitHeader`, `linkFence`, `peerLinkPairingCodes`.

@@ -8,3 +8,12 @@ Start at the [documentation index](README.md#documentation). Use a Linux feature
 - When `docs/openapi.json` changes, regenerate its pins as [Gateway API pins](AGENTS.orbit.md#gateway-api-pins) says, also after every rebase or merge of `main`.
 
 Keep both products independently buildable. Run commands in the owning workspace with its toolchain and lockfile. Keep secrets out of the tree, logs and command arguments.
+
+## Inside a task instance
+
+A task instance runs one Orbit task on its own task branch. It has less access than a feature instance or a checkout on a host:
+
+- It has no GitHub credentials, no Gateway API token and no Recall access. It cannot reach the fan-out hosts Beast, Shark and Sabre over SSH or the network.
+- Commit on the checked-out task branch and do not push. Orbit publishes the branch.
+- Swamp `proof-verify` runs on fan-out clones belong to the coordinator or the proof lane outside the task instance. Run the local checks you can and record their results. Report each check you cannot run as skipped or blocked, and name the missing access. Do not report it as passed.
+- Rules in the guides above that need this access apply only outside a task instance.

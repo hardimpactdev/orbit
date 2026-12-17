@@ -915,7 +915,11 @@ class SelectorOnRealGraphs(unittest.TestCase):
         """Every file conn-server-checks.yml checks out selects it (was conn-server-checks-paths)."""
         import yaml
         workflow = yaml.safe_load((ROOT / ".github/workflows/conn-server-checks.yml").read_text())
-        sparse = workflow["jobs"]["check"]["steps"][0]["with"]["sparse-checkout"]
+        (checkout,) = [
+            step for step in workflow["jobs"]["check"]["steps"]
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        sparse = checkout["with"]["sparse-checkout"]
         for entry in sparse.split():
             path = entry.strip("/")
             if path == ".github/workflows":

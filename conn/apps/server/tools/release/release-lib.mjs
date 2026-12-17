@@ -1207,6 +1207,10 @@ function selfHostedMacRunsOn(flagVar, runnerLabel) {
   return `\${{ vars.${flagVar} == 'true' && ${SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'xcode-27' }}`;
 }
 
+function selfHostedLinuxRunsOn(flagVar, runnerLabel) {
+  return `\${{ vars.${flagVar} == 'true' && ${SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'ubuntu-24.04' }}`;
+}
+
 function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
   return `\${{ vars.${flagVar} == 'true' && ${RELEASE_SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'xcode-27' }}`;
 }
@@ -1234,20 +1238,8 @@ function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
 export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
   Object.freeze({
     workflow: ".github/workflows/ci.yml",
-    job: "macos-agent",
-    allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
-  }),
-  Object.freeze({
-    workflow: ".github/workflows/ci.yml",
     job: "release-agent-darwin",
     allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
-  }),
-  Object.freeze({
-    workflow: ".github/workflows/macos-ipc.yml",
-    job: "swift",
-    allowWorkflowCall: true,
     runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
   }),
   Object.freeze({
@@ -1273,6 +1265,60 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     job: "build-commander",
     allowWorkflowCall: true,
     runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
+    job: "rust",
+    allowWorkflowCall: false,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
+    job: "rust-clippy",
+    allowWorkflowCall: false,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
+    job: "nats",
+    allowWorkflowCall: false,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-server-checks.yml",
+    job: "check",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-server-ci.yml",
+    job: "musl",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-checks.yml",
+    job: "api",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-checks.yml",
+    job: "contracts",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-gpui-checks.yml",
+    job: "core",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-ios-checks.yml",
+    job: "bindings",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux"),
   }),
 ]);
 

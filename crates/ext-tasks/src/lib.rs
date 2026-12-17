@@ -20,6 +20,7 @@ mod feedback;
 mod groups;
 mod lifecycle;
 mod merge;
+mod merged;
 mod metrics;
 mod model;
 mod park;
@@ -45,7 +46,7 @@ use laravel::{
     container::{Inject, Registrar},
     db::Migrations,
 };
-use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registry};
+use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registry, ScheduledWork};
 use serde_json::{Map, Value, json};
 
 pub use model::{AgentScope, AttentionReason, TaskMode, TaskOrchestration};
@@ -127,6 +128,8 @@ impl Extension for Tasks {
                 .into();
             if host.extension_enabled(SLUG).await? {
                 workflow::reconcile(&host).await?;
+                // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
+                merged::reconcile().await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
                 // whether they wait on.
                 lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
@@ -162,32 +165,48 @@ impl Extension for Tasks {
         })
     }
 
+    fn scheduled_work(&self) -> &'static [ScheduledWork] {
+        static WORK: [ScheduledWork; 1] = [ScheduledWork {
+            period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
+            tick: || Box::pin(workflow::reconcile_active_turns_tick()),
+        }];
+        &WORK
+    }
+
     fn linux_task_capacity_changed(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
                 .await
                 .map_err(database_error)?
                 .into();
+            wake::wake_deferred(&host).await?;
+            // Wait for deferred wakes to claim freed slots before draining new queued `todo` starts.
+            wake::settled_claims().await;
             queue::wake_linux(&host).await;
             Ok(())
         })
     }
 
-    fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+    fn node_converged<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
                 .await
                 .map_err(database_error)?
                 .into();
-            if store::has_linux_queued_starts().await? {
-                queue::wake_linux(&host).await;
+            let nodes = host.linux_task_nodes().await?;
+            if queue::is_eligible_linux_task_node(&nodes, node) {
+                wake::wake_deferred(&host).await?;
+                wake::settled_claims().await;
+                if store::has_linux_queued_starts().await? {
+                    queue::wake_linux(&host).await;
+                }
             }
             Ok(())
         })
     }
 
-    /// A node's agent is back, online or updated: each waiting task whose task instance runs there looks at parking
-    /// again (`task/park-and-wake`). A sleep the agent refused while it was old or away may succeed now.
+    /// A node's agent is back, online or updated: reconcile active turns and look at parking again
+    /// (`task/park-and-wake`). A sleep the agent refused while it was old or away may succeed now.
     fn node_agent_returned<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
@@ -195,7 +214,7 @@ impl Extension for Tasks {
                 .map_err(database_error)?
                 .into();
             if host.extension_enabled(SLUG).await? {
-                workflow::park_on_node(&*host, node).await?;
+                workflow::reconcile_on_node(&host, node).await?;
             }
             Ok(())
         })
@@ -232,12 +251,17 @@ impl Extension for Tasks {
 
     fn services(&self, services: &mut Registrar) {
         services.instance(queue::Queues::default());
+        services.instance(wake::WakeState::default());
+        services.instance(park::ParkState::default());
         services.instance_as::<dyn orbit_extension::task_groups::TaskGroups>(std::sync::Arc::new(
             groups::Groups,
         ));
         services.instance_as::<dyn orbit_extension::task_merge::TaskReviews>(std::sync::Arc::new(
             merge::Reviews,
         ));
+        services.instance_as::<dyn orbit_extension::task_pull_requests::TaskPullRequests>(
+            std::sync::Arc::new(merged::PullRequests),
+        );
     }
 
     fn project_settings(&self) -> &'static [&'static str] {
@@ -296,6 +320,7 @@ impl Extension for Tasks {
     /// Waits until every wake of a macOS host's task VM queue sent so far has been drained.
     fn background_settled(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
+            wake::settled().await;
             queue::settled().await;
             park::settled().await;
         })

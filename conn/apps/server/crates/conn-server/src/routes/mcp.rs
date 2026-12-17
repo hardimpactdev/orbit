@@ -3,14 +3,16 @@
 //!
 //! Credentials, in order:
 //! - an agent token `McpService::issue_thread_credential` issued for a thread;
-//! - an MCP OAuth client session (`crate::oauth`): an outside agent or another environment's
-//!   peer link, at the access it was approved with, narrowed by `T3-Mode-Limit`;
-//! - an environment bearer session (a paired device, `t3 auth session issue`) with
-//!   `orchestration:read`. With `orchestration:operate` it may start threads in any runtime
-//!   mode, as it already may over `/ws`; without, it is read-only. The T3 server takes only
-//!   MCP OAuth clients here; see `crates/conn-mcp/README.md`, "Auth". A session the Orbit
-//!   Gateway holds for another environment's Node (`auth::SUBJECT_ORBIT_HELD`) is one too, and
-//!   like a peer link it names its sender thread and waits while Linked environments is off.
+//! - an MCP OAuth client session (`crate::oauth`) of an outside agent, at the access it was
+//!   approved with, narrowed by `T3-Mode-Limit`. A stored peer link's session is refused;
+//! - an environment bearer session (the desktop, `t3 auth session issue`, a session the Orbit
+//!   Gateway holds) with `orchestration:read`. With `orchestration:operate` it may start
+//!   threads in any runtime mode, as it already may over `/ws`; without, it is read-only. A
+//!   session an ordinary pairing code granted is refused (`auth::may_enter`). The T3 server
+//!   takes only MCP OAuth clients here; see `crates/conn-mcp/README.md`, "Auth". A session the
+//!   Orbit Gateway holds for another environment's Node, on a host (`orbit-held-session`) or an
+//!   instance (`orbit-held-<UUID>`, `auth::is_hub_held_subject`), names its sender thread and
+//!   waits while Linked environments is off.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -471,7 +473,7 @@ fn client_caller(
                 .has_scope("orchestration:operate")
                 .then_some("full-access"),
             scopes: Some(principal.scopes.clone()),
-            orbit_held: principal.subject == crate::auth::SUBJECT_ORBIT_HELD,
+            orbit_held: principal.hub_held(),
             ..ClientCaller::default()
         })
     }))
@@ -522,9 +524,10 @@ mod tests {
         }
     }
 
-    /// The auth gate: only an MCP client session issued for a peer link may name a sender.
+    /// The auth gate: a stored peer link's MCP session no longer enters (plan 227), and an MCP
+    /// client that is no link names no sender.
     #[test]
-    fn only_a_peer_link_session_names_a_sender() {
+    fn a_peer_link_session_is_refused_and_an_agent_names_no_sender() {
         let dir = std::env::temp_dir().join(format!(
             "conn-server-mcp-sender-{}",
             crate::auth::random_hex(6)
@@ -536,25 +539,25 @@ mod tests {
             "t3-sender-thread",
             HeaderValue::from_static("env-a/thread-1/Planner"),
         );
-        for peer_link in [true, false] {
-            let issued = auth
-                .issue_mcp_client_session("Peer", "auto", peer_link, Default::default(), 60_000)
-                .unwrap();
-            let Ok(Some(Caller::Client(client))) = client_caller(&auth, &issued.token) else {
-                panic!("an MCP client")
-            };
-            assert_eq!(client.linked, peer_link);
-            assert_eq!(
-                sender_thread_of(&client, &headers).map(|s| s.thread_id),
-                peer_link.then(|| "thread-1".to_owned()),
-                "peer_link {peer_link}"
-            );
-        }
+        let link = auth
+            .issue_mcp_client_session("Peer", "auto", true, Default::default(), 60_000)
+            .unwrap();
+        assert_eq!(client_caller(&auth, &link.token), Ok(None));
+        let agent = auth
+            .issue_mcp_client_session("Agent", "auto", false, Default::default(), 60_000)
+            .unwrap();
+        let Ok(Some(Caller::Client(client))) = client_caller(&auth, &agent.token) else {
+            panic!("an MCP client")
+        };
+        assert!(!client.linked);
+        assert_eq!(sender_thread_of(&client, &headers), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Another environment's Orbit held session (its pairing minted with `orbitHeld`) names
-    /// its sender like a peer link. An ordinary device session that may operate does not.
+    /// A session the Orbit Gateway holds for another environment's Node names its sender: a
+    /// host's (its pairing minted with `orbitHeld`) and an instance's (CLI-issued under
+    /// `orbit-held-<UUID>`). Another CLI session does not, whatever its label, and an ordinary
+    /// device session no longer enters (plan 227).
     #[test]
     fn only_an_orbit_held_native_session_names_a_sender() {
         let dir = std::env::temp_dir().join(format!(
@@ -579,20 +582,24 @@ mod tests {
         };
         let held = auth.issue_orbit_held_pairing(pairing()).unwrap();
         let device = auth.issue_pairing(pairing()).unwrap();
-        let cli = auth
-            .issue_session(crate::auth::SessionRequest {
+        let cli = |subject: Option<String>, label: &str| {
+            auth.issue_session(crate::auth::SessionRequest {
                 scopes: scopes.clone(),
-                label: None,
-                subject: None,
+                label: Some(label.to_owned()),
+                subject,
                 ttl_ms: 60_000,
             })
             .unwrap()
-            .token;
+            .token
+        };
         let exchange = |code: &str| auth.exchange(code, None, Default::default()).unwrap().token;
+        assert_eq!(client_caller(&auth, &exchange(&device.code)), Ok(None));
+        let instance = format!("orbit-held-{}", conn_support::uuid_v4().replace('-', ""));
         for (token, names) in [
             (exchange(&held.code), true),
-            (exchange(&device.code), false),
-            (cli, false),
+            (cli(Some(instance), "nick via Orbit"), true),
+            (cli(None, "nick via Orbit"), false),
+            (cli(Some("orbit-held-x".into()), "Orbit Gateway"), false),
         ] {
             let Ok(Some(Caller::Client(client))) = client_caller(&auth, &token) else {
                 panic!("a native client")

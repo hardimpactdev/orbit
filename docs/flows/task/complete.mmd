@@ -1,12 +1,12 @@
 sequenceDiagram
   %% command: task:complete
   %% kind: tasks.complete
-  %% not built yet: completing or cancelling a task whose Instance is parked (see `task/park-and-wake`) without waking it, except for the Project's teardown steps
+  %% not built yet: cancelling a task whose Instance is parked (see `task/park-and-wake`) without waking it, except for the Project's teardown steps; completing one takes no usage reading and does not wake it
   %% not built yet: the refusal of a task whose pull request has not merged (`409 tasks.not_merged`); today `task:complete` accepts any `waiting_for_review` task, first publishes the approved commit when the task has not published it yet (the default `review_before_pr` mode), then destroys the Instance and marks the task `completed` while its pull request is still open
   %% not built yet: as long as today's publication by `task:complete` (line 4) remains, it publishes only the task's current approval under the task lock, and an approval revoked by `task:request-changes` is never published (see `task/request-changes`); the target above, which refuses an unmerged task with `409 tasks.not_merged`, removes this publication together with `review_before_pr` and `task:request-changes`
-  %% not built yet: the Operation kind `tasks.complete`; today `task:complete` starts an Operation recorded as `tasks.cancel`
-  %% not built yet: a task completed by its merged pull request (see `task/publish-and-merge`) needs no `task:complete`; this command only retries a cleanup that did not finish, or confirms a completion
-  %% not built yet: the live read of the pull request from GitHub when `merged_at` is not recorded, so a merged webhook that never arrived (the Gateway was down, or the delivery failed) still completes the task; today `task:complete` never reads the pull request
+  %% not built yet: the Operation kind `tasks.complete` for this command; today `task:complete` starts an Operation recorded as `tasks.cancel`, while the end of a merged pull request already runs as the internal `tasks.complete`
+  %% not built yet: the live read of the pull request from GitHub when `merged_at` is not recorded, so a merged webhook that never arrived (the Gateway was down, or the delivery failed) still completes the task; today `task:complete` never reads the pull request, so a task whose merge was never recorded is published first as before, while one whose merge is recorded is only cleaned up
+  %% not built yet: the optional `pull_request` in the body, for a task whose work merged through another pull request, with its guard (the opt below)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -20,15 +20,32 @@ sequenceDiagram
   participant GH as GitHub<br/>pull request
   C->>G: task:complete<br/>POST /api/v1/tasks/{task}/complete
   %%> Request:
-  %%> - `POST /api/v1/tasks/{task}/complete` with no body
-  %%> - MCP: `tools/call` `task-complete` with `{ "task": <id> }`
+  %%> - `POST /api/v1/tasks/{task}/complete` with no body, or with `{ "pull_request": <number> }` when the task's work reached the default branch through a pull request the task did not publish
+  %%> - MCP: `tools/call` `task-complete` with `{ "task": <id> }`, or `{ "task": <id>, "pull_request": <number> }`
   Note over G: Authenticate and check the task<br/>switch · top-level · task lock · status
   %%> Checks:
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`); `task:complete` and `task:request-changes` on a held approval take the same task lock, so only the first acts and the other is refused
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
   %%> - the task is `waiting_for_review` or already `completed` (`409 tasks.not_completable`); a task in a correction round from `task:request-changes` is `running` or `reviewing` with its approval revoked, so it is refused until the correction holds a new approval
+  %%> - a task whose pull request merged while it was still at work (flagged `pull_request_merged`, see `task/publish-and-merge`) is accepted while `running` or `reviewing` too
+  %%> - with `pull_request`, the task may be in any status from `running` on that is not an end (`409 tasks.not_completable`); `pull_request` is a positive integer (`422 validation_failed`)
   %%> - a `waiting_for_review` task's pull request merged: `merged_at` is recorded, or GitHub reports the merge when it is not (`409 tasks.not_merged`)
+  opt pull_request named · work merged through another pull request
+    G->>GH: Read the named pull request<br/>Gateway's GitHub App · state · base · merge commit
+    GH-->>G: merged · merged_at · merge_commit_sha
+    G->>GH: Compare the task's newest commit with the merge commit<br/>GET compare/{commit}...{merge_commit_sha}
+    GH-->>G: identical · behind · ahead · diverged
+    %%> Checks:
+    %%> - the task has no open pull request of its own (`409 tasks.pull_request_open`): its own pull request ends the task when it merges, or `task:cancel` closes it
+    %%> - the named pull request is in the Project's repository, merged, into the Project's default branch (`409 tasks.not_merged`)
+    %%> - the newest commit the task holds a receipt for, a delivery or a review, is in the merged result: the compare answers `identical` or `behind` (`409 tasks.merge_unrelated`); a task with no receipt is refused the same way, so this cannot end a task whose work did not merge
+    %%> - GitHub refuses or is unreachable (`503 github.unavailable`): nothing changes
+    G->>D: Record the merge and the pull request<br/>merged_at · pull_request · merged by the operator
+    %%> What it does:
+    %%> - from here the task ends as a merged task below: completed subtasks stay completed, any open subtask and an accepted agent turn that never settled stop, and every receipt, agent thread and usage reading stays readable
+    %%> - `task:show` shows the named pull request with `merged_via: operator`, so its history says how its work reached the default branch
+  end
   opt waiting_for_review with no recorded merge
     G->>GH: Read the task's pull request<br/>Gateway's GitHub App
     GH-->>G: state · merged · merged_at
@@ -47,6 +64,9 @@ sequenceDiagram
       %%> Result:
       %%> - repeating `task:complete` confirms a completion and changes nothing
     else merged, cleanup unfinished
+      Note over G: Never publish<br/>the merged pull request is the result
+      %%> What it does:
+      %%> - no export, push or pull request step runs: an approval that differs from the recorded publication, a record older than the merged head, and a `publish_failed` flag are all left behind, and the flag is cleared with the end
       G->>D: Read the task's Instance<br/>reservation · recorded ID or reserved name
       %%> What it does:
       %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded

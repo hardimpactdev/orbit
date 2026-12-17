@@ -636,7 +636,7 @@ async fn select_linux_task_placement(
             nested_ready(state, &node)?;
         }
         if let Some(cap) = node.settings.task_slots {
-            let occupied = idb::awake_task_copy_count(&node.name).await?;
+            let occupied = idb::reserved_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
                 return Err(ApiError::new(
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -693,7 +693,7 @@ async fn select_linux_task_placement(
             {
                 continue;
             }
-            let occupied = idb::awake_task_copy_count(&node.name).await?;
+            let occupied = idb::reserved_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
                 continue;
             }
@@ -767,7 +767,7 @@ async fn enforce_pinned_linux_task_capacity(
         ));
     }
     if let Some(cap) = node.settings.task_slots {
-        let occupied = idb::awake_task_copy_count(&node.name).await?;
+        let occupied = idb::reserved_linux_task_slots(&node.name).await?;
         if occupied >= usize::from(cap) {
             return Err(ApiError::new(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -1582,13 +1582,28 @@ async fn record(id: &str) -> ApiResult<Value> {
     full_view(i, &p).await
 }
 
-/// [`view`] with the Instance's Conn environment and its nested-fleet standing: whether it runs a nested fleet, is the
-/// Project's staged default, or is the default the Project's last promotion replaced.
+/// [`view`] with the Instance's Conn environment, task classification (`is_task`, `purpose`), and
+/// its nested-fleet standing: whether it runs a nested fleet, is the Project's staged default, or
+/// is the default the Project's last promotion replaced.
 async fn full_view(i: Instance, p: &Project) -> ApiResult<Value> {
     let conn = cdb::get(i.id).await?;
     let nested = db::nested_fleets::instance(i.id).await?;
     let previous = db::nested_fleets::previous_default(p.id).await? == Some(i.id);
+    let restricted = idb::restricted_guest(i.id).await?;
+    let is_task =
+        !i.is_production() && !i.is_default() && nested != Some(true) && !previous && restricted;
+    let purpose = if i.is_production() {
+        "production"
+    } else if i.is_default() || nested == Some(true) || previous {
+        "default"
+    } else if is_task {
+        "task"
+    } else {
+        "feature"
+    };
     let mut out = view(i, p, conn);
+    out["is_task"] = json!(is_task);
+    out["purpose"] = json!(purpose);
     out["nested"] = json!(nested.is_some());
     out["staged_default"] = json!(nested == Some(true));
     out["previous_default"] = json!(previous);

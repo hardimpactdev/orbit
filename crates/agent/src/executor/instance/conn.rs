@@ -290,6 +290,8 @@ pub fn start(
         "/etc/systemd/system/multi-user.target.wants",
         |secs, argv| exec(project, name, secs, argv),
     )?;
+    // Only now that the server runs the new release are the older ones unused; a failed restart keeps them.
+    prune_releases(&client, project, name, pins::CONN_SERVER_VERSION);
     publish(project, name, conn)?;
     let environment = conn_guest::environment(conn.address())?.id;
     if let Some(src) = source.filter(|s| *s != id) {
@@ -431,6 +433,181 @@ fn install(ctx: &Context, client: &Local, project: &str, name: &str) -> Result<S
         )?;
     }
     Ok(binary)
+}
+
+/// Whether `name` has the shape of a release folder [`install`] makes under [`ROOT`]: a version such as `0.7.3`, three
+/// dot-separated runs of ASCII digits, optionally followed by `-` and a pre-release of dot-separated, non-empty runs of
+/// ASCII letters and digits. `current`, `.stage`, `current.new` and any other hidden or unknown entry never match.
+fn is_release_name(name: &str) -> bool {
+    let (core, pre) = match name.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (name, None),
+    };
+    let run =
+        |part: &str, byte: fn(&u8) -> bool| !part.is_empty() && part.bytes().all(|b| byte(&b));
+    let mut parts = core.split('.');
+    let three = (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|part| run(part, u8::is_ascii_digit))
+    }) && parts.next().is_none();
+    three
+        && pre.is_none_or(|pre| {
+            pre.split('.')
+                .all(|part| run(part, u8::is_ascii_alphanumeric))
+        })
+}
+
+/// The guest's `/opt/conn-server` as pruning sees it, by absolute path.
+trait Releases {
+    /// The kind of `path`, never following a link at `path` itself; `None` when it is absent.
+    fn kind(&mut self, path: &str) -> Result<Option<orbit_incus::FileKind>, String>;
+    /// The target of the `current` link.
+    fn current(&mut self) -> Result<Option<String>, String>;
+    /// The names in [`ROOT`].
+    fn list(&mut self) -> Result<Vec<String>, String>;
+    /// Removes the folder `path` and what it holds.
+    fn remove(&mut self, path: &str) -> Result<(), String>;
+}
+
+/// [`Releases`] in a container, through Incus's file API.
+struct GuestReleases<'a> {
+    client: &'a Local,
+    project: &'a str,
+    name: &'a str,
+    deadline: Instant,
+}
+
+impl GuestReleases<'_> {
+    fn path<'p>(&'p self, path: &'p str) -> Result<FilePath<'p>, String> {
+        FilePath::new(self.project, self.name, path).map_err(failure)
+    }
+}
+
+fn failure(error: orbit_incus::Failure) -> String {
+    format!("{}: {}", error.code, error.detail)
+}
+
+impl Releases for GuestReleases<'_> {
+    fn kind(&mut self, path: &str) -> Result<Option<orbit_incus::FileKind>, String> {
+        let file = self.path(path)?;
+        Ok(self
+            .client
+            .stat_file(file, self.deadline)
+            .map_err(failure)?
+            .map(|info| info.kind))
+    }
+
+    fn current(&mut self) -> Result<Option<String>, String> {
+        let file = self.path(CURRENT)?;
+        self.client
+            .read_symlink(file, self.deadline)
+            .map_err(failure)
+    }
+
+    fn list(&mut self) -> Result<Vec<String>, String> {
+        let file = self.path(ROOT)?;
+        self.client.list_files(file, self.deadline).map_err(failure)
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), String> {
+        let file = self.path(path)?;
+        self.client
+            .delete_tree(file, self.deadline)
+            .map(drop)
+            .map_err(failure)
+    }
+}
+
+const CURRENT: &str = "/opt/conn-server/current";
+
+/// What [`prune_releases_with`] did: the release folders it removed and those it could not, with why.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pruned {
+    removed: Vec<String>,
+    failed: Vec<(String, String)>,
+}
+
+/// Removes every release folder under [`ROOT`] but `active`. It first proves that `active` is what serves, and stops
+/// with the reason, removing nothing, unless all of these hold:
+///
+/// - [`ROOT`] is a folder, not a link elsewhere;
+/// - `current` names `active`, relative (`0.7.3`, as [`install`] writes it) or resolved (`/opt/conn-server/0.7.3`, as
+///   Incus reports it);
+/// - `active`'s folder is a folder, and its `conn-server` a regular file, neither a link: a seed whose
+///   `0.7.3/conn-server` links to `../0.7.2/conn-server` still runs `0.7.2`'s binary, and that folder must stay.
+///
+/// Then only an entry [`is_release_name`] accepts and that is itself a folder goes: `current`, `.stage`, hidden entries,
+/// links, regular files and unknown names stay. A failed read or removal of one entry is recorded and the rest still run.
+fn prune_releases_with(active: &str, guest: &mut impl Releases) -> Result<Pruned, String> {
+    use orbit_incus::FileKind::{Directory, File};
+
+    let mut expect = |path: &str, wanted: orbit_incus::FileKind| match guest.kind(path)? {
+        Some(kind) if kind == wanted => Ok(()),
+        held => Err(format!("{path} is {held:?}, not {wanted:?}")),
+    };
+    if !is_release_name(active) {
+        return Err(format!("{active} is not a release name"));
+    }
+    expect(ROOT, Directory)?;
+    let release = format!("{ROOT}/{active}");
+    expect(&release, Directory)?;
+    expect(&format!("{release}/conn-server"), File)?;
+    let current = guest.current()?;
+    let target = current.as_deref().map(|target| {
+        target
+            .strip_prefix(ROOT)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(target)
+    });
+    if target != Some(active) {
+        return Err(format!("{CURRENT} names {current:?}, not {active}"));
+    }
+    let mut pruned = Pruned::default();
+    for entry in guest.list()? {
+        if entry == active || !is_release_name(&entry) {
+            continue;
+        }
+        let path = format!("{ROOT}/{entry}");
+        let outcome = match guest.kind(&path) {
+            Ok(Some(Directory)) => guest.remove(&path).map(|()| true),
+            Ok(_) => Ok(false),
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(true) => pruned.removed.push(entry),
+            Ok(false) => {}
+            Err(error) => pruned.failed.push((entry, error)),
+        }
+    }
+    Ok(pruned)
+}
+
+/// Removes the release folders older than `active` from `/opt/conn-server` after the server runs `active`, so releases
+/// do not pile up ([`prune_releases_with`]). Never fails: a refusal or an error is logged as a warning, and the next start
+/// tries again.
+fn prune_releases(client: &Local, project: &str, name: &str, active: &str) {
+    let mut guest = GuestReleases {
+        client,
+        project,
+        name,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let pruned = match prune_releases_with(active, &mut guest) {
+        Ok(pruned) => pruned,
+        Err(error) => {
+            tracing::warn!(%project, container = %name, %error,
+                "skipped pruning old Conn Server releases; continuing");
+            return;
+        }
+    };
+    for release in &pruned.removed {
+        tracing::info!(%project, container = %name, %release, "pruned old Conn Server release");
+    }
+    for (release, error) in &pruned.failed {
+        tracing::warn!(%project, container = %name, %release, %error,
+            "failed to prune old Conn Server release; continuing");
+    }
 }
 
 /// Runs Conn as its service user without recording its output in Incus logs.
@@ -876,5 +1053,375 @@ mod tests {
         }
         assert!(session_id("34b47148-e42d-4eb9-ba80-136a207be51f"));
         assert!(!session_id("--all"));
+    }
+
+    #[test]
+    fn only_a_version_names_a_release_folder() {
+        for name in ["0.7.3", "10.0.12", "1.0.0-rc.1", "0.8.0-beta2"] {
+            assert!(is_release_name(name), "{name}");
+        }
+        for name in [
+            "current",
+            "current.new",
+            ".stage",
+            ".0.7.2",
+            "",
+            "0.7",
+            "0.7.3.1",
+            "v0.7.3",
+            "0.7.3-",
+            "0.7.3-...",
+            "0.7.3-rc..1",
+            "0.7.3-.rc",
+            "0.7.3-rc.",
+            "0.7.3-rc/1",
+            "0..3",
+            "0.7.x",
+            "0.7.3 ",
+            "../0.7.3",
+        ] {
+            assert!(!is_release_name(name), "{name:?}");
+        }
+    }
+
+    /// A guest's `/opt/conn-server` for [`prune_releases_with`], read as Incus reads it: a link in the middle of a path is
+    /// followed, a link at its end is reported as a link.
+    #[derive(Default)]
+    struct Tree {
+        /// Each entry by absolute path: `Ok(None)` a folder, `Ok(Some(body))` a regular file, `Err(target)` a link.
+        entries: BTreeMap<String, Result<Option<String>, String>>,
+        /// Paths whose read fails, and paths whose removal fails.
+        unreadable: Vec<String>,
+        busy: Vec<String>,
+        removed: Vec<String>,
+    }
+
+    impl Tree {
+        /// The usual tree: `/opt/conn-server` with each release in `releases` a folder with its own binary, and
+        /// `current` naming `current`.
+        fn with(releases: &[&str], current: &str) -> Self {
+            let mut tree = Tree::default();
+            tree.dir(ROOT);
+            for release in releases {
+                tree.dir(&format!("{ROOT}/{release}"));
+                tree.file(&format!("{ROOT}/{release}/conn-server"));
+            }
+            tree.link(CURRENT, current);
+            tree
+        }
+
+        fn dir(&mut self, path: &str) {
+            self.entries.insert(path.into(), Ok(None));
+        }
+
+        fn file(&mut self, path: &str) {
+            self.entries.insert(path.into(), Ok(Some("binary".into())));
+        }
+
+        fn link(&mut self, path: &str, target: &str) {
+            self.entries.insert(path.into(), Err(target.into()));
+        }
+
+        /// `path` with every link but a final one followed.
+        fn resolve(&self, path: &str) -> String {
+            let mut resolved = String::new();
+            let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+            for (index, part) in parts.iter().enumerate() {
+                resolved = format!("{resolved}/{part}");
+                if index + 1 < parts.len()
+                    && let Some(Err(target)) = self.entries.get(&resolved)
+                {
+                    let parent = resolved.rsplit_once('/').map_or("", |(parent, _)| parent);
+                    resolved = normalize(&format!("{parent}/{target}"));
+                }
+            }
+            resolved
+        }
+    }
+
+    fn normalize(path: &str) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => drop(parts.pop()),
+                part => parts.push(part),
+            }
+        }
+        format!("/{}", parts.join("/"))
+    }
+
+    impl Releases for Tree {
+        fn kind(&mut self, path: &str) -> Result<Option<orbit_incus::FileKind>, String> {
+            if self.unreadable.iter().any(|p| p == path) {
+                return Err(format!("incus.api_failed: stat {path}"));
+            }
+            Ok(self
+                .entries
+                .get(&self.resolve(path))
+                .map(|entry| match entry {
+                    Ok(None) => orbit_incus::FileKind::Directory,
+                    Ok(Some(_)) => orbit_incus::FileKind::File,
+                    Err(_) => orbit_incus::FileKind::Symlink,
+                }))
+        }
+
+        fn current(&mut self) -> Result<Option<String>, String> {
+            match self.entries.get(CURRENT) {
+                Some(Err(target)) => Ok(Some(target.clone())),
+                Some(_) => Err("expected an instance symlink".into()),
+                None => Ok(None),
+            }
+        }
+
+        fn list(&mut self) -> Result<Vec<String>, String> {
+            let prefix = format!("{ROOT}/");
+            Ok(self
+                .entries
+                .keys()
+                .filter_map(|key| key.strip_prefix(&prefix))
+                .filter(|rest| !rest.contains('/'))
+                .map(str::to_owned)
+                .collect())
+        }
+
+        fn remove(&mut self, path: &str) -> Result<(), String> {
+            if self.busy.iter().any(|p| p == path) {
+                return Err(format!("incus.api_failed: busy {path}"));
+            }
+            self.removed.push(path.to_owned());
+            let inside = format!("{path}/");
+            self.entries
+                .retain(|key, _| key != path && !key.starts_with(&inside));
+            Ok(())
+        }
+    }
+
+    fn release(name: &str) -> String {
+        format!("{ROOT}/{name}")
+    }
+
+    #[test]
+    fn pruning_removes_only_older_release_folders_and_survives_a_failed_removal() {
+        // Incus reports the link's target resolved against its folder; `install` writes it relative. Both name 0.7.3.
+        for current in ["0.7.3", "/opt/conn-server/0.7.3"] {
+            let mut tree = Tree::with(&["0.7.2", "0.7.3"], current);
+            let pruned = prune_releases_with("0.7.3", &mut tree).unwrap();
+            assert_eq!(pruned.removed, ["0.7.2"], "{current}");
+            assert!(tree.entries.contains_key(&release("0.7.3/conn-server")));
+        }
+
+        let mut tree = Tree::with(
+            &["0.4.0", "0.5.0", "0.7.0", "0.7.1", "0.7.3", "1.0.0-rc.1"],
+            "0.7.3",
+        );
+        tree.dir(&release(".stage"));
+        tree.dir(&release(".0.6.0"));
+        tree.dir(&release("notes"));
+        tree.link(&release("current.new"), "0.7.1");
+        tree.link(&release("0.6.9"), "0.7.1");
+        tree.file(&release("0.6.8"));
+        tree.unreadable.push(release("0.5.0"));
+        tree.busy.push(release("0.7.0"));
+        let pruned = prune_releases_with("0.7.3", &mut tree).unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                removed: vec!["0.4.0".into(), "0.7.1".into(), "1.0.0-rc.1".into()],
+                failed: vec![
+                    (
+                        "0.5.0".into(),
+                        format!("incus.api_failed: stat {}", release("0.5.0"))
+                    ),
+                    (
+                        "0.7.0".into(),
+                        format!("incus.api_failed: busy {}", release("0.7.0"))
+                    ),
+                ],
+            }
+        );
+        // The active release, `current`, `.stage`, hidden entries, unknown names, links and files stay.
+        for kept in [
+            "0.7.3/conn-server",
+            "current",
+            "current.new",
+            ".stage",
+            ".0.6.0",
+            "notes",
+            "0.6.9",
+            "0.6.8",
+            "0.5.0",
+            "0.7.0",
+        ] {
+            assert!(tree.entries.contains_key(&release(kept)), "{kept}");
+        }
+    }
+
+    #[test]
+    fn pruning_keeps_every_release_until_current_names_the_new_one() {
+        for current in [
+            "0.7.2",
+            "/opt/conn-server/0.7.2",
+            "/opt/other/0.7.3",
+            "/opt/conn-server/0.7.3/",
+        ] {
+            let mut tree = Tree::with(&["0.7.2", "0.7.3"], current);
+            assert!(
+                prune_releases_with("0.7.3", &mut tree).is_err(),
+                "{current}"
+            );
+            assert!(tree.removed.is_empty(), "{current}");
+        }
+        let mut tree = Tree::with(&["0.7.2", "0.7.3"], "0.7.3");
+        tree.entries.remove(CURRENT);
+        assert!(prune_releases_with("0.7.3", &mut tree).is_err());
+        assert!(tree.removed.is_empty());
+    }
+
+    #[test]
+    fn pruning_keeps_the_release_a_linked_binary_or_folder_still_runs() {
+        // An imported seed's `0.7.3/conn-server` links to `0.7.2`'s binary: Incus reads the path as a link and
+        // `install` accepts it, but `0.7.2` still backs the running server.
+        let mut linked_binary = Tree::with(&["0.7.2"], "0.7.3");
+        linked_binary.dir(&release("0.7.3"));
+        linked_binary.link(&release("0.7.3/conn-server"), "../0.7.2/conn-server");
+        // `0.7.3` itself links to `0.7.2`: through it, `0.7.3/conn-server` reads as a regular file.
+        let mut linked_folder = Tree::with(&["0.7.2"], "0.7.3");
+        linked_folder.link(&release("0.7.3"), "0.7.2");
+        assert_eq!(
+            linked_folder.kind(&release("0.7.3/conn-server")),
+            Ok(Some(orbit_incus::FileKind::File))
+        );
+        // `0.7.3` holds a folder named `conn-server`, or nothing.
+        let mut binary_folder = Tree::with(&["0.7.2"], "0.7.3");
+        binary_folder.dir(&release("0.7.3"));
+        binary_folder.dir(&release("0.7.3/conn-server"));
+        let mut empty = Tree::with(&["0.7.2"], "0.7.3");
+        empty.dir(&release("0.7.3"));
+        // An unreadable binary, or `/opt/conn-server` a link elsewhere.
+        let mut unreadable = Tree::with(&["0.7.2", "0.7.3"], "0.7.3");
+        unreadable.unreadable.push(release("0.7.3/conn-server"));
+        let mut linked_root = Tree::with(&[], "0.7.3");
+        linked_root.link(ROOT, "/srv/elsewhere");
+        for (case, mut tree) in [
+            ("linked binary", linked_binary),
+            ("linked folder", linked_folder),
+            ("binary folder", binary_folder),
+            ("empty", empty),
+            ("unreadable", unreadable),
+            ("linked root", linked_root),
+        ] {
+            assert!(prune_releases_with("0.7.3", &mut tree).is_err(), "{case}");
+            assert!(tree.removed.is_empty(), "{case}");
+            if case != "linked root" {
+                assert!(
+                    tree.entries.contains_key(&release("0.7.2/conn-server")),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    fn file_reply(method: &str, path: &str, reply: &str, fake: &orbit_incus::fake::Fake) {
+        let headers: &[&str] = if method == "DELETE" {
+            &["X-Incus-force: true"]
+        } else {
+            &[]
+        };
+        fake.file_exchange(
+            &format!(
+                "{method} /1.0/instances/instance-12/files?project=orbit-instances&path={} HTTP/1.0",
+                path.replace('/', "%2F")
+            ),
+            headers,
+            b"",
+            reply.as_bytes(),
+        );
+    }
+
+    fn kind_reply(kind: &str) -> String {
+        format!(
+            "HTTP/1.0 200 OK\r\nX-Incus-type: {kind}\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: 0\r\n\r\n"
+        )
+    }
+
+    /// The exchanges that prove 0.7.3 serves: the folders, the binary and `current`.
+    fn expect_active(fake: &orbit_incus::fake::Fake) {
+        file_reply("HEAD", ROOT, &kind_reply("directory"), fake);
+        file_reply("HEAD", &release("0.7.3"), &kind_reply("directory"), fake);
+        file_reply(
+            "HEAD",
+            &release("0.7.3/conn-server"),
+            &kind_reply("file"),
+            fake,
+        );
+        let target = "/opt/conn-server/0.7.3";
+        file_reply(
+            "GET",
+            CURRENT,
+            &format!(
+                "HTTP/1.0 200 OK\r\nX-Incus-type: symlink\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0777\r\nContent-Length: {}\r\n\r\n{target}",
+                target.len()
+            ),
+            fake,
+        );
+    }
+
+    #[test]
+    fn a_guest_prunes_through_incus_and_a_failure_never_fails_the_caller() {
+        let fake = orbit_incus::fake::Fake::new();
+        let client = Local::at(&fake.socket());
+        expect_active(&fake);
+        let listing = r#"{"type":"sync","metadata":["0.7.2","0.7.3","current",".stage"]}"#;
+        file_reply(
+            "GET",
+            ROOT,
+            &format!(
+                "HTTP/1.0 200 OK\r\nX-Incus-type: directory\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: {}\r\n\r\n{listing}",
+                listing.len()
+            ),
+            &fake,
+        );
+        file_reply("HEAD", &release("0.7.2"), &kind_reply("directory"), &fake);
+        file_reply(
+            "DELETE",
+            &release("0.7.2"),
+            "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+            &fake,
+        );
+        prune_releases(&client, "orbit-instances", "instance-12", "0.7.3");
+        fake.assert_file_exchanges_finished();
+
+        // Incus fails the listing with a server error (a 404 would read as an empty folder): pruning only warns.
+        let fake = orbit_incus::fake::Fake::new();
+        let client = Local::at(&fake.socket());
+        expect_active(&fake);
+        file_reply(
+            "GET",
+            ROOT,
+            "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+            &fake,
+        );
+        let mut guest = GuestReleases {
+            client: &client,
+            project: "orbit-instances",
+            name: "instance-12",
+            deadline: Instant::now() + Duration::from_secs(30),
+        };
+        assert!(prune_releases_with("0.7.3", &mut guest).is_err());
+        fake.assert_file_exchanges_finished();
+
+        // The same failure through the caller: it returns, and nothing is removed.
+        let fake = orbit_incus::fake::Fake::new();
+        let client = Local::at(&fake.socket());
+        expect_active(&fake);
+        file_reply(
+            "GET",
+            ROOT,
+            "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+            &fake,
+        );
+        prune_releases(&client, "orbit-instances", "instance-12", "0.7.3");
+        fake.assert_file_exchanges_finished();
     }
 }
