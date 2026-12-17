@@ -86,6 +86,9 @@ impl Workload {
                 None,
                 grafana_files(),
                 BTreeMap::from([
+                    // Read-only access for peers admitted by `metrics:grafana:authorize`.
+                    ("GF_AUTH_ANONYMOUS_ENABLED".into(), Secret::new("true")),
+                    ("GF_AUTH_ANONYMOUS_ORG_ROLE".into(), Secret::new("Viewer")),
                     ("GF_SERVER_HTTP_ADDR".into(), Secret::new("127.0.0.1")),
                     (
                         "GF_SERVER_HTTP_PORT".into(),
@@ -208,6 +211,20 @@ mod tests {
         assert_eq!(
             grafana.environment["GF_SERVER_ROOT_URL"].expose(),
             "https://metrics.orbit"
+        );
+        assert_eq!(
+            grafana.environment["GF_AUTH_ANONYMOUS_ENABLED"].expose(),
+            "true"
+        );
+        assert_eq!(
+            grafana.environment["GF_AUTH_ANONYMOUS_ORG_ROLE"].expose(),
+            "Viewer"
+        );
+        assert!(
+            prometheus
+                .environment
+                .keys()
+                .all(|key| !key.starts_with("GF_AUTH_ANONYMOUS_"))
         );
         let files = grafana.startup.expect("Grafana files").files;
         for name in [

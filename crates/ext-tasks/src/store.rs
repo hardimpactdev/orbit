@@ -78,6 +78,8 @@ pub(crate) struct Row {
     pub ended_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// When the task's pull request merged, as the webhook recorded it.
+    pub merged_at: Option<DateTime<Utc>>,
 }
 
 fn row(r: &SqlRow) -> Result<Row> {
@@ -119,6 +121,7 @@ fn row(r: &SqlRow) -> Result<Row> {
         ended_at: opt_time(r, 14)?,
         created_at: parse_time(&r.try_get::<String>(15)?)?,
         updated_at: parse_time(&r.try_get::<String>(16)?)?,
+        merged_at: opt_time(r, 21)?,
     })
 }
 
@@ -127,7 +130,7 @@ macro_rules! select {
     ($tail:literal) => {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, brief, status, deliverables, issue, \
-             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template, mode \
+             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template, mode, merged_at \
              FROM tasks ",
             $tail
         ))
@@ -414,14 +417,22 @@ pub(crate) async fn flag(
         > 0)
 }
 
-/// Clears a task's attention. Returns whether it needed attention.
+/// Clears a task's attention. Returns whether it changed. A merge's own flags stay until the task ends
+/// (`crate::merged`): `pull_request_merged` and `cleanup_failed` are never cleared here, and clearing another reason on
+/// a task whose merge is held shows `pull_request_merged` again, so an agent's finished turn cannot hide the hold.
 pub(crate) async fn clear(task: i64, now: DateTime<Utc>) -> Result<bool> {
     Ok(sql(
-        "UPDATE tasks SET attention_reason = NULL, attention_message = NULL, attention_since = NULL, updated_at = ?2
-         WHERE id = ?1 AND attention_reason IS NOT NULL",
+        "UPDATE tasks SET
+             attention_reason = CASE WHEN merge_held_at IS NULL THEN NULL ELSE 'pull_request_merged' END,
+             attention_message = CASE WHEN merge_held_at IS NULL THEN NULL ELSE ?3 END,
+             attention_since = merge_held_at,
+             updated_at = ?2
+         WHERE id = ?1 AND attention_reason IS NOT NULL
+           AND attention_reason NOT IN ('pull_request_merged', 'cleanup_failed')",
     )?
     .bind(task)
     .bind(ts(now))
+    .bind(crate::merged::HELD)
     .update()
     .await?
         > 0)

@@ -29,11 +29,12 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `missing_receipt`, `turn_failed` | An agent turn failed, its work settled twice (once after a nudge) without a valid receipt, or the Conn Server refused to report when the work settles (the message has Conn's text). Retry with `task:start`. |
 | `check_failed` | The Project check failed after three repairs in a row. A delivery that names the commit the reviewer last rejected counts as a failed check; after such a failure, `task:start` gives the implementer one new turn with the refusal and the reviewer's last findings instead of checking the same commit again. |
 | `start_failed` | An automatic resume of a waiting start failed. Start the task again with `task:start`. |
-| `publish_failed` | The approved commit could not be published. Retry with `task:start`. |
+| `publish_failed` | The approved commit could not be published. Retrying it with `task:start` is being built; until then `task:complete` publishes it and ends the task. A merge of the pull request ends the task and clears the flag. |
 | `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
 | `review_limit` | The reviewer requested changes three times on the same piece of work. The implementer's next turn is held with the reviewer's last findings, shown in the message. `task:start` sends it for one more round. |
 | `ci_failed` | CI stayed red after three fixup rounds in a row on the open pull request. |
-| `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`. |
+| `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`; the Gateway also retries at its next start. |
+| `pull_request_merged` | The pull request merged while the task was still `running` or `reviewing`. Its agents keep working and nothing more is published; the task ends by itself once their round is approved. End it sooner with `task:complete`, or `task:cancel`. |
 
 ### Review rounds have a limit
 
@@ -51,11 +52,11 @@ The count and the rejected commit are saved with the task's workflow, so a nudge
 
 Opening a pull request never completes a task or destroys its task instance. CI can still fail, a reviewer can still request changes, and the default branch can move under the pull request, and each of these needs the same task instance, branch and agents to fix. The task stays `waiting_for_review` with its task instance until one of these ends it:
 
-- **The pull request merges.** The Gateway records `merged_at`, destroys the task Instance and its model guard, releases its macOS VM slot, and marks the task `completed`. A teardown that fails keeps the task `waiting_for_review` and flags it `needs_attention` with reason `cleanup_failed`.
+- **The pull request merges.** Whoever merged it (Orbit's merge step, GitHub's merge queue or a person), and whatever head it merged at, the Gateway records `merged_at`, destroys the task Instance and its model guard without waking a parked one, releases its macOS VM slot, and marks the task `completed`. Nothing is published, and a `publish_failed` flag does not stop it. A teardown that fails keeps the task `waiting_for_review` and flags it `needs_attention` with reason `cleanup_failed`. A merge recorded while the Gateway was stopping ends the task at the next Gateway start. A task still `running` or `reviewing` when its pull request merges is not stopped: it is flagged `pull_request_merged`, and it ends once its agents' round is approved, or sooner with `task:complete` or `task:cancel`. A pull request merged into another branch than the Project's default branch, for example after its base was retargeted, changes nothing.
 - **The pull request closes without merging.** The Gateway tears the task down the same way and marks it `cancelled`.
 - **[`task:cancel`](/api/task/cancel)** ends the task from any status before `completed`. It closes an open pull request on GitHub, and withdraws it from the merge queue, before it destroys the Instance.
 
-[`task:complete`](/api/task/complete) retries a cleanup that did not finish after a merge. When the merge is not recorded yet, because the merged webhook never arrived, it reads the pull request from GitHub: a merged pull request is recorded and the task completes, and an unmerged one is refused with `409 tasks.not_merged`.
+[`task:complete`](/api/task/complete) retries a cleanup that did not finish after a merge. Reading the pull request from GitHub when the merge is not recorded yet, because the merged webhook never arrived, is being built: then a merged pull request is recorded and the task completes, and an unmerged one is refused with `409 tasks.not_merged`.
 
 ### Request changes before publication
 
@@ -69,7 +70,7 @@ Feedback on a pull request that is already published goes through GitHub instead
 
 ### While the pull request is open
 
-After the final approval, the Gateway publishes the approved commit through its GitHub App and marks the pull request ready for review. A publication that fails flags the task `needs_attention` with reason `publish_failed`; [`task:start`](/api/task/start) on the `waiting_for_review` task retries it.
+After the final approval, the Gateway publishes the approved commit through its GitHub App and marks the pull request ready for review. A publication that fails flags the task `needs_attention` with reason `publish_failed`. Retrying it with [`task:start`](/api/task/start) is being built; until then [`task:complete`](/api/task/complete) publishes it and ends the task, and a merge of the pull request ends the task whatever the flag.
 
 The tasks extension reacts to every GitHub event on its own open pull requests, driven by webhooks with no polling. Three things wake the task's Instance for a fixup round:
 
@@ -104,7 +105,7 @@ Parking only freezes the task instance, so its agents' Conn threads survive for 
 <div className="flow-at" data-chart="task/park-and-wake"></div>
 
 <Note>
-Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, completing the task when its pull request merges, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds and conflict rounds also need the Factory extension on; conflict rounds do not need its `auto_merge` setting.
+Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds and conflict rounds also need the Factory extension on; conflict rounds do not need its `auto_merge` setting.
 </Note>
 
 ## Trust boundary and zero-credential containers

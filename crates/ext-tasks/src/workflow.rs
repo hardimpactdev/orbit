@@ -1784,6 +1784,10 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             (AgentState::Failed, "The task instance could not be woken.")
         }
         AttentionReason::ReviewLimit => (AgentState::Idle, REVIEW_LIMIT_MESSAGE),
+        // Flagged by the pull request's merge, never by an agent's event.
+        AttentionReason::CleanupFailed | AttentionReason::PullRequestMerged => {
+            (AgentState::Idle, "The task's pull request merged.")
+        }
     };
     store::state(agent, state).await?;
     tasks_store::flag(task, reason, Some(message), Utc::now()).await?;
@@ -1898,6 +1902,10 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 }
                 workflow.review_approval_id = Some(approval);
                 workflow.step = Step::Approved(receipt.commit);
+                // A merge held while this round ran ends the task now that it only waits (`crate::merged`).
+                if group.merged_at.is_some() {
+                    crate::merged::schedule(task);
+                }
             }
         }
     }
@@ -2161,12 +2169,13 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
             "The Project check did not finish. Use task:start to retry it.",
         ),
         Step::Approved(commit)
-            if (workflow.publish_operation.is_some()
-                || (workflow.correction.is_none()
-                    && (workflow.merge_round.is_some()
-                        || workflow.feedback_base.is_some()
-                        || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
-                            && publish::mode(group).await? == publish::Mode::PrWhenDone))))
+            if group.merged_at.is_none()
+                && (workflow.publish_operation.is_some()
+                    || (workflow.correction.is_none()
+                        && (workflow.merge_round.is_some()
+                            || workflow.feedback_base.is_some()
+                            || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
+                                && publish::mode(group).await? == publish::Mode::PrWhenDone))))
                 && !publish::already_published(task, commit).await? =>
         {
             (

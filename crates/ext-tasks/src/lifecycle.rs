@@ -1035,8 +1035,10 @@ impl End {
                 "tasks.not_cancellable",
                 "A completed task cannot be cancelled.",
             )),
+            // A task whose pull request merged while it was still at work ends with `task:complete` too.
             (Self::Complete, status)
-                if !matches!(status, TaskStatus::WaitingForReview | TaskStatus::Completed) =>
+                if !matches!(status, TaskStatus::WaitingForReview | TaskStatus::Completed)
+                    && (task.merged_at.is_none() || !status.active()) =>
             {
                 Err(Refusal::conflict(
                     "tasks.not_completable",
@@ -1059,68 +1061,114 @@ pub(crate) async fn end(
     host.start_operation(
         "tasks.cancel",
         lock,
-        Box::pin(async move {
-            let task = group(id).await?;
-            end.check(&task)?;
-            match end {
-                End::Cancel => check::cancel(&*worker, id).await?,
-                End::Complete => publish::release(&worker, id).await?,
-            }
-            let binding = store::task_instance(id).await?;
-            // A task ending while it holds a slot frees it once its VM is gone; one that only queued holds none.
-            let slot_host = binding
-                .as_ref()
-                .filter(|binding| binding.slot_held)
-                .and_then(|binding| binding.host.clone());
-            if let Some(binding) = binding {
-                // Recover a clone created just before a Gateway restart, even if its ID was never recorded here.
-                let instance = match binding.instance_id {
-                    Some(instance) => Some(instance),
-                    None => {
-                        worker
-                            .restricted_instance(task.project_id, &binding.name)
-                            .await?
-                    }
-                };
-                if let Some(instance) = instance {
-                    if matches!(end, End::Complete)
-                        && tasks::status_of(&task)? != TaskStatus::Completed
-                        && let Ok(id) = u64::try_from(instance)
-                    {
-                        workflow::complete(&*worker, task.id, id).await?;
-                    }
-                    if let Some(operation) = worker.instance_destroy(instance).await? {
-                        // Core destroy runs extension teardown (including the AI Router key) before deleting the Instance row.
-                        wait(&*worker, operation).await?;
-                    }
-                }
-            }
-            tasks::transaction(async {
-                store::end(id, end.status(), Utc::now()).await?;
-                workflow::stop(id).await?;
-                workflow::changed(id).await
-            })
-            .await?;
-            if let Some(node) = slot_host {
-                // The release committed with the end of the task; now the host's queue may start the next start.
-                queue::wake(&worker, &node).await;
-            }
-            crate::relay::changed(&*worker).await;
-            if let Ok(listener) =
-                laravel::resolve::<dyn orbit_extension::task_groups::TaskGroupFinished>().await
-                && let Err(error) = listener
-                    .task_group_finished(&*worker, task.project_id)
-                    .await
-            {
-                tracing::warn!(
-                    project = task.project_id,
-                    code = error.code,
-                    "Task group end notification failed"
-                );
-            }
-            Ok(())
-        }),
+        Box::pin(async move { close(&worker, id, end).await }),
     )
+    .await
+}
+
+/// Ends task `id` while the caller's Operation holds the task lock: `task:cancel`, `task:complete` and the end of a
+/// merged pull request (`crate::merged`) share it.
+pub(crate) async fn close(worker: &Arc<dyn Host>, id: i64, end: End) -> HostResult<()> {
+    let task = group(id).await?;
+    end.check(&task)?;
+    let merged = task.merged_at.is_some();
+    match end {
+        End::Cancel => check::cancel(&**worker, id).await?,
+        // A merged pull request is the task's result: nothing is published, whatever the approval or the record.
+        // Cancel any in-flight Project check before destroying the Instance (for example when `task:complete` runs on a
+        // held-merge task in `Step::Checking`).
+        End::Complete if merged => check::cancel(&**worker, id).await?,
+        End::Complete => publish::release(worker, id).await?,
+    }
+    let binding = store::task_instance(id).await?;
+    // A task ending while it holds a slot frees it once its VM is gone; one that only queued holds none.
+    let slot_host = binding
+        .as_ref()
+        .filter(|binding| binding.slot_held)
+        .and_then(|binding| binding.host.clone());
+    if let Some(binding) = binding {
+        // Recover a clone created just before a Gateway restart, even if its ID was never recorded here.
+        let instance = match binding.instance_id {
+            Some(instance) => Some(instance),
+            None => {
+                worker
+                    .restricted_instance(task.project_id, &binding.name)
+                    .await?
+            }
+        };
+        if let Some(instance) = instance {
+            let removed = remove(&**worker, &task, instance, end).await;
+            if let Err(error) = removed {
+                if matches!(end, End::Complete) && merged {
+                    cleanup_failed(id, &error).await?;
+                }
+                return Err(error);
+            }
+        }
+    }
+    tasks::transaction(async {
+        store::end(id, end.status(), Utc::now()).await?;
+        workflow::stop(id).await?;
+        workflow::changed(id).await
+    })
+    .await?;
+    if let Some(node) = slot_host {
+        // The release committed with the end of the task; now the host's queue may start the next start.
+        queue::wake(worker, &node).await;
+    }
+    crate::relay::changed(&**worker).await;
+    if let Ok(listener) =
+        laravel::resolve::<dyn orbit_extension::task_groups::TaskGroupFinished>().await
+        && let Err(error) = listener
+            .task_group_finished(&**worker, task.project_id)
+            .await
+    {
+        tracing::warn!(
+            project = task.project_id,
+            code = error.code,
+            "Task group end notification failed"
+        );
+    }
+    Ok(())
+}
+
+/// Takes the last usage reading and destroys the task's Instance. A sleeping task instance is not woken for the
+/// reading: its reading was taken when it parked, and no agent ran since.
+async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostResult<()> {
+    if matches!(end, End::Complete)
+        && tasks::status_of(task)? != TaskStatus::Completed
+        && let Ok(id) = u64::try_from(instance)
+        && host
+            .instance(instance)
+            .await?
+            .is_some_and(|facts| facts.power == "awake")
+    {
+        workflow::complete(host, task.id, id).await?;
+    }
+    if let Some(operation) = host.instance_destroy(instance).await? {
+        // Core destroy runs extension teardown (including the AI Router key) before deleting the Instance row.
+        wait(host, operation).await?;
+    }
+    Ok(())
+}
+
+/// Flags a merged task whose Instance could not be removed; `task:complete`, the next Gateway start, and the end of a
+/// park or wake that held the Instance retry it.
+async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
+    let message = format!(
+        "The pull request merged, but the task Instance could not be removed: {} Use task:complete to retry.",
+        error.message.trim_end()
+    );
+    tasks::transaction(async {
+        store::flag(
+            id,
+            AttentionReason::CleanupFailed,
+            Some(&message),
+            Utc::now(),
+        )
+        .await?;
+        workflow::changed(id).await
+    })
     .await
 }
 
