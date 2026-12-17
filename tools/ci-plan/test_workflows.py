@@ -111,9 +111,7 @@ ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-ni
 ORBIT_LINUX_RUNS_ON = _self_hosted_linux_runs_on("ORBIT_LINUX_CI_ENABLED", "orbit-linux")
 ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
-    ("ci.yml", "macos-agent"): ORBIT_NICK_RUNS_ON,
     ("ci.yml", "release-agent-darwin"): ORBIT_NICK_RUNS_ON,
-    ("macos-ipc.yml", "swift"): ORBIT_NICK_RUNS_ON,
     ("conn-gpui-checks.yml", "macos"): ORBIT_NICK_RUNS_ON,
     ("conn-ios-checks.yml", "apple"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
@@ -481,12 +479,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(
             set(REVIEWED_SELF_HOSTED_RUNS_ON),
             {
-                ("ci.yml", "macos-agent"),
                 ("ci.yml", "release-agent-darwin"),
                 ("ci.yml", "rust"),
                 ("ci.yml", "rust-clippy"),
                 ("ci.yml", "nats"),
-                ("macos-ipc.yml", "swift"),
                 ("conn-gpui-checks.yml", "core"),
                 ("conn-gpui-checks.yml", "macos"),
                 ("conn-ios-checks.yml", "bindings"),
@@ -704,9 +700,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(js_reviewed, REVIEWED_SELF_HOSTED_RUNS_ON)
 
         job_specs = (
-            ("ci.yml", "macos-agent", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True),
             ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False),
-            ("macos-ipc.yml", "swift", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False),
             ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True),
             ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True),
             ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False),
@@ -1324,30 +1318,9 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", env_step["run"]], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, expect_rc, (label, proc.stdout, proc.stderr))
 
-        # Self-hosted isolation isolates target/tmp under /tmp without capping Cargo parallelism, and cleans up.
-        iso = by_name["Isolate self-hosted work and temp directories"]
-        self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
-        self.assertNotIn("CARGO_BUILD_JOBS", iso["run"])
-        self.assertNotIn("ORBIT_CI_BUILD_JOBS", iso["run"])
-        self.assertIn("CARGO_TARGET_DIR=", iso["run"])
-        self.assertIn("TMPDIR=", iso["run"])
-        self.assertIn("ORBIT_RUNNER_WORK_DIR=", iso["run"])
-        cleanup = by_name["Clean up self-hosted work and temp directories"]
-        self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''")
-        self.assertIn('rm -rf -- "$work_root"', cleanup["run"])
-        for runner_env, expect_iso in (("self-hosted", True), ("github-hosted", False), ("", True)):
-            self.assertEqual(bool(eval_github_expression(iso["if"], {"runner.environment": runner_env})), expect_iso)
-            self.assertEqual(
-                bool(eval_github_expression(cleanup["if"], {
-                    "runner.environment": runner_env,
-                    "env.ORBIT_RUNNER_WORK_DIR": "/tmp/on.12345678",
-                })),
-                expect_iso,
-            )
-            self.assertFalse(bool(eval_github_expression(cleanup["if"], {
-                "runner.environment": runner_env,
-                "env.ORBIT_RUNNER_WORK_DIR": "",
-            })))
+        # Short macOS check stays on GitHub-hosted xcode-27 to keep orbit-nick slots free for heavy Apple builds.
+        self.assertEqual(job["runs-on"], "xcode-27")
+        self.assertEqual(load("macos-ipc.yml")["jobs"]["swift"]["runs-on"], "xcode-27")
 
         # Repo-pinned Rust 1.100.1 verified against rust-toolchain.toml.
         pin = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
@@ -1381,7 +1354,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(proc.stdout.strip(), expected_count)
 
     def test_macos_agent_self_hosted_short_private_work_root(self):
-        steps = {s.get("name"): s for s in self.jobs["macos-agent"]["steps"] if s.get("name")}
+        steps = {s.get("name"): s for s in self.jobs["release-agent-darwin"]["steps"] if s.get("name")}
         iso, cleanup = steps["Isolate self-hosted work and temp directories"], steps["Clean up self-hosted work and temp directories"]
         self.assertTrue(cleanup["if"].startswith("always() && "))
         fixtures = []
@@ -1951,7 +1924,6 @@ class WorkflowTests(unittest.TestCase):
         """Self-hosted macOS jobs impose no Cargo or Swift build-parallelism cap (using all cores)
         and use a per-$HOME rustup lock with stale-lock recovery."""
         cargo_jobs = (
-            ("ci.yml", "macos-agent"),
             ("ci.yml", "release-agent-darwin"),
             ("conn-gpui-checks.yml", "macos"),
             ("conn-ios-checks.yml", "apple"),
@@ -1980,8 +1952,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("--jobs", test_ipc)
         self.assertIn('swift test --package-path "$package"', test_ipc)
 
-        # Stale-lock recovery for per-$HOME rustup lock in ci.yml macos-agent.
-        rust_step = {s.get("name"): s for s in load("ci.yml")["jobs"]["macos-agent"]["steps"] if s.get("name")}[
+        # Stale-lock recovery for per-$HOME rustup lock in ci.yml release-agent-darwin.
+        rust_step = {s.get("name"): s for s in load("ci.yml")["jobs"]["release-agent-darwin"]["steps"] if s.get("name")}[
             "Verify pinned Rust toolchain"
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -2288,12 +2260,12 @@ class WorkflowTests(unittest.TestCase):
             for step in job.get("steps", []):
                 if step.get("name") == "Reuse warm self-hosted check target":
                     with self.subTest(job=job_name, warm_target=True):
-                        self.assertIn(job_name, {"macos-agent", "rust", "rust-clippy", "nats"})
+                        self.assertIn(job_name, {"rust", "rust-clippy", "nats"})
                         self.assertIn("needs.plan.outputs.clean != 'true'", step["if"])
                         self.assertIn("runner.environment == 'self-hosted'", step["if"])
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
                     with self.subTest(job=job_name):
-                        if job_name in {"macos-agent", "release-agent-darwin", "rust", "rust-clippy", "nats"}:
+                        if job_name in {"release-agent-darwin", "rust", "rust-clippy", "nats"}:
                             self.assertEqual(
                                 step.get("if"),
                                 "needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'",

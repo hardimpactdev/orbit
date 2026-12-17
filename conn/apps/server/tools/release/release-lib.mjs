@@ -1238,20 +1238,8 @@ function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
 export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
   Object.freeze({
     workflow: ".github/workflows/ci.yml",
-    job: "macos-agent",
-    allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
-  }),
-  Object.freeze({
-    workflow: ".github/workflows/ci.yml",
     job: "release-agent-darwin",
     allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
-  }),
-  Object.freeze({
-    workflow: ".github/workflows/macos-ipc.yml",
-    job: "swift",
-    allowWorkflowCall: true,
     runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
   }),
   Object.freeze({
