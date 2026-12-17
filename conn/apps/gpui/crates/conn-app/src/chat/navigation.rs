@@ -126,21 +126,6 @@ impl ChatView {
             .position(|item| item.rows().is_some_and(|range| range.contains(&row)))
     }
 
-    fn older_evict_item_ix(&self) -> Option<usize> {
-        let id = self.older_evict_entry_id.as_deref()?;
-        let row = self
-            .cache
-            .rows()
-            .iter()
-            .position(|row| row.entry.id() == id)?;
-        // Only treat an item as the eviction boundary if it starts at `id`; a WorkGroup that
-        // merged earlier rows from the previous page must not block prefetching.
-        self.cache
-            .items()
-            .iter()
-            .position(|item| item.rows().is_some_and(|range| range.start == row))
-    }
-
     /// The top row may be a control, or contain several consecutive work items.
     ///
     /// When the top visible list item is a synthetic row (such as `LoadEarlier`), `offset` is
@@ -193,15 +178,9 @@ impl ChatView {
         let Some(item_ix) = self.item_index_for_entry(&position.item) else {
             return false;
         };
-        // Keep `FollowMode::Normal` while reading away from the live tail or loading earlier
-        // history so `gpui-pre` cannot auto-re-engage tail-follow on layout passes or short tails.
-        self.list_state.set_follow_mode(
-            if self.has_newer_history || self.scroll_pinned_away || self.loading_earlier {
-                FollowMode::Normal
-            } else {
-                FollowMode::Tail
-            },
-        );
+        // Restoring a non-bottom reading position always keeps `FollowMode::Normal` so `gpui-pre`
+        // cannot auto-re-engage tail-follow during layout passes or unmeasured-height transitions.
+        self.list_state.set_follow_mode(FollowMode::Normal);
         if position.offset < px(0.) && item_ix > 0 {
             *self.pending_anchor.borrow_mut() = Some(position.clone());
             // Stop tail-following immediately and provide a valid fallback before layout.
@@ -393,14 +372,6 @@ impl ChatView {
         if top.item_ix == 0 {
             return true;
         }
-        if let Some(evict_ix) = self.older_evict_item_ix() {
-            if top.item_ix >= evict_ix {
-                return false;
-            }
-            if top.item_ix > 1 && self.list_state.item_is_below_viewport(evict_ix) == Some(false) {
-                return false;
-            }
-        }
         // Includes 0 (oversized partial turn whose prompt has not loaded yet).
         if self.cache.turns_above(top.item_ix) <= PREFETCH_TURNS {
             return true;
@@ -413,25 +384,41 @@ impl ChatView {
         height_above <= runway_px
     }
 
+    /// True when the last item of the loaded timeline is fully at or above the viewport bottom.
+    ///
+    /// `ListState::is_scrolled_to_end` returns `None` whenever *any* off-screen item above has an
+    /// unknown height (common on long threads or after prepending older pages) or when the list
+    /// fits inside the viewport, so checking the last item's laid-out bottom against the viewport
+    /// bottom handles both cases accurately.
+    pub(super) fn viewport_at_end(&self) -> bool {
+        let len = self.cache.items().len();
+        if len == 0 {
+            return true;
+        }
+        if self.list_state.is_scrolled_to_end() == Some(true) {
+            return true;
+        }
+        let viewport = self.list_state.viewport_bounds();
+        if viewport.size.height <= px(0.0) {
+            return false;
+        }
+        self.list_state
+            .bounds_for_item(len - 1)
+            .is_some_and(|bounds| bounds.bottom() <= viewport.bottom() + px(4.0))
+    }
+
     /// Only actual user scrolling requests pages. Layout, opening and a page arriving don't.
     /// Older pages are requested early enough (by turns or estimated vertical runway above the
     /// reader, including inside an oversized partial turn) that delayed pages normally land
-    /// before the top is reached, without evicting the page the reader is currently viewing.
+    /// before the top is reached.
     pub(super) fn timeline_scrolled(&mut self, cx: &mut Context<'_, Self>) {
         if !self.has_thread || self.draft.is_some() {
             return;
         }
         self.anchored_prompt = None;
         *self.pending_anchor.get_mut() = None;
-        let top = self.list_state.logical_scroll_top();
-        // Re-engage tail-follow only on an explicit downward scroll back to the bottom of the
-        // live tail (never on an upward scroll or while sitting at item 0 of a short tail with
-        // older history still above).
-        if !self.last_scroll_up
-            && !self.has_newer_history
-            && self.list_state.is_scrolled_to_end() == Some(true)
-            && (!self.has_more_history || top.item_ix > 0 || top.offset_in_item > px(0.0))
-        {
+        // Re-engage tail-follow on an explicit downward scroll back to the bottom of the live tail.
+        if !self.last_scroll_up && !self.has_newer_history && self.viewport_at_end() {
             self.scroll_pinned_away = false;
             self.list_state.set_follow_mode(FollowMode::Tail);
         }
@@ -440,9 +427,10 @@ impl ChatView {
             .list_state
             .item_is_below_viewport(self.cache.items().len().saturating_sub(3))
             == Some(false);
-        let action = if idle && self.has_newer_history && near_end {
+        let action = if idle && !self.last_scroll_up && self.has_newer_history && near_end {
             HistoryAction::Newer
         } else if idle
+            && self.last_scroll_up
             && self.has_more_history
             && !self.list_state.is_following_tail()
             && self.should_prefetch_older()
@@ -460,7 +448,7 @@ impl ChatView {
         }
         self.cache.items().is_empty()
             || self.list_state.is_following_tail()
-            || self.list_state.is_scrolled_to_end() == Some(true)
+            || self.viewport_at_end()
     }
 
     /// Index into the displayed outline for the turn at the top of the viewport.

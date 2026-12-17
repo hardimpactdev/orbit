@@ -355,6 +355,9 @@ pub(crate) struct Inner {
     pub(crate) command_output: crate::output::CommandOutputHub,
     /// Ephemeral live text previews for opt-in `subscribeThread` subscribers; bounded, never stored.
     pub(crate) live_preview: crate::live_preview::LivePreviewHub,
+    /// Optional v3 [`crate::ThreadActorHub`] + [`crate::TurnStore`] + [`crate::ColdPackStore`]
+    /// attached at server startup for live cold tool-output tiering and `getTurnItem` hydration.
+    pub(crate) turn_hub: std::sync::OnceLock<Arc<crate::thread_actor::ThreadActorHub>>,
     /// Number of connected clients holding an active `subscribeShell` stream (drives `WarmPool`).
     pub(crate) connected_clients: std::sync::atomic::AtomicUsize,
     /// At most one idle pre-warmed ACP thread session kept ready while a client is connected.
@@ -677,6 +680,7 @@ impl SqliteEngine {
                 thread_gates: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
                 live_preview: crate::live_preview::LivePreviewHub::default(),
+                turn_hub: std::sync::OnceLock::new(),
                 connected_clients: std::sync::atomic::AtomicUsize::new(0),
                 warm_thread: Mutex::new(None),
                 warm_inflight: Mutex::new(HashMap::new()),
@@ -761,6 +765,19 @@ impl SqliteEngine {
 
     /// Puts a completed run back to `waiting` with no checkpoint, as a kill between the
     /// provider's end and the capture leaves it.
+    /// Attaches the v3 [`crate::thread_actor::ThreadActorHub`] and its [`crate::turn_store::TurnStore`]
+    /// and [`crate::cold_pack::ColdPackStore`] so live tool outputs tier into daily cold packs and
+    /// `orchestration.getTurnItem` hydrates them transparently.
+    pub fn attach_turn_hub(&self, hub: Arc<crate::thread_actor::ThreadActorHub>) {
+        let _ = self.inner.turn_hub.set(hub);
+    }
+
+    /// Returns the attached v3 [`crate::thread_actor::ThreadActorHub`], if configured.
+    #[must_use]
+    pub fn turn_hub(&self) -> Option<&Arc<crate::thread_actor::ThreadActorHub>> {
+        self.inner.turn_hub.get()
+    }
+
     /// Holds a workspace's checkpoint lock, so a capture or a rollback there waits.
     #[cfg(test)]
     pub(crate) async fn test_hold_workspace(

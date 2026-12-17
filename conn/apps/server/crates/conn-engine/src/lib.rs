@@ -25,6 +25,7 @@ mod calls;
 mod checkpoint;
 pub mod citations;
 mod clock;
+pub mod cold_pack;
 mod commands;
 mod composer_context;
 pub mod directory;
@@ -66,6 +67,7 @@ mod pull_requests;
 mod push;
 mod reads;
 mod restart;
+pub mod retention;
 mod rollback;
 mod runner;
 mod secret_requests;
@@ -80,6 +82,7 @@ mod thread_find;
 mod thread_push;
 mod time;
 mod titles;
+pub mod tool_tiering;
 mod transcript;
 pub mod turn_store;
 pub use conn_provider::tool_output;
@@ -88,6 +91,10 @@ mod visibility;
 pub use attention::{AttentionOutboxRow, RELEASED_COMPLETION_GRACE_MS, shell_need};
 pub use background_wait::{BackgroundWait, BackgroundWaitError};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use cold_pack::{
+    COLD_MAX_BYTES_ENV, ColdPackLoc, ColdPackStore, ColdPruneStats, ColdReadOutcome,
+    DEFAULT_COLD_MAX_BYTES,
+};
 pub use engine::{
     CleanupThreads, CommandOutputTap, DEFAULT_IDLE_SESSION, EngineConfig, IdleTimeout,
     ProjectConfig, RuntimePolicyOverride, STORE_IN_USE, SqliteEngine,
@@ -98,6 +105,10 @@ pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
 };
 pub use restart::RestartPolicy;
+pub use retention::{
+    CompactionReport, DEFAULT_RETENTION_DAYS, RETENTION_DAYS_ENV, RetentionReport,
+    compact_v2_storage, configured_retention_days, run_retention_sweep,
+};
 pub use streaming::ResponseStreamingMode;
 pub use t3_import::{
     ImportProgress, ImportReport, import_t3_state, import_t3_state_with_progress, open_t3_read_only,
@@ -108,6 +119,11 @@ pub use thread_actor::{
     turn_store_enabled,
 };
 pub use thread_push::ThreadPushRow;
+pub use tool_tiering::{
+    ColdFieldPayload, EMBEDDED_CARD_INLINE_CAP_BYTES, INLINE_PREVIEW_BYTES,
+    INLINE_TOOL_THRESHOLD_BYTES, MAX_COLD_OUTPUT_BYTES, hydrate_turn_item_field,
+    tier_turn_item_payload, tier_turn_item_payload_with_threshold,
+};
 pub use turn_store::{
     ActiveDraft, MigrationReport, RecoveredDraft, StoredThread, TurnPageResult, TurnReceipt,
     TurnStore, TurnStoreWriteStats,

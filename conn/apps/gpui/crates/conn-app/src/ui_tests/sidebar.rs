@@ -1124,6 +1124,74 @@ fn verify_remote_child_wait(cx: &mut TestAppContext, active: bool) {
     }
 }
 
+#[gpui_kit::test]
+fn listed_parent_renders_live_remote_subagent_record_without_merged_shell(cx: &mut TestAppContext) {
+    use conn_state::{ThreadState, TurnItemStatus};
+
+    cx.executor().allow_parking();
+    let (window, app) = mount_app(cx);
+    let mut shell = agent_sidebar_shell();
+    // Keep only listed parent `cache` (no local child shells) to simulate an unmerged remote child.
+    shell.threads.retain(|t| t.id == "cache" || t.id == "idle");
+    if let Some(cache) = shell.threads.iter_mut().find(|t| t.id == "cache") {
+        cache.status = conn_contract::OrchestrationV2ShellThreadStatus::Completed;
+        cache.active_run_id = None;
+    }
+    let mut record = running_agent_record("remote-task-1");
+    record.title = "Replicate GPUI ThreadHoverCard".into();
+    record.provider_instance_id = "gemini".into();
+    record.child_thread_id = None;
+    record.remote_child = Some(("conn-chat-lab".into(), "remote-task-1".into()));
+
+    let mut projection = ThreadState::new("cache");
+    projection
+        .subagents
+        .insert(record.id.clone(), record.clone());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.set_thread_for_test("cache".into(), projection.clone(), cx);
+            app.select_thread("cache", cx);
+        });
+    });
+    render_twice(cx, window);
+
+    let rows = sidebar_rows(cx, &app);
+    let cache_idx = rows.iter().position(|id| id == "cache").expect("cache row");
+    assert_eq!(
+        rows.get(cache_idx + 1).map(String::as_str),
+        Some("remote-task-1"),
+        "live remote subagent record must render directly beneath its listed parent: {rows:?}"
+    );
+    assert!(
+        labelled(cx, window, "Working: Replicate GPUI ThreadHoverCard"),
+        "live remote subagent record must show Working status badge"
+    );
+    assert!(
+        labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "listed parent must show Waiting badge while remote subagent record is live"
+    );
+
+    // Completing the remote subagent removes both the child row and the parent's Waiting badge.
+    projection.subagents.get_mut(&record.id).unwrap().status = TurnItemStatus::Completed;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_for_test("cache".into(), projection, cx);
+        });
+    });
+    render_twice(cx, window);
+
+    let rows = sidebar_rows(cx, &app);
+    assert!(
+        !rows.iter().any(|id| id == "remote-task-1"),
+        "completed remote subagent record must disappear from sidebar: {rows:?}"
+    );
+    assert!(
+        !labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "parent Waiting badge must clear once remote subagent completes"
+    );
+}
+
 fn background_subagent_event(
     seq: i64,
     parent: &str,

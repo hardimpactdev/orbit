@@ -149,6 +149,9 @@ fn label(l: &str) -> bool {
 }
 
 /// The unit that runs the server as `agent` from `<runtime_root>/conn-server/current/conn-server`.
+///
+/// The Incus proxy device (`conn`) only forwards TCP (`tcp:127.0.0.1:3773`), so `CONN_QUIC=0`
+/// stops the guest server from binding or advertising an unreachable loopback UDP listener.
 pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
     let binary = runtime_binary(s);
     format!(
@@ -156,6 +159,7 @@ pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
          Requires=user@{AGENT_UID}.service\n\n\
          [Service]\nUser={USER}\nEnvironment=HOME={HOME}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{AGENT_UID}\n\
          Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={CARGO_BUILD_JOBS}\n\
+         Environment=CONN_QUIC=0\n\
          WorkingDirectory={WORKSPACE}\nOOMPolicy=continue\n\
          ExecStart={binary} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
          ExecStartPost=/bin/sh -c 'i=0; while [ \"$i\" -lt 550 ]; do /usr/bin/curl -q --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:{PORT}{ENVIRONMENT_PATH} && exit 0; sleep 0.1; i=$((i+1)); done; exit 1'\nTimeoutStartSec=60\n\
@@ -1013,6 +1017,7 @@ mod tests {
             "Environment=XDG_RUNTIME_DIR=/run/user/2750",
             "Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true",
             "Environment=CARGO_BUILD_JOBS=2",
+            "Environment=CONN_QUIC=0",
         ] {
             assert!(
                 u.lines().any(|entry| entry == line),

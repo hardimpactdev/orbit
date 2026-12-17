@@ -26,6 +26,10 @@ fn main() -> ExitCode {
             .collect();
         std::process::exit(conn_provider_acp::browser_main(&args));
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("compact-storage")) {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return run_compact_storage(&args);
+    }
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if should_dispatch_laravel_console(&raw_args) {
@@ -510,6 +514,96 @@ fn run_server() {
     runtime.block_on(serve_with_instances(options, vec![], Some(instances)));
     // Dropping the tasks drops provider children, which kills them (`kill_on_drop`).
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+}
+
+fn run_compact_storage(args: &[String]) -> ExitCode {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut base_dir: Option<PathBuf> = None;
+    let mut retention_days: u64 = conn_engine::DEFAULT_RETENTION_DAYS;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("compact-storage: --state-dir requires a value");
+                    return ExitCode::from(2);
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--base-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("compact-storage: --base-dir requires a value");
+                    return ExitCode::from(2);
+                };
+                base_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--retention-days" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("compact-storage: --retention-days requires a value");
+                    return ExitCode::from(2);
+                };
+                match v.parse::<u64>() {
+                    Ok(days) => retention_days = days,
+                    Err(_) => {
+                        eprintln!("compact-storage: invalid --retention-days '{v}'");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: conn-server compact-storage [--state-dir <DIR> | --base-dir <DIR>] [--retention-days <DAYS>]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("compact-storage: unknown argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let resolved = match conn_server::home::resolve_state_dir(state_dir, base_dir) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("compact-storage: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    match conn_engine::compact_v2_storage(&resolved, retention_days, now_ms) {
+        Ok(rep) => {
+            let mb = |b: u64| (b as f64) / (1024.0 * 1024.0);
+            let total_after = rep
+                .compacted_engine_bytes
+                .saturating_add(rep.turns_v3_bytes)
+                .saturating_add(rep.cold_pack_bytes);
+            println!(
+                "compact-storage complete ({}):\n  before:  engine.sqlite={:.2} MiB\n  after:   engine.sqlite={:.2} MiB + turns-v3.sqlite={:.2} MiB + cold={:.2} MiB (total {:.2} MiB, {:.1}x smaller)\n  threads: kept={} (protected_ancestors={}) stubbed={} | cold_fields={}\n  backup:  {}",
+                resolved.display(),
+                mb(rep.source_engine_bytes),
+                mb(rep.compacted_engine_bytes),
+                mb(rep.turns_v3_bytes),
+                mb(rep.cold_pack_bytes),
+                mb(total_after),
+                (rep.source_engine_bytes as f64) / (total_after.max(1) as f64),
+                rep.threads_kept_active,
+                rep.threads_protected_ancestors,
+                rep.threads_stubbed,
+                rep.cold_fields_extracted,
+                rep.backup_path.display(),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("compact-storage failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

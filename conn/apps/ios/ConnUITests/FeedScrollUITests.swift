@@ -14,6 +14,10 @@ final class FeedScrollUITests: XCTestCase {
     override func setUp() async throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
+        if let real = env["CONN_REAL_SERVER"], !real.isEmpty {
+            app.launchEnvironment["CONN_TEST_APPEARANCE"] = env["CONN_PROOF_APPEARANCE"] ?? "dark"
+            return
+        }
         guard let server = env["CONN_FEED_SERVER"], !server.isEmpty else {
             throw XCTSkip("Set TEST_RUNNER_CONN_FEED_SERVER to the feed fixture")
         }
@@ -23,6 +27,10 @@ final class FeedScrollUITests: XCTestCase {
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = env["CONN_PROOF_APPEARANCE"] ?? "dark"
         app.launchEnvironment["CONN_TEST_TASK_GATEWAY"] = server
         app.launchEnvironment["CONN_FEED_PROBE"] = "1"
+        app.launchEnvironment["CONN_SCROLL_TRACE"] = "1"
+        if let traceFile = env["CONN_SCROLL_TRACE_FILE"] {
+            app.launchEnvironment["CONN_SCROLL_TRACE_FILE"] = traceFile
+        }
         app.launchEnvironment["CONN_TEST_SAVED_SESSION"] =
             #"{"serverURL":"\#(server)","bearerToken":"fixture","environmentId":"primary"}"#
         app.launchArguments = ["--reset-session"]
@@ -691,5 +699,106 @@ final class FeedScrollUITests: XCTestCase {
         XCTAssertTrue(text("Question 120:").waitForExistence(timeout: 10))
         XCTAssertEqual(try historyRequests() - before, 2)
         try checkWindow()
+    }
+
+    /// Reproduces continuous human finger dragging upward on tall unmeasured rows ("tall") and
+    /// across page boundaries ("long") immediately after opening, checking monotonic upward motion.
+    func test15ContinuousUpwardDrag() throws {
+        // 1. Tall thread with images + long code replies: drag immediately after rows appear.
+        openThread("tall")
+        try waitForRows()
+        var distances: [Double] = []
+        for step in 0..<8 {
+            let before = try probe()
+            drag(from: 0.25, to: 0.80, hold: 0.05)
+            let after = try probe()
+            distances.append(after.distance)
+            print("FEEDPROOF tall-drag step=\(step) dist=\(Int(before.distance))->\(Int(after.distance)) y=\(Int(before.y))->\(Int(after.y)) pin=\(after.pinned) meas=\(try probeField("measured"))/\(after.rows)")
+            XCTAssertFalse(after.pinned, "step \(step): must stay unpinned during continuous upward drag")
+            XCTAssertGreaterThan(after.distance, before.distance - 20, "step \(step): must not jump back toward bottom (\(before.distance) -> \(after.distance))")
+        }
+        app.terminate()
+
+        // 2. Long thread with pagination: drag continuously upward across page boundaries.
+        openThread("long")
+        try waitForRows()
+        for step in 0..<10 {
+            let before = try probe()
+            drag(from: 0.25, to: 0.82, hold: 0.05)
+            let after = try probe()
+            print("FEEDPROOF long-drag step=\(step) dist=\(Int(before.distance))->\(Int(after.distance)) y=\(Int(before.y))->\(Int(after.y)) pin=\(after.pinned) n=\(after.rows) meas=\(try probeField("measured")) pages=\(try historyRequests()) drift=\(try probeField("drift"))")
+            XCTAssertFalse(after.pinned, "long step \(step): must stay unpinned")
+        }
+    }
+
+    /// Reproduces upward flicking + dragging during fast 40ms live streaming (real LLM token cadence)
+    /// AND rapid upward flicking through paginated threads, asserting smooth frame times and zero snap-back.
+    func test17FlickUpWhileStreamingAndPaging() throws {
+        final class StopFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stopped = false
+            var isStopped: Bool {
+                lock.lock(); defer { lock.unlock() }
+                return stopped
+            }
+            func stop() {
+                lock.lock(); defer { lock.unlock() }
+                stopped = true
+            }
+        }
+
+        // Part A: Active streaming at ~40ms token cadence while flicking/dragging upward from bottom.
+        openThread("stream")
+        try waitForRows()
+        let server = self.server
+        let stopFlag = StopFlag()
+        let streamer = Thread {
+            while !stopFlag.isStopped {
+                _ = try? Data(contentsOf: URL(string: server + "/grow?lines=1")!)
+                Thread.sleep(forTimeInterval: 0.04)
+            }
+        }
+        streamer.start()
+        defer { stopFlag.stop() }
+        wait(0.3)
+
+        let feed = app.descendants(matching: .any)["thread.feed"]
+        let initialY = try probe().y
+        for step in 0..<8 {
+            let before = try probe()
+            if step % 2 == 0 {
+                feed.swipeDown(velocity: .fast)
+            } else {
+                drag(from: 0.28, to: 0.80, hold: 0.0)
+            }
+            wait(0.25)
+            let after = try probe()
+            let gap = try probeField("gap")
+            print("FEEDPROOF stream-flick step=\(step) dist=\(Int(before.distance))->\(Int(after.distance)) y=\(Int(before.y))->\(Int(after.y)) pin=\(after.pinned) hitch=\(after.hitches) gap=\(gap)")
+            XCTAssertFalse(after.pinned, "stream step \(step): must stay unpinned while flicking upward")
+            XCTAssertLessThan(after.y, before.y - 80, "stream step \(step): upward flick must advance smoothly without snapping back")
+            XCTAssertLessThan(gap, 180, "stream step \(step): main thread must not stall during upward scroll (gap=\(gap)ms)")
+        }
+        stopFlag.stop()
+        wait(0.3)
+        let finalStream = try probe()
+        print("FEEDPROOF stream-final dist=\(Int(finalStream.distance)) y=\(Int(finalStream.y)) pin=\(finalStream.pinned) hitch=\(finalStream.hitches) gap=\(try probeField("gap"))")
+        XCTAssertLessThan(finalStream.y, initialY - 2500, "cumulative upward scroll during streaming must travel smoothly up the thread")
+        app.terminate()
+
+        // Part B: Fast upward flicking on "long" immediately upon open (across unmeasured rows + page boundaries).
+        openThread("long")
+        XCTAssertTrue(probeElement.waitForExistence(timeout: 10), "feed probe")
+        while try probe().rows < 2 { wait(0.05) }
+        for step in 0..<12 {
+            let before = try probe()
+            feed.swipeDown(velocity: .fast)
+            wait(0.15)
+            let after = try probe()
+            print("FEEDPROOF long-fastflick step=\(step) dist=\(Int(before.distance))->\(Int(after.distance)) y=\(Int(before.y))->\(Int(after.y)) pin=\(after.pinned) n=\(after.rows) meas=\(try probeField("measured")) pages=\(try historyRequests()) drift=\(try probeField("drift")) chg=\(try probeField("changes"))")
+            XCTAssertFalse(after.pinned, "long step \(step): must stay unpinned")
+        }
+        XCTAssertGreaterThanOrEqual(try historyRequests(), 1, "rapid upward flicking must paginate earlier history")
+        XCTAssertLessThanOrEqual(try probeField("drift"), 1, "page prepends during rapid upward flicking must not drift")
     }
 }

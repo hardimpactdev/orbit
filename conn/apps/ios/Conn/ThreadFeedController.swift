@@ -87,6 +87,10 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
     let bottomPadding: CGFloat
     /// Reading an older window: the jump button shows wherever the reader is.
     let forceJump: Bool
+    let hasEarlier: Bool
+    let loadingEarlier: Bool
+    let hasNewer: Bool
+    let loadingNewer: Bool
     let hasContent: Bool
     let scrollRequest: FeedScrollRequest?
     let chrome: FeedChrome
@@ -94,7 +98,7 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
     let floatingKey: Int
     let composer: AnyView
     let floating: AnyView
-    let onPage: (_ newer: Bool) -> Void
+    let onPage: (_ newer: Bool) -> Bool
     let onPosition: (_ position: FeedPosition?, _ settled: Bool) -> Void
 
     func makeUIViewController(context: Context) -> ThreadFeedController {
@@ -107,6 +111,12 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
         controller.onPosition = onPosition
         controller.reset(thread: threadId)
         controller.forceJump = forceJump
+        let paginationTrigger = controller.updatePaginationState(
+            hasEarlier: hasEarlier,
+            loadingEarlier: loadingEarlier,
+            hasNewer: hasNewer,
+            loadingNewer: loadingNewer
+        )
         controller.hasContent = hasContent
         controller.setBars(
             composer: composer,
@@ -115,6 +125,9 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
             floatingKey: floatingKey
         )
         controller.update(rows: rows, bottomPadding: bottomPadding)
+        if paginationTrigger {
+            controller.continueUpwardPrefetchIfNeeded()
+        }
         controller.perform(scrollRequest)
     }
 }
@@ -130,6 +143,13 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     /// Each row's height at `measuredWidth`, for the signature it was measured with. Rows are
     /// measured off screen before they show, so scrolling never corrects a guessed height.
     private var measured: [String: (signature: Int, height: CGFloat)] = [:]
+    /// Rows strictly below the viewport whose content changed while unpinned; we preserve their
+    /// last measured height without running SwiftUI layout on the main thread until they approach
+    /// view again or the user jumps to the end.
+    private var staleOffscreen: Set<String> = []
+    /// Visible cells whose redraw was deferred while the reader was actively dragging/decelerating
+    /// unpinned; flushed on `settle()` or `scrollToEnd()`.
+    private var deferredLive: Set<String> = []
     private var lastComposerKey: Int?
     private var lastFloatingKey: Int?
     private var measuredWidth: CGFloat = 0
@@ -146,17 +166,44 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     private var programmatic = false
     private var applyingRows = false
     private var lastOffset: CGFloat = 0
-    private var requestedEdge: String?
+    private var requestedOlderEdge: String?
+    private var requestedNewerEdge: String?
+    private var scrollingUp = false
     private var pendingScroll: FeedScrollRequest?
     private let probe = ProcessInfo.processInfo.environment["CONN_FEED_PROBE"] != nil ? FeedProbeView() : nil
 
     var theme = ConnTheme.resolve(for: .dark)
-    var onPage: (Bool) -> Void = { _ in }
+    var onPage: (Bool) -> Bool = { _ in false }
     var onPosition: (FeedPosition?, Bool) -> Void = { _, _ in }
     var forceJump = false {
         didSet { if forceJump { pinned = false } }
     }
+    private(set) var hasEarlier = false
+    private(set) var loadingEarlier = false
+    private(set) var hasNewer = false
+    private(set) var loadingNewer = false
     var hasContent = false
+
+    @discardableResult
+    func updatePaginationState(hasEarlier: Bool, loadingEarlier: Bool, hasNewer: Bool, loadingNewer: Bool) -> Bool {
+        let finishedEarlier = self.loadingEarlier && !loadingEarlier
+        let finishedNewer = self.loadingNewer && !loadingNewer
+        let gainedEarlier = !self.hasEarlier && hasEarlier
+        self.hasEarlier = hasEarlier
+        self.loadingEarlier = loadingEarlier
+        self.hasNewer = hasNewer
+        self.loadingNewer = loadingNewer
+        if finishedEarlier || !hasEarlier { requestedOlderEdge = nil }
+        if finishedNewer || !hasNewer { requestedNewerEdge = nil }
+        return gainedEarlier || finishedEarlier
+    }
+
+    func continueUpwardPrefetchIfNeeded() {
+        guard !pinned, hasEarlier, !loadingEarlier, !applyingRows else { return }
+        if scrollingUp || collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 1 {
+            prefetch(newer: false)
+        }
+    }
 
     /// Pinned to the end: growth keeps the end in view. A drag drops it at once; it comes back
     /// only when a scroll settles at the end.
@@ -282,13 +329,17 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         guard thread != id else { return }
         let first = thread == nil
         thread = id
-        requestedEdge = nil
+        requestedOlderEdge = nil
+        requestedNewerEdge = nil
+        scrollingUp = false
         pendingScroll = nil
         lastRequest = nil
         guard !first else { return }
         pinned = true
         programmatic = false
         measured.removeAll()
+        staleOffscreen.removeAll()
+        deferredLive.removeAll()
         layout.invalidateLayout()
     }
 
@@ -330,48 +381,111 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         layout.bottomPadding = bottomPadding
 
         let orderChanged = ids != order
+        let oldFirst = order.first
+        let oldLast = order.last
         // The cells' ids under the old order, before it changes.
-        let live = liveIds().filter { changed.contains($0) }
+        let live = liveIds().filter { changed.contains($0) || deferredLive.contains($0) }
         if orderChanged {
             measured = measured.filter { seen.contains($0.key) }
-            requestedEdge = nil
+            staleOffscreen = staleOffscreen.filter { seen.contains($0) }
+            deferredLive = deferredLive.filter { seen.contains($0) }
+            if ids.first != oldFirst { requestedOlderEdge = nil }
+            if ids.last != oldLast { requestedNewerEdge = nil }
         }
         order = ids
         let gapsChanged = layout.items != items
         layout.items = items
+
+        // Fast path while scrolled up (`!pinned`) and the row list itself did not change:
+        // 1. During active dragging/deceleration, defer all content-only updates (e.g. a streaming
+        //    reply still partially visible as the reader flicks upward) until `settle()` so
+        //    SwiftUI re-layout never stalls gesture frames.
+        // 2. When idle and scrolled up, defer rows strictly off-screen below the viewport without
+        //    measuring, invalidating layout, or touching `contentOffset`.
+        if !orderChanged && !pinned && !gapsChanged && !paddingChanged && !changed.isEmpty {
+            let cv = collectionView
+            if cv.isDragging || cv.isDecelerating {
+                for id in changed { staleOffscreen.insert(id) }
+                for id in live { deferredLive.insert(id) }
+                updateChrome()
+                return
+            }
+            let viewportBottom = cv.contentOffset.y + cv.bounds.height + cv.bounds.height * 0.5
+            let liveSet = Set(live)
+            var affectsNearOrAbove = !liveSet.isEmpty
+            if !affectsNearOrAbove {
+                for id in changed {
+                    if let idx = order.firstIndex(of: id), idx < layout.frames.count {
+                        if layout.frames[idx].minY <= viewportBottom {
+                            affectsNearOrAbove = true
+                            break
+                        }
+                    } else {
+                        affectsNearOrAbove = true
+                        break
+                    }
+                }
+            }
+            if !affectsNearOrAbove {
+                for id in changed {
+                    staleOffscreen.insert(id)
+                }
+                updateChrome()
+                return
+            }
+        }
+
         // A changed row already in a cell (a streaming reply) keeps its height for now; its cell
         // reports the new one when it redraws, so the row is laid out once per update, not twice.
         for id in live {
+            staleOffscreen.remove(id)
+            deferredLive.remove(id)
             if let row = rows[id], let entry = measured[id] { measured[id] = (row.signature, entry.height) }
         }
         // Old frame indices no longer describe the new order. Restore by id after the diff.
-        if !orderChanged || pinned { measureNow(changed: changed) }
-        if orderChanged {
-            var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
-            snapshot.appendSections([0])
-            snapshot.appendItems(ids)
-            snapshot.reconfigureItems(live)
-            dataSource.apply(snapshot, animatingDifferences: false)
-        } else {
-            if gapsChanged || paddingChanged || !changed.isEmpty { layout.invalidateLayout() }
-            if !live.isEmpty {
-                var snapshot = dataSource.snapshot()
+        if !orderChanged || pinned {
+            measureNow(changed: changed)
+        } else if let anchor {
+            // Pre-measure the boundary rows immediately around the reader's anchor before applying
+            // the prepended/evicted snapshot so scrolling across the page seam never hits 120 pt
+            // estimate jumps.
+            measureAround(anchor: anchor, changed: changed)
+        }
+        UIView.performWithoutAnimation {
+            if orderChanged {
+                var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
+                snapshot.appendSections([0])
+                snapshot.appendItems(ids)
                 snapshot.reconfigureItems(live)
                 dataSource.apply(snapshot, animatingDifferences: false)
+            } else {
+                if gapsChanged || paddingChanged || !changed.isEmpty { layout.invalidateLayout() }
+                if !live.isEmpty {
+                    var snapshot = dataSource.snapshot()
+                    snapshot.reconfigureItems(live)
+                    dataSource.apply(snapshot, animatingDifferences: false)
+                }
             }
-        }
-        if let anchor {
-            restore(anchor)
-            if let probe, orderChanged, let index = rowIndex(anchor), index < layout.frames.count {
-                let top = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
-                probe.pageChanges += 1
-                probe.maxDrift = max(probe.maxDrift, abs(layout.frames[index].minY - top - anchor.offset))
+            if let anchor {
+                // Only mutate `contentOffset` when order changed or a row above/at the anchor may
+                // have shifted; avoids fighting active drag/deceleration during bottom streaming.
+                let cv = collectionView
+                if orderChanged || (!cv.isDragging && !cv.isDecelerating) {
+                    restore(anchor)
+                }
+                if let probe, orderChanged, let index = rowIndex(anchor), index < layout.frames.count {
+                    let top = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+                    probe.pageChanges += 1
+                    probe.maxDrift = max(probe.maxDrift, abs(layout.frames[index].minY - top - anchor.offset))
+                }
+            } else {
+                collectionView.setNeedsLayout()
             }
-        } else {
-            collectionView.setNeedsLayout()
         }
         updateChrome()
-        if orderChanged && !pinned { scheduleMeasuring() }
+        if orderChanged && !pinned {
+            scheduleMeasuring()
+        }
     }
 
     func perform(_ request: FeedScrollRequest?) {
@@ -445,7 +559,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
 
     private func needsMeasure(_ id: String) -> Bool {
         guard let row = rows[id] else { return false }
-        return measured[id]?.signature != row.signature
+        return staleOffscreen.contains(id) || measured[id]?.signature != row.signature
     }
 
     /// Measures, before the next layout, what the reader sees or is about to: changed rows in or
@@ -457,6 +571,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         if width != measuredWidth {
             measuredWidth = width
             measured.removeAll()
+            staleOffscreen.removeAll()
         }
         let cv = collectionView
         let screen = max(cv.bounds.height, 400)
@@ -476,12 +591,76 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
                 if frame.maxY >= top && frame.minY <= bottom { wanted.insert(id) }
             }
         }
-        for id in changed where wanted.contains(id) || measured[id] != nil { wanted.insert(id) }
+        // Only synchronously re-measure changed rows that are near/in the viewport (or when pinned).
+        // Off-screen changed rows (e.g. a streaming reply at the bottom while reading history) are
+        // deferred via `staleOffscreen` so they never stall upward scrolling.
+        for id in changed {
+            if wanted.contains(id) || pinned {
+                wanted.insert(id)
+            } else {
+                staleOffscreen.insert(id)
+            }
+        }
         for id in order where wanted.contains(id) && needsMeasure(id) {
             guard let row = rows[id] else { continue }
+            staleOffscreen.remove(id)
             measured[id] = (row.signature, measure(row))
         }
         scheduleMeasuring()
+    }
+
+    /// Measures the anchored row and ~1.5 screens of newly prepended rows immediately above it
+    /// (plus ~0.5 screen below) before applying an order-changing diff, so crossing a page seam
+    /// upward never hits unmeasured 120 pt estimates.
+    private func measureAround(anchor: FeedPosition, changed: Set<String>) {
+        let width = collectionView.bounds.width
+        guard width > 0 else { return }
+        if width != measuredWidth {
+            measuredWidth = width
+            measured.removeAll()
+        }
+        guard let anchorIndex = rowIndex(anchor) else { return }
+        let screen = max(collectionView.bounds.height, 400)
+        var wanted = Set<String>()
+        wanted.insert(order[anchorIndex])
+
+        var coveredAbove: CGFloat = 0
+        var idx = anchorIndex - 1
+        while idx >= 0 && coveredAbove < screen * 1.5 {
+            let id = order[idx]
+            wanted.insert(id)
+            if needsMeasure(id), let row = rows[id] {
+                staleOffscreen.remove(id)
+                let height = measure(row)
+                measured[id] = (row.signature, height)
+                coveredAbove += height
+            } else {
+                coveredAbove += measured[id]?.height ?? FeedLayout.estimate
+            }
+            idx -= 1
+        }
+
+        var coveredBelow: CGFloat = 0
+        idx = anchorIndex
+        while idx < order.count && coveredBelow < screen * 0.75 {
+            let id = order[idx]
+            wanted.insert(id)
+            if needsMeasure(id), let row = rows[id] {
+                staleOffscreen.remove(id)
+                let height = measure(row)
+                measured[id] = (row.signature, height)
+                coveredBelow += height
+            } else {
+                coveredBelow += measured[id]?.height ?? FeedLayout.estimate
+            }
+            idx += 1
+        }
+
+        for id in changed where wanted.contains(id) && needsMeasure(id) {
+            guard let row = rows[id] else { continue }
+            staleOffscreen.remove(id)
+            measured[id] = (row.signature, measure(row))
+        }
     }
 
     private func scheduleMeasuring() {
@@ -498,6 +677,10 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     private func measureMore() {
         guard measuredWidth > 0 else { return }
         let cv = collectionView
+        // Pause off-screen batch measurement while the reader is actively dragging or decelerating
+        // so `invalidateLayout` + `contentOffset` restoration never fights UIKit's gesture physics.
+        // `measureAhead()` covers rows approaching the viewport, and `settle()` resumes this pass.
+        guard !cv.isDragging && !cv.isDecelerating else { return }
         let center = cv.contentOffset.y + cv.bounds.height / 2
         let pending = order.enumerated().filter { needsMeasure($0.element) }
         guard !pending.isEmpty else { return }
@@ -506,12 +689,22 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
             let fb = b.offset < layout.frames.count ? abs(layout.frames[b.offset].midY - center) : .greatestFiniteMagnitude
             return fa < fb
         }.prefix(8)
+        let deadline = CACurrentMediaTime() + 0.004
+        var measuredAny = false
         for (_, id) in nearest {
             guard let row = rows[id] else { continue }
+            // Skip deferred off-screen streaming rows while unpinned; they re-measure on demand
+            // if the reader scrolls back toward them or jumps to latest.
+            if !pinned && staleOffscreen.contains(id) { continue }
+            staleOffscreen.remove(id)
             measured[id] = (row.signature, measure(row))
+            measuredAny = true
+            if CACurrentMediaTime() >= deadline { break }
         }
-        applyMeasurements()
-        scheduleMeasuring()
+        if measuredAny {
+            applyMeasurements()
+            scheduleMeasuring()
+        }
     }
 
     /// Expanding a row in view changes its height: measure the rows in view again, keeping the
@@ -535,11 +728,39 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     // MARK: - Cells
 
     private func configure(_ cell: FeedCell, id: String) {
+        deferredLive.remove(id)
         guard let row = rows[id] else {
             cell.show(AnyView(EmptyView()))
             return
         }
         cell.show(AnyView(content(row).id(id)))
+    }
+
+    /// Flushes any visible cells whose content redraw was deferred during an active drag/flick.
+    private func flushDeferredLive(keepAnchor: Bool) {
+        guard !deferredLive.isEmpty else { return }
+        let toRefresh = liveIds().filter { deferredLive.contains($0) }
+        deferredLive.removeAll()
+        guard !toRefresh.isEmpty else { return }
+        let anchor = keepAnchor ? captureAnchor() : nil
+        for id in toRefresh {
+            staleOffscreen.remove(id)
+            if let row = rows[id] {
+                measured[id] = (row.signature, measure(row))
+            }
+        }
+        applyingRows = true
+        defer {
+            applyingRows = false
+            lastOffset = collectionView.contentOffset.y
+        }
+        UIView.performWithoutAnimation {
+            layout.invalidateLayout()
+            var snapshot = dataSource.snapshot()
+            snapshot.reconfigureItems(toRefresh)
+            dataSource.apply(snapshot, animatingDifferences: false)
+            if let anchor { restore(anchor) }
+        }
     }
 
     /// Rows whose cells exist now; only they need their content refreshed.
@@ -581,7 +802,9 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         cv.layoutIfNeeded()
         guard let index = rowIndex(anchor), index < layout.frames.count else { return }
         let target = clamp(layout.frames[index].minY - cv.adjustedContentInset.top - anchor.offset)
-        if abs(target - cv.contentOffset.y) > 0.5 { cv.contentOffset.y = target }
+        if abs(target - cv.contentOffset.y) > 0.5 {
+            cv.contentOffset.y = target
+        }
     }
 
     /// Jump to the end at once, as desktop does. The rows near the end are measured first, so the
@@ -589,8 +812,10 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     private func scrollToEnd() {
         let cv = collectionView
         pinned = true
+        scrollingUp = false
         programmatic = false
         view.layoutIfNeeded()
+        flushDeferredLive(keepAnchor: false)
         measureNow(changed: [])
         layout.invalidateLayout()
         for _ in 0..<4 {
@@ -602,14 +827,30 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     }
 
     private func settle() {
-        let distance = collectionView.maxOffsetY - collectionView.contentOffset.y
-        // Within 24 pt of the end counts as the end, as before.
-        if !forceJump && distance <= 24 {
+        let cv = collectionView
+        let distance = cv.maxOffsetY - cv.contentOffset.y
+        let atTop = cv.contentOffset.y <= -cv.adjustedContentInset.top + 1
+        // Never re-pin to the end while scrolling upward, while an older page is in flight, or
+        // after an upward pull at the top of a short tail that still has earlier history.
+        let holdingForEarlier = scrollingUp || loadingEarlier
+            || (hasEarlier && requestedOlderEdge != nil && atTop)
+        // Within 24 pt of the end counts as the end only when settling downward (or already pinned).
+        if !forceJump && !holdingForEarlier && distance <= 24 {
             pinned = true
+            scrollingUp = false
+            flushDeferredLive(keepAnchor: false)
             if distance > 0.5 { scrollToEnd() }
+        } else {
+            flushDeferredLive(keepAnchor: true)
         }
         reportPosition(settled: true)
         updateChrome()
+        if !pinned {
+            scheduleMeasuring()
+            if scrollingUp || atTop {
+                prefetch(newer: false)
+            }
+        }
     }
 
     private func reportPosition(settled: Bool) {
@@ -674,7 +915,8 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         pinned = false
         programmatic = false
-        requestedEdge = nil
+        requestedOlderEdge = nil
+        requestedNewerEdge = nil
         lastOffset = scrollView.contentOffset.y
         reportPosition(settled: false)
     }
@@ -686,25 +928,75 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         let y = scrollView.contentOffset.y
         defer { lastOffset = y }
         guard scrollView.isDragging || scrollView.isDecelerating else { return }
+        let topLimit = -scrollView.adjustedContentInset.top
+        let bottomLimit = collectionView.maxOffsetY
+        let overscrolledTop = y < topLimit + 1 || lastOffset < topLimit + 1
+        let overscrolledBottom = y > bottomLimit - 1 || lastOffset > bottomLimit - 1
+        if movement < 0 && (scrollView.isDragging || !overscrolledBottom) {
+            scrollingUp = true
+        } else if movement > 0 && (scrollView.isDragging || !overscrolledTop) {
+            scrollingUp = false
+        }
         reportPosition(settled: false)
-        if movement != 0 { prefetch(newer: movement > 0) }
+        if movement < 0 && (scrollView.isDragging || !overscrolledBottom) {
+            prefetch(newer: false)
+        } else if movement > 0 && (scrollView.isDragging || !overscrolledTop) {
+            prefetch(newer: true)
+        }
     }
 
     /// Rows within a screen and a half above or below the reader are measured before they come
-    /// into view; the change of those above moves the offset, so what is read stays put.
+    /// into view; the change of those above moves the offset atomically via invalidation context
+    /// during active drags/deceleration so UIKit's gesture recognizer never snaps back.
     private func measureAhead() {
         let cv = collectionView
         let screen = cv.bounds.height
         let top = cv.contentOffset.y - screen * 1.5
         let bottom = cv.contentOffset.y + screen * 2.5
+        let viewTop = cv.contentOffset.y + cv.adjustedContentInset.top
+        var offsetDelta: CGFloat = 0
+        var sizeDelta: CGFloat = 0
         var changed = false
         for (index, id) in order.enumerated() where index < layout.frames.count {
             let frame = layout.frames[index]
             guard frame.maxY >= top && frame.minY <= bottom, needsMeasure(id), let row = rows[id] else { continue }
-            measured[id] = (row.signature, measure(row))
+            let oldHeight = frame.height
+            let newHeight = measure(row)
+            staleOffscreen.remove(id)
+            measured[id] = (row.signature, newHeight)
+            let delta = newHeight - oldHeight
+            sizeDelta += delta
+            if frame.minY < viewTop - 0.5 {
+                offsetDelta += delta
+            }
             changed = true
         }
-        if changed { applyMeasurements() }
+        if changed {
+            if cv.isDragging || cv.isDecelerating {
+                applyMeasurementsInScroll(offsetDelta: offsetDelta, sizeDelta: sizeDelta)
+            } else {
+                applyMeasurements()
+            }
+        }
+    }
+
+    /// Shifts `contentSize` and `contentOffset` through `UICollectionViewLayoutInvalidationContext`
+    /// while the user is actively dragging or decelerating so UIKit updates the pan gesture
+    /// baseline and deceleration target atomically without fighting the finger.
+    private func applyMeasurementsInScroll(offsetDelta: CGFloat, sizeDelta: CGFloat) {
+        let wasProgrammatic = programmatic
+        programmatic = true
+        let context = UICollectionViewLayoutInvalidationContext()
+        if !followsEnd && abs(offsetDelta) > 0.5 {
+            context.contentOffsetAdjustment = CGPoint(x: 0, y: offsetDelta)
+        }
+        if abs(sizeDelta) > 0.5 {
+            context.contentSizeAdjustment = CGSize(width: 0, height: sizeDelta)
+        }
+        layout.invalidateLayout(with: context)
+        collectionView.layoutIfNeeded()
+        programmatic = wasProgrammatic
+        lastOffset = collectionView.contentOffset.y
     }
 
     /// Layout can clamp the old offset when a page shrinks. Recompute from the visible row
@@ -719,14 +1011,27 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         lastOffset = collectionView.contentOffset.y
     }
 
-    /// Ask once per edge while moving toward it. A new drag can retry a failed page.
+    /// Ask once per edge while moving toward it. A dropped or failed call never locks the edge.
     private func prefetch(newer: Bool) {
         let cv = collectionView
-        let distance = newer ? cv.maxOffsetY - cv.contentOffset.y : cv.contentOffset.y + cv.adjustedContentInset.top
-        guard hasContent, distance < cv.bounds.height * 2.5,
-              let edge = (newer ? order.last : order.first), edge != requestedEdge else { return }
-        requestedEdge = edge
-        onPage(newer)
+        guard hasContent else { return }
+        if newer {
+            guard hasNewer, !loadingNewer, !loadingEarlier else { return }
+            let distance = cv.maxOffsetY - cv.contentOffset.y
+            guard distance < cv.bounds.height * 2.5,
+                  let edge = order.last, edge != requestedNewerEdge else { return }
+            if onPage(true) {
+                requestedNewerEdge = edge
+            }
+        } else {
+            guard hasEarlier, !loadingEarlier, !loadingNewer else { return }
+            let distance = cv.contentOffset.y + cv.adjustedContentInset.top
+            guard distance < cv.bounds.height * 2.5,
+                  let edge = order.first, edge != requestedOlderEdge else { return }
+            if onPage(false) {
+                requestedOlderEdge = edge
+            }
+        }
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -739,13 +1044,29 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
 
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
         pinned = false
+        scrollingUp = true
         reportPosition(settled: true)
         prefetch(newer: false)
     }
 
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
         pinned = false
+        scrollingUp = true
         return true
+    }
+
+    // MARK: - Test inspection
+
+    var isPinnedForTest: Bool { pinned }
+    var measuredIdsForTest: Set<String> { Set(measured.keys) }
+    var scrollViewForTest: FeedCollectionView { collectionView }
+
+    func setScrollingUpForTest(_ value: Bool) { scrollingUp = value }
+    func triggerSettleForTest() { settle() }
+    func triggerPrefetchForTest(newer: Bool) { prefetch(newer: newer) }
+    func rowFrameForTest(_ id: String) -> CGRect? {
+        guard let index = order.firstIndex(of: id), index < layout.frames.count else { return nil }
+        return layout.frames[index]
     }
 }
 
@@ -876,9 +1197,9 @@ final class FeedLayout: UICollectionViewLayout {
         let delta = preferred.size.height - old.height
         selfSized(id, preferred.size.height)
         let top = cv.contentOffset.y + cv.adjustedContentInset.top
-        // A row wholly above the reader moves the offset with it. Growth in view or below never
-        // does; the end-follow keeps the end in place while pinned.
-        if !followsEnd() && old.maxY <= top + 0.5 {
+        // A row wholly or partially above the reader's top edge grows upward off-screen instead of
+        // shoving visible rows downward; growth in view or below stays put while unpinned.
+        if !followsEnd() && old.minY < top - 0.5 {
             context.contentOffsetAdjustment = CGPoint(x: 0, y: delta)
         }
         context.contentSizeAdjustment = CGSize(width: 0, height: delta)

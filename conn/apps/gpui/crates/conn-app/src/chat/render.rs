@@ -1001,17 +1001,29 @@ impl Render for ChatView {
                 .min_w_0()
                 .overflow_hidden()
                 .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
-                    // When the loaded tail fits inside the viewport (`total_height <= viewport`),
-                    // `List` may clamp scroll delta 0 -> 0 without invoking its scroll handler.
-                    // Handle upward wheel here so older history still loads reliably.
+                    // Always pin away from tail-follow immediately on any upward wheel gesture
+                    // (avoiding the `cx.defer` window before `scroll_handler` runs), and when the
+                    // loaded tail fits inside the viewport (`total_height <= viewport`), `List`
+                    // may clamp delta 0 -> 0 without invoking its scroll handler so trigger
+                    // `timeline_scrolled` here too.
                     let dy = event.delta.pixel_delta(px(20.0)).y;
-                    if dy > px(0.0) && this.has_more_history {
+                    if dy > px(0.0) {
                         this.last_scroll_up = true;
                         this.scroll_pinned_away = true;
                         this.list_state
                             .set_follow_mode(gpui_kit::FollowMode::Normal);
-                        this.timeline_scrolled(cx);
+                        if this.has_more_history {
+                            this.timeline_scrolled(cx);
+                        }
                         cx.notify();
+                    } else if dy < px(0.0) {
+                        this.last_scroll_up = false;
+                        if !this.has_newer_history && this.viewport_at_end() {
+                            this.scroll_pinned_away = false;
+                            this.list_state.set_follow_mode(gpui_kit::FollowMode::Tail);
+                            this.timeline_scrolled(cx);
+                            cx.notify();
+                        }
                     }
                 }))
                 .on_mouse_down(

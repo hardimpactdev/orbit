@@ -47,7 +47,9 @@ pub(crate) use timeline::TRANSCRIPT_INTERRUPTS_SQL;
 pub(crate) use timeline::TRANSCRIPT_ITEMS_SQL;
 pub(crate) use tx_read::CaptureFolder;
 pub(crate) use wakes::ThreadWakes;
-pub(crate) use write::{Draft, Instance, cap_inline_tool_output};
+pub(crate) use write::{
+    Draft, Instance, cap_inline_tool_output, cap_inline_tool_output_without_cold,
+};
 
 use lease::Owner;
 use schema::{ROW_EVENT_TYPES, SCHEMA, migrate};
