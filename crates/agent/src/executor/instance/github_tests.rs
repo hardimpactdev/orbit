@@ -294,6 +294,18 @@ async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
         4,
         "the denied path reached the agent"
     );
+    // Exactly the two helpers remain beside their folders: no staged copy, and no token in either.
+    let mut held = installed.guest_file_urls();
+    held.sort();
+    let mut expected = [
+        "/usr/local/bin",
+        "/usr/local/libexec",
+        &git_helper(),
+        GH_WRAPPER,
+    ]
+    .map(file_url);
+    expected.sort();
+    assert_eq!(held, expected);
     for file in [git_helper(), GH_WRAPPER.to_owned()] {
         let (owner, body) = installed.guest_file(&file_url(&file)).unwrap();
         assert_eq!(owner, (0, 0, 0o755), "{file} is root's and executable");
