@@ -29,14 +29,26 @@ struct File {
 /// The handoff IDs per `(instance, thread)`. Without a path they live only in memory.
 pub struct Handoffs {
     path: Option<PathBuf>,
-    threads: Mutex<Vec<Thread>>,
+    state: Mutex<State>,
+    /// The generation last written to disk. Held while writing, so an older snapshot never replaces a newer one; the
+    /// state stays free for readers meanwhile.
+    saved: Mutex<u64>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Least recently prompted first.
+    threads: Vec<Thread>,
+    /// Advances on every change to `threads`.
+    generation: u64,
 }
 
 impl Handoffs {
     pub(super) fn memory() -> Self {
         Self {
             path: None,
-            threads: Mutex::default(),
+            state: Mutex::default(),
+            saved: Mutex::default(),
         }
     }
 
@@ -58,55 +70,81 @@ impl Handoffs {
         };
         Self {
             path: Some(path),
-            threads: Mutex::new(threads),
+            state: Mutex::new(State {
+                threads,
+                generation: 0,
+            }),
+            saved: Mutex::default(),
         }
     }
 
     /// `handoff` is the newest handoff ID prompted on `thread` of `instance`. Kept on disk before it returns, when it
-    /// can be; a failed write is logged and the ID stays in memory.
+    /// can be; a failed write is logged, the ID stays in memory, and the next record writes again.
     pub(super) fn record(&self, instance: u64, thread: &str, handoff: &str) {
-        let mut threads = self
-            .threads
+        let (generation, threads) = {
+            let mut state = self.lock_state();
+            let threads = &mut state.threads;
+            let index = threads
+                .iter()
+                .position(|t| t.instance == instance && t.thread == thread);
+            // The same newest ID on the most recently prompted thread: nothing to change.
+            let unchanged = index.is_some_and(|index| {
+                index + 1 == threads.len()
+                    && threads[index]
+                        .handoffs
+                        .first()
+                        .is_some_and(|newest| newest == handoff)
+            });
+            if !unchanged {
+                let mut entry = match index {
+                    Some(index) => threads.remove(index),
+                    None => Thread {
+                        instance,
+                        thread: thread.to_owned(),
+                        handoffs: Vec::new(),
+                    },
+                };
+                entry.handoffs.retain(|known| known != handoff);
+                entry.handoffs.insert(0, handoff.to_owned());
+                entry.handoffs.truncate(PER_THREAD);
+                threads.push(entry);
+                if threads.len() > THREADS {
+                    let excess = threads.len() - THREADS;
+                    threads.drain(..excess);
+                }
+                state.generation += 1;
+            }
+            (state.generation, state.threads.clone())
+        };
+        let Some(path) = &self.path else {
+            return;
+        };
+        let mut saved = self
+            .saved
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut entry = match threads
-            .iter()
-            .position(|t| t.instance == instance && t.thread == thread)
-        {
-            Some(index) => threads.remove(index),
-            None => Thread {
-                instance,
-                thread: thread.to_owned(),
-                handoffs: Vec::new(),
-            },
-        };
-        let unchanged = entry
-            .handoffs
-            .first()
-            .is_some_and(|newest| newest == handoff);
-        entry.handoffs.retain(|known| known != handoff);
-        entry.handoffs.insert(0, handoff.to_owned());
-        entry.handoffs.truncate(PER_THREAD);
-        threads.push(entry);
-        if threads.len() > THREADS {
-            let excess = threads.len() - THREADS;
-            threads.drain(..excess);
-        }
-        if unchanged {
+        // Already on disk, by this record or a later one; or a failed write left it to this one.
+        if *saved >= generation {
             return;
         }
-        if let Some(path) = &self.path
-            && let Err(error) = save(path, &threads)
-        {
-            tracing::warn!(path = %path.display(), %error, "Conn handoff IDs not saved");
+        match save(path, &threads) {
+            Ok(()) => *saved = generation,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "Conn handoff IDs not saved");
+            }
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The handoff IDs prompted on `thread` of `instance`, newest first.
     pub(super) fn of(&self, instance: u64, thread: &str) -> Vec<String> {
-        self.threads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.lock_state()
+            .threads
             .iter()
             .find(|t| t.instance == instance && t.thread == thread)
             .map(|t| t.handoffs.clone())
@@ -170,6 +208,23 @@ mod tests {
         std::fs::write(&path, b"{corrupt").unwrap();
         let handoffs = Handoffs::open(path.clone());
         assert!(handoffs.of(7, "t1").is_empty());
+        handoffs.record(7, "t1", "h-1");
+        assert_eq!(Handoffs::open(path).of(7, "t1"), ["h-1"]);
+    }
+
+    /// A write that failed is retried by the next record, also one of the same newest ID.
+    #[test]
+    fn a_failed_write_is_retried_by_the_next_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("state");
+        std::fs::write(&blocker, b"not a folder").unwrap();
+        let path = blocker.join("conn-handoffs.json");
+        let handoffs = Handoffs::open(path.clone());
+        handoffs.record(7, "t1", "h-1");
+        assert_eq!(handoffs.of(7, "t1"), ["h-1"], "kept in memory");
+        assert!(!path.exists());
+
+        std::fs::remove_file(&blocker).unwrap();
         handoffs.record(7, "t1", "h-1");
         assert_eq!(Handoffs::open(path).of(7, "t1"), ["h-1"]);
     }

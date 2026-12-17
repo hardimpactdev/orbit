@@ -1771,7 +1771,7 @@ fn an_unusable_receipt_is_diagnosed_in_the_nudge_and_the_attention() {
         nudge(oversized),
         "receipt h-1: the receipt file is larger than 128 KiB"
     );
-    assert!(nudge(ReceiptFile::Invalid).contains("larger than 128 KiB or is not UTF-8"));
+    assert!(nudge(ReceiptFile::Invalid).contains("too large to relay once JSON-encoded"));
     assert_eq!(
         nudge(ReceiptFile::Unreadable),
         "receipt h-1: the receipt file could not be read"

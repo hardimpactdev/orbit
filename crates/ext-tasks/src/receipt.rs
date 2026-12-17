@@ -116,7 +116,7 @@ pub(crate) fn read<T: for<'de> Deserialize<'de>>(file: &ReceiptFile) -> Result<T
         ReceiptFile::Missing => Err("the receipt file is missing".into()),
         ReceiptFile::Unreadable => Err("the receipt file could not be read".into()),
         ReceiptFile::Invalid => {
-            Err("the receipt file is larger than 128 KiB or is not UTF-8 text".into())
+            Err("the receipt file is larger than 128 KiB, too large to relay once JSON-encoded (for example many control characters), or not UTF-8 text".into())
         }
         ReceiptFile::Present(text) if text.len() > MAX_RECEIPT_BYTES => {
             Err("the receipt file is larger than 128 KiB".into())
