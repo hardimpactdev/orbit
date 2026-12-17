@@ -90,13 +90,14 @@ async fn navigate(cx: &mut TestAppContext, app: &Entity<ConnApp>, action: Histor
     });
 }
 
-/// Waits, bounded, for a history page the last step requested; returns whether one was.
-fn settle_requested_page(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> bool {
-    let requested = cx.read(|cx| {
-        app.read(cx)
-            .selected_timeline()
-            .is_some_and(|t| t.loading_earlier || t.loading_newer)
-    });
+/// Waits, bounded, for an older page requested since `reads_before`; returns whether one was. A
+/// step that requested nothing returns at once.
+fn settle_requested_page(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    reads_before: usize,
+) -> bool {
+    let requested = cx.read(|cx| app.read(cx).threads.history.older_reads > reads_before);
     if requested {
         wait_until(cx, app, "the requested history page", |app, _| {
             app.selected_timeline()
@@ -480,10 +481,11 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
             }
         })
     });
-    let mut prev_min_ord = usize::MAX;
+    let mut prev_min_ord = cx.read(|cx| span(app.read(cx)).start);
     let mut reached_top = false;
 
     for step in 0..80 {
+        let reads_before = cx.read(|cx| app.read(cx).threads.history.older_reads);
         cx.update_window(window, |_, window, cx| {
             window.scroll(
                 "chat-timeline-scroll",
@@ -501,7 +503,7 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
         cx.run_until_parked();
         // A requested page arrives from the device thread: wait for it, so the steps cannot
         // outrun paging. A step that requested nothing goes on at once.
-        let fetched = settle_requested_page(cx, &app);
+        let fetched = settle_requested_page(cx, &app, reads_before);
         if fetched {
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
@@ -550,8 +552,13 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
             "step {step}: upward scroll must monotonically load older items (min_ord jumped {prev_min_ord} -> {min_ord})"
         );
         assert!(
-            !fetched || min_ord < prev_min_ord || !has_more,
+            !fetched || min_ord < prev_min_ord,
             "step {step}: a settled page moves the older edge ({prev_min_ord} -> {min_ord})"
+        );
+        assert_eq!(
+            cx.read(|cx| span(app.read(cx))),
+            min_ord..320,
+            "step {step}: loaded items stay in order without gaps"
         );
         prev_min_ord = prev_min_ord.min(min_ord);
         if !has_more {
@@ -573,6 +580,11 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
     assert_eq!(
         loaded_at_top, 320,
         "all 320 items must be loaded at the top"
+    );
+    assert_eq!(
+        cx.read(|cx| span(app.read(cx))),
+        0..320,
+        "item-0 to item-319 in order at the top"
     );
 
     // Scrolling back down must keep every loaded message in memory with zero Newer refetches
@@ -596,6 +608,11 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
         assert_eq!(
             count, 320,
             "down step {step}: scrolling down must never evict already-loaded messages"
+        );
+        assert_eq!(
+            cx.read(|cx| span(app.read(cx))),
+            0..320,
+            "down step {step}: item-0 to item-319 stay in order"
         );
         assert!(!has_more && !has_newer);
         if cx.read(|cx| chat.read(cx).reading_position().is_none()) {
@@ -691,4 +708,41 @@ async fn a_held_older_page_is_requested_once_while_scrolling_continues(cx: &mut 
         range.start
     );
     assert_eq!(range.end, 320, "the tail stays loaded");
+
+    // Unheld, the rest loads page by page, within the same 80-step bound.
+    let mut edge = range.start;
+    for step in requested_at + 1..80 {
+        if cx.read(|cx| {
+            !app.read(cx)
+                .selected_timeline()
+                .expect("timeline")
+                .has_more_history
+        }) {
+            break;
+        }
+        let reads_before = cx.read(|cx| app.read(cx).threads.history.older_reads);
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "chat-timeline-scroll",
+                ScrollDelta::Pixels(point(px(0.0), px(120.0))),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("scroll up");
+        cx.run_until_parked();
+        let fetched = settle_requested_page(cx, &app, reads_before);
+        let range = cx.read(|cx| span(app.read(cx)));
+        assert!(
+            !fetched || range.start < edge,
+            "step {step}: a page moves the older edge"
+        );
+        assert_eq!(range.end, 320, "step {step}: the tail stays loaded");
+        edge = range.start;
+    }
+    assert_eq!(
+        cx.read(|cx| span(app.read(cx))),
+        0..320,
+        "item-0 to item-319 in order once fully loaded"
+    );
 }
