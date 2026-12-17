@@ -3016,21 +3016,20 @@ fn converge_existing_containers_with_retry(
         {
             continue;
         }
-        let _instance =
-            container_instance(name).map(super::super::instance_lock::hold_preserving_activity);
-        let mut running = match status(name) {
-            Ok(live) => match actionable_running_state(live.as_deref(), is_nested) {
-                Some(running) => running,
-                None => continue,
-            },
-            Err(err) => {
-                fatal.push(format!("{project}/{name}: {setting}: {err}"));
-                continue;
-            }
-        };
-
         let mut attempt = 0;
         loop {
+            let instance_guard =
+                container_instance(name).map(super::super::instance_lock::hold_preserving_activity);
+            let running = match status(name) {
+                Ok(live) => match actionable_running_state(live.as_deref(), is_nested) {
+                    Some(running) => running,
+                    None => break,
+                },
+                Err(err) => {
+                    fatal.push(format!("{project}/{name}: {setting}: {err}"));
+                    break;
+                }
+            };
             match apply(name, running) {
                 Ok(true) => {
                     changed = true;
@@ -3052,22 +3051,12 @@ fn converge_existing_containers_with_retry(
                             error = %err,
                             "transient Incus 5xx during container maintenance; retrying"
                         );
+                        // Release the instance lock before sleeping so concurrent lifecycle
+                        // operations (sleep, destroy, deploy) are not blocked during backoff,
+                        // then re-acquire and re-read live status on the next iteration.
+                        drop(instance_guard);
                         sleep(delay);
-                        match status(name) {
-                            Ok(live) => {
-                                match actionable_running_state(live.as_deref(), is_nested) {
-                                    Some(now_running) => {
-                                        running = now_running;
-                                        continue;
-                                    }
-                                    None => break,
-                                }
-                            }
-                            Err(status_err) => {
-                                fatal.push(format!("{project}/{name}: {setting}: {status_err}"));
-                                break;
-                            }
-                        }
+                        continue;
                     }
                     let summary = format!("{project}/{name}: {setting}: {err}");
                     if is_host_level_incus_error(&err) {
@@ -6217,36 +6206,64 @@ mod tests {
 
     #[test]
     fn converge_existing_containers_skips_container_that_freezes_or_vanishes_during_retry() {
+        use crate::executor::instance_lock;
+
+        let freeze_id = 901_450;
+        let vanish_id = 901_451;
+        let idle = Duration::from_secs(3600);
         let items = vec![
-            json!({"name": "instance-200", "type": "container", "status": "Running"}),
-            json!({"name": "instance-201", "type": "container", "status": "Running"}),
+            json!({"name": format!("instance-{freeze_id}"), "type": "container", "status": "Running"}),
+            json!({"name": format!("instance-{vanish_id}"), "type": "container", "status": "Running"}),
         ];
         let mut status_calls: BTreeMap<String, usize> = BTreeMap::new();
+        let mut sleep_calls = 0usize;
         let (changed, problems) = converge_existing_containers_with_retry(
             &items,
             "orbit-instances",
             "no-dns/wait-online",
             false,
             &CONTAINER_CONVERGE_5XX_BACKOFF,
-            |_| {},
+            |_| {
+                sleep_calls += 1;
+                // Lock MUST be released during backoff sleep so concurrent lifecycle operations
+                // (e.g. sleep/destroy) can proceed before the next live status check.
+                let id = if sleep_calls == 1 {
+                    freeze_id
+                } else {
+                    vanish_id
+                };
+                assert!(
+                    instance_lock::try_hold_idle(id, idle).is_some(),
+                    "instance_lock must NOT be held across retry backoff sleep for instance-{id}"
+                );
+            },
             |name| {
                 let n = status_calls.entry(name.to_owned()).or_default();
                 *n += 1;
                 if *n == 1 {
                     Ok(Some("Running".into()))
-                } else if name == "instance-200" {
+                } else if name == format!("instance-{freeze_id}") {
                     Ok(Some("Frozen".into()))
                 } else {
                     Ok(None)
                 }
             },
-            |_, _| Err("incus.api_failed: HEAD /1.0/instances/x/files: HTTP 500".into()),
+            |name, _| {
+                // Lock MUST be held while `apply` runs.
+                let id = container_instance(name).expect("instance id");
+                assert!(
+                    instance_lock::try_hold_idle(id, idle).is_none(),
+                    "instance_lock must be held during apply for {name}"
+                );
+                Err("incus.api_failed: HEAD /1.0/instances/x/files: HTTP 500".into())
+            },
         )
         .expect("containers frozen/destroyed during retry should be cleanly skipped");
         assert!(!changed);
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(status_calls["instance-200"], 2);
-        assert_eq!(status_calls["instance-201"], 2);
+        assert_eq!(sleep_calls, 2);
+        assert_eq!(status_calls[&format!("instance-{freeze_id}")], 2);
+        assert_eq!(status_calls[&format!("instance-{vanish_id}")], 2);
     }
 
     #[test]
