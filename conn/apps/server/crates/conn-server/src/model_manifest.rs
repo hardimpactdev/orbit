@@ -5,7 +5,7 @@
 //! The server never fetches a manifest. At start it writes the bundled one to the state folder
 //! in the T3 server's cache format, `{"fetchedAtMs":<ms>,"manifest":<manifest>}`, and gives it
 //! to the providers (`conn_provider::LiveManifest`). New models reach users through an audit
-//! refresh of `bundled.json` (the `audit-t3-providers` skill) and a Conn Server release.
+//! refresh of `bundled.json` (the `audit-ai-cli-providers` skill) and a Conn Server release.
 //!
 //! `bundled.json` is hand-owned. It equals `apps/server/src/provider/model-manifest.json` at
 //! upstream T3 Code `1068d8a6c6`, Claude Fable 5.2's `fable-5-2` profile with Fast Mode included,

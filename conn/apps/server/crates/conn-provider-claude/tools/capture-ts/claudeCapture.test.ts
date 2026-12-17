@@ -1,6 +1,6 @@
 // Capture tool, not a test of the adapter. `run.sh` copies this file next to
-// ClaudeAdapterV2.test.ts in the monorepo and runs it with vitest. It feeds recorded `claude` CLI
-// transcripts (ndjson) through ClaudeAdapterV2 using the wake harness copied from that test file,
+// ClaudeAdapter.test.ts in the monorepo and runs it with vitest. It feeds recorded `claude` CLI
+// transcripts (ndjson) through the T3 Claude adapter using the wake harness copied from that test file,
 // and writes the events the adapter emitted. See README.md.
 // @effect-diagnostics nodeBuiltinImport:off -- workflow fixtures use files and the fake Claude CLI uses Node streams
 import * as NodeFS from "node:fs";
@@ -44,7 +44,11 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import { type ClaudeModelCatalog } from "../../provider/ClaudeModelCatalog.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
+// run.sh fills in the adapter module (`ClaudeAdapter.ts`, or `ClaudeAdapter.ts` before
+// upstream #55591) and tools/t3-exports.mjs, which resolves the renamed exports. Type names
+// follow current upstream; types are erased at run time, so either layout runs.
+import * as ClaudeAdapter from "__T3_CLAUDE_ADAPTER__";
+import { t3Export } from "__T3_EXPORTS__";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => ({
   ...(await importOriginal<typeof ClaudeSdk>()),
@@ -61,11 +65,18 @@ beforeEach(() => {
 
 const DEFAULT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
 const CLAUDE_TEST_MODEL_SELECTION = {
-  instanceId: ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER),
+  instanceId: ProviderInstanceId.make(ClaudeAdapter.CLAUDE_PROVIDER),
   model: "claude-sonnet-4-6",
   options: [{ id: "effort", value: "ultrathink" }],
 } satisfies ModelSelection;
-const CLAUDE_TEST_RUNTIME_POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+const makeClaudeAdapter = t3Export([ClaudeAdapter], "makeClaudeAdapter", "makeClaudeAdapterV2");
+const RuntimePolicy = t3Export(
+  [ProviderAdapter],
+  "ProviderAdapterRuntimePolicy",
+  "ProviderAdapterV2RuntimePolicy",
+);
+
+const CLAUDE_TEST_RUNTIME_POLICY = RuntimePolicy.make({
   runtimeMode: "full-access",
   interactionMode: "default",
   cwd: "/workspace",
@@ -83,7 +94,7 @@ function makeClaudeTestAppThread(input: {
     id: input.threadId,
     projectId: ProjectId.make(`project-${input.threadId}`),
     title: "Claude attachment test",
-    providerInstanceId: ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER),
+    providerInstanceId: ProviderInstanceId.make(ClaudeAdapter.CLAUDE_PROVIDER),
     modelSelection: CLAUDE_TEST_MODEL_SELECTION,
     runtimeMode: input.runtimeMode ?? "full-access",
     interactionMode: "default",
@@ -112,14 +123,14 @@ function makeClaudeTestTurnInput(input: {
   readonly now: DateTime.Utc;
   readonly attemptId: RunAttemptId;
   readonly text: string;
-  readonly attachments: ProviderAdapter.ProviderAdapterV2TurnInput["message"]["attachments"];
+  readonly attachments: ProviderAdapter.ProviderAdapterTurnInput["message"]["attachments"];
   readonly providerTurnOrdinal?: number;
   readonly nativeThreadHasTurns?: boolean;
-  readonly messageCreatedBy?: ProviderAdapter.ProviderAdapterV2TurnInput["message"]["createdBy"];
-  readonly messageCreationSource?: ProviderAdapter.ProviderAdapterV2TurnInput["message"]["creationSource"];
+  readonly messageCreatedBy?: ProviderAdapter.ProviderAdapterTurnInput["message"]["createdBy"];
+  readonly messageCreationSource?: ProviderAdapter.ProviderAdapterTurnInput["message"]["creationSource"];
   readonly modelSelection?: ModelSelection;
-  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
-}): ProviderAdapter.ProviderAdapterV2TurnInput {
+  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
+}): ProviderAdapter.ProviderAdapterTurnInput {
   return {
     appThread: makeClaudeTestAppThread({
       ...input,
@@ -178,22 +189,22 @@ const makeChangeSignal = Effect.gen(function* () {
 });
 
 const makeWakeHarnessWithOptions = (options?: {
-  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
   readonly close?: (sdkMessages: Queue.Queue<SDKMessage>) => Effect.Effect<void>;
-  readonly interrupt?: Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
-  readonly setPermissionMode?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["setPermissionMode"];
-  readonly applyFlagSettings?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["applyFlagSettings"];
+  readonly interrupt?: Effect.Effect<void, ClaudeAdapter.ClaudeAgentSdkQueryRunnerError>;
+  readonly setPermissionMode?: ClaudeAdapter.ClaudeAgentSdkQuerySession["setPermissionMode"];
+  readonly applyFlagSettings?: ClaudeAdapter.ClaudeAgentSdkQuerySession["applyFlagSettings"];
   readonly stopTask?: (
     taskId: string,
-  ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
+  ) => Effect.Effect<void, ClaudeAdapter.ClaudeAgentSdkQueryRunnerError>;
   readonly backgroundTasks?: (
     toolUseId: string,
-  ) => Effect.Effect<boolean, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
+  ) => Effect.Effect<boolean, ClaudeAdapter.ClaudeAgentSdkQueryRunnerError>;
   readonly mcp?: Pick<
-    ClaudeAdapterV2.ClaudeAgentSdkQuerySession,
+    ClaudeAdapter.ClaudeAgentSdkQuerySession,
     "mcpServerStatus" | "readMcpResource" | "callMcpTool"
   > &
-    Partial<Pick<ClaudeAdapterV2.ClaudeAgentSdkQuerySession, "listPermissionRules">>;
+    Partial<Pick<ClaudeAdapter.ClaudeAgentSdkQuerySession, "listPermissionRules">>;
   readonly environment?: NodeJS.ProcessEnv;
   readonly subagentLaunchToolUseId?: string;
   readonly subagentModel?: string;
@@ -201,7 +212,7 @@ const makeWakeHarnessWithOptions = (options?: {
   readonly settings?: ClaudeSettings;
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
   readonly freshQueueOnReopen?: boolean;
-  readonly forkSession?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["forkSession"];
+  readonly forkSession?: ClaudeAdapter.ClaudeAgentSdkQueryRunnerShape["forkSession"];
   readonly allocateSessionId?: Effect.Effect<string>;
   readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
   readonly promptSuggestions?: boolean;
@@ -235,31 +246,31 @@ const makeWakeHarnessWithOptions = (options?: {
       yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
     const terminalReceipts =
       yield* Queue.unbounded<
-        Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn.terminal" }>
+        Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn.terminal" }>
       >();
     const subagentReceipts =
       yield* Queue.unbounded<
-        Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "subagent.updated" }>
+        Extract<ProviderAdapter.ProviderAdapterEvent, { type: "subagent.updated" }>
       >();
     const systemNoticeReceipts =
       yield* Queue.unbounded<
-        Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn_item.updated" }>
+        Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn_item.updated" }>
       >();
     const runtimeRequestReceipts =
       yield* Queue.unbounded<
-        Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "runtime_request.updated" }>
+        Extract<ProviderAdapter.ProviderAdapterEvent, { type: "runtime_request.updated" }>
       >();
     const planReceipts =
       yield* Queue.unbounded<
-        Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "plan.updated" }>
+        Extract<ProviderAdapter.ProviderAdapterEvent, { type: "plan.updated" }>
       >();
     const providerThreadReceipts =
       yield* Queue.unbounded<
-        Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "provider_thread.updated" }>
+        Extract<ProviderAdapter.ProviderAdapterEvent, { type: "provider_thread.updated" }>
       >();
-    let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
-    const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-      instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+    let openedOptions: ClaudeAdapter.ClaudeAgentSdkQueryOptions | undefined;
+    const adapter = yield* makeClaudeAdapter({
+      instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: options?.settings ?? DEFAULT_CLAUDE_SETTINGS,
       ...(options?.modelCatalog === undefined ? {} : { modelCatalog: options.modelCatalog }),
       environment: options?.environment ?? {},
@@ -383,7 +394,7 @@ const makeWakeHarnessWithOptions = (options?: {
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       runtimePolicy: options?.runtimePolicy ?? CLAUDE_TEST_RUNTIME_POLICY,
     });
-    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
     yield* runtime.events.pipe(
       Stream.runForEach((event) =>
         Effect.gen(function* () {
@@ -419,7 +430,7 @@ const makeWakeHarnessWithOptions = (options?: {
       events.filter(
         (
           event,
-        ): event is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn.terminal" }> =>
+        ): event is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn.terminal" }> =>
           event.type === "turn.terminal",
       );
     return {
@@ -477,7 +488,7 @@ const RUNTIME_MODE: Record<string, "full-access" | "approval-required"> = {
 };
 type Line = { dir: string; msg: any };
 
-describe("capture ClaudeAdapterV2 events from recorded CLI transcripts", () => {
+describe("capture T3 Claude adapter events from recorded CLI transcripts", () => {
   it.effect.each(NAMES)("%s", (name) =>
     Effect.gen(function* () {
       if (CLI_DIR === undefined || OUT_DIR === undefined) {
@@ -491,7 +502,7 @@ describe("capture ClaudeAdapterV2 events from recorded CLI transcripts", () => {
         (l) => typeof l.msg.session_id === "string" && l.msg.session_id !== "",
       )!.msg.session_id as string;
       const runtimeMode = RUNTIME_MODE[name] ?? "full-access";
-      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      const runtimePolicy = RuntimePolicy.make({
         runtimeMode,
         interactionMode: "default",
         cwd: "/workspace",

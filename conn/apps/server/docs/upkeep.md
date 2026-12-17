@@ -1,8 +1,10 @@
 # Upkeep: keep the Conn Server in step with upstream T3
 
 CI runs only native checks: `tools/check.sh` needs nothing outside `apps/server` and no
-TypeScript. The comparisons against the T3 server are the audit kit, `tools/audit.sh`, which
-the `audit-t3-providers` skill runs. No step calls a model.
+TypeScript. Vendor CLI and SDK releases are checked by the monorepo-root
+`audit-ai-cli-providers` skill (`.agents/skills/audit-ai-cli-providers/`); the vendor's official
+CLI or SDK is the reference. The comparisons against the T3 server are its optional reference
+check, the audit kit `tools/audit.sh`. No step calls a model.
 
 ## When the checks run
 
@@ -48,13 +50,17 @@ them per part.
 
 ## The audit
 
-Use the `audit-t3-providers` skill to review provider changes in the upstream project. The scope is the
+The `audit-ai-cli-providers` skill reviews provider changes in the upstream project as an
+optional reference check. T3 shows candidates; confirm each against the vendor's CLI or SDK
+before porting, and never port T3-only server, storage or UI machinery. The scope is the
 container profile, the areas `docs/orbit-profile.md` rates needed or useful.
 
 `tools/audit.sh [--from <sha> --to <sha>]` runs, with the canary:
 
 - the provider comparisons: Codex, Claude, ACP (Grok) and Antigravity conformance; the Codex,
-  Claude and Grok probe conformance; the Claude T3 replay; the T3 fixture replay;
+  Claude and Grok probe conformance; the Claude T3 replay; the T3 fixture replay. T3 retired
+  Grok ACP in #46363, so the two Grok comparisons run only at a revision that still has
+  `packages/provider-grok`, such as the checkpoint. Elsewhere the summary lists them as skipped;
 - `provider-auth-diff` and `textgen-diff`;
 - the frozen model catalogs (`--check`) and the Claude Agent SDK pin (`tools/sdk-pin.mjs`);
 - with `--from` and `--to`, `tools/bump-report.mjs`: the upstream commits in that range for
@@ -84,8 +90,9 @@ The capture tools (`crates/conn-provider-codex/tools/capture-ts-events.mjs`,
 `crates/conn-provider-claude/tools/capture-ts/run.sh`) bring new upstream fixtures into the
 provider crates' `testdata`; `tools/reference-events.mjs` then puts back every reference file
 whose events did not change, so `git diff` shows only real changes. The catalog generators
-without `--check` refresh the Codex, Antigravity and Claude catalogs, and a copy of the T3
-server's `model-manifest.json` refreshes `crates/conn-server/src/model_manifest/bundled.json`.
+without `--check` refresh the Codex, Antigravity and Claude catalogs. Merge the T3 server's
+`model-manifest.json` into `crates/conn-server/src/model_manifest/bundled.json`; never copy it
+over, because Conn keeps its own `grok` entry, which T3 no longer has.
 The `cargo test` replays then hold them in CI. New models reach users with a Conn Server
 release.
 
@@ -95,7 +102,7 @@ release.
 | --- | --- | --- |
 | `codex conformance`, `claude conformance` | What a CLI is sent moved upstream (argv, environment, the spawn script, a prompt text) | Follow the adapter commits in the report. The diff names the field. A launch difference is a defect, never a listed exception. |
 | `claude t3-replay` | A T3 Claude transcript changed its result | Fix the session; if it is a known gap, list it in `crates/conn-provider-claude/tools/t3-replay/expected-failures.txt` with the reason. A listed one that passes fails too: remove it. |
-| `claude catalog --check` and the other catalogs | T3's bundled models moved | Run the generator without `--check`, and refresh `bundled.json`. |
+| `claude catalog --check` and the other catalogs | T3's bundled models moved | Run the generator without `--check`, and merge the change into `bundled.json`, keeping Conn's `grok` entry. |
 | `sdk pin` | T3 moved its Claude Agent SDK | Move `helpers/sdk-host/package.json` and `npm install`, then rerun the Claude tools and the capture. |
 
 ## When a check is red

@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { t3Export } from "./t3-exports.mjs";
 import {
+  t3AdapterModule,
+  t3OptionalServerModule,
   t3ServerFixtureFile,
   t3ServerRelativeImport,
   t3ServerTestkitDir,
@@ -170,6 +173,80 @@ test("fails meaningfully on missing fixtures, ambiguous layouts, and uninstalled
   mkdirSync(join(missing.checkout, "node_modules/vite-plus/bin"), { recursive: true });
   writeFileSync(join(missing.checkout, "node_modules/vite-plus/bin/vp"), "#!/usr/bin/env node\n");
   assert.equal(t3VpBin(missing.checkout), join(missing.checkout, "node_modules/vite-plus/bin/vp"));
+});
+
+test("resolves adapter modules before and after upstream dropped the V2 suffix (#55591)", (t) => {
+  const adapters = "apps/server/src/orchestration-v2/Adapters";
+  const legacy = makeUpstreamCheckout(t, {
+    [`${adapters}/ClaudeAdapterV2.ts`]: "export {};\n",
+    [`${adapters}/CodexAdapterV2.testkit.ts`]: "export {};\n",
+  });
+  assert.equal(t3AdapterModule("ClaudeAdapter.ts", legacy.checkout), "src/orchestration-v2/Adapters/ClaudeAdapterV2.ts");
+  assert.equal(
+    t3AdapterModule("CodexAdapter.testkit.ts", legacy.checkout),
+    "src/orchestration-v2/Adapters/CodexAdapterV2.testkit.ts",
+  );
+  assert.equal(t3OptionalServerModule("src/orchestration-v2/Adapters/CodexAdapterSupport.ts", legacy.checkout), null);
+
+  const current = makeUpstreamCheckout(t, {
+    [`${adapters}/ClaudeAdapter.ts`]: "export {};\n",
+    [`${adapters}/CodexAdapter.testkit.ts`]: "export {};\n",
+    [`${adapters}/CodexAdapterSupport.ts`]: "export {};\n",
+  });
+  assert.equal(t3AdapterModule("ClaudeAdapter.ts", current.checkout), "src/orchestration-v2/Adapters/ClaudeAdapter.ts");
+  assert.equal(
+    t3AdapterModule("CodexAdapter.testkit.ts", current.checkout),
+    "src/orchestration-v2/Adapters/CodexAdapter.testkit.ts",
+  );
+  assert.equal(
+    t3OptionalServerModule("src/orchestration-v2/Adapters/CodexAdapterSupport.ts", current.checkout),
+    "src/orchestration-v2/Adapters/CodexAdapterSupport.ts",
+  );
+  const cli = spawnSync(process.execPath, [join(import.meta.dirname, "t3.mjs"), "--adapter", "ClaudeAdapter.ts"], {
+    env: current.env,
+    encoding: "utf8",
+  });
+  assert.equal(cli.status, 0);
+  assert.equal(cli.stdout.trim(), "src/orchestration-v2/Adapters/ClaudeAdapter.ts");
+
+  // Neither or both spellings is a setup gap, never a guess. Only an optional module may be absent.
+  assert.throws(
+    () => t3AdapterModule("AntigravityAdapter.ts", current.checkout),
+    /No upstream T3 adapter module .*AntigravityAdapter\.ts and AntigravityAdapterV2\.ts/,
+  );
+  assert.equal(t3AdapterModule("GrokAdapter.testkit.ts", current.checkout, { optional: true }), null);
+  const both = makeUpstreamCheckout(t, {
+    [`${adapters}/ClaudeAdapter.ts`]: "export {};\n",
+    [`${adapters}/ClaudeAdapterV2.ts`]: "export {};\n",
+  });
+  assert.throws(() => t3AdapterModule("ClaudeAdapter.ts", both.checkout), /Ambiguous upstream T3 adapter/);
+  assert.throws(
+    () => t3AdapterModule("ClaudeAdapter.ts", both.checkout, { optional: true }),
+    /Ambiguous upstream T3 adapter/,
+  );
+  assert.throws(() => t3AdapterModule("../ClaudeAdapter.ts", current.checkout), /Not an adapter module name/);
+  const missingCli = spawnSync(process.execPath, [join(import.meta.dirname, "t3.mjs"), "--adapter", "AntigravityAdapter.ts"], {
+    env: current.env,
+    encoding: "utf8",
+  });
+  assert.equal(missingCli.status, 2);
+  assert.match(missingCli.stderr, /No upstream T3 adapter module/);
+});
+
+test("t3Export takes one export under its current or legacy name from any module", () => {
+  const make = () => {};
+  const factory = {};
+  assert.equal(t3Export([{ makeClaudeAdapterV2: make }], "makeClaudeAdapter", "makeClaudeAdapterV2"), make);
+  assert.equal(t3Export([{ makeClaudeAdapter: make }], "makeClaudeAdapter", "makeClaudeAdapterV2"), make);
+  // A re-export of the same binding (adapter and *AdapterSupport.ts) is one export.
+  assert.equal(t3Export([{ layer: factory }, { layer: factory }], "layer"), factory);
+  assert.equal(t3Export([{}, { layer: factory }], "layer"), factory);
+  assert.throws(() => t3Export([{}, {}], "makeClaudeAdapter", "makeClaudeAdapterV2"), /no export makeClaudeAdapter or makeClaudeAdapterV2/);
+  assert.throws(
+    () => t3Export([{ makeClaudeAdapter: make, makeClaudeAdapterV2: () => {} }], "makeClaudeAdapter", "makeClaudeAdapterV2"),
+    /different values/,
+  );
+  assert.throws(() => t3Export([{ layer: factory }, { layer: {} }], "layer"), /different values/);
 });
 
 test("t3-checkout.sh validates --rev before touching the network", () => {

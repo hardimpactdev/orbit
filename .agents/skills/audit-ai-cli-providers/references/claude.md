@@ -1,8 +1,8 @@
 # Claude Code and Claude Agent SDK
 
-Track two independent npm stable releases. For new releases resolve each exact version and tarball through the official registry, verify `dist.integrity` (SHA-512) before extraction and record the digest.
+Track two independent npm packages. The scanner follows each package's `latest` dist-tag. Claude Code also publishes a slower `stable` dist-tag; the Agent SDK has only `latest` and `next`. Name the dist-tag of every candidate, and never call a `latest` build stable. For a new release, resolve the exact version and tarball through the official registry, verify npm's `dist.integrity` (SHA-512) before extraction and record it.
 
-- **CLI** — Use [`@anthropic-ai/claude-code-linux-x64`](https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest) for Linux x64 glibc and the `claude-code` control in [core.yaml](../../../../../crates/core-yaml/core.yaml). Check the pinned tarball SHA-256 too. Flag platform publication lag.
+- **CLI** — Use [`@anthropic-ai/claude-code-linux-x64`](https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest) for Linux x64 glibc and the `claude-code` control in [core.yaml](../../../../crates/core-yaml/core.yaml). That pin is the SHA-256 of the same tarball: check it separately, never against the SHA-512. Flag platform publication lag.
 - **SDK** — Compare [`@anthropic-ai/claude-agent-sdk`](https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/latest) with `helpers/sdk-host/package.json` and the exact module’s `version`, `resolved` and `integrity` in `package-lock.json` there. Preserve `.npmrc` exclusions. Optional bundled CLIs and the helper build lock are separate.
 
 The [saved comparison](saved-comparison.md) uses the **prior** CLI pin `2.1.337` at `3fbc89be^` as control. The current CLI pin `2.1.346` equals the saved candidate. Keep the helper and lock at `0.3.321`. SDK `0.3.346` is a separate package proof input. The saved CLI control has only the prior trusted archive SHA-256. The launcher checks that digest. Do not claim npm SHA-512 verification for this control without separately checking the exact version’s published integrity. The other three saved inputs have npm SHA-512 values.
@@ -11,7 +11,7 @@ Run the control pair. Change only the CLI with the locked SDK, or only the SDK w
 
 ## Run the isolated proof
 
-From `conn/apps/server/` use [the launcher](../../../../apps/server/tools/upkeep/claude-proof.sh) on a dedicated Linux x86_64 Orbit feature Instance. It needs the Orbit Node runtime, GNU tar, git, a real `conn-server` binary and noninteractive sudo for private namespaces and a temporary root. Caller-side observation modes (`--from-state` and `--from-rerun`) download the exact pinned npm tarballs via `curl` before entering the offline sandbox; 13-argument mode is completely offline. Run the launcher as the ordinary user. It stages a private executable copy of the Station binary without mutating the source (a mode `0400` binary works as-is). If isolation fails, stop and report the gap.
+From `conn/apps/server/` use [the launcher](../../../../conn/apps/server/tools/upkeep/claude-proof.sh) on a dedicated Linux x86_64 Orbit feature Instance. It needs the Orbit Node runtime, GNU tar, git, a real `conn-server` binary and noninteractive sudo for private namespaces and a temporary root. Caller-side observation modes (`--from-state` and `--from-rerun`) download the exact pinned npm tarballs via `curl` before entering the offline sandbox; 13-argument mode is completely offline. Run the launcher as the ordinary user. It stages a private executable copy of the Station binary without mutating the source (a mode `0400` binary works as-is). If isolation fails, stop and report the gap.
 
 Always pass **absolute paths** for `STATE`, `STATION`, rerun JSON files, and local archives. Run `--self-test` first.
 
@@ -87,9 +87,9 @@ Each pair runs in its own fresh temporary `HOME`, `--state-dir`, git repository,
 - **Required-field MCP elicitation form support remains unclaimed.** Only field-less consent elicitation (`requestedSchema: { type: "object", properties: {} }`) is supported as an approval card and exercised here; Station cancels forms with required arbitrary fields.
 - Does not cover `CONN_CLAUDE_STATUS_PROBE=on`, blocking Stop hooks, late background notifications, model ledger restoration around CLI 2.1.280, `sdk-host` non-query helpers (`forkSession`, `getSessionMessages`, `getSubagentMessages`, `resolveSettings`) or SIGKILL teardown.
 
-## Native replay and T3 checks
+## Native replay and optional T3 checks
 
-From `conn/apps/server/` run the native replay first. With T3 prepared, compare the lock, SDK against a stub CLI, and recorded transcripts. The pin check reads files only.
+From `conn/apps/server/` run the native replay first. The other three commands are the optional [T3 reference check](t3-comparison.md) and need a prepared checkout: the SDK lock, the SDK against a stub CLI, and T3's recorded transcripts. The pin check reads files only.
 
 ```sh
 cargo test --locked -p conn-provider-claude replay_tests
