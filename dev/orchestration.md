@@ -2,6 +2,11 @@
 
 These rules apply to Orbit implementation, review and documentation. `AGENTS.orbit.md` and `docs/design/architecture-charter.md` apply first.
 
+Two kinds of review exist, and their rules differ:
+
+- **Family reviews** are manual. An orchestrator starts them for a family or slice. The rules under [Reviews](#reviews-1-pass-blockers-only) and [Machine routing and concurrency](#machine-routing-and-concurrency) apply to them: one fresh static reviewer, no Cargo builds, at most 2 passes, and the model policy listed there.
+- **Task reviews** are automated. `crates/ext-tasks` runs them for each Orbit task. By default one reviewer agent serves the whole task, as the Project's `task_orchestration` setting says. After the third change request on the same work, the task stops with `needs_attention` `review_limit` and waits for `task:start`. `ext-tasks` picks the implementer and reviewer models. The rules in this file do not change task reviews.
+
 ## Feature workflow
 
 Every feature and every behavior change goes through the four stages in `AGENTS.orbit.md` ("Feature workflow"), in this order: **Discuss → Get the Mermaid flowchart right → Implement → Prove via a reproducible Swamp workflow.** The orchestrator owns the order; nothing below changes it.
@@ -51,7 +56,7 @@ Run docs, reviews, Gateway, proto and Linux crate checks in feature Instances. U
 
 - **Beast and Shark feature Instances:** Run compiling Orbit Cargo commands through `dev/cargo.sh`. The wrapper manages shared build slots and warm caches. Use an on-disk target for Linux builds.
 - **Sabre:** Strictly for fan-out proof clones — never compiles Rust.
-- **Concurrency & models:** Keep **4–6 total implementation workers** active across Mac + Beast + Shark (no artificial per-slice freeze while slots are idle). Locked model composition (apply to all new spawns; let running agents finish):
+- **Concurrency & models (manual orchestration only):** Keep **4–6 total implementation workers** active across Mac + Beast + Shark (no artificial per-slice freeze while slots are idle). Locked model composition (apply to all new spawns; let running agents finish):
   - **Main orchestrator:** Antigravity `gemini-4-neon` (`thought_level: xhigh`)
   - **Sub-orchestrators (slices, reviews, docs, extensions):** Antigravity `gemini-4-neon` (`thought_level: high`)
   - **Implementer workers:** Codex `gpt-6.2-sol` (`reasoningEffort: high`, `serviceTier: default`)
@@ -59,6 +64,8 @@ Run docs, reviews, Gateway, proto and Linux crate checks in feature Instances. U
 - Never use WireGuard addresses for LAN transfers. Never touch the running old Orbit's Instances, Processes or nodes, and never restart a host.
 
 ## Reviews (1 pass, blockers only)
+
+These rules apply to manual family reviews. Automated task reviews follow `crates/ext-tasks`.
 
 Reviews catch real bugs on Round 1; multi-round chases destroy velocity. Enforce a strict ceiling:
 
