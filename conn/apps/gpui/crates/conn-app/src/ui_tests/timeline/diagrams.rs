@@ -41,7 +41,7 @@ fn fence(body: &str) -> String {
     format!("```mermaid\n{body}\n```")
 }
 
-fn assistant(id: &str, markdown: String, streaming: bool) -> TimelineEntry {
+pub(super) fn assistant(id: &str, markdown: String, streaming: bool) -> TimelineEntry {
     TimelineEntry::Assistant {
         id: id.to_owned(),
         markdown,
@@ -56,7 +56,7 @@ fn assistant(id: &str, markdown: String, streaming: bool) -> TimelineEntry {
     }
 }
 
-fn show(
+pub(super) fn show(
     cx: &mut TestAppContext,
     app: &Entity<ConnApp>,
     thread_id: &str,
@@ -74,7 +74,7 @@ fn show(
 }
 
 /// Every element labelled `label`, top to bottom.
-fn all_labelled(
+pub(super) fn all_labelled(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     label: &str,
@@ -92,7 +92,7 @@ fn all_labelled(
     .expect("mounted window")
 }
 
-fn count(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) -> usize {
+pub(super) fn count(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) -> usize {
     all_labelled(cx, window, label).len()
 }
 
@@ -108,7 +108,7 @@ fn click_at(cx: &mut TestAppContext, window: AnyWindowHandle, at: Point<Pixels>)
     cx.run_until_parked();
 }
 
-fn click_nth(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str, nth: usize) {
+pub(super) fn click_nth(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str, nth: usize) {
     let all = all_labelled(cx, window, label);
     let at = *all
         .get(nth)
@@ -117,7 +117,11 @@ fn click_nth(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str, nth:
 }
 
 /// Scrolls the transcript to its first row's top.
-fn to_top(cx: &mut TestAppContext, window: AnyWindowHandle, chat: &Entity<crate::chat::ChatView>) {
+pub(super) fn to_top(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    chat: &Entity<crate::chat::ChatView>,
+) {
     cx.update(|cx| {
         chat.update(cx, |chat, cx| {
             chat.set_scroll_top_for_test(
@@ -132,7 +136,7 @@ fn to_top(cx: &mut TestAppContext, window: AnyWindowHandle, chat: &Entity<crate:
     settle_timeline(cx, window);
 }
 
-fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+pub(super) fn clipboard(cx: &mut TestAppContext) -> Option<String> {
     cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
 }
 

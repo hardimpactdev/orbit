@@ -55,6 +55,7 @@ impl ChatView {
             self.wrapped_code_keys.clear();
             self.copied_code_blocks.clear();
             self.diagrams.clear();
+            self.diff_fences.clear();
             self.sender_views.clear();
             self.toc_hovered_slot = None;
             self.toc_pinned_slot = None;
@@ -89,6 +90,7 @@ impl ChatView {
             self.wrapped_code_keys.clear();
             self.copied_code_blocks.clear();
             self.diagrams.clear();
+            self.diff_fences.clear();
             self.sender_views.clear();
             self.toc_hovered_slot = None;
             self.toc_pinned_slot = None;
