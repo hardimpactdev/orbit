@@ -17,9 +17,10 @@ sequenceDiagram
   %% not built yet: task_workspace_routed setting on project:update
   C->>G: Update a Project<br/>PATCH /api/v1/projects/{project}
   %%> Request:
-  %%> - `PATCH /api/v1/projects/{project}` and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`)
-  %%> - omitted fields stay unchanged; unknown fields and `null` values (other than `instructions: null`, which clears instructions) are refused (`422 validation.failed`)
-  %%> - with the Tasks extension enabled, the request may also set its Project settings `task_orchestration`, `task_pr_mode`, `task_check` and `task_runner`; `task_check` takes a nonblank command of at most 8192 bytes, or `null` to clear it
+  %%> - `PATCH /api/v1/projects/{project}` and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`, `mail`, `php_version`, `bun_version`, `nested_fleet`)
+  %%> - omitted fields stay unchanged; `null` clears `instructions`, `php_version`, `bun_version` and `nested_fleet`; unknown fields and `null` for any other core field are refused (`422 validation.failed`)
+  %%> - with the Tasks extension enabled, the request may also set its Project settings `task_orchestration`, `task_pr_mode`, `task_check` and `task_runner`, and each takes `null`: `task_orchestration: null` goes back to the defaults, `task_pr_mode: null` drops the Project's mode so the Gateway default applies, `task_check: null` clears the check, and `task_runner: null` clears the runner; `task_check` otherwise takes a nonblank command of at most 8192 bytes
+  %%> - a Tasks setting while the Tasks extension is disabled is refused (`409 extension.disabled`)
   Note over G: Authenticate and load Project<br/>WireGuard peer · lookup by slug
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`)
@@ -60,6 +61,6 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`
-    %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, or `project.nested_fleet_in_use`
+    %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, `project.nested_fleet_in_use`, or `extension.disabled`
     %%> - `422 project.update_required`, `project.code_update_separate`, or `validation.failed`
   end

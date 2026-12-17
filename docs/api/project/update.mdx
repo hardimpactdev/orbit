@@ -8,7 +8,7 @@ description: "Update one or more fields on a Project."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields and `null` values are rejected with `422`, except `instructions: null`, which clears the instructions.
+- **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields are rejected with `422`. `null` clears `instructions`, `php_version`, `bun_version`, and `nested_fleet`, and, with the Tasks extension enabled, resets its Project settings `task_orchestration`, `task_pr_mode`, `task_check`, and `task_runner`. `null` for any other field is rejected with `422`.
 - **Rules**:
   - Send at least one updatable field (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, or `instructions`). An empty body returns `422` (`project.update_required`).
   - A `generic` Project can become a repository Project once, through a conversion request (see [Converting a generic Project](#converting-a-generic-project)). A repository Project can never become `generic`: sending `type: "generic"` to it fails validation.
@@ -93,5 +93,5 @@ A refused conversion changes nothing: every check runs before the Project is sav
 | `409` | `project.root_in_use` | An Instance inherits the Project's root. |
 | `422` | `project.update_required` | Request body contained no updatable fields. |
 | `422` | `project.code_update_separate` | `code` was combined with source fields, or with a conversion from `generic`, in one request. |
-| `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid, `null` (other than `instructions`), unknown, or disallowed for the Project type (per-field messages in `error.details`). |
+| `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid, `null` where the field cannot be cleared, unknown, or disallowed for the Project type (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
