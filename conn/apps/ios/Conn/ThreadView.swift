@@ -144,6 +144,10 @@ struct ThreadView: View {
             // The stack gap and 1 pt end marker under the last row, whatever floats above the composer.
             bottomPadding: ThreadFeed.spacing + 2,
             forceJump: readingHistory,
+            hasEarlier: snapshot?.hasEarlier == true,
+            loadingEarlier: snapshot?.loadingEarlier == true,
+            hasNewer: snapshot?.hasNewer == true,
+            loadingNewer: snapshot?.loadingNewer == true,
             hasContent: snapshot != nil,
             scrollRequest: store.openThreadId == threadId ? store.feedScroll : nil,
             chrome: chrome,
