@@ -329,26 +329,28 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_adopt_failure_rejects_non_tcp_and_closes_inherited_fd() {
+        use std::io::Read;
         use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
 
-        use rustix::process::{PidfdFlags, PidfdGetfdFlags, getpid, pidfd_getfd, pidfd_open};
-
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+        let (mut reader, writer) = UnixStream::pair().expect("unix stream pair");
+        reader.set_nonblocking(true).expect("nonblocking reader");
         // Transfer ownership to the simulated inherited fd range so the RAII guard closes it.
-        let raw_fd = udp.into_raw_fd();
+        let raw_fd = writer.into_raw_fd();
         let err = adopt_tcp_listener_range(raw_fd, raw_fd, 1)
-            .expect_err("UDP socket must be rejected as non-TCP");
+            .expect_err("AF_UNIX socket must be rejected as non-TCP");
         assert_eq!(
             err.kind(),
             io::ErrorKind::InvalidInput,
             "non-TCP socket yields InvalidInput"
         );
-        let me = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open self");
-        let probe = pidfd_getfd(&me, raw_fd, PidfdGetfdFlags::empty());
+        // Peer EOF depends on the kernel open-file-description refcount rather than the raw fd
+        // integer, making this check immune to concurrent test threads reusing `raw_fd`.
+        let mut buf = [0u8; 1];
         assert_eq!(
-            probe.err(),
-            Some(rustix::io::Errno::BADF),
-            "adopt_tcp_listener must close inherited raw fd even on error"
+            reader.read(&mut buf).expect("read peer after close"),
+            0,
+            "adopt_tcp_listener_range must close inherited raw fd on error (peer sees EOF)"
         );
     }
 }
