@@ -11,18 +11,18 @@ use std::{
 };
 
 use conn_proto::{
-    ClientFrame, LENGTH_PREFIX_BYTES, MAX_WIRE_FRAME_BYTES, PROTOCOL_VERSION_V3, QUIC_ALPN,
-    QUIC_ALPN_STR, QuicEndpointInfo, ServerFrame, StreamLane, decode_frame_with_limit,
-    encode_frame, parse_length_prefix,
+    ClientFrame, LENGTH_PREFIX_BYTES, PROTOCOL_VERSION_V3, QUIC_ALPN, QUIC_ALPN_STR,
+    QuicEndpointInfo, ServerFrame, StreamLane, decode_frame_with_limit, encode_frame,
+    parse_length_prefix,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::AbortHandle};
 
 use crate::{
     auth::AuthStore,
     http::{MAX_MESSAGE_BYTES, revoked},
-    session::SessionOptions,
+    session::{CLOSE_NORMAL, CLOSE_POLICY, SessionOptions},
     session_v3::{self, BinaryIncoming, V3Transport},
     table::{CallContext, MethodTable},
 };
@@ -34,6 +34,8 @@ pub const QUIC_ENV: &str = "CONN_QUIC";
 pub const QUIC_PORT_ENV: &str = "CONN_QUIC_PORT";
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const LANE_PREAMBLE_TIMEOUT: Duration = Duration::from_secs(5);
+const AUX_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const LANE_OUTBOX_CAPACITY: usize = 32;
 const LANE_INBOX_CAPACITY: usize = 64;
 
@@ -303,6 +305,31 @@ async fn write_quic_frame(send: &mut quinn::SendStream, payload: &[u8]) -> bool 
     send.write_all(payload).await.is_ok()
 }
 
+/// Shared task registry so every spawned lane reader/writer (including auxiliary streams
+/// accepted later by `lane_acceptor`) is aborted deterministically when the session drops.
+#[derive(Default)]
+struct TaskRegistry {
+    closed: bool,
+    handles: Vec<AbortHandle>,
+}
+
+impl TaskRegistry {
+    fn register(&mut self, handle: AbortHandle) {
+        if self.closed {
+            handle.abort();
+        } else {
+            self.handles.push(handle);
+        }
+    }
+
+    fn abort_all(&mut self) {
+        self.closed = true;
+        for handle in self.handles.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
 /// Server-side 3-stream prioritized [`V3Transport`] over a single authenticated QUIC connection.
 struct QuicV3Transport {
     conn: quinn::Connection,
@@ -315,13 +342,18 @@ struct QuicV3Transport {
     bulk_rx: mpsc::Receiver<BinaryIncoming>,
     realtime_open: bool,
     bulk_open: bool,
-    aux_tasks: Vec<tokio::task::JoinHandle<()>>,
+    closed: bool,
+    tasks: Arc<Mutex<TaskRegistry>>,
 }
 
 impl Drop for QuicV3Transport {
     fn drop(&mut self) {
-        for task in &self.aux_tasks {
-            task.abort();
+        if let Ok(mut reg) = self.tasks.lock() {
+            reg.abort_all();
+        }
+        if !self.closed {
+            self.conn
+                .close(u32::from(CLOSE_NORMAL).into(), b"session ended");
         }
     }
 }
@@ -352,15 +384,29 @@ impl V3Transport for QuicV3Transport {
     }
 
     async fn send(&mut self, lane: StreamLane, bytes: Vec<u8>) -> bool {
-        let tx = match lane {
-            StreamLane::Urgent => &self.urgent_tx,
-            StreamLane::Realtime => &self.realtime_tx,
-            StreamLane::Bulk => &self.bulk_tx,
-        };
-        tx.send(bytes).await.is_ok()
+        match lane {
+            StreamLane::Urgent => self.urgent_tx.send(bytes).await.is_ok(),
+            StreamLane::Realtime => {
+                // Live preview frames are ephemeral: never block Stream 0 if the client never
+                // opened Stream 1 or fell behind reading it.
+                let _ = self.realtime_tx.try_send(bytes);
+                true
+            }
+            StreamLane::Bulk => match self.bulk_tx.try_send(bytes) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Closed(_)) => true,
+                Err(mpsc::error::TrySendError::Full(bytes)) => {
+                    // Bound waiting on an unopened or stalled Bulk lane so Stream 0 cannot deadlock.
+                    tokio::time::timeout(AUX_SEND_TIMEOUT, self.bulk_tx.send(bytes))
+                        .await
+                        .is_ok_and(|res| res.is_ok())
+                }
+            },
+        }
     }
 
     async fn close(&mut self, code: u16, reason: &'static str) {
+        self.closed = true;
         self.conn.close(u32::from(code).into(), reason.as_bytes());
     }
 }
@@ -424,36 +470,38 @@ async fn handle_connection(
         *slot = Some(conn.remote_address());
     }
 
-    // Stream 0 (Urgent) must be the first bidirectional stream and carry ClientFrame::Auth.
-    let Ok(Ok((mut urgent_send, mut urgent_recv))) =
-        tokio::time::timeout(AUTH_TIMEOUT, conn.accept_bi()).await
-    else {
-        conn.close(1008u32.into(), b"auth timeout");
-        return;
-    };
-    let _ = urgent_send.set_priority(StreamLane::Urgent.quic_priority());
+    // Stream 0 (Urgent) must be the first bidirectional stream and carry ClientFrame::Auth
+    // within a single combined AUTH_TIMEOUT budget.
+    let auth_phase = tokio::time::timeout(AUTH_TIMEOUT, async {
+        let (urgent_send, mut urgent_recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|_| (1008u32, b"auth timeout".as_slice()))?;
+        let _ = urgent_send.set_priority(StreamLane::Urgent.quic_priority());
 
-    let mut preamble = [0u8; 1];
-    if tokio::time::timeout(AUTH_TIMEOUT, urgent_recv.read_exact(&mut preamble))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .is_none()
-        || StreamLane::from_byte(preamble[0]) != Some(StreamLane::Urgent)
-    {
-        conn.close(1002u32.into(), b"expected urgent lane preamble");
-        return;
-    }
+        let mut preamble = [0u8; 1];
+        if urgent_recv.read_exact(&mut preamble).await.is_err()
+            || StreamLane::from_byte(preamble[0]) != Some(StreamLane::Urgent)
+        {
+            return Err((1002u32, b"expected urgent lane preamble".as_slice()));
+        }
 
-    let first_bytes = match tokio::time::timeout(
-        AUTH_TIMEOUT,
-        read_quic_frame(&mut urgent_recv, MAX_MESSAGE_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(Some(bytes))) => bytes,
-        _ => {
-            conn.close(1008u32.into(), b"missing auth frame");
+        let first_bytes = match read_quic_frame(&mut urgent_recv, MAX_MESSAGE_BYTES).await {
+            Ok(Some(bytes)) => bytes,
+            _ => return Err((1008u32, b"missing auth frame".as_slice())),
+        };
+        Ok((urgent_send, urgent_recv, first_bytes))
+    })
+    .await;
+
+    let (mut urgent_send, urgent_recv, first_bytes) = match auth_phase {
+        Ok(Ok(parts)) => parts,
+        Ok(Err((code, reason))) => {
+            conn.close(code.into(), reason);
+            return;
+        }
+        Err(_) => {
+            conn.close(1008u32.into(), b"auth timeout");
             return;
         }
     };
@@ -524,62 +572,78 @@ async fn handle_connection(
     let (realtime_in_tx, realtime_in_rx) = mpsc::channel::<BinaryIncoming>(LANE_INBOX_CAPACITY);
     let (bulk_in_tx, bulk_in_rx) = mpsc::channel::<BinaryIncoming>(LANE_INBOX_CAPACITY);
 
-    let mut aux_tasks = Vec::with_capacity(6);
-    aux_tasks.push(spawn_lane_writer(
-        urgent_send,
-        urgent_out_rx,
-        StreamLane::Urgent,
-    ));
-    aux_tasks.push(spawn_lane_reader(
-        urgent_recv,
-        urgent_in_tx,
-        MAX_MESSAGE_BYTES,
-        StreamLane::Urgent,
-    ));
+    let tasks = Arc::new(Mutex::new(TaskRegistry::default()));
+    if let Ok(mut reg) = tasks.lock() {
+        reg.register(
+            spawn_lane_writer(urgent_send, urgent_out_rx, StreamLane::Urgent).abort_handle(),
+        );
+        reg.register(
+            spawn_lane_reader(
+                urgent_recv,
+                urgent_in_tx,
+                MAX_MESSAGE_BYTES,
+                StreamLane::Urgent,
+            )
+            .abort_handle(),
+        );
+    }
 
     // Accept the Realtime (Stream 1) and Bulk (Stream 2) lanes asynchronously as the client opens them.
     let accept_conn = conn.clone();
+    let acceptor_tasks = Arc::clone(&tasks);
     let mut realtime_out_rx = Some(realtime_out_rx);
     let mut bulk_out_rx = Some(bulk_out_rx);
     let lane_acceptor = tokio::spawn(async move {
-        let mut child_tasks = Vec::new();
         while let Ok((send, mut recv)) = accept_conn.accept_bi().await {
             let mut byte = [0u8; 1];
-            if recv.read_exact(&mut byte).await.is_err() {
+            if tokio::time::timeout(LANE_PREAMBLE_TIMEOUT, recv.read_exact(&mut byte))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_none()
+            {
                 continue;
             }
             match StreamLane::from_byte(byte[0]) {
                 Some(StreamLane::Realtime) => {
                     if let Some(rx) = realtime_out_rx.take() {
-                        child_tasks.push(spawn_lane_writer(send, rx, StreamLane::Realtime));
-                        child_tasks.push(spawn_lane_reader(
+                        let writer = spawn_lane_writer(send, rx, StreamLane::Realtime);
+                        let reader = spawn_lane_reader(
                             recv,
                             realtime_in_tx.clone(),
                             MAX_MESSAGE_BYTES,
                             StreamLane::Realtime,
-                        ));
+                        );
+                        if let Ok(mut reg) = acceptor_tasks.lock() {
+                            reg.register(writer.abort_handle());
+                            reg.register(reader.abort_handle());
+                        }
                     }
                 }
                 Some(StreamLane::Bulk) => {
                     if let Some(rx) = bulk_out_rx.take() {
-                        child_tasks.push(spawn_lane_writer(send, rx, StreamLane::Bulk));
-                        child_tasks.push(spawn_lane_reader(
+                        let writer = spawn_lane_writer(send, rx, StreamLane::Bulk);
+                        let reader = spawn_lane_reader(
                             recv,
                             bulk_in_tx.clone(),
-                            MAX_WIRE_FRAME_BYTES,
+                            MAX_MESSAGE_BYTES,
                             StreamLane::Bulk,
-                        ));
+                        );
+                        if let Ok(mut reg) = acceptor_tasks.lock() {
+                            reg.register(writer.abort_handle());
+                            reg.register(reader.abort_handle());
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        for t in child_tasks {
-            t.abort();
-        }
     });
-    aux_tasks.push(lane_acceptor);
+    if let Ok(mut reg) = tasks.lock() {
+        reg.register(lane_acceptor.abort_handle());
+    }
 
+    let conn_for_revoke = conn.clone();
     let transport = QuicV3Transport {
         conn,
         peer_slot,
@@ -591,7 +655,8 @@ async fn handle_connection(
         bulk_rx: bulk_in_rx,
         realtime_open: true,
         bulk_open: true,
-        aux_tasks,
+        closed: false,
+        tasks,
     };
 
     let options = SessionOptions {
@@ -608,7 +673,10 @@ async fn handle_connection(
 
     tokio::select! {
         _ = session_v3::run(transport, table, options) => {}
-        _ = revoked(&auth, &session_id) => {}
+        _ = async {
+            revoked(&auth, &session_id).await;
+            conn_for_revoke.close(u32::from(CLOSE_POLICY).into(), b"access revoked");
+        } => {}
     }
 }
 

@@ -2090,6 +2090,17 @@ where
     for item in items {
         match item {
             conn_proto::StreamChunkItem::Live(live) => {
+                if !json_values.is_empty() {
+                    dispatch_chunk_values(
+                        state,
+                        request_id.clone(),
+                        std::mem::take(&mut json_values),
+                        ws_write,
+                        events_tx,
+                        timing,
+                    )
+                    .await?;
+                }
                 if let Some(thread_item) = live_frame_to_thread_item(live)
                     && let Some(ActiveStream::Thread {
                         thread_id,
@@ -3188,6 +3199,81 @@ mod tests {
             )
             .retry_safe(),
             "non-dispatch calls are never retry-safe"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_v3_chunk_preserves_order_of_mixed_json_and_live_items() {
+        struct NoopSink;
+        impl FrameSink for NoopSink {
+            async fn send_client_frame(&mut self, _frame: &FromClient) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let mut state = state();
+        let req_id = RequestId::Number(42);
+        state.in_flight_streams.insert(
+            req_id.clone(),
+            ActiveStream::Thread {
+                thread_id: "t-1".to_owned(),
+                generation: Some(1),
+            },
+        );
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        let mut sink = NoopSink;
+        let items = vec![
+            conn_proto::StreamChunkItem::JsonBytes(br#"{"kind":"synchronized"}"#.to_vec()),
+            conn_proto::StreamChunkItem::Live(conn_proto::LiveFrame::Replace {
+                thread_id: "t-1".to_owned(),
+                item_id: "item-1".to_owned(),
+                run_id: Some("run-1".to_owned()),
+                kind: conn_proto::TurnItemKind::AssistantMessage,
+                ordinal: Some(1),
+                epoch: 1,
+                text: "Hello live".to_owned(),
+                item_shell_json: None,
+            }),
+        ];
+
+        assert!(
+            handle_v3_chunk(
+                &mut state,
+                req_id,
+                items,
+                &mut sink,
+                &events_tx,
+                MessageTiming {
+                    started_at: std::time::Instant::now(),
+                    bytes: 0,
+                },
+            )
+            .await
+            .is_ok(),
+            "handle_v3_chunk must succeed"
+        );
+
+        let first = events_rx.recv().await.expect("first event");
+        let second = events_rx.recv().await.expect("second event");
+        assert!(
+            matches!(
+                first,
+                ClientEvent::Thread {
+                    item: conn_state::ThreadStreamItem::Synchronized(_),
+                    ..
+                }
+            ),
+            "JsonBytes(Synchronized) must be dispatched BEFORE Live(Replace), got {first:?}"
+        );
+        assert!(
+            matches!(
+                second,
+                ClientEvent::Thread {
+                    item: conn_state::ThreadStreamItem::LivePreview(_),
+                    ..
+                }
+            ),
+            "Live(Replace) must arrive AFTER Synchronized, got {second:?}"
         );
     }
 }

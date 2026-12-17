@@ -316,4 +316,33 @@ fn roundtrips_all_client_and_server_frame_variants_and_lane_routing() {
     let wire = encode_frame(&quic_info).expect("quic info encodes");
     let decoded: QuicEndpointInfo = decode_frame(&wire).expect("quic info decodes");
     assert_eq!(decoded, quic_info, "QuicEndpointInfo roundtrip mismatch");
+
+    // Ordered frames (Chunk + Exit) of a single RPC must stay pinned to one lane regardless of
+    // payload size so small Exit/Chunk frames can never overtake large Chunks on QUIC.
+    let large_chunk = ServerFrame::Chunk {
+        request_id: WireRequestId::Number(10),
+        items: vec![StreamChunkItem::JsonBytes(vec![b'x'; 16 * 1024])],
+    };
+    let small_chunk = ServerFrame::Chunk {
+        request_id: WireRequestId::Number(10),
+        items: vec![StreamChunkItem::JsonBytes(br#"{"seq":2}"#.to_vec())],
+    };
+    let small_exit = ServerFrame::Exit {
+        request_id: WireRequestId::Number(10),
+        exit: RpcExit::success(b"null".to_vec()),
+    };
+    for rpc_lane in [StreamLane::Urgent, StreamLane::Bulk] {
+        assert_eq!(
+            StreamLane::for_server_frame_in_rpc(&large_chunk, rpc_lane),
+            rpc_lane
+        );
+        assert_eq!(
+            StreamLane::for_server_frame_in_rpc(&small_chunk, rpc_lane),
+            rpc_lane
+        );
+        assert_eq!(
+            StreamLane::for_server_frame_in_rpc(&small_exit, rpc_lane),
+            rpc_lane
+        );
+    }
 }
