@@ -39,6 +39,9 @@ SELF_HOSTED_TRUST_CONDITION = (
     " && !endsWith(github.triggering_actor, '[bot]')"
     " && github.event.sender.type == 'User'"
     " && ((github.event_name == 'push' && github.ref == 'refs/heads/main')"
+    " || (github.event_name == 'merge_group'"
+    " && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')"
+    " && github.actor_id == '18613261')"
     " || (github.event_name == 'pull_request'"
     " && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'"
     " && github.event.pull_request.user.type == 'User'"
@@ -61,14 +64,23 @@ SELF_HOSTED_TRUST_CONDITION = (
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'orbit-nckrtl[bot]'"
     " && github.event.sender.id == 331678173)"
-    " || (github.event_name == 'push'"
-    " && github.ref == 'refs/heads/main'"
+    " || (((github.event_name == 'push' && github.ref == 'refs/heads/main')"
+    " || (github.event_name == 'merge_group'"
+    " && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))"
     " && github.actor == 'github-merge-queue[bot]'"
     " && github.actor_id == '118344674'"
     " && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl')"
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'github-merge-queue[bot]'"
-    " && github.event.sender.id == 118344674))"
+    " && github.event.sender.id == 118344674)"
+    " || (github.event_name == 'merge_group'"
+    " && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')"
+    " && github.actor == 'orbit-nckrtl[bot]'"
+    " && github.actor_id == '331678173'"
+    " && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl')"
+    " && github.event.sender.type == 'Bot'"
+    " && github.event.sender.login == 'orbit-nckrtl[bot]'"
+    " && github.event.sender.id == 331678173))"
 )
 
 
@@ -622,14 +634,26 @@ class WorkflowTests(unittest.TestCase):
                 expected_expr.replace("331678173", "5011494"),
                 expected_expr.replace("331678173", "164772419"),
                 expected_expr.replace("orbit-nckrtl[bot]", "dependabot[bot]"),
-                # Merge-queue bot push mutants
+                # Merge-queue bot push & merge_group mutants
                 expected_expr.replace(
-                    "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
-                    "|| ((github.event_name == 'push' || github.event_name == 'merge_group') && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
+                    "|| (((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && github.actor == 'github-merge-queue[bot]'",
+                    "|| (((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && github.actor == 'github-merge-queue[bot]'",
                 ),
                 expected_expr.replace(
-                    "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
-                    "|| (github.event_name == 'push' && github.actor == 'github-merge-queue[bot]'",
+                    "|| (((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && github.actor == 'github-merge-queue[bot]'",
+                    "|| ((github.event_name == 'push' || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && github.actor == 'github-merge-queue[bot]'",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') && github.actor_id == '18613261')",
+                    "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') && github.actor_id == '18613261')",
+                    "|| (github.event_name == 'merge_group' && github.actor_id == '18613261')",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') && github.actor == 'orbit-nckrtl[bot]'",
+                    "|| (github.event_name == 'merge_group' && github.actor == 'orbit-nckrtl[bot]'",
                 ),
                 expected_expr.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
                 expected_expr.replace("&& github.actor_id == '118344674' ", ""),
@@ -875,6 +899,31 @@ class WorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(str(eval_github_expression(expr, push_base)), target_runner)
                 self.assertEqual(str(eval_github_expression(expr, merge_queue_bot_push)), target_runner)
+                # Verified owner / merge-queue-bot / orbit-nckrtl[bot] merge_group on main queue ref -> target_runner
+                self.assertEqual(
+                    str(eval_github_expression(expr, push_base | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                        "github.actor": "nckrtl",
+                        "github.actor_id": "18613261",
+                        "github.triggering_actor": "nckrtl",
+                    })),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(expr, merge_queue_bot_push | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    })),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(expr, official_app_bot_pr | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    })),
+                    target_runner,
+                )
                 self.assertEqual(
                     str(eval_github_expression(expr, merge_queue_bot_push | {"github.triggering_actor": "nckrtl"})),
                     target_runner,
@@ -996,13 +1045,13 @@ class WorkflowTests(unittest.TestCase):
                     ("bot actor push to main", push_base | {"github.actor": "github-actions[bot]"}),
                     ("bot triggering_actor push to main", push_base | {"github.triggering_actor": "github-actions[bot]"}),
                     ("bot sender.type push to main", push_base | {"github.event.sender.type": "Bot"}),
-                    ("merge_group human", push_base | {
+                    ("merge_group non-owner human", push_base | {
                         "github.event_name": "merge_group",
                         "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
                     }),
-                    ("merge_group github-merge-queue[bot] queue ref", merge_queue_bot_push | {
+                    ("merge_group github-merge-queue[bot] non-main queue ref", merge_queue_bot_push | {
                         "github.event_name": "merge_group",
-                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                        "github.ref": "refs/heads/gh-readonly-queue/other/pr-1",
                     }),
                     ("merge_group github-merge-queue[bot] main ref", merge_queue_bot_push | {
                         "github.event_name": "merge_group",
@@ -1097,9 +1146,13 @@ class WorkflowTests(unittest.TestCase):
                         "github.event.sender.login": "orbit-nckrtl[bot]",
                         "github.event.sender.id": 331678173,
                     }),
-                    ("official app bot merge_group", official_app_bot_pr | {
+                    ("official app bot merge_group non-main queue ref", official_app_bot_pr | {
                         "github.event_name": "merge_group",
-                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-153",
+                        "github.ref": "refs/heads/gh-readonly-queue/other/pr-153",
+                    }),
+                    ("official app bot merge_group main ref", official_app_bot_pr | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/main",
                     }),
                     ("official app bot workflow_dispatch", official_app_bot_pr | {"github.event_name": "workflow_dispatch"}),
                     ("official app bot pull_request_target", official_app_bot_pr | {"github.event_name": "pull_request_target"}),

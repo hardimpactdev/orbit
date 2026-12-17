@@ -142,13 +142,19 @@ impl LeaseConfig {
     }
 }
 
-/// Only `pull_request` runs lease warm `orbit-linux` slots.
+/// Only `pull_request` and canonical `main` `merge_group` runs lease warm `orbit-linux` slots.
 ///
 /// `push` to `main` intentionally stays on GitHub-hosted `ubuntu-24.04` so hosted Rust caches
-/// (which `merge_group` and overflow jobs depend on) keep refreshing on every landing, and
-/// `merge_group` / `workflow_dispatch` stay hosted by policy.
+/// (which overflow jobs and forks depend on) keep refreshing on every landing, and
+/// `workflow_dispatch` / non-main refs stay hosted by policy.
 fn eligible_for_self_hosted(claims: &OidcClaims) -> bool {
-    claims.event_name == "pull_request"
+    match claims.event_name.as_str() {
+        "pull_request" => true,
+        "merge_group" => claims
+            .git_ref
+            .starts_with("refs/heads/gh-readonly-queue/main/"),
+        _ => false,
+    }
 }
 
 fn oidc_api_error(err: OidcError) -> ApiError {
@@ -426,17 +432,47 @@ mod tests {
         assert_eq!(att2["data"]["leased"], 0);
         assert_eq!(att2["data"]["assignments"]["rust"], "ubuntu-24.04");
 
-        // Ineligible events (push to main, feature push, merge_group, workflow_dispatch) get all
-        // hosted assignments without touching capacity.
-        for (run_id, ev, git_ref) in [
-            (
+        // Canonical main merge_group is eligible for self-hosted leasing (overflows when pool is full).
+        let mg_jwt = sign_oidc_jwt(
+            "lease-test-key",
+            &key,
+            &make_claims(
                 9003,
+                1,
                 "merge_group",
                 "refs/heads/gh-readonly-queue/main/pr-1",
             ),
+        );
+        let mg_res = super::lease_with_config(
+            auth_headers(&mg_jwt),
+            Ok(axum::Json(
+                serde_json::from_value(json!({
+                    "pool": "orbit-linux",
+                    "jobs": [{"id": "rust", "priority": 90}]
+                }))
+                .expect("req"),
+            )),
+            &config,
+            &cache,
+        )
+        .await
+        .expect("merge_group")
+        .0;
+        assert_eq!(mg_res["data"]["leased"], 0);
+        assert_eq!(mg_res["data"]["active_after"], 2);
+        assert_eq!(mg_res["data"]["assignments"]["rust"], "ubuntu-24.04");
+
+        // Ineligible events (push to main, feature push, non-main merge_group, workflow_dispatch)
+        // get all hosted assignments without touching capacity.
+        for (run_id, ev, git_ref) in [
             (9004, "push", "refs/heads/main"),
             (9005, "push", "refs/heads/feature"),
             (9006, "workflow_dispatch", "refs/heads/main"),
+            (
+                9007,
+                "merge_group",
+                "refs/heads/gh-readonly-queue/other/pr-1",
+            ),
         ] {
             let jwt = sign_oidc_jwt("lease-test-key", &key, &make_claims(run_id, 1, ev, git_ref));
             let res = super::lease_with_config(

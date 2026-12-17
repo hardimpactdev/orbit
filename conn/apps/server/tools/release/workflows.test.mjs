@@ -200,14 +200,26 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replaceAll("331678173", "5011494"),
       reviewed.runsOn.replaceAll("331678173", "164772419"),
       reviewed.runsOn.replaceAll("orbit-nckrtl[bot]", "dependabot[bot]"),
-      // Merge queue bot push mutants
+      // Merge queue bot push & merge_group mutants
       reviewed.runsOn.replace(
-        "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
-        "|| ((github.event_name == 'push' || github.event_name == 'merge_group') && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
+        "|| (((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && github.actor == 'github-merge-queue[bot]'",
+        "|| (((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && github.actor == 'github-merge-queue[bot]'",
       ),
       reviewed.runsOn.replace(
-        "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
-        "|| (github.event_name == 'push' && github.actor == 'github-merge-queue[bot]'",
+        "|| (((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && github.actor == 'github-merge-queue[bot]'",
+        "|| ((github.event_name == 'push' || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && github.actor == 'github-merge-queue[bot]'",
+      ),
+      reviewed.runsOn.replace(
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') && github.actor_id == '18613261')",
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))",
+      ),
+      reviewed.runsOn.replace(
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') && github.actor_id == '18613261')",
+        "|| (github.event_name == 'merge_group' && github.actor_id == '18613261')",
+      ),
+      reviewed.runsOn.replace(
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') && github.actor == 'orbit-nckrtl[bot]'",
+        "|| (github.event_name == 'merge_group' && github.actor == 'orbit-nckrtl[bot]'",
       ),
       reviewed.runsOn.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
       reviewed.runsOn.replace("&& github.actor_id == '118344674' ", ""),
