@@ -537,7 +537,7 @@ class CommanderReal(unittest.TestCase):
         self.assertNotIn("FAIL", out)
         code, out = run("commander", "--json", "-")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["counts"], COUNTS)
+        self.assertEqual(json.loads(out)["counts"], {**COUNTS, "inventory_problems": 0})
 
     def test_the_check_summary_carries_the_commander_counts(self):
         code, out = run("check")
@@ -625,6 +625,24 @@ class Commander(Mutations):
         self.assertIn(f"UNRESOLVED Desktop web toolbar (live call at {TOOLBAR}:{line}): GET "
                       "/api/v1/conn/widgets  no decision", out)
 
+    def test_the_commander_report_fails_on_a_call_no_row_covers(self):
+        # Without a row the call is not a gap yet; the report must still not claim coverage.
+        path = self.tmp / TOOLBAR
+        text = path.read_text()
+        path.write_text(text + '\npub fn widgets() -> (&\'static str, &\'static str) {\n'
+                        '    ("GET", "/api/v1/conn/widgets")\n}\n')
+        found = problems(self.tmp)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("/api/v1/conn/widgets", found[0])
+        code, out = run("commander", "--root", str(self.tmp))
+        self.assertEqual(code, 1, out)
+        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 11, excluded 2, "
+                      "station 13 (7 GAP); coverage incomplete: 1 inventory problems", out)
+        self.assertIn(f"FAIL {found[0]}", out)
+        code, out = run("commander", "--root", str(self.tmp), "--json", "-")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["counts"]["inventory_problems"], 1)
+
     def test_a_gap_call_from_an_unlisted_client_is_rejected(self):
         self.block(lambda b: b["clients"].remove("iPhone PushRegistration"))
         found = problems(self.tmp)
@@ -646,8 +664,8 @@ class Commander(Mutations):
         self.assertEqual(problems(self.tmp), [
             "commander decision conn-task-list: replacement task-search GET /api/v1/tasks/search is "
             "not served by docs/openapi.json",
-            f"commander decision conn-task-list: {CLIENT} holds no shipped supported call GET "
-            "/api/v1/tasks/search"])
+            f"commander decision conn-task-list: fn list_page in {CLIENT} makes no shipped "
+            "supported call GET /api/v1/tasks/search"])
 
     def test_a_replacement_with_the_wrong_operation_id_fails(self):
         def change(block):
@@ -672,8 +690,34 @@ class Commander(Mutations):
                                                                    "fn": "create_thread_instance"}
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            f"commander decision conn-task-show: {THREAD_START} holds no shipped supported call "
-            "GET /api/v1/tasks/{task}"])
+            f"commander decision conn-task-show: fn create_thread_instance in {THREAD_START} makes "
+            "no shipped supported call GET /api/v1/tasks/{task}"])
+
+    def test_a_call_site_in_the_right_file_but_the_wrong_function_fails(self):
+        # list_page makes a supported call in the same file, but not the one task-show names.
+        def change(block):
+            self.decision(block, "conn-task-show")["call_site"]["fn"] = "list_page"
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            f"commander decision conn-task-show: fn list_page in {CLIENT} makes no shipped "
+            "supported call GET /api/v1/tasks/{task}"])
+
+    def test_a_via_helper_must_be_named_and_called(self):
+        def drop(block):
+            del self.decision(block, "conn-project-list")["call_site"]["via"]
+        self.block(drop)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-project-list: fn conn_projects_including_unavailable in "
+            f"{THREAD_START} makes no shipped supported call GET /api/v1/instances"])
+
+        def stray(block):
+            self.decision(block, "conn-project-list")["call_site"]["via"] = ["branches"]
+        self.block(stray)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-project-list: fn conn_projects_including_unavailable does "
+            "not call its via helper branches",
+            "commander decision conn-project-list: fn conn_projects_including_unavailable in "
+            f"{THREAD_START} makes no shipped supported call GET /api/v1/instances"])
 
     def test_a_call_site_function_that_is_missing_or_calls_nothing_fails(self):
         def change(block):
@@ -681,8 +725,12 @@ class Commander(Mutations):
             self.decision(block, "conn-project-list")["call_site"]["fn"] = "is_startable"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
+            "commander decision conn-project-list: fn is_startable does not call its via helper "
+            "instances",
             f"commander decision conn-project-list: fn is_startable in {THREAD_START} makes no "
-            "Gateway call",
+            "shipped supported call GET /api/v1/projects",
+            f"commander decision conn-project-list: fn is_startable in {THREAD_START} makes no "
+            "shipped supported call GET /api/v1/instances",
             f"commander decision conn-task-show: fn no_such_fn not found in {CLIENT}"])
 
     def test_a_replacement_needs_an_equivalence(self):

@@ -105,13 +105,13 @@ A request is either a live gap call (a status in `GAP_STATUSES`) from a client i
 
 | State | Meaning | What the check requires |
 | --- | --- | --- |
-| `replaced` | Served operations now do the work | Each `with` operation is served under that operationId, method and path. The `call_site` file has a shipped `supported` call for each one, and its `fn` makes a Gateway call. `equivalence` says what the derivation does. The request itself is not served. |
+| `replaced` | Served operations now do the work | Each `with` operation is served under that operationId, method and path. Each one is a shipped `supported` call inside the `call_site` `fn`, or inside a helper in the same file that `fn` calls and that `via` names. `equivalence` says what the derivation does. The request itself is not served. |
 | `replaced` with `lost` | As above, but fields or behavior are gone | `lost` names `what`, `owner` and `impact`. It stays `adopted: false` with `decide: "Nick"`, because the lost part is a removal. |
 | `removal` | No served operation does the work | `owner` and `impact`, `adopted: false`, `decide: "Nick"`. `partial` may name served operations that keep part of it. |
 | `excluded` | Another slice owns it | Only the iPhone push-device pair, owner `2D-4`. |
 | `station` | Conn Server owns it | A GAP id with its `inventory.json` retirement, or a `commander.station` entry with an owner and a reason. |
 
-The check fails on a gap call from a client in neither `clients` nor `station_clients`, on an unclassified Commander call, on an unsupported id with no state or with two, on a decision whose request Hub serves, and on a decision or exclusion whose call is gone. A decision is not an approval. Nothing here authorizes a removal: Nick decides each `removal` and `lost` before any adoption.
+`commander` also fails, with `coverage incomplete`, when the scan has any other problem, such as a call that no row covers. The check fails on a gap call from a client in neither `clients` nor `station_clients`, on an unclassified Commander call, on an unsupported id with no state or with two, on a decision whose request Hub serves, and on a decision or exclusion whose call is gone. A decision is not an approval. Nothing here authorizes a removal: Nick decides each `removal` and `lost` before any adoption.
 
 ### Before and after
 
@@ -123,13 +123,15 @@ At this tree, `commander` lists 33 requests and exits 0: 0 unresolved, 7 replace
 
 | Request | Served replacement | Call site | Lost (Nick decides) |
 | --- | --- | --- | --- |
-| `GET /conn/tasks` (`conn-task-list`) | `task-list` `GET /api/v1/tasks` | `conn-orbit/src/client.rs` `list_page` | `pull_request` and `last_activity_at` on each row: no iPhone pull request chip |
-| `GET /conn/tasks/{task}` (`conn-task-show`) | `task-show` `GET /api/v1/tasks/{task}` | `client.rs` `get_task` | `metrics`, linked agents and `pull_request`: the iPhone task detail and running timers lose them. `task-agent-list` is served, but no client calls it. |
-| `GET /conn/projects` (`conn-project-list`) | `project-list` and `instance-list` | `thread_start.rs` `conn_projects_including_unavailable` | Readiness checks, `node_id`, domain suffix and the reason a Project cannot start |
+| `GET /conn/tasks` (`conn-task-list`) | `task-list` `GET /api/v1/tasks` | `conn-orbit/src/client.rs` `list_page` | `last_activity_at`: the iPhone row's elapsed time falls back to `updated_at` |
+| `GET /conn/tasks/{task}` (`conn-task-show`) | `task-show` `GET /api/v1/tasks/{task}` | `client.rs` `get_task` | `metrics` and linked agents: the iPhone task detail and running timers lose them. `task-agent-list` is served, but no client calls it. |
+| `GET /conn/projects` (`conn-project-list`) | `project-list` and `instance-list` | `thread_start.rs` `conn_projects_including_unavailable`, via `instances` | Readiness checks, `node_id`, domain suffix and the reason a Project cannot start |
 | `POST /conn/projects/{project}/instances` (`conn-instance-create`) | `instance-create` `POST /api/v1/instances` | `thread_start.rs` `create_thread_instance` | A new branch from another base (refused with `instance.branch_base_unsupported`) and the result's pairing |
 | `GET /conn/environments` (`conn-environment-list`) | `node-list`, `instance-list` and `project-list` | `fleet.rs` `list_fleet` | `registered_at`, and registrations that are neither a Node nor an Instance |
 | `GET /conn/realtime` (`conn-realtime-show`) | `realtime-show` `GET /api/v1/realtime` | `realtime.rs` `get_config` | none |
 | `PUT /conn/profiles/{profile}/settings` (`conn-profile-settings-update`) | `conn-profile-settings-patch` `PATCH`, with a version per section | `profile.rs` `send_section_patches` | none: no client sends `PUT` |
+
+The tasks extension also sends `pull_request` on each task (`crates/ext-tasks/src/tasks.rs`), and the iPhone shows it. `docs/openapi.json` does not document the field. That is a documentation gap, not a lost field.
 
 No shipped Desktop or iPhone screen calls the thread-start exports (`projects`, `project_branches`, `check_instance_name`, `start_project_thread`, the reservations) at this tree. They exist in `conn-orbit` and as UniFFI exports only. Their losses would show only if a thread-start screen returns.
 
@@ -164,5 +166,5 @@ The scanner checks source text, not runtime behavior:
 - External and custom panels that hold `api.send` can relay requests (including below `/api/v1`) through the panel bridge. Their calls are unknown here. Only the grants are inventoried.
 - `dev_scope` is not checked for calls.
 - Nothing here measures live traffic.
-- A Commander decision's `equivalence` and `lost` compare fields with the documented schemas in `docs/openapi.json`. A live Hub that sends fields the document does not name is not seen. The check proves that each replacement is served, called from its call site and not itself a gap. It does not prove that the meaning is the same.
+- A Commander decision's `equivalence` and `lost` compare fields with `docs/openapi.json` and the code that builds the response (for tasks, `crates/ext-tasks/src/tasks.rs`). They are read from source, not from a live Hub. The check proves that each replacement is served, called from its call site and not itself a gap. It does not prove that the meaning is the same.
 - Without `--catalogue`, the router is read statically (`gateway_inventory.py`). Exporting the catalogue needs a Gateway test build.

@@ -859,34 +859,48 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
                             f"served as {served['id']}, not {op['operationId']}")
 
     def check_call_site(label: str, site: dict, withs: list[dict]) -> None:
+        """Each replacement is a shipped supported call inside `fn`, or inside a helper of the same
+        file that `fn` calls and that the site names in `via`."""
         if not isinstance(site, dict) or text_missing(site, "file", "fn"):
             problems.append(f"commander decision {label}: call_site needs file and fn")
             return
-        for op in withs:
-            if not any(r["status"] == "supported" and r["kind"] != "allowlist"
-                       and r["source"].rsplit(":", 1)[0] == site["file"]
-                       and r["method"] == op.get("method")
-                       and shape(r["path"]) == shape(str(op.get("path")))
-                       for r in calls):
-                problems.append(f"commander decision {label}: {site['file']} holds no shipped "
-                                f"supported call {op.get('method')} {op.get('path')}")
+        via = site.get("via", [])
+        if not isinstance(via, list) or not all(isinstance(v, str) and v for v in via):
+            problems.append(f"commander decision {label}: call_site via must list function names")
+            return
         text = source_text(site["file"])
         if text is None:
             problems.append(f"commander decision {label}: call_site file {site['file']} not found")
             return
-        found = function_body(text, site["fn"]) if site["file"].endswith(".rs") else None
-        if site["file"].endswith(".rs") and not found:
-            problems.append(f"commander decision {label}: fn {site['fn']} not found in "
-                            f"{site['file']}")
-        elif found:
+        spans: list[tuple[int, int]] = []
+        used: list[str] = []
+        for name in [site["fn"]] + via:
+            found = function_body(text, name) if site["file"].endswith(".rs") else None
+            if not found:
+                problems.append(f"commander decision {label}: fn {name} not found in "
+                                f"{site['file']}")
+                continue
             body, first = found
-            last = first + body.count("\n")
-            inside = [s for s in scan_text(text, site["file"], data["extractors"],
-                                           data.get("methods", []))
-                      if not s["test"] and first <= s["line"] <= last]
-            if not inside:
-                problems.append(f"commander decision {label}: fn {site['fn']} in {site['file']} "
-                                f"makes no Gateway call")
+            if name != site["fn"]:
+                own = function_body(text, site["fn"])
+                if own and not re.search(r"\b" + re.escape(name) + r"\s*\(", own[0]):
+                    problems.append(f"commander decision {label}: fn {site['fn']} does not call "
+                                    f"its via helper {name}")
+                    continue
+            spans.append((first, first + body.count("\n")))
+            used.append(name)
+        if not spans:
+            return
+        for op in withs:
+            if not any(r["status"] == "supported" and r["kind"] != "allowlist"
+                       and r["source"].rsplit(":", 1)[0] == site["file"]
+                       and any(a <= int(r["source"].rsplit(":", 1)[1]) <= b for a, b in spans)
+                       and r["method"] == op.get("method")
+                       and shape(r["path"]) == shape(str(op.get("path")))
+                       for r in calls):
+                names = " or ".join(used)
+                problems.append(f"commander decision {label}: fn {names} in {site['file']} makes "
+                                f"no shipped supported call {op.get('method')} {op.get('path')}")
 
     entries: dict[str, dict] = {}      # label -> request row
     seen_ids: set[str] = set()
@@ -1201,9 +1215,13 @@ def print_commander(view: dict, json_out: str | None) -> int:
         print(f"commander: unresolved {c['unresolved']}, replaced {c['replaced']} "
               f"({c['replaced_with_loss']} with loss), removal "
               f"{c['removal']}, excluded {c['excluded']}, station {c['station']} "
-              f"({c['station_gap']} GAP)")
+              f"({c['station_gap']} GAP)"
+              + (f"; coverage incomplete: {c['inventory_problems']} inventory problems"
+                 if c.get("inventory_problems") else ""))
+    # JSON on stdout carries the problems itself; the FAIL lines then go to stderr.
+    stream = sys.stderr if json_out == "-" else sys.stdout
     for problem in view["problems"]:
-        print(f"FAIL {problem}")
+        print(f"FAIL {problem}", file=stream)
     return 1 if view["counts"]["unresolved"] or view["problems"] else 0
 
 
@@ -1223,9 +1241,14 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, KeyError) as error:
         print(f"callers: cannot read inputs: {error}", file=sys.stderr)
         return 2
-    if args.command == "commander":
-        return print_commander(view, args.json)
     problems = [p for r in calls + other for p in r["problems"]] + loose
+    if args.command == "commander":
+        # A call the scanner cannot classify is not a Commander gap yet, but coverage is not
+        # complete either: the report carries every inventory problem and fails on it.
+        others = [p for p in problems if p not in view["problems"]]
+        view = {**view, "problems": others + view["problems"],
+                "counts": {**view["counts"], "inventory_problems": len(others)}}
+        return print_commander(view, args.json)
     summary = counts(calls, other)
     summary["commander"] = view["counts"]
     if args.command == "report":
