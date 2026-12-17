@@ -128,10 +128,6 @@ fn exposes_secret(openapi: &Value, response: &Value, seen: &mut HashSet<String>)
                         {
                             return false;
                         }
-                        // These fields describe credentials without carrying their values.
-                        if name == "credentials_configured" && schema["type"] == "boolean" {
-                            return false;
-                        }
                         !matches!(
                             name.as_str(),
                             "has_password" | "credential_generation" | "token_type"
