@@ -1861,7 +1861,7 @@ fn the_handoff_instruction_names_the_id_and_the_command() {
         "{text}"
     );
     assert!(
-        text.contains(&format!("~/.orbit/orbit-receipt {id} < receipt.json")),
+        text.contains(&format!("\n~/.orbit/orbit-receipt {id} <<'EOF'\n")),
         "{text}"
     );
     assert!(!text.contains("conn_thread_read"), "{text}");

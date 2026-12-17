@@ -1,5 +1,6 @@
 //! Follows Conn's sidecar stream and forwards its observations to the Gateway.
 
+mod handoffs;
 mod http;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+pub use handoffs::Handoffs;
 pub use http::Session;
 use http::WaitEnd;
 
@@ -73,6 +75,8 @@ pub struct Relay<I> {
     workspace: &'static str,
     /// Settle waits one Instance's stream holds open at once.
     wait_slots: usize,
+    /// The receipt handoff IDs of the prompts this relay sent, read first when their thread settles.
+    handoffs: Handoffs,
 }
 
 impl<I: Instances> Relay<I> {
@@ -81,23 +85,38 @@ impl<I: Instances> Relay<I> {
             instances,
             workspace,
             wait_slots: MAX_WAITS,
+            handoffs: Handoffs::memory(),
             http: orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(45))
                 .build()?,
         })
     }
 
-    /// Sends the prompt and returns when Conn accepts it.
+    /// Keeps the handoff IDs in `path`, in the agent's own state folder, so a restart still reads them first.
+    #[must_use]
+    pub fn with_handoffs(mut self, path: std::path::PathBuf) -> Self {
+        self.handoffs = Handoffs::open(path);
+        self
+    }
+
+    /// Sends the prompt and returns when Conn accepts it. The prompt's handoff ID, its request ID, is recorded for its
+    /// thread: before the send when the thread exists, so a relay that stops right after Conn accepts it still has it.
     pub async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
+        let instance = call.instance_id;
+        let handoff = call.request_id.to_string();
+        if let orbit_proto::rpc::TaskTurnTarget::Existing { thread_id } = &call.target
+            && file_id(thread_id)
+        {
+            self.handoffs.record(instance, thread_id, &handoff);
+        }
         // The Gateway call expires before the NATS reply permission does.
-        tokio::time::timeout(Duration::from_secs(45), async {
-            let session = self
-                .instances
-                .session(call.instance_id, Access::Prompt)
-                .await?;
+        let reply = tokio::time::timeout(Duration::from_secs(45), async {
+            let session = self.instances.session(instance, Access::Prompt).await?;
             session.turn(&self.http, self.workspace, call).await
         })
         .await
-        .map_err(|_| "conn.timed_out: Conn did not acknowledge the prompt")?
+        .map_err(|_| "conn.timed_out: Conn did not acknowledge the prompt")??;
+        self.handoffs.record(instance, &reply.thread_id, &handoff);
+        Ok(reply)
     }
 
     /// Pulls thread metrics with a read-only sidecar session.
@@ -205,6 +224,7 @@ impl<I: Instances> Relay<I> {
                 let mut sink = Sink {
                     id,
                     instances: &self.instances,
+                    handoffs: &self.handoffs,
                     publisher,
                     state: &mut state,
                 };
@@ -565,40 +585,93 @@ impl State {
     }
 }
 
-/// The receipt files to read for a settle of `thread`, at most [`SETTLED_RECEIPTS`]: Conn's runs of this thread
-/// (`run:<thread>:<ordinal>`, named by turns a Gateway before handoff IDs sent) newest first, then the Tasks
-/// extension's handoff IDs (UUIDs, time-ordered, so the newest sorts last) newest first, then the others.
-fn receipt_order(thread: &str, mut runs: Vec<String>) -> Vec<String> {
-    let prefix = format!("run:{thread}:");
-    let rank = |run: &str| match run
-        .strip_prefix(&prefix)
-        .and_then(|n| n.parse::<u64>().ok())
-    {
-        Some(ordinal) => (0, ordinal),
-        None if handoff_id(run) => (1, 0),
-        None => (2, 0),
-    };
-    runs.sort_by(|a, b| {
-        rank(a)
-            .0
-            .cmp(&rank(b).0)
-            .then_with(|| rank(b).1.cmp(&rank(a).1))
-            .then_with(|| b.cmp(a))
-    });
+/// The receipt files to read for a settle of `thread`, at most [`SETTLED_RECEIPTS`]:
+/// 1. the handoff IDs this relay prompted on the thread (`priority`), newest first;
+/// 2. Conn's runs of this thread (`run:<thread>:<ordinal>`, named by turns a Gateway before handoff IDs sent), newest
+///    first, the first half of the cap only;
+/// 3. time-ordered (v7) UUIDs, the Tasks extension's handoff IDs, newest first;
+/// 4. the thread's further runs, then other UUIDs, then the rest.
+fn receipt_order(thread: &str, priority: &[String], mut runs: Vec<String>) -> Vec<String> {
+    runs.sort();
     runs.dedup();
-    runs.truncate(SETTLED_RECEIPTS);
-    runs
+    let mut order: Vec<String> = priority
+        .iter()
+        .filter(|id| runs.binary_search(id).is_ok())
+        .cloned()
+        .collect();
+    order.dedup();
+    runs.retain(|run| !order.contains(run));
+    let prefix = format!("run:{thread}:");
+    let ordinal = |run: &str| {
+        run.strip_prefix(&prefix)
+            .and_then(|n| n.parse::<u64>().ok())
+    };
+    let mut own: Vec<(u64, String)> = Vec::new();
+    let mut rest: Vec<(u8, String)> = Vec::new();
+    for run in runs {
+        match ordinal(&run) {
+            Some(n) => own.push((n, run)),
+            None => rest.push((handoff_rank(&run), run)),
+        }
+    }
+    own.sort_by_key(|own| std::cmp::Reverse(own.0));
+    let later = own.split_off(own.len().min(SETTLED_RECEIPTS / 2));
+    rest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    order.extend(own.into_iter().map(|(_, run)| run));
+    let (handoffs, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(rank, _)| *rank == 0);
+    order.extend(handoffs.into_iter().map(|(_, run)| run));
+    order.extend(later.into_iter().map(|(_, run)| run));
+    order.extend(others.into_iter().map(|(_, run)| run));
+    order.truncate(SETTLED_RECEIPTS);
+    order
 }
 
-/// A handoff ID the Tasks extension names in a prompt: a hyphenated lowercase UUID.
-fn handoff_id(name: &str) -> bool {
-    name.len() == 36
-        && uuid::Uuid::try_parse(name).is_ok_and(|id| id.hyphenated().to_string() == name)
+/// How a receipt name that is not one of the thread's runs ranks: 0 for a time-ordered (v7) UUID, as the Tasks
+/// extension generates for its handoff IDs; 1 for another UUID (a caller's); 2 for anything else.
+fn handoff_rank(name: &str) -> u8 {
+    match uuid::Uuid::try_parse(name) {
+        Ok(id) if id.hyphenated().to_string() == name => {
+            if id.get_version_num() == 7 {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 2,
+    }
+}
+
+/// Reads the receipts of a settle of `thread` in [`receipt_order`]. A receipt past [`SETTLED_BYTES`] is left out; the
+/// handoff IDs in `priority` come first, so the current dispatch's receipt always fits.
+async fn read_receipts<I: Instances>(
+    instances: &I,
+    id: u64,
+    thread: &str,
+    priority: &[String],
+    names: Vec<String>,
+) -> Vec<RunReceipt> {
+    let mut receipts = Vec::new();
+    let mut bytes = 0;
+    for name in receipt_order(thread, priority, names) {
+        let receipt = instances.receipt(id, &name).await;
+        if let ReceiptFile::Present(text) = &receipt {
+            if bytes + text.len() > SETTLED_BYTES {
+                continue;
+            }
+            bytes += text.len();
+        }
+        receipts.push(RunReceipt {
+            run_id: name,
+            receipt,
+        });
+    }
+    receipts
 }
 
 struct Sink<'a, I, O> {
     id: u64,
     instances: &'a I,
+    handoffs: &'a Handoffs,
     publisher: &'a O,
     state: &'a mut State,
 }
@@ -656,21 +729,9 @@ impl<I: Instances, O: Outbox> Sink<'_, I, O> {
                 }
             },
         };
-        let mut receipts = Vec::new();
-        let mut bytes = 0;
-        for name in receipt_order(&open.end.thread_id, names) {
-            let receipt = self.instances.receipt(self.id, &name).await;
-            if let ReceiptFile::Present(text) = &receipt {
-                bytes += text.len();
-                if bytes > SETTLED_BYTES {
-                    break;
-                }
-            }
-            receipts.push(RunReceipt {
-                run_id: name,
-                receipt,
-            });
-        }
+        let thread = &open.end.thread_id;
+        let priority = self.handoffs.of(self.id, thread);
+        let receipts = read_receipts(self.instances, self.id, thread, &priority, names).await;
         self.emit(Observation {
             event_id,
             occurred_at: Utc::now(),
@@ -1673,13 +1734,13 @@ mod tests {
             .map(str::to_owned)
             .to_vec();
         assert_eq!(
-            receipt_order("t1", files),
+            receipt_order("t1", &[], files),
             ["run:t1:10", "run:t1:2", "run:t1:1", "run:t2:9", "other"]
         );
         let many = (0..SETTLED_RECEIPTS + 4)
             .map(|n| format!("run:t1:{n}"))
             .collect();
-        let read = receipt_order("t1", many);
+        let read = receipt_order("t1", &[], many);
         assert_eq!(read.len(), SETTLED_RECEIPTS);
         assert_eq!(read[0], format!("run:t1:{}", SETTLED_RECEIPTS + 3));
     }
@@ -1701,7 +1762,7 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         assert_eq!(
-            receipt_order("t1", files),
+            receipt_order("t1", &[], files),
             [
                 "run:t1:3",
                 new,
@@ -1715,7 +1776,135 @@ mod tests {
             .map(|n| format!("run:t2:{n}"))
             .collect();
         many.push(new.into());
-        assert_eq!(receipt_order("t1", many)[0], new);
+        assert_eq!(receipt_order("t1", &[], many)[0], new);
+    }
+
+    /// A guest whose receipts folder holds `files`: name and content.
+    struct Files(Vec<(String, String)>);
+
+    impl Instances for Files {
+        async fn session(&self, _: u64, _: Access) -> Result<Session, String> {
+            Err("no session".into())
+        }
+
+        async fn receipt(&self, _: u64, run: &str) -> ReceiptFile {
+            self.0
+                .iter()
+                .find(|(name, _)| name == run)
+                .map_or(ReceiptFile::Missing, |(_, text)| {
+                    ReceiptFile::Present(text.clone())
+                })
+        }
+
+        async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
+            Ok(self.0.iter().map(|(name, _)| name.clone()).collect())
+        }
+    }
+
+    fn v4(n: usize) -> String {
+        format!("ffffffff-ffff-4fff-bfff-{n:012}")
+    }
+
+    const ACTIVE_V7: &str = "019b2000-0009-7000-8000-000000000001";
+    /// A handoff ID a `task:turn` caller supplied: a v4 UUID that sorts before every other.
+    const CALLER_V4: &str = "00000000-0000-4000-8000-000000000001";
+
+    /// A thread with more of its own legacy run receipts than the cap still reads the current handoff receipt: first
+    /// when this relay recorded it, and within the cap when it did not.
+    #[test]
+    fn many_legacy_runs_of_the_thread_never_push_out_its_handoff_receipt() {
+        let mut files: Vec<String> = (0..SETTLED_RECEIPTS * 2)
+            .map(|n| format!("run:t1:{n}"))
+            .collect();
+        files.push(ACTIVE_V7.into());
+        files.push(CALLER_V4.into());
+        let order = receipt_order("t1", &[CALLER_V4.into(), ACTIVE_V7.into()], files.clone());
+        assert_eq!(order[..2], [CALLER_V4, ACTIVE_V7]);
+        assert_eq!(order.len(), SETTLED_RECEIPTS);
+
+        let unrecorded = receipt_order("t1", &[], files);
+        assert_eq!(unrecorded.len(), SETTLED_RECEIPTS);
+        assert_eq!(unrecorded[SETTLED_RECEIPTS / 2], ACTIVE_V7);
+        assert_eq!(
+            unrecorded[0],
+            format!("run:t1:{}", SETTLED_RECEIPTS * 2 - 1)
+        );
+    }
+
+    /// Lexicographically larger v4 UUIDs (a caller's `task:turn` IDs) never push out a newer v7 handoff receipt, and a
+    /// caller's v4 ID this relay prompted with comes first.
+    #[test]
+    fn larger_v4_uuids_never_push_out_a_v7_or_a_recorded_caller_handoff() {
+        let mut files: Vec<String> = (0..SETTLED_RECEIPTS * 2).map(v4).collect();
+        files.push(ACTIVE_V7.into());
+        files.push(CALLER_V4.into());
+        let order = receipt_order("t1", &[CALLER_V4.into()], files.clone());
+        assert_eq!(order[..2], [CALLER_V4, ACTIVE_V7]);
+        assert_eq!(order[2], v4(SETTLED_RECEIPTS * 2 - 1));
+        assert_eq!(receipt_order("t1", &[], files)[0], ACTIVE_V7);
+    }
+
+    /// Old large receipts fill the 768 KiB a settle carries; the active handoff receipt is still read, and a small
+    /// receipt after a skipped large one still fits.
+    #[tokio::test]
+    async fn the_byte_cap_never_drops_the_active_handoff_receipt() {
+        let large = "x".repeat(MAX_RECEIPT_BYTES);
+        let mut files: Vec<(String, String)> = (0..8)
+            .map(|n| (format!("run:t1:{n}"), large.clone()))
+            .collect();
+        files.push((CALLER_V4.into(), "{\"active\": true}".into()));
+        files.push(("small".into(), "{}".into()));
+        let guest = Files(files);
+        let names = guest.receipt_names(7).await.unwrap();
+        let read = read_receipts(&guest, 7, "t1", &[CALLER_V4.into()], names).await;
+
+        assert_eq!(read[0].run_id, CALLER_V4);
+        assert_eq!(
+            read[0].receipt,
+            ReceiptFile::Present("{\"active\": true}".into())
+        );
+        let bytes: usize = read
+            .iter()
+            .map(|r| match &r.receipt {
+                ReceiptFile::Present(text) => text.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(bytes <= SETTLED_BYTES, "{bytes}");
+        assert_eq!(
+            read.iter()
+                .filter(|r| r.run_id.starts_with("run:t1:"))
+                .count(),
+            SETTLED_BYTES / MAX_RECEIPT_BYTES - 1
+        );
+        assert!(read.iter().any(|r| r.run_id == "small"));
+    }
+
+    /// The handoff IDs a relay prompted with outlive it: the next relay on the same state file reads that receipt
+    /// first.
+    #[tokio::test]
+    async fn a_restarted_relay_still_reads_the_active_handoff_receipt_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conn-handoffs.json");
+        let mut files: Vec<(String, String)> = (0..SETTLED_RECEIPTS * 2)
+            .map(|n| (v4(n), "{}".into()))
+            .collect();
+        files.push((CALLER_V4.into(), "{\"active\": true}".into()));
+        let before = Relay::new(Files(files.clone()), "/srv/workspace")
+            .unwrap()
+            .with_handoffs(path.clone());
+        before.handoffs.record(7, "t1", CALLER_V4);
+        drop(before);
+
+        let after = Relay::new(Files(files), "/srv/workspace")
+            .unwrap()
+            .with_handoffs(path);
+        let priority = after.handoffs.of(7, "t1");
+        assert_eq!(priority, [CALLER_V4]);
+        let names = after.instances.receipt_names(7).await.unwrap();
+        let read = read_receipts(&after.instances, 7, "t1", &priority, names).await;
+        assert_eq!(read[0].run_id, CALLER_V4);
+        assert_eq!(read.len(), SETTLED_RECEIPTS);
     }
 
     #[test]

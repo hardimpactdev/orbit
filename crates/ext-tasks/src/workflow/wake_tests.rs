@@ -1711,7 +1711,7 @@ fn handoff_in(prompt: &str) -> String {
         .unwrap_or_else(|| panic!("no handoff ID in {prompt}"))
         .to_owned();
     assert!(
-        prompt.contains(&format!("~/.orbit/orbit-receipt {id} < receipt.json")),
+        prompt.contains(&format!("\n~/.orbit/orbit-receipt {id} <<'EOF'\n")),
         "{prompt}"
     );
     assert!(!prompt.contains("conn_thread_read"), "{prompt}");

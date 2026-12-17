@@ -5,23 +5,31 @@ description: Leave the delivery or review receipt for the current Orbit task tur
 
 # Orbit task receipts
 
-Every Orbit prompt ends with its receipt handoff ID and the exact command:
+Every Orbit prompt ends with its receipt handoff ID and the exact command.
+Run it from the task checkout, or any `git worktree` of it, with the receipt's
+one JSON object in a here-document:
 
 ```sh
-~/.orbit/orbit-receipt <handoff-id> < receipt.json
+~/.orbit/orbit-receipt <handoff-id> <<'EOF'
+{"check_results": [{"command": "cargo test", "status": "passed"}], "verification_summary": "..."}
+EOF
 ```
 
-Run it from the task checkout, or any `git worktree` of it, with one JSON
-object on standard input. Use the handoff ID of the latest Orbit prompt (the
-role prompt, or a later one such as a receipt reminder), even when you write
-the receipt in a later run of the same thread, for example after a background
-build or subagent you waited on ends. You do not need to look up a Conn run ID.
+Do not write the receipt to a file in the checkout first: the task's check
+refuses a checkout with untracked files. Use the handoff ID of the latest Orbit
+prompt (the role prompt, or a later one such as a receipt reminder), even when
+you write the receipt in a later run of the same thread, for example after a
+background build or subagent you waited on ends. You do not need to look up a
+Conn run ID.
 
 The helper checks the receipt before it writes anything. It refuses invalid
-JSON, unknown or missing fields, blank text, an abbreviated commit SHA and
-a handoff ID that is not the one in your prompt, prints each error and exits
-non-zero; fix the receipt and run it again. On success it prints the path it
-wrote, `<git-common-dir>/orbit/receipts/<handoff-id>.json`, and the commit.
+JSON, unknown or missing fields, blank text, an abbreviated commit SHA, and a
+handoff ID that cannot be a file name (empty, or with spaces, `/`, `\`, `..` or
+control characters), prints each error and exits non-zero; fix the receipt and
+run it again. It does not know which ID your prompt named: Orbit matches the
+receipt against the handoff IDs it dispatched, so copy the ID exactly. On
+success it prints the path it wrote,
+`<git-common-dir>/orbit/receipts/<handoff-id>.json`, and the commit.
 
 Implementers include `check_results` as a list of objects with `command` and
 `status` (`passed`, `failed`, or `skipped`), and `verification_summary` with

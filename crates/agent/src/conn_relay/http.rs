@@ -397,10 +397,13 @@ async fn prompt(
     if !super::file_id(&thread_id) {
         return Err(MCP_INVALID.into());
     }
-    // The Tasks extension names this dispatch's request ID in the prompt as the receipt's handoff ID. A prompt
-    // from a Gateway before handoff IDs does not: give the agent its thread ID so it can read the run ID Conn
-    // assigns this prompt, including on the first turn.
-    let prompt = if call.prompt.contains(&call.request_id.to_string()) {
+    // The Tasks extension names this dispatch's request ID in the prompt's `orbit-receipt` command as the receipt's
+    // handoff ID. A prompt from a Gateway before handoff IDs has no such command: give the agent its thread ID so it
+    // can read the run ID Conn assigns this prompt, including on the first turn.
+    let prompt = if call
+        .prompt
+        .contains(&format!("~/.orbit/orbit-receipt {}", call.request_id))
+    {
         call.prompt
     } else {
         format!(

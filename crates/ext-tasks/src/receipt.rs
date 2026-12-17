@@ -151,7 +151,8 @@ pub(crate) fn bounded(text: &str) -> String {
 /// The receipt instruction every task prompt ends with: the handoff ID Orbit generated for this dispatch (its
 /// Conn `clientRequestId`) and the exact command that writes the receipt under it.
 pub(crate) fn handoff(id: uuid::Uuid) -> String {
+    // A here-document, so no receipt file is left in the checkout for the check to refuse.
     format!(
-        "Receipt handoff ID: {id}\nWrite the receipt from the task checkout with `~/.orbit/orbit-receipt {id} < receipt.json`, following ~/.orbit/receipt/SKILL.md. Use this handoff ID even if you write the receipt in a later run of this thread."
+        "Receipt handoff ID: {id}\nWrite the receipt by running this command from the task checkout, with the receipt's JSON object in place of the middle line:\n~/.orbit/orbit-receipt {id} <<'EOF'\n{{ receipt JSON }}\nEOF\nDo not write the receipt to a file in the checkout. Follow ~/.orbit/receipt/SKILL.md, and use this handoff ID even if you write the receipt in a later run of this thread."
     )
 }
