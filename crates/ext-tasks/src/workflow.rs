@@ -14,7 +14,7 @@ use orbit_extension::{
 use orbit_proto::{
     conn::{Event, LineDiff, Observation, ReceiptFile, Usage},
     instance_check::{Checked, Commit, MergeRound},
-    rpc::{ModelOption, TaskTurnModel, TaskTurnTarget},
+    rpc::{self, ModelOption, TaskTurnModel, TaskTurnTarget},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1166,11 +1166,13 @@ fn dispatch_inner<'a>(
                 relay::turn(host, task, request_id, agent.target(&work.title), text).await;
             match accepted {
                 Err(error) => {
-                    let message = if has_saved_prompt {
+                    let generic = if has_saved_prompt {
                         "Conn did not acknowledge the agent prompt. Use task:start to retry it."
                     } else {
                         "Conn did not acknowledge the interactive follow-up prompt. Replay task:turn with the same request_id and prompt to reconcile it."
                     };
+                    let refused = conn_refusal(&error);
+                    let message = refused.as_deref().unwrap_or(generic);
                     tasks::transaction(async {
                         tracing::warn!(task, code = error.code, "Could not start task agent turn");
                         store::state(agent_id, AgentState::Failed).await?;
@@ -1594,6 +1596,28 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
         *event_id = Some(observation.event_id.clone());
     }
     store::save(task, &workflow).await
+}
+
+/// The longest Conn Server refusal text shown, in UTF-8 bytes, counted before the code is added.
+const MAX_CONN_REFUSAL: usize = 512;
+
+/// The `turn_failed` attention message for the Conn Server's model or effort refusal: its short
+/// code (`model_refused` or `effort_refused`), one space and its text, unchanged. Only the exact
+/// [`rpc::TASK_MODEL_REFUSED`] and [`rpc::TASK_EFFORT_REFUSED`] codes qualify, and only with one
+/// nonblank printable line of at most [`MAX_CONN_REFUSAL`] bytes. `None` keeps the generic message.
+fn conn_refusal(error: &Refusal) -> Option<String> {
+    let code = match error.code {
+        rpc::TASK_MODEL_REFUSED => "model_refused",
+        rpc::TASK_EFFORT_REFUSED => "effort_refused",
+        _ => return None,
+    };
+    let text = error.message.as_str();
+    let safe = text.len() <= MAX_CONN_REFUSAL
+        && !text.trim().is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
+    safe.then(|| format!("{code} {text}"))
 }
 
 async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult<()> {
