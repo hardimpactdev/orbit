@@ -1,0 +1,203 @@
+/* Sidebar thread hover flyout (GPUI `sidebar/hover_card.rs`).
+   Uses the top-layer `popover="manual"` API like `DesktopTooltip` so it escapes
+   `.thread-list`'s `overflow: auto` and `isolation: isolate` stacking context while
+   inheriting `.desktop` theme custom properties. */
+
+.thread-hover-card {
+  --hover-card-muted: var(--native-mutedForeground, var(--muted));
+  --hover-card-text: color-mix(in srgb, var(--ink) 75%, transparent);
+  --hover-card-divider: color-mix(in srgb, var(--ink) 8%, transparent);
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--hover-card-divider);
+  border-radius: var(--hover-card-radius, 14px);
+  /* Every lab-gpui theme supplies an opaque `surfaceOverlay` (`tokens.popover`). */
+  background: var(--pop);
+  color: var(--ink);
+  overflow: visible;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 10px));
+  box-sizing: border-box;
+  /* `card_shadow` (`shadow-xl shadow-black/25`). */
+  box-shadow:
+    0 20px 25px -5px rgb(0 0 0 / 0.25),
+    0 8px 10px -6px rgb(0 0 0 / 0.25);
+  pointer-events: none;
+  user-select: none;
+  text-align: left;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+}
+
+.thread-hover-card:popover-open {
+  display: flex;
+  flex-direction: column;
+}
+
+.thread-hover-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 4px;
+}
+
+.thread-hover-card-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  line-height: 17.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.thread-hover-card-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 2px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--hover-card-muted);
+}
+
+.thread-hover-card-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 20px;
+}
+
+.thread-hover-card-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--hover-card-text);
+}
+
+.thread-hover-card-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  color: var(--hover-card-muted);
+}
+
+.thread-hover-card .icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.thread-hover-card img.icon {
+  display: block;
+  object-fit: contain;
+}
+
+.mark-wrap.thread-hover-card-project-mark {
+  margin-top: 0;
+  width: 12px;
+  height: 12px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+}
+
+.thread-hover-card-project-mark .mark {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 7.5px;
+  line-height: 12px;
+  letter-spacing: -0.02em;
+}
+
+.thread-hover-card-project-mark .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.thread-hover-card-project-mark .icon:not([data-glyph="idea"]) {
+  color: var(--hover-card-muted);
+}
+
+/* Mirrors `hover_card.rs:300-318`: `provider_mark` receives 60% foreground fallback
+   (Claude keeps its brand colour) inside a 0.6 opacity wrapper. */
+.thread-hover-card-provider {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  color: color-mix(in srgb, var(--ink) 60%, transparent);
+  opacity: 0.6;
+}
+
+.thread-hover-card-row[data-tone="warning"] .thread-hover-card-icon,
+.thread-hover-card-row[data-tone="warning"] .thread-hover-card-label {
+  color: var(--native-warning);
+}
+
+.thread-hover-card-row[data-tone="destructive"] .thread-hover-card-icon,
+.thread-hover-card-row[data-tone="destructive"] .thread-hover-card-label {
+  color: var(--native-error);
+}
+
+.thread-hover-card-prs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 8px;
+  padding-left: 2px;
+  border-top: 1px solid var(--hover-card-divider);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--hover-card-muted);
+}
+
+.thread-hover-card-pr {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 20px;
+}
+
+.thread-hover-card-pr-number {
+  flex-shrink: 0;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  color: var(--hover-card-muted);
+}
+
+.thread-hover-card-pr-icon[data-state="open"] {
+  color: var(--status-success);
+}
+
+.thread-hover-card-pr-icon[data-state="draft"],
+.thread-hover-card-pr-icon[data-state="unknown"] {
+  color: var(--hover-card-muted);
+}
+
+.thread-hover-card-pr-icon[data-state="closed"] {
+  color: var(--native-error);
+}
+
+.thread-hover-card-pr-icon[data-state="merged"] {
+  color: var(--status-info);
+}

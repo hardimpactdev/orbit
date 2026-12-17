@@ -53,6 +53,7 @@ textarea:focus-visible {
   --pop: var(--native-surfaceOverlay);
   --accent: var(--ink);
   --rail: 54px;
+  --header-control-radius: 8px;
   --side-col: clamp(153px, min(var(--sidebar-width), calc(var(--lab-vw, 100vw) - 694px)), 420px);
   --dock: clamp(
     360px,
@@ -1633,7 +1634,7 @@ dt {
 .panel-tab {
   height: 28px;
   font-size: 14px;
-  border-radius: 8px;
+  border-radius: var(--header-control-radius);
   background: transparent;
   white-space: nowrap;
 }
@@ -2561,5 +2562,106 @@ dt {
 }
 .goal-row .goal-strip-input {
   margin: 0;
+}
+
+/* Lab design: match the 24px top-left inner-shell corner (16px pill search radius + 8px inset)
+   on all four exposed corners of the composite shell, reusing the existing 4px perimeter inset
+   (`ShellGeometry::shell_inset_px`) and 0.5px hairline (`INNER_BORDER_PX`) with square 1px seams
+   between joined panes. `data-corners="current"` leaves every original rule untouched. */
+.desktop[data-corners="matched"] {
+  --shell-inset: 4px;
+  --shell-radius: 24px;
+  --shell-border: 0.5px solid var(--line);
+}
+.desktop[data-corners="matched"] .search-row,
+.desktop[data-corners="matched"] .thread-list,
+.desktop[data-corners="matched"] .chat-card,
+.desktop[data-corners="matched"] .panel-body {
+  background-clip: padding-box;
+}
+.desktop[data-corners="matched"] .thread-list,
+.desktop[data-corners="matched"] .chat-card,
+.desktop[data-corners="matched"] .panel-body {
+  isolation: isolate;
+}
+/* Keep `.search-row` unclipped (`overflow: visible`) so the filter popover `.menu` stays visible. */
+.desktop[data-corners="matched"] .search-row {
+  border-top-left-radius: var(--shell-radius);
+  border-top: var(--shell-border);
+  border-left: var(--shell-border);
+}
+.desktop[data-corners="matched"] .thread-list {
+  border-bottom-left-radius: var(--shell-radius);
+  border-left: var(--shell-border);
+  border-bottom: var(--shell-border);
+}
+.desktop[data-corners="matched"] .chat-card,
+.desktop[data-corners="matched"] .panel-body {
+  border-top-right-radius: var(--shell-radius);
+  border-bottom-right-radius: var(--shell-radius);
+  border-block: var(--shell-border);
+  border-right: var(--shell-border);
+}
+.desktop[data-corners="matched"][data-panel="true"] .chat-card {
+  border-right: 0;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.desktop[data-corners="matched"][data-sidebar="false"] .chat-card,
+.desktop[data-corners="matched"][data-max-panel="true"] .panel-body {
+  margin-left: var(--shell-inset);
+  border-left: var(--shell-border);
+  border-top-left-radius: var(--shell-radius);
+  border-bottom-left-radius: var(--shell-radius);
+}
+.desktop[data-corners="matched"][data-max-panel="true"] .panel > .seam.left {
+  display: none;
+}
+
+/* Lab design: hide the 54px far-left workspace rail (`state.shell.rail=hidden`), flow its width
+   to the chat column, keep Hide sidebar pinned left after traffic lights, and move Settings to the
+   top-right of the sidebar header (and beside Show sidebar when collapsed). `data-rail="current"`
+   leaves every original rule untouched. */
+.desktop[data-rail="hidden"] {
+  --rail: 0px;
+}
+.desktop[data-rail="hidden"] .rail {
+  display: none;
+}
+.desktop[data-rail="hidden"][data-sidebar="true"] {
+  /* Match GPUI's `MAIN_CONTENT_MIN_WIDTH` (640px, without the 54px rail) and reserve room for
+     macOS traffic lights (90px) plus the two 28px header controls, 4px gap, and 10px end inset. */
+  --side-col: clamp(180px, min(var(--sidebar-width), calc(var(--lab-vw, 100vw) - 640px)), 420px);
+  grid-template-columns: calc(var(--side-col) + 1px) minmax(0, 1fr);
+}
+.desktop[data-rail="hidden"][data-sidebar="true"][data-panel="true"] {
+  grid-template-columns: calc(var(--side-col) + 1px) minmax(0, 1fr) var(--dock);
+}
+.desktop[data-rail="hidden"] .sidebar > header {
+  justify-content: space-between;
+  gap: 4px;
+  padding-left: 90px;
+}
+.desktop[data-rail="hidden"][data-sidebar="false"] .conversation > header {
+  /* Keep Show sidebar at x=90px, matching Hide sidebar when expanded (and GPUI's 90px inset). */
+  padding-left: 90px;
+}
+.desktop[data-rail="hidden"] .header-leading-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+@media (max-width: 759px) {
+  .desktop[data-rail="hidden"][data-sidebar="true"] .sidebar {
+    left: 0;
+  }
+}
+
+/* Lab design: unify all 44px shell header buttons to 8px corner radius to match `.panel-tab`. */
+.sidebar > header .tool,
+.conversation > header .tool,
+.panel > header .tool {
+  border-radius: var(--header-control-radius);
 }
 

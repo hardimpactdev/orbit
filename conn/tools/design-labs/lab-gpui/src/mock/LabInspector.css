@@ -104,7 +104,14 @@
     0 0 0 1px var(--i-line),
     0 1px 2px rgb(0 0 0 / 0.2);
 }
+.lab-inspector .lab-inspector-actions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 6px;
+}
 .lab-inspector .lab-inspector-action {
+  width: 100%;
   padding: 6px 10px;
   border: 1px solid var(--i-line);
   border-radius: 6px;
@@ -112,6 +119,61 @@
 }
 .lab-inspector .lab-inspector-action:hover {
   background: var(--i-field);
+}
+.lab-inspector-readout {
+  display: grid;
+  gap: 6px;
+}
+.lab-inspector-readout-label {
+  color: var(--i-muted);
+}
+.lab-inspector-readout dl {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--i-field);
+  border: 1px solid var(--i-line);
+  border-radius: 7px;
+  font-variant-numeric: tabular-nums;
+}
+.lab-inspector-readout dl > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lab-inspector-readout dt {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--i-muted);
+}
+.lab-inspector-readout dd {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  color: var(--i-ink);
+  text-align: right;
+  white-space: nowrap;
+}
+.lab-inspector-readout dd[data-tone="muted"] {
+  color: var(--i-muted);
+  font-weight: 500;
+}
+.lab-inspector-readout dd[data-tone="down"] {
+  color: var(--native-warningForeground, var(--i-ink));
+}
+.lab-inspector-readout dd[data-tone="up"] {
+  color: var(--native-accent, var(--i-ink));
+}
+.lab-inspector-readout-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 400;
+  color: var(--i-muted);
 }
 .lab-inspector-empty {
   margin: 0;
@@ -143,12 +205,80 @@
 .lab-shell {
   display: flex;
   height: 100%;
-  --lab-vw: calc(100vw - 264px);
+  --lab-stage-pad: 0px;
+  --lab-vw: calc(100vw - 264px - var(--lab-stage-pad) * 2);
 }
 .lab-shell:not(:has(.lab-inspector)) {
-  --lab-vw: 100vw;
+  --lab-vw: calc(100vw - var(--lab-stage-pad) * 2);
 }
-.lab-shell > .desktop {
+.lab-shell[data-frame="framed"] {
+  --lab-stage-pad: 24px;
+}
+.lab-stage {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  padding: var(--lab-stage-pad);
+}
+.lab-stage > .desktop {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+.lab-shell[data-frame="framed"] .lab-stage {
+  background:
+    radial-gradient(110% 90% at 14% 12%, oklch(0.56 0.14 258 / 0.55), transparent 58%),
+    radial-gradient(95% 85% at 86% 18%, oklch(0.52 0.11 196 / 0.48), transparent 56%),
+    radial-gradient(100% 95% at 78% 88%, oklch(0.48 0.12 318 / 0.44), transparent 60%),
+    radial-gradient(90% 80% at 18% 86%, oklch(0.46 0.08 232 / 0.42), transparent 58%),
+    linear-gradient(140deg, oklch(0.3 0.035 256), oklch(0.24 0.03 238) 52%, oklch(0.27 0.04 286));
+}
+.lab-shell[data-frame="framed"][data-theme="light"] .lab-stage {
+  background:
+    radial-gradient(110% 90% at 14% 12%, oklch(0.82 0.09 248 / 0.72), transparent 58%),
+    radial-gradient(95% 85% at 86% 18%, oklch(0.84 0.08 188 / 0.62), transparent 56%),
+    radial-gradient(100% 95% at 78% 88%, oklch(0.84 0.08 32 / 0.56), transparent 60%),
+    radial-gradient(90% 80% at 18% 86%, oklch(0.82 0.07 292 / 0.52), transparent 58%),
+    linear-gradient(140deg, oklch(0.78 0.028 244), oklch(0.74 0.024 226) 52%, oklch(0.77 0.026 276));
+}
+.lab-shell[data-frame="framed"] .lab-stage > .desktop {
+  border-radius: 28px;
+  overflow: hidden;
+  box-shadow:
+    0 0 0 0.5px rgb(255 255 255 / 0.16),
+    0 0 0 1px rgb(0 0 0 / 0.45),
+    0 24px 68px rgb(0 0 0 / 0.45),
+    0 8px 24px rgb(0 0 0 / 0.25);
+}
+.lab-shell[data-frame="framed"] .lab-stage > .desktop[data-corners="current"] {
+  border-radius: 18px;
+}
+.lab-shell[data-frame="framed"] .lab-stage > .desktop[data-theme="light"] {
+  box-shadow:
+    0 0 0 0.5px rgb(0 0 0 / 0.14),
+    0 24px 64px rgb(0 0 0 / 0.18),
+    0 8px 20px rgb(0 0 0 / 0.1);
+}
+@media (max-width: 759px) {
+  .lab-shell[data-frame="framed"] {
+    --lab-stage-pad: 0px;
+  }
+  .lab-shell[data-frame="framed"] .lab-stage {
+    background: none;
+  }
+  .lab-shell[data-frame="framed"] .lab-stage > .desktop,
+  .lab-shell[data-frame="framed"] .lab-stage > .desktop[data-corners="current"],
+  .lab-shell[data-frame="framed"] .lab-stage > .desktop[data-theme="light"] {
+    border-radius: 0;
+    box-shadow: none;
+  }
+}
+/* Keep the four compact hover-card radius presets (`8px`–`16px`) on one row. */
+.lab-inspector-row[aria-label="Hover card"] > div {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
