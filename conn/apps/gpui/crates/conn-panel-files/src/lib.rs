@@ -164,7 +164,7 @@ pub enum FilesEvent {
     OpenImage {
         name: String,
         mime: String,
-        bytes: Arc<Vec<u8>>,
+        bytes: Arc<[u8]>,
     },
 }
 

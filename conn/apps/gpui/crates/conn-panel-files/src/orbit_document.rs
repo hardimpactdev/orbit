@@ -91,6 +91,10 @@ impl std::fmt::Debug for OrbitDocumentContent {
     }
 }
 
+/// A read document's body for the panel: its text, or its decoded image with the bytes kept for
+/// the image viewer, or why the image could not be decoded.
+type LoadedBody = Result<String, Result<(Arc<RenderImage>, &'static str, Arc<[u8]>), String>>;
+
 /// Where the open Orbit document stands.
 pub(crate) struct OrbitDocumentState {
     pub(crate) reference: OrbitDocumentRef,
@@ -99,7 +103,7 @@ pub(crate) struct OrbitDocumentState {
     /// A read is on its way.
     pub(crate) loading: bool,
     /// The image document's bytes, for the image viewer.
-    pub(crate) image: Option<(&'static str, Arc<Vec<u8>>)>,
+    pub(crate) image: Option<(&'static str, Arc<[u8]>)>,
     /// Inline pictures of a Markdown document, by URL.
     pub(crate) inline: HashMap<String, InlineImage>,
 }
@@ -110,7 +114,7 @@ pub(crate) enum InlineImage {
     Ready {
         image: Arc<RenderImage>,
         mime: &'static str,
-        bytes: Arc<Vec<u8>>,
+        bytes: Arc<[u8]>,
     },
     Failed(String),
 }
@@ -356,7 +360,7 @@ impl FilesPanel {
                 Ok(view) => match view.content.clone() {
                     OrbitDocumentContent::Text(text) => Ok((view, Ok(text))),
                     OrbitDocumentContent::Image { mime, bytes } => {
-                        let kept = Arc::new(bytes.clone());
+                        let kept: Arc<[u8]> = Arc::from(bytes.as_slice());
                         let image =
                             match image_format(mime) {
                                 Some(format) => executor
@@ -391,17 +395,10 @@ impl FilesPanel {
         .detach();
     }
 
-    #[allow(clippy::type_complexity)]
     fn finish_orbit_load(
         &mut self,
         reference: OrbitDocumentRef,
-        decoded: Result<
-            (
-                OrbitDocumentView,
-                Result<String, Result<(Arc<RenderImage>, &'static str, Arc<Vec<u8>>), String>>,
-            ),
-            String,
-        >,
+        decoded: Result<(OrbitDocumentView, LoadedBody), String>,
         generation: u64,
         cx: &mut Context<'_, Self>,
     ) {
@@ -480,7 +477,7 @@ impl FilesPanel {
         cx.spawn(async move |this, cx| {
             let picture = match read.await {
                 Ok((mime, bytes)) => {
-                    let kept = Arc::new(bytes.clone());
+                    let kept: Arc<[u8]> = Arc::from(bytes.as_slice());
                     match image_format(mime) {
                         Some(format) => executor
                             .spawn(async move { decode_preview_image(format, bytes, svg_renderer) })
@@ -956,7 +953,6 @@ mod panel_tests {
                 })
             })
             .expect("a window")
-            .into()
         })
     }
 
@@ -1053,7 +1049,7 @@ mod panel_tests {
             .insert(2, text("B.md", "B.md", 1, "document B"));
         let (release_a, gate_a) = tokio::sync::oneshot::channel();
         hub.gates.borrow_mut().insert(1, gate_a);
-        let (_window, files) = open(cx, Some(hub.clone()));
+        let (_window, files) = open(cx, Some(hub));
         files.update(cx, |files, cx| files.show_orbit_document(doc(1), cx));
         cx.run_until_parked();
         files.read_with(cx, |files, _| {

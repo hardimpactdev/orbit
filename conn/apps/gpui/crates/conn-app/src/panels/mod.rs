@@ -193,7 +193,7 @@ pub(crate) enum RightPanelEvent {
     OpenImage {
         name: String,
         mime: String,
-        bytes: Arc<Vec<u8>>,
+        bytes: Arc<[u8]>,
     },
     Definition(conn_contract::source::SourceLocation),
     /// A debug-bar source link asked for a file in Conn's Files panel.

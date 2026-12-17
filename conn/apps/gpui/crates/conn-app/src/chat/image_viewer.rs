@@ -76,7 +76,7 @@ pub(crate) struct ViewerItem {
 
 /// Bytes the viewer already holds. Its debug output gives only their length.
 #[derive(Clone, PartialEq, Eq)]
-struct Preloaded(Arc<Vec<u8>>);
+struct Preloaded(Arc<[u8]>);
 
 impl std::fmt::Debug for Preloaded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -96,7 +96,7 @@ impl ViewerItem {
 
     /// A picture whose bytes the app already holds, such as an Orbit document image. It shows
     /// without a connection.
-    pub(crate) fn preloaded(name: &str, mime_type: &str, bytes: Arc<Vec<u8>>) -> Self {
+    pub(crate) fn preloaded(name: &str, mime_type: &str, bytes: Arc<[u8]>) -> Self {
         Self {
             id: format!("preloaded:{name}"),
             name: name.to_owned(),
@@ -415,7 +415,7 @@ impl ImageViewer {
                     .spawn(async move {
                         load_viewer_image(
                             &mime_type,
-                            bytes.as_ref().clone(),
+                            bytes.to_vec(),
                             PICTURE_MAX_BYTES,
                             svg_renderer,
                             &cancel,
