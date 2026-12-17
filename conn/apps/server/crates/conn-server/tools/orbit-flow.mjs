@@ -165,6 +165,9 @@ try {
     if (typeof descriptor[key] !== "string") fail(`descriptor.${key} is not a string`);
   }
   ok(`ready: ${descriptor.environmentId} "${descriptor.label}" ${descriptor.serverVersion}`);
+  // The server prints no pairing URL at start; Orbit and `auth session issue` authorize access.
+  if (/pairingUrl|pair#token|#token=/.test(output)) fail(`the server printed a pairing URL:\n${output}`);
+  ok("start-up output has no pairing URL");
 
   step("project add on the running server");
   const added = cli("project", "add", workspace, "--title", "Workspace");
@@ -385,11 +388,10 @@ try {
   } else {
     ok("no child of the server runs");
   }
-  console.log(
-    output
-      .split("\n")
-      .filter((l) => !l.includes("pairingUrl"))
-      .join("\n"),
-  );
+  if (/pairingUrl|pair#token|#token=/.test(output)) {
+    console.log("FAIL the server output holds a pairing URL");
+    process.exitCode = 1;
+  }
+  console.log(output);
   NodeFS.rmSync(root, { recursive: true, force: true });
 }

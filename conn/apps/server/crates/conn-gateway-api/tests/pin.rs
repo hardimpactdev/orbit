@@ -175,11 +175,19 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
             "conn-managed-authority",
             "conn-managed-introspect",
             "conn-managed-realtime",
-            "conn-pairing-create",
-            "conn-pairing-show",
             "conn-thread-record",
         ],
         "Conn code still calls these; CONTRACT.md lists them"
+    );
+    let retired: Vec<&str> = UNSUPPORTED_OPERATION_IDS
+        .iter()
+        .filter(|(_, reason)| reason.starts_with("RETIRED:"))
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(
+        retired,
+        ["conn-pairing-create", "conn-pairing-show"],
+        "Conn code no longer calls these (2B-7 removed environment link-orbit)"
     );
 }
 

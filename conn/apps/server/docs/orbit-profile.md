@@ -1014,10 +1014,10 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `orchestration.subscribeThread` | yes | N | N |  | thread view, composer, diffs |
 | `panels.requests` | yes | U | U |  | agent opens a panel in the client |
 | `panels.respond` | yes | U | U |  | agent opens a panel in the client |
-| `peerLinks.answerRequest` | yes | X | N |  | threads on other machines (mini reaches every machine) |
-| `peerLinks.link` | yes | X | N |  | threads on other machines (mini reaches every machine) |
+| `peerLinks.answerRequest` | yes | X | N |  | threads on other machines (mini reaches every machine); not served since 2B-7 (2026-12-17) |
+| `peerLinks.link` | yes | X | N |  | threads on other machines (mini reaches every machine); not served since 2B-7 (2026-12-17) |
 | `peerLinks.list` | yes | X | N |  | threads on other machines (mini reaches every machine) |
-| `peerLinks.unlink` | yes | X | N |  | threads on other machines (mini reaches every machine) |
+| `peerLinks.unlink` | yes | X | N |  | threads on other machines (mini reaches every machine); not served since 2B-7 (2026-12-17) |
 | `preview.adjust` | yes | X | N |  | agent browser and preview tabs; container previews go through the app Route |
 | `preview.clearProfile` | yes | X | N |  | agent browser and preview tabs; container previews go through the app Route |
 | `preview.close` | yes | X | N |  | agent browser and preview tabs; container previews go through the app Route |
@@ -1248,7 +1248,7 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `conn_environment_links` | yes | X | N |  | linked machines |
 | `conn_environment_preferences_update` | yes | X | N |  | linked machines |
 | `conn_environment_read` | yes | N | N |  | core orchestration |
-| `conn_environment_unlink` | yes | X | N |  | linked machines |
+| `conn_environment_unlink` | yes | X | N |  | linked machines; not served since 2B-7 (2026-12-17) |
 | `conn_pending_request` | yes | N | N |  | core orchestration |
 | `conn_preview_close` | yes | U | N |  | agent browser; needs headless Chromium on the server |
 | `conn_preview_list` | yes | U | N |  | agent browser; needs headless Chromium on the server |

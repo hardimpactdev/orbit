@@ -1,11 +1,16 @@
-//! MCP OAuth for outside agents and peer links: client registration, the pairing-code
-//! decision and the PKCE code exchange. Reference: `apps/server/src/auth/McpOAuth.ts` and
-//! `mcpOAuthHttp.ts`.
+//! MCP OAuth for outside agents: client registration, the pairing-code decision and the PKCE
+//! code exchange. Reference: `apps/server/src/auth/McpOAuth.ts` and `mcpOAuthHttp.ts`.
 //!
-//! What another environment's link needs is served: register, a `pairing-code` decision, the
-//! token. Not served: the browser approval page (`GET /oauth/mcp/authorize`,
-//! `POST /oauth/mcp/approval`), browser-session approval and the `.well-known` metadata, since
-//! this server has no browser sessions. `/mcp`'s 401 therefore names no `resource_metadata`.
+//! Served: register, a `pairing-code` decision with an app approval code, the token. Not
+//! served: the browser approval page (`GET /oauth/mcp/authorize`, `POST /oauth/mcp/approval`),
+//! browser-session approval and the `.well-known` metadata, since this server has no browser
+//! sessions. `/mcp`'s 401 therefore names no `resource_metadata`.
+//!
+//! Station offers no peer-link sign-in. A registration with [`MCP_PEER_LINK_SOFTWARE_ID`] is
+//! always refused. A client id registered earlier as a peer link (its signed metadata still
+//! says so) can no longer complete a `pairing-code` decision or a token exchange. A stored
+//! peer-link pairing code, such as a T3 carry brings over, signs in nobody
+//! (`AuthStore::consume_mcp_code`). Stored grants and files are left as they are.
 //!
 //! Registration keeps no state: the client id is its signed metadata, as in T3. The signing
 //! key lives in the T3 secret store (`mcp-oauth-signing-key`); its format is our own, so a
@@ -34,9 +39,12 @@ const MAX_CLIENT_ID_LENGTH: usize = 10_240;
 const DEFAULT_CLIENT_NAME: &str = "MCP client";
 /// `MCP_PEER_LINK_SOFTWARE_ID`.
 pub const MCP_PEER_LINK_SOFTWARE_ID: &str = "t3code-peer-link";
-/// `PEER_LINKS_OFF_DESCRIPTION`.
+/// `PEER_LINKS_OFF_DESCRIPTION`: the answer to every peer-link registration.
 pub const PEER_LINKS_OFF_DESCRIPTION: &str =
     "Linked environments is off on that machine. Turn it on in its Settings → Labs.";
+/// The page error for a `pairing-code` decision from a client registered as a peer link.
+const PEER_LINK_SIGN_IN_REFUSED: &str =
+    "Peer-link sign-in is not offered. Register an outside agent client instead.";
 /// Authorization codes waiting for their exchange. A code lives 60 s, so this bounds a burst.
 const MAX_PENDING_CODES: usize = 256;
 const TOO_MANY_SIGN_INS: &str = "Too many sign-ins are waiting. Try again in a minute.";
@@ -70,6 +78,8 @@ pub struct Client {
     pub client_id: String,
     pub name: String,
     pub redirect_uris: Vec<String>,
+    /// Set only for a client id registered as a peer link before Station retired them: it
+    /// parses, but can complete no decision or exchange. [`McpOAuth::register`] never sets it.
     pub peer_link: bool,
 }
 
@@ -143,7 +153,6 @@ struct Authorization {
 struct PendingCode {
     client_id: String,
     client_name: String,
-    peer_link: bool,
     redirect_uri: String,
     code_challenge: String,
     resource: String,
@@ -157,6 +166,7 @@ struct ClientIdPayload {
     v: u8,
     n: String,
     r: Vec<String>,
+    /// `1` in a client id registered as a peer link, which is still read but never written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     p: Option<u8>,
 }
@@ -226,12 +236,16 @@ impl McpOAuth {
         )))
     }
 
-    /// `register`: checks the metadata and signs it into a client id.
-    pub fn register(
-        &self,
-        metadata: Registration,
-        links_enabled: bool,
-    ) -> Result<Client, RegistrationError> {
+    /// `register`: checks the metadata and signs it into a client id. A peer-link registration
+    /// (`software_id` [`MCP_PEER_LINK_SOFTWARE_ID`]) is always refused, with the answer a
+    /// machine with Linked environments off gives.
+    pub fn register(&self, metadata: Registration) -> Result<Client, RegistrationError> {
+        if metadata.software_id.as_deref() == Some(MCP_PEER_LINK_SOFTWARE_ID) {
+            return Err(RegistrationError {
+                error: "invalid_client_metadata",
+                description: PEER_LINKS_OFF_DESCRIPTION.to_owned(),
+            });
+        }
         let raw = metadata.client_name.as_deref().unwrap_or("").trim();
         let name: String = if raw.is_empty() {
             DEFAULT_CLIENT_NAME.to_owned()
@@ -257,19 +271,12 @@ impl McpOAuth {
                         .to_owned(),
             });
         }
-        let peer_link = metadata.software_id.as_deref() == Some(MCP_PEER_LINK_SOFTWARE_ID);
-        if peer_link && !links_enabled {
-            return Err(RegistrationError {
-                error: "invalid_client_metadata",
-                description: PEER_LINKS_OFF_DESCRIPTION.to_owned(),
-            });
-        }
         let body = base64::url_encode(
             serde_json::to_string(&ClientIdPayload {
                 v: 1,
                 n: name.clone(),
                 r: redirect_uris.clone(),
-                p: peer_link.then_some(1),
+                p: None,
             })
             .unwrap_or_default()
             .as_bytes(),
@@ -294,7 +301,7 @@ impl McpOAuth {
             client_id,
             name,
             redirect_uris,
-            peer_link,
+            peer_link: false,
         })
     }
 
@@ -401,8 +408,9 @@ impl McpOAuth {
         Some(Slot(&self.reserved))
     }
 
-    /// `decision`: `deny`, or a `pairing-code` that this environment issued. Browser-session
-    /// approval needs a cookie session, which this server does not have.
+    /// `decision`: `deny`, or a `pairing-code` that this environment issued (an app approval
+    /// code). A client registered as a peer link is refused, and so is a peer-link code.
+    /// Browser-session approval needs a cookie session, which this server does not have.
     pub fn decide(
         &self,
         auth: &AuthStore,
@@ -434,16 +442,16 @@ impl McpOAuth {
                 ) else {
                     return Decision::PageError("Invalid decision.".to_owned());
                 };
-                if authorization.client.peer_link && is_approval_code(code) {
-                    return Decision::PageError(
-                        "Linking needs a plain pairing code, not an app approval code.".to_owned(),
-                    );
+                // Before any code is looked at, so a refusal spends nothing.
+                if authorization.client.peer_link {
+                    return Decision::PageError(PEER_LINK_SIGN_IN_REFUSED.to_owned());
                 }
                 // Capacity first: a sign-in refused for it must not spend the user's code.
                 let Some(slot) = self.reserve_code() else {
                     return Decision::PageError(TOO_MANY_SIGN_INS.to_owned());
                 };
-                match auth.consume_mcp_code(code, access, authorization.client.peer_link) {
+                // A stored peer-link code is refused here as an unknown or used code.
+                match auth.consume_mcp_code(code, access) {
                     Ok(grant) => (grant, slot),
                     Err(McpCodeError::Storage) => {
                         return Decision::PageError(McpCodeError::Storage.message().to_owned());
@@ -470,7 +478,6 @@ impl McpOAuth {
                 PendingCode {
                     client_id: authorization.client.client_id.clone(),
                     client_name: authorization.client.name.clone(),
-                    peer_link: authorization.client.peer_link,
                     redirect_uri: authorization.redirect_uri.clone(),
                     code_challenge: authorization.code_challenge.clone(),
                     resource: authorization.resource.clone(),
@@ -514,8 +521,14 @@ impl McpOAuth {
                 "code, redirect_uri, client_id and code_verifier are required.",
             ));
         };
-        if self.parse_client_id(&client_id).is_none() {
+        let Some(registered) = self.parse_client_id(&client_id) else {
             return Err(token_error("invalid_client", "The client is unknown."));
+        };
+        if registered.peer_link {
+            // No decision issues a code to such a client any more; a code that is somehow
+            // held for one is dropped and signs nobody in.
+            crate::lock(&self.codes).remove(&code);
+            return Err(token_error("invalid_client", PEER_LINK_SIGN_IN_REFUSED));
         }
         let pending = crate::lock(&self.codes).remove(&code);
         let now = conn_support::time::now_ms();
@@ -536,7 +549,7 @@ impl McpOAuth {
             .issue_mcp_client_session(
                 &pending.client_name,
                 &pending.access,
-                pending.peer_link,
+                false,
                 client,
                 pending.session_ttl_ms,
             )
@@ -565,20 +578,6 @@ fn take_utf16(text: &str, units: usize) -> String {
         out.push(c);
     }
     out
-}
-
-fn is_approval_code(code: &str) -> bool {
-    let code = code.trim();
-    let Some((prefix, token)) = code.split_once('-') else {
-        return false;
-    };
-    ["READ", "SUPERVISED", "EDITS", "AUTO", "FULL"]
-        .iter()
-        .any(|p| p.eq_ignore_ascii_case(prefix))
-        && token.len() == auth::PAIRING_CODE_LENGTH
-        && token
-            .bytes()
-            .all(|b| auth::PAIRING_CODE_ALPHABET.contains(&b.to_ascii_uppercase()))
 }
 
 fn mint_code() -> String {
@@ -677,11 +676,45 @@ mod tests {
         Urls::from_host(Some("127.0.0.1:3773"), false)
     }
 
+    const REDIRECT: &str = "http://127.0.0.1/callback";
+
+    /// An outside agent's client.
+    fn agent(oauth: &McpOAuth) -> Client {
+        oauth
+            .register(Registration {
+                client_name: Some("Outside agent".into()),
+                software_id: None,
+                redirect_uris: Some(vec![REDIRECT.into()]),
+            })
+            .unwrap()
+    }
+
+    /// A client id as one registered before Station retired peer links: signed, and marked
+    /// `p: 1`. `register` no longer makes one, so the test signs it by hand.
+    fn historical_peer_client(oauth: &McpOAuth) -> Client {
+        let body = base64::url_encode(
+            serde_json::to_string(&ClientIdPayload {
+                v: 1,
+                n: "T3 Code · other".into(),
+                r: vec![REDIRECT.into()],
+                p: Some(1),
+            })
+            .unwrap()
+            .as_bytes(),
+        );
+        let signature = oauth.sign("mcp-client-id", &body).unwrap();
+        let client = oauth
+            .parse_client_id(&format!("{body}.{signature}"))
+            .expect("the signed historical client id parses");
+        assert!(client.peer_link, "the id still says it was a peer link");
+        client
+    }
+
     fn authorization(client: &Client, challenge: &str) -> AuthorizationRequest {
         AuthorizationRequest {
             response_type: Some("code".into()),
             client_id: Some(client.client_id.clone()),
-            redirect_uri: Some("http://127.0.0.1/t3code-peer-link".into()),
+            redirect_uri: Some(REDIRECT.into()),
             code_challenge: Some(challenge.into()),
             code_challenge_method: Some("S256".into()),
             state: Some("s".into()),
@@ -716,16 +749,7 @@ mod tests {
     fn a_full_code_table_does_not_spend_the_pairing_code() {
         let oauth = oauth();
         let auth = AuthStore::in_memory();
-        let client = oauth
-            .register(
-                Registration {
-                    client_name: Some("T3 Code · other".into()),
-                    software_id: Some(MCP_PEER_LINK_SOFTWARE_ID.into()),
-                    redirect_uris: Some(vec!["http://127.0.0.1/t3code-peer-link".into()]),
-                },
-                true,
-            )
-            .unwrap();
+        let client = agent(&oauth);
         let challenge = base64::url_encode(&conn_support::hmac::sha256(b"verifier"));
         let request = authorization(&client, &challenge);
         let later = conn_support::time::now_ms() + 60_000;
@@ -737,8 +761,7 @@ mod tests {
                     PendingCode {
                         client_id: client.client_id.clone(),
                         client_name: client.name.clone(),
-                        peer_link: true,
-                        redirect_uri: "http://127.0.0.1/t3code-peer-link".into(),
+                        redirect_uri: REDIRECT.into(),
                         code_challenge: challenge.clone(),
                         resource: "http://127.0.0.1:3773/mcp".into(),
                         access: "auto".into(),
@@ -749,7 +772,7 @@ mod tests {
             }
         }
         let code = auth
-            .issue_peer_link_pairing("auto", None, None)
+            .seed_pairing_for_test(auth::MCP_APPROVAL_SUBJECT_PREFIX, "auto", None, None)
             .unwrap()
             .code;
         let decision = json!({"_tag": "pairing-code", "access": "auto", "code": code});
@@ -765,27 +788,24 @@ mod tests {
         ));
     }
 
-    /// A peer-link code made with `sessionTtl: "until-revoked"`: `/oauth/mcp/token` grants
-    /// the long session, and its `expires_in` (which the holder stores) says so.
+    /// An outside agent signs in with an app approval code made with
+    /// `sessionTtl: "until-revoked"`: `/oauth/mcp/token` grants the long session, and its
+    /// `expires_in` says so. The session enters `/mcp` as an agent, not as a link.
     #[test]
-    fn links_a_peer_with_a_peer_link_code() {
+    fn an_outside_agent_signs_in_with_an_approval_code() {
         let oauth = oauth();
         let auth = AuthStore::in_memory();
-        let client = oauth
-            .register(
-                Registration {
-                    client_name: Some("T3 Code · other".into()),
-                    software_id: Some(MCP_PEER_LINK_SOFTWARE_ID.into()),
-                    redirect_uris: Some(vec!["http://127.0.0.1/t3code-peer-link".into()]),
-                },
-                true,
-            )
-            .unwrap();
-        assert!(client.peer_link, "the software id marks a peer link");
+        let client = agent(&oauth);
+        assert!(!client.peer_link, "a registration never marks a peer link");
         let verifier = "v".repeat(43);
         let challenge = base64::url_encode(&conn_support::hmac::sha256(verifier.as_bytes()));
         let code = auth
-            .issue_peer_link_pairing("auto", None, Some(auth::MAX_TTL_MS))
+            .seed_pairing_for_test(
+                auth::MCP_APPROVAL_SUBJECT_PREFIX,
+                "auto",
+                None,
+                Some(auth::MAX_TTL_MS),
+            )
             .unwrap()
             .code;
         let request = authorization(&client, &challenge);
@@ -795,7 +815,7 @@ mod tests {
             &request,
             &json!({"_tag": "pairing-code", "access": "auto", "code": code}),
         ) else {
-            panic!("the code approves the link");
+            panic!("the code approves the sign-in");
         };
         let to = url::Url::parse(&to).unwrap();
         let code = to
@@ -824,18 +844,18 @@ mod tests {
             expires_in > (auth::MAX_TTL_MS / 1000).saturating_sub(60),
             "{expires_in}"
         );
-        // The link is stored as before, but a peer link's session no longer enters `/mcp`
-        // (plan 227): calls between environments go through Orbit's held sessions.
-        assert_eq!(
-            auth.authenticate_mcp_client(token["access_token"].as_str().unwrap()),
-            Ok(None)
+        // An outside agent's session enters `/mcp`; it is no peer link.
+        assert!(
+            auth.authenticate_mcp_client(token["access_token"].as_str().unwrap())
+                .unwrap()
+                .is_some()
         );
         let sessions = auth.client_sessions(None);
         let [session] = sessions.as_slice() else {
             panic!("one session: {sessions:?}")
         };
         assert_eq!(session.subject, auth::SUBJECT_MCP_CLIENT);
-        assert_eq!(session.client.label.as_deref(), Some("T3 Code · other"));
+        assert_eq!(session.client.label.as_deref(), Some("Outside agent"));
         // A code is spent once.
         let again = oauth.exchange(
             &auth,
@@ -853,52 +873,169 @@ mod tests {
         assert_eq!(again.unwrap_err().error, "invalid_grant");
     }
 
+    /// Registration with the peer-link software id is refused always, with the answer a machine
+    /// with Linked environments off gives, whatever else the metadata holds. An ordinary
+    /// registration still works and is no peer link.
     #[test]
-    fn refuses_peer_links_while_links_are_off_and_purpose_codes_for_pairing() {
+    fn peer_link_registration_is_refused() {
         let oauth = oauth();
-        let refused = oauth
-            .register(
-                Registration {
-                    client_name: None,
+        for (name, redirect_uris) in [
+            (None, vec!["http://127.0.0.1/x".to_owned()]),
+            (Some("T3 Code · other"), vec![REDIRECT.to_owned()]),
+            // A bad redirect does not change the answer.
+            (Some("T3 Code · other"), Vec::new()),
+        ] {
+            let refused = oauth
+                .register(Registration {
+                    client_name: name.map(str::to_owned),
                     software_id: Some(MCP_PEER_LINK_SOFTWARE_ID.into()),
-                    redirect_uris: Some(vec!["http://127.0.0.1/x".into()]),
-                },
-                false,
-            )
-            .unwrap_err();
-        assert_eq!(refused.description, PEER_LINKS_OFF_DESCRIPTION);
+                    redirect_uris: Some(redirect_uris),
+                })
+                .unwrap_err();
+            assert_eq!(refused.error, "invalid_client_metadata");
+            assert_eq!(refused.description, PEER_LINKS_OFF_DESCRIPTION);
+        }
+        let ordinary = oauth
+            .register(Registration {
+                client_name: Some("Outside agent".into()),
+                software_id: Some("some-other-software".into()),
+                redirect_uris: Some(vec![REDIRECT.into()]),
+            })
+            .unwrap();
+        assert!(!ordinary.peer_link);
+        assert!(!agent(&oauth).peer_link);
+    }
+
+    /// A code a T3 carry or an old `auth.json` still holds for a peer link, and a client id
+    /// registered as one, can finish no sign-in: not the `pairing-code` decision with either
+    /// kind of client, and not the token exchange. Nothing is stored for the refused sign-in.
+    #[test]
+    fn a_historical_peer_link_code_cannot_sign_in() {
+        let oauth = oauth();
         let auth = AuthStore::in_memory();
-        let code = auth
-            .issue_peer_link_pairing("read-only", None, None)
+        let verifier = "v".repeat(43);
+        let challenge = base64::url_encode(&conn_support::hmac::sha256(verifier.as_bytes()));
+        let seed = |access: &str, ttl: Option<u64>| {
+            auth.seed_pairing_for_test(auth::PEER_LINK_PAIRING_SUBJECT_PREFIX, access, None, ttl)
+                .unwrap()
+                .code
+        };
+        let peer_code = seed("auto", Some(auth::MAX_TTL_MS));
+        let decide = |client: &Client, code: &str, access: &str| {
+            oauth.decide(
+                &auth,
+                &urls(),
+                &authorization(client, &challenge),
+                &json!({"_tag": "pairing-code", "access": access, "code": code}),
+            )
+        };
+
+        // An outside agent's client: the peer-link code is an unknown code, at its own
+        // access and any other.
+        let ordinary = agent(&oauth);
+        for access in ["auto", "read-only", "full-access"] {
+            assert!(
+                matches!(
+                    decide(&ordinary, &peer_code, access),
+                    Decision::PageError(message) if message == McpCodeError::UnknownOrUsed.message()
+                ),
+                "an ordinary client signed in with a peer-link code at {access}"
+            );
+        }
+        // A client registered as a peer link before: refused at once, for the peer-link
+        // code and for an approval code, which stays unspent.
+        let historical = historical_peer_client(&oauth);
+        let approval = auth
+            .seed_pairing_for_test(auth::MCP_APPROVAL_SUBJECT_PREFIX, "auto", None, None)
             .unwrap()
             .code;
+        for code in [&peer_code, &approval] {
+            assert_eq!(
+                decide(&historical, code, "auto"),
+                Decision::PageError(PEER_LINK_SIGN_IN_REFUSED.to_owned())
+            );
+        }
         assert!(
-            auth.exchange(&code, None, ClientInfo::default()).is_err(),
-            "a peer-link code is not a device pairing code"
+            crate::lock(&oauth.codes).is_empty(),
+            "a refused sign-in left an authorization code"
         );
+        assert!(
+            matches!(decide(&ordinary, &approval, "auto"), Decision::Redirect(_)),
+            "the refused approval code was spent"
+        );
+        // The token exchange: a code held for a historical peer client is dropped and signs
+        // nobody in.
+        crate::lock(&oauth.codes).clear();
+        let sessions_before = auth.client_sessions(None).len();
+        crate::lock(&oauth.codes).insert(
+            "held-for-a-peer".into(),
+            PendingCode {
+                client_id: historical.client_id.clone(),
+                client_name: historical.name.clone(),
+                redirect_uri: REDIRECT.into(),
+                code_challenge: challenge.clone(),
+                resource: "http://127.0.0.1:3773/mcp".into(),
+                access: "auto".into(),
+                session_ttl_ms: auth::MCP_CLIENT_SESSION_TTL_MS,
+                expires_at_ms: conn_support::time::now_ms() + 60_000,
+            },
+        );
+        let exchange = || {
+            oauth.exchange(
+                &auth,
+                &urls(),
+                &TokenRequest {
+                    grant_type: Some("authorization_code".into()),
+                    code: Some("held-for-a-peer".into()),
+                    redirect_uri: Some(REDIRECT.into()),
+                    client_id: Some(historical.client_id.clone()),
+                    code_verifier: Some(verifier.clone()),
+                    resource: Some("http://127.0.0.1:3773/mcp".into()),
+                },
+                ClientInfo::default(),
+            )
+        };
+        assert_eq!(exchange().unwrap_err().error, "invalid_client");
+        assert!(crate::lock(&oauth.codes).is_empty(), "the code stayed held");
         assert_eq!(
-            auth.consume_mcp_code(&code, "full-access", true),
+            exchange().unwrap_err().error,
+            "invalid_client",
+            "a second try is refused too"
+        );
+        assert_eq!(auth.client_sessions(None).len(), sessions_before);
+    }
+
+    /// An app approval code works for its own access level only, and only with the scopes
+    /// that level needs.
+    #[test]
+    fn an_approval_code_is_bound_to_its_access_level() {
+        let auth = AuthStore::in_memory();
+        let seed = |access: &str| {
+            auth.seed_pairing_for_test(auth::MCP_APPROVAL_SUBJECT_PREFIX, access, None, None)
+                .unwrap()
+                .code
+        };
+        let code = seed("read-only");
+        assert_eq!(
+            auth.consume_mcp_code(&code, "full-access"),
             Err(McpCodeError::InsufficientScope),
             "a read-only code lacks a broader access's scopes, named first as in T3"
         );
-        let auto = auth
-            .issue_peer_link_pairing("auto", None, None)
-            .unwrap()
-            .code;
+        let auto = seed("auto");
         assert_eq!(
-            auth.consume_mcp_code(&auto, "approval-required", true),
+            auth.consume_mcp_code(&auto, "approval-required"),
             Err(McpCodeError::UnknownOrUsed),
-            "a code for auto links refuses another level with the same scopes"
+            "a code for auto refuses another level with the same scopes"
         );
         assert_eq!(
-            auth.consume_mcp_code(&auto, "auto", false),
-            Err(McpCodeError::UnknownOrUsed),
-            "a peer-link code is not an app sign-in code"
-        );
-        assert_eq!(
-            auth.consume_mcp_code(&code, "read-only", true)
+            auth.consume_mcp_code(&code, "read-only")
                 .map(|grant| grant.access),
             Ok("read-only".into())
+        );
+        assert_eq!(
+            auth.consume_mcp_code(&code, "read-only"),
+            Err(McpCodeError::UnknownOrUsed),
+            "a code is spent once"
         );
     }
 

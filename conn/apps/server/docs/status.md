@@ -38,13 +38,29 @@ Gateway's registration, the agent relay at its scopes), outside MCP OAuth agents
 tokens keep their routes. Logout still takes any session. Pairing codes are still minted and
 exchanged, but the session they grant enters nowhere, and an MCP OAuth sign-in spends only a
 purpose-bound approval or peer-link code, never an ordinary or held one. Stored sessions are kept. Removing the
-link and pairing commands is 2B-7, and connection recovery is 2B-8. Proof:
+link and pairing commands was 2B-7 (next entry), and connection recovery is 2B-8. Proof:
 `http::tests::incoming_access_*` fails on the base and passes here. Those tests cover `/mcp`,
 `/ws` by bearer and ticket, ticket issue, the protected HTTP routes and the MCP OAuth
 sign-in. `quic_refuses_an_ordinary_pairing_session` and
 `binary_ws_v3_refuses_an_ordinary_pairing_session` cover QUIC and the binary v3 socket. No test
 opens a preview, tunnel or device-hub socket: those routes share the gated functions, and the
 code proves that, not a test.
+
+**Station retires peer-link pairing (2026-12-17, plan 227, 2B-7).** Orbit (the Hub) authorizes
+every call, so Station no longer creates peer links or signs in to a peer.
+- `conn-server environment link-orbit` is gone. It answers as an unknown command and exits
+  nonzero. `orbit_link.rs` keeps only the Hub/Gateway client: environment listing, instance
+  listing and the held session. It no longer calls `POST` or `GET
+  /api/v1/conn/environments/{id}/pairings`. `CONTRACT.md` keeps those two ids as `unsupported`
+  with the reason `RETIRED`.
+- Server start prints no `pairingUrl:` line. `conn-server pair` still prints one on request.
+- `peerLinks.link`, `peerLinks.unlink` and `peerLinks.answerRequest` are no longer served. A
+  link card cannot be answered. `peerLinks.list` stays.
+- The MCP tool `conn_environment_unlink` is gone. `conn_environment_links` stays.
+- The server issues no pairing code with `purpose: "peer-link"` and accepts no peer-link OAuth
+  sign-in (software id `t3code-peer-link`).
+- Stored `peer-links.json` and other old records stay on disk, untouched. Nothing reads them
+  to authorize a call.
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
 server-side tools, including headless HTML preview. Their credentials hide Desktop tools
@@ -940,7 +956,9 @@ An agent here can delegate to, and message, threads in another linked environmen
   ordinary device session no longer enter, plan 227), so a remote task's child lists under its
   parent there. An agent's local launch keeps
   it only when it names the agent's own thread on this server, so the child lists under it.
-- **Orbit link** (`conn-server/src/orbit_link.rs`): `conn-server environment link-orbit <id>
+- **Orbit link** (`conn-server/src/orbit_link.rs`). **Retired in 2B-7 (2026-12-17):** the
+  command and its pairing calls are gone; only the Hub/Gateway client stays. The text below
+  is history. It was `conn-server environment link-orbit <id>
   [--access] [--gateway-url]`. As its own Node, the server asks the Gateway
   (`/api/v1/conn/environments`, the pairing and its Operation) for a one-time pairing link
   through the system `curl`, as T3 does. It takes the code and links with the expected
@@ -956,7 +974,7 @@ Proof:
   the parent's task row, a forwarded send that becomes a follow-up task and finishes, a
   retried send, a send to a thread that is no task, and a cancel of a finished task. All
   equal.
-- `crates/conn-server/tools/orbit-link-diff.mjs` (in `tools/check.sh`) runs 14 cases of both
+- `crates/conn-server/tools/orbit-link-diff.mjs` (history; retired with the command in 2B-7) ran 14 cases of both
   command lines against a stand-in Gateway on loopback, in the same four pairings. All equal.
 - `parity.mjs` compares `delegate_task` and `conn_thread_send` with an `environmentId` from an
   outside client, with links on.
@@ -1320,6 +1338,11 @@ the thread branch's PR. Before, the engine refused `thread.pull-request-link.syn
 An agent or a client here can link another environment and act there with the `/mcp`
 tools that take `environmentId`, as in T3. Both sides are served, so Conn and T3 link each
 other in either direction.
+
+**Retired in 2B-7 (2026-12-17):** Station no longer creates peer links, signs in to a peer or
+issues peer-link codes. It serves `peerLinks.list` and `conn_environment_links` only; `link`,
+`unlink`, `answerRequest`, `conn_environment_unlink` and peer-link sign-in are gone. The bullets
+below describe the earlier design. Orbit authorizes every call.
 
 - **Linking here** (`src/peers.rs`): `peerLinks.list`, `link`, `unlink`, `answerRequest`.
   A link probes the peer's descriptor, needs its `mcpModeLimitHeader` and `linkFence`, and

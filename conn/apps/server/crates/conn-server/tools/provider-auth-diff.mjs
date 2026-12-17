@@ -176,14 +176,39 @@ class Side {
     this.child = child;
     for (const deadline = Date.now() + 90_000; Date.now() < deadline; await sleep(100)) {
       if (child.exitCode !== null) throw new Error(`${this.name} server exited ${child.exitCode}; see ${this.out}`);
-      const code = NodeFS.readFileSync(this.out, "utf8").match(/pair#token=([A-Za-z0-9]+)/)?.[1];
-      if (code === undefined) continue;
+      let ready = false;
       try {
-        const response = await fetch(`${this.origin}/.well-known/t3/environment`);
-        if (response.ok) return code;
+        ready = (await fetch(`${this.origin}/.well-known/t3/environment`)).ok;
       } catch {}
+      // Outside the `try`: a failed `pair` ends the run at once and is not retried for 90 s.
+      if (ready) {
+        const code = this.pairingCode();
+        if (code !== undefined) return code;
+      }
     }
     throw new Error(`${this.name} server did not start in 90 s; see ${this.out}`);
+  }
+
+  /**
+   * A one-time pairing code for the running server. The T3 server prints its own at start. The
+   * Conn Server prints none, so the code comes from `conn-server pair` on the same state folder.
+   */
+  pairingCode() {
+    if (this.kind === "ts") {
+      // `undefined` until the T3 server has printed the line; `start` asks again.
+      return NodeFS.readFileSync(this.out, "utf8").match(/pair#token=([A-Za-z0-9]+)/)?.[1];
+    }
+    if (/pair#token=|pairingUrl/.test(NodeFS.readFileSync(this.out, "utf8"))) {
+      throw new Error(`${this.name} server printed a pairing URL at start; see ${this.out}`);
+    }
+    const printed = NodeChildProcess.execFileSync(
+      rustBinary,
+      ["pair", "--state-dir", NodePath.join(this.dir, "state")],
+      { env: this.env(), encoding: "utf8", timeout: 30_000 },
+    );
+    const code = printed.match(/^Token: (\S+)$/m)?.[1];
+    if (code === undefined) throw new Error(`${this.name} \`pair\` printed no token`);
+    return code;
   }
 
   /** Stub runs so far, the side's folder replaced. */

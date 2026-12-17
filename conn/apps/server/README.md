@@ -41,7 +41,7 @@ The default home is `~/.t3`, the T3 server's. To try the server next to a runnin
 always pass `--base-dir` or `--state-dir` with a folder of its own.
 
 At start it takes the home's ownership lock (exit 78 when another server holds it), prints the
-address, the environment id, the method coverage and a `pairingUrl`, and writes
+address, the environment id and the method coverage, and writes
 `server-runtime.json` and `model-manifest.json` (the bundled model manifest, which Orbit reads;
 the server fetches none). SIGTERM or SIGINT stops it cleanly. A turn that was running when the
 server stopped continues on the next start in the same provider thread (at most 3 restarts in
@@ -50,10 +50,9 @@ a row within 5 minutes).
 ## Pair a client
 
 The server serves the remote-environment path: bearer token plus WebSocket ticket. In Conn,
-open **Settings › Connections › Add environment › Remote link** and paste the `pairingUrl`
-(`http://<host>:<port>/pair#token=<code>`). The code is single use and valid 24 hours; each
-start prints a new one, and `conn-server pair` or `auth pairing create` issue more while it
-runs. Sessions and pairing links persist in `<state-dir>/auth.json`, so a paired client
+open **Settings › Connections › Add environment › Remote link** and paste the
+`Pairing URL` (`http://<host>:<port>/pair#token=<code>`) that `conn-server pair` or
+`auth pairing create` prints. The server prints none at start. The code is single use. Sessions and pairing links persist in `<state-dir>/auth.json`, so a paired client
 reconnects after a restart without pairing again; **Settings › Sharing & access** lists and
 revokes them. There are no browser cookie sessions, so the server's own origin (`/pair` in a
 browser) does not work; use Connections.

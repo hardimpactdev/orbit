@@ -69,7 +69,6 @@ pub const LINKS_OFF_HERE: &str =
 pub(crate) fn native_scope(tool: &str) -> Option<&'static str> {
     match tool {
         "conn_environment_links" => Some("access:read"),
-        "conn_environment_unlink" => Some("access:write"),
         "conn_environment_preferences_update" => Some("settings:write"),
         _ => None,
     }
@@ -141,7 +140,6 @@ pub trait Peers: Send + Sync {
     /// `PeerLinkSummary` entries, each probed.
     fn list(&self) -> BoxFuture<'_, Result<Vec<Value>, String>>;
     fn get(&self, environment_id: &str) -> BoxFuture<'_, Result<Option<LinkInfo>, String>>;
-    fn unlink(&self, environment_id: &str) -> BoxFuture<'_, Result<bool, String>>;
     /// Runs a tool there and returns its structured result.
     fn call(&self, call: PeerCall) -> BoxFuture<'_, Result<Value, PeerFailure>>;
 }
@@ -434,27 +432,6 @@ pub(crate) async fn links(cx: &Cx<'_>) -> ToolResult {
         "links": links,
         "notListed": NOT_LISTED,
     }))
-}
-
-/// `conn_environment_unlink`: forgets the link here; the peer lists the session until revoked.
-pub(crate) async fn unlink(cx: &Cx<'_>, args: &Args) -> ToolResult {
-    cx.environment_writer().await?;
-    let environment = args
-        .get("environmentId")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let Some(peers) = cx.peers() else {
-        return Err(fail(
-            "orchestration_error",
-            "This environment cannot reach linked environments.",
-        ));
-    };
-    let removed = peers
-        .unlink(&environment)
-        .await
-        .map_err(|message| fail("orchestration_error", message))?;
-    Ok(json!({"environmentId": environment, "removed": removed}))
 }
 
 /// T3's `preferences` of default settings (hand-owned).
