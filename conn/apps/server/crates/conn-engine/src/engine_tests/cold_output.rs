@@ -172,3 +172,51 @@ async fn an_older_cold_copy_never_replaces_a_newer_small_output() {
     stored(&mut stream, 'c').await;
     assert_eq!(read_item(&engine).await["output"], "c-small");
 }
+
+#[tokio::test]
+async fn a_file_change_with_two_cold_fields_reads_back_both() {
+    let db = TempDb::new("cold-output-file-change");
+    let store = crate::TurnStore::open(&db.0.join("turns-v3.sqlite")).unwrap();
+    let (engine, mut stream, tx, pt) = session(&db, Some(store)).await;
+    // Codex's shape for a patch over many paths (`mapper.rs`): one combined `diffStr` and one
+    // `changes` entry per path, each over 8 KiB.
+    let changes: Vec<Value> = (0..400)
+        .map(|n| json!({"operation": "update", "path": format!("src/module_{n}/file.rs")}))
+        .collect();
+    let diff: String = (0..400)
+        .map(|n| format!("--- a/src/module_{n}/file.rs\n+++ b/src/module_{n}/file.rs\n+line\n"))
+        .collect();
+    let item = json!({"id": "patch-big", "threadId": "t1", "runId": "run:t1:1", "nodeId": null,
+        "providerThreadId": pt, "providerTurnId": "turn:run:t1:1",
+        "nativeItemRef": {"driver": "claudeAgent", "nativeId": "call-patch", "strength": "strong"},
+        "parentItemId": null, "ordinal": 9, "type": "file_change", "status": "completed",
+        "title": null, "startedAt": "2026-01-01T00:00:00Z",
+        "completedAt": "2026-01-01T00:00:01Z", "updatedAt": "2026-01-01T00:00:01Z",
+        "fileName": "src/module_0/file.rs", "diffStr": diff, "changes": changes});
+    tx.send(ProviderEvent::TurnItemUpdated {
+        turn_item: from_json(item).unwrap(),
+    })
+    .await
+    .unwrap();
+    let event = loop {
+        let update = next(&mut stream).await;
+        if update["event"]["type"] == "turn-item.updated"
+            && update["event"]["payload"]["id"] == "patch-big"
+        {
+            break update["event"]["payload"].clone();
+        }
+    };
+    assert_eq!(event["outputOmitted"], true, "both fields tiered");
+    assert_ne!(event["diffStr"], json!(diff));
+    assert_ne!(event["changes"], json!(changes));
+    let read = call(
+        &engine,
+        "orchestration.getTurnItem",
+        json!({"threadId": "t1", "itemId": "patch-big"}),
+    )
+    .await
+    .unwrap()["item"]
+        .clone();
+    assert_eq!(read["diffStr"], json!(diff), "diffStr read back in full");
+    assert_eq!(read["changes"], json!(changes), "changes read back in full");
+}

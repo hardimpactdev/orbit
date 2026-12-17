@@ -595,15 +595,18 @@ impl TurnStore {
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| store_err("select_cold_refs", e))
         })?;
+        // Decide every field against the item as stored: hydrating one field clears
+        // `outputOmitted`, which the next field's check reads.
+        let refs: Vec<_> = refs
+            .into_iter()
+            .filter(|(field, _)| holds_tiered_preview(item, field))
+            .collect();
         if refs.is_empty() {
             return Ok(HydrateStatus::InlineOnly);
         }
         let mut hydrated = 0usize;
         let mut expired = 0usize;
         for (field, loc) in refs {
-            if !holds_tiered_preview(item, &field) {
-                continue;
-            }
             match cold.read(&loc)? {
                 ColdReadOutcome::Found(raw_json_bytes) => {
                     if hydrate_turn_item_field(item, &field, &raw_json_bytes) {
