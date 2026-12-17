@@ -679,7 +679,6 @@ struct StationManifestEntry {
     kind: String,
     #[expect(dead_code, reason = "validated as present in Station manifest schema")]
     mode: u32,
-    #[expect(dead_code, reason = "validated as present in Station manifest schema")]
     size: u64,
     #[expect(dead_code, reason = "validated as present in Station manifest schema")]
     sha256: Option<String>,
@@ -942,6 +941,20 @@ fn extract_station_outer_zip(
             "Station manifest entries failed unsigned bundle invariants".into(),
         ));
     }
+    let expected_station_icon = format!(
+        "{}/{}",
+        station_policy.bundle_name(),
+        station_policy.bundle.icon_relative_path()
+    );
+    if !manifest
+        .entries
+        .iter()
+        .any(|entry| entry.path == expected_station_icon && entry.kind == "file" && entry.size > 0)
+    {
+        return Err(SignError::PolicyViolation(format!(
+            "Station manifest is missing non-empty app icon entry {expected_station_icon:?}"
+        )));
+    }
 
     if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
         return Err(SignError::ArchiveInvalid(
@@ -1199,10 +1212,12 @@ fn verify_commander_unsigned_zip(
     let app_prefix = format!("{}/", policy.bundle_name());
     let macos_prefix = format!("{app_prefix}Contents/MacOS/");
     let info_plist_path = format!("{app_prefix}Contents/Info.plist");
+    let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
 
     let mut seen_names = HashSet::with_capacity(inner.len());
     let mut macos_entries = BTreeSet::new();
     let mut info_plist_bytes: Option<Vec<u8>> = None;
+    let mut icon_present = false;
     let mut cef_helper_digest: Option<(u64, [u8; 32])> = None;
     let mut cef_renderer_digest: Option<(u64, [u8; 32])> = None;
 
@@ -1335,7 +1350,30 @@ fn verify_commander_unsigned_zip(
                 ));
             }
             info_plist_bytes = Some(raw);
+        } else if name == icon_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_ARCHIVE_BYTES {
+                return Err(SignError::PolicyViolation(format!(
+                    "Commander app icon {icon_path:?} size {declared} must be non-empty and within bounds"
+                )));
+            }
+            let mut probe = [0u8; 1];
+            let read = entry.read(&mut probe).map_err(|err| {
+                SignError::ArchiveInvalid(format!("read Commander app icon {icon_path:?}: {err}"))
+            })?;
+            if read == 0 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Commander app icon {icon_path:?} extracted empty despite header size {declared}"
+                )));
+            }
+            icon_present = true;
         }
+    }
+
+    if !icon_present {
+        return Err(SignError::PolicyViolation(format!(
+            "Commander unsigned ZIP is missing required app icon {icon_path}"
+        )));
     }
 
     let expected_macos: BTreeSet<String> = COMMANDER_MACOS_ENTRIES
@@ -1383,6 +1421,20 @@ fn verify_commander_unsigned_zip(
     require_str("CFBundlePackageType", "APPL")?;
     require_str("CFBundleShortVersionString", expected_version)?;
     require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
+    match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        Some(actual) if policy.bundle.matches_icon_plist_value(actual) => {}
+        Some(actual) => {
+            return Err(SignError::PolicyViolation(format!(
+                "Commander Info.plist CFBundleIconFile ({actual:?}) does not match expected {:?}",
+                policy.bundle.icon_name()
+            )));
+        }
+        None => {
+            return Err(SignError::PolicyViolation(
+                "Commander Info.plist is missing required string key CFBundleIconFile".into(),
+            ));
+        }
+    }
 
     // Strictly reject `unpinned-bootstrap` bundles (missing all three OrbitCef* keys), partial
     // pins, or any bundle whose OrbitCef* keys disagree with the Hub's verified published

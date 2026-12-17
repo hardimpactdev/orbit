@@ -1,9 +1,9 @@
-//! Add/Edit connection form (`ConnectionForm` in Conn's `DatabasePanel.tsx`) and Conn's
-//! `outline` / `ghost` `size="sm"` buttons shared with the Database empty state.
+//! Add/Edit connection form (`ConnectionEditor` in the desktop lab's `DatabasePanel.tsx`) and its
+//! pill buttons (`.lab-db-form-actions button`).
 
 use conn_database::DatabaseDriver;
 use conn_database::api::PanelConnection;
-use conn_theme::{Appearance, Tokens};
+use conn_theme::Tokens;
 use conn_ui::a11y::ConnA11yExt as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -11,24 +11,23 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
-    Focusable as _, FontWeight, IntoElement, MouseButton, ParentElement, SharedString, Stateful,
-    Styled, Subscription, Window, deferred, div, point, px,
+    Focusable as _, IntoElement, MouseButton, ParentElement, SharedString, Stateful, Styled,
+    Subscription, Window, deferred, div, point, px,
 };
 
-use super::DatabasePanel;
 use super::store::{default_port_placeholder, name_placeholder, parse_port_input};
-use conn_ui::chrome::CONTROL_RADIUS_PX;
-use conn_ui::chrome::{self, FloatingSurfaceExt as _, UI_LINE_HEIGHT_PX, UI_TEXT_PX};
+use super::views::{hover_fill, line, raised, raised_rgba};
+use super::{DISABLED_OPACITY, DatabasePanel};
+use conn_ui::chrome::{
+    self, FloatingSurfaceExt as _, PILL_RADIUS_PX, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
+};
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 use conn_ui::text::sanitize_single_line;
 
-/// Conn's `Button size="sm"` (`sm:h-7`, 28px; `text-sm`, 14px / 20px; `gap-1.5`, 6px;
-/// `px-[calc(--spacing(2.5)-1px)]`, 9px; `rounded-(--control-radius)`, 6px).
-const SM_BUTTON_HEIGHT_PX: f32 = 30.0;
-const SM_BUTTON_PAD_X_PX: f32 = 12.0;
-const SM_TEXT_PX: f32 = 14.0;
-const SM_LINE_HEIGHT_PX: f32 = 20.0;
+/// `.lab-db-form-actions button`: at least 30px tall, 12px either side, the panel's 13px text.
+const ACTION_BUTTON_HEIGHT_PX: f32 = 30.0;
+const ACTION_BUTTON_PAD_X_PX: f32 = 12.0;
 
 /// State for the open connection editor form (`editing` in `DatabasePanel.tsx`).
 pub(crate) struct ConnectionFormState {
@@ -271,15 +270,20 @@ impl ConnectionFormState {
                 .gap(px(8.0))
                 .mt(px(ACTIONS_MARGIN_TOP_PX))
                 .child(
-                    ghost_sm_button("db-form-cancel", "Cancel", tokens, move |_, _, cx| {
-                        entity_cancel.update(cx, |panel, cx| panel.cancel_editing(cx));
-                    })
+                    action_button(
+                        "db-form-cancel",
+                        "Cancel",
+                        tokens,
+                        false,
+                        move |_, _, cx| {
+                            entity_cancel.update(cx, |panel, cx| panel.cancel_editing(cx));
+                        },
+                    )
                     .test_support(),
                 )
                 .child(
-                    outline_sm_button(
+                    action_button(
                         "db-form-save",
-                        None,
                         "Save connection",
                         tokens,
                         !can_save,
@@ -310,7 +314,8 @@ impl ConnectionFormState {
         let hover = to_hsla(tokens.shell_highlight);
         let driver = self.draft.connection.driver;
         let open = self.driver_menu_open;
-        let hover_field = mix(tokens.shell_control, tokens.foreground, 0.06);
+        // `.lab-db-select:hover`: `color-mix(in oklab, var(--raised) 94%, var(--ink))`.
+        let hover_field = mix(raised_rgba(tokens), tokens.foreground, 0.06);
 
         let select = h_flex()
             .id("db-driver-select")
@@ -325,12 +330,12 @@ impl ConnectionFormState {
             .items_center()
             .justify_between()
             .rounded(px(FIELD_RADIUS_PX))
-            .bg(to_hsla(tokens.shell_control))
+            .bg(raised(tokens))
             .border_1()
             .border_color(if open {
                 focus_border(tokens)
             } else {
-                to_hsla(tokens.shell_divider_header)
+                line(tokens)
             })
             .when(open, |el| el.shadow(vec![focus_ring(tokens)]))
             .focus_visible(|s| {
@@ -370,7 +375,7 @@ impl ConnectionFormState {
                 .rounded(px(FIELD_RADIUS_PX))
                 .bg(to_hsla(tokens.popover))
                 .border_1()
-                .border_color(to_hsla(tokens.shell_divider_header))
+                .border_color(line(tokens))
                 .shadow(vec![BoxShadow {
                     color: gpui_kit::hsla(0.0, 0.0, 0.0, 0.22),
                     offset: point(px(0.0), px(8.0)),
@@ -586,12 +591,12 @@ fn soft_text_input(
         .h(px(chrome::CONTROL_HEIGHT_PX))
         .items_center()
         .rounded(px(FIELD_RADIUS_PX))
-        .bg(to_hsla(tokens.shell_control))
+        .bg(raised(tokens))
         .border_1()
         .border_color(if focused {
             focus_border(tokens)
         } else {
-            to_hsla(tokens.shell_divider_header)
+            line(tokens)
         })
         .when(focused, |el| el.shadow(vec![focus_ring(tokens)]))
         // `Input` brings its own ~10px inset, so the text lands 8px in like the dropdown's.
@@ -623,41 +628,10 @@ fn ax_id_for(id: &ElementId) -> SharedString {
     SharedString::from(format!("panel.database.{}", slug.trim_matches('-')))
 }
 
-/// Conn's `Button variant="ghost" size="sm"`.
-pub(crate) fn ghost_sm_button(
+/// `.lab-db-form-actions button`: a raised pill with a 1px line border and the panel's 13px text.
+/// Hover swaps the fill for the hover fill; a disabled one fades to 35% and takes no clicks.
+pub(crate) fn action_button(
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    tokens: &Tokens,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let id: ElementId = id.into();
-    let label: SharedString = label.into();
-    let ax_id = ax_id_for(&id);
-    let hover = to_hsla(tokens.shell_highlight);
-    h_flex()
-        .id(id)
-        .a11y_button(ax_id, label.clone())
-        .flex_shrink_0()
-        .h(px(SM_BUTTON_HEIGHT_PX))
-        .px(px(SM_BUTTON_PAD_X_PX))
-        .gap(px(6.0))
-        .items_center()
-        .justify_center()
-        .rounded(px(CONTROL_RADIUS_PX))
-        .cursor_pointer()
-        .text_size(px(SM_TEXT_PX))
-        .line_height(px(SM_LINE_HEIGHT_PX))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(to_hsla(tokens.foreground))
-        .hover(move |s| s.bg(hover))
-        .on_click(on_click)
-        .child(label)
-}
-
-/// Conn's `Button variant="outline" size="sm"` (used by `+ Add connection` and `Save connection`).
-pub(crate) fn outline_sm_button(
-    id: impl Into<ElementId>,
-    icon_path: Option<&'static str>,
     label: impl Into<SharedString>,
     tokens: &Tokens,
     disabled: bool,
@@ -666,61 +640,30 @@ pub(crate) fn outline_sm_button(
     let id: ElementId = id.into();
     let label: SharedString = label.into();
     let ax_id = ax_id_for(&id);
-    let (bg, hover_bg) = match tokens.appearance {
-        Appearance::Light => (
-            to_hsla(tokens.popover),
-            chrome::alpha(tokens.shell_highlight, 0.5),
-        ),
-        Appearance::Dark => (
-            chrome::alpha(tokens.input, 0.32),
-            chrome::alpha(tokens.input, 0.64),
-        ),
-    };
-    let shadow = match tokens.appearance {
-        Appearance::Light => Some(BoxShadow {
-            color: gpui_kit::hsla(0.0, 0.0, 0.0, 0.05),
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(2.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }),
-        Appearance::Dark => None,
-    };
-
-    let mut button = h_flex()
+    let hover = hover_fill(tokens);
+    let button = h_flex()
         .id(id)
         .a11y_button(ax_id, label.clone())
         .flex_shrink_0()
-        .h(px(SM_BUTTON_HEIGHT_PX))
-        .px(px(SM_BUTTON_PAD_X_PX))
+        .min_h(px(ACTION_BUTTON_HEIGHT_PX))
+        .px(px(ACTION_BUTTON_PAD_X_PX))
         .gap(px(6.0))
         .items_center()
         .justify_center()
-        .rounded(px(CONTROL_RADIUS_PX))
-        .bg(bg)
+        .rounded(px(PILL_RADIUS_PX))
+        .bg(raised(tokens))
         .border_1()
-        .border_color(to_hsla(tokens.input))
-        .text_size(px(SM_TEXT_PX))
-        .line_height(px(SM_LINE_HEIGHT_PX))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(to_hsla(tokens.foreground));
-
-    if let Some(shadow) = shadow
-        && !disabled
-    {
-        button = button.shadow(vec![shadow]);
-    }
-    if let Some(path) = icon_path {
-        button = button.child(superhero_icon(path, 16.0, to_hsla(tokens.muted_foreground)));
-    }
-    button = button.child(label);
-
+        .border_color(line(tokens))
+        .text_size(px(UI_TEXT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .text_color(to_hsla(tokens.foreground))
+        .child(label);
     if disabled {
-        button.opacity(0.64)
+        button.opacity(DISABLED_OPACITY)
     } else {
         button
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
+            .hover(move |s| s.bg(hover))
             .on_click(on_click)
     }
 }

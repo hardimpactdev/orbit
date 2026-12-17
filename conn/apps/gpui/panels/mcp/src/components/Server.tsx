@@ -2,6 +2,8 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import type { Change, ServerConfig, RowKind, Snapshot } from "@/catalog";
 import { projectKeyOf, useMcpPanelStore } from "@/store";
 import type { McpServerEntry, McpServerInfo } from "@/types";
+import { Tool } from "./Chrome";
+import { Icon } from "./Icon";
 
 export function useConfiguration() {
   const { host, context, scope } = useMcpPanelStore();
@@ -109,6 +111,7 @@ export function Edit({
   label,
   value,
   placeholder,
+  saved,
   secret,
   disabled,
   onSave,
@@ -116,6 +119,8 @@ export function Edit({
   label: string;
   value: string;
   placeholder?: string;
+  /** The placeholder shows the saved value (a display-only target), not a hint. */
+  saved?: boolean;
   secret?: boolean;
   disabled?: boolean;
   onSave: (v: string) => Promise<boolean>;
@@ -143,6 +148,7 @@ export function Edit({
       autoComplete="off"
       disabled={disabled}
       placeholder={placeholder}
+      data-saved={saved || undefined}
       value={draft ?? value}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={() => void save()}
@@ -174,61 +180,58 @@ export function ServerTab({
   const { change, busy, error } = configuration;
   const [reveal, setReveal] = useState(false);
   return (
-    <div className="server-settings">
+    <div className="mcp-server mcp-scroll">
       {info && (
-        <section>
-          <header>
-            <strong>{info.title || info.name}</strong> <code>{info.version}</code>{" "}
-            <small>{info.protocolVersion}</small>
-          </header>
-          <div className="badges">
+        <section className="mcp-info">
+          <strong>{info.title || info.name}</strong> <code>{info.version}</code>{" "}
+          {info.protocolVersion && <small>{info.protocolVersion}</small>}
+          <div>
             {Object.entries(info.capabilities ?? {})
               .filter(([, v]) => v)
               .map(([k]) => (
-                <i key={k}>{k}</i>
+                <small key={k}>{k}</small>
               ))}
           </div>
           {info.instructions && <p>{info.instructions}</p>}
         </section>
       )}
       {error && (
-        <p role="status" className="warning">
+        <p role="status" className="mcp-notice">
           {error}
         </p>
       )}
       {server && (
         <>
-          <section className="settings-fields">
-            {(["name", "cwd"] as const)
-              .filter((key) => key === "name" || server.transport === "stdio")
-              .map((key) => (
-                <label key={key}>
-                  {key === "name" ? "Name" : "Folder on this machine"}
-                  {config ? (
-                    <Edit
-                      label={key}
-                      value={config[key]}
-                      disabled={busy}
-                      onSave={(v) => change({ op: "edit", serverId: server.id, [key]: v })}
-                    />
-                  ) : (
-                    <span>{key === "name" ? server.label : "Unavailable on this host"}</span>
-                  )}
-                </label>
-              ))}
-          </section>
+          {(["name", "cwd"] as const)
+            .filter((key) => key === "name" || server.transport === "stdio")
+            .map((key) => (
+              <label key={key}>
+                {key === "name" ? "Name" : "Folder on this machine"}
+                {config ? (
+                  <Edit
+                    label={key}
+                    value={config[key]}
+                    placeholder={key === "name" ? server.label : "Project folder"}
+                    disabled={busy}
+                    onSave={(v) => change({ op: "edit", serverId: server.id, [key]: v })}
+                  />
+                ) : (
+                  <span>{key === "name" ? server.label : "Unavailable on this host"}</span>
+                )}
+              </label>
+            ))}
           {(server.transport === "stdio" ? ["env"] : ["headers"]).map((k) => {
             const kind = k as RowKind,
-              title = k === "env" ? "Environment variables" : "Headers";
+              noun = kind === "env" ? "variable" : "header";
             return (
-              <section key={k} className="settings-rows">
-                <small>{title}</small>
+              <div key={k} className="mcp-pairs">
+                <span>{kind === "env" ? "Environment variables" : "Headers"}</span>
                 {config
                   ? config[kind].map((row) => (
-                      <div className="config-row" key={row.id}>
+                      <div className="mcp-pair" key={row.id}>
                         <input
                           type="checkbox"
-                          aria-label={"Enable " + row.name}
+                          aria-label={"Enable " + (row.name || noun)}
                           checked={row.enabled}
                           disabled={busy}
                           onChange={(e) =>
@@ -242,8 +245,9 @@ export function ServerTab({
                           }
                         />
                         <Edit
-                          label="Row name"
+                          label={noun + " name"}
                           value={row.name}
+                          placeholder="Name"
                           disabled={busy}
                           onSave={(v) =>
                             change({
@@ -255,41 +259,43 @@ export function ServerTab({
                             })
                           }
                         />
-                        <Edit
-                          label={"Replace value for " + row.name}
-                          value=""
-                          placeholder={row.hasValue ? "Saved value" : "Value"}
-                          secret={!reveal}
-                          disabled={busy}
-                          onSave={(v) =>
-                            change({
-                              op: "editRow",
-                              serverId: server.id,
-                              kind,
-                              rowId: row.id,
-                              value: v,
-                            })
-                          }
-                        />
-                        {row.hasValue && (
-                          <button
-                            aria-label="Clear saved value"
+                        <span className="mcp-secret" data-clearable={row.hasValue || undefined}>
+                          <Edit
+                            label={"Replace value for " + (row.name || noun)}
+                            value=""
+                            placeholder={row.hasValue ? "Saved value" : "Value"}
+                            secret={!reveal}
                             disabled={busy}
-                            onClick={() =>
-                              void change({
+                            onSave={(v) =>
+                              change({
                                 op: "editRow",
                                 serverId: server.id,
                                 kind,
                                 rowId: row.id,
-                                value: "",
+                                value: v,
                               })
                             }
-                          >
-                            Clear
-                          </button>
-                        )}
-                        <button
-                          aria-label={"Remove " + row.name}
+                          />
+                          {row.hasValue && (
+                            <Tool
+                              icon="clear-circle"
+                              label="Clear saved value"
+                              disabled={busy}
+                              onClick={() =>
+                                void change({
+                                  op: "editRow",
+                                  serverId: server.id,
+                                  kind,
+                                  rowId: row.id,
+                                  value: "",
+                                })
+                              }
+                            />
+                          )}
+                        </span>
+                        <Tool
+                          icon="close"
+                          label={"Remove " + (row.name || noun)}
                           disabled={busy}
                           onClick={() =>
                             void change({
@@ -299,9 +305,7 @@ export function ServerTab({
                               rowId: row.id,
                             })
                           }
-                        >
-                          ×
-                        </button>
+                        />
                       </div>
                     ))
                   : (kind === "env" ? server.envNames : server.headerNames).map((n) => (
@@ -309,16 +313,17 @@ export function ServerTab({
                     ))}
                 {config && (
                   <button
-                    className="add-row"
-                    aria-label={kind === "env" ? "Add variable" : "Add header"}
+                    type="button"
+                    className="mcp-action"
                     disabled={busy}
                     onClick={() => void change({ op: "addRow", serverId: server.id, kind })}
                   >
-                    {kind === "env" ? "Add variable" : "Add header"}
+                    <Icon name="add" />
+                    Add {noun}
                   </button>
                 )}
                 {config && config[kind].length > 0 && (
-                  <label>
+                  <label className="mcp-check">
                     <input
                       type="checkbox"
                       checked={reveal}
@@ -327,7 +332,7 @@ export function ServerTab({
                     Show typed values
                   </label>
                 )}
-              </section>
+              </div>
             );
           })}
         </>
