@@ -67,10 +67,12 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
   at least once in 24 h (`touch_thread` renews); revoked per thread or provider session; at
   most 1024. This is `McpSessionRegistry.ts`.
 - **Differs from the T3 server.** There an outside caller needs an MCP OAuth client token,
-  and an environment session is refused with 401. The Conn Server serves MCP OAuth for peer
-  links (register, a `pairing-code` decision, the token; no browser approval page), and still
-  takes an environment session: Orbit's Swamp driver authenticates with an `Orbit Swamp`
-  session from `t3 auth session issue`; a session that may already drive threads over `/ws`
+  and an environment session is refused with 401. The Conn Server serves MCP OAuth (register, a
+  `pairing-code` decision, the token; no browser approval page), but refuses the session of a
+  stored peer link on `/mcp` with 401 (plan 227). It still takes an environment session from
+  the desktop, the CLI or the Orbit Gateway, and refuses one an ordinary pairing code granted.
+  Orbit's Swamp driver authenticates with an `Orbit Swamp`
+  session from `t3 auth session issue`. A session that may already drive threads over `/ws`
   gains nothing new on `/mcp`. `T3-Sender-Thread` is read, not stored (no `linkedSender`).
 - Write tools check the caller as `McpToolAccess.ts` does (`tools/mod.rs`, `writing_caller` and
   `writes_threads`). A read-only client is refused. A thread caller must still be live: its
@@ -262,7 +264,8 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
   cut to 45 s. A mode above the link's access is refused here; attachments cannot go.
 - The peer's refusal keeps its own code; transport failures read "The linked environment
   stopped answering."
-- A local `conn_thread_launch` keeps `delegatedFrom` only for a linked client or an agent
+- A local `conn_thread_launch` keeps `delegatedFrom` only for a caller that acts for another
+  environment's agents (an Orbit held session; a peer link no longer enters `/mcp`) or an agent
   naming its own thread in this environment (`delegate_task_launch`, below, is the remote
   task's launch). It requires string `environmentId`, `threadId`
   and `title`, drops malformed metadata and removes extra fields. The engine validates the
@@ -278,9 +281,9 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
 - Remote delegation (`src/remote_tasks.rs`, T3's `RemoteDelegation.ts`): `delegate_task` with
   `target.environmentId` launches the child there with the peer-to-peer `delegate_task_launch`
   (`src/delegate-launch.json`, never listed), whose `delegatedFrom` names the parent. There it
-  keeps that parent for any client that may start threads: a peer link, an Orbit held session,
-  or the one-time-token session Orbit pairs for another Node, which no field tells apart from a
-  device session. A parent in that environment, or one other than the sender thread a link
+  keeps that parent for any client that may start threads, an Orbit held session included. A
+  peer link and a session an ordinary pairing code granted no longer enter `/mcp` (plan 227).
+  A parent in that environment, or one other than the sender thread a link
   names, is refused. A server from before the tool answers "not found" before it starts
   anything, and `delegate_task` fails with an upgrade message. It records the task here with
   the engine's internal

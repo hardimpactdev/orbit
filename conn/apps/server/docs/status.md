@@ -25,17 +25,23 @@ folder before it makes, claims or rebinds a thread. `engine_tests::existing_work
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
 **Incoming access requires Hub authorization (2026-12-17, plan 227, 2B-4).** Station refuses
-two kinds of session on `/mcp`, native HTTP, `/ws` by bearer, and ticket issue and use. The
+two kinds of session on every incoming route: `/mcp`, native HTTP, `/ws` (bearer or ticket, v2
+and binary v3), the preview, tunnel and device-hub sockets, ticket issue and use, and the QUIC
+transport. All of them end in `AuthStore::authenticate_mcp_client`, `authenticate_bearer`,
+`issue_ticket` or `authenticate_ticket`, which call `may_enter`. The
 first is a session an ordinary pairing code granted (`one-time-token`), here or carried over
 from T3. The second is a stored peer link's MCP session, which also can no longer extend itself.
-A refusal changes no access. Hub held sessions are recognised by how they were issued: a host's
+A refused call mints, revokes and extends nothing. Hub held sessions are recognised by how they were issued: a host's
 `orbit-held-session` and an instance's `orbit-held-<UUID>`. Both name their sender on `/mcp` and
 wait while Linked environments is off. The desktop's bootstrap session, CLI sessions (the
 Gateway's registration, the agent relay at its scopes), outside MCP OAuth agents and thread
 tokens keep their routes. Logout still takes any session. Pairing codes are still minted and
 exchanged, but the session they grant enters nowhere. Stored sessions are kept. Removing the
 link and pairing commands is 2B-7, and connection recovery is 2B-8. Proof:
-`http::tests::incoming_access_*` fails on the base and passes here.
+`http::tests::incoming_access_*` fails on the base and passes here. Those tests cover `/mcp`,
+`/ws` by bearer and ticket, ticket issue and the protected HTTP routes. No test opens a QUIC
+connection or a preview, tunnel or device-hub socket: those routes share the gated functions,
+and the code proves that, not a test.
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
 server-side tools, including headless HTML preview. Their credentials hide Desktop tools
@@ -911,8 +917,9 @@ An agent here can delegate to, and message, threads in another linked environmen
   is completed the same way.
 - **`delegatedFrom`**: a thread that a link launches keeps the parent named in the launch
   (thread and shell row). Only stamped work gets it, as in T3. `delegate_task_launch` keeps it
-  for any client that may start threads, the one-time-token session Orbit pairs for another
-  Node included, so a remote task's child lists under its parent there. An agent's local launch keeps
+  for any client that may start threads, an Orbit held session included (a peer link and an
+  ordinary device session no longer enter, plan 227), so a remote task's child lists under its
+  parent there. An agent's local launch keeps
   it only when it names the agent's own thread on this server, so the child lists under it.
 - **Orbit link** (`conn-server/src/orbit_link.rs`): `conn-server environment link-orbit <id>
   [--access] [--gateway-url]`. As its own Node, the server asks the Gateway
@@ -1312,7 +1319,8 @@ other in either direction.
 - **Being linked** (`src/oauth.rs`): `POST /oauth/mcp/register`, `/decision` (pairing code
   only), `/token`; peer-link codes from `/api/auth/pairing-token` (`purpose: "peer-link"`).
   `/mcp` takes the MCP client session at its access, narrowed by `T3-Mode-Limit`, and refuses
-  a link with 403 while links are off. The link fence: work a link starts carries its
+  a link with 403 while links are off. Since 2B-4 `/mcp` refuses a stored peer link's session
+  with 401 whatever the setting, and the link can no longer extend itself. The link fence: work a link starts carries its
   `linkOrigin` (also in the shell row); below full access it changes only that work and never
   the environment's links, settings or scheduled tasks. Managed access is untouched.
 - **Advertised:** `peerLinks`, `mcpModeLimitHeader`, `linkFence`, `peerLinkPairingCodes`.
