@@ -677,6 +677,31 @@ cases:
             echo '<?php echo PHP_DATA_BRIDGE_VERSION;' > bridge-test.php
             test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = 0.3.1
 
+  # The probe above proves the bridge loads; this one proves real framework pages survive it. A missing prepend once
+  # answered HTTP 200 with a PHP fatal page. Each app has its own disposable Instance (the bridge serves its history
+  # at the site root, and a classic site has one root), with vendor/ installed from the committed lock before any
+  # request. The sibling runs the managed Caddyfile, ini and guard on loopback with PHP_DATA_BRIDGE=off.
+  - id: php-data-bridge-real-framework-responses
+    batch: service-fleet
+    covers: [php-runtime]
+    timeout: 2400
+    summary: >-
+      Real Laravel 12.77.0 and Symfony 8.2.1 apps answer the same plain, X-Toolbar and XHR requests from the managed
+      bridge service and a PHP_DATA_BRIDGE=off sibling with HTTP 200, their own page, the prepend run once, an intact
+      CSP and no PHP errors; only the managed service sends one toolbar header and keeps private history.
+    setup:
+      - project_fixture: {as: lproj, type: laravel-app, root: public}
+      - instance_fixture: {as: linst, project: "${lproj.slug}"}
+      - project_fixture: {as: sproj, type: laravel-app, root: public}
+      - instance_fixture: {as: sinst, project: "${sproj.slug}"}
+      - php_bridge_app_fixture: {on: app-dev, app: laravel, container: "${linst.container}"}
+      - php_bridge_app_fixture: {on: app-dev, app: symfony, container: "${sinst.container}"}
+    act:
+      - php_bridge_http_matrix: {on: app-dev, app: laravel, container: "${linst.container}"}
+      - php_bridge_http_matrix: {on: app-dev, app: symfony, container: "${sinst.container}"}
+    expect:
+      - php_bridge_http_summary: {apps: [laravel, symfony], enabled: 6, disabled: 6}
+
   # A restricted task copy (made only by the tasks extension's start, never by POST /instances) keeps its record across
   # instance:promote. The interrupted start that sends the restricted clone again before the task records its Instance
   # cannot be driven through the public API (it needs the Gateway to stop between core's succeeded create and the task's
