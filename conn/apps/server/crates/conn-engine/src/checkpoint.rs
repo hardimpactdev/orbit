@@ -279,13 +279,22 @@ impl Inner {
         if self.dirty_watch.baseline_is_clean(&path, &reference) {
             return;
         }
-        // Check ref existence before `is_repository` probe: a present ref already proves a git
-        // repo and avoids an extra `git rev-parse --is-inside-work-tree` spawn.
-        if matches!(git::has_ref(&path, &reference).await, Ok(true)) {
-            return;
-        }
-        if probe(&path).await != Probe::Repository {
-            return;
+        // Fast path for turns 2..N: if the previous turn's checkpoint ref already exists, we
+        // know `cwd` is a git repo and skip spawning a separate `is_repository` subprocess.
+        match git::has_ref(&path, &reference).await {
+            Ok(true) => return,
+            Ok(false) => {
+                if probe(&path).await != Probe::Repository {
+                    return;
+                }
+            }
+            Err(e) => {
+                if probe(&path).await != Probe::Repository {
+                    return;
+                }
+                eprintln!("conn-engine: checkpoint baseline lookup failed: {e}");
+                return;
+            }
         }
         let watch_gen = self.dirty_watch.begin_capture(&path).await;
         match tokio::time::timeout(BASELINE_BUDGET, git::capture(&path, &reference)).await {

@@ -66,7 +66,7 @@ All roles of one converge run as one run on the node, so a change one role makes
 
 ### Agent changes go to one node first
 
-When the agent Tool differs on more than one node, Orbit converges one of those nodes first and waits until it runs the new agent and passes its checks. Only then do the other nodes get the agent change. If the first node fails, the others that need an agent change are not converged, and each fails with `not converged: the agent change failed on node <name> first`. Nodes that need no agent change converge in parallel as usual.
+When the agent Tool differs on more than one node, Orbit converges one of those nodes first and waits until it runs the new agent and passes its checks. Only then do the other nodes get the agent change. If the first node fails, the others that need an agent change are not converged, and each fails with `not converged: the agent change failed on node <name> first`. Each held node's result records `held_by` with the first node's name, `error_code` and `busy_reason`, taken from that node's outcome in the same Operation. Nodes that need no agent change converge in parallel as usual.
 
 ## Result
 
@@ -74,11 +74,14 @@ The Operation's `result.nodes` has one entry per node, and `result.duration_ms` 
 
 | Field | Description |
 | --- | --- |
-| `status` | `unchanged` when the node got no work, `converged` when it did. |
+| `status` | `unchanged` when the node got no work, `converged` when it did, `failed` when it failed, or `held` when it waited for a first node that failed. |
 | `unchanged` | Items that matched and did not run, such as `role:websocket` or `tool:apt/jq`. |
 | `roles` | For each role sent: `status` (`unchanged`, `converged` or `failed`), the `changed` steps, `steps` (how many ran), `duration_ms`, and `error` on failure. |
 | `tools` | Included when Tools were sent: the agent's `tool.converge` answer, with each Tool's result. |
 | `registry` | Included when Orbit configured a websocket listener: the `websocket.listener` result. |
+| `error_code` | For a node that failed or was held, the code of its failure, such as `tool.agent_update_busy` or `node.converge_held`. |
+| `busy_reason` | With `tool.agent_update_busy`: `replica_transfer` when a development replica transfer kept the agent swap from starting, or `swap_pending` when another swap was pending. |
+| `held_by` | With `node.converge_held`: the first node's `node`, `error_code` and `busy_reason`. |
 | `observed_at` | When the node made the report Orbit compared against, or `null`. |
 | `duration_ms` | Time spent on the node. |
 
@@ -100,7 +103,7 @@ A role that matches or converges becomes `active`, including one that was `faile
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is invalid, has an unknown field, names a role the node does not have, there is no node to converge, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
-A node that needs work but is offline fails with `node is offline`. A role fails with `role.prerequisite_conflict` when a required path has an unexpected type or owner, or a required package conflicts with installed software. Read the Operation's `error_code` and `error` for the cause. A Tool that fails records its own code on the Tool, as in [`tool:converge`](/api/tool/converge).
+A node that needs work but is offline fails with `node is offline`. A role fails with `role.prerequisite_conflict` when a required path has an unexpected type or owner, or a required package conflicts with installed software. Read the Operation's `error_code` and `error` for the cause. A Tool that fails records its own code on the Tool, as in [`tool:converge`](/api/tool/converge). When a development replica transfer keeps an agent swap from starting, the agent keeps running without a restart and the node fails with `tool.agent_update_busy` and `busy_reason` `replica_transfer`. [Release automation](/concepts/fleet-releases#busy-agent-swaps) retries that case.
 
 ## Flow
 

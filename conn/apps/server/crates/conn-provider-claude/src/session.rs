@@ -2172,6 +2172,23 @@ impl ClaudeSession {
     /// Ensures a query for the turn's thread, with its model, effort, mode and MCP servers.
     /// Returns the policy in force.
     async fn prepare(&self, input: &TurnInput) -> ProviderResult<QueryPolicy> {
+        // Keep the SDK host warm across `resolveSettings` -> `helper.open` so a cold turn does
+        // not boot, shut down, and cold-boot Node.js twice in a row. The hold is dropped as soon
+        // as `helper.open` registers the query (so a query that dies during boot still stops an
+        // idle host immediately), or released on any path that does not open a query.
+        let mut hold = Some(self.inner.helper.hold());
+        let result = self.prepare_inner(input, &mut hold).await;
+        if let Some(hold) = hold {
+            hold.release().await;
+        }
+        result
+    }
+
+    async fn prepare_inner(
+        &self,
+        input: &TurnInput,
+        helper_hold: &mut Option<conn_provider_support::sdk_host::HelperHold>,
+    ) -> ProviderResult<QueryPolicy> {
         let inner = &self.inner;
         let requested_native = native_thread_id(&input.provider_thread)
             .ok_or_else(|| failed_err("start_turn", "provider thread has no native Claude id"))?;
@@ -2306,7 +2323,7 @@ impl ClaudeSession {
             Plan::Launch(query) => {
                 let fresh = !query.resume;
                 resumed = query.resume;
-                self.launch(*query, run_id).await?;
+                self.launch(*query, run_id, helper_hold).await?;
                 // A new session's spawn applied this turn's title (`title` in its options).
                 if let (true, Some(title)) = (fresh, &title) {
                     crate::lock(&inner.applied_titles).insert(native.clone(), title.clone());
@@ -2721,7 +2738,12 @@ impl ClaudeSession {
         Ok(content)
     }
 
-    async fn launch(&self, input: QueryInput, run_id: &str) -> ProviderResult<()> {
+    async fn launch(
+        &self,
+        input: QueryInput,
+        run_id: &str,
+        helper_hold: &mut Option<conn_provider_support::sdk_host::HelperHold>,
+    ) -> ProviderResult<()> {
         let inner = &self.inner;
         let env = inner.environment(&input.thread_id, input.resume).await;
         // T3 resolves a relative CLAUDE_CODE_TMPDIR against the real cwd; this uses the cwd
@@ -2742,6 +2764,9 @@ impl ClaudeSession {
         let unit = launch::scope_query(&scope, &mut options, &input.thread_id).await;
         let requested_auto = options["permissionMode"] == "auto";
         let mut query = inner.helper.open(options, json!({"stopHook": true}))?;
+        // The open query now keeps the SDK host alive; drop the prepare hold before awaiting
+        // boot/MCP RPCs so a query that exits during boot can still stop an idle host promptly.
+        drop(helper_hold.take());
         let Some(rx) = query.take_events() else {
             return Err(failed_err("start_turn", "the query has no event stream"));
         };

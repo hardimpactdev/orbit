@@ -415,6 +415,7 @@ class ApiDrift(unittest.TestCase):
         code, out = self.drift("a\n", ["a"], pin=False)
         self.assertEqual(code, 1)
         self.assertIn("pin is not the sha256", out)
+        self.assertIn("dev/regenerate-gateway-api-pins.sh", out)
 
     def test_the_real_list_keeps_the_historical_46(self):
         import io

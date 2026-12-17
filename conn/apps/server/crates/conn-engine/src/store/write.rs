@@ -15,6 +15,59 @@ use super::{StoreResult, Tx, err, parse};
 /// Claude's driver: its background commands can first appear during a later run.
 const CLAUDE: &str = "claudeAgent";
 
+/// Maximum inline UTF-8 byte length kept in SQLite for a single tool/command string output.
+/// Prevents multi-megabyte stdout/tool dumps from bloating `entities` and `events` indefinitely.
+pub(super) const MAX_INLINE_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
+
+/// Truncates `text` to at most `max_bytes`, keeping head and tail on valid UTF-8 boundaries.
+fn truncate_head_tail(text: &str, max_bytes: usize) -> Option<String> {
+    if text.len() <= max_bytes {
+        return None;
+    }
+    let omitted = text.len().saturating_sub(max_bytes);
+    let marker = format!("\n\n...[truncated {omitted} bytes]...\n\n");
+    if max_bytes <= marker.len() {
+        return Some(marker);
+    }
+    let budget = max_bytes - marker.len();
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+
+    let mut head_end = head_budget.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let head = text.get(..head_end).unwrap_or_default();
+    let tail = text.get(tail_start..).unwrap_or_default();
+    let mut out = String::with_capacity(head.len() + marker.len() + tail.len());
+    out.push_str(head);
+    out.push_str(&marker);
+    out.push_str(tail);
+    Some(out)
+}
+
+pub(crate) fn cap_inline_tool_output(payload: &mut Value) {
+    let field = match payload.get("type").and_then(Value::as_str) {
+        Some("command_execution" | "dynamic_tool") => "output",
+        Some("file_change") => "diffStr",
+        _ => return,
+    };
+    let Some(truncated) = payload
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(|s| truncate_head_tail(s, MAX_INLINE_TOOL_OUTPUT_BYTES))
+    else {
+        return;
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(field.to_owned(), Value::String(truncated));
+    }
+}
+
 // The next queued run can reserve a provider row before it owns a native conversation.
 fn is_queued_provider_thread_placeholder(row: &Value) -> bool {
     row["status"] == "not_loaded"
@@ -351,8 +404,13 @@ impl Tx<'_> {
             let first_seq = existing.map(|(first, _)| first).unwrap_or(seq as i64);
             self.tx
                 .prepare_cached(
-                    "INSERT OR REPLACE INTO entities (thread_id, kind, id, first_seq, seq, ordinal, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO entities (thread_id, kind, id, first_seq, seq, ordinal, body)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(thread_id, kind, id) DO UPDATE SET
+                       first_seq = excluded.first_seq,
+                       seq = excluded.seq,
+                       ordinal = excluded.ordinal,
+                       body = excluded.body",
                 )
                 .map_err(err)?
                 .execute(params![
@@ -399,6 +457,25 @@ impl Tx<'_> {
                         [&thread_id],
                     )
                     .map_err(err)?;
+                self.tx
+                    .execute(
+                        "DELETE FROM message_search
+                         WHERE rowid IN (SELECT id FROM message_keys WHERE thread_id = ?1)",
+                        [&thread_id],
+                    )
+                    .map_err(err)?;
+                self.tx
+                    .execute(
+                        "DELETE FROM message_keys WHERE thread_id = ?1",
+                        [&thread_id],
+                    )
+                    .map_err(err)?;
+                self.tx
+                    .execute(
+                        "DELETE FROM turn_item_positions WHERE thread_id = ?1",
+                        [&thread_id],
+                    )
+                    .map_err(err)?;
             }
             self.tx
                 .execute(
@@ -434,7 +511,16 @@ impl Tx<'_> {
         if let Some(id) = provider_instance_id {
             event["providerInstanceId"] = json!(id);
         }
-        let streaming = event["payload"]["streaming"] == json!(true);
+        let streaming = event["payload"]["streaming"] == json!(true)
+            || (event_type == "turn-item.updated"
+                && matches!(
+                    event["payload"]["type"].as_str(),
+                    Some("command_execution" | "dynamic_tool")
+                )
+                && matches!(
+                    event["payload"]["status"].as_str(),
+                    Some("running" | "pending")
+                ));
         self.tx
             .prepare_cached(
                 "INSERT INTO events (seq, thread_id, command_id, type, streaming, event) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",

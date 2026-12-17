@@ -1030,6 +1030,7 @@ async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_th
         outcome: orbit_proto::InstallOutcome::Swapping,
         error: None,
         error_code: None,
+        busy_reason: None,
         at: Utc::now(),
     });
     gateway.presence.test_put(beat, Utc::now());

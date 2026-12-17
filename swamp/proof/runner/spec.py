@@ -399,6 +399,19 @@ def check_batches(where, batches):
             raise SpecError(f'{where}: batch {name}: budget_seconds must be a whole number above {BATCH_START_SECONDS}')
 
 
+def check_unbuilt(case, pending_reason):
+    """A step declared without a function cannot run: only a `pending` case that names it may use it."""
+    table = registry.table()
+    unbuilt = sorted({step.name for step in case_steps(case) if table[step.name].function is None})
+    if not unbuilt:
+        return
+    if pending_reason is None:
+        raise SpecError(f'case {case.id}: steps {unbuilt} are not built yet; mark the case pending')
+    missing = [name for name in unbuilt if name not in pending_reason]
+    if missing:
+        raise SpecError(f'case {case.id}: pending reason must name the missing fixtures {missing}')
+
+
 def file_batches(cases_file, data, shared):
     own = data.get('batches') or {}
     if not isinstance(own, dict):
@@ -443,6 +456,7 @@ def load(cases_file, batches_file):
             raise SpecError(f"case {raw.get('id')}: pending must be a non-empty reason string")
         cleaned = {key: item for key, item in raw.items() if key not in ('waits', 'pending')} if (wait is not None or pending_reason is not None) else raw
         for case in build_cases(cleaned, file_vars, fixtures, static, batches):
+            check_unbuilt(case, pending_reason)
             if case.id in seen:
                 raise SpecError(f'case {case.id} appears twice')
             seen.add(case.id)

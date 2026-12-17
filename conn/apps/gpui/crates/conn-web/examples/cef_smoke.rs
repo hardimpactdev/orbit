@@ -11,7 +11,7 @@
 
 #[cfg(target_os = "macos")]
 mod mac_smoke {
-    use conn_web::{BrowserView, Rect, StartOptions, WebRuntime, WebRuntimeState};
+    use conn_web::{BrowserProfile, BrowserView, Rect, StartOptions, WebRuntime, WebRuntimeState};
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::path::PathBuf;
@@ -83,7 +83,7 @@ mod mac_smoke {
                     width: 800.0,
                     height: 600.0,
                 };
-                match BrowserView::create(bounds, 2.0, "about:blank") {
+                match BrowserView::create(bounds, 2.0, "about:blank", &BrowserProfile::Shared) {
                     Ok(view) => {
                         view.on_load_end(|url, status| {
                             if let Ok(mut ends) = LOAD_ENDS.lock() {

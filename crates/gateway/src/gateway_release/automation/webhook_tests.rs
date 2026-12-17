@@ -616,9 +616,19 @@ async fn setting_and_clearing_the_webhook_switches_worker_modes(app: Application
         .await
         .unwrap();
     assert!(!release_ready().await && deploy_ready().await);
-    gdb::observe_webhook_events(77, Some(&events(gdb::DEPLOYMENT_EVENTS)))
-        .await
-        .unwrap();
+    // Without pull_request the App view is not ready, but neither worker needs it.
+    gdb::observe_webhook_events(
+        77,
+        Some(&events(&[
+            "push",
+            "check_suite",
+            "check_run",
+            "status",
+            "release",
+        ])),
+    )
+    .await
+    .unwrap();
     let configured = release_ready().await;
     assert!(configured && deploy_ready().await);
     assert!(deploy.run_notified(&s).await);

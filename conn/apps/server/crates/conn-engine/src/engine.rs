@@ -1124,6 +1124,28 @@ impl Inner {
         })
     }
 
+    /// Runs `f` on a pooled read-only WAL connection and classifies transient `BUSY`/`LOCKED`
+    /// errors as [`DispatchError::StoreBusy`].
+    async fn read_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&StoreRead<'_>) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, DispatchError> {
+        let pool = self.readers.clone();
+        let permit = pool.acquire_permit().await;
+        let (result, locked) = tokio::task::spawn_blocking(move || {
+            crate::store::capture_sqlite_lock(|| pool.run_with_permit(permit, f))
+        })
+        .await
+        .expect("store read task panicked");
+        result.map_err(|message| {
+            if locked {
+                DispatchError::StoreBusy(message)
+            } else {
+                DispatchError::Internal(message)
+            }
+        })
+    }
+
     /// Runs `f` on the blocking pool against the single writer connection, so SQLite never
     /// stalls the event loop.
     pub(crate) async fn db<T: Send + 'static>(
@@ -1476,11 +1498,8 @@ impl Inner {
             None => {
                 let tid = command["threadId"].as_str().unwrap_or_default().to_owned();
                 let instance = self
-                    .db_store(move |store| -> Result<Option<String>, String> {
-                        let tx = store.tx()?;
-                        let thread = tx.thread(&tid)?;
-                        tx.rollback();
-                        Ok(thread.and_then(|t| {
+                    .read_store(move |store| {
+                        Ok(store.thread(&tid)?.and_then(|t| {
                             t["modelSelection"]["instanceId"]
                                 .as_str()
                                 .map(str::to_owned)
@@ -2375,7 +2394,7 @@ impl Inner {
         self.test_pause("launch.before-projection").await;
         let id = thread_id.clone();
         let projection = self
-            .db(move |store| store.thread_projection(&id))
+            .read(move |store| store.thread_projection(&id))
             .await
             .map_err(|e| (e, true))?
             .ok_or_else(|| (format!("Thread {thread_id} does not exist."), false))?;
