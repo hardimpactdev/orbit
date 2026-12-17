@@ -144,7 +144,11 @@ mod tests {
         assert!(inline.contains(r#""reportHeight":true"#));
         assert!(expanded.contains(r#""interactive":true"#));
         assert!(expanded.contains(r#""reportHeight":false"#));
-        assert!(inline.contains(r#""inset":{"edge":12.0,"top":12.0}"#));
+        for page in [&inline, &expanded] {
+            assert!(page.contains(r#""inset":{"#));
+        }
+        assert!(inline.contains(r#""top":12.0"#) && inline.contains(r#""edge":12.0"#));
+        assert!(expanded.contains(r#""top":16.0"#) && expanded.contains(r#""edge":16.0"#));
     }
 
     #[test]

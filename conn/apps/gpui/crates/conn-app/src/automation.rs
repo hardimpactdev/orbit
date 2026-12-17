@@ -383,6 +383,37 @@ pub(crate) async fn run(
             }))
         }
         #[cfg(target_os = "macos")]
+        "drag" => {
+            // Presses on the target, moves by `deltaX`/`deltaY` in `steps` moves, and releases.
+            let dx = cmd.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let dy = cmd.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let steps = cmd
+                .get("steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(8)
+                .clamp(1, 60) as u16;
+            let (from, matched) = resolve_target_point(window, cmd, cx)?;
+            let to = point(from.x + px(dx), from.y + px(dy));
+            window
+                .update(cx, |_, window, cx| {
+                    window.pointer_move(from, None, cx);
+                    window.pointer_down(from, MouseButton::Left, cx);
+                    for step in 1..=steps {
+                        let t = f32::from(step) / f32::from(steps);
+                        let at = point(from.x + px(dx * t), from.y + px(dy * t));
+                        window.pointer_move(at, Some(MouseButton::Left), cx);
+                    }
+                    window.pointer_up(to, MouseButton::Left, cx);
+                    window.render_frame(cx);
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "from": [f32::from(from.x), f32::from(from.y)],
+                "to": [f32::from(to.x), f32::from(to.y)],
+                "target": matched,
+            }))
+        }
+        #[cfg(target_os = "macos")]
         "wait" => {
             let timeout_ms = cmd
                 .get("timeoutMs")
