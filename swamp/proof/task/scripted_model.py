@@ -23,8 +23,13 @@ A request body comes framed by `Content-Length` or by `Transfer-Encoding: chunke
 reader bounds lines, chunks and the body, and refuses both framings at once, other codings, duplicate or malformed
 framing and a body cut short with a 400 (413 when too large) that closes the connection and counts no request.
 
-`GET /__stub/requests` lists the rule hits (every rule, keys sorted, so `"hits": {...}` matches the whole map exactly)
-and the count of model requests; it never returns prompt text.
+`GET /__stub/requests` lists the rule hits (every rule, keys sorted, so `"hits": {...}` matches the whole map exactly) and
+the count of model requests; it never returns prompt text.
+
+`GET /__stub/models` lists the scripted calls oldest first as `{"effort", "model", "rule"}`: the `model` and the effort
+(`output_config.effort`; null when none) the request named, so a proof sees which model and effort a turn reached the
+provider with. A `POST /v1/responses` (the Codex driver) is listed too, with rule `responses` and `reasoning.effort`,
+and gets no scripted answer. It holds no prompt text and keeps at most 1000 calls.
 """
 import http.server
 import json
@@ -246,12 +251,28 @@ def events(reply):
     yield 'message_stop', {'type': 'message_stop'}
 
 
+MAX_CALLS = 1000
+
+
+def requested_effort(body):
+    """The effort the agent asked for, or None when it sent none: `output_config.effort` in a Messages request (the
+    Claude driver) or `reasoning.effort` in a Responses request (the Codex driver)."""
+    for key in ('output_config', 'reasoning'):
+        config = body.get(key)
+        effort = config.get('effort') if isinstance(config, dict) else None
+        if isinstance(effort, str):
+            return effort
+    return None
+
+
 class State:
     def __init__(self, rules):
         self.rules = rules
         self.lock = threading.Lock()
         self.hits = {rule['id']: 0 for rule in rules}
         self.requests = 0
+        # One entry per scripted call, oldest first: the rule and the model and effort the request named.
+        self.calls = []
 
 
 def handler(state):
@@ -279,6 +300,9 @@ def handler(state):
             if path == '/__stub/requests':
                 with state.lock:
                     return self._json(200, {'requests': state.requests, 'hits': dict(state.hits)}, sort_keys=True)
+            if path == '/__stub/models':
+                with state.lock:
+                    return self._json(200, {'calls': list(state.calls)}, sort_keys=True)
             if path == '/v1/models':
                 return self._json(200, {'object': 'list', 'data': [{'id': 'claude-opus-5-5', 'type': 'model'}]})
             return self._json(200, {})
@@ -292,6 +316,18 @@ def handler(state):
             path = self.path.split('?', 1)[0]
             if path == '/v1/messages/count_tokens':
                 return self._json(200, {'input_tokens': 1})
+            if path == '/v1/responses':
+                # A Codex-driver request is recorded (model and effort only) and gets no scripted answer.
+                try:
+                    body = json.loads(raw or b'{}')
+                except ValueError:
+                    body = None
+                if isinstance(body, dict):
+                    with state.lock:
+                        if len(state.calls) < MAX_CALLS:
+                            state.calls.append({'rule': 'responses', 'model': body.get('model'),
+                                                'effort': requested_effort(body)})
+                return self._json(200, {})
             if path != '/v1/messages':
                 return self._json(200, {})
             try:
@@ -306,6 +342,9 @@ def handler(state):
                 state.requests += 1
                 if call:
                     state.hits[call['rule']] += 1
+                    if len(state.calls) < MAX_CALLS:
+                        state.calls.append({'rule': call['rule'], 'model': body.get('model'),
+                                            'effort': requested_effort(body)})
             reply = message(body, kind, value, call)
             if not body.get('stream'):
                 return self._json(200, reply)

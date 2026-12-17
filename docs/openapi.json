@@ -3614,6 +3614,98 @@
                     "additionalProperties": false,
                     "description": "Requires the Tasks extension. Omitted members keep their current values. Use null to reset to the defaults."
                   },
+                  "task_models": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "implementer": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "required": [
+                              "provider_instance_id",
+                              "model"
+                            ],
+                            "properties": {
+                              "provider_instance_id": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 64,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+                                "description": "The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID."
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 255,
+                                "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+                                "description": "The model ID, stored exactly as sent. Tiered IDs are not normalized."
+                              },
+                              "effort": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "minLength": 1,
+                                "maxLength": 64,
+                                "pattern": "^[A-Za-z0-9_.-]+$",
+                                "description": "The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default."
+                              }
+                            },
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "reviewer": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "required": [
+                              "provider_instance_id",
+                              "model"
+                            ],
+                            "properties": {
+                              "provider_instance_id": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 64,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+                                "description": "The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID."
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 255,
+                                "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+                                "description": "The model ID, stored exactly as sent. Tiered IDs are not normalized."
+                              },
+                              "effort": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "minLength": 1,
+                                "maxLength": 64,
+                                "pattern": "^[A-Za-z0-9_.-]+$",
+                                "description": "The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default."
+                              }
+                            },
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false,
+                    "description": "Requires the Tasks extension. The Project's role defaults: omitted roles keep their value, null clears a role back to the built-in default, and null clears both. A task's own selection comes first."
+                  },
                   "task_runner": {
                     "oneOf": [
                       {
@@ -21841,7 +21933,8 @@
                           "usage",
                           "line_diff",
                           "conn",
-                          "created_at"
+                          "created_at",
+                          "turns"
                         ],
                         "properties": {
                           "id": {
@@ -21868,13 +21961,18 @@
                             ]
                           },
                           "provider": {
-                            "type": "string"
+                            "type": "string",
+                            "description": "The provider instance the agent's thread launched with."
                           },
                           "model": {
                             "type": "string"
                           },
                           "effort": {
-                            "type": "string"
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "The effort the agent's thread launched with; null is the model's own default."
                           },
                           "state": {
                             "type": "string",
@@ -21934,6 +22032,46 @@
                                 "type": "null"
                               }
                             ]
+                          },
+                          "turns": {
+                            "type": "array",
+                            "description": "The selection each relay request to this agent froze, oldest first. A request is frozen once sent: its replay sends the same selection. Only a request the Station or the task Instance's model guard refused (`refused`) takes the role's next choice. Never rewritten by a later change.",
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "provider_instance_id",
+                                "model",
+                                "effort",
+                                "state",
+                                "created_at"
+                              ],
+                              "properties": {
+                                "provider_instance_id": {
+                                  "type": "string"
+                                },
+                                "model": {
+                                  "type": "string"
+                                },
+                                "effort": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "state": {
+                                  "type": "string",
+                                  "enum": [
+                                    "pending",
+                                    "accepted",
+                                    "refused"
+                                  ],
+                                  "description": "`pending`: sent, the answer is not known yet or was lost. `accepted`: the Station accepted it. `refused`: the Station refused its model or effort, or the task Instance's model guard did."
+                                },
+                                "created_at": {
+                                  "type": "string"
+                                }
+                              }
+                            }
                           }
                         }
                       }
@@ -22526,6 +22664,134 @@
           },
           "503": {
             "description": "GitHub could not be read (`github.unavailable`). Nothing changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/models/{role}": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        {
+          "name": "role",
+          "in": "path",
+          "required": true,
+          "description": "The agent role.",
+          "schema": {
+            "type": "string",
+            "enum": [
+              "implementer",
+              "reviewer"
+            ]
+          }
+        }
+      ],
+      "put": {
+        "operationId": "task-model-set",
+        "summary": "Set a task role's model",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Stores the provider instance, model and optional effort a top-level task's role runs. The role's next relay request uses it: a new agent launches with it, and an agent with a conversation is reconfigured before its next prompt. A request already sent keeps the selection it was sent with, also when it is replayed; earlier turns keep the selection they ran. Allowed until the task ends, also after the first turn. An identical selection answers its current record unchanged; any other change needs the current `expected_revision`. The call does not change the task Instance's model guard: the next relay request lets the guard take the new model. Hub does not check what the Station offers: an unavailable model or effort fails that turn with `turn_failed` attention (`model_refused` or `effort_refused`), with no fallback.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "provider_instance_id",
+                  "model",
+                  "expected_revision"
+                ],
+                "properties": {
+                  "provider_instance_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+                    "description": "The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID."
+                  },
+                  "model": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+                    "description": "The model ID, stored exactly as sent. Tiered IDs are not normalized."
+                  },
+                  "effort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[A-Za-z0-9_.-]+$",
+                    "description": "The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default."
+                  },
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "The current `revision`, or 0 when the task has no selection for the role yet."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The stored selection.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/TaskRoleModel"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`), the task is a subtask (`tasks.subtask_lifecycle`) or has ended (`tasks.ended`), another change holds the task (`extension.busy`), or `expected_revision` is stale (`tasks.model_revision_conflict`, with `details.current_revision`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid fields (`validation_failed`), or the task Instance's model guard has a fixed allowlist without the model (`tasks.model_not_allowed`): the task started with `allowed_models`, or its guard was written before its origin was recorded.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26257,6 +26523,14 @@
           },
           "task_orchestration": {
             "$ref": "#/components/schemas/TaskOrchestration"
+          },
+          "task_models": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TaskModels"
+              }
+            ],
+            "description": "Present on project:show and project:update while the Tasks extension is enabled."
           },
           "task_runner": {
             "oneOf": [
@@ -32419,6 +32693,163 @@
             "description": "The private preview of an interactive Linux task's copy, present once the copy is active and its Route is live; null before then, after cancellation, or on a macOS runner."
           }
         }
+      },
+      "TaskRoleSelection": {
+        "type": "object",
+        "required": [
+          "provider_instance_id",
+          "model",
+          "effort"
+        ],
+        "properties": {
+          "provider_instance_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+            "description": "The model ID, stored exactly as sent. Tiered IDs are not normalized."
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "description": "The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default."
+          }
+        },
+        "description": "A role's provider instance, model and effort. The Station translates the effort for its driver and refuses a model or effort it does not offer."
+      },
+      "TaskRoleModel": {
+        "type": "object",
+        "required": [
+          "task_id",
+          "role",
+          "provider_instance_id",
+          "model",
+          "effort",
+          "source",
+          "revision",
+          "updated_at"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "implementer",
+              "reviewer"
+            ]
+          },
+          "provider_instance_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+            "description": "The model ID, stored exactly as sent. Tiered IDs are not normalized."
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "description": "The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default."
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "task"
+            ],
+            "description": "The selection is the task's own override."
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Increases with each change. Send it as `expected_revision` with the next change."
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "description": "A task's selection for one role. Hub applies it to the role's next relay request; earlier turns keep the selection they ran."
+      },
+      "TaskModels": {
+        "type": "object",
+        "required": [
+          "implementer",
+          "reviewer"
+        ],
+        "properties": {
+          "implementer": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TaskRoleSelection"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "source"
+                ],
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "enum": [
+                      "project",
+                      "default"
+                    ],
+                    "description": "`project` for the Project's default, `default` for the built-in default."
+                  }
+                }
+              }
+            ]
+          },
+          "reviewer": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TaskRoleSelection"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "source"
+                ],
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "enum": [
+                      "project",
+                      "default"
+                    ],
+                    "description": "`project` for the Project's default, `default` for the built-in default."
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "description": "The Project's role defaults. A task's own selection (`task:model-set`) comes first."
       },
       "CiInventoryRunner": {
         "type": "object",

@@ -667,6 +667,26 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     .collect()
 }
 
+/// The requested start policy the task Instance's model guard was written from; `None` is the default policy.
+pub(crate) async fn applied_policy(task: i64) -> Result<Option<String>> {
+    Ok(sql(
+        "SELECT applied_policy FROM task_instances WHERE task_id = ?1 AND instance_id IS NOT NULL",
+    )?
+    .bind(task)
+    .scalar::<Option<String>>()
+    .await?
+    .flatten())
+}
+
+pub(crate) async fn set_applied_policy(task: i64, policy: Option<&str>) -> Result<()> {
+    sql("UPDATE task_instances SET applied_policy = ?2 WHERE task_id = ?1")?
+        .bind(task)
+        .bind(policy)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE task_instances SET instance_id = ?2, start_requested_at = NULL, waiting_code = NULL,

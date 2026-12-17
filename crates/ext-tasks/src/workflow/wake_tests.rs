@@ -201,7 +201,8 @@ impl Transactions for Fake {
 )]
 impl Host for Fake {
     fn database(&self) -> HostResult<Connection> {
-        unreachable!("database")
+        // Read only for the AI Router's guard marker; these task Instances carry no guard.
+        laravel::db::default_connection().map_err(|_| Refusal::new(500, "internal", "No database."))
     }
 
     fn nats(&self) -> HostResult<async_nats::Client> {

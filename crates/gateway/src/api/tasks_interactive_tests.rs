@@ -126,7 +126,8 @@ async fn conn_mcp_handler(
                 launched.insert(req_id, id.clone());
                 id
             };
-            json!({"threadId": thread_id, "runId": null})
+            json!({"threadId": thread_id, "runId": null,
+                "modelSelection": station_selection(&params["arguments"]["modelSelection"])})
         }
         "conn_thread_send" => {
             if let Some(refused) = state.refuse_sends.lock().unwrap().pop_front() {
@@ -166,6 +167,16 @@ async fn conn_mcp_handler(
     };
     Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": false, "structuredContent": result}}))
         .into_response()
+}
+
+/// The selection a current Conn Server saves for a launch: the neutral `effort` becomes its driver's option.
+pub(super) fn station_selection(sent: &Value) -> Value {
+    let mut saved =
+        json!({"instanceId": sent["instanceId"], "model": sent["model"], "options": []});
+    if let Some(effort) = sent["effort"].as_str() {
+        saved["options"] = json!([{"id": "effort", "value": effort}]);
+    }
+    saved
 }
 
 fn queue_app() -> Application {

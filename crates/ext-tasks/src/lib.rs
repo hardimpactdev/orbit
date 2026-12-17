@@ -4,10 +4,11 @@
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
+//! - Role models: `PUT /tasks/{task}/models/{role}` (`task:model-set`); see [`roles`].
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`) and
 //!   `/resolve-conflicts` (`task:resolve-conflicts`).
 //! - MCP exposes the same routes and JSON.
-//! - Project setting: `task_orchestration`, shown by `project:show` and set with `project:update`.
+//! - Project settings: `task_orchestration` and `task_models`, shown by `project:show` and set with `project:update`.
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
 //!   history goes with it.
 
@@ -29,6 +30,7 @@ mod publish;
 mod queue;
 mod receipt;
 mod relay;
+mod roles;
 mod runner;
 mod store;
 mod tasks;
@@ -99,6 +101,11 @@ impl Extension for Tasks {
             "task:resolve-conflicts",
             "/tasks/{task}/resolve-conflicts",
             resolve_conflicts_route,
+        );
+        route.put(
+            "task:model-set",
+            "/tasks/{task}/models/{role}",
+            model_set_route,
         );
         route.get("model-price:list", "/model-prices", pricing::list);
         route.post("model-price:create", "/model-prices", pricing::create);
@@ -267,6 +274,7 @@ impl Extension for Tasks {
     fn project_settings(&self) -> &'static [&'static str] {
         &[
             TaskOrchestration::NAME,
+            roles::PROJECT_SETTING,
             check::SETTING,
             publish::PROJECT_SETTING,
             runner::PROJECT_SETTING,
@@ -278,6 +286,10 @@ impl Extension for Tasks {
             let current = store::orchestration(project).await?;
             Ok(Map::from_iter([
                 (TaskOrchestration::NAME.to_owned(), current.view()),
+                (
+                    roles::PROJECT_SETTING.to_owned(),
+                    roles::project_view(project).await?,
+                ),
                 (
                     publish::PROJECT_SETTING.to_owned(),
                     json!(publish::project_mode(project).await?),
@@ -303,6 +315,9 @@ impl Extension for Tasks {
             if let Some(value) = changes.get(TaskOrchestration::NAME) {
                 let next = store::orchestration(project).await?.changed(value)?;
                 store::set_orchestration(project, next, Utc::now()).await?;
+            }
+            if let Some(value) = changes.get(roles::PROJECT_SETTING) {
+                roles::set_project(project, value).await?;
             }
             if let Some(value) = changes.get(publish::PROJECT_SETTING) {
                 publish::set_project_mode(project, value).await?;
@@ -548,6 +563,19 @@ async fn request_changes_route(
 ) -> HostResult<Response> {
     let task = tasks::task_id(&json!(task))?;
     correction::request(host.into(), task, correction::Input::parse(&body)?).await
+}
+
+async fn model_set_route(
+    host: Inject<dyn Host>,
+    Path((task, role)): Path<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> HostResult<Json<Value>> {
+    let task = tasks::task_id(&json!(task))?;
+    let role = roles::role(&role)?;
+    let Json(body) = body.map_err(|e| validation(e.body_text()))?;
+    let input = roles::SetInput::parse(&body)?;
+    let _lock = host.try_lock(SLUG, &task.to_string())?;
+    Ok(data(roles::set(&*host, task, role, input).await?))
 }
 
 async fn resolve_conflicts_route(

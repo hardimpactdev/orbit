@@ -16,7 +16,7 @@ use orbit_extension::{
 use orbit_proto::{
     conn::{Event, LineDiff, Observation, ReceiptFile, Usage},
     instance_check::{Checked, Commit, MergeRound},
-    rpc::{self, ModelOption, TaskTurnModel, TaskTurnTarget},
+    rpc,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,25 +38,17 @@ use crate::{
     tasks, wake,
 };
 
+/// A task agent's role. Its provider instance, model and effort come from [`crate::roles`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     Implementer,
     Reviewer,
 }
 
-pub(crate) fn required_models() -> Vec<&'static str> {
-    let mut models = Vec::with_capacity(2);
-    for role in [Role::Implementer, Role::Reviewer] {
-        let model = role.profile().1;
-        if !models.contains(&model) {
-            models.push(model);
-        }
-    }
-    models
-}
-
 impl Role {
-    fn parse(value: &str) -> HostResult<Self> {
+    pub(crate) const ALL: [Self; 2] = [Self::Implementer, Self::Reviewer];
+
+    pub(crate) fn parse(value: &str) -> HostResult<Self> {
         match value {
             "implementer" => Ok(Self::Implementer),
             "reviewer" => Ok(Self::Reviewer),
@@ -64,24 +56,17 @@ impl Role {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Implementer => "implementer",
             Self::Reviewer => "reviewer",
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Implementer => "Implementer agent",
             Self::Reviewer => "Reviewer agent",
-        }
-    }
-
-    fn profile(self) -> (&'static str, &'static str, &'static str) {
-        match self {
-            Self::Implementer => ("claudeAgent", "claude-opus-5-5", "medium"),
-            Self::Reviewer => ("claudeAgent", "claude-opus-5-5", "high"),
         }
     }
 
@@ -124,7 +109,8 @@ pub(crate) struct Agent {
     scope: AgentScope,
     provider: String,
     model: String,
-    effort: String,
+    /// `None`: the model's own default effort (stored as an empty string).
+    effort: Option<String>,
     state: String,
     pub(crate) environment_id: Option<String>,
     pub(crate) conversation_id: Option<String>,
@@ -148,7 +134,7 @@ impl Agent {
                 .map_err(store::invalid_record)?,
             provider: row.try_get(4).map_err(db)?,
             model: row.try_get(5).map_err(db)?,
-            effort: row.try_get(6).map_err(db)?,
+            effort: Some(row.try_get::<String>(6).map_err(db)?).filter(|e| !e.is_empty()),
             state: row.try_get(7).map_err(db)?,
             environment_id: row.try_get(8).map_err(db)?,
             conversation_id: row.try_get(9).map_err(db)?,
@@ -191,23 +177,16 @@ impl Agent {
         })
     }
 
-    fn target(&self, title: &str) -> TaskTurnTarget {
-        if let Some(id) = &self.conversation_id {
-            return TaskTurnTarget::Existing {
-                thread_id: id.clone(),
-            };
-        }
-        let option = match self.provider.as_str() {
-            "codex" => "reasoningEffort",
-            _ => "effort",
-        };
-        TaskTurnTarget::New {
-            title: format!("{} · {title}", self.role.label()),
-            model: TaskTurnModel {
-                instance_id: self.provider.clone(),
-                model: self.model.clone(),
-                options: [(option.into(), ModelOption::Text(self.effort.clone()))].into(),
-            },
+    pub(crate) fn role(&self) -> Role {
+        self.role
+    }
+
+    /// The selection the agent's thread launched with. It never changes once the thread exists.
+    pub(crate) fn launch_selection(&self) -> crate::roles::Selection {
+        crate::roles::Selection {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
         }
     }
 }
@@ -767,12 +746,13 @@ pub(crate) async fn list(host: &dyn Host, id: i64) -> HostResult<Value> {
     let group = task.parent_id.unwrap_or(task.id);
     let work = task.parent_id.map(|_| task.id);
     let records = store::agents(group, work).await?;
-    Ok(json!(
-        records
-            .iter()
-            .map(|record| record.view(group))
-            .collect::<Vec<_>>()
-    ))
+    let mut views = Vec::with_capacity(records.len());
+    for record in &records {
+        let mut view = record.view(group);
+        view["turns"] = json!(crate::roles::turns(record.id).await?);
+        views.push(view);
+    }
+    Ok(json!(views))
 }
 
 pub(crate) async fn inspect(host: &dyn Host, task: &Row) -> HostResult<()> {
@@ -1475,10 +1455,21 @@ fn dispatch_inner<'a>(
             }
             let agent = store::agent(agent_id).await?;
             let work = tasks::find(workflow.work).await?;
+            let project = tasks::find(task).await?.project_id;
+            let (target, frozen) = tasks::transaction(crate::roles::freeze(
+                task,
+                project,
+                &agent,
+                work.title.clone(),
+                request_id,
+            ))
+            .await?;
             // Every prompt names the handoff ID its receipt is written under: this dispatch's Conn request ID.
             let text = format!("{text}\n\n{}", receipt::handoff(request_id));
-            let accepted =
-                relay::turn(host, task, request_id, agent.target(&work.title), text).await;
+            let accepted = match crate::lifecycle::allow_dispatch(host, task, &frozen.model).await {
+                Ok(()) => relay::turn(host, task, request_id, target, text).await,
+                Err(refusal) => Err(refusal),
+            };
             match accepted {
                 Err(error) => {
                     let generic = if conflict_round {
@@ -1488,10 +1479,20 @@ fn dispatch_inner<'a>(
                     } else {
                         "Conn did not acknowledge the interactive follow-up prompt. Replay task:turn with the same request_id and prompt to reconcile it."
                     };
-                    let refused = conn_refusal(&error);
+                    let refused = conn_refusal(&error).or_else(|| guard_refusal(&error));
                     let message = refused.as_deref().unwrap_or(generic);
                     tasks::transaction(async {
                         tracing::warn!(task, code = error.code, "Could not start task agent turn");
+                        // Only a positive refusal of the selection may be corrected by a new choice; any other
+                        // failure leaves the request pending, frozen for its replay.
+                        if refused.is_some() {
+                            crate::roles::settle(
+                                agent_id,
+                                request_id,
+                                crate::roles::TurnState::Refused,
+                            )
+                            .await?;
+                        }
                         store::state(agent_id, AgentState::Failed).await?;
                         tasks_store::flag(
                             task,
@@ -1556,6 +1557,7 @@ fn dispatch_inner<'a>(
                         }
                     }
                     store::accept(agent_id, &accepted).await?;
+                    crate::roles::settle(agent_id, request_id, crate::roles::TurnState::Accepted).await?;
                     tasks_store::clear(task, Utc::now()).await?;
                     store::save(task, &workflow).await?;
 
@@ -1969,6 +1971,13 @@ const MISSING_RECEIPT_MESSAGE: &str =
 
 /// The longest Conn Server refusal text shown, in UTF-8 bytes, counted before the code is added.
 const MAX_CONN_REFUSAL: usize = 512;
+
+/// The `turn_failed` attention message for a model the task Instance's guard does not allow: `model_not_allowed`, one
+/// space and the Gateway's text.
+fn guard_refusal(refusal: &Refusal) -> Option<String> {
+    (refusal.code == "tasks.model_not_allowed")
+        .then(|| format!("model_not_allowed {}", refusal.message))
+}
 
 /// The `turn_failed` attention message for the Conn Server's model or effort refusal: its short
 /// code (`model_refused` or `effort_refused`), one space and its text, unchanged. Only the exact
