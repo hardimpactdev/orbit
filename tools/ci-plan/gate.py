@@ -24,6 +24,9 @@ import sys
 from surfaces import CHECK_JOBS
 
 RELEASE_JOBS = ("release-binaries", "release-agent-darwin", "publish")
+# The Linux Station's check job: pull requests, merge groups and manual runs only. On a main push
+# station-linux.yml builds and publishes the Station, so ci.yml never runs or waits for it there.
+STATION_CHECK_JOB = "station-linux"
 APPLE_SIGNING_JOBS = ("apple-signing-inputs",)
 VERDICT_JOB = "verdict"
 CANONICAL_REPOSITORY = "hardimpactdev/orbit"
@@ -54,6 +57,8 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
 
     if result("plan") != "success":
         problems.append(f"plan: {result('plan') or 'absent'}")
+    if event == "push" and STATION_CHECK_JOB in selected:
+        problems.append(f"{STATION_CHECK_JOB}: a push never runs it in ci.yml (station-linux.yml builds main)")
     if proved and event != "push":
         problems.append(f"a tree proof is only reused by a push, not a {event} run")
     expected = set() if proved else set(selected)

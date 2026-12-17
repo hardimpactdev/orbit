@@ -147,7 +147,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_shared_operation_runtime_rebuilds_its_real_consumers(self):
         result = scenario("shared-operation-runtime")
-        self.check_release(result, [fx.HUB, *fx.STATIONS, *fx.COMMANDERS])
+        self.check_release(result, [fx.HUB, *fx.TECHNICIANS, *fx.STATIONS, *fx.COMMANDERS])
 
     def test_exporter_helper_with_identical_verified_output_releases_nothing(self):
         export = exporter(True)

@@ -65,7 +65,7 @@ class GitHubTests(unittest.TestCase):
                     head_changes=None, merge_changes=None, base_missing=(), head_branch=BRANCH,
                     pulls=False, head_is_tree=False, artifact_digest=None, expired=False,
                     calls=None, attempt=None, branch_pulls=((132,),), pull=None, events=("merged",),
-                    parents=None, merge_tree=None, parent_tree=None, failing=None):
+                    parents=None, merge_tree=None, parent_tree=None, failing=None, job_rows=None):
         """main at `base_tree`, and one CI run of #132 (head HEAD on BRANCH) with one tree proof artifact.
 
         By default the run is the evidence #132 left: its attempt records ci.yml's local calls at
@@ -120,7 +120,7 @@ class GitHubTests(unittest.TestCase):
         name = github.proof_name(tree, base_tree, self.DIGEST)
         uploaded = github.proof_name(tree, base_tree, artifact_digest or self.DIGEST)
         artifact = {"expired": expired, "name": uploaded, "workflow_run": {"id": 42}}
-        jobs = {"jobs": [{"name": github.CHECK, "conclusion": conclusion}]}
+        jobs = {"jobs": job_rows if job_rows is not None else [{"name": github.CHECK, "conclusion": conclusion}]}
 
         def pages(route):
             fail_on(route)
@@ -754,6 +754,633 @@ class GitHubTests(unittest.TestCase):
                         github.publish(directory, sha, ["orbit-agent"])
                     release.assert_not_called()
                     upload.assert_not_called()
+
+
+STATION_SHA = "5" * 40
+STATION_ENV = {
+    "GITHUB_REPOSITORY": "hardimpactdev/orbit", "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+    "GITHUB_SHA": STATION_SHA, "GITHUB_RUN_ID": "900", "GITHUB_RUN_ATTEMPT": "1",
+    "GITHUB_WORKFLOW_REF": "hardimpactdev/orbit/.github/workflows/station-linux.yml@refs/heads/main",
+}
+
+
+class FakeRelease:
+    """builds-main as the Station publisher sees it: assets with GitHub's states and digests, the
+    asset-name uniqueness the lock relies on, and every write recorded."""
+
+    def __init__(self, rows=()):
+        self.rows = [dict(row) for row in rows]
+        self.next_id = 1000
+        self.writes = []
+        self.fail_upload = set()  # names whose upload GitHub leaves as `starter`
+
+    def add(self, name, data, state="uploaded", label="", created_at="2026-12-16T00:00:00Z"):
+        self.next_id += 1
+        digest = "sha256:" + github.hashlib.sha256(data).hexdigest()
+        self.rows.append({"id": self.next_id, "name": name, "state": state, "digest": digest, "label": label,
+                          "created_at": created_at, "data": data})
+
+    def gh(self, *args, input_text=None):
+        args = list(args)
+        if args[:2] == ["release", "upload"]:
+            path = Path(args[-1])
+            self.writes.append(("upload", path.name))
+            if any(row["name"] == path.name for row in self.rows):
+                raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
+            self.add(path.name, path.read_bytes(), "starter" if path.name in self.fail_upload else "uploaded")
+            if path.name in self.fail_upload:
+                raise subprocess.CalledProcessError(1, "gh", stderr="connection reset (HTTP 502)")
+            return ""
+        if args[:3] == ["api", "--method", "DELETE"]:
+            asset_id = int(args[3].rsplit("/", 1)[1])
+            row = next((row for row in self.rows if row["id"] == asset_id), None)
+            if row is None:
+                raise subprocess.CalledProcessError(1, "gh", stderr="Not Found (HTTP 404)")
+            self.writes.append(("delete", row["name"]))
+            self.rows.remove(row)
+            return ""
+        if args[:3] == ["api", "--method", "POST"]:
+            query = dict(part.split("=", 1) for part in args[5].split("?", 1)[1].split("&"))
+            name, label = query["name"], query["label"]
+            if any(row["name"] == name for row in self.rows):
+                raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
+            self.writes.append(("lock", label))
+            self.add(name, input_text.encode(), label=label, created_at=self.now_text)
+            return "{}"
+        raise AssertionError(f"unexpected gh call {args}")
+
+    now_text = "2026-12-16T00:00:00Z"
+
+    def assets(self, release_id):
+        return [{k: v for k, v in row.items() if k != "data"} for row in self.rows]
+
+    def names(self):
+        return sorted(row["name"] for row in self.rows)
+
+    def data(self, name):
+        return next(row["data"] for row in self.rows if row["name"] == name)
+
+
+class StationPublisherTests(unittest.TestCase):
+    """github.py's separate Station path: staging allowlist, trusted run, immutable retries,
+    repair of either missing member, the lock and retention by main history."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tmp = Path(directory.name)
+        switches = self.tmp / "publishing.json"
+        switches.write_text('{"builds-main": true, "static-php": false, "core-yaml-nightly": false}')
+        for patcher in (patch.object(github.publishing, "FILE", switches),
+                        patch.dict(os.environ, STATION_ENV),
+                        patch.object(github, "rolling_release", lambda repo, sha: 7),
+                        patch.object(github, "upload_url", lambda release_id, name, label:
+                                     f"https://uploads.github.com/repos/x/releases/7/assets?name={name}&label={label}")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.archive, self.sidecar = github.station_names(STATION_SHA)
+
+    def stage(self, data=b"station archive bytes", sha=STATION_SHA, extra=(), sidecar=None):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp))
+        archive, side = github.station_names(sha)
+        (folder / archive).write_bytes(data)
+        digest = github.hashlib.sha256(data).hexdigest()
+        (folder / side).write_bytes(sidecar if sidecar is not None else f"{digest}  {archive}\n".encode())
+        for name in extra:
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(b"x")
+        return folder, digest
+
+    def run_publish(self, release, folder, **options):
+        with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets), \
+                patch.object(github.time, "sleep", lambda seconds: None):
+            return github.station_publish(folder, STATION_SHA, **options)
+
+    def test_names_do_not_collide_with_the_gateway_and_agent_publisher(self):
+        for name in github.station_names(STATION_SHA):
+            self.assertIsNone(github.ASSET.fullmatch(name))
+            self.assertIsNotNone(github.STATION_ASSET.fullmatch(name))
+        for name in (f"orbit-agent-{STATION_SHA}-linux-x86_64.tar.gz", f"orbit-gateway-{STATION_SHA}-linux-x86_64",
+                     f"orbit-station-{STATION_SHA}-darwin-arm64.tar.gz", github.STATION_LOCK):
+            self.assertIsNone(github.STATION_ASSET.fullmatch(name), name)
+        # ci.yml's retention never selects a Station pair, however many there are.
+        rows = [{"name": n, "state": "uploaded", "created_at": "2026", "id": i}
+                for i in range(40) for n in github.station_names(f"{i:040x}")]
+        self.assertEqual(list(github.prunable_builds(rows, STATION_SHA)), [])
+
+    def test_first_publication_uploads_archive_then_exact_sidecar_under_the_lock(self):
+        release = FakeRelease()
+        folder, digest = self.stage()
+        self.assertEqual(self.run_publish(release, folder, expected=digest), digest)
+        self.assertEqual(release.names(), [self.archive, self.sidecar])
+        self.assertEqual(release.data(self.sidecar), f"{digest}  {self.archive}\n".encode())
+        self.assertEqual([w for w in release.writes if w[0] != "lock"],
+                         [("upload", self.archive), ("upload", self.sidecar), ("delete", github.STATION_LOCK)])
+        self.assertEqual(release.writes[0], ("lock", "900-1-publish"))
+
+    def test_complete_matching_pair_is_accepted_without_a_write(self):
+        release = FakeRelease()
+        folder, digest = self.stage()
+        self.run_publish(release, folder)
+        release.writes.clear()
+        again, _ = self.stage()
+        self.assertEqual(self.run_publish(release, again), digest)
+        self.assertEqual([w for w in release.writes if w[1] != github.STATION_LOCK and w[0] != "lock"], [])
+
+    def test_mismatched_rebuild_fails_and_changes_nothing(self):
+        for present in ("both", "archive", "sidecar"):
+            with self.subTest(present):
+                release = FakeRelease()
+                old_digest = github.hashlib.sha256(b"first bytes").hexdigest()
+                if present in ("both", "archive"):
+                    release.add(self.archive, b"first bytes")
+                if present in ("both", "sidecar"):
+                    release.add(self.sidecar, f"{old_digest}  {self.archive}\n".encode())
+                before = release.names()
+                folder, _ = self.stage(b"other bytes")
+                with self.assertRaisesRegex(github.StationError, "immutable"):
+                    self.run_publish(release, folder)
+                self.assertEqual(release.names(), before)
+                self.assertEqual([w for w in release.writes if w[0] == "upload"], [])
+                self.assertEqual(release.data(before[0]), b"first bytes" if before[0] == self.archive
+                                 else f"{old_digest}  {self.archive}\n".encode())
+
+    def test_repairs_either_missing_member_only_when_the_other_matches(self):
+        for present in (self.archive, self.sidecar):
+            with self.subTest(present):
+                release = FakeRelease()
+                folder, digest = self.stage()
+                release.add(present, (folder / present).read_bytes())
+                self.run_publish(release, folder)
+                missing = self.sidecar if present == self.archive else self.archive
+                self.assertEqual([w for w in release.writes if w[0] == "upload"], [("upload", missing)])
+                self.assertEqual(release.names(), [self.archive, self.sidecar])
+
+    def test_incomplete_upload_is_deleted_and_uploaded_again(self):
+        release = FakeRelease()
+        folder, digest = self.stage()
+        release.fail_upload.add(self.sidecar)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_publish(release, folder)
+        self.assertNotIn(github.STATION_LOCK, release.names())  # released on failure
+        release.fail_upload.clear()
+        release.writes.clear()
+        self.run_publish(release, folder)
+        self.assertIn(("delete", self.sidecar), release.writes)
+        self.assertEqual(release.data(self.sidecar), f"{digest}  {self.archive}\n".encode())
+        self.assertEqual([r["state"] for r in release.assets(7)], ["uploaded", "uploaded"])
+
+    def test_staging_allowlist_refuses_before_any_write(self):
+        other = "6" * 40
+        cases = {
+            "unknown name": dict(extra=("notes.txt",)),
+            "nested file": dict(extra=("sub/" + self.archive,)),
+            "hidden file": dict(extra=(".attempt",)),
+            "another commit": dict(sha=other),
+            "gateway asset": dict(extra=(f"orbit-gateway-{STATION_SHA}-linux-x86_64",)),
+            "darwin platform": dict(extra=(f"orbit-station-{STATION_SHA}-darwin-arm64.tar.gz",)),
+            "tampered sidecar": dict(sidecar=b"0" * 64 + f"  {self.archive}\n".encode()),
+            "uppercase digest": dict(sidecar=github.hashlib.sha256(b"station archive bytes").hexdigest().upper().encode()
+                                     + f"  {self.archive}\n".encode()),
+            "one space": dict(sidecar=github.hashlib.sha256(b"station archive bytes").hexdigest().encode()
+                              + f" {self.archive}\n".encode()),
+            "no newline": dict(sidecar=github.hashlib.sha256(b"station archive bytes").hexdigest().encode()
+                               + f"  {self.archive}".encode()),
+            "packager name": dict(sidecar=github.hashlib.sha256(b"station archive bytes").hexdigest().encode()
+                                  + b"  conn-server-0.7.5-linux-x64.tar.gz\n"),
+        }
+        for label, options in cases.items():
+            with self.subTest(label):
+                release = FakeRelease()
+                folder, _ = self.stage(**options)
+                with self.assertRaises(github.StationError):
+                    self.run_publish(release, folder)
+                self.assertEqual(release.writes, [])
+        with self.subTest("missing member"):
+            release = FakeRelease()
+            folder, _ = self.stage()
+            (folder / self.sidecar).unlink()
+            with self.assertRaises(github.StationError):
+                self.run_publish(release, folder)
+            self.assertEqual(release.writes, [])
+        with self.subTest("archive the build did not verify"):
+            release = FakeRelease()
+            folder, _ = self.stage()
+            with self.assertRaisesRegex(github.StationError, "not the one the build verified"):
+                self.run_publish(release, folder, expected="f" * 64)
+            self.assertEqual(release.writes, [])
+
+    def test_untrusted_runs_and_disabled_switch_refuse_before_any_write(self):
+        cases = {
+            "pull request": {"GITHUB_EVENT_NAME": "pull_request"},
+            "merge group": {"GITHUB_EVENT_NAME": "merge_group"},
+            "manual run": {"GITHUB_EVENT_NAME": "workflow_dispatch"},
+            "fork": {"GITHUB_REPOSITORY": "someone/orbit"},
+            "other branch": {"GITHUB_REF": "refs/heads/feature"},
+            "tag": {"GITHUB_REF": "refs/tags/conn-server-v1.0.0"},
+            "stale or other commit": {"GITHUB_SHA": "6" * 40},
+            "other workflow": {"GITHUB_WORKFLOW_REF": "hardimpactdev/orbit/.github/workflows/ci.yml@refs/heads/main"},
+            "workflow from a branch": {"GITHUB_WORKFLOW_REF":
+                                       "hardimpactdev/orbit/.github/workflows/station-linux.yml@refs/heads/x"},
+        }
+        for label, change in cases.items():
+            with self.subTest(label), patch.dict(os.environ, change):
+                release = FakeRelease()
+                folder, _ = self.stage()
+                with self.assertRaises(github.StationError):
+                    self.run_publish(release, folder)
+                self.assertEqual(release.writes, [])
+        off = self.tmp / "off.json"
+        off.write_text('{"builds-main": false, "static-php": false, "core-yaml-nightly": false}')
+        with patch.object(github.publishing, "FILE", off):
+            release = FakeRelease()
+            folder, _ = self.stage()
+            with self.assertRaisesRegex(github.publishing.PublishingError, "builds-main is off"):
+                self.run_publish(release, folder)
+            self.assertEqual(release.writes, [])
+        with self.assertRaises(github.StationError):
+            github.station_files(self.tmp, "ABC")
+
+    def test_lock_waits_for_another_run_and_frees_stale_locks(self):
+        release = FakeRelease()
+        release.add(github.STATION_LOCK, b"x", label="800-1-publish", created_at="2026-12-16T00:00:00Z")
+        start = github.calendar.timegm((2026, 12, 16, 0, 0, 0))
+        clock = [start + 10]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+            if len(sleeps) == 3:  # the other run releases its lock
+                release.rows = [r for r in release.rows if r["name"] != github.STATION_LOCK]
+
+        with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
+            github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish", sleep=sleep, now=lambda: clock[0])
+            self.assertEqual(len(sleeps), 3)
+            self.assertIn(("lock", "900-1-publish"), release.writes)
+            # A lock held past every job's timeout is a dead job's: freed, not waited on.
+            release = FakeRelease()
+            release.add(github.STATION_LOCK, b"x", label="800-1-prune", created_at="2026-12-16T00:00:00Z")
+        with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
+            github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish",
+                                        sleep=lambda s: self.fail("waited on a stale lock"),
+                                        now=lambda: start + github.LOCK_STALE_SECONDS + 1)
+            self.assertEqual(release.writes[0], ("delete", github.STATION_LOCK))
+            # A live lock past the wait refuses, and the holder's lock stays.
+            release = FakeRelease()
+            release.add(github.STATION_LOCK, b"x", label="800-1-prune", created_at="2026-12-16T00:00:00Z")
+        with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
+            with self.assertRaisesRegex(github.StationError, "held the lock"):
+                github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish", wait=0,
+                                            sleep=lambda s: None, now=lambda: start + 5)
+            self.assertEqual(release.writes, [])
+
+    def test_concurrent_publications_serialize_and_neither_is_dropped(self):
+        # Two runs race: the second finds the lock, waits, then publishes its own pair.
+        release = FakeRelease()
+        first, _ = self.stage(b"first")
+        other = "6" * 40
+        release.add(github.STATION_LOCK, b"x", label="899-1-prune", created_at="2026-12-16T00:00:00Z")
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            release.rows = [r for r in release.rows if r["name"] != github.STATION_LOCK]
+
+        with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets), \
+                patch.object(github.time, "sleep", sleep), \
+                patch.object(github.time, "time", lambda: github.calendar.timegm((2026, 12, 16, 0, 0, 5))):
+            github.station_publish(first, STATION_SHA)
+        self.assertEqual(len(waits), 1)
+        self.assertEqual(release.names(), sorted(github.station_names(STATION_SHA)))
+        with patch.dict(os.environ, {"GITHUB_SHA": other, "GITHUB_RUN_ID": "901"}):
+            second, _ = self.stage(b"second", sha=other)
+            with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
+                github.station_publish(second, other)
+        self.assertEqual(release.names(), sorted([*github.station_names(STATION_SHA), *github.station_names(other)]))
+
+    def test_retention_keeps_twenty_complete_pairs_by_main_history(self):
+        history = [f"{i:040x}" for i in range(30, 0, -1)]  # newest first
+        rows, ident = [], 0
+        for commit in history:
+            for name in github.station_names(commit):
+                ident += 1
+                # Upload times run against history: retention must follow history, not time.
+                rows.append({"id": ident, "name": name, "state": "uploaded", "created_at": f"2026-12-{ident % 28 + 1:02d}"})
+        unknown = "f" * 40  # a later push this run cannot see: never pruned
+        rows += [{"id": 900 + i, "name": n, "state": "uploaded", "created_at": "2026-12-01"}
+                 for i, n in enumerate(github.station_names(unknown))]
+        incomplete = history[-1]
+        rows = [r for r in rows if r["name"] != github.station_names(incomplete)[1]]  # oldest lacks its sidecar
+        gateway = {"id": 999, "name": f"orbit-gateway-{history[-1]}-linux-x86_64", "state": "uploaded", "created_at": "2026"}
+        rows.append(gateway)
+        complete = [c for c in history if c != incomplete]
+        pruned = list(github.station_prunable(rows, history, {history[0]}))
+        pruned_commits = [github.STATION_ASSET.fullmatch(pair[0]["name"])["commit"] for pair in pruned]
+        self.assertEqual(pruned_commits, complete[github.KEEP_BUILDS:])
+        for pair in pruned:
+            self.assertTrue(pair[0]["name"].endswith(".sha256"))  # sidecar first
+        self.assertNotIn(unknown, pruned_commits)
+        self.assertNotIn(incomplete, pruned_commits)
+        self.assertNotIn(gateway, [a for pair in pruned for a in pair])
+        # The commit being published is protected even when history ranks it past the window.
+        self.assertNotIn(complete[-1], [github.STATION_ASSET.fullmatch(p[0]["name"])["commit"]
+                                        for p in github.station_prunable(rows, history, {complete[-1]})])
+        # starter assets never count as complete.
+        starters = [dict(r, state="starter") if r["name"].endswith(".sha256") else r for r in rows]
+        self.assertEqual(list(github.station_prunable(starters, history, set())), [])
+
+    def test_prune_deletes_only_station_assets_under_the_lock(self):
+        history = [f"{i:040x}" for i in range(25, 0, -1)]
+        release = FakeRelease()
+        for commit in history:
+            for name in github.station_names(commit):
+                release.add(name, b"x")
+        release.add(f"orbit-agent-{history[-1]}-linux-x86_64.tar.gz", b"agent")
+        with patch.dict(os.environ, {"GITHUB_SHA": history[0]}), \
+                patch.object(github, "first_parent_history", lambda sha: history), \
+                patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
+            removed = github.station_prune(history[0])
+        self.assertEqual(len(removed), 2 * (len(history) - github.KEEP_BUILDS))
+        self.assertIn(f"orbit-agent-{history[-1]}-linux-x86_64.tar.gz", release.names())
+        self.assertNotIn(github.STATION_LOCK, release.names())
+        self.assertEqual(release.writes[0], ("lock", "900-1-prune"))
+
+
+MAIN_SHA = "7" * 40  # the final main commit
+GROUP_SHA = "6" * 40  # a merge group commit GitHub recorded under another SHA
+RELEASED_TREE = "a1" * 20
+REPO = "hardimpactdev/orbit"
+
+
+class FakeQueue:
+    """ci.yml's runs as GitHub's Actions API answers them for one released main commit: merge-group
+    runs (a busy queue's included), the commits and trees they tested, and the main push runs."""
+
+    def __init__(self, test):
+        self.test = test
+        self.commits = {MAIN_SHA: {"tree": {"sha": RELEASED_TREE}, "committer": {"date": "2026-12-16T20:00:00Z"}}}
+        self.groups = []  # (run, recorded attempt, jobs)
+        self.mains = []
+        self.listed = []
+
+    def commit(self, sha, tree):
+        self.commits[sha] = {"tree": {"sha": tree}, "committer": {"date": "2026-12-16T19:00:00Z"}}
+
+    def group(self, run_id, head, *, tree=RELEASED_TREE, jobs=None, calls=None, attempt=1, recorded=None, **change):
+        if head not in self.commits:
+            self.commit(head, tree)
+        run = {"id": run_id, "run_number": run_id, "run_attempt": attempt, "path": WORKFLOW, "event": "merge_group",
+               "head_sha": head, "head_branch": f"gh-readonly-queue/main/pr-{run_id}-{'0' * 40}",
+               "status": "completed", "conclusion": "success",
+               "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}, **change}
+        if calls is None:
+            calls = [{"path": f"{REPO}/{name}@{head}", "sha": head, "ref": run["head_branch"]}
+                     for name in (".github/workflows/station-linux-build.yml", ".github/workflows/conn-server-checks.yml")]
+        record = {"id": run_id, "run_attempt": attempt, "head_sha": head, "event": run["event"], "path": run["path"],
+                  "referenced_workflows": calls, **(recorded or {})}
+        self.groups.append((run, record, jobs if jobs is not None else StationProtectedChecksTests.passing()))
+        return run
+
+    def main(self, run_id=900, *, status="completed", conclusion="success", jobs=None, attempt=1, **change):
+        run = {"id": run_id, "run_number": run_id, "run_attempt": attempt, "path": WORKFLOW, "event": "push",
+               "head_sha": MAIN_SHA, "head_branch": "main", "status": status, "conclusion": conclusion,
+               "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}, **change}
+        rows = jobs if jobs is not None else [{"name": github.VERDICT, "conclusion": "success"},
+                                              {"name": github.CHECK, "conclusion": "success"}]
+        self.mains.append((run, rows))
+
+    def api(self, route, *args):
+        if route.startswith("git/commits/"):
+            return self.commits[route.removeprefix("git/commits/")]
+        for run, record, _ in self.groups:
+            if route == f"actions/runs/{run['id']}":
+                return run
+            if route == f"actions/runs/{run['id']}/attempts/{run['run_attempt']}":
+                return record
+        for run, _ in self.mains:
+            if route == f"actions/runs/{run['id']}":
+                return run
+        raise AssertionError(route)
+
+    def pages(self, route):
+        self.listed.append(route)
+        if route == f"actions/workflows/ci.yml/runs?head_sha={MAIN_SHA}&event=merge_group&per_page=100":
+            return [{"workflow_runs": [run for run, _, _ in self.groups if run["head_sha"] == MAIN_SHA]}]
+        if route == "actions/workflows/ci.yml/runs?event=merge_group&created=%3E%3D2026-12-09&per_page=100":
+            return [{"workflow_runs": [run for run, _, _ in self.groups]}]
+        if route == f"actions/workflows/ci.yml/runs?head_sha={MAIN_SHA}&event=push&per_page=100":
+            return [{"workflow_runs": [run for run, _ in self.mains]}]
+        for run, _, rows in self.groups:
+            if route == f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100":
+                return [{"jobs": rows}]
+        for run, rows in self.mains:
+            if route == f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100":
+                return [{"jobs": rows}]
+        raise AssertionError(route)
+
+
+WORKFLOW = github.WORKFLOW
+
+
+class StationProtectedChecksTests(unittest.TestCase):
+    """github.py station-checks: the canonical merge group that tested exactly the released commit
+    (or exactly its tree), and ci.yml's own run of the final main SHA. No base-tree proof, so the
+    PR that adds the Station's trusted build workflow, or edits ci.yml and tools/ci-plan, can publish."""
+
+    ENV = {"GITHUB_REPOSITORY": REPO, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+           "GITHUB_SHA": MAIN_SHA, "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/station-linux.yml@refs/heads/main"}
+
+    @staticmethod
+    def passing(*, station="success", required="success", verdict="success", graphs="success"):
+        rows = [{"name": "Plan and format", "conclusion": "success"},
+                {"name": github.VERDICT, "conclusion": verdict},
+                {"name": github.CHECK, "conclusion": required}]
+        for name, state in zip(github.STATION_CHECKS, (station, graphs)):
+            if state is not None:
+                rows.append({"name": name, "conclusion": state})
+        return rows
+
+    def queue(self):
+        queue = FakeQueue(self)
+        queue.main()
+        return queue
+
+    def check(self, queue, *, wait=0, clock=None, answers=None):
+        polls = []
+
+        def sleep(seconds):
+            polls.append(seconds)
+            if answers and len(answers) > len(polls):
+                queue.mains = answers[len(polls)]
+            if clock is not None:
+                clock[0] += seconds
+
+        if answers:
+            queue.mains = answers[0]
+        with (patch.dict(os.environ, self.ENV), patch.object(github, "api", side_effect=queue.api),
+              patch.object(github, "pages", side_effect=queue.pages)):
+            result = github.station_protected_checks(
+                MAIN_SHA, wait=wait, sleep=sleep, now=(lambda: clock[0]) if clock is not None else (lambda: 0))
+        return result, polls
+
+    def refuses(self, queue, pattern="", **options):
+        with self.assertRaisesRegex(github.StationError, pattern):
+            self.check(queue, **options)
+
+    # ---- the merge group --------------------------------------------------------------------------
+
+    def test_the_rollout_merge_group_that_adds_the_trusted_build_and_edits_ci_publishes(self):
+        """This PR adds station-linux-build.yml to TRUSTED (absent at the base) and edits ci.yml and
+        tools/ci-plan. Its merge group ran its own definition at its own commit: that is the binding,
+        with no base-tree comparison that such a change could never satisfy."""
+        self.assertIn(".github/workflows/station-linux-build.yml", github.TRUSTED)
+        queue = self.queue()
+        queue.group(501, MAIN_SHA, calls=[
+            {"path": f"{REPO}/{name}@{MAIN_SHA}", "sha": MAIN_SHA, "ref": "gh-readonly-queue/main/pr-147"}
+            for name in github.TRUSTED if name.startswith(".github/workflows/") and name != WORKFLOW])
+        result, polls = self.check(queue)
+        self.assertEqual(result, {"merge_group": {"run_id": 501, "run_attempt": 1, "head_sha": MAIN_SHA},
+                                  "main": {"run_id": 900, "run_attempt": 1}})
+        self.assertEqual(polls, [])
+        # Exact-SHA groups need no scan of the queue.
+        self.assertFalse(any("created=" in route for route in queue.listed))
+
+    def test_a_station_workflow_only_change_publishes(self):
+        queue = self.queue()
+        queue.group(502, MAIN_SHA, calls=[{"path": f"{REPO}/.github/workflows/station-linux-build.yml@{MAIN_SHA}",
+                                           "sha": MAIN_SHA, "ref": "gh-readonly-queue/main/pr-148"}])
+        self.assertEqual(self.check(queue)[0]["merge_group"]["run_id"], 502)
+
+    def test_a_busy_batched_queue_binds_the_group_that_tested_the_released_bytes(self):
+        queue = self.queue()
+        # Other groups of a busy queue: other trees, one of them later and failed.
+        queue.group(601, "1" * 40, tree="b1" * 20)
+        queue.group(605, "2" * 40, tree="b2" * 20, conclusion="failure", jobs=self.passing(station="failure"))
+        # The batch head that main received under another SHA, with exactly the released tree.
+        queue.group(603, GROUP_SHA)
+        result, _ = self.check(queue)
+        self.assertEqual(result["merge_group"], {"run_id": 603, "run_attempt": 1, "head_sha": GROUP_SHA})
+        # A requeued group of the same tree that failed later decides: fail closed.
+        queue.group(607, "3" * 40, conclusion="failure", jobs=self.passing(required="failure"))
+        self.refuses(queue, "not completed/success")
+
+    def test_an_exact_sha_run_wins_over_a_group_with_the_same_tree(self):
+        queue = self.queue()
+        queue.group(700, GROUP_SHA)  # passed
+        queue.group(650, MAIN_SHA, conclusion="failure", jobs=self.passing(station="failure"))
+        self.refuses(queue, "not completed/success")
+
+    def test_no_group_of_these_bytes_refuses_a_bypass_push(self):
+        queue = self.queue()
+        self.refuses(queue, "bypassed the merge queue")
+        queue.group(601, GROUP_SHA, tree="b1" * 20)  # another tree
+        self.refuses(queue, "bypassed the merge queue")
+
+    def test_runs_of_another_source_never_stand_in(self):
+        for change in ({"event": "pull_request"}, {"event": "push"}, {"path": ".github/workflows/station-linux.yml"},
+                       {"head_branch": "feature"}, {"head_branch": "gh-readonly-queue/release/pr-1"},
+                       {"repository": {"full_name": "fork/orbit"}}, {"head_repository": {"full_name": "fork/orbit"}}):
+            for head in (MAIN_SHA, GROUP_SHA):
+                with self.subTest(change=change, head=head):
+                    queue = self.queue()
+                    queue.group(800, head, **change)
+                    self.refuses(queue, "bypassed the merge queue")
+
+    def test_the_group_must_pass_the_selected_station_check_in_its_latest_attempt(self):
+        cases = {
+            "station check skipped": dict(jobs=self.passing(station="skipped", graphs="skipped")),
+            "station check failed": dict(jobs=self.passing(station="failure")),
+            "selection graphs failed": dict(jobs=self.passing(graphs="failure")),
+            "station check cancelled": dict(jobs=self.passing(station="cancelled")),
+            "station check absent": dict(jobs=self.passing(station=None, graphs=None)),
+            "required checks failed": dict(jobs=self.passing(required="failure")),
+            "verdict skipped": dict(jobs=self.passing(verdict="skipped")),
+            "run failed": dict(conclusion="failure"),
+            "run still going": dict(status="in_progress", conclusion=None),
+            "latest attempt failed": dict(attempt=2, jobs=self.passing(station="failure")),
+        }
+        for label, options in cases.items():
+            for head in (MAIN_SHA, GROUP_SHA):
+                with self.subTest(label, head=head):
+                    queue = self.queue()
+                    queue.group(800, head, **options)
+                    self.refuses(queue)
+
+    def test_the_group_must_have_run_trusted_workflows_at_its_own_commit(self):
+        cases = {
+            "station build not called": [{"path": f"{REPO}/.github/workflows/conn-server-checks.yml@{MAIN_SHA}",
+                                          "sha": MAIN_SHA}],
+            "called at another commit": [{"path": f"{REPO}/.github/workflows/station-linux-build.yml@{'9' * 40}",
+                                          "sha": "9" * 40}],
+            "untrusted workflow": [{"path": f"{REPO}/.github/workflows/station-linux.yml@{MAIN_SHA}", "sha": MAIN_SHA}],
+            "another repository's workflow": [{"path": f"fork/orbit/.github/workflows/station-linux-build.yml@{MAIN_SHA}",
+                                               "sha": MAIN_SHA}],
+        }
+        for label, calls in cases.items():
+            with self.subTest(label):
+                queue = self.queue()
+                queue.group(800, MAIN_SHA, calls=calls)
+                self.refuses(queue)
+        queue = self.queue()
+        queue.group(800, MAIN_SHA, recorded={"head_sha": "9" * 40})
+        self.refuses(queue, "is not the merge group")
+
+    # ---- the exact main SHA -----------------------------------------------------------------------
+
+    def test_a_pending_main_push_run_is_waited_for_not_lost(self):
+        queue = FakeQueue(self)
+        queue.group(501, MAIN_SHA)
+        pending = FakeQueue(self)
+        pending.main(status="in_progress", conclusion=None)
+        done = FakeQueue(self)
+        done.main()
+        result, polls = self.check(queue, wait=3600, clock=[0], answers=[[], pending.mains, pending.mains, done.mains])
+        self.assertEqual(result["main"], {"run_id": 900, "run_attempt": 1})
+        self.assertEqual(polls, [github.CHECKS_POLL_SECONDS] * 3)
+        with self.assertRaisesRegex(github.StationError, "has not completed"):
+            self.check(queue, wait=120, clock=[0], answers=[pending.mains])
+
+    def test_the_final_sha_run_must_be_a_complete_success(self):
+        def mains(*runs):
+            fake = FakeQueue(self)
+            for options in runs:
+                fake.main(**options)
+            return fake.mains
+
+        cases = {
+            "failed run": mains({"conclusion": "failure"}),
+            "cancelled run": mains({"conclusion": "cancelled"}),
+            "required checks skipped": mains({"jobs": [{"name": github.VERDICT, "conclusion": "success"},
+                                                       {"name": github.CHECK, "conclusion": "skipped"}]}),
+            "verdict failed": mains({"jobs": [{"name": github.VERDICT, "conclusion": "failure"},
+                                              {"name": github.CHECK, "conclusion": "success"}]}),
+            "newer run failed": mains({}, {"run_id": 901, "conclusion": "failure"}),
+            "latest attempt failed": mains({"attempt": 2, "jobs": [{"name": github.VERDICT, "conclusion": "success"},
+                                                                   {"name": github.CHECK, "conclusion": "failure"}]}),
+        }
+        for label, runs in cases.items():
+            with self.subTest(label):
+                queue = FakeQueue(self)
+                queue.group(501, MAIN_SHA)
+                self.refuses(queue, answers=[runs])
+
+    def test_untrusted_runs_refuse_before_any_lookup(self):
+        for change in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_SHA": "8" * 40}, {"GITHUB_REF": "refs/heads/x"},
+                       {"GITHUB_REPOSITORY": "fork/orbit"}):
+            with self.subTest(change), patch.dict(os.environ, self.ENV | change), \
+                    patch.object(github, "api", side_effect=AssertionError("looked up")), \
+                    patch.object(github, "pages", side_effect=AssertionError("looked up")):
+                with self.assertRaises(github.StationError):
+                    github.station_protected_checks(MAIN_SHA, wait=0)
+
+    def test_general_proof_reuse_is_unchanged(self):
+        # proved() still requires base-tree trust (TRUSTED at the base) for every proof it reuses.
+        import inspect
+        source = inspect.getsource(github.proof_runs)
+        self.assertIn("trusted = {path: object_at(base_tree, path, entries) for path in TRUSTED}", source)
+        self.assertIn("tested_for_main(run, tree, base_tree, repo, trusted)", source)
+        self.assertNotIn("station", inspect.getsource(github.proved).lower())
 
 
 if __name__ == "__main__":

@@ -6,6 +6,9 @@
 //   names           --version V                     prints the release file names
 //   check-archive   FILE --kind linux|macos-unsigned|macos-signed --version V
 //                   [--sha256-file F] [--commit C]  (--commit checks the bundle's Info.plist too)
+//   check-station   DIR --sha S --version V [--sha256 H]
+//                   DIR holds exactly orbit-station-<S>-linux-x86_64.tar.gz and its .sha256: the
+//                   strict sidecar, the digest, the linux layout, a static x86-64 conn-server
 //   manifest        --zip F --version V --tag T --commit C --repository R --run-id I --run-attempt A --out F
 //   check-manifest  --manifest F --zip F --version V --tag T --commit C --repository R
 //   check-tree      DIR --manifest F               an extracted bundle equals the manifest exactly
@@ -108,6 +111,18 @@ try {
       if (kind !== "linux" && options.commit !== undefined) problems.push(...Release.bundleProblems(members, { version, commit: options.commit }));
       if (kind !== "linux" && options.commit === undefined) problems.push("--commit is required for a macOS archive");
       report(problems, `ok ${NodePath.basename(file)}: ${members.length} members`);
+      break;
+    }
+    case "check-station": {
+      const dir = positional[0] ?? fail("check-station needs a folder");
+      const files = new Map();
+      for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile()) fail(`${entry.name}: not a regular file in ${dir}`);
+        files.set(entry.name, NodeFS.readFileSync(NodePath.join(dir, entry.name)));
+      }
+      const problems = Release.stationProblems(files, { sha: need("sha"), version: need("version"), expectSha256: options.sha256 });
+      const { archive } = Release.stationNames(need("sha"));
+      report(problems, problems.length ? "" : `ok ${archive}: sha256 ${Release.sha256(files.get(archive))}`);
       break;
     }
     case "manifest": {
