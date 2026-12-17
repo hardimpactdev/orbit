@@ -201,22 +201,44 @@ impl ThreadState {
     fn trim_pages(&mut self, direction: Direction) {
         while self.history.starts.len() > PAGES {
             if direction == Direction::Older {
-                if let Some(last) = self.history.starts.pop()
-                    && let Some(index) = self.entries.iter().position(|e| e.id() == last.first)
+                let Some(last) = self.history.starts.last() else {
+                    break;
+                };
+                let Some(index) = self.entries.iter().position(|e| e.id() == last.first) else {
+                    self.history.starts.pop();
+                    continue;
+                };
+                // Never evict the page containing the reader's active viewport anchor (or any item
+                // at/after it), which would yank the reader's scroll position out from under them
+                // and trigger a destructive seek back to the tail.
+                if let Some(anchor) = self.history.anchor.as_deref()
+                    && self.entries[index..].iter().any(|e| e.id() == anchor)
                 {
-                    self.entries.truncate(index);
-                    self.history.after = None;
-                    self.has_newer_history = true;
+                    break;
                 }
+                self.history.starts.pop();
+                self.entries.truncate(index);
+                self.history.after = None;
+                self.has_newer_history = true;
             } else {
+                let Some(second) = self.history.starts.get(1) else {
+                    break;
+                };
+                let Some(index) = self.entries.iter().position(|e| e.id() == second.first) else {
+                    self.history.starts.remove(0);
+                    continue;
+                };
+                if let Some(anchor) = self.history.anchor.as_deref()
+                    && self.entries[..index].iter().any(|e| e.id() == anchor)
+                {
+                    break;
+                }
                 self.history.starts.remove(0);
                 let first = &self.history.starts[0];
-                if let Some(index) = self.entries.iter().position(|e| e.id() == first.first) {
-                    self.entries.drain(..index);
-                    self.history.before = None;
-                    self.history_cursor.clone_from(&first.older);
-                    self.has_more_history = true;
-                }
+                self.entries.drain(..index);
+                self.history.before = None;
+                self.history_cursor.clone_from(&first.older);
+                self.has_more_history = true;
             }
         }
     }

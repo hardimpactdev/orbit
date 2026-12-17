@@ -133,12 +133,14 @@ impl ChatView {
             .rows()
             .iter()
             .position(|row| row.entry.id() == id)?;
-        // Only treat an item as the eviction boundary if it starts at `id`; a WorkGroup that
-        // merged earlier rows from the previous page must not block prefetching.
+        // Find the first virtual item whose rows lie wholly inside the page that would be evicted.
+        // If `id` merged into the tail of a WorkGroup from the previous page (`range.start < row`),
+        // skipping that WorkGroup avoids blocking prefetch inside it while still protecting every
+        // subsequent item strictly inside the evicted page.
         self.cache
             .items()
             .iter()
-            .position(|item| item.rows().is_some_and(|range| range.start == row))
+            .position(|item| item.rows().is_some_and(|range| range.start >= row))
     }
 
     /// The top row may be a control, or contain several consecutive work items.
@@ -193,15 +195,9 @@ impl ChatView {
         let Some(item_ix) = self.item_index_for_entry(&position.item) else {
             return false;
         };
-        // Keep `FollowMode::Normal` while reading away from the live tail or loading earlier
-        // history so `gpui-pre` cannot auto-re-engage tail-follow on layout passes or short tails.
-        self.list_state.set_follow_mode(
-            if self.has_newer_history || self.scroll_pinned_away || self.loading_earlier {
-                FollowMode::Normal
-            } else {
-                FollowMode::Tail
-            },
-        );
+        // Restoring a non-bottom reading position always keeps `FollowMode::Normal` so `gpui-pre`
+        // cannot auto-re-engage tail-follow during layout passes or unmeasured-height transitions.
+        self.list_state.set_follow_mode(FollowMode::Normal);
         if position.offset < px(0.) && item_ix > 0 {
             *self.pending_anchor.borrow_mut() = Some(position.clone());
             // Stop tail-following immediately and provide a valid fallback before layout.
@@ -440,9 +436,10 @@ impl ChatView {
             .list_state
             .item_is_below_viewport(self.cache.items().len().saturating_sub(3))
             == Some(false);
-        let action = if idle && self.has_newer_history && near_end {
+        let action = if idle && !self.last_scroll_up && self.has_newer_history && near_end {
             HistoryAction::Newer
         } else if idle
+            && self.last_scroll_up
             && self.has_more_history
             && !self.list_state.is_following_tail()
             && self.should_prefetch_older()

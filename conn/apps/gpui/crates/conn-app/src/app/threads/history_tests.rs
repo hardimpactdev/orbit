@@ -334,3 +334,155 @@ async fn contiguous_turn_idx_pagination_via_turns_sqlite_in_gpui_history(cx: &mu
         "GPUI cold open + upward pagination must perform 0 writes to turns.sqlite"
     );
 }
+
+/// Regression test for upward scrolling across multi-page threads where a page boundary splits a
+/// `WorkGroup` (e.g., consecutive `dynamic_tool` items separated by `MAX_BYTES` / `MAX_ROWS`).
+/// Verifies:
+/// 1. `older_evict_item_ix` protects items strictly inside the tail page even when the page's
+///    first row merged into a preceding `WorkGroup` (`range.start < row`).
+/// 2. `ThreadState::trim_pages` never evicts the page holding `self.history.anchor`.
+/// 3. `timeline_scrolled` never triggers `HistoryAction::Newer` while the reader is scrolling up.
+#[gpui_kit::test]
+async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{AppContext as _, ScrollDelta, point, test::TestWindowExt as _};
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().expect("db");
+    let db = dir.path().join("threads.sqlite3");
+    let (window, app) = crate::ui_tests::mount_app(cx);
+    let config = ServerConfig {
+        http_base_url: url::Url::parse(ENV).expect("server URL"),
+        credential: Credential::Bearer("test".into()),
+    };
+    let (connection, _events) = Connection::start(config, crate::live::RT.handle());
+
+    // Build 320 items across 4 turns with dense `dynamic_tool` runs so `MAX_ROWS` (75) splits
+    // right in the middle of a WorkGroup on multiple page boundaries.
+    let mut stream = snapshot(None, false);
+    stream["snapshotSequence"] = json!(320);
+    stream["projection"]["messages"] = json!([]);
+    let mut visible = Vec::with_capacity(320);
+    for n in 0..320usize {
+        let entry = if n % 80 == 0 {
+            json!({
+                "id": format!("item-{n}"), "ordinal": n, "type": "user_message",
+                "threadId": THREAD, "status": "completed", "updatedAt": "2026-12-01T12:00:00Z",
+                "createdBy": "user", "creationSource": "web", "inputIntent": "turn_start",
+                "messageId": format!("m-{n}"),
+                "text": format!("User prompt {n}\n\nLine 2\nLine 3\nLine 4"),
+                "attachments": []
+            })
+        } else if n % 20 == 19 {
+            json!({
+                "id": format!("item-{n}"), "ordinal": n, "type": "assistant_message",
+                "threadId": THREAD, "status": "completed", "updatedAt": "2026-12-01T12:00:00Z",
+                "messageId": format!("m-{n}"),
+                "text": format!("Assistant reply {n}\n\nParagraph 1.\n\nParagraph 2.\n\nParagraph 3.\n\nParagraph 4."),
+                "streaming": false
+            })
+        } else {
+            json!({
+                "id": format!("item-{n}"), "ordinal": n, "type": "dynamic_tool",
+                "threadId": THREAD, "status": "completed", "updatedAt": "2026-12-01T12:00:00Z",
+                "tool": "read_file", "title": format!("Read file {n}"),
+                "input": { "path": format!("src/file_{n}.rs") },
+                "output": "ok"
+            })
+        };
+        visible.push(json!({
+            "position": n, "visibility": "local", "sourceThreadId": THREAD,
+            "sourceItemId": format!("item-{n}"), "item": entry
+        }));
+    }
+    stream["projection"]["visibleTurnItems"] = Value::Array(visible);
+    let init_stream: ThreadStreamItem = conn_contract::from_json(stream).expect("snapshot");
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.threads = Threads {
+                db: Some(db.clone()),
+                ..Threads::default()
+            };
+            app.server_url = Some(ENV.to_owned());
+            app.shell = conn_state::ShellState::default();
+            app.start_engine(ENV, connection, cx);
+            app.apply_thread_item(Some(ENV), THREAD, None, init_stream);
+            app.set_shell(crate::ui_tests::kitchen_sink_shell(), cx);
+            app.select_thread(THREAD, cx);
+        });
+    });
+    cx.condition(&app, |app, _| {
+        app.selected_timeline()
+            .is_some_and(|t| !t.entries.is_empty())
+    })
+    .await;
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .expect("initial render");
+    cx.run_until_parked();
+
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    let mut saw_newer = false;
+    let mut prev_min_ord = usize::MAX;
+    let mut reached_top = false;
+
+    for step in 0..80 {
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "chat-timeline-scroll",
+                ScrollDelta::Pixels(point(px(0.0), px(120.0))),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("scroll up");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render after async");
+        cx.run_until_parked();
+
+        let (has_more, has_newer, min_ord, pos) = cx.read(|cx| {
+            let a = app.read(cx);
+            let t = a.selected_timeline().expect("timeline");
+            let first_ord = t
+                .entries
+                .first()
+                .and_then(|e| e.id().strip_prefix("item-"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(usize::MAX);
+            (
+                t.has_more_history,
+                t.has_newer_history,
+                first_ord,
+                chat.read(cx).reading_position(),
+            )
+        });
+        assert!(
+            pos.is_some(),
+            "step {step}: must remain unpinned while scrolling upward"
+        );
+        // Once scrolling upward evicts a tail page (`has_newer`), continuing to scroll upward
+        // must never ping-pong back to `Newer` (which would raise `min_ord` again!).
+        if saw_newer {
+            assert!(
+                min_ord <= prev_min_ord,
+                "step {step}: upward scroll must never ping-pong newer pages (min_ord jumped {prev_min_ord} -> {min_ord})"
+            );
+        }
+        saw_newer |= has_newer;
+        prev_min_ord = prev_min_ord.min(min_ord);
+        if !has_more {
+            reached_top = true;
+            break;
+        }
+    }
+    assert!(
+        reached_top,
+        "continuous upward scrolling must smoothly paginate all the way to the beginning (item-0)"
+    );
+}
