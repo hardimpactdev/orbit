@@ -79,6 +79,31 @@ pub const HUB_CREDENTIAL_ENDPOINTS: &[HubCredentialEndpoint] = &[
         path: &["github", "app", "webhook"],
     },
     HubCredentialEndpoint {
+        operation: "github-app-oauth-set",
+        method: "PUT",
+        path: &["github", "app", "oauth"],
+    },
+    HubCredentialEndpoint {
+        operation: "github-oauth-start",
+        method: "POST",
+        path: &["github", "oauth", "start"],
+    },
+    HubCredentialEndpoint {
+        operation: "github-oauth-callback",
+        method: "GET",
+        path: &["github", "oauth", "callback"],
+    },
+    HubCredentialEndpoint {
+        operation: "github-oauth-disconnect",
+        method: "DELETE",
+        path: &["github", "oauth"],
+    },
+    HubCredentialEndpoint {
+        operation: "github-personal-auth-set",
+        method: "PUT",
+        path: &["github", "personal-auth"],
+    },
+    HubCredentialEndpoint {
         operation: "node-credentials",
         method: "POST",
         path: &["nodes", ANY, "credentials"],

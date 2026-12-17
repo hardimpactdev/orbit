@@ -2,6 +2,7 @@ pub use orbit_gateway_core::api::*;
 pub mod ci_inventory;
 pub mod ci_runner_lease;
 pub mod github;
+pub mod github_oauth;
 pub mod github_token;
 pub mod projects;
 pub mod pull_requests;

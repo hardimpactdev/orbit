@@ -18,6 +18,7 @@ pub mod repository;
 pub mod runners;
 pub mod scaleset;
 pub mod task_pr;
+pub mod user_auth;
 pub mod webhooks;
 
 pub mod token;
@@ -304,6 +305,8 @@ pub struct Registered {
     pub identity: Identity,
     pub private_key: String,
     pub webhook_secret: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
     pub events: Option<Vec<String>>,
 }
 
@@ -344,10 +347,20 @@ pub async fn convert_manifest(api: &str, code: &str) -> Result<Registered> {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let client_id = data["client_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let client_secret = data["client_secret"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Ok(Registered {
         identity,
         private_key: pem.to_owned(),
         webhook_secret,
+        client_id,
+        client_secret,
         events: app_events(&data)?,
     })
 }

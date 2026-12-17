@@ -81,8 +81,7 @@ fn sample_pr(
         updated_at: updated_at.to_owned(),
         merged_at: (pr_state == PullRequestState::Merged)
             .then(|| "2026-12-17T11:00:00Z".to_owned()),
-        closed_at: (pr_state != PullRequestState::Open)
-            .then(|| "2026-12-17T11:00:00Z".to_owned()),
+        closed_at: (pr_state != PullRequestState::Open).then(|| "2026-12-17T11:00:00Z".to_owned()),
         synced_at: Utc::now(),
     }
 }
@@ -135,7 +134,10 @@ async fn list_filters_paginates_and_deduplicates_unchanged_upserts(app: Applicat
         SHA_A,
     );
 
-    assert!(store::upsert_pr(&pr1).await.unwrap(), "first insert changes");
+    assert!(
+        store::upsert_pr(&pr1).await.unwrap(),
+        "first insert changes"
+    );
     assert!(
         !store::upsert_pr(&pr1).await.unwrap(),
         "identical re-upsert must not report a change"
@@ -144,7 +146,13 @@ async fn list_filters_paginates_and_deduplicates_unchanged_upserts(app: Applicat
     assert!(store::upsert_pr(&pr3).await.unwrap());
 
     // Page 1 of open PRs with limit=1
-    let (status, body) = call(&s, Method::GET, "/api/v1/pull-requests?state=open&limit=1", None).await;
+    let (status, body) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests?state=open&limit=1",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let entries = body["data"]["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
@@ -358,5 +366,169 @@ async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: A
     // Observer drains cleanly
     let observer = app.resolve::<PrObserver>().await;
     let read_cache = app.resolve::<ReadCache>().await;
-    let _ = observer.drain_once(s.github_api.as_ref(), &read_cache).await;
+    let _ = observer
+        .drain_once(s.github_api.as_ref(), &read_cache)
+        .await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application) {
+    use crate::db::github_auth;
+    use crate::github::pull_requests::writes;
+    use crate::github::user_auth::{hash_state, pkce_s256_challenge, verify_user_token};
+
+    let s = state(&app).await;
+    let project = seed_project("orbit", "OR", "hardimpactdev/orbit").await;
+    let now = Utc::now();
+
+    // 1. PKCE S256 & single-use state hash
+    let challenge = pkce_s256_challenge("test-verifier-12345");
+    assert!(!challenge.is_empty());
+    let state_hash = hash_state("random-state-token");
+    github_auth::insert_oauth_state(
+        &state_hash,
+        7,
+        "mac",
+        "test-verifier-12345",
+        now + TimeDelta::minutes(10),
+        now,
+    )
+    .await
+    .expect("insert oauth state");
+    let first = github_auth::take_oauth_state(&state_hash, now)
+        .await
+        .expect("take state")
+        .expect("present once");
+    assert_eq!(first.profile_id, 7);
+    assert_eq!(first.caller_node, "mac");
+    assert_eq!(first.pkce_verifier.as_str(), "test-verifier-12345");
+    assert!(
+        github_auth::take_oauth_state(&state_hash, now)
+            .await
+            .expect("second take")
+            .is_none(),
+        "OAuth state must be strictly single-use"
+    );
+
+    // 2. App OAuth config, user token revocation, and per-project pr_actor
+    github_auth::set_app_oauth("Iv1.testclient", "secret-value-12345", now)
+        .await
+        .expect("set app oauth");
+    let cfg = github_auth::get_app_oauth()
+        .await
+        .expect("get app oauth")
+        .expect("configured");
+    assert_eq!(cfg.client_id, "Iv1.testclient");
+    assert_eq!(cfg.client_secret.as_str(), "secret-value-12345");
+
+    github_auth::upsert_user_token(&github_auth::NewUserToken {
+        profile_id: 7,
+        github_login: "nckrtl",
+        github_user_id: 4242,
+        avatar_url: Some("https://avatars.githubusercontent.com/u/4242".into()),
+        access_token: "ghu_live_token_1",
+        access_token_expires_at: Some(now + TimeDelta::hours(8)),
+        refresh_token: Some("ghr_refresh_1"),
+        refresh_token_expires_at: Some(now + TimeDelta::days(180)),
+        expected_generation: None,
+        now,
+    })
+    .await
+    .expect("upsert user token");
+    assert_eq!(
+        github_auth::delete_user_token_by_github_user_id(4242)
+            .await
+            .expect("revoke by github_user_id"),
+        1
+    );
+    assert!(github_auth::get_user_token(7).await.unwrap().is_none());
+
+    // 3. Per-project pr_actor toggle
+    assert_eq!(
+        projects::project_pr_actor(project.id).await.unwrap(),
+        "github_app"
+    );
+    projects::set_project_pr_actor(project.id, "personal", now)
+        .await
+        .expect("set pr_actor");
+    assert_eq!(
+        projects::project_pr_actor(project.id).await.unwrap(),
+        "personal"
+    );
+
+    // 4. Mock GitHub write verification: expected_head conflict + cross-PR thread IDOR guard + comment
+    let _http = client::fake()
+        .with(
+            "api.github.com/user",
+            json!({ "login": "nckrtl", "id": 4242, "avatar_url": "https://avatars.githubusercontent.com/u/4242" }),
+        )
+        .with(
+            "api.github.com/repos/hardimpactdev/orbit/issues/383/comments",
+            FakeResponse::default()
+                .status(201)
+                .json(json!({ "id": 99, "body": "LGTM" })),
+        )
+        .with("api.github.com/graphql", |req: &Request| {
+            let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
+            let q = body["query"].as_str().unwrap_or("");
+            if q.contains("OrbitPrId") {
+                return FakeResponse::default().json(json!({
+                    "data": { "repository": { "pullRequest": { "id": "PR_383", "headRefOid": SHA_A, "headRefName": "feat/x" } } }
+                }));
+            }
+            if q.contains("OrbitVerifyThread") {
+                // Return a thread belonging to a DIFFERENT PR (#999) to prove ownership guard rejects it!
+                return FakeResponse::default().json(json!({
+                    "data": { "node": { "pullRequest": { "number": 999, "repository": { "nameWithOwner": "hardimpactdev/orbit" } } } }
+                }));
+            }
+            FakeResponse::default().status(404)
+        })
+        .prevent_stray_requests();
+
+    let ident = verify_user_token(s.github_api.as_ref(), "ghp_valid_personal_token")
+        .await
+        .expect("verify user");
+    assert_eq!(ident.login, "nckrtl");
+
+    let repo = crate::github::Repository::parse("hardimpactdev/orbit").unwrap();
+    let comment_res = writes::add_pr_comment(
+        s.github_api.as_ref(),
+        "ghp_valid_personal_token",
+        &repo,
+        383,
+        "LGTM",
+    )
+    .await
+    .expect("comment posted");
+    assert_eq!(comment_res["id"], 99);
+
+    let conflict = writes::run_pr_action(
+        s.github_api.as_ref(),
+        "ghp_valid_personal_token",
+        &repo,
+        383,
+        "merge",
+        Some("squash"),
+        Some(SHA_B),
+    )
+    .await;
+    assert!(
+        matches!(conflict, Err(writes::PrWriteError::Conflict(_))),
+        "stale expected_head must return Conflict: {conflict:?}"
+    );
+
+    let cross_pr = writes::resolve_review_thread(
+        s.github_api.as_ref(),
+        "ghp_valid_personal_token",
+        &repo,
+        383,
+        "PRRT_wrong_pr",
+        true,
+    )
+    .await;
+    assert!(
+        matches!(cross_pr, Err(writes::PrWriteError::Forbidden(_))),
+        "cross-PR review thread must return Forbidden: {cross_pr:?}"
+    );
 }
