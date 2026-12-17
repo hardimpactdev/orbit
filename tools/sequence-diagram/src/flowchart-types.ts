@@ -109,6 +109,7 @@ export interface FlowchartRenderOptions {
   outcomeLabelStyle?: OutcomeLabelStyle | undefined;
   maxBytes?: number | undefined;
   maxLines?: number | undefined;
+  maxLineLength?: number | undefined;
   maxNodes?: number | undefined;
   maxEdges?: number | undefined;
   maxSubgraphs?: number | undefined;
@@ -122,6 +123,7 @@ export interface FlowchartRenderOptions {
 export interface FlowchartLimits {
   maxBytes: number;
   maxLines: number;
+  maxLineLength: number;
   maxNodes: number;
   maxEdges: number;
   maxSubgraphs: number;

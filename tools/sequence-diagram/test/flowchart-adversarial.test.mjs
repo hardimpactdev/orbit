@@ -216,14 +216,107 @@ export function buildAdversarialCases(L = DEFAULT_FLOWCHART_LIMITS) {
     { name: 'size edge dots', src: padToBytes('flowchart TD\nA-', '.', '-B', B) },
     { name: 'size edge pipe unclosed', src: padToBytes('flowchart TD\nA-->|', 'a', '\n', B), allowSyntaxError: true },
     { name: 'size semicolons', src: padToBytes('flowchart TD\n', 'A;', '', B) },
+    // Size over maxBytes
     { name: 'size over maxBytes', src: 'flowchart TD\nA\n%%' + 'x'.repeat(B) },
+
+    // Review round 3: reviewer's backtracking inputs (default limits and raised maxLineLength)
+    ...[undefined, { maxLineLength: B }].flatMap((opts) => {
+      const tag = opts ? ' (128K line)' : '';
+      return [
+        { name: `r3 linkStyle CR${tag}`, src: padToBytes('flowchart TD\nA-->B\nlinkStyle 1 ,', '1 ,', '1 x\ry\n', B), opts, allowSyntaxError: true },
+        { name: `r3 style CR${tag}`, src: padToBytes('flowchart TD\nA-->B\nstyle a ,', 'a ,', 'a x\ry\n', B), opts, allowSyntaxError: true },
+        { name: `r3 classDef u2028${tag}`, src: padToBytes('flowchart TD\nA-->B\nclassDef a ,', 'a ,', 'a x\u2028y\n', B), opts, allowSyntaxError: true },
+        { name: `r3 classDef CR${tag}`, src: padToBytes('flowchart TD\nA-->B\nclassDef a ,', 'a ,', 'a x\ry\n', B), opts, allowSyntaxError: true },
+        { name: `r3 class CR${tag}`, src: padToBytes('flowchart TD\nA-->B\nclass a ,', 'a ,', 'a x\ry\n', B), opts, allowSyntaxError: true },
+        { name: `r3 linkStyle u2028${tag}`, src: padToBytes('flowchart TD\nA-->B\nlinkStyle 1 ,', '1 ,', '1 x\u2028y\n', B), opts, allowSyntaxError: true },
+        { name: `r3 linkStyle bad tail${tag}`, src: padToBytes('flowchart TD\nA-->B\nlinkStyle 1 ,', '1 ,', '1 !', B), opts, allowSyntaxError: true },
+        { name: `r3 linkStyle no tail${tag}`, src: padToBytes('flowchart TD\nA-->B\nlinkStyle 1 ,', '1 ,', '1', B), opts, allowSyntaxError: true },
+        { name: `r3 style trailing comma${tag}`, src: padToBytes('flowchart TD\nA-->B\nstyle a ,', 'a ,', 'a , x', B), opts, allowSyntaxError: true },
+        { name: `r3 classDef no props${tag}`, src: padToBytes('flowchart TD\nA-->B\nclassDef a ,', 'a ,', 'a', B), opts, allowSyntaxError: true },
+        { name: `r3 class bad tail${tag}`, src: padToBytes('flowchart TD\nA-->B\nclass a ,', 'a ,', 'a !bad', B), opts, allowSyntaxError: true },
+        { name: `r3 init quoted repeated${tag}`, src: padToBytes('flowchart TD\nA["', '%%{init:', '"]\n', B), opts, allowSyntaxError: true },
+        { name: `r3 init one close then repeated${tag}`, src: padToBytes('%%{init:{}}%%\nflowchart TD\nA["', '%%{init:', '"]\n', B), opts, allowSyntaxError: true },
+      ];
+    }),
   ];
+
+  // Malformed variants at the size limit for every statement kind the parser accepts
+  const stmtSpecs = [
+    ['frontmatter', '---\n', 'k : v , ', '\n---\nflowchart TD\nA'],
+    ['init', '%%{init: {', 'a : 1 , ', '}%%\nflowchart TD\nA'],
+    ['comment', 'flowchart TD\nA\n%% ', 'x , ', ''],
+    ['header', 'flowchart TD ', 'x , ', '\nA'],
+    ['graph', 'graph LR ', 'x , ', '\nA'],
+    ['accTitle', 'flowchart TD\naccTitle : ', 'x , ', '\nA'],
+    ['accDescr', 'flowchart TD\naccDescr : ', 'x , ', '\nA'],
+    ['accDescrBlock', 'flowchart TD\naccDescr { ', 'x , ', '\nA'],
+    ['subgraph', 'flowchart TD\nsubgraph sg [', 'x , ', '\nA\nend'],
+    ['end', 'flowchart TD\nsubgraph sg\nA\nend ', 'x , ', ''],
+    ['direction', 'flowchart TD\ndirection LR ', 'x , ', '\nA'],
+    ['classDef', 'flowchart TD\nA\nclassDef ', 'a , ', 'a x'],
+    ['class', 'flowchart TD\nA\nclass ', 'a , ', 'a c'],
+    ['style', 'flowchart TD\nA\nstyle ', 'a , ', 'a x'],
+    ['linkStyle', 'flowchart TD\nA-->B\nlinkStyle ', '1 , ', '1 x'],
+    ['click', 'flowchart TD\nA\nclick A ', '"x" , ', ''],
+    ['href', 'flowchart TD\nA\nhref ', '"x" , ', ''],
+    ['node', 'flowchart TD\nA[', 'x , ', ''],
+    ['nodeMeta', 'flowchart TD\nA@{ ', 'k : "v" , ', ''],
+    ['nodeClass', 'flowchart TD\nA', ':::c', ':::!'],
+    ['edgePipe', 'flowchart TD\nA-->|', 'x , ', ''],
+    ['edgeSolid', 'flowchart TD\nA -- ', 'x - ', ' B'],
+    ['edgeThick', 'flowchart TD\nA == ', 'x = ', ' B'],
+    ['edgeDot', 'flowchart TD\nA -. ', 'x . ', ' B'],
+    ['fanout', 'flowchart TD\n', 'A & ', 'A &'],
+  ];
+  const badTails = [
+    ['cr', 'x\ry'],
+    ['u2028', 'x\u2028y'],
+    ['u2029', 'x\u2029y'],
+    ['nul', 'x\0y'],
+    ['unclosed', ''],
+  ];
+  for (const [kind, head, unit, tail] of stmtSpecs) {
+    for (const [tname, extra] of badTails) {
+      cases.push({
+        name: `r3 stmt ${kind} ${tname}`,
+        src: padToBytes(head, unit, extra + tail, B),
+        allowSyntaxError: true,
+      });
+    }
+    cases.push({
+      name: `r3 stmt ${kind} 128K line`,
+      src: padToBytes(head, unit, 'x\0y' + tail, B),
+      opts: { maxLineLength: B },
+      allowSyntaxError: true,
+    });
+  }
+
+  // Joined logical lines exceeding maxLineLength via short physical lines
+  cases.push(
+    { name: 'r3 joined accDescr over line limit', src: 'flowchart TD\naccDescr {\n' + lines(200, () => 'a'.repeat(100)) + '\n}\nA' },
+    { name: 'r3 joined markdown over line limit', src: 'flowchart TD\nA["`\n' + lines(200, () => 'a'.repeat(100)) + '\n`"]' },
+    { name: 'r3 joined meta over line limit', src: 'flowchart TD\nA@{\n' + lines(200, (i) => `k${i}: "${'a'.repeat(80)}",`) + '\n}' },
+    { name: 'r3 joined init over line limit', src: '%%{init: {\n' + lines(200, (i) => `"k${i}": "${'a'.repeat(80)}",`) + '\n}}%%\nflowchart TD\nA' },
+    { name: 'r3 many lone CRs over maxLines', src: 'flowchart TD\nA' + '\r'.repeat(L.maxLines + 5) },
+    { name: 'r3 many u2028 over maxLines', src: 'flowchart TD\nA' + '\u2028'.repeat(L.maxLines + 5) },
+  );
+
+  // Very long runs of every grammar punctuation character
+  for (const ch of ['-', '=', '.', '~', '[', ']', '(', ')', '{', '}', '<', '>', '/', '\\', '|', '"', "'", '`', '@', ':', ';', ',', '&', '%', '#', '*', '_']) {
+    cases.push({
+      name: `r3 punct run ${ch.codePointAt(0)}`,
+      src: padToBytes('flowchart TD\nA', ch, 'B\0\r\u2028', B),
+      allowSyntaxError: true,
+    });
+  }
+
   return cases;
 }
 
 test('enforces source, label, rank, dummy-node, and layout-work limits with plain errors', () => {
   const L = DEFAULT_FLOWCHART_LIMITS;
   assert.equal(L.maxBytes, 128 * 1024);
+  assert.equal(L.maxLineLength, 8192);
   assert.equal(L.maxLabelLength, 2000);
   assert.ok(L.maxRanks > L.maxNodes && L.maxRanks <= 500);
   assert.ok(L.maxDummyNodes >= 6000 && L.maxDummyNodes <= 20000);
@@ -240,6 +333,43 @@ test('enforces source, label, rank, dummy-node, and layout-work limits with plai
     () => parseFlowchart('flowchart TD\nA\n%%' + 'x'.repeat(L.maxBytes)),
     new RegExp(`${L.maxBytes}-byte limit`)
   );
+
+  // Maximum logical line length (raw, front matter, and joined multi-line constructs)
+  assert.ok(parseFlowchart('flowchart TD\n%%' + 'x'.repeat(38) + '\nA', { maxLineLength: 40 }));
+  assert.throws(
+    () => parseFlowchart('flowchart TD\n%%' + 'x'.repeat(39) + '\nA', { maxLineLength: 40 }),
+    /Line 2: Flowchart line exceeds the 40-character limit\./
+  );
+  assert.throws(
+    () => renderFlowchartSvg('---\ntitle: "' + 'x'.repeat(40) + '"\n---\nflowchart TD\nA', { maxLineLength: 40 }),
+    /Line 2: Flowchart line exceeds the 40-character limit\./
+  );
+  assert.throws(
+    () => parseFlowchart('flowchart TD\nA["`\n' + 'x'.repeat(25) + '\n' + 'y'.repeat(25) + '\n`"]', { maxLineLength: 40 }),
+    /Line 2: Flowchart line exceeds the 40-character limit\./
+  );
+  assert.throws(
+    () => parseFlowchart('flowchart TD\naccDescr {\n' + 'x'.repeat(25) + '\n' + 'y'.repeat(25) + '\n}\nA', { maxLineLength: 40 }),
+    /Line 2: Flowchart line exceeds the 40-character limit\./
+  );
+
+  // Lone CR, U+2028, and U+2029 are treated uniformly as line breaks
+  for (const sep of ['\r', '\u2028', '\u2029']) {
+    const p = parseFlowchart(`flowchart TD${sep}A-->B${sep}B-->C`);
+    assert.equal(p.nodes.length, 3);
+    assert.equal(p.edges.length, 2);
+    assert.throws(() => parseFlowchart(`flowchart TD${sep}A${sep}B`, { maxLines: 2 }), /2-line limit/);
+    assert.throws(() => parseFlowchart(`flowchart TD${sep}A${sep}end`), /Line 3:/);
+  }
+
+  // Linear list-statement parser semantics (classDef, class, style, linkStyle)
+  assert.ok(parseFlowchart('flowchart TD\nA-->B\nclassDef a , b fill:#f00,stroke:#0f0\nclass A , B a\nstyle A , B fill:#00f\nlinkStyle 0 stroke:#0f0\nlinkStyle default stroke:#00f'));
+  assert.throws(() => parseFlowchart('flowchart TD\nA-->B\nlinkStyle default, 0 stroke:#0f0'), /Invalid linkStyle/);
+  assert.throws(() => parseFlowchart('flowchart TD\nA-->B\nlinkStyle 0 , stroke:#0f0'), /Invalid linkStyle/);
+  assert.throws(() => parseFlowchart('flowchart TD\nA\nclassDef a , fill:#f00'), /Invalid classDef/);
+  assert.throws(() => parseFlowchart('flowchart TD\nA\nclassDef a,'), /Invalid classDef/);
+  assert.throws(() => parseFlowchart('flowchart TD\nA\nclass A , B !bad'), /Invalid class statement/);
+  assert.throws(() => parseFlowchart('flowchart TD\nA\nstyle A , B'), /Invalid style/);
 
   // Label length limit on every label/title/acc field with exact line numbers
   const ok20 = 'a'.repeat(20);

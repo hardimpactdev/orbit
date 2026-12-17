@@ -4,6 +4,7 @@ import type { ClassDefStyle, EdgeHead, EdgeLineStyle, EdgeRoutingStyle, Flowchar
 export const DEFAULT_FLOWCHART_LIMITS: Readonly<FlowchartLimits> = Object.freeze({
   maxBytes: 128 * 1024,
   maxLines: 5000,
+  maxLineLength: 8192,
   maxNodes: 200,
   maxEdges: 500,
   maxSubgraphs: 64,
@@ -17,6 +18,12 @@ export const DEFAULT_FLOWCHART_LIMITS: Readonly<FlowchartLimits> = Object.freeze
 function checkLabelLength(value: string, kind: string, limit: number, lineNo: number): void {
   if (value.length > limit) {
     throw new Error(`Line ${lineNo}: ${kind} exceeds the ${limit}-character limit.`);
+  }
+}
+
+function checkLineLength(value: string, limit: number, lineNo: number): void {
+  if (value.length > limit) {
+    throw new Error(`Line ${lineNo}: Flowchart line exceeds the ${limit}-character limit.`);
   }
 }
 
@@ -797,7 +804,7 @@ interface LogicalLine {
   lineNo: number;
 }
 
-function coalesceLogicalLines(rawLines: string[], startIdx: number): LogicalLine[] {
+function coalesceLogicalLines(rawLines: string[], startIdx: number, maxLineLength: number): LogicalLine[] {
   const result: LogicalLine[] = [];
   let buf = '';
   let bufLineNo = startIdx + 1;
@@ -812,6 +819,7 @@ function coalesceLogicalLines(rawLines: string[], startIdx: number): LogicalLine
 
     if (inAccDescr) {
       buf += '\n' + raw;
+      checkLineLength(buf, maxLineLength, bufLineNo);
       if (raw.includes('}')) {
         inAccDescr = false;
         result.push({ text: buf, lineNo: bufLineNo });
@@ -846,6 +854,7 @@ function coalesceLogicalLines(rawLines: string[], startIdx: number): LogicalLine
     } else {
       buf += ' ' + raw.trim();
     }
+    checkLineLength(buf, maxLineLength, bufLineNo);
 
     // Scan the newly added raw fragment to update open-construct state.
     let inQuotes = false;
@@ -1089,7 +1098,7 @@ function matchInlineTextEdge(rem: string, kind: 'dotted' | 'thick' | 'solid'): I
   let lineEnd = p;
   while (lineEnd < len) {
     const c = rem.charCodeAt(lineEnd);
-    if (c === 10 || c === 13 || (kind !== 'dotted' && (c === 0x2028 || c === 0x2029))) break;
+    if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) break;
     lineEnd++;
   }
   const matchAfterLineEnd = (): InlineEdgeMatch | null => {
@@ -1721,6 +1730,101 @@ class LineScanner {
   }
 }
 
+const CLASS_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+const TARGET_ID_RE = /^[A-Za-z0-9_-]+$/;
+const LINK_INDEX_RE = /^\d+$/;
+
+// Linear-time scanner for `<keyword> <item1, item2, ...> <rest>` statements.
+// Splits on commas once and validates each item without backtracking.
+function parseKeywordListStatement(
+  stmt: string,
+  keyword: string,
+  itemRe: RegExp,
+  allowDefault = false
+): { items: string[]; rest: string } | null {
+  if (!stmt.startsWith(keyword)) return null;
+  let start = keyword.length;
+  if (start >= stmt.length || !isWhitespaceAt(stmt, start)) return null;
+  while (start < stmt.length && isWhitespaceAt(stmt, start)) start++;
+  if (start >= stmt.length) return null;
+
+  const tail = stmt.slice(start);
+  const parts = tail.split(',');
+  const items: string[] = [];
+  let offset = 0;
+
+  for (let idx = 0; idx < parts.length; idx++) {
+    const part = parts[idx]!;
+    let a = 0;
+    while (a < part.length && isWhitespaceAt(part, a)) a++;
+    let b = part.length;
+    while (b > a && isWhitespaceAt(part, b - 1)) b--;
+    if (a === b) return null;
+
+    let ws = a;
+    while (ws < b && !isWhitespaceAt(part, ws)) ws++;
+    const token = part.slice(a, ws);
+
+    if (ws < b) {
+      if (allowDefault && idx === 0 && token === 'default') {
+        items.push(token);
+      } else if (itemRe.test(token)) {
+        items.push(token);
+      } else {
+        return null;
+      }
+      let restStart = ws;
+      while (restStart < part.length && isWhitespaceAt(part, restStart)) restStart++;
+      const rest = tail.slice(offset + restStart).trim();
+      return rest ? { items, rest } : null;
+    }
+
+    if (!itemRe.test(token)) return null;
+    items.push(token);
+    offset += part.length + 1;
+  }
+
+  return null;
+}
+
+// Linear-time extractor for `%%{init: ...}%%` directives on a single logical line.
+// Stops immediately once no closing `}%%` remains so repeated unclosed `%%{init:` stays O(n).
+function extractInitDirectives(line: string): { bodies: string[]; cleaned: string } | null {
+  if (line.indexOf('}%%') === -1) return null;
+  let bodies: string[] | null = null;
+  let cleaned = '';
+  let lastEmit = 0;
+  let search = 0;
+
+  while (search < line.length) {
+    const open = line.indexOf('%%{', search);
+    if (open === -1) break;
+    let p = open + 3;
+    while (p < line.length && isWhitespaceAt(line, p)) p++;
+    if (line.slice(p, p + 4).toLowerCase() !== 'init') {
+      search = p;
+      continue;
+    }
+    p += 4;
+    while (p < line.length && isWhitespaceAt(line, p)) p++;
+    if (line[p] !== ':') {
+      search = p;
+      continue;
+    }
+    const close = line.indexOf('}%%', p + 1);
+    if (close === -1) break;
+    if (!bodies) bodies = [];
+    bodies.push(line.slice(p + 1, close));
+    cleaned += line.slice(lastEmit, open);
+    lastEmit = close + 3;
+    search = lastEmit;
+  }
+
+  if (!bodies) return null;
+  cleaned += line.slice(lastEmit);
+  return { bodies, cleaned: cleaned.trim() };
+}
+
 function parseStyleProps(raw: string): Record<string, string> {
   const props: Record<string, string> = {};
   // Split on unescaped commas (Mermaid allows \, inside stroke-dasharray).
@@ -1744,6 +1848,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
 
   const maxBytes = limits?.maxBytes ?? DEFAULT_FLOWCHART_LIMITS.maxBytes;
   const maxLines = limits?.maxLines ?? DEFAULT_FLOWCHART_LIMITS.maxLines;
+  const maxLineLength = limits?.maxLineLength ?? DEFAULT_FLOWCHART_LIMITS.maxLineLength;
   const maxNodes = limits?.maxNodes ?? DEFAULT_FLOWCHART_LIMITS.maxNodes;
   const maxEdges = limits?.maxEdges ?? DEFAULT_FLOWCHART_LIMITS.maxEdges;
   const maxSubgraphs = limits?.maxSubgraphs ?? DEFAULT_FLOWCHART_LIMITS.maxSubgraphs;
@@ -1754,9 +1859,14 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     throw new Error(`Flowchart source exceeds the ${maxBytes}-byte limit.`);
   }
 
-  const rawLines = src.split(/\r?\n/);
+  // Treat CRLF, LF, lone CR, U+2028, and U+2029 uniformly as line breaks so no
+  // non-LF line terminator survives into logical lines or regex `.` matching.
+  const rawLines = src.split(/\r\n|[\r\n\u2028\u2029]/);
   if (rawLines.length > maxLines) {
     throw new Error(`Flowchart source exceeds the ${maxLines}-line limit.`);
+  }
+  for (let i = 0; i < rawLines.length; i++) {
+    checkLineLength(rawLines[i]!, maxLineLength, i + 1);
   }
 
   const config: FlowchartConfig = {
@@ -1770,7 +1880,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
   let title: string | null = front.title;
   let accTitle: string | null = null;
   let accDescr: string | null = null;
-  const logicalLines = coalesceLogicalLines(rawLines, front.startIdx);
+  const logicalLines = coalesceLogicalLines(rawLines, front.startIdx, maxLineLength);
 
   let keyword: 'flowchart' | 'graph' | null = null;
   let direction: FlowchartDirection = 'TD';
@@ -1881,6 +1991,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
 
   for (const logical of logicalLines) {
     const lineNo = logical.lineNo;
+    checkLineLength(logical.text, maxLineLength, lineNo);
     const rawTrimmed = logical.text.trim();
 
     const accTitleMatch = rawTrimmed.match(/^accTitle\s*:(?!::)([\s\S]*)$/);
@@ -1933,19 +2044,16 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     if (!cleaned) continue;
 
     // Extract any %%{init: ...}%% directives on this line.
-    const initRe = /%%\{\s*init\s*:([\s\S]*?)\}%%/gi;
-    let initMatch: RegExpExecArray | null;
-    let hadInit = false;
-    while ((initMatch = initRe.exec(cleaned)) !== null) {
-      hadInit = true;
-      const initTitle = parseInitDirective(initMatch[1]!.trim(), lineNo, config);
-      if (initTitle) {
-        checkLabelLength(initTitle, 'Chart title', maxLabelLength, lineNo);
-        if (!title) title = initTitle;
+    const extractedInit = extractInitDirectives(cleaned);
+    if (extractedInit) {
+      for (const body of extractedInit.bodies) {
+        const initTitle = parseInitDirective(body.trim(), lineNo, config);
+        if (initTitle) {
+          checkLabelLength(initTitle, 'Chart title', maxLabelLength, lineNo);
+          if (!title) title = initTitle;
+        }
       }
-    }
-    if (hadInit) {
-      cleaned = cleaned.replace(initRe, '').trim();
+      cleaned = extractedInit.cleaned;
       if (!cleaned) continue;
     }
 
@@ -1960,7 +2068,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       };
 
       // Header
-      const headerMatch = stmt.match(/^(flowchart|graph)(?:\s+(\S+))?(?:\s+(.+))?$/);
+      const headerMatch = stmt.match(/^(flowchart|graph)(?:\s+(\S+))?(?:\s+([\s\S]+))?$/);
       if (headerMatch) {
         if (keyword !== null) {
           fail(`Duplicate "${headerMatch[1]}" header.`);
@@ -2075,7 +2183,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       }
 
       // `direction <DIR>`
-      const dirMatch = stmt.match(/^direction\s+(\S+)(?:\s+(.+))?$/);
+      const dirMatch = stmt.match(/^direction\s+(\S+)(?:\s+([\s\S]+))?$/);
       if (dirMatch) {
         if (dirMatch[2]) fail(`Unexpected text "${dirMatch[2]}" after direction.`);
         const dirToken = dirMatch[1]!;
@@ -2092,11 +2200,10 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       }
 
       // `classDef <name1,name2> <styles>`
-      const classDefMatch = stmt.match(/^classDef\s+([A-Za-z_][A-Za-z0-9_-]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_-]*)*)\s+(.+)$/);
-      if (classDefMatch) {
-        const names = classDefMatch[1]!.split(',').map((s) => s.trim()).filter(Boolean);
-        const props = parseStyleProps(classDefMatch[2]!);
-        for (const name of names) {
+      const classDefParsed = parseKeywordListStatement(stmt, 'classDef', CLASS_NAME_RE);
+      if (classDefParsed) {
+        const props = parseStyleProps(classDefParsed.rest);
+        for (const name of classDefParsed.items) {
           const tone = resolveClassDefTone(name, props);
           classDefs.set(name, { name, props, tone });
         }
@@ -2107,11 +2214,10 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       }
 
       // `class <id1,id2> <className>` (applies to nodes and named edges)
-      const classMatch = stmt.match(/^class\s+([A-Za-z0-9_-]+(?:\s*,\s*[A-Za-z0-9_-]+)*)\s+([A-Za-z_][A-Za-z0-9_-]*)$/);
-      if (classMatch) {
-        const ids = classMatch[1]!.split(',').map((s) => s.trim()).filter(Boolean);
-        if (!ids.length) fail('Expected at least one id in class statement.');
-        pendingClasses.push({ targetIds: ids, className: classMatch[2]! });
+      const classParsed = parseKeywordListStatement(stmt, 'class', TARGET_ID_RE);
+      if (classParsed && CLASS_NAME_RE.test(classParsed.rest)) {
+        if (!classParsed.items.length) fail('Expected at least one id in class statement.');
+        pendingClasses.push({ targetIds: classParsed.items, className: classParsed.rest });
         continue;
       }
       if (/^class\b/.test(stmt)) {
@@ -2119,7 +2225,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       }
 
       // `style <id> <props>` — accepted and ignored (never paints arbitrary colors)
-      if (/^style\s+[A-Za-z0-9_-]+(?:\s*,\s*[A-Za-z0-9_-]+)*\s+.+$/.test(stmt)) {
+      if (parseKeywordListStatement(stmt, 'style', TARGET_ID_RE)) {
         continue;
       }
       if (/^style\b/.test(stmt)) {
@@ -2127,7 +2233,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       }
 
       // `linkStyle <default|indices> <props>` — accepted and ignored
-      if (/^linkStyle\s+(?:default|\d+(?:\s*,\s*\d+)*)\s+.+$/.test(stmt)) {
+      if (parseKeywordListStatement(stmt, 'linkStyle', LINK_INDEX_RE, true)) {
         continue;
       }
       if (/^linkStyle\b/.test(stmt)) {

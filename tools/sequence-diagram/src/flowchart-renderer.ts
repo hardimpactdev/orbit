@@ -325,6 +325,7 @@ export function renderFlowchartSvg(
   const limits: Partial<FlowchartLimits> = {};
   if (options?.maxBytes !== undefined) limits.maxBytes = options.maxBytes;
   if (options?.maxLines !== undefined) limits.maxLines = options.maxLines;
+  if (options?.maxLineLength !== undefined) limits.maxLineLength = options.maxLineLength;
   if (options?.maxNodes !== undefined) limits.maxNodes = options.maxNodes;
   if (options?.maxEdges !== undefined) limits.maxEdges = options.maxEdges;
   if (options?.maxSubgraphs !== undefined) limits.maxSubgraphs = options.maxSubgraphs;
