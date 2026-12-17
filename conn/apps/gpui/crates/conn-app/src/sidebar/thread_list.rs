@@ -43,7 +43,7 @@ use crate::a11y::ConnA11yExt as _;
 use crate::app::{ConnApp, PressMode};
 use crate::icons;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
-use crate::shell::{CardJoin, MACOS_TRAFFIC_LIGHTS_INSET_PX, WORKSPACE_RAIL_WIDTH_PX, inset_card};
+use crate::shell::{CardJoin, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card};
 use crate::sidebar::drafts::{DraftSidebar, render_draft_block, render_draft_undo_notice};
 use crate::sidebar::hover_card::render_thread_hover_card;
 use crate::sidebar::hover_card_state::RowRectCell;
@@ -95,9 +95,11 @@ const TITLE_LINE_HEIGHT_PX: f32 = 20.0;
 /// `text-xs` (`12px` / `16px`) for search details and the Settled section header.
 const META_FONT_SIZE_PX: f32 = 12.0;
 const META_LINE_HEIGHT_PX: f32 = 16.0;
-/// Left offset inside the sidebar header so the toggle sits at `x = 90px`
+/// Left offset inside the railless sidebar header so the toggle sits at `x = 90px`
 /// (`--desktop-window-controls-inset`) directly right of the traffic lights.
-const SIDEBAR_TOGGLE_LEFT_OFFSET_PX: f32 = MACOS_TRAFFIC_LIGHTS_INSET_PX - WORKSPACE_RAIL_WIDTH_PX;
+const SIDEBAR_TOGGLE_LEFT_OFFSET_PX: f32 = MACOS_TRAFFIC_LIGHTS_INSET_PX;
+/// Right inset for the Settings button inside the expanded sidebar header (`padding-right: 10px`).
+const SIDEBAR_HEADER_RIGHT_INSET_PX: f32 = 10.0;
 
 /// Ties the lifetime of the thread a row is built for to the row, which a closure cannot say.
 fn row_builder<'a, F>(build: F) -> F
@@ -226,18 +228,18 @@ pub(crate) fn render_thread_sidebar(
     let has_query = !search_query.trim().is_empty();
     let search_focused = search_input.focus_handle(cx).is_focused(window);
 
-    // 44px transparent header above the inset thread card.
-    // Places the sidebar toggle directly right of the macOS traffic lights
-    // (`x = 90px` from window left edge, matching `AppSidebarLayout.tsx`).
+    // 44px transparent header above the inset thread card: Hide sidebar aligned left at `x = 90px`
+    // right after traffic-light clearance, Settings aligned right with `10px` right padding.
     let sidebar_header = div()
         .flex()
         .flex_row()
         .items_center()
-        .justify_start()
+        .justify_between()
         .w_full()
         .h(px(geometry.header_height_px))
         .flex_shrink_0()
         .pl(px(SIDEBAR_TOGGLE_LEFT_OFFSET_PX))
+        .pr(px(SIDEBAR_HEADER_RIGHT_INSET_PX))
         .window_control_area(WindowControlArea::Drag)
         .on_mouse_down(MouseButton::Left, |event, window, _| {
             if event.click_count == 2 {
@@ -249,6 +251,7 @@ pub(crate) fn render_thread_sidebar(
         .child(
             div()
                 .id("sidebar-collapse-btn")
+                .test_support()
                 .a11y_button("sidebar.collapse", "Hide sidebar")
                 .aria_keyshortcuts("Meta+B")
                 .flex()
@@ -264,6 +267,27 @@ pub(crate) fn render_thread_sidebar(
                 }))
                 .conn_tooltip("Hide sidebar (⌘B)", tokens)
                 .child(icons::chrome(IconName::PanelLeftClose, muted)),
+        )
+        .child(
+            div()
+                .id("sidebar-settings-btn")
+                .test_support()
+                .a11y_button("sidebar.settings", "Open settings")
+                .aria_keyshortcuts("Meta+,")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(HEADER_ICON_BTN_PX))
+                .rounded(px(ROW_RADIUS_PX))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|app, _event, window, cx| {
+                    app.dismiss_thread_hover(cx);
+                    app.open_settings(window, cx);
+                }))
+                .conn_tooltip("Settings (⌘,)", tokens)
+                .child(icons::chrome(IconName::Settings, muted)),
         );
 
     // Top row, boxed like the browser toolbar: the search is its own rounded field and the

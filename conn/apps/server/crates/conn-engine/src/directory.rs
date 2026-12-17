@@ -12,6 +12,9 @@
 //! ([`verify_folder`]): the folder must still be a directory, readable, and must resolve to
 //! exactly the stored path, so a symlink swapped in its place, or a moved folder, stops the
 //! use. Nothing here creates a file or a directory.
+//!
+//! A launch picks the folder through [`canonical_destination`]: it checks the path the
+//! caller gave and returns the canonical path that the thread then stores.
 
 use std::path::{Component, Path};
 
@@ -21,6 +24,11 @@ use crate::ThreadWorktree;
 
 /// The stored field that binds a thread to its own folder.
 pub const FOLDER_FIELD: &str = "folderPath";
+
+/// The engine's own `thread.create` key for a thread that starts bound to a folder it has
+/// checked (an `existing_folder` launch or a batch child of a bound thread). No contract
+/// type carries it, so a client's typed command cannot set it.
+pub(crate) const LAUNCH_FOLDER: &str = "launchFolder";
 
 /// Where a thread works.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +165,11 @@ pub fn verify_folder(path: &str) -> Result<(), String> {
     if std::fs::read_dir(path).is_err() {
         return gone("is not accessible");
     }
+    // Listing needs read permission, entering needs search permission: a path through the
+    // folder resolves only when a process may enter it, as a provider must.
+    if std::fs::metadata(Path::new(path).join(".")).is_err() {
+        return gone("is not accessible");
+    }
     Ok(())
 }
 
@@ -165,6 +178,98 @@ pub async fn verify_folder_async(path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || verify_folder(&path))
         .await
         .unwrap_or_else(|_| Err("The folder check stopped.".to_owned()))
+}
+
+/// The refusal when a server has not turned on launching a thread in an existing folder.
+pub const FOLDER_LAUNCH_OFF: &str =
+    "Launching a thread in an existing folder is turned off on this server.";
+
+/// A launch refusal for `path`, as the caller gave it. It ends with what Conn does not do.
+fn refuse_destination(path: &str, why: &str) -> String {
+    let shown = if path.is_empty() {
+        "(empty)".to_owned()
+    } else {
+        path.replace('\0', "\\0")
+    };
+    format!("The folder {shown} {why}. Conn creates no folder and starts no thread.")
+}
+
+/// Checks the folder a launch asks for and returns the path to store. The path must be
+/// absolute and name an existing, readable directory. A trailing separator is accepted and
+/// dropped, `..` is resolved, and a symlink resolves to its target directory: the returned
+/// canonical path is what the thread stores. It creates nothing. Blocking: call it off the
+/// runtime thread, or use [`canonical_destination_async`].
+pub fn canonical_destination(path: &str) -> Result<String, String> {
+    use std::io::ErrorKind;
+
+    if path.is_empty() || !Path::new(path).is_absolute() {
+        return Err(refuse_destination(path, "must be an absolute path"));
+    }
+    if path.contains('\0') {
+        return Err(refuse_destination(path, "holds a NUL byte"));
+    }
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(e) => {
+            let why = match e.kind() {
+                ErrorKind::NotFound => "does not exist",
+                ErrorKind::PermissionDenied => "is not accessible",
+                ErrorKind::NotADirectory => "is not a directory",
+                _ => "cannot be resolved",
+            };
+            return Err(refuse_destination(path, why));
+        }
+    };
+    let Some(canonical) = canonical.to_str() else {
+        return Err(refuse_destination(
+            path,
+            "resolves to a path that is not valid UTF-8",
+        ));
+    };
+    match std::fs::metadata(canonical) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(refuse_destination(path, "is not a directory")),
+        Err(_) => return Err(refuse_destination(path, "is not accessible")),
+    }
+    // Listing needs read permission and entering needs search permission; a provider must
+    // do both.
+    if std::fs::read_dir(canonical).is_err()
+        || std::fs::metadata(Path::new(canonical).join(".")).is_err()
+    {
+        return Err(refuse_destination(path, "is not accessible"));
+    }
+    check_form(canonical)
+        .and_then(|()| verify_folder(canonical))
+        .map_err(|_| refuse_destination(path, "does not resolve to a stable folder path"))?;
+    Ok(canonical.to_owned())
+}
+
+/// [`canonical_destination`] on a blocking thread.
+pub async fn canonical_destination_async(path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || canonical_destination(&path))
+        .await
+        .unwrap_or_else(|_| Err("The folder check stopped.".to_owned()))
+}
+
+/// The identity (device, inode) of the directory at `path`, on a blocking thread; `None` when
+/// it cannot be read or the platform has none. A folder renamed away and made again at the same
+/// path gets another identity.
+pub async fn folder_identity_async(path: String) -> Option<(u64, u64)> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).ok().map(|m| (m.dev(), m.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The refusal for a consumer that does not serve bound threads yet (terminals, Files,
@@ -228,5 +333,234 @@ mod tests {
         }
         let both = json!({"worktreePath": "/w", "folderPath": "/a"});
         assert!(resolve(&both, None).is_err());
+    }
+
+    /// A unique temp folder (canonical path), removed when dropped.
+    struct Sandbox(std::path::PathBuf);
+
+    impl Sandbox {
+        fn new(name: &str) -> Self {
+            let raw = std::env::temp_dir()
+                .join(format!("conn-destination-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&raw);
+            std::fs::create_dir_all(&raw).expect("create sandbox");
+            Self(std::fs::canonicalize(&raw).expect("canonical sandbox"))
+        }
+
+        fn path(&self, rest: &str) -> String {
+            format!("{}/{rest}", self.0.display())
+        }
+
+        fn mkdir(&self, rest: &str) -> String {
+            let path = self.path(rest);
+            std::fs::create_dir_all(&path).expect("create dir");
+            path
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const TAIL: &str = "Conn creates no folder and starts no thread.";
+
+    fn assert_refused(result: Result<String, String>, path: &str, why: &str) {
+        let message = result.expect_err("destination must be refused");
+        assert!(message.contains(why), "{message}");
+        assert!(message.contains(path.trim_end_matches('\0')), "{message}");
+        assert!(message.ends_with(TAIL), "{message}");
+    }
+
+    #[test]
+    fn destination_plain_dir_is_returned_canonical() {
+        let sandbox = Sandbox::new("plain");
+        let dir = sandbox.mkdir("a/b");
+        assert_eq!(canonical_destination(&dir), Ok(dir.clone()));
+        assert_eq!(verify_folder(&dir), Ok(()));
+    }
+
+    #[test]
+    fn destination_strips_trailing_separators() {
+        let sandbox = Sandbox::new("trailing");
+        let dir = sandbox.mkdir("a/b");
+        assert_eq!(canonical_destination(&format!("{dir}/")), Ok(dir.clone()));
+        assert_eq!(canonical_destination(&format!("{dir}//")), Ok(dir));
+    }
+
+    #[test]
+    fn destination_dot_dot_resolves_when_target_exists() {
+        let sandbox = Sandbox::new("dotdot");
+        sandbox.mkdir("x");
+        let y = sandbox.mkdir("y");
+        let via = sandbox.path("x/../y");
+        assert_eq!(canonical_destination(&via), Ok(y));
+        let missing = sandbox.path("x/../nope");
+        assert_refused(canonical_destination(&missing), &missing, "does not exist");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_symlink_resolves_to_the_target() {
+        let sandbox = Sandbox::new("symlink");
+        let target = sandbox.mkdir("target");
+        let link = sandbox.path("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert_eq!(canonical_destination(&link), Ok(target.clone()));
+        assert_eq!(canonical_destination(&format!("{link}/")), Ok(target));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_link_cannot_move_a_stored_binding() {
+        let sandbox = Sandbox::new("retarget");
+        let first = sandbox.mkdir("first");
+        let second = sandbox.mkdir("second");
+        let link = sandbox.path("link");
+        std::os::unix::fs::symlink(&first, &link).expect("symlink");
+        let stored = canonical_destination(&link).expect("destination");
+        assert_eq!(stored, first);
+
+        // Pointing the link elsewhere leaves the stored target intact.
+        std::fs::remove_file(&link).expect("remove link");
+        std::os::unix::fs::symlink(&second, &link).expect("retarget");
+        assert_eq!(verify_folder(&stored), Ok(()));
+
+        // A binding stored at a path that a link later replaces is refused.
+        let bound = sandbox.mkdir("bound");
+        let stored = canonical_destination(&bound).expect("destination");
+        std::fs::remove_dir(&bound).expect("remove bound");
+        std::os::unix::fs::symlink(&second, &bound).expect("replace by link");
+        let message = verify_folder(&stored).expect_err("a replaced folder must fail");
+        assert!(
+            message.contains("now resolves to another path"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn destination_refuses_a_regular_file() {
+        let sandbox = Sandbox::new("file");
+        let file = sandbox.path("note.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        assert_refused(canonical_destination(&file), &file, "is not a directory");
+        let slashed = format!("{file}/");
+        assert_refused(
+            canonical_destination(&slashed),
+            &slashed,
+            "is not a directory",
+        );
+    }
+
+    #[test]
+    fn destination_refuses_a_missing_path_and_creates_nothing() {
+        let sandbox = Sandbox::new("missing");
+        let missing = sandbox.path("a/b");
+        assert_refused(canonical_destination(&missing), &missing, "does not exist");
+        assert!(!Path::new(&missing).exists());
+        assert!(!Path::new(&sandbox.path("a")).exists());
+    }
+
+    #[test]
+    fn destination_refuses_relative_empty_and_nul_input() {
+        assert_refused(
+            canonical_destination(""),
+            "(empty)",
+            "must be an absolute path",
+        );
+        for relative in ["relative/dir", ".", "..", "./x", "~"] {
+            assert_refused(
+                canonical_destination(relative),
+                relative,
+                "must be an absolute path",
+            );
+        }
+        let nul = "/tmp/a\0b";
+        let message = canonical_destination(nul).expect_err("NUL must be refused");
+        assert!(message.contains("NUL"), "{message}");
+        assert!(!message.contains('\0'), "{message:?}");
+        assert!(message.ends_with(TAIL), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_refuses_an_unreadable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        /// Restores the mode so the sandbox can be removed, even when an assert fails.
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let sandbox = Sandbox::new("unreadable");
+        let locked = sandbox.mkdir("locked");
+        let _restore = Restore(locked.clone());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        if std::fs::read_dir(&locked).is_ok() {
+            // Running as root: the mode does not stop the listing, so nothing to prove.
+            return;
+        }
+        assert_refused(canonical_destination(&locked), &locked, "is not accessible");
+    }
+
+    /// A folder that can be listed but not entered (mode 0444) is refused at launch and on
+    /// every later use.
+    #[cfg(unix)]
+    #[test]
+    fn destination_refuses_a_dir_that_cannot_be_entered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let sandbox = Sandbox::new("no-search");
+        let shut = sandbox.mkdir("shut");
+        let stored = canonical_destination(&shut).expect("an open folder is accepted");
+        let _restore = Restore(shut.clone());
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o444)).expect("chmod 444");
+        if std::fs::metadata(Path::new(&shut).join(".")).is_ok() {
+            // Running as root: the mode does not stop entering, so nothing to prove.
+            return;
+        }
+        assert!(
+            std::fs::read_dir(&shut).is_ok(),
+            "the folder can still be listed"
+        );
+        assert_refused(canonical_destination(&shut), &shut, "is not accessible");
+        let later = verify_folder(&stored).expect_err("a saved binding stops too");
+        assert!(later.contains("is not accessible"), "{later}");
+    }
+
+    #[tokio::test]
+    async fn the_async_destination_check_matches_the_blocking_one() {
+        let sandbox = Sandbox::new("async");
+        let dir = sandbox.mkdir("a");
+        assert_eq!(
+            canonical_destination_async(format!("{dir}/")).await,
+            Ok(dir)
+        );
+        let missing = sandbox.path("nope");
+        assert_refused(
+            canonical_destination_async(missing.clone()).await,
+            &missing,
+            "does not exist",
+        );
+    }
+
+    #[test]
+    fn the_launch_switch_text_is_exact() {
+        assert_eq!(
+            FOLDER_LAUNCH_OFF,
+            "Launching a thread in an existing folder is turned off on this server."
+        );
     }
 }
