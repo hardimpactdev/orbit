@@ -1,0 +1,702 @@
+/* Faithful GPUI timeline styling & spacing for the `chat-layout-shift` lab fixture.
+   Uses only theme CSS variables (no hardcoded hex literals) so dark-ocean, light, and every
+   built-in theme render cleanly. */
+
+/* Disable native CSS scroll anchoring so `FollowMode::Tail` vs paused top-anchor mirrors GPUI. */
+.timeline:has(.messages-layout-shift) {
+  overflow-anchor: none;
+}
+
+/* Override `.messages`'s legacy spacing: GPUI carries exact `space_between` as `padding-bottom`
+   on each virtual list row (`chat/render.rs:495-522`). */
+.messages.messages-layout-shift {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  margin: 0 auto;
+  width: calc(100% - 96px);
+  max-width: 736px;
+  font-size: 14px;
+  line-height: 22.75px;
+  --ls-divider: var(--shell-divider, color-mix(in oklab, var(--native-sidebar) 89%, var(--ink)));
+  --ls-muted: var(--native-mutedForeground, var(--muted));
+  --ls-icon-muted: var(--muted-icon, color-mix(in srgb, var(--ls-muted) 70%, transparent));
+  --ls-prose: color-mix(in srgb, var(--native-text, var(--ink)) 90%, transparent);
+  --ls-code-bg: var(--native-codeBackground, var(--raised));
+  --ls-code-fg: var(--native-codeForeground, var(--ink));
+  --ls-guide-user: var(--native-accent, var(--status-info));
+  --ls-guide-reply: var(--native-warningForeground, var(--native-text));
+}
+
+.messages.messages-layout-shift > .timeline-end {
+  display: none;
+}
+
+.messages.messages-layout-shift > .ls-vitem,
+.messages.messages-layout-shift > .ls-turn-slot,
+.ls-turn-slot-content > .ls-vitem {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  flex: none;
+}
+
+.ls-vitem-last {
+  padding-bottom: calc(28px + var(--chat-dock-height, 0px));
+}
+
+/* Active-turn response slot (`reserved` / `runway` modes): holds `min-height` above the dock. */
+.messages.messages-layout-shift > .ls-turn-slot {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: var(--chat-dock-height, 0px);
+  min-height: calc(var(--ls-slot-min, 0px) + var(--chat-dock-height, 0px));
+}
+
+.ls-turn-slot-content {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  flex: none;
+}
+
+/* User message row (`chat/user_bubble.rs:323-445`). */
+.ls-user-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  width: 100%;
+}
+
+.ls-bubble {
+  max-width: 80%;
+  padding: 10px 16px 12px;
+  border-radius: 14px;
+  background: var(--native-messageSurface, var(--bubble));
+  color: var(--native-messageForeground, var(--ink));
+  font-size: 14px;
+  line-height: 22.75px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ls-bubble[data-grouped-prev="true"] {
+  border-top-right-radius: 6px;
+}
+
+.ls-bubble[data-grouped-next="true"] {
+  border-bottom-right-radius: 6px;
+}
+
+/* Reserved 26px hover-actions row (`USER_ACTIONS_HEIGHT_PX = 2 + 24`, `chat/cards.rs:950-982`). */
+.ls-user-actions-wrap {
+  width: 100%;
+  max-width: 80%;
+  padding-top: 2px;
+  padding-right: 4px;
+}
+
+.ls-user-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  height: 24px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.ls-user-row:hover .ls-user-actions,
+.ls-user-row:focus-within .ls-user-actions {
+  opacity: 1;
+}
+
+/* Assistant message row (`chat/render.rs:379-455`, `chat/cards.rs:990-1082`). */
+.ls-assistant-row {
+  width: 100%;
+  min-width: 0;
+}
+
+.ls-assistant-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10.4px;
+  width: 100%;
+  min-width: 0;
+  color: var(--ls-prose);
+  font-size: 14px;
+  line-height: 22.75px;
+}
+
+.messages.messages-layout-shift .ls-assistant-body p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ls-assistant-body strong {
+  font-weight: 600;
+  color: var(--native-text, var(--ink));
+}
+
+.ls-inline-code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--ls-code-bg);
+  border: 1px solid color-mix(in srgb, var(--ls-divider) 85%, transparent);
+  color: var(--ls-code-fg);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.85em;
+  line-height: 1.4;
+}
+
+.ls-bubble .ls-inline-code {
+  background: color-mix(in srgb, var(--native-messageForeground, var(--ink)) 10%, transparent);
+  border-color: color-mix(in srgb, var(--native-messageForeground, var(--ink)) 14%, transparent);
+  color: inherit;
+}
+
+.ls-code-block {
+  border-radius: 8px;
+  border: 1px solid var(--ls-divider);
+  background: var(--ls-code-bg);
+  overflow: hidden;
+}
+
+.ls-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 30px;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ls-divider) 70%, transparent);
+  color: var(--ls-muted);
+  font-size: 11px;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
+.ls-code-block pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  color: var(--ls-code-fg);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* Reserved 28px hover-actions row (`ASSISTANT_META_HEIGHT_PX = 4 + 24`). */
+.ls-assistant-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  height: 24px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.ls-assistant-row:hover .ls-assistant-meta:not(.ls-assistant-meta-reserved),
+.ls-assistant-row:focus-within .ls-assistant-meta:not(.ls-assistant-meta-reserved) {
+  opacity: 1;
+}
+
+.ls-assistant-meta-reserved {
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: none;
+}
+
+.ls-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--ls-muted);
+}
+
+.ls-action-btn:hover {
+  background: color-mix(in srgb, var(--native-text, var(--ink)) 6%, transparent);
+  color: var(--native-text, var(--ink));
+}
+
+.ls-action-btn .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.ls-timestamp {
+  padding: 0 4px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--ls-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Working & WorkGroup rows (`chat/work_rows.rs`). No horizontal border on `divider_header`. */
+.ls-working-col,
+.ls-work-group {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.ls-divider-header {
+  width: 100%;
+  min-width: 0;
+}
+
+.ls-working-label {
+  display: flex;
+  align-items: center;
+  padding: 0;
+  font-size: 14px;
+  line-height: 22.75px;
+  color: var(--ls-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Synthetic `timeline-thinking` row when `!has_live_work_group` (`work_rows.rs:764-793`). */
+.ls-working-thinking {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  padding: 10.5px 0 4px;
+  font-size: 14px;
+  line-height: 22.75px;
+  color: var(--ls-muted);
+}
+
+.ls-icon-box {
+  display: inline-flex;
+  align-items: center;
+  width: 16px;
+  height: 24px;
+  flex: none;
+  color: var(--ls-icon-muted);
+}
+
+.ls-icon-box .icon {
+  width: 16px;
+  height: 16px;
+}
+
+/* Live work group (`render_live_work_group`, `work_rows.rs:222-419`). */
+.ls-live-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border-radius: 6px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ls-live-thought {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  font-size: 14px;
+  line-height: 22.75px;
+  color: var(--ls-muted);
+}
+
+.ls-live-thought-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ls-live-tool {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  font-size: 14px;
+  line-height: 22.75px;
+  color: var(--ls-muted);
+}
+
+.ls-live-tool-text {
+  flex: 1;
+  min-width: 0;
+  margin-top: 0.625px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ls-live-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  font-size: 14px;
+  line-height: 22.75px;
+  color: var(--ls-muted);
+}
+
+/* Settled fold toggle (`work_rows.rs:98-135`). */
+.ls-fold-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border-radius: 6px;
+  font-size: 14px;
+  line-height: 22.75px;
+  color: var(--ls-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ls-fold-btn:hover {
+  color: var(--native-text, var(--ink));
+}
+
+.ls-fold-btn .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--ls-muted);
+}
+
+.ls-collapse-live-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ls-muted);
+}
+
+.ls-collapse-live-btn:hover {
+  color: var(--native-text, var(--ink));
+}
+
+.ls-collapse-live-btn .icon {
+  width: 12px;
+  height: 12px;
+}
+
+/* Expanded work log (`work_rows.rs:170-200`). */
+.ls-live-expanded-list {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  padding-top: 4px;
+}
+
+.ls-settled-expanded-list {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  margin-top: 10.5px;
+  border-top: 1px solid color-mix(in srgb, var(--ls-divider) 70%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--ls-divider) 70%, transparent);
+}
+
+.ls-settled-step {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 0;
+}
+
+.ls-settled-step + .ls-settled-step {
+  border-top: 1px solid color-mix(in srgb, var(--ls-divider) 70%, transparent);
+}
+
+.ls-step-wrap {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.ls-step-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  font-size: 14px;
+  line-height: 22.75px;
+  color: var(--ls-muted);
+  text-align: left;
+}
+
+.ls-step-row[data-interactive="true"]:hover {
+  color: var(--native-text, var(--ink));
+}
+
+.ls-step-row[data-interactive="false"] {
+  cursor: default;
+}
+
+.ls-step-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ls-step-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--ls-icon-muted);
+}
+
+.ls-step-caret .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.ls-thinking-detail {
+  margin-left: 26px;
+  padding: 4px 0;
+  font-size: 14px;
+  line-height: 22.75px;
+  color: var(--ls-prose);
+  white-space: pre-wrap;
+}
+
+.ls-tool-detail {
+  margin: 2px 0 6px 26px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--ls-code-bg);
+  border: 1px solid var(--ls-divider);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--ls-muted);
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+/* Shimmer sweep (`chat/spinner.rs:33-44`: 72px highlight band, ~124px/s over 2.2s). */
+.ls-shimmer {
+  display: inline-block;
+  color: transparent;
+  background-color: var(--ls-muted);
+  background-image: linear-gradient(
+    90deg,
+    var(--ls-muted) 0%,
+    var(--native-text, var(--ink)) 50%,
+    var(--ls-muted) 100%
+  );
+  background-size: 72px 100%;
+  background-repeat: no-repeat;
+  background-position: -72px 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: ls-shimmer-sweep 2.2s linear infinite;
+}
+
+@keyframes ls-shimmer-sweep {
+  from {
+    background-position: -72px 0;
+  }
+  to {
+    background-position: calc(100% + 72px) 0;
+  }
+}
+
+@keyframes ls-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes ls-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.ls-working-ghost {
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  animation: ls-fade-out 150ms ease-out forwards;
+  will-change: opacity;
+}
+
+.ls-working-ghost-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10.5px;
+}
+
+.ls-reply-fade-in {
+  animation: ls-fade-in 150ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ls-shimmer {
+    animation: none;
+    background-image: none;
+    color: var(--ls-muted);
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+  }
+  .ls-working-ghost {
+    display: none;
+    animation: none;
+  }
+  .ls-reply-fade-in {
+    animation: none;
+  }
+}
+
+/* Optional non-flowing shift guide overlay portaled into `.chat-thread`. */
+.ls-guides-layer {
+  grid-area: 1 / 1;
+  position: relative;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  --ls-guide-user: var(--native-accent, var(--status-info));
+  --ls-guide-reply: var(--native-warningForeground, var(--native-text));
+  --ls-guide-tail: var(--status-success, var(--native-accent, var(--status-info)));
+}
+
+.ls-guide-tail-clip {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.ls-guide-band {
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+}
+
+.ls-guide-band[data-kind="user"] {
+  background: color-mix(in srgb, var(--ls-guide-user) 10%, transparent);
+}
+
+.ls-guide-band[data-kind="reply"] {
+  background: color-mix(in srgb, var(--ls-guide-reply) 10%, transparent);
+}
+
+.ls-guide-band[data-kind="tail"] {
+  background: color-mix(in srgb, var(--ls-guide-tail) 6%, transparent);
+}
+
+.ls-guide-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.ls-guide-line[data-kind="user"][data-role="before"] {
+  border-top: 1px dashed color-mix(in srgb, var(--ls-guide-user) 70%, transparent);
+}
+
+.ls-guide-line[data-kind="user"][data-role="now"] {
+  border-top: 1px solid color-mix(in srgb, var(--ls-guide-user) 95%, transparent);
+}
+
+.ls-guide-line[data-kind="reply"][data-role="before"] {
+  border-top: 1px dashed color-mix(in srgb, var(--ls-guide-reply) 70%, transparent);
+}
+
+.ls-guide-line[data-kind="reply"][data-role="now"] {
+  border-top: 1px solid color-mix(in srgb, var(--ls-guide-reply) 95%, transparent);
+}
+
+.ls-guide-line[data-kind="tail"] {
+  border-top: 1px dashed color-mix(in srgb, var(--ls-guide-tail) 52%, transparent);
+}
+
+.ls-guide-line[data-kind="tail"][data-role="floor"] {
+  border-top-style: dotted;
+  border-top-color: color-mix(in srgb, var(--ls-guide-tail) 35%, transparent);
+}
+
+.ls-guide-tag {
+  position: absolute;
+  right: 12px;
+  transform: translateY(-100%);
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 10px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  border: 1px solid var(--line);
+}
+
+.ls-guide-line[data-kind="user"] .ls-guide-tag {
+  color: var(--ls-guide-user);
+  border-color: color-mix(in srgb, var(--ls-guide-user) 40%, transparent);
+}
+
+.ls-guide-line[data-kind="reply"] .ls-guide-tag {
+  color: var(--ls-guide-reply);
+  border-color: color-mix(in srgb, var(--ls-guide-reply) 40%, transparent);
+  right: auto;
+  left: 12px;
+}
+
+.ls-guide-line[data-kind="tail"] .ls-guide-tag {
+  left: 50%;
+  right: auto;
+  transform: translate(-50%, -100%);
+  color: color-mix(in oklab, var(--ls-guide-tail) 78%, var(--ink));
+  border-color: color-mix(in srgb, var(--ls-guide-tail) 38%, transparent);
+}
+
+.ls-guide-line[data-flip="below"] .ls-guide-tag {
+  transform: translateY(2px);
+}
+
+.ls-guide-line[data-kind="tail"][data-flip="below"] .ls-guide-tag {
+  transform: translate(-50%, 2px);
+}

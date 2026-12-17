@@ -99,21 +99,25 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", workflow("  a:\n    runs-on: macos-15\n  b:\n    runs-on: [ubuntu-24.04]\n  c:\n    if: github.event_name != 'pull_request'\n    runs-on: [conn-mac-release]\n")), []);
   NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", `on:\n  push:\n    tags: [x]\njobs:\n  a:\n    runs-on: [conn-mac-release]\n`), []);
 
-  // The seven reviewed self-hosted macOS CI routing exceptions are never treated as GitHub-hosted
-  // labels or expressions, and are scoped strictly to their exact (workflow, job, runsOn, trigger) tuples.
+  // The reviewed self-hosted macOS (orbit-nick) and Linux (orbit-linux) CI routing exceptions are
+  // never treated as GitHub-hosted labels or expressions, and are scoped strictly to their exact
+  // (workflow, job, runsOn, trigger) tuples.
   const reviewedList = R.REVIEWED_PR_SELF_HOSTED_RUNS_ON;
-  NodeAssert.equal(reviewedList.length, 7);
+  NodeAssert.equal(reviewedList.length, 14);
   NodeAssert.equal(R.hostedRunsOn("orbit-mini-vm"), false);
   NodeAssert.equal(R.hostedRunsOn("[orbit-mini-vm]"), false);
   NodeAssert.equal(R.hostedRunsOn("orbit-nick"), false);
   NodeAssert.equal(R.hostedRunsOn("[orbit-nick]"), false);
+  NodeAssert.equal(R.hostedRunsOn("orbit-linux"), false);
+  NodeAssert.equal(R.hostedRunsOn("[orbit-linux]"), false);
 
   const callable = (job) => `name: x\non:\n  workflow_call:\n  workflow_dispatch:\njobs:\n${job}`;
   for (const reviewed of reviewedList) {
-    const flagVar = "ORBIT_NICK_CI_ENABLED";
-    const otherFlagVar = "ORBIT_MINI_VM_ENABLED";
-    const runnerLabel = "orbit-nick";
-    const otherRunnerLabel = "orbit-mini-vm";
+    const isLinux = reviewed.runsOn.includes("'orbit-linux'");
+    const flagVar = isLinux ? "ORBIT_LINUX_CI_ENABLED" : "ORBIT_NICK_CI_ENABLED";
+    const otherFlagVar = isLinux ? "ORBIT_NICK_CI_ENABLED" : "ORBIT_MINI_VM_ENABLED";
+    const runnerLabel = isLinux ? "orbit-linux" : "orbit-nick";
+    const otherRunnerLabel = isLinux ? "orbit-nick" : "orbit-mini-vm";
     NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false, reviewed.workflow);
     const makeDoc = (jobName = reviewed.job, expr = reviewed.runsOn) =>
       (reviewed.allowWorkflowCall ? callable : workflow)(`  ${jobName}:\n    runs-on: ${expr}\n`);
@@ -128,6 +132,9 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       "orbit-nick",
       "[orbit-nick]",
       "[self-hosted, orbit-nick]",
+      "orbit-linux",
+      "[orbit-linux]",
+      "[self-hosted, orbit-linux]",
       "${{ vars.ORBIT_MINI_VM_RUNNER }}",
       "${{ inputs.runner }}",
       "${{ needs.plan.outputs.runner }}",
@@ -135,7 +142,7 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, makeDoc(reviewed.job, raw)).length, 1, `${reviewed.workflow} ${raw}`);
     }
     // Refused: exact expression copied to an unapproved job in the same workflow.
-    for (const otherJob of ["rust", "core", "bindings", "checks", "attest-station", "verify-station", "other"]) {
+    for (const otherJob of ["plan", "lint", "verdict", "required", "publish", "checks", "attest-station", "verify-station", "other"]) {
       if (otherJob === reviewed.job) continue;
       NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, makeDoc(otherJob)).length, 1, `${reviewed.workflow} ${otherJob}`);
     }
@@ -193,7 +200,7 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replaceAll("331678173", "5011494"),
       reviewed.runsOn.replaceAll("331678173", "164772419"),
       reviewed.runsOn.replaceAll("orbit-nckrtl[bot]", "dependabot[bot]"),
-      // Merge queue bot push mutants
+      // Merge queue bot push & merge_group mutants
       reviewed.runsOn.replace(
         "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
         "|| ((github.event_name == 'push' || github.event_name == 'merge_group') && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
@@ -201,6 +208,18 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replace(
         "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
         "|| (github.event_name == 'push' && github.actor == 'github-merge-queue[bot]'",
+      ),
+      reviewed.runsOn.replace(
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor_id == '18613261')",
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-'))",
+      ),
+      reviewed.runsOn.replace(
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor_id == '18613261')",
+        "|| (github.event_name == 'merge_group' && github.actor_id == '18613261')",
+      ),
+      reviewed.runsOn.replace(
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor == 'orbit-nckrtl[bot]'",
+        "|| (github.event_name == 'merge_group' && github.actor == 'orbit-nckrtl[bot]'",
       ),
       reviewed.runsOn.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
       reviewed.runsOn.replace("&& github.actor_id == '118344674' ", ""),
@@ -244,13 +263,14 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   }
 });
 
-test("workflows: only the owner can rerun a verified app PR on a self-hosted Mac", () => {
+test("workflows: only the owner can rerun a verified app PR on a self-hosted runner", () => {
   const expressions = new Set();
   for (const reviewed of R.REVIEWED_PR_SELF_HOSTED_RUNS_ON) {
     const { job, runsOn } = reviewed;
-    const trusted = "orbit-nick";
+    const isLinux = runsOn.includes("'orbit-linux'");
+    const trusted = isLinux ? "orbit-linux" : "orbit-nick";
+    const fallback = isLinux ? "ubuntu-24.04" : "xcode-27";
     expressions.add(runsOn);
-    NodeAssert.equal(expressions.size, 1, job);
     // All other checks pass for a verified same-repo app PR. Read its trigger alternatives
     // and runner labels from the reviewed expression, independently of the merge queue.
     const triggers = runsOn.match(/github\.actor_id == '331678173' && \(github\.triggering_actor == '([^']+)' \|\| github\.triggering_actor == '([^']+)'\) && github\.event\.sender\.type/);
@@ -259,12 +279,13 @@ test("workflows: only the owner can rerun a verified app PR on a self-hosted Mac
     for (const [actor, expected] of [
       ["orbit-nckrtl[bot]", trusted],
       ["nckrtl", trusted],
-      ["maintainer", "xcode-27"],
-      ["github-merge-queue[bot]", "xcode-27"],
+      ["maintainer", fallback],
+      ["github-merge-queue[bot]", fallback],
     ]) {
       NodeAssert.equal(triggers.slice(1).includes(actor) ? labels[1] : labels[2], expected, `${job} ${actor}`);
     }
   }
+  NodeAssert.equal(expressions.size, 10);
 });
 
 /** Every workflow file above this folder, by its path from the repository that holds it. */
@@ -295,27 +316,37 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  */
 const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/core-yaml-nightly.yml upgrade",
-  ".github/workflows/ci.yml macos-agent",
   ".github/workflows/ci.yml release-agent-darwin",
-  ".github/workflows/macos-ipc.yml swift",
+  ".github/workflows/ci.yml rust",
+  ".github/workflows/ci.yml rust-clippy",
+  ".github/workflows/ci.yml nats",
+  ".github/workflows/conn-gpui-checks.yml core",
   ".github/workflows/conn-gpui-checks.yml macos",
+  ".github/workflows/conn-ios-checks.yml bindings",
   ".github/workflows/conn-ios-checks.yml apple",
+  ".github/workflows/conn-server-checks.yml check",
+  ".github/workflows/conn-server-ci.yml musl",
+  ".github/workflows/conn-checks.yml api",
+  ".github/workflows/conn-checks.yml contracts",
   ".github/workflows/apple-signing-inputs.yml build-station",
   ".github/workflows/apple-signing-inputs.yml build-commander",
   ".github/workflows/conn-server-release.yml macos",
   ".github/workflows/conn-server-release.yml verify-signed",
 ]);
 
-test("workflows: no self-hosted job outside the reviewed list; attest/draft/intake/publish and Linux stay hosted", () => {
+test("workflows: no self-hosted job outside the reviewed list; attest/draft/intake/publish/release-Linux stay hosted", () => {
   const found = [];
   for (const file of workflowFiles()) {
     const text = NodeFS.readFileSync(file, "utf8");
     const path = rel(file);
     const selfHosted = R.selfHostedJobs(text);
     for (const job of selfHosted) found.push(`${path} ${job}`);
-    if (NodePath.basename(file) === "conn-gpui-checks.yml") NodeAssert.deepEqual(selfHosted, ["macos"], path);
-    if (NodePath.basename(file) === "conn-ios-checks.yml") NodeAssert.deepEqual(selfHosted, ["apple"], path);
-    if (NodePath.basename(file) === "macos-ipc.yml") NodeAssert.deepEqual(selfHosted, ["swift"], path);
+    if (NodePath.basename(file) === "conn-gpui-checks.yml") NodeAssert.deepEqual(selfHosted, ["core", "macos"], path);
+    if (NodePath.basename(file) === "conn-ios-checks.yml") NodeAssert.deepEqual(selfHosted, ["bindings", "apple"], path);
+    if (NodePath.basename(file) === "conn-server-checks.yml") NodeAssert.deepEqual(selfHosted, ["check"], path);
+    if (NodePath.basename(file) === "conn-server-ci.yml") NodeAssert.deepEqual(selfHosted, ["musl"], path);
+    if (NodePath.basename(file) === "conn-checks.yml") NodeAssert.deepEqual(selfHosted, ["api", "contracts"], path);
+    if (NodePath.basename(file) === "macos-ipc.yml") NodeAssert.deepEqual(selfHosted, [], path);
     if (NodePath.basename(file) === "apple-signing-inputs.yml") NodeAssert.deepEqual(selfHosted, ["build-station", "build-commander"], path);
     if (NodePath.basename(file) === "conn-server-release.yml") NodeAssert.deepEqual(selfHosted, ["macos", "verify-signed"], path);
     NodeAssert.ok(!/conn-mac-release/.test(text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), `${path} names the signing Mac's runner`);
@@ -463,24 +494,30 @@ test("station: the shared build reuses the release Linux job's pins and locked s
   NodeAssert.match(NodeFS.readFileSync(NodePath.join(here, "../../rust-toolchain.toml"), "utf8"), /channel = "1\.99\.1"/);
   NodeAssert.equal(envValue(build, "NODE_VERSION"), "26.12.1");
   NodeAssert.equal(envValue(build, "NODE_VERSION"), envValue(release, "NODE_VERSION"));
-  const archive = jobBlocks(build).archive;
+  const buildJobs = jobBlocks(build);
+  const archive = buildJobs.archive;
+  const reproduce = buildJobs.reproduce;
   const linux = jobBlocks(release).linux;
   for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools",
     "/contracts/gateway-operations/", "/contracts/target-notices/", "/conn/apps/server/"]) {
     NodeAssert.ok(archive.includes(line), line);
+    NodeAssert.ok(reproduce.includes(line), line);
     NodeAssert.ok(linux.includes(line), line);
   }
   for (const action of ["actions/checkout@", "dtolnay/rust-toolchain@", "actions/setup-node@"]) {
     const pin = (text) => new RegExp(`uses: (${action.replace(/[/@]/g, "\\$&")}[0-9a-f]{40})`).exec(text)?.[1];
     NodeAssert.equal(pin(archive), pin(linux), action);
+    NodeAssert.equal(pin(reproduce), pin(linux), action);
   }
   NodeAssert.match(archive, /cargo metadata --locked --no-deps/);
-  // Both builds at one absolute target path (OUT_DIR is in the binary), deleted between them.
-  NodeAssert.equal(archive.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 2);
-  NodeAssert.match(archive, /rm -rf "\$RUNNER_TEMP\/target"\n/);
-  NodeAssert.doesNotMatch(archive, /target-[ab]/);
+  NodeAssert.match(reproduce, /cargo metadata --locked --no-deps/);
+  // Both parallel clean VMs build at one absolute target path (OUT_DIR is in the binary), verified empty.
+  NodeAssert.equal(build.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 2);
+  NodeAssert.doesNotMatch(build, /target-[ab]/);
   NodeAssert.doesNotMatch(archive, /--binary/);
+  NodeAssert.doesNotMatch(reproduce, /--binary/);
   NodeAssert.match(archive, /git log -1 --format=%ct HEAD/);
+  NodeAssert.match(reproduce, /git log -1 --format=%ct HEAD/);
   NodeAssert.match(build, /CARGO_INCREMENTAL: 0/);
   NodeAssert.match(archive, /printf '%s {2}%s\\n' "\$digest" "\$archive"/);
   NodeAssert.match(archive, /archive="orbit-station-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);

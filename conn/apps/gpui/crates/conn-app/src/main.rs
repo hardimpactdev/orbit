@@ -40,8 +40,6 @@ mod turning;
 #[cfg(test)]
 mod ui_tests;
 mod vibrancy;
-mod workspace_editor;
-mod workspace_image;
 
 use std::sync::Arc;
 use std::time::Duration;

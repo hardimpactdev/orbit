@@ -207,6 +207,9 @@ fn migrate_clients(
     Ok(removed)
 }
 
+/// Publishes the Git credential helper and the `gh` wrapper, each a root-owned `0755` file put in place by
+/// [`Local::publish_file`] as [`refuse_gh`] does: whatever the seed left at either path (another owner or mode, a link
+/// elsewhere) is never written through, and a link there is refused. Answers the helper's path.
 fn write_helpers(
     client: &Local,
     prefix: &str,
@@ -221,20 +224,15 @@ fn write_helpers(
         &["/usr/local/libexec", "/usr/local/bin"],
     )?;
     let helper_path = format!("/usr/local/libexec/{prefix}-git-credential");
+    let owner = FileOwner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
     for (path, body) in [(&*helper_path, helper()), (GH_WRAPPER, gh_wrapper())] {
         let path = FilePath::new(project, name, path).map_err(incus_error)?;
         client
-            .put_file(
-                path,
-                FileOwner {
-                    uid: 0,
-                    gid: 0,
-                    mode: 0o755,
-                },
-                body.len() as u64,
-                body.as_bytes(),
-                deadline,
-            )
+            .publish_file(path, owner, body.as_bytes(), deadline)
             .map_err(incus_error)?;
     }
     Ok(helper_path)

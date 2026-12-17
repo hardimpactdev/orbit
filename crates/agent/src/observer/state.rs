@@ -2,7 +2,7 @@
 //! plan digests and drift, the installed apt packages, release Tools and agent version, and a
 //! digest of the agent settings.
 //!
-//! The observer reads the node again when an action finished, when dpkg's status or the role
+//! The observer rechecks drift briefly and reads again when an action finished, when dpkg's status or the role
 //! marks changed (checked every heartbeat), and on the last heartbeat before [`STATE_INTERVAL_SECS`]
 //! pass since its last publish. It publishes when the state changed or on that last heartbeat, the
 //! rule of `FactSender` in `apps/agent/src/facts.rs` (hardimpactdev/orbit `main`). So a publish
@@ -118,6 +118,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         role_settings: Some(s.role_settings_digest()),
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         runtimes: Some(s.runtimes().digest()),
+        station: observed_station(s),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
         wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface(), &s.prefix),
@@ -130,6 +131,25 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             }
         },
     }
+}
+
+/// Truthfully reports the active Station identity digest only when `<state>/station.json` holds
+/// a valid identity AND `<runtime_root>/conn-server/current` resolves to that exact commit on disk
+/// with all required Station files present.
+pub(crate) fn observed_station(s: &Settings) -> Option<String> {
+    observed_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref())
+}
+
+fn observed_station_at(
+    runtime_root: &Path,
+    station: Option<&orbit_proto::station::StationIdentity>,
+) -> Option<String> {
+    let identity = station?;
+    if identity.validate().is_err() {
+        return None;
+    }
+    let (active_id, _) = roles::runtime::active_station(runtime_root)?;
+    (active_id == identity.commit).then(|| identity.digest())
 }
 
 fn instance_power(s: &Settings) -> Result<BTreeMap<u64, orbit_proto::PowerState>, String> {
@@ -222,6 +242,7 @@ fn content(state: &NodeState) -> String {
         &state.apt_repositories,
         &state.role_settings,
         &state.runtimes,
+        &state.station,
         &state.firewall,
         &state.wireguard_peer,
         &state.instance_power,
@@ -246,6 +267,12 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
         REBOOT_MARKER.to_owned(),
         s.role_settings_path(),
         s.runtimes_path(),
+        s.station_path(),
+        format!(
+            "{}/{}/current",
+            roles::runtime::root(s),
+            roles::runtime::station::DIR_NAME
+        ),
         "/etc/chrony/chrony.conf".to_owned(),
         "/etc/chrony/conf.d".to_owned(),
         "/etc/chrony/sources.d".to_owned(),
@@ -266,6 +293,54 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
         .collect()
 }
 
+const DRIFT_RECHECK: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
+type DriftSig = Vec<(String, Vec<String>)>;
+
+// The map already orders roles by name. A plan mismatch alone needs a converge.
+fn drift_signature(roles: &BTreeMap<String, RoleState>) -> DriftSig {
+    roles
+        .iter()
+        .filter(|(_, role)| !role.drift.is_empty())
+        .map(|(name, role)| (name.clone(), role.drift.clone()))
+        .collect()
+}
+
+// Local systemd units and containers can start without changing watched ctimes
+// or sending a NATS event. Only recheck drift, remembering exhausted signatures
+// so neither healthy nodes nor persistent failures need extra steady-state reads.
+#[derive(Default)]
+struct DriftBackoff {
+    active: Option<(DriftSig, usize)>,
+}
+
+impl DriftBackoff {
+    fn record(&mut self, sig: DriftSig, now: Instant, reset: bool) -> Option<Instant> {
+        if sig.is_empty() {
+            self.active = None;
+            return None;
+        }
+        let step = match &mut self.active {
+            Some((previous, step)) if !reset && *previous == sig => {
+                *step = (*step + 1).min(DRIFT_RECHECK.len());
+                *step
+            }
+            _ => {
+                self.active = Some((sig, 0));
+                0
+            }
+        };
+        DRIFT_RECHECK.get(step).map(|&delay| now + delay)
+    }
+}
+
 /// Puts the node's state on its key subject `subject` on change and every [`STATE_INTERVAL`]. `changed`
 /// wakes it after an action.
 pub async fn run(
@@ -281,11 +356,23 @@ pub async fn run(
     let mut sender = Sender::default();
     let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     let mut last_stamp = None;
+    let mut drift_backoff = DriftBackoff::default();
+    let mut drift_next: Option<Instant> = None;
     loop {
-        let woken = tokio::select! {
-            _ = tick.tick() => false,
-            () = changed.notified() => true,
+        let (by_action, by_recheck) = tokio::select! {
+            _ = tick.tick() => (false, false),
+            () = changed.notified() => (true, false),
+            () = async {
+                match drift_next {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => (false, true),
         };
+        if by_recheck {
+            drift_next = None;
+        }
+        let woken = by_action || by_recheck;
         let read_at = Instant::now();
         let s = settings.clone();
         let now_stamp = match tokio::task::spawn_blocking(move || stamp(&s)).await {
@@ -303,6 +390,7 @@ pub async fn run(
             Ok(state) => state,
             Err(err) => {
                 tracing::warn!(%err, "read node state");
+                drift_next = None;
                 continue;
             }
         };
@@ -318,6 +406,7 @@ pub async fn run(
             }
         }
         last_stamp = Some(now_stamp);
+        drift_next = drift_backoff.record(drift_signature(&state.roles), Instant::now(), by_action);
         if !sender.due(&state, read_at) {
             continue;
         }
@@ -339,6 +428,52 @@ pub async fn run(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn drift_rechecks_stop_even_across_keepalives() {
+        let mut backoff = DriftBackoff::default();
+        let sig = || vec![("app-dev".into(), vec!["proxy".into()])];
+        let mut now = Instant::now();
+        for ms in [250, 500, 1000, 2000, 4000, 8000] {
+            let next = now + Duration::from_millis(ms);
+            assert_eq!(backoff.record(sig(), now, false), Some(next));
+            now = next;
+        }
+        for n in 0..=2 {
+            assert_eq!(backoff.record(sig(), now + KEEPALIVE * n, false), None);
+        }
+    }
+
+    #[test]
+    fn drift_rechecks_restart_on_changes_actions_and_recurrence() {
+        let mut backoff = DriftBackoff::default();
+        let now = Instant::now();
+        let first = Some(now + Duration::from_millis(250));
+        let sig = |step: &str| vec![("app-dev".into(), vec![step.into()])];
+        assert_eq!(backoff.record(sig("proxy"), now, false), first);
+        assert_eq!(backoff.record(sig("caddy"), now, false), first);
+        assert_eq!(backoff.record(sig("caddy"), now, true), first);
+        assert_eq!(backoff.record(vec![], now, false), None);
+        assert_eq!(backoff.record(sig("caddy"), now, false), first);
+    }
+
+    #[test]
+    fn plan_mismatches_alone_do_not_trigger_drift_rechecks() {
+        let mut roles = BTreeMap::from([(
+            "app-dev".into(),
+            RoleState {
+                planned: "new".into(),
+                applied: Some("old".into()),
+                drift: vec![],
+            },
+        )]);
+        assert!(drift_signature(&roles).is_empty());
+        roles.get_mut("app-dev").unwrap().drift.push("proxy".into());
+        assert_eq!(
+            drift_signature(&roles),
+            vec![("app-dev".into(), vec!["proxy".into()])]
+        );
+    }
 
     fn settings(name: &str) -> Settings {
         let mut s = roles::tests::settings("orbit");
@@ -496,5 +631,62 @@ mod tests {
         );
         assert!(!sender.stale(tick(0) + KEEPALIVE - Duration::from_millis(1)));
         fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    #[test]
+    fn observed_station_reports_digest_only_when_disk_matches_persisted_identity() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("opt/orbit-runtime");
+        let commit = "a".repeat(40);
+        let identity = orbit_proto::station::StationIdentity {
+            commit: commit.clone(),
+            sha256: "b".repeat(64),
+            bytes: 2048,
+        };
+
+        // Nothing installed on disk -> None even if station.json has an identity.
+        assert_eq!(observed_station_at(&root, Some(&identity)), None);
+
+        // Install complete Station tree under `<root>/conn-server/<commit>`.
+        let dir = root.join("conn-server").join(&commit);
+        for (rel, exec) in [
+            ("conn-server", true),
+            ("chrome.json", false),
+            ("sdk-host/index.mjs", false),
+            ("sdk-host/drivers/claude.mjs", false),
+            (
+                "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                false,
+            ),
+        ] {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"ok").unwrap();
+            if exec {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        // Still None until `current` symlink points to `commit`.
+        assert_eq!(observed_station_at(&root, Some(&identity)), None);
+
+        symlink(&commit, root.join("conn-server/current")).unwrap();
+        assert_eq!(
+            observed_station_at(&root, Some(&identity)),
+            Some(identity.digest())
+        );
+
+        // If `station.json` names a different commit than `current`, report None (drift!).
+        let other = orbit_proto::station::StationIdentity {
+            commit: "c".repeat(40),
+            ..identity.clone()
+        };
+        assert_eq!(observed_station_at(&root, Some(&other)), None);
+
+        // If a required file is removed from disk, report None (truthful drift!).
+        fs::remove_file(dir.join("sdk-host/index.mjs")).unwrap();
+        assert_eq!(observed_station_at(&root, Some(&identity)), None);
     }
 }

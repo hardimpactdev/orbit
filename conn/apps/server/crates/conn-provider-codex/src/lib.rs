@@ -39,6 +39,8 @@ pub(crate) fn model_family(slug: &str) -> &str {
 }
 
 #[cfg(test)]
+mod folder_cwd;
+#[cfg(test)]
 mod goal_tests;
 #[cfg(test)]
 mod live_tests;

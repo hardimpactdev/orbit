@@ -985,6 +985,7 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         .unwrap();
     assert_eq!(&made.params["seed_archive"], archive);
     assert_eq!(made.params["seed"], true);
+    assert_eq!(made.params["base_branch"], "main");
     assert_eq!(made.params["mail"], "mailpit");
     // The archive went to the node's in-bucket before the create, and left both buckets once the create succeeded.
     let name = archive["name"].as_str().unwrap();
@@ -1037,6 +1038,8 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         .rfind(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
         .unwrap();
     assert_eq!(made.params["mail"], "project");
+    // A copy's branch that the origin lacks starts at the Project's default branch.
+    assert_eq!(made.params["base_branch"], "main");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -2126,6 +2129,7 @@ fn applied_report(
         role_settings: Some(settings.digest()),
         pki: None,
         runtimes: None,
+        station: None,
         bridge_address: None,
         apt_repositories: Default::default(),
         firewall: None,

@@ -735,27 +735,14 @@ fn scrub(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
     copy::prepare_boot_units(fs, prefix)?;
     fs.remove(&format!("/etc/{prefix}/instance"))?;
     fs.remove(&super::dev_env::path(prefix))?;
+    copy::scrub_home_state(fs)?;
     for path in [
         super::conn::STATE_PARENT,
         super::conn::UNIT_PATH,
         "/home/agent/.t3",
-        "/home/agent/.ssh",
-        "/root/.ssh",
-        "/home/agent/.git-credentials",
-        "/home/agent/.config/gh",
-        "/home/agent/.codex",
-        "/home/agent/.claude",
-        "/home/agent/.claude.json",
         "/home/agent/.config/conn",
         "/home/agent/.local/share/conn",
         "/home/agent/.config/t3",
-        "/root/.config/gh",
-        "/root/.git-credentials",
-        "/home/agent/.netrc",
-        "/root/.netrc",
-        "/home/agent/.bash_history",
-        "/root/.bash_history",
-        "/home/agent/.zsh_history",
         "/var/lib/systemd/credential.secret",
         "/var/log/journal",
         "/etc/credstore",

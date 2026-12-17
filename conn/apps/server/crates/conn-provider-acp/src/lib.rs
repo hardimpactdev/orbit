@@ -38,6 +38,8 @@ mod text_generation;
 mod tools;
 
 #[cfg(test)]
+mod folder_cwd;
+#[cfg(test)]
 mod replay_agent;
 #[cfg(test)]
 mod replay_tests;

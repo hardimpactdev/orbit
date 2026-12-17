@@ -1,0 +1,171 @@
+name: Hosted macOS cache warm-up
+
+# Non-required, read-only background workflow that keeps GitHub Actions caches warm on hosted
+# `xcode-27` for GPUI and iOS builds. Because pushes to `main` run heavy Apple checks on warm
+# self-hosted `orbit-nick` slots, hosted `xcode-27` caches would otherwise stay empty and force
+# every `merge_group` and fork/overflow run to compile completely cold (~23m GPUI, ~14m iOS).
+#
+# Never publishes artifacts, never signs, holds only `contents: read`, and uses the exact same
+# cache keys that `conn-gpui-checks.yml` and `conn-ios-checks.yml` restore.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - conn/Cargo.lock
+      - conn/Cargo.toml
+      - conn/rust-toolchain.toml
+      - conn/crates/**
+      - conn/apps/gpui/Cargo.lock
+      - conn/apps/gpui/Cargo.toml
+      - conn/apps/gpui/rust-toolchain.toml
+      - conn/apps/gpui/crates/**
+      - conn/apps/ios/project.yml
+      - conn/apps/ios/scripts/build-core.sh
+      - contracts/**
+      - .github/workflows/macos-cache-warmup.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-cache-warmup-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  gpui-cache:
+    name: Warm hosted GPUI macOS cache
+    if: github.repository == 'hardimpactdev/orbit'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: macOS 27 with its SDK
+        working-directory: .
+        run: |
+          set -euo pipefail
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::macos-cache-warmup requires macOS 27 with the macOS 27 SDK"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Restore CEF cache
+        id: cef-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/conn-gpui-cef
+          key: conn-gpui-cef-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('conn/apps/gpui/crates/conn-web/src/archive.rs') }}
+
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/apps/gpui/target
+          key: conn-gpui-macos27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/apps/gpui/Cargo.lock') }}
+          restore-keys: conn-gpui-macos27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Provision pinned CEF runtime
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        working-directory: conn/apps/gpui
+        env:
+          CONN_GPUI_CEF_DIR: ${{ runner.temp }}/conn-gpui-cef
+        run: cargo run --locked -p conn-web --example ensure_cef
+
+      - name: Save CEF cache
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/conn-gpui-cef
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
+
+      - name: Warm GPUI clippy and test build artifacts
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        working-directory: conn/apps/gpui
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace --no-run
+
+      - name: Save Cargo cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/apps/gpui/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  ios-cache:
+    name: Warm hosted iOS macOS cache
+    if: github.repository == 'hardimpactdev/orbit'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: macOS 27 with its SDK
+        working-directory: .
+        run: |
+          set -euo pipefail
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::macos-cache-warmup requires macOS 27 with the macOS 27 SDK"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/target
+          key: conn-ios-core-ios27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/Cargo.lock') }}
+          restore-keys: conn-ios-core-ios27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Warm iOS conn-ffi release artifacts
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        working-directory: conn/apps/ios
+        run: scripts/build-core.sh
+
+      - name: Save Cargo cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

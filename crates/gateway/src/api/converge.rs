@@ -307,6 +307,7 @@ mod tests {
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: crate::pki::reported(name).await,
                 runtimes: None,
+                station: None,
                 bridge_address: None,
                 apt_repositories: Default::default(),
                 firewall: Some(orbit_proto::firewall::FirewallState {

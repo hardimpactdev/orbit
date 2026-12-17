@@ -34,8 +34,8 @@ use crate::theme::{MONO_FONT, hsla, hsla_alpha};
 
 /// `max-w-80`.
 const CARD_MAX_WIDTH_PX: f32 = 320.0;
-/// `rounded-lg` (the row card's corner radius).
-const CARD_RADIUS_PX: f32 = 8.0;
+/// Matched to `ThreadDetailsCard` (`14px`, `--radius + 6px`).
+pub(crate) const CARD_RADIUS_PX: f32 = crate::header::details_card::CARD_RADIUS_PX;
 /// `text-ui`.
 const UI_FONT_PX: f32 = 13.0;
 const UI_LINE_PX: f32 = 20.0;
@@ -440,4 +440,16 @@ pub(crate) fn render_thread_hover_card(
             .with_priority(5),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hover_card_radius_matches_thread_details_card() {
+        assert_eq!(
+            super::CARD_RADIUS_PX,
+            crate::header::details_card::CARD_RADIUS_PX
+        );
+        assert_eq!(super::CARD_RADIUS_PX, 14.0);
+    }
 }

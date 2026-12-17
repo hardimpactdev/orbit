@@ -124,6 +124,31 @@ pub(crate) fn project_of(s: &Settings, id: u64) -> Result<String, String> {
     Ok(project(s))
 }
 
+/// Whether a development container in the Incus project `project` may get the shared package cache: only one in the
+/// node's shared Instance project ([`project`]), on a node that is not itself a container. The nested project's default
+/// profile has no cache volume, which lives in the shared project, so a container there never prepares the cache or
+/// gets its environment, whatever path reached it. Decided from the container's own project, as [`project_of`] resolves
+/// it, never from what an order says.
+pub(crate) fn shares_pkg_cache(s: &Settings, project: &str, node_in_container: bool) -> bool {
+    !node_in_container && project == self::project(s)
+}
+
+/// Whether development container work in `project` exports the shared package cache: [`shares_pkg_cache`], and Incus and
+/// the Instance pool can mount it ([`instances::dev_pkg_cache_supported`]). Asks Incus nothing for another project.
+pub(crate) fn dev_pkg_cache(
+    s: &Settings,
+    client: &orbit_incus::Local,
+    project: &str,
+) -> Result<bool, String> {
+    let node_in_container = instances::in_container();
+    Ok(shares_pkg_cache(s, project, node_in_container)
+        && instances::dev_pkg_cache_supported(
+            client,
+            node_in_container,
+            &instances::pool(s, FLAVOR),
+        )?)
+}
+
 /// Every Incus project a development Instance's container may be in on this node.
 pub(crate) fn dev_projects(s: &Settings) -> Vec<String> {
     let mut all = vec![project(s)];
@@ -202,37 +227,67 @@ fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Reconciles existing development Instances after `app-dev` converges its shared runtime: syncs any pending model
-/// forwarding files and triggers a non-disruptive targeted `server.refreshProviders` pass on running Conn Servers that
-/// were not just restarted when either agent CLI links changed or an enabled host-installed provider still reports
-/// `installed != true`. Best-effort per Instance so a single unreachable guest never fails node convergence.
-pub(crate) fn reconcile_conn_after_runtime(ctx: &Context, s: &Settings, runtime_cli_changed: bool) {
+/// Reconciles existing development Instances after `app-dev` converges its shared runtime:
+/// - Stopped containers: syncs pending model forwarding files and migrates legacy
+///   `/opt/conn-server/current/conn-server` `ExecStart` lines to `<runtime_root>/conn-server/current/conn-server`
+///   without starting the container.
+/// - Frozen containers: left untouched.
+/// - Running containers: migrates unit files (non-disruptive `daemon-reload`), syncs model
+///   forwarding files, restarts idle (`active_turns == 0`) Conn Servers running an older binary
+///   while deferring busy or probe-failed instances (fail-closed), and triggers targeted
+///   `server.refreshProviders` when not restarted.
+/// - Runs a best-effort `runtime::prune` pass afterwards if any container restarted or the Station
+///   changed so unreferenced older Station folders are reclaimed promptly.
+pub(crate) fn reconcile_conn_after_runtime(
+    ctx: &Context,
+    s: &Settings,
+    runtime_cli_changed: bool,
+    station_changed: bool,
+) {
     let available = super::roles::runtime::installed_agent_drivers(s);
+    let mut any_station_restarted = false;
     for project in dev_projects(s) {
-        if let Err(error) =
-            reconcile_project_after_runtime(ctx, &project, &available, runtime_cli_changed)
-        {
-            tracing::warn!(%project, %error, "post-runtime Conn provider reconciliation failed");
+        match reconcile_project_after_runtime(ctx, s, &project, &available, runtime_cli_changed) {
+            Ok(restarted) => any_station_restarted |= restarted,
+            Err(error) => {
+                tracing::warn!(%project, %error, "post-runtime Conn reconciliation failed");
+            }
         }
+    }
+    if any_station_restarted || station_changed {
+        super::roles::runtime::prune_after_reconcile(s);
     }
 }
 
 fn reconcile_project_after_runtime(
     ctx: &Context,
+    s: &Settings,
     project: &str,
     available: &[&str],
     runtime_cli_changed: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let names = dev_container_names(project)?;
+    let mut any_station_restarted = false;
     reconcile_dev_containers_with(
         &names,
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |id, name, state| match state {
             "Running" => {
-                let restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
+                let unit_migrated = conn::migrate_stopped_unit(s, project, name)?;
+                let model_restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
+                let station_restarted = conn::reconcile_running_station(
+                    s,
+                    project,
+                    name,
+                    id,
+                    unit_migrated && !model_restarted,
+                )?;
+                any_station_restarted |= station_restarted;
+                let restarted = model_restarted || station_restarted;
                 if !restarted
                     && !available.is_empty()
                     && let Err(error) = conn::refresh_providers_if_needed(
+                        s,
                         project,
                         name,
                         id,
@@ -248,12 +303,16 @@ fn reconcile_project_after_runtime(
                 }
                 Ok(())
             }
-            "Stopped" => rebind::sync_model_env(ctx, project, name).map(|_| ()),
+            "Stopped" => {
+                rebind::sync_model_env(ctx, project, name)?;
+                let _ = conn::migrate_stopped_unit(s, project, name)?;
+                Ok(())
+            }
             _ => Ok(()),
         },
         "Instance Conn reconciliation after runtime failed",
     );
-    Ok(())
+    Ok(any_station_restarted)
 }
 
 /// The node's bare mirror of an Instance's repository: Git fetches there, never in the container.
@@ -806,15 +865,49 @@ fn pin_address(project: &str, name: &str, ip: &str) -> Result<(), String> {
 /// The branch a fresh workspace's `HEAD` names until the checkout; no Instance branch is valid under this name.
 const UNBORN: &str = "orbit/unborn";
 
-/// Brings the branch into the workspace through a bundle from the mirror: fetched into `refs/remotes/origin/<branch>` and
-/// checked out with `orbit-git` as `agent`. The default's workspace starts empty; a copy's holds the seed's checkout and
-/// moves to its own branch, at `fetched`, or at the seed's commit when the origin lacks the branch. Returns the commit.
+/// Where a first checkout's branch starts: the origin's commit of `from`, which is the branch itself or, for a branch the
+/// origin lacks, the create's base branch.
+#[derive(Debug, PartialEq, Eq)]
+struct Start {
+    from: String,
+    commit: String,
+}
+
+/// The first checkout's [`Start`]: `fetched`, the origin's commit of `branch`, or else, when `base` names another branch,
+/// the origin's commit of `base` that `fetch` brings into the mirror. `None` when the origin has neither, such as an empty
+/// repository; only a copy gets this far without the branch, and it starts the branch at its seed's commit.
+fn checkout_start(
+    branch: &str,
+    fetched: Option<String>,
+    base: Option<&str>,
+    fetch: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<Option<Start>, String> {
+    if let Some(commit) = fetched {
+        return Ok(Some(Start {
+            from: branch.to_owned(),
+            commit,
+        }));
+    }
+    let Some(base) = base.filter(|b| *b != branch) else {
+        return Ok(None);
+    };
+    Ok(fetch(base)?.map(|commit| Start {
+        from: base.to_owned(),
+        commit,
+    }))
+}
+
+/// Brings the branch into the workspace through a bundle from the mirror: `start.from` fetched into
+/// `refs/remotes/origin/<from>` and the branch checked out at `start.commit` with `orbit-git` as `agent`. The default's
+/// workspace starts empty; a copy's holds the seed's checkout and moves to its own branch, at the origin's commit of the
+/// branch or, when the origin lacks it, of the base branch; or at the seed's commit when the origin has neither. A local
+/// base branch is left as the seed holds it. Returns the commit.
 fn checkout(
     project: &str,
     name: &str,
     mirror: &str,
     branch: &str,
-    fetched: Option<&str>,
+    start: Option<&Start>,
     fresh: bool,
 ) -> Result<String, String> {
     let system = orbit_git::NodeSystem::new();
@@ -824,48 +917,21 @@ fn checkout(
     if fresh {
         orbit_git::init_worktree(&system, WORKSPACE, UNBORN, &at).map_err(git_error)?;
     }
-    let order = match fetched {
-        Some(commit) => {
-            let refname = format!("refs/heads/{branch}");
-            let remote = format!("refs/remotes/origin/{branch}");
-            let bundle = format!("/tmp/{name}-{}.bundle", std::process::id());
-            let made = orbit_git::bundle_ensure(
-                &system,
-                &orbit_git::BundleInput::new(mirror, &refname, &bundle).map_err(git_error)?,
-            )
-            .map_err(git_error);
-            let pushed = made.and_then(|_| {
-                incus::push_node_file(
-                    project,
-                    name,
-                    &bundle,
-                    "/tmp/workspace.bundle",
-                    (AGENT_UID, AGENT_UID, "0600"),
-                )
-            });
-            let _ = std::fs::remove_file(&bundle);
-            pushed?;
-            let into = orbit_git::fetch(
-                &system,
-                &orbit_git::FetchInput::bundle(
-                    WORKSPACE,
-                    "/tmp/workspace.bundle",
-                    &refname,
-                    &remote,
-                    Some(at.clone()),
-                )
-                .map_err(git_error)?,
-            )
-            .map_err(git_error);
-            incus::remove_file(project, name, "/tmp/workspace.bundle")?;
-            if into?.commit.as_deref() != Some(commit) {
-                return Err(format!("the bundle did not bring {commit}"));
-            }
-            orbit_git::CheckoutInput::on_branch(WORKSPACE, branch, Some(at))
-                .and_then(|input| input.starting_at(&remote))
-                .and_then(|input| input.resetting_to(commit))
-                .map_err(git_error)?
-        }
+    let order = match start {
+        Some(start) => bring_start(
+            &system,
+            mirror,
+            WORKSPACE,
+            Some(at),
+            branch,
+            start,
+            &format!("/tmp/{name}-{}.bundle", std::process::id()),
+            "/tmp/workspace.bundle",
+            |made, into| {
+                incus::push_node_file(project, name, made, into, (AGENT_UID, AGENT_UID, "0600"))
+            },
+            |into| incus::remove_file(project, name, into),
+        )?,
         None => {
             let Some(head) =
                 orbit_git::head_commit(&system, WORKSPACE, Some(&at)).map_err(git_error)?
@@ -884,6 +950,48 @@ fn checkout(
             "the workspace is at {head:?} on {on:?}, not on {branch}"
         )),
     }
+}
+
+/// Bundles `start.from` out of `mirror` into the host file `made`, which `push` copies to `into` where Git in `worktree`
+/// reads it; fetches it into `refs/remotes/origin/<from>` and checks it brought `start.commit`. Both bundle files are
+/// removed on every path. Answers the order that puts `branch` at `start.commit`, made from that ref when missing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The container transport is passed in so the Git path runs the same on the host"
+)]
+fn bring_start(
+    system: &orbit_git::NodeSystem,
+    mirror: &str,
+    worktree: &str,
+    at: Option<orbit_git::At>,
+    branch: &str,
+    start: &Start,
+    made: &str,
+    into: &str,
+    push: impl FnOnce(&str, &str) -> Result<(), String>,
+    remove: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<orbit_git::CheckoutInput, String> {
+    let refname = format!("refs/heads/{}", start.from);
+    let remote = format!("refs/remotes/origin/{}", start.from);
+    let bundled = orbit_git::bundle_ensure(
+        system,
+        &orbit_git::BundleInput::new(mirror, &refname, made).map_err(git_error)?,
+    )
+    .map_err(git_error);
+    let pushed = bundled.and_then(|_| push(made, into));
+    let _ = std::fs::remove_file(made);
+    pushed?;
+    let fetched = orbit_git::FetchInput::bundle(worktree, into, &refname, &remote, at.clone())
+        .map_err(git_error)
+        .and_then(|input| orbit_git::fetch(system, &input).map_err(git_error));
+    remove(into)?;
+    if fetched?.commit.as_deref() != Some(start.commit.as_str()) {
+        return Err(format!("the bundle did not bring {}", start.commit));
+    }
+    orbit_git::CheckoutInput::on_branch(worktree, branch, at)
+        .and_then(|input| input.starting_at(&remote))
+        .and_then(|input| input.resetting_to(&start.commit))
+        .map_err(git_error)
 }
 
 /// Records which Instance the workspace was checked out for and at which commit (Orbit's `workspace-checkout` mark).
@@ -1040,18 +1148,15 @@ pub(crate) fn record_selection(
     .map_err(incus::incus_error)?
         > 0;
     let gateway = bridge_gateway(s)?;
-    let pkg_cache = flavor == Flavor::Development
-        && instances::dev_pkg_cache_supported(
-            &orbit_incus::Local::default(),
-            instances::in_container(),
-            &instances::pool(s, flavor),
-        )?;
+    let pkg_cache =
+        flavor == Flavor::Development && dev_pkg_cache(s, &orbit_incus::Local::default(), project)?;
     let mut systemd = false;
     for (path, content) in instances::node_bound_files(
         s,
         &instances::Runtime::Selected(selection.clone()),
         &super::roles::egress::origin(&gateway),
         pkg_cache,
+        flavor,
     ) {
         if incus::push_file_changed(project, name, &path, 0, 0, "0644", content.as_bytes())? {
             changed = true;
@@ -1333,6 +1438,8 @@ fn teardown(
         application,
         dev_env: None,
         pkg_cache: false,
+        // The container goes next.
+        log: None,
     };
     let mut report = Vec::new();
     for step in &p.teardown_steps {
@@ -1431,6 +1538,258 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn only_the_shared_project_on_a_real_node_shares_the_package_cache() {
+        let s = crate::executor::tests::ctx().roles;
+        assert!(shares_pkg_cache(&s, &project(&s), false));
+        assert!(!shares_pkg_cache(&s, &project(&s), true));
+        for other in [
+            nested_project(&s),
+            instances::project(&s, Flavor::Production),
+        ] {
+            assert!(!shares_pkg_cache(&s, &other, false), "{other}");
+        }
+        // Record selection, rebind and setup steps ask Incus nothing for a nested container: an unreachable Incus
+        // still answers that it gets no cache environment.
+        let dead = tempfile::tempdir().unwrap();
+        let dead = orbit_incus::Local::at(dead.path().join("none.sock").to_str().unwrap());
+        assert_eq!(dev_pkg_cache(&s, &dead, &nested_project(&s)), Ok(false));
+    }
+
+    /// A first checkout's start: the origin's own branch when it has it, else a distinct base branch's fresh head.
+    #[test]
+    fn a_branch_the_origin_lacks_starts_at_the_base_branch() {
+        let c = |n: char| n.to_string().repeat(40);
+        let never = |b: &str| -> Result<Option<String>, String> { panic!("fetched {b}") };
+        // The origin has the branch: it is checked out as before and the base is never fetched.
+        assert_eq!(
+            checkout_start("task-7", Some(c('a')), Some("main"), never).unwrap(),
+            Some(Start {
+                from: "task-7".into(),
+                commit: c('a')
+            })
+        );
+        // A new task instance's branch: the base branch is fetched and the branch starts at its head.
+        let mut asked = Vec::new();
+        let start = checkout_start("task-7", None, Some("main"), |b| {
+            asked.push(b.to_owned());
+            Ok(Some(c('b')))
+        });
+        assert_eq!(
+            start.unwrap(),
+            Some(Start {
+                from: "main".into(),
+                commit: c('b')
+            })
+        );
+        assert_eq!(asked, ["main"]);
+        // No base, the base is the branch itself, or the origin lacks the base too (an empty repository): the seed's commit.
+        assert_eq!(checkout_start("task-7", None, None, never).unwrap(), None);
+        assert_eq!(
+            checkout_start("main", None, Some("main"), never).unwrap(),
+            None
+        );
+        assert_eq!(
+            checkout_start("task-7", None, Some("main"), |_| Ok(None)).unwrap(),
+            None
+        );
+        // A failed base fetch fails the checkout rather than falling back to a stale seed.
+        assert_eq!(
+            checkout_start("task-7", None, Some("main"), |_| Err("offline".into())).unwrap_err(),
+            "offline"
+        );
+    }
+
+    fn git(at: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("/usr/bin/git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .arg("-C")
+            .arg(at)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(at: &Path, file: &str, text: &str) -> String {
+        std::fs::write(at.join(file), text).unwrap();
+        git(at, &["add", file]);
+        git(at, &["commit", "--quiet", "-m", text]);
+        git(at, &["rev-parse", "HEAD"])
+    }
+
+    /// An origin whose `main` moved on after a seed's workspace was cloned at `seed`, and the node's mirror of it.
+    struct Moved {
+        dir: tempfile::TempDir,
+        seed: String,
+        main: String,
+        task: String,
+    }
+
+    impl Moved {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let origin = dir.path().join("origin");
+            std::fs::create_dir(&origin).unwrap();
+            git(&origin, &["init", "--quiet", "-b", "main"]);
+            let seed = commit(&origin, "app.txt", "seed\n");
+            git(dir.path(), &["clone", "--quiet", "origin", "workspace"]);
+            let main = commit(&origin, "app.txt", "fresh\n");
+            git(&origin, &["checkout", "--quiet", "-b", "pushed", &seed]);
+            let task = commit(&origin, "task.txt", "pushed\n");
+            git(&origin, &["checkout", "--quiet", "main"]);
+            git(
+                dir.path(),
+                &["clone", "--quiet", "--mirror", "origin", "mirror.git"],
+            );
+            Self {
+                dir,
+                seed,
+                main,
+                task,
+            }
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.dir.path().join(name).display().to_string()
+        }
+
+        fn workspace(&self) -> PathBuf {
+            self.dir.path().join("workspace")
+        }
+
+        /// Runs [`bring_start`] and its checkout on the host, with a plain copy as the transport; answers the branch and commit.
+        fn check_out(&self, branch: &str, start: &Start) -> Result<(String, String), String> {
+            let system = orbit_git::NodeSystem::new();
+            let into = self.path("workspace.bundle");
+            let order = bring_start(
+                &system,
+                &self.path("mirror.git"),
+                &self.path("workspace"),
+                None,
+                branch,
+                start,
+                &self.path("made.bundle"),
+                &into,
+                |made, into| {
+                    std::fs::copy(made, into)
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                },
+                |into| std::fs::remove_file(into).map_err(|e| e.to_string()),
+            )?;
+            assert!(!Path::new(&self.path("made.bundle")).exists());
+            assert!(!Path::new(&into).exists());
+            let done = orbit_git::checkout(&system, &order).map_err(git_error)?;
+            Ok((done.branch.unwrap(), done.head.unwrap()))
+        }
+
+        fn rev(&self, name: &str) -> String {
+            git(&self.workspace(), &["rev-parse", name])
+        }
+    }
+
+    #[test]
+    fn a_new_branch_starts_at_the_fetched_base_head_not_the_seed() {
+        let o = Moved::new();
+        assert_ne!(o.seed, o.main);
+        let start = Start {
+            from: "main".into(),
+            commit: o.main.clone(),
+        };
+        assert_eq!(
+            o.check_out("task-7", &start).unwrap(),
+            ("task-7".to_owned(), o.main.clone())
+        );
+        assert_eq!(o.rev("refs/remotes/origin/main"), o.main);
+        // The seed's local base branch is left as the seed holds it.
+        assert_eq!(o.rev("refs/heads/main"), o.seed);
+        assert_eq!(
+            std::fs::read_to_string(o.workspace().join("app.txt")).unwrap(),
+            "fresh\n"
+        );
+        // A retry after a partial checkout lands on the same commit.
+        assert_eq!(
+            o.check_out("task-7", &start).unwrap(),
+            ("task-7".to_owned(), o.main.clone())
+        );
+    }
+
+    #[test]
+    fn a_base_branch_as_long_as_a_branch_name_allows_starts_the_new_branch() {
+        // `refs/remotes/origin/<base>` is longer than 255 bytes: only the base's own name is bounded.
+        let one = "b".repeat(241);
+        let two = format!("{}/{}", "a".repeat(120), "c".repeat(120));
+        for base in [one, two] {
+            assert!(valid_branch(&base));
+            let o = Moved::new();
+            git(
+                &o.dir.path().join("mirror.git"),
+                &["update-ref", &format!("refs/heads/{base}"), &o.main],
+            );
+            let start = Start {
+                from: base.clone(),
+                commit: o.main.clone(),
+            };
+            assert_eq!(
+                o.check_out("task-7", &start).unwrap(),
+                ("task-7".to_owned(), o.main.clone())
+            );
+            assert_eq!(o.rev(&format!("refs/remotes/origin/{base}")), o.main);
+        }
+    }
+
+    #[test]
+    fn a_branch_the_origin_has_is_checked_out_at_its_own_head() {
+        let o = Moved::new();
+        let start = Start {
+            from: "pushed".into(),
+            commit: o.task.clone(),
+        };
+        assert_eq!(
+            o.check_out("pushed", &start).unwrap(),
+            ("pushed".to_owned(), o.task.clone())
+        );
+        assert_eq!(o.rev("refs/remotes/origin/pushed"), o.task);
+        // The base branch is neither fetched nor moved.
+        assert_eq!(o.rev("refs/remotes/origin/main"), o.seed);
+        assert_eq!(o.rev("refs/heads/main"), o.seed);
+    }
+
+    #[test]
+    fn the_base_branch_itself_is_checked_out_at_its_fresh_head() {
+        let o = Moved::new();
+        let start = Start {
+            from: "main".into(),
+            commit: o.main.clone(),
+        };
+        assert_eq!(
+            o.check_out("main", &start).unwrap(),
+            ("main".to_owned(), o.main.clone())
+        );
+        assert_eq!(o.rev("refs/remotes/origin/main"), o.main);
+    }
+
+    #[test]
+    fn a_bundle_without_the_expected_commit_is_refused_before_the_checkout() {
+        let o = Moved::new();
+        let start = Start {
+            from: "main".into(),
+            commit: o.seed.clone(),
+        };
+        let err = o.check_out("task-7", &start).unwrap_err();
+        assert_eq!(err, format!("the bundle did not bring {}", o.seed));
+        assert_eq!(git(&o.workspace(), &["branch", "--show-current"]), "main");
+    }
 
     #[test]
     fn destroy_order_accepts_additive_teardown_fields() {
@@ -1602,7 +1961,10 @@ mod tests {
                 "op.0",
                 Box::new(move |p| seen.lock().expect("seen").push((p.phase, p.state))),
             );
-            teardown_step(&step, || Err(phases::StepFailure::Exit(1))).unwrap_err()
+            teardown_step(&step, || {
+                Err(phases::StepFailure::Exit { code: 1, log: None })
+            })
+            .unwrap_err()
         };
         assert_eq!(err.code(), "instance.teardown_step_failed");
         let seen = seen.lock().expect("seen");
@@ -1623,7 +1985,14 @@ mod tests {
             (1, "instance.teardown_step_failed"),
         ] {
             assert_eq!(
-                teardown_error("a", &phases::StepFailure::Exit(status)).code(),
+                teardown_error(
+                    "a",
+                    &phases::StepFailure::Exit {
+                        code: status,
+                        log: None,
+                    },
+                )
+                .code(),
                 code
             );
         }

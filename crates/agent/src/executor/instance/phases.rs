@@ -43,23 +43,30 @@ fn required() -> bool {
 /// A step that exited unsuccessfully or could not return a command status.
 #[derive(Debug)]
 pub enum StepFailure {
-    Exit(i64),
+    /// The step's exit status, and the root-only file in the container that holds its output, if it kept any.
+    Exit {
+        code: i64,
+        log: Option<String>,
+    },
     Execution(String),
 }
 
 impl StepFailure {
-    /// Turns Incus's command status into the outcome of running a step.
-    pub(super) fn check_status(code: i64) -> Result<(), Self> {
+    /// Turns Incus's command status into the outcome of running a step whose output went to `log`.
+    pub(super) fn check_status(code: i64, log: Option<&str>) -> Result<(), Self> {
         if code == 0 {
             Ok(())
         } else {
-            Err(Self::Exit(code))
+            Err(Self::Exit {
+                code,
+                log: log.map(str::to_owned),
+            })
         }
     }
 
     pub(super) fn exit_code(&self) -> Option<i64> {
         match self {
-            Self::Exit(code) => Some(*code),
+            Self::Exit { code, .. } => Some(*code),
             Self::Execution(_) => None,
         }
     }
@@ -68,7 +75,14 @@ impl StepFailure {
 impl fmt::Display for StepFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exit(code) => write!(f, "command exited with status {code}"),
+            Self::Exit { code, log: None } => write!(f, "command exited with status {code}"),
+            Self::Exit {
+                code,
+                log: Some(log),
+            } => write!(
+                f,
+                "command exited with status {code}; its output is in {log} in the container (root only)"
+            ),
             Self::Execution(error) => f.write_str(error),
         }
     }
@@ -994,7 +1008,7 @@ mod tests {
             self.call(&format!("step:{}", step.name))
                 .map_err(|error| StepFailure::Execution(error.to_string()))?;
             self.steps_attached.push(self.attached);
-            StepFailure::check_status(self.step_exits.remove(&step.name).unwrap_or(0))
+            StepFailure::check_status(self.step_exits.remove(&step.name).unwrap_or(0), None)
         }
         fn install_processes(&mut self) -> Result<Value, ActionError> {
             self.call("install_processes")?;

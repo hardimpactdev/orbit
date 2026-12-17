@@ -43,11 +43,20 @@ mod request_order;
 #[path = "engine_tests/restart_background.rs"]
 mod restart_background;
 
+#[path = "engine_tests/bound_checkpoint.rs"]
+mod bound_checkpoint;
+
 #[path = "engine_tests/directory_binding.rs"]
 mod directory_binding;
 
 #[path = "engine_tests/existing_worktree.rs"]
 mod existing_worktree;
+
+#[path = "engine_tests/folder_launch.rs"]
+mod folder_launch;
+
+#[path = "engine_tests/folder_identity.rs"]
+mod folder_identity;
 
 const ROOT: &str = "/tmp/conn-engine-project";
 

@@ -12,7 +12,7 @@ const SECONDARY_WAIT: TimeDelta = TimeDelta::seconds(60);
 
 /// The refusal in an answer that is not a success, classified from its status, its rate-limit headers and, for a
 /// secondary limit without headers, its message. `None` for a 2xx answer.
-pub(super) fn refusal(
+pub(in crate::github) fn refusal(
     status: StatusCode,
     headers: &HeaderMap,
     body: &Value,

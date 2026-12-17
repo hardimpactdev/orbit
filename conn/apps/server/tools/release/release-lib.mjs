@@ -1188,11 +1188,13 @@ const SELF_HOSTED_TRUST_CONDITION =
   "github.repository == 'hardimpactdev/orbit' && (" +
   "(github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && (" +
   "(github.event_name == 'push' && github.ref == 'refs/heads/main') || " +
+  "(github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor_id == '18613261') || " +
   "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (" +
   "github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || " +
   "(github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor))))) || " +
   "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173 && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173) || " +
-  "(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && github.event.sender.id == 118344674))";
+  "(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && github.event.sender.id == 118344674) || " +
+  "(github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173))";
 
 const RELEASE_SELF_HOSTED_TRUST_CONDITION =
   "github.repository == 'hardimpactdev/orbit' && " +
@@ -1205,6 +1207,10 @@ const RELEASE_SELF_HOSTED_TRUST_CONDITION =
 
 function selfHostedMacRunsOn(flagVar, runnerLabel) {
   return `\${{ vars.${flagVar} == 'true' && ${SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'xcode-27' }}`;
+}
+
+function selfHostedLinuxRunsOn(flagVar, runnerLabel, leaseCondition) {
+  return `\${{ vars.${flagVar} == 'true' && ${leaseCondition} && ${SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'ubuntu-24.04' }}`;
 }
 
 function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
@@ -1234,20 +1240,8 @@ function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
 export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
   Object.freeze({
     workflow: ".github/workflows/ci.yml",
-    job: "macos-agent",
-    allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
-  }),
-  Object.freeze({
-    workflow: ".github/workflows/ci.yml",
     job: "release-agent-darwin",
     allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
-  }),
-  Object.freeze({
-    workflow: ".github/workflows/macos-ipc.yml",
-    job: "swift",
-    allowWorkflowCall: true,
     runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
   }),
   Object.freeze({
@@ -1273,6 +1267,64 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     job: "build-commander",
     allowWorkflowCall: true,
     runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
+    job: "rust",
+    allowWorkflowCall: false,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust == 'orbit-linux'"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
+    job: "rust-clippy",
+    allowWorkflowCall: false,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust_clippy == 'orbit-linux'"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
+    job: "nats",
+    allowWorkflowCall: false,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_nats == 'orbit-linux'"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-server-checks.yml",
+    job: "check",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn(
+      "ORBIT_LINUX_CI_ENABLED",
+      "orbit-linux",
+      "((matrix.group == 'lint' && inputs.runner_lint == 'orbit-linux') || (matrix.group == 'test' && inputs.runner_test == 'orbit-linux') || (matrix.group == 'flows' && inputs.runner_flows == 'orbit-linux'))",
+    ),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-server-ci.yml",
+    job: "musl",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.runner == 'orbit-linux'"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-checks.yml",
+    job: "api",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.api_runner == 'orbit-linux'"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-checks.yml",
+    job: "contracts",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.contracts_runner == 'orbit-linux'"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-gpui-checks.yml",
+    job: "core",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.core_runner == 'orbit-linux'"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-ios-checks.yml",
+    job: "bindings",
+    allowWorkflowCall: true,
+    runsOn: selfHostedLinuxRunsOn("ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.bindings_runner == 'orbit-linux'"),
   }),
 ]);
 
