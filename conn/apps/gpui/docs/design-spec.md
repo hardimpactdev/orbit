@@ -8,16 +8,16 @@ Use the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) for 
 
 | Metric | Value | Notes |
 | --- | --- | --- |
-| Window outer corner radius | `18px` | Native macOS window mask (`--window-radius`) |
-| Shell inset | `4px` | Gap between inset cards and window outer edge (`--shell-inset`) |
-| Inset card corner radius | `14px` | Concentric: `18px - 4px` (`--shell-corner`) |
-| Header height | `44px` | Transparent over frosted frame (`--shell-header-height`) |
+| Window outer corner radius | `28px` | Concentric outer shell (`24px` inner + `4px` inset; native macOS `NSWindow` mask) |
+| Shell inset | `4px` | Gap between inset cards and window outer edge (`--shell-inset`, left/right/bottom) |
+| Inset card exposed corner radius | `24px` | Matched all 4 exposed outer corners (`0px` on joined interior seams), concentric with `32px` pill toolbars + `8px` inset |
+| Header height | `44px` | Transparent over frosted frame (`--shell-header-height`); all header icon/action buttons use `8px` radius matching panel tabs |
 | macOS traffic lights center Y | `22px` | Centered on `44px` header, **not** macOS's default `52px` titlebar |
 | Fixed right header controls inset | `11px` | `--workspace-controls-right`; aligns last header toggle over panel's last group button |
 | Inner panel border | `0.5px` | `8%` black (light) / `8%` white (dark); no top highlight |
 | Panel seam divider | `1px` | Replaces both adjacent `0.5px` inner borders; two-tone (switches color at `44px` header height) |
-| Workspace rail tile corner | `radius - 5px` | `rounded-tile` inside rail button; active workspace has `2px` inset ring (`sidebar-foreground` @ 90%) with visible inner gap |
-| User chat bubble corner | `16px` | `radius + 6px` (`--radius-bubble`) |
+| Sidebar minimum width | `180px` | Railless sidebar (`SIDEBAR_MIN_WIDTH = 180px`); `Hide`/`Show sidebar` locked at `x = 90px`, `Settings` in header |
+| User chat bubble & details/hover cards | `14px` / `16px` | `ThreadDetailsCard` and `ThreadHoverCard` both use `14px`; user bubble uses `14px` (`--radius-bubble`) |
 | Floating surface (`dropdown-glass`) corner | `12px` (`rounded-xl`) | Rows inside: `8px` (`rounded-lg`), dividers: `--glass-divider` (`fg` @ 8%) |
 | Inset scrollbar | `16px` lane, `6px` thumb | Fully pill-rounded thumb, `5px` inset from card edges |
 
@@ -75,7 +75,7 @@ The shared [shell token implementation](../../../crates/conn-theme/src/tokens.rs
 
 - **`ToolbarGroup`:** Height `32px` (`h-8`), pill radius (`9999px` — controlled by one `--toolbar-radius` token), `3px` inner padding holding `24px` ghost icon/label buttons, `--shell-control` fill, `--shell-divider-header` border, `8px` gap between adjacent groups. Pressed toggles keep no fill and brighten their icon to `foreground` (never blue).
 - **Soft fields (Files search, Browser address bar):** Height `32px` (`h-8`), `--toolbar-radius`, `--shell-field` fill, `--shell-divider-header` border, leading search/globe icon, `13px` text.
-- **Chat header action buttons:** `28px` circular buttons (`9999px`) inside the `44px` header; rest fill `--shell-header-control`, hover `--shell-header-control-hover`.
+- **Shell header action buttons:** `28px` buttons inside the `44px` header use `8px` corner radius (`TAB_RADIUS_PX`), matching panel tabs (`Hide`/`Show sidebar`, `Settings`, `Thread details`, `Toggle terminal`, `Toggle right panel`, `Maximize / Restore`, `+` Add tab, and Route switcher). Panel-body buttons keep `CONTROL_RADIUS_PX` (`6px`), search-pill `Filter`/`New thread` stay `rounded_full()`, and tab close `×` stays `4px`.
 - **Switches:** Pill track (`9999px`), checked color `--switch-on`, concentric thumb.
 - **Key caps (`Kbd`):** Raised style using `--shell-highlight` fill and light text.
 - **Notices:** `4px`-inset rounded container, `bg-warning/10` + `text-warning` for warnings, `bg-info/10` + `text-info-foreground` for info; icon and text vertically centered on one line.

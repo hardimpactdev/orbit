@@ -871,8 +871,9 @@ pub fn focus_ring(tokens: &Tokens) -> gpui_kit::BoxShadow {
     }
 }
 
-/// Exposed top corners are 24px, concentric with the 32px pill toolbars and their 8px inset.
-const SHELL_TOP_CORNER_PX: f32 = 24.0;
+/// Exposed outer corners of the inner shell are 24px (top corners are concentric with the 32px
+/// pill toolbars and their 8px inset; bottom corners match for a uniform 4-corner inner shell).
+pub const SHELL_EXPOSED_CORNER_PX: f32 = 24.0;
 
 /// Which horizontal edges of an inset card join an adjacent panel across a
 /// `1px` two-tone seam divider.
@@ -888,30 +889,29 @@ impl CardJoin {
     #[must_use]
     pub fn corners(
         self,
-        geometry: &conn_theme::ShellGeometry,
+        _geometry: &conn_theme::ShellGeometry,
     ) -> gpui_kit::Corners<gpui_kit::Pixels> {
-        let top = px(SHELL_TOP_CORNER_PX);
-        let bottom = px(geometry.shell_corner_px);
+        let exposed = px(SHELL_EXPOSED_CORNER_PX);
         gpui_kit::Corners {
             top_left: if self.left {
                 gpui_kit::Pixels::ZERO
             } else {
-                top
+                exposed
             },
             bottom_left: if self.left {
                 gpui_kit::Pixels::ZERO
             } else {
-                bottom
+                exposed
             },
             top_right: if self.right {
                 gpui_kit::Pixels::ZERO
             } else {
-                top
+                exposed
             },
             bottom_right: if self.right {
                 gpui_kit::Pixels::ZERO
             } else {
-                bottom
+                exposed
             },
         }
     }
