@@ -229,12 +229,16 @@ async fn writes_and_restores_preserve_verified_version_history() {
                 .unwrap();
             assert_eq!(saved.number, number);
             assert_eq!(saved.sha256, hex::encode(Sha256::digest(expected)));
-            let response = read_file(&s3, entry, saved).await.unwrap();
+            let response = read_file(&s3, "orbit", entry, saved).await.unwrap();
             let mut headers = HeaderMap::new();
             headers.insert(header::IF_MATCH, response.headers()[header::ETAG].clone());
             assert_eq!(expected_version(None, &headers).unwrap(), version);
             let body = response_json(response).await;
             assert_eq!(body["data"]["content_text"], expected);
+            assert_eq!(
+                body["data"]["link"],
+                format!("[notes.txt](conn://document/orbit/{id})")
+            );
             assert_eq!(
                 body["data"]["version"]["sha256"],
                 hex::encode(Sha256::digest(expected))
@@ -244,7 +248,7 @@ async fn writes_and_restores_preserve_verified_version_history() {
             let saved = entries::version(&db, &mut entry, Some(version))
                 .await
                 .unwrap();
-            let download = download_file(&s3, entry, saved, &HeaderMap::new())
+            let download = download_file(&s3, "orbit", entry, saved, &HeaderMap::new())
                 .await
                 .unwrap();
             assert_eq!(download.headers()[header::ETAG], headers[header::IF_MATCH]);
@@ -582,11 +586,15 @@ async fn nested_file_round_trip_and_project_cleanup() {
         let s3 = config.s3(&mock.client);
         let mut entry = entries::show(&db, 1, saved.id).await.unwrap();
         let version = entries::version(&db, &mut entry, Some(version_id)).await.unwrap();
-        let response = response_json(read_file(&s3, entry, version).await.unwrap()).await;
+        let response = response_json(read_file(&s3, "orbit", entry, version).await.unwrap()).await;
         assert_eq!(response["data"]["content_text"], "winter plan");
+        assert_eq!(
+            response["data"]["link"],
+            format!("[café.txt](conn://document/orbit/{})", saved.id)
+        );
         let mut entry = entries::show(&db, 1, saved.id).await.unwrap();
         let version = entries::version(&db, &mut entry, None).await.unwrap();
-        let bytes = download_file(&s3, entry, version, &HeaderMap::new()).await.unwrap();
+        let bytes = download_file(&s3, "orbit", entry, version, &HeaderMap::new()).await.unwrap();
         assert_eq!(bytes.headers()[header::CONTENT_TYPE], "application/octet-stream");
         assert_eq!(bytes.headers()[header::CONTENT_DISPOSITION], "attachment; filename*=UTF-8''caf%C3%A9%2Etxt");
         assert_eq!(to_bytes(bytes.into_body(), 1024).await.unwrap(), "winter plan");
@@ -594,8 +602,12 @@ async fn nested_file_round_trip_and_project_cleanup() {
         let version = entries::version(&db, &mut entry, None).await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, header::HeaderValue::from_static("application/json"));
-        let json = response_json(download_file(&s3, entry, version, &headers).await.unwrap()).await;
+        let json = response_json(download_file(&s3, "orbit", entry, version, &headers).await.unwrap()).await;
         assert_eq!(json["data"]["content_base64"], "d2ludGVyIHBsYW4=");
+        assert_eq!(
+            json["data"]["link"],
+            format!("[café.txt](conn://document/orbit/{})", saved.id)
+        );
 
         let object_path = format!("/documents/{storage_key}");
         let original = {
@@ -605,10 +617,10 @@ async fn nested_file_round_trip_and_project_cleanup() {
         };
         let mut entry = entries::show(&db, 1, saved.id).await.unwrap();
         let version = entries::version(&db, &mut entry, None).await.unwrap();
-        assert_eq!(read_file(&s3, entry, version).await.err().unwrap().code, "project_documents.body_unavailable");
+        assert_eq!(read_file(&s3, "orbit", entry, version).await.err().unwrap().code, "project_documents.body_unavailable");
         let mut entry = entries::show(&db, 1, saved.id).await.unwrap();
         let version = entries::version(&db, &mut entry, None).await.unwrap();
-        let response = download_file(&s3, entry, version, &HeaderMap::new()).await.unwrap();
+        let response = download_file(&s3, "orbit", entry, version, &HeaderMap::new()).await.unwrap();
         assert!(to_bytes(response.into_body(), 1024).await.is_err());
         *mock.state.lock().unwrap().objects.get_mut(&object_path).unwrap() = original;
 
@@ -728,6 +740,37 @@ async fn refuses_collisions_cycles_stale_updates_and_aborts_unpublished_upload()
             ("DELETE".to_owned(), state.requests[through].1.clone())
         );
         assert!(state.objects.is_empty());
+    })
+    .await;
+}
+
+#[test]
+fn document_link_formats_canonical_uri_and_escapes_brackets() {
+    assert_eq!(
+        document_link("orbit", 341, "Migration orchestrator guide.md"),
+        "[Migration orchestrator guide.md](conn://document/orbit/341)"
+    );
+    assert_eq!(
+        document_link("orbit", 42, "Report [2026] \\ final.md"),
+        "[Report \\[2026\\] \\\\ final.md](conn://document/orbit/42)"
+    );
+    assert_eq!(
+        document_link("orbit", 7, "   "),
+        "<conn://document/orbit/7>"
+    );
+}
+
+#[tokio::test]
+async fn entry_response_emits_link_for_files_and_omits_it_for_folders() {
+    fixture(async |db, mock| {
+        let dir = folder(&db, 1, "Architecture", None).await;
+        let dir_json = serde_json::to_value(EntryResponse::new(dir, "orbit")).unwrap();
+        assert!(dir_json.get("link").is_none());
+
+        let file = create_test_file(&db, &mock).await;
+        let expected_link = format!("[notes.txt](conn://document/orbit/{})", file.id);
+        let file_json = serde_json::to_value(EntryResponse::new(file, "orbit")).unwrap();
+        assert_eq!(file_json["link"], expected_link);
     })
     .await;
 }
