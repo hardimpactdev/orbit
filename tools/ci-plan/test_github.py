@@ -1192,11 +1192,11 @@ class StationProtectedChecksTests(unittest.TestCase):
            "GITHUB_SHA": MAIN_SHA, "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/station-linux.yml@refs/heads/main"}
 
     @staticmethod
-    def passing(*, station="success", required="success", verdict="success", graphs="success"):
+    def passing(*, station="success", reproduce="success", compare="success", required="success", verdict="success", graphs="success"):
         rows = [{"name": "Plan and format", "conclusion": "success"},
                 {"name": github.VERDICT, "conclusion": verdict},
                 {"name": github.CHECK, "conclusion": required}]
-        for name, state in zip(github.STATION_CHECKS, (station, graphs)):
+        for name, state in zip(github.STATION_CHECKS, (station, reproduce, compare, graphs)):
             if state is not None:
                 rows.append({"name": name, "conclusion": state})
         return rows

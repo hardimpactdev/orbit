@@ -212,12 +212,13 @@ jobs:
           umask 077
           work_root="$(mktemp -d /tmp/ol.XXXXXXXX)"
           chmod 700 "$work_root"
-          mkdir -m 700 "$work_root/root" "$work_root/contracts" "$work_root/conn" "$work_root/gateway-api" "$work_root/tmp"
+          mkdir -m 700 "$work_root/root" "$work_root/contracts" "$work_root/conn" "$work_root/gateway-api" "$work_root/negative" "$work_root/tmp"
           {
             echo "CARGO_TARGET_DIR=$work_root/root"
             echo "CONTRACTS_TARGET=$work_root/contracts"
             echo "CONN_ROOT_TARGET=$work_root/conn"
             echo "CONN_GATEWAY_API_TARGET=$work_root/gateway-api"
+            echo "CHECK_GATEWAY_NEGATIVE_TARGET=$work_root/negative"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"
           } >> "$GITHUB_ENV"
@@ -235,12 +236,13 @@ jobs:
           if (( used_kb > 28 * 1024 * 1024 || avail_kb < 20 * 1024 * 1024 )); then
             rm -rf -- "$warm_root"
           fi
-          mkdir -p "$warm_root/root" "$warm_root/contracts" "$warm_root/conn" "$warm_root/gateway-api"
+          mkdir -p "$warm_root/root" "$warm_root/contracts" "$warm_root/conn" "$warm_root/gateway-api" "$warm_root/negative"
           {
             echo "CARGO_TARGET_DIR=$warm_root/root"
             echo "CONTRACTS_TARGET=$warm_root/contracts"
             echo "CONN_ROOT_TARGET=$warm_root/conn"
             echo "CONN_GATEWAY_API_TARGET=$warm_root/gateway-api"
+            echo "CHECK_GATEWAY_NEGATIVE_TARGET=$warm_root/negative"
           } >> "$GITHUB_ENV"
       # The server's sealed test runner (conn/apps/server/.cargo/config.toml) runs on Node.
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0

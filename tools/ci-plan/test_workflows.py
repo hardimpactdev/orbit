@@ -4063,68 +4063,42 @@ class StationWorkflowTests(unittest.TestCase):
     def test_pull_requests_build_twice_and_reject_broken_archives_main_builds_once(self):
         from test_publishing import evaluate
         build = self.build()
-        reproduce = self.steps(build["jobs"]["archive"])["Reproduce and reject broken archives"]
-        run = reproduce["run"]
-        # Same absolute target path (OUT_DIR is in the binary), the first build's folder deleted
-        # completely before the second compiles; only the kept output folders differ.
+        archive_job = build["jobs"]["archive"]
+        reproduce_job = build["jobs"]["reproduce"]
+        compare_job = build["jobs"]["compare"]
+        reject_step = self.steps(archive_job)["Reject broken archives and record member manifest"]
+        reproduce_step = self.steps(reproduce_job)["Build and verify independent archive"]
+        compare_step = self.steps(compare_job)["Require both independent clean builds to succeed with identical bytes"]
+        fail_step = self.steps(compare_job)["Report differing archive members and fail"]
+        # Both parallel clean VMs compile in the exact same empty absolute target path ($RUNNER_TEMP/target);
+        # no Rust cache in either job.
         second = 'CARGO_TARGET_DIR="$RUNNER_TEMP/target" node tools/release-tarball.mjs --platform linux-x64 --out "$RUNNER_TEMP/build-b"'
-        self.assertIn(second, run)
-        self.assertLess(run.index('rm -rf "$RUNNER_TEMP/target"\n'), run.index('[[ ! -e "$RUNNER_TEMP/target" ]]'))
-        self.assertLess(run.index('[[ ! -e "$RUNNER_TEMP/target" ]]'), run.index(second))
+        self.assertIn(second, reproduce_step["run"])
+        self.assertLess(reproduce_step["run"].index('[[ ! -e "$RUNNER_TEMP/target" ]]'), reproduce_step["run"].index(second))
+        self.assertFalse([s for s in reproduce_job["steps"] if "cache" in s.get("uses", "")])
         self.assertNotIn("target-a", build_text := (ROOT / ".github/workflows/station-linux-build.yml").read_text())
         self.assertNotIn("target-b", build_text)
-        self.assertNotIn("--binary", run)
-        # Complete archive bytes, compared after both are verified; a mismatch fails the step.
-        self.assertIn('again="$(sha256sum "$RUNNER_TEMP/build-b/$n_linuxTarball" | cut -d \' \' -f 1)"', run)
-        self.assertIn('if [[ "$again" != "$DIGEST" ]]; then', run)
-        self.assertLess(run.index("check-archive"), run.index('if [[ "$again" != "$DIGEST" ]]'))
-        mismatch = run[run.index('if [[ "$again" != "$DIGEST" ]]; then'):run.index("\nfi\n")]
-        self.assertTrue(mismatch.rstrip().endswith('echo "::error::two clean builds differ: $DIGEST and $again"; exit 1'), mismatch)
-        self.assertNotIn("gzip", mismatch)
-        self.assertNotIn("tar -c", mismatch)
-        # Run the comparison on two archives: equal bytes pass; one differing member fails the step
-        # and is named by its content hash, while the identical member is not.
-        import hashlib
-        compare = run[run.index('again="$(sha256sum'):run.index("\nfi\n") + 4]
-        with tempfile.TemporaryDirectory() as folder:
-            temp = Path(folder)
-
-            def pack(side, conn_server):
-                top = temp / f"src-{side}/top"
-                top.mkdir(parents=True)
-                (top / "conn-server").write_bytes(conn_server)
-                (top / "chrome.json").write_text("{}\n")
-                (temp / f"build-{side}").mkdir()
-                subprocess.run(["tar", "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner",
-                                "-C", str(temp / f"src-{side}"), "-czf", str(temp / f"build-{side}/t.tar.gz"), "top"],
-                               check=True, env={**os.environ, "GZIP": "-n"})
-
-            def compare_with(b_bytes):
-                for p in temp.iterdir():
-                    shutil.rmtree(p)
-                pack("a", b"same")
-                pack("b", b_bytes)
-                digest = hashlib.sha256((temp / "build-a/t.tar.gz").read_bytes()).hexdigest()
-                return subprocess.run(["bash", "-c", "set -euo pipefail\n" + compare],
-                                      env={**os.environ, "RUNNER_TEMP": str(temp), "n_linuxTarball": "t.tar.gz",
-                                           "DIGEST": digest},
-                                      capture_output=True, text=True)
-
-            same = compare_with(b"same")
-            self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
-            differ = compare_with(b"other")
-            self.assertEqual(differ.returncode, 1, differ.stdout + differ.stderr)
-            self.assertIn("::error::two clean builds differ:", differ.stdout)
-            changed = [line for line in differ.stdout.splitlines() if line.startswith(("< ", "> "))]
-            self.assertTrue(any(line.endswith("./top/conn-server") for line in changed), differ.stdout)
-            self.assertFalse(any("chrome.json" in line for line in changed), differ.stdout)
+        self.assertNotIn("--binary", reproduce_step["run"])
+        # Compare job requires both clean builds from the same run attempt, epoch, version and target_dir,
+        # and fails explicitly on any digest mismatch without repacking.
+        self.assertEqual(compare_job["needs"], ["archive", "reproduce"])
+        self.assertIn('[[ "$ARCHIVE_RESULT" == "success" ]]', compare_step["run"])
+        self.assertIn('[[ "$REPRODUCE_RESULT" == "success" ]]', compare_step["run"])
+        self.assertIn('[[ "$ATTEMPT_A" == "$GITHUB_RUN_ATTEMPT" && "$ATTEMPT_B" == "$GITHUB_RUN_ATTEMPT" ]]', compare_step["run"])
+        self.assertIn('if [[ "$DIGEST_A" != "$DIGEST_B" ]]; then', compare_step["run"])
+        self.assertIn('echo "::error::two clean builds differ: $DIGEST_A and $DIGEST_B"', fail_step["run"])
+        self.assertNotIn("gzip", fail_step["run"])
+        self.assertNotIn("tar -c", fail_step["run"])
+        # Corrupt and incomplete archives are rejected in `archive` when inputs.reproduce is true.
+        run = reject_step["run"]
         self.assertIn('refuses corrupted "$RUNNER_TEMP/corrupt" "not exactly"', run)
         self.assertIn('refuses incomplete "$RUNNER_TEMP/incomplete" "claude-agent-sdk/package.json: missing"', run)
         self.assertIn('(cd "$RUNNER_TEMP/incomplete" && sha256sum "$archive" > "$archive.sha256")', run)
         for value in (True, False):  # boolean workflow_call inputs
-            self.assertEqual(evaluate(reproduce["if"], {"inputs.reproduce": value}), value)
+            self.assertEqual(evaluate(reject_step["if"], {"inputs.reproduce": value}), value)
+            self.assertEqual(evaluate(reproduce_job["if"], {"inputs.reproduce": value}), value)
             self.assertEqual(evaluate(build["jobs"]["graph"]["if"], {"inputs.reproduce": value}), value)
-        keep = self.steps(build["jobs"]["archive"])["Keep the verified pair for publication"]
+        keep = self.steps(archive_job)["Keep the verified pair for publication"]
         self.assertEqual(keep["with"]["name"], "station-linux-x86_64-attempt-${{ github.run_attempt }}")
         for value in (True, False):
             self.assertEqual(evaluate(keep["if"], {"inputs.upload": value}), value)
@@ -4367,7 +4341,10 @@ class StationWorkflowTests(unittest.TestCase):
         build = self.build()["jobs"]
         station = ci["jobs"]["station-linux"]
         self.assertEqual(set(github.STATION_CHECKS),
-                         {f"{station['name']} / {build['archive']['name']}", f"{station['name']} / {build['graph']['name']}"})
+                         {f"{station['name']} / {build['archive']['name']}",
+                          f"{station['name']} / {build['reproduce']['name']}",
+                          f"{station['name']} / {build['compare']['name']}",
+                          f"{station['name']} / {build['graph']['name']}"})
         self.assertEqual(station["uses"], "./.github/workflows/station-linux-build.yml")
         self.assertEqual(ci["jobs"]["verdict"]["name"], github.VERDICT)
         self.assertEqual(ci["jobs"]["required"]["name"], github.CHECK)

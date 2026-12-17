@@ -114,6 +114,16 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Restore Cargo registry for planner metadata
+        id: plan-cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: plan-cargo-registry-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'conn/Cargo.lock', 'conn/apps/gpui/Cargo.lock', 'conn/apps/server/Cargo.lock', 'contracts/Cargo.lock') }}
+          restore-keys: plan-cargo-registry-v1-${{ runner.os }}-
       - name: Plan affected surfaces
         id: plan
         env:
@@ -237,6 +247,15 @@ jobs:
             --enabled "${ORBIT_LINUX_CI_ENABLED:-false}" \
             --lease-url "${ORBIT_CI_LEASE_URL:-}" \
             >> "$GITHUB_OUTPUT"
+      - name: Save Cargo registry on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.plan-cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.plan-cargo-cache.outputs.cache-primary-key }}
 
   lint:
     name: Format and planner tests

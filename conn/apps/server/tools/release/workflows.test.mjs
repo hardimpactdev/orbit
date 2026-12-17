@@ -482,24 +482,30 @@ test("station: the shared build reuses the release Linux job's pins and locked s
   NodeAssert.match(NodeFS.readFileSync(NodePath.join(here, "../../rust-toolchain.toml"), "utf8"), /channel = "1\.99\.1"/);
   NodeAssert.equal(envValue(build, "NODE_VERSION"), "26.12.1");
   NodeAssert.equal(envValue(build, "NODE_VERSION"), envValue(release, "NODE_VERSION"));
-  const archive = jobBlocks(build).archive;
+  const buildJobs = jobBlocks(build);
+  const archive = buildJobs.archive;
+  const reproduce = buildJobs.reproduce;
   const linux = jobBlocks(release).linux;
   for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools",
     "/contracts/gateway-operations/", "/contracts/target-notices/", "/conn/apps/server/"]) {
     NodeAssert.ok(archive.includes(line), line);
+    NodeAssert.ok(reproduce.includes(line), line);
     NodeAssert.ok(linux.includes(line), line);
   }
   for (const action of ["actions/checkout@", "dtolnay/rust-toolchain@", "actions/setup-node@"]) {
     const pin = (text) => new RegExp(`uses: (${action.replace(/[/@]/g, "\\$&")}[0-9a-f]{40})`).exec(text)?.[1];
     NodeAssert.equal(pin(archive), pin(linux), action);
+    NodeAssert.equal(pin(reproduce), pin(linux), action);
   }
   NodeAssert.match(archive, /cargo metadata --locked --no-deps/);
-  // Both builds at one absolute target path (OUT_DIR is in the binary), deleted between them.
-  NodeAssert.equal(archive.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 2);
-  NodeAssert.match(archive, /rm -rf "\$RUNNER_TEMP\/target"\n/);
-  NodeAssert.doesNotMatch(archive, /target-[ab]/);
+  NodeAssert.match(reproduce, /cargo metadata --locked --no-deps/);
+  // Both parallel clean VMs build at one absolute target path (OUT_DIR is in the binary), verified empty.
+  NodeAssert.equal(build.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 2);
+  NodeAssert.doesNotMatch(build, /target-[ab]/);
   NodeAssert.doesNotMatch(archive, /--binary/);
+  NodeAssert.doesNotMatch(reproduce, /--binary/);
   NodeAssert.match(archive, /git log -1 --format=%ct HEAD/);
+  NodeAssert.match(reproduce, /git log -1 --format=%ct HEAD/);
   NodeAssert.match(build, /CARGO_INCREMENTAL: 0/);
   NodeAssert.match(archive, /printf '%s {2}%s\\n' "\$digest" "\$archive"/);
   NodeAssert.match(archive, /archive="orbit-station-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);

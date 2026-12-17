@@ -458,6 +458,8 @@ def station_trusted_run(sha, environ=None):
 # jobs of a reusable workflow call `<caller> / <callee>`.
 VERDICT = "Checks verdict"
 STATION_CHECKS = ("Linux Station archive / Linux Station archive",
+                  "Linux Station archive / Linux Station archive (reproduce)",
+                  "Linux Station archive / Linux Station reproducibility",
                   "Linux Station archive / Release selection graphs")
 # How long the guard waits for ci.yml's own main push run of the commit to finish. Past this the
 # Station run fails at stage selection; a full rerun after ci.yml finished publishes it.
