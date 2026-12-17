@@ -62,7 +62,7 @@ A missing or changing source, a partial transfer or a failed verification preven
 A failed refresh runs again by itself, for the default's current seed only, and never while another refresh of that destination runs:
 
 - At every Gateway start, whatever the failure, including a refresh the restart interrupted (`operation.interrupted`).
-- When the source or destination comes online, or the destination newly reports its settings applied, after a failure because a node was not ready (`node.offline`, `operation.timed_out`, `operation.interrupted` or `instance.nested_fleet_unavailable`) or a missed deployment.
+- When the source or destination comes online, or the destination's report shows its settings applied when its previous report did not, after a failure because a node was not ready (`node.offline`, `operation.timed_out`, `operation.interrupted` or `instance.nested_fleet_unavailable`) or a missed deployment. A transfer one of these retries started that times out again waits for the next start or deployment.
 - At the next successful default deployment.
 
 Orbit skips a retry while either node is offline, the destination is ineligible or the seed is in flight, and waits for the next signal. Nothing retries on a timer. A disabled or ready replica is left alone. To retry at once, correct the cause and send another enable with a new request key.

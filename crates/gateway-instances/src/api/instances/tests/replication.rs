@@ -657,6 +657,11 @@ async fn replica_refresh_failed_on_an_unready_node_runs_again_when_it_is_ready(a
     let ready = refreshed(&s, id, "remote", &failed["operation_id"]).await;
     assert_eq!(ready["readiness"], "ready", "{ready}");
     assert_eq!(ready["verified_version"], "def5678");
+    let op = db::get_operation(ready["operation_id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.input["retry"], "node");
 
     // An offline destination fails its refresh, and its return runs it again.
     s.presence.forget("remote");
@@ -725,6 +730,116 @@ async fn replica_refresh_retries_only_the_current_seed_and_other_failures_at_sta
     retry(&s, None).await.unwrap();
     let again = refreshed(&s, id, "broken", &failed["id"]).await;
     assert_eq!(again["error_code"], "incus.api_failed");
+}
+
+/// A nested default with a replica on `remote` that verified `abc1234`, and the settings `remote` applies.
+async fn nested_fixture(s: &TestState) -> (i64, orbit_proto::RoleSettings, Value) {
+    let (id, _) = fixture(s).await;
+    let project = idb::get(id).await.unwrap().unwrap().project_id;
+    let fleet = serde_json::from_value(json!({
+        "api":"http://10.42.1.1:8080","nodes":["app-dev"],"memory":"32GiB"
+    }))
+    .unwrap();
+    db::nested_fleets::set(project, Some(&fleet)).await.unwrap();
+    db::nested_fleets::mark(id, false).await.unwrap();
+    let settings = orbit_proto::RoleSettings {
+        nested_fleet: Some(true),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("remote", &settings)
+        .await
+        .unwrap();
+    s.node_states
+        .record(applied_report("remote", &settings, true), Utc::now());
+    let first = set(s, id, "remote", true).await;
+    assert_eq!(done(s, &first).await["status"], "succeeded");
+    (id, settings, first["id"].clone())
+}
+
+/// Deploys `commit` while `remote` has not reported its settings applied: the refresh fails.
+async fn unready_refresh(
+    s: &TestState,
+    id: i64,
+    settings: &orbit_proto::RoleSettings,
+    commit: &str,
+    before: &Value,
+) -> Value {
+    s.node_states
+        .record(applied_report("remote", settings, false), Utc::now());
+    idb::set_seed(id, &format!("seed-{commit}"), commit, Utc::now())
+        .await
+        .unwrap();
+    crate::api::instances::replicas::refresh((**s).clone(), id);
+    let failed = refreshed(s, id, "remote", before).await;
+    assert_eq!(
+        failed["error_code"], "instance.nested_fleet_unavailable",
+        "{failed}"
+    );
+    failed["operation_id"].clone()
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_refresh_retries_once_when_a_converge_receipt_shows_the_settings_applied_first(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let (id, settings, first) = nested_fixture(&s).await;
+    let failed = unready_refresh(&s, id, &settings, "def5678", &first).await;
+    // The converge reply arrives before the agent's next report and already shows the settings applied.
+    s.node_states
+        .record_receipt(applied_report("remote", &settings, true), Utc::now());
+    assert_eq!(row(&s, id, "remote").await["operation_id"], failed);
+    crate::presence::test_report(&s, applied_report("remote", &settings, true), Utc::now())
+        .await
+        .unwrap();
+    let ready = refreshed(&s, id, "remote", &failed).await;
+    assert_eq!(ready["verified_version"], "def5678", "{ready}");
+    // Exactly once: a further applied report starts nothing.
+    crate::presence::test_report(&s, applied_report("remote", &settings, true), Utc::now())
+        .await
+        .unwrap();
+    crate::api::instances::replicas::retry(&s, Some("remote"))
+        .await
+        .unwrap();
+    assert_eq!(
+        row(&s, id, "remote").await["operation_id"],
+        ready["operation_id"]
+    );
+
+    // A restarted Gateway has no report yet: the first one, applied, retries.
+    let failed = unready_refresh(&s, id, &settings, "0a0a0a0", &ready["operation_id"]).await;
+    s.node_states.forget("remote");
+    crate::presence::test_report(&s, applied_report("remote", &settings, true), Utc::now())
+        .await
+        .unwrap();
+    let ready = refreshed(&s, id, "remote", &failed).await;
+    assert_eq!(ready["verified_version"], "0a0a0a0", "{ready}");
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_transfer_a_node_signal_retried_that_timed_out_again_waits_for_start(
+    app: Application,
+) {
+    use crate::api::instances::replicas::retry;
+    let s = state(&app).await;
+    let (id, cluster) = fixture(&s).await;
+    let first = ended_refresh(id, "remote", cluster, "operation.timed_out").await;
+    retry(&s, Some("remote")).await.unwrap();
+    let ready = refreshed(&s, id, "remote", &first).await;
+    assert_eq!(ready["readiness"], "ready", "{ready}");
+    // That node-signal retry timed out too.
+    let timed_out = ended_refresh(id, "remote", cluster, "operation.timed_out").await;
+    db::sql("UPDATE operations SET params = json_set(params, '$.retry', 'node') WHERE id = ?1")
+        .unwrap()
+        .bind(timed_out.as_str().unwrap())
+        .update()
+        .await
+        .unwrap();
+    retry(&s, Some("remote")).await.unwrap();
+    assert_eq!(row(&s, id, "remote").await["operation_id"], timed_out);
+    retry(&s, None).await.unwrap();
+    let ready = refreshed(&s, id, "remote", &timed_out).await;
+    assert_eq!(ready["readiness"], "ready", "{ready}");
 }
 
 async fn set_task_settings(node: &str, enabled: Option<bool>, slots: Option<u16>) {

@@ -57,7 +57,7 @@ sequenceDiagram
         %%> instance.replica_stale, instance.replica_invalid, instance.replica_lan, instance.default_seed_unpaired, node or Incus error. Only the current enabled generation can become ready. Enabling again retries at once.
         opt Retry without an operator
           G->>D: Start one new generation for the current seed when no refresh of this destination runs
-          %%> At every Gateway start for any failure, including operation.interrupted. When the source or destination comes online, or the destination newly reports its settings applied, only after node.offline, operation.timed_out, operation.interrupted, instance.nested_fleet_unavailable or a missed deployment. The next successful deployment also starts one. Skipped while either Node is offline, the destination is ineligible or the seed is in flight. Never for a disabled or ready replica or an older seed, and never on a timer.
+          %%> At every Gateway start for any failure, including operation.interrupted. When the source or destination comes online, or the destination's report shows its settings applied when its previous report did not (a converge receipt does not count), only after node.offline, operation.timed_out, operation.interrupted, instance.nested_fleet_unavailable or a missed deployment; a Node-signal retry that timed out again waits for a start or deployment. The next successful deployment also starts one. Skipped while either Node is offline, the destination is ineligible or the seed is in flight. Never for a disabled or ready replica or an older seed, and never on a timer.
         end
       end
       G->>D: After completion or Gateway restart, recover tracked work for terminal Operations

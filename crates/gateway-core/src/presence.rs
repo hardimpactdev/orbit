@@ -462,8 +462,9 @@ async fn apply_presence(
     }
 }
 
-/// Records `observed`, the state report of `node` stored at `at`. A report that newly shows the node's settings applied
-/// retries the replica refreshes that waited on it, unless it comes from a seed.
+/// Records `observed`, the state report of `node` stored at `at`. A report that shows the node's settings applied when
+/// its last report did not retries the replica refreshes that waited on it, unless it comes from a seed. It compares
+/// reports only: a converge receipt that showed them applied first does not hide the change.
 async fn record_state(
     state: &AppState,
     node: &db::Node,
@@ -474,7 +475,7 @@ async fn record_state(
     let applied = crate::converge::settings_applied(&observed, node)
         && !state
             .node_states
-            .fresh(&node.name, at)
+            .reported(&node.name, at)
             .is_some_and(|before| crate::converge::settings_applied(&before, node));
     if state.node_states.record(observed, at) {
         node_updated(&node.name).await;

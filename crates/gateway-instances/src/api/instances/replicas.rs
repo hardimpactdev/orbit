@@ -266,19 +266,37 @@ async fn set(
 }
 
 async fn record(i: &Instance, destination: &str, enabled: bool) -> db::Result<db::Operation> {
-    operations::record(
-        destination,
-        action::INSTANCE_REPLICA,
-        json!({
-            "source_instance_id":i.id,"source":i.node,"destination":destination,"enabled":enabled,
-            "intended_version":i.seed_commit,
-        }),
-    )
-    .await
+    record_input(i, destination, enabled, false).await
+}
+
+/// `node_signal`: a Node signal started this refresh, which the input records as `"retry":"node"`.
+async fn record_input(
+    i: &Instance,
+    destination: &str,
+    enabled: bool,
+    node_signal: bool,
+) -> db::Result<db::Operation> {
+    let mut input = json!({
+        "source_instance_id":i.id,"source":i.node,"destination":destination,"enabled":enabled,
+        "intended_version":i.seed_commit,
+    });
+    if node_signal {
+        input["retry"] = json!("node");
+    }
+    operations::record(destination, action::INSTANCE_REPLICA, input).await
 }
 
 async fn enable(i: &Instance, destination: &str, cluster: i64) -> db::Result<db::Operation> {
-    let op = record(i, destination, true).await?;
+    enable_input(i, destination, cluster, false).await
+}
+
+async fn enable_input(
+    i: &Instance,
+    destination: &str,
+    cluster: i64,
+    node_signal: bool,
+) -> db::Result<db::Operation> {
+    let op = record_input(i, destination, true, node_signal).await?;
     records::enable(i, destination, cluster, op.id).await?;
     Ok(op)
 }
@@ -379,8 +397,12 @@ pub(crate) async fn retry(state: &AppState, node: Option<&str>) -> db::Result<()
                     .error_code
                     .as_deref()
                     .is_some_and(|c| NODE_NOT_READY.contains(&c));
+                // A transfer that a Node signal retried and that timed out again waits for a deployment or Gateway
+                // start: a flapping Node does not start a full transfer each time it returns.
+                let timed_out_again = op.input["retry"] == "node"
+                    && op.error_code.as_deref() == Some("operation.timed_out");
                 if (op.status == db::Status::Succeeded && !row.invalid)
-                    || (node.is_some() && !unready)
+                    || (node.is_some() && (!unready || timed_out_again))
                 {
                     return Ok(None);
                 }
@@ -404,7 +426,9 @@ pub(crate) async fn retry(state: &AppState, node: Option<&str>) -> db::Result<()
             if settled_seed(&i).await.is_err() {
                 return Ok(None); // The deployment in flight refreshes it when it succeeds.
             }
-            enable(&i, &destination, cluster).await.map(Some)
+            enable_input(&i, &destination, cluster, node.is_some())
+                .await
+                .map(Some)
         })
         .await;
         match result {
