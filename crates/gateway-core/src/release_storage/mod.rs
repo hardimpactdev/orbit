@@ -46,6 +46,8 @@ pub enum ArtifactKey {
     MacosCommander,
     /// `macos/station` — revision is `<commit_40hex>`.
     MacosStation,
+    /// `macos/orbit` — revision is `<commit_40hex>`.
+    MacosOrbit,
     /// `macos/technician` — revision is `<commit_40hex>`.
     MacosTechnician,
     /// `macos/chromium` — revision is `<cef_version>/<platform>`.
@@ -76,6 +78,7 @@ impl ArtifactKey {
         match raw {
             "macos/commander" => Ok(Self::MacosCommander),
             "macos/station" => Ok(Self::MacosStation),
+            "macos/orbit" => Ok(Self::MacosOrbit),
             "macos/technician" => Ok(Self::MacosTechnician),
             "macos/chromium" => Ok(Self::MacosChromium),
             "linux/station" => Ok(Self::LinuxStation),
@@ -96,6 +99,7 @@ impl ArtifactKey {
         match self {
             Self::MacosCommander => "macos/commander".to_owned(),
             Self::MacosStation => "macos/station".to_owned(),
+            Self::MacosOrbit => "macos/orbit".to_owned(),
             Self::MacosTechnician => "macos/technician".to_owned(),
             Self::MacosChromium => "macos/chromium".to_owned(),
             Self::LinuxStation => "linux/station".to_owned(),
@@ -111,6 +115,7 @@ impl ArtifactKey {
             Self::MacosChromium => 2,
             Self::MacosCommander
             | Self::MacosStation
+            | Self::MacosOrbit
             | Self::MacosTechnician
             | Self::LinuxStation
             | Self::Static(_) => 1,
@@ -122,6 +127,7 @@ impl ArtifactKey {
         match self {
             Self::MacosCommander
             | Self::MacosStation
+            | Self::MacosOrbit
             | Self::MacosTechnician
             | Self::LinuxStation => {
                 if !is_valid_source_commit(revision) {

@@ -33,12 +33,12 @@ def needs(selected, *, releases=(), apple_signing=(), **overrides):
 
 def check(results, selected, *, proved=False, event="pull_request", gateway=False, agent=False, publish=True,
           ref="refs/heads/main", repo="hardimpactdev/orbit",
-          station=False, technician=False, commander=False):
+          station=False, technician=False, commander=False, orbit=False):
     """The release mechanics after a reviewed opt-in, unless `publish` says otherwise."""
     return verdict(results, selected, proved=proved, event=event, ref=ref, repo=repo,
                    gateway_changed=gateway, agent_changed=agent, publish=publish,
                    apple_sign_station=station, apple_sign_technician=technician,
-                   apple_sign_commander=commander)
+                   apple_sign_commander=commander, apple_sign_orbit=orbit)
 
 
 def checks_only(results, selected, *, proved=False, event="pull_request"):
@@ -242,6 +242,10 @@ class GateTests(unittest.TestCase):
         # Commander affected on canonical main push -> apple-signing-inputs required.
         self.assertEqual(check(needs(["conn-gpui"], apple_signing=APPLE_SIGNING_JOBS), ["conn-gpui"],
                                event="push", commander=True), [])
+        # Orbit.app affected on canonical main push -> apple-signing-inputs required.
+        self.assertEqual(check(needs(["macos-ipc"], apple_signing=APPLE_SIGNING_JOBS), ["macos-ipc"],
+                               event="push", orbit=True), [])
+        self.assertTrue(check(needs(["macos-ipc"]), ["macos-ipc"], event="push", orbit=True))
         # PR, merge_group, workflow_dispatch, non-main branch, tag, or fork repo -> must be skipped.
         for event, ref, repo in (
             ("pull_request", "refs/pull/1/merge", "hardimpactdev/orbit"),
@@ -300,6 +304,23 @@ class GateTests(unittest.TestCase):
             technician_attempt="1", commander_attempt="2",
         )
         self.assertTrue(any("technician" in p and "Re-run all jobs" in p for p in problems), problems)
+
+        # Orbit partial rerun check.
+        ok_orbit = needs(["macos-ipc"], apple_signing=APPLE_SIGNING_JOBS)
+        self.assertEqual(
+            verdict(
+                ok_orbit, ["macos-ipc"], proved=False, event="push", publish=True,
+                apple_sign_orbit=True,
+                run_attempt="2", plan_attempt="2", verdict_attempt="2", orbit_attempt="2",
+            ),
+            [],
+        )
+        orbit_problems = verdict(
+            ok_orbit, ["macos-ipc"], proved=False, event="push", publish=True,
+            apple_sign_orbit=True,
+            run_attempt="2", plan_attempt="2", verdict_attempt="2", orbit_attempt="1",
+        )
+        self.assertTrue(any("orbit" in p and "Re-run all jobs" in p for p in orbit_problems), orbit_problems)
 
         # Polar delivery unrelated partial rerun fails closed too.
         ok_polar = needs(selected)

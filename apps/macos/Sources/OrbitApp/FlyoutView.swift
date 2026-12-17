@@ -1,5 +1,4 @@
 import AppKit
-import DesignKit
 import OrbitCore
 import SwiftUI
 

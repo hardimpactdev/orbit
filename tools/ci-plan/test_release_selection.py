@@ -24,8 +24,8 @@ from unittest import mock
 
 import plan
 import release_selection as rs
-from release_selection import (COMMANDER_IOS, COMMANDER_MACOS, COMPONENTS, HUB, STATION_DARWIN,
-                               STATION_LINUX, TECHNICIAN_DARWIN, TECHNICIAN_LINUX)
+from release_selection import (COMMANDER_IOS, COMMANDER_MACOS, COMPONENTS, HUB, ORBIT_MACOS,
+                               STATION_DARWIN, STATION_LINUX, TECHNICIAN_DARWIN, TECHNICIAN_LINUX)
 import surfaces
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,9 +71,11 @@ class InterfaceTests(unittest.TestCase):
             "station-darwin-arm64": {"component": "station", "platform": "darwin-arm64"},
             "commander-darwin-arm64": {"component": "commander", "platform": "darwin-arm64"},
             "commander-ios-arm64": {"component": "commander", "platform": "ios-arm64"},
+            "orbit-darwin-arm64": {"component": "orbit", "platform": "darwin-arm64"},
         })
         reached = {a for ids in rs.BINARY_ARTIFACTS.values() for a in ids}
         reached |= {a for ids in rs.CONN_PRODUCTS.values() for a in ids}
+        reached.add(ORBIT_MACOS)
         self.assertEqual(reached, set(COMPONENTS), "every artifact has a real build root")
 
     @real_graph
@@ -134,6 +136,7 @@ class RealSourceTests(unittest.TestCase):
             ("conn-server-release.yml", "macos"): "release-tarball.mjs --platform macos-arm64",
             ("apple-signing-inputs.yml", "build-station"): "release-tarball.mjs --platform macos-arm64",
             ("apple-signing-inputs.yml", "build-commander"): "scripts/bundle-app.sh --unsigned-release",
+            ("apple-signing-inputs.yml", "build-orbit"): "apps/macos/scripts/bundle-unsigned.sh",
         }
         for workflow, jobs in rs.RELEASE_WORKFLOWS.items():
             blocks = rs.workflow_blocks((ROOT / workflow).read_text())
@@ -602,11 +605,15 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(simulated["uncertainties"], [f"{rs.CORE_YAML}: {unnamed['core.yaml']}"])
 
     def test_unknown_and_unplaced_paths_fail_explicitly(self):
-        for path in ("brand-new/thing.txt", "conn/apps/brand-new/main.rs", "crates/brand-new/src/lib.rs",
-                     "apps/macos/Sources/OrbitApp/OrbitApp.swift"):
+        for path in ("brand-new/thing.txt", "conn/apps/brand-new/main.rs", "crates/brand-new/src/lib.rs"):
             result = select(path)
             self.assertTrue(result["uncertainties"], path)
             self.assertTrue(all(line.startswith(path) for line in result["uncertainties"]), result)
+
+    def test_orbit_macos_app_maps_to_orbit_darwin_arm64(self):
+        self.assertSelects(select("apps/macos/Sources/OrbitApp/OrbitApp.swift"), {ORBIT_MACOS})
+        self.assertSelects(select("apps/macos/Package.swift"), {ORBIT_MACOS})
+        self.assertSelects(select("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift"), set())
 
     def test_manifests_lockfiles_and_release_workflows_need_a_base(self):
         for path in ("conn/Cargo.lock", "Cargo.lock", "crates/gateway/Cargo.toml",

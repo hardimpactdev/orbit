@@ -2926,10 +2926,11 @@ fn validate_bundle_policy(
                     continue;
                 }
                 let lower = key.to_ascii_lowercase();
-                if lower.starts_with("orbit")
-                    || lower.contains("cef")
-                    || lower.contains("chromium")
-                    || lower.contains("bootstrap")
+                if key != bundle.source_commit_plist_key()
+                    && (lower.starts_with("orbit")
+                        || lower.contains("cef")
+                        || lower.contains("chromium")
+                        || lower.contains("bootstrap"))
                 {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
@@ -9191,5 +9192,124 @@ mod tests {
                 "{unexpected_key}: {err}"
             );
         }
+    }
+
+    fn orbit_plist(version: &str, commit: Option<&str>, extra_entries: &str) -> String {
+        let commit_line = commit.map_or_else(String::new, |sha| {
+            format!("\n  <key>OrbitAppCommit</key><string>{sha}</string>")
+        });
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit</string>
+  <key>CFBundleName</key><string>Orbit</string>
+  <key>CFBundleDisplayName</key><string>Orbit</string>
+  <key>CFBundleExecutable</key><string>OrbitApp</string>
+  <key>CFBundleIconFile</key><string>Orbit</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{version}</string>{commit_line}{extra_entries}
+  <key>LSMinimumSystemVersion</key><string>27.0</string>
+  <key>LSUIElement</key><true/>
+  <key>LSMultipleInstancesProhibited</key><true/>
+</dict>
+</plist>"#
+        )
+    }
+
+    fn orbit_zip_with_plist(plist: &str) -> Vec<u8> {
+        let exe = fake_macho(b"orbit-app-bin");
+        build_zip(&[
+            ZipFixtureEntry {
+                path: "Orbit.app/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Orbit.app/Contents/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Orbit.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Orbit.app/Contents/Resources/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Orbit.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Orbit.app/Contents/MacOS/OrbitApp",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Orbit.app/Contents/Resources/Orbit.icns",
+                unix_mode: 0o100_644,
+                data: b"icns-orbit-icon",
+            },
+        ])
+    }
+
+    #[test]
+    fn signs_orbit_app_bundle_with_orbit_app_commit_and_rejects_extra_orbit_keys() {
+        // 1. Valid Orbit.app with OrbitAppCommit, Orbit.icns, 0 helpers, 0 entitlements succeeds.
+        let valid_plist = orbit_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT), "");
+        let valid_zip = orbit_zip_with_plist(&valid_plist);
+        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
+        let runner = FakeRunner::new();
+        let params = order_json(ApprovedBundle::Orbit, Vec::new(), &valid_zip);
+
+        let result = run(&mini_root_host(), &objects, &runner, &params)
+            .expect("Orbit.app signing must succeed");
+        let receipt: AppSignReceipt = serde_json::from_value(result).expect("valid receipt");
+        assert_eq!(receipt.bundle, ApprovedBundle::Orbit);
+        assert_eq!(receipt.bundle_id, "dev.hardimpact.orbit");
+        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert!(receipt.signed_helpers.is_empty());
+        assert!(receipt.signed_cef_runtime.is_none());
+        assert!(objects.out_bucket.borrow().contains_key("sign-out-0000001"));
+
+        // 2. Extra unexpected Orbit* plist key on Orbit.app is still rejected fail-closed.
+        let extra_orbit_plist = orbit_plist(
+            SAMPLE_VERSION,
+            Some(SAMPLE_COMMIT),
+            "\n  <key>OrbitExtraSmuggled</key><string>bad</string>",
+        );
+        let extra_orbit_zip = orbit_zip_with_plist(&extra_orbit_plist);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", extra_orbit_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Orbit, Vec::new(), &extra_orbit_zip),
+        )
+        .expect_err("extra Orbit* key on Orbit.app must fail policy validation");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 3. OrbitAppCommit is still rejected on Station (its commit key is ConnServerCommit).
+        let station_with_orbit_app_commit = station_plist("com.nckrtl.conn-server").replace(
+            "<key>LSUIElement</key><true/>",
+            &format!(
+                "<key>OrbitAppCommit</key><string>{SAMPLE_COMMIT}</string>\n  <key>LSUIElement</key><true/>"
+            ),
+        );
+        let bad_station_zip = station_zip_with_plist(&station_with_orbit_app_commit);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", bad_station_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Station, Vec::new(), &bad_station_zip),
+        )
+        .expect_err("OrbitAppCommit on Station must still fail policy validation");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
     }
 }

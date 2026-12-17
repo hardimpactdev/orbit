@@ -64,7 +64,7 @@ impl ChatDiagrams {
 }
 
 /// The block id a diagram key starts with ([`markdown::diagram_key`]).
-fn block_id(key: &str) -> &str {
+pub(super) fn block_id(key: &str) -> &str {
     key.rsplit_once('@').map_or(key, |(block, _)| block)
 }
 
@@ -363,7 +363,7 @@ impl ChatView {
     }
 
     /// Remeasures the row that holds the Markdown block `block_id` (`<entry>-b<n>…`).
-    fn remeasure_for_block(&self, block_id: &str) {
+    pub(super) fn remeasure_for_block(&self, block_id: &str) {
         let index = block_id
             .match_indices("-b")
             .find_map(|(at, _)| self.cache.find_item_index_for_id(&block_id[..at]));

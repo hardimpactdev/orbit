@@ -840,6 +840,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                         &[
                             SigningProduct::AgentStation,
                             SigningProduct::DarwinTechnician,
+                            SigningProduct::OrbitApp,
                         ],
                         SigningTimeouts::default(),
                         || async {

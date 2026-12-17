@@ -228,6 +228,34 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         COMMANDER_CEF_PLIST_KEYS.archive_sha256,
         "OrbitCefArchiveSha256"
     );
+
+    let orbit = ReleaseTarget::OrbitApp.policy();
+    assert_eq!(orbit.id, "orbit-app");
+    assert_eq!(orbit.repository, "hardimpactdev/orbit");
+    assert_eq!(orbit.signing_node, "mini");
+    assert_eq!(orbit.team_id, "9SVJ4SYB9B");
+    assert_eq!(orbit.bundle, ApprovedBundle::Orbit);
+    assert_eq!(orbit.bundle_name(), "Orbit.app");
+    assert_eq!(orbit.bundle_id(), "dev.hardimpact.orbit");
+    assert_eq!(orbit.executable_name(), "OrbitApp");
+    assert_eq!(orbit.source_commit_plist_key(), "OrbitAppCommit");
+    assert!(orbit.helpers.is_empty());
+    assert!(orbit.allowed_entitlements().is_empty());
+    assert!(orbit.is_release_signing_enabled());
+    assert!(!orbit.requires_signed_cef_runtime());
+    assert!(orbit.cef_distribution_plist_keys().is_none());
+    assert!(ReleaseTarget::OrbitApp.is_release_signing_enabled());
+    orbit.verify_requirements().expect("orbit policy valid");
+    let orbit_release = ApprovedRelease::new(
+        ReleaseTarget::OrbitApp,
+        APPROVED_REPOSITORY,
+        "0.1.0",
+        "0123456789abcdef0123456789abcdef01234567",
+        Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap(),
+    )
+    .expect("valid OrbitApp release binding");
+    assert_eq!(orbit_release.target(), ReleaseTarget::OrbitApp);
     assert_eq!(
         COMMANDER_CEF_PLIST_KEYS.archive_bytes,
         "OrbitCefArchiveBytes"

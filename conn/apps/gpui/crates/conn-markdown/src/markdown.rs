@@ -55,6 +55,7 @@ const MONO_FONT_FAMILY: &str = conn_ui::theme::MONO_FONT;
 const SANS_FONT_FAMILY: &str = ".SystemUIFont";
 
 mod diagram;
+mod diff_fence;
 mod files;
 #[cfg(all(test, target_os = "macos"))]
 mod shots;
@@ -64,6 +65,11 @@ pub use diagram::{
     DiagramStatusHook, DiagramToggleCallback, diagram_key, is_diagram_language,
 };
 use diagram::{diagram_fence, render_diagram_block};
+pub use diff_fence::{
+    DiffFenceBlock, DiffFenceEligibleHook, DiffFenceMountHook, DiffFenceOptions, DiffFencePreview,
+    DiffFenceToggleCallback, diff_fence_key, is_diff_language,
+};
+use diff_fence::{diff_fence, render_diff_fence_block};
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 
@@ -176,6 +182,8 @@ pub struct MarkdownOptions<'a> {
     pub on_open_deep_link: Option<OpenDeepLinkCallback>,
     /// Draws closed `mermaid` fences as diagrams through the host. Without it they stay code.
     pub diagrams: Option<DiagramOptions<'a>>,
+    /// Draws closed `diff` fences as Diff panel rows through the host. Without it they stay code.
+    pub diff_fences: Option<DiffFenceOptions<'a>>,
     /// Makes the prose and code of the message selectable (drag, double and triple click, Cmd+C).
     /// The scope orders the message among the others in the window. Without it the text is not
     /// selectable, as in the panels that show Markdown.
@@ -274,6 +282,7 @@ impl fmt::Debug for MarkdownOptions<'_> {
             .field("has_on_open_thread", &self.on_open_thread.is_some())
             .field("has_on_open_deep_link", &self.on_open_deep_link.is_some())
             .field("has_diagrams", &self.diagrams.is_some())
+            .field("has_diff_fences", &self.diff_fences.is_some())
             .finish()
     }
 }
@@ -1448,14 +1457,25 @@ fn render_block(
                 tokens,
                 options,
             ),
-            None => render_code_block(
-                block_id,
-                language.as_deref(),
-                code,
-                highlights,
-                tokens,
-                options,
-            ),
+            None => match diff_fence(language.as_deref(), *open, options) {
+                Some(diffs) => render_diff_fence_block(
+                    block_id,
+                    language.as_deref().unwrap_or("diff"),
+                    code,
+                    highlights,
+                    diffs,
+                    tokens,
+                    options,
+                ),
+                None => render_code_block(
+                    block_id,
+                    language.as_deref(),
+                    code,
+                    highlights,
+                    tokens,
+                    options,
+                ),
+            },
         },
 
         MarkdownBlock::List {
@@ -1641,14 +1661,16 @@ fn render_code_block(
     )
 }
 
-/// What a fenced card shows beyond a plain code block's header and code: a diagram's toggles,
-/// its drawn chart in place of the code, or a note about why it is source.
+/// What a fenced card shows beyond a plain code block's header and code: a diagram's or diff's
+/// toggles, its drawn chart or rows in place of the code, or a note about why it is source.
 #[derive(Default)]
 struct CodeCardParts {
     /// Header buttons before Wrap and Copy.
     leading_actions: Vec<AnyElement>,
     /// Hides the Wrap toggle (a drawn chart has no lines to wrap).
     no_wrap_toggle: bool,
+    /// Shown in the header in place of the language.
+    title: Option<AnyElement>,
     /// Shown in place of the code.
     body: Option<AnyElement>,
     /// A muted line between the header and the body.
@@ -1769,21 +1791,25 @@ fn render_code_card(
         .items_center()
         .gap(px(CARD_ICON_GAP_PX))
         .min_w_0();
-    if let Some(icon) = lang_icon {
+    if let Some(icon) = lang_icon.filter(|_| parts.title.is_none()) {
         lang_header = lang_header.child(conn_ui::file_icons::icon_img(icon.asset, CARD_ICON_PX));
     }
     // The language is named in full, in the card's sans text, not in code type.
-    lang_header = lang_header.child(
-        div()
-            .text_size(px(if files {
-                files::CODE_LABEL_PX
-            } else {
-                CARD_TEXT_PX
-            }))
-            .line_height(px(CARD_META_LINE_PX))
-            .text_color(muted)
-            .child(lang_label),
-    );
+    lang_header = if let Some(title) = parts.title {
+        lang_header.flex_1().child(title)
+    } else {
+        lang_header.child(
+            div()
+                .text_size(px(if files {
+                    files::CODE_LABEL_PX
+                } else {
+                    CARD_TEXT_PX
+                }))
+                .line_height(px(CARD_META_LINE_PX))
+                .text_color(muted)
+                .child(lang_label),
+        )
+    };
 
     let mut header_actions = div()
         .flex()

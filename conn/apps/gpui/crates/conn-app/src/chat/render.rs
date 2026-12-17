@@ -102,6 +102,7 @@ impl ChatView {
                 });
             })),
             diagrams: Some(self.diagram_options(cx)),
+            diff_fences: Some(self.diff_fence_options(cx)),
             prose: None,
             // The caller of a row sets its scope: only assistant text takes part in selection.
             selection: None,

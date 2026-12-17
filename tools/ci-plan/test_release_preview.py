@@ -19,7 +19,7 @@ import release_preview_fixture as fx
 
 BASE = subprocess.run(["git", "rev-parse", "HEAD"], cwd=fx.REPOSITORY, check=True,
                       capture_output=True, text=True).stdout.strip()
-EVERY = sorted([fx.HUB, *fx.TECHNICIANS, *fx.STATIONS, *fx.COMMANDERS])
+EVERY = sorted([fx.HUB, *fx.TECHNICIANS, *fx.STATIONS, *fx.COMMANDERS, fx.ORBIT_APP])
 CADDY_ROLES = ["app-dev", "app-prod", "ingress", "websocket"]
 real_graph = unittest.skipUnless(os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
                                  "runs the real selector on the Cargo graphs; set ORBIT_TEST_RELEASE_GRAPH=1")
@@ -351,7 +351,7 @@ class RefusalTests(unittest.TestCase):
     def test_a_deleted_recipe_or_an_uncertain_path_refuses(self):
         for spec, pattern in [
             ({"commits": [("drop recipe", {rp.RECIPE: None})]}, "the candidate has no crates/core-yaml/core.yaml"),
-            ({"commits": [("Orbit.app", {"apps/macos/Package.swift": fx.appended("// x\n")})]}, "uncertain"),
+            ({"commits": [("unknown top-level", {"brand-new/thing.txt": fx.appended("x\n")})]}, "uncertain"),
         ]:
             with self.subTest(pattern=pattern):
                 with self.assertRaisesRegex(rp.PreviewError, pattern):

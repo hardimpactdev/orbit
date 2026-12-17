@@ -533,8 +533,17 @@ async fn turn_route(
     .await
 }
 
-async fn finish_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Response> {
-    lifecycle::finish_interactive(host.into(), tasks::task_id(&json!(task))?).await
+async fn finish_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
+    lifecycle::finish_interactive(
+        host.into(),
+        tasks::task_id(&json!(task))?,
+        workflow::InteractiveFinishInput::parse(&body)?,
+    )
+    .await
 }
 
 async fn cancel_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Response> {

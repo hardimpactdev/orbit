@@ -194,6 +194,10 @@ struct InteractiveWorkflow {
     last_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     finished_commit: Option<Commit>,
+    /// The `pending_request_id` of an unacknowledged initial dispatch recovered explicitly via
+    /// `task:finish`, so repeated recovery retries match only the same `(commit, request_id)` pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovered_request_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3661,6 +3665,124 @@ pub(crate) struct TurnOutcome {
     pub deduplicated: bool,
 }
 
+/// Sentinel handoff ID for an explicit recovery into `Step::Checking` with no synthetic delivery
+/// receipt row (`task_handoffs.id` is a SQLite `INTEGER PRIMARY KEY` starting at 1).
+const RECOVERED_HANDOFF: i64 = 0;
+
+/// Exact text `orbit_agent::task_check::check` emits when `merge_round` ancestry fails.
+const CHECK_ANCESTRY_REFUSED: &str = "The merge round must deliver a new commit containing the prior PR head and the pinned default-branch commit.";
+
+/// Maximum length of the clipped `instance.check` drift preview embedded in a recovery refusal.
+const MAX_RECOVERY_CHECK_DETAIL: usize = 512;
+
+/// Validated request body of `task:finish` (`POST /api/v1/tasks/{task}/finish`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum InteractiveFinishInput {
+    /// Normal interactive finish: hands the latest idle turn's delivery receipt commit to checking.
+    #[default]
+    Normal,
+    /// Explicit opt-in recovery of a clean commit on the task branch after an initial interactive
+    /// `dispatch_failed` with zero acknowledged turns.
+    Recover(FinishRecovery),
+}
+
+/// Validated recovery fields for `task:finish`. Both fields are required together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FinishRecovery {
+    pub commit: Commit,
+    pub pending_request_id: Uuid,
+}
+
+fn some_json_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFinishBody {
+    #[serde(default, deserialize_with = "some_json_value")]
+    candidate_commit: Option<Value>,
+    #[serde(default, deserialize_with = "some_json_value")]
+    pending_request_id: Option<Value>,
+}
+
+impl InteractiveFinishInput {
+    /// Parses an optional `task:finish` JSON body. Empty bodies and `{}` select normal Finish;
+    /// `candidate_commit` and `pending_request_id` must be supplied together and never as `null`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `422 validation_failed` on invalid JSON, unknown or duplicate fields, missing pair
+    /// members, explicit `null`, non-SHA commits, or nil/invalid UUIDs.
+    pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
+        let Some(first) = body.iter().find(|byte| !byte.is_ascii_whitespace()) else {
+            return Ok(Self::Normal);
+        };
+        if *first != b'{' {
+            return Err(crate::validation(
+                "Send an empty body or JSON object with optional candidate_commit and pending_request_id.",
+            ));
+        }
+        let raw: RawFinishBody = serde_json::from_slice(body).map_err(|_| {
+            crate::validation(
+                "Send an empty body or JSON object with optional candidate_commit and pending_request_id.",
+            )
+        })?;
+        if raw.candidate_commit.is_none() && raw.pending_request_id.is_none() {
+            return Ok(Self::Normal);
+        }
+        let mut errors = crate::deliverable::Errors::default();
+        let commit = match raw.candidate_commit {
+            None => {
+                errors.add("candidate_commit", "is required with pending_request_id");
+                None
+            }
+            Some(Value::String(text)) => {
+                if let Some(commit) = Commit::parse(&text) {
+                    Some(commit)
+                } else {
+                    errors.add(
+                        "candidate_commit",
+                        "must be a full 40- or 64-character hexadecimal Git commit SHA",
+                    );
+                    None
+                }
+            }
+            Some(_) => {
+                errors.add("candidate_commit", "must be a commit SHA string");
+                None
+            }
+        };
+        let pending_request_id = match raw.pending_request_id {
+            None => {
+                errors.add("pending_request_id", "is required with candidate_commit");
+                None
+            }
+            Some(Value::String(text)) => match Uuid::parse_str(&text) {
+                Ok(id) if !id.is_nil() => Some(id),
+                _ => {
+                    errors.add("pending_request_id", "must be a non-nil UUID");
+                    None
+                }
+            },
+            Some(_) => {
+                errors.add("pending_request_id", "must be a UUID string");
+                None
+            }
+        };
+        errors.finish()?;
+        let (Some(commit), Some(pending_request_id)) = (commit, pending_request_id) else {
+            unreachable!("every missing or invalid recovery field added an error");
+        };
+        Ok(Self::Recover(FinishRecovery {
+            commit,
+            pending_request_id,
+        }))
+    }
+}
+
 /// Output of a `tasks.finish` Operation.
 #[derive(Debug, Serialize)]
 pub(crate) struct FinishOutcome {
@@ -3687,11 +3809,32 @@ enum TurnPlan {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoverFinishPlan {
+    agent_id: i64,
+    instance_id: i64,
+    branch: String,
+    base: Commit,
+    commit: Commit,
+    pending_request_id: Uuid,
+    settlement_id: Option<String>,
+}
+
+struct RecoveryTarget {
+    base_branch: String,
+}
+
+enum RecoveryCommit {
+    Committed,
+    AlreadyFinishing(Commit),
+}
+
 enum FinishPlan {
     Transition {
         agent_id: i64,
         candidate: InteractiveCandidate,
     },
+    Recover(RecoverFinishPlan),
     AlreadyFinishing(Commit),
 }
 
@@ -4023,7 +4166,413 @@ pub(crate) async fn interactive_turn(
     }
 }
 
-async fn plan_interactive_finish(task: &Row) -> HostResult<FinishPlan> {
+fn recovery_not_applicable(message: &'static str) -> Refusal {
+    Refusal::conflict("tasks.recovery_not_applicable", message)
+}
+
+/// A run can end while delegated work is still active. Only `WorkSettled` clears that thread.
+fn check_buffered_activity(buffered: &[BufferedObservation]) -> HostResult<()> {
+    #[derive(Default)]
+    struct ThreadState<'a> {
+        open_requests: Vec<&'a str>,
+        active: bool,
+    }
+    let mut threads: std::collections::BTreeMap<&str, ThreadState<'_>> =
+        std::collections::BTreeMap::new();
+    for item in buffered {
+        let state = threads.entry(item.thread_id.as_str()).or_default();
+        match &item.event {
+            Event::Input { request_id, .. } | Event::Approval { request_id, .. } => {
+                if !state.open_requests.contains(&request_id.as_str()) {
+                    state.open_requests.push(request_id.as_str());
+                }
+                state.active = true;
+            }
+            Event::Cleared { request_id } => {
+                state.open_requests.retain(|id| *id != request_id.as_str());
+                state.active = true;
+            }
+            Event::TurnFinished { .. } | Event::TurnFailed { .. } | Event::WaitRefused { .. } => {
+                state.active = true;
+            }
+            Event::WorkSettled { .. } => {
+                state.open_requests.clear();
+                state.active = false;
+            }
+        }
+    }
+    if threads
+        .values()
+        .any(|state| !state.open_requests.is_empty())
+    {
+        return Err(Refusal::conflict(
+            "tasks.awaiting_input",
+            "A buffered Conn observation shows a thread on the task Instance waiting for input or approval. Resolve it before finishing.",
+        ));
+    }
+    if threads.values().any(|state| state.active) {
+        return Err(Refusal::conflict(
+            "tasks.turn_in_progress",
+            "A buffered Conn observation shows unsettled activity on the task Instance. Wait for it to settle before finishing.",
+        ));
+    }
+    Ok(())
+}
+
+/// Read the exact handoff file after settlement, outside the workflow transaction.
+/// A missing receipt is expected when recovering an unacknowledged initial dispatch.
+async fn check_recovery_receipt(host: &dyn Host, plan: &RecoverFinishPlan) -> HostResult<()> {
+    if plan.settlement_id.is_none() {
+        return Ok(());
+    }
+    let file = host
+        .task_receipt(TaskReceipt {
+            instance_id: u64::try_from(plan.instance_id).map_err(store::invalid_record)?,
+            handoff: plan.pending_request_id,
+        })
+        .await?;
+    if matches!(file, ReceiptFile::Missing) {
+        return Ok(());
+    }
+    let delivery = receipt::read::<Delivery>(&file)
+        .map_err(|error| Refusal::conflict("tasks.recovery_conflict", error))?;
+    if delivery.candidate_commit != plan.commit {
+        return Err(Refusal::conflict(
+            "tasks.recovery_conflict",
+            format!(
+                "The delivery receipt for pending request {} names commit {}, not {}.",
+                plan.pending_request_id,
+                delivery.candidate_commit.as_str(),
+                plan.commit.as_str(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn plan_interactive_finish_recovery(
+    task: &Row,
+    workflow: &Workflow,
+    interactive: &InteractiveWorkflow,
+    recovery: &FinishRecovery,
+) -> HostResult<FinishPlan> {
+    if let Some(finished) = &interactive.finished_commit {
+        if finished == &recovery.commit
+            && interactive.recovered_request_id == Some(recovery.pending_request_id)
+        {
+            return Ok(FinishPlan::AlreadyFinishing(finished.clone()));
+        }
+        return Err(Refusal::conflict(
+            "tasks.already_finishing",
+            "The interactive task is already finishing and does not match the supplied recovery commit and pending_request_id.",
+        ));
+    }
+    if matches!(workflow.step, Step::Checking { .. } | Step::Approved(_)) {
+        return Err(Refusal::conflict(
+            "tasks.already_finishing",
+            "The interactive task is already finishing and does not match the supplied recovery commit and pending_request_id.",
+        ));
+    }
+    if tasks::status_of(task)? != TaskStatus::Running {
+        return Err(Refusal::conflict(
+            "tasks.not_finishable",
+            "Finish an interactive task while it is running and idle.",
+        ));
+    }
+    if task.merged_at.is_some() || publish::started(task.id).await? {
+        return Err(Refusal::conflict(
+            "tasks.not_finishable",
+            "Cannot recover a task whose publication or merge has already started.",
+        ));
+    }
+    let Step::Agent(active) = &workflow.step else {
+        return Err(recovery_not_applicable(
+            "The interactive task already has an acknowledged idle turn; use task:finish without recovery fields.",
+        ));
+    };
+    if awaiting_input(task, active) {
+        return Err(Refusal::conflict(
+            "tasks.awaiting_input",
+            "The interactive agent is waiting for input or approval in Conn. Resolve it before finishing.",
+        ));
+    }
+    if terminal_turn_failed(active) {
+        return Err(recovery_not_applicable(
+            "The latest interactive turn was accepted and failed; explicit recovery applies only to an unacknowledged initial dispatch.",
+        ));
+    }
+    let Turn::Pending {
+        request_id,
+        prompt,
+        event_id,
+        buffered,
+    } = &active.turn
+    else {
+        return Err(Refusal::conflict(
+            "tasks.turn_in_progress",
+            "An interactive agent turn is already running or was acknowledged; explicit recovery is not applicable.",
+        ));
+    };
+    if prompt.is_none() || event_id.is_some() {
+        return Err(recovery_not_applicable(
+            "Explicit commit recovery applies only to the initial interactive dispatch, not a follow-up or event-triggered turn.",
+        ));
+    }
+    if task
+        .attention
+        .as_ref()
+        .is_none_or(|attention| attention.reason != AttentionReason::TurnFailed)
+    {
+        return Err(recovery_not_applicable(
+            "Explicit commit recovery requires the task to be in interactive dispatch_failed state.",
+        ));
+    }
+    let untouched_initial = workflow.work == task.id
+        && interactive.turns == 0
+        && interactive.last_request.is_none()
+        && interactive.last_run_id.is_none()
+        && workflow.merge_round.is_none()
+        && workflow.feedback_base.is_none()
+        && workflow.correction.is_none()
+        && workflow.publish_operation.is_none()
+        && workflow.review_approval_id.is_none()
+        && workflow.review.is_unset()
+        && workflow.check_failures == 0
+        && workflow.last_failed_check_commit.is_none()
+        && workflow.checked_mode.is_none()
+        && workflow.conflict_implementer.is_none()
+        && active.candidate.is_none()
+        && !active.nudged
+        && active.settled.is_empty()
+        && active.handoffs.is_empty();
+    if !untouched_initial {
+        return Err(recovery_not_applicable(
+            "Explicit commit recovery applies only to an initial interactive dispatch_failed turn with zero acknowledged turns.",
+        ));
+    }
+    if *request_id != recovery.pending_request_id {
+        return Err(Refusal::conflict(
+            "tasks.pending_request_mismatch",
+            "The supplied pending_request_id does not match the task's current unacknowledged dispatch.",
+        ));
+    }
+    check_buffered_activity(buffered)?;
+    let agent = store::agent(active.id).await?;
+    if agent.role != Role::Implementer
+        || agent.scope_id != task.id
+        || agent.conversation_id.is_some()
+        || agent.environment_id.is_some()
+        || agent.state != AgentState::Failed.as_str()
+    {
+        return Err(recovery_not_applicable(
+            "Explicit commit recovery requires the unacknowledged initial implementer agent in failed state with no Conn conversation.",
+        ));
+    }
+    if crate::roles::has_accepted_turn(active.id).await? {
+        return Err(recovery_not_applicable(
+            "The interactive implementer already has an accepted turn.",
+        ));
+    }
+    if store::has_handoffs(task.id).await? {
+        return Err(recovery_not_applicable(
+            "The task already has recorded handoffs.",
+        ));
+    }
+    if !tasks_store::subtasks(task.id).await?.is_empty() {
+        return Err(recovery_not_applicable(
+            "Explicit commit recovery does not apply to a task with subtasks.",
+        ));
+    }
+    let binding = tasks_store::task_instance(task.id).await?.ok_or_else(|| {
+        Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task has no active Instance.",
+        )
+    })?;
+    let instance_id = binding.instance_id.ok_or_else(|| {
+        Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task has no active Instance.",
+        )
+    })?;
+    if tasks_store::wake_requested(task.id).await? {
+        return Err(Refusal::conflict(
+            "tasks.instance_waking",
+            "A wake is already pending for the task Instance; wait for it to finish before recovering.",
+        ));
+    }
+    let checkout = store::checkout(task.id).await?.ok_or_else(|| {
+        Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task has no active Instance.",
+        )
+    })?;
+    if checkout.branch.as_deref() != Some(binding.name.as_str()) {
+        return Err(Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task Instance does not hold its reserved task branch.",
+        ));
+    }
+    let base = checkout.base.ok_or_else(|| {
+        Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task Instance has no recorded starting commit baseline.",
+        )
+    })?;
+    if recovery.commit == base {
+        return Err(Refusal::conflict(
+            "tasks.recovery_empty_candidate",
+            format!(
+                "The candidate commit matches the task Instance's starting commit ({}); nothing new to finish.",
+                base.as_str(),
+            ),
+        ));
+    }
+    Ok(FinishPlan::Recover(RecoverFinishPlan {
+        agent_id: active.id,
+        instance_id,
+        branch: binding.name,
+        base,
+        commit: recovery.commit.clone(),
+        pending_request_id: recovery.pending_request_id,
+        // With no unsettled thread, the last buffered event must be a settlement.
+        // Include its identity in the transaction recheck in case a new settle arrived.
+        settlement_id: buffered.last().map(|item| item.event_id.clone()),
+    }))
+}
+
+async fn recovery_target(
+    host: &dyn Host,
+    task: &Row,
+    plan: &RecoverFinishPlan,
+) -> HostResult<RecoveryTarget> {
+    if wake::running(host, task.id).await?.is_some() {
+        return Err(Refusal::conflict(
+            "tasks.instance_waking",
+            "A wake is running for the task Instance; wait for it to finish before recovering.",
+        ));
+    }
+    let Some(facts) = host.instance(plan.instance_id).await? else {
+        return Err(Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The provisioned task Instance is no longer active.",
+        ));
+    };
+    if facts.production
+        || !facts.restricted
+        || facts.project_id != task.project_id
+        || facts.status != "active"
+        || facts.branch.as_deref() != Some(plan.branch.as_str())
+    {
+        return Err(Refusal::conflict(
+            "tasks.instance_unavailable",
+            "Recovery requires an active restricted task Instance on its reserved task branch.",
+        ));
+    }
+    if facts.power != "awake" {
+        return Err(Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task Instance must be awake to verify the recovered commit.",
+        ));
+    }
+    if facts.busy {
+        return Err(Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task Instance is busy with another Operation.",
+        ));
+    }
+    if !host
+        .node(&facts.node)
+        .await?
+        .is_some_and(|node| node.online)
+    {
+        return Err(Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The node hosting the task Instance is offline.",
+        ));
+    }
+    let base_branch = host
+        .project_by_id(task.project_id)
+        .await?
+        .and_then(|project| project.default_branch)
+        .unwrap_or_default();
+    if base_branch == plan.branch {
+        return Err(Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task branch matches the Project's default branch.",
+        ));
+    }
+    Ok(RecoveryTarget { base_branch })
+}
+
+fn recovery_checkout_refusal(
+    branch: &str,
+    base: &Commit,
+    commit: &Commit,
+    output: &str,
+) -> Refusal {
+    let trimmed = output.trim();
+    let message = if trimmed == CHECK_ANCESTRY_REFUSED {
+        format!(
+            "The candidate commit {} does not descend from the task Instance's starting commit {}.",
+            commit.as_str(),
+            base.as_str(),
+        )
+    } else if trimmed.is_empty() {
+        format!(
+            "The task checkout on branch '{branch}' did not match clean commit {}.",
+            commit.as_str(),
+        )
+    } else {
+        format!(
+            "The task checkout on branch '{branch}' did not match clean commit {}: {}",
+            commit.as_str(),
+            receipt::clip(trimmed, MAX_RECOVERY_CHECK_DETAIL),
+        )
+    };
+    Refusal::conflict("tasks.recovery_checkout_mismatch", message)
+}
+
+async fn finish_already_finishing(
+    host: &Arc<dyn Host>,
+    task: i64,
+    commit: Commit,
+) -> HostResult<FinishOutcome> {
+    if let Some(pending) = pending_check(task).await? {
+        if let Some(op_id) = pending.operation
+            && host
+                .operation(op_id)
+                .await?
+                .is_some_and(|op| op.status == OperationStatus::Running)
+        {
+            return Ok(FinishOutcome {
+                task_id: task,
+                candidate_commit: pending.commit,
+                check_operation_id: Some(op_id),
+                already_finishing: true,
+            });
+        }
+        check::start(host, task, pending).await?;
+        let op_id = pending_check(task).await?.and_then(|p| p.operation);
+        return Ok(FinishOutcome {
+            task_id: task,
+            candidate_commit: commit,
+            check_operation_id: op_id,
+            already_finishing: true,
+        });
+    }
+    Ok(FinishOutcome {
+        task_id: task,
+        candidate_commit: commit,
+        check_operation_id: None,
+        already_finishing: true,
+    })
+}
+
+async fn plan_interactive_finish(
+    task: &Row,
+    input: &InteractiveFinishInput,
+) -> HostResult<FinishPlan> {
     require_interactive(task)?;
     let status = tasks::status_of(task)?;
     if status.ended() || matches!(status, TaskStatus::Backlog | TaskStatus::Todo) {
@@ -4050,6 +4599,9 @@ async fn plan_interactive_finish(task: &Row) -> HostResult<FinishPlan> {
             "The task workflow is not in interactive mode.",
         ));
     };
+    if let InteractiveFinishInput::Recover(recovery) = input {
+        return plan_interactive_finish_recovery(task, &workflow, interactive, recovery).await;
+    }
     if let Some(finished) = &interactive.finished_commit {
         return Ok(FinishPlan::AlreadyFinishing(finished.clone()));
     }
@@ -4123,47 +4675,113 @@ async fn plan_interactive_finish(task: &Row) -> HostResult<FinishPlan> {
 }
 
 /// Validates whether `task` can be finished now (or confirms an in-progress finish).
-pub(crate) async fn check_interactive_finish(task: &Row) -> HostResult<()> {
-    let _ = plan_interactive_finish(task).await?;
+///
+/// # Errors
+///
+/// Refuses invalid lifecycle states, active or unacknowledged turns on normal Finish, or unmet
+/// recovery preconditions (including instance availability) on opt-in recovery.
+pub(crate) async fn check_interactive_finish(
+    host: &dyn Host,
+    task: &Row,
+    input: &InteractiveFinishInput,
+) -> HostResult<()> {
+    if let FinishPlan::Recover(plan) = plan_interactive_finish(task, input).await? {
+        let _ = recovery_target(host, task, &plan).await?;
+        check_recovery_receipt(host, &plan).await?;
+    }
     Ok(())
 }
 
 /// Hands one stable interactive candidate commit to the guarded check -> independent review -> publication flow once.
+///
+/// # Errors
+///
+/// Refuses when finish preconditions or (for opt-in recovery) isolated checkout/baseline verification fail.
 pub(crate) async fn interactive_finish(
     host: &Arc<dyn Host>,
     task: i64,
+    input: InteractiveFinishInput,
 ) -> HostResult<FinishOutcome> {
     let group = tasks::find(task).await?;
-    match plan_interactive_finish(&group).await? {
-        FinishPlan::AlreadyFinishing(commit) => {
-            if let Some(pending) = pending_check(task).await? {
-                if let Some(op_id) = pending.operation
-                    && host
-                        .operation(op_id)
-                        .await?
-                        .is_some_and(|op| op.status == OperationStatus::Running)
-                {
-                    return Ok(FinishOutcome {
-                        task_id: task,
-                        candidate_commit: pending.commit,
-                        check_operation_id: Some(op_id),
-                        already_finishing: true,
-                    });
-                }
-                check::start(host, task, pending).await?;
-                let op_id = pending_check(task).await?.and_then(|p| p.operation);
-                return Ok(FinishOutcome {
-                    task_id: task,
-                    candidate_commit: commit,
-                    check_operation_id: op_id,
-                    already_finishing: true,
-                });
+    match plan_interactive_finish(&group, &input).await? {
+        FinishPlan::AlreadyFinishing(commit) => finish_already_finishing(host, task, commit).await,
+        FinishPlan::Recover(plan) => {
+            let target = recovery_target(&**host, &group, &plan).await?;
+            // Reuse the existing isolated `instance.check` RPC with `command: None` and
+            // `merge_round` pinned to `starting_commit` to prove reserved branch, clean HEAD,
+            // and strict ancestry without running a command or changing the agent protocol.
+            let baseline = MergeRound {
+                head: plan.base.clone(),
+                base: plan.base.clone(),
+                base_branch: target.base_branch,
+            };
+            let checked = host
+                .instance_check(plan.instance_id, plan.commit.clone(), None, Some(baseline))
+                .await?;
+            if checked.exit_code != 0 {
+                return Err(recovery_checkout_refusal(
+                    &plan.branch,
+                    &plan.base,
+                    &plan.commit,
+                    &checked.output,
+                ));
             }
+            let _ = recovery_target(&**host, &group, &plan).await?;
+            check_recovery_receipt(&**host, &plan).await?;
+            let committed = tasks::transaction(async {
+                let fresh = tasks::find(task).await?;
+                match plan_interactive_finish(&fresh, &input).await? {
+                    FinishPlan::AlreadyFinishing(commit) => {
+                        return Ok(RecoveryCommit::AlreadyFinishing(commit));
+                    }
+                    FinishPlan::Recover(rechecked) if rechecked == plan => {}
+                    FinishPlan::Recover(_) | FinishPlan::Transition { .. } => {
+                        return Err(recovery_not_applicable(
+                            "The task state changed while verifying the candidate checkout; nothing was updated.",
+                        ));
+                    }
+                }
+                let mut workflow = store::workflow(task)
+                    .await?
+                    .ok_or_else(|| store::invalid_record("missing interactive task workflow"))?;
+                let interactive = workflow.interactive.as_mut().ok_or_else(|| {
+                    store::invalid_record("missing interactive task workflow state")
+                })?;
+                interactive.finished_commit = Some(plan.commit.clone());
+                interactive.recovered_request_id = Some(plan.pending_request_id);
+                workflow.step = Step::Checking {
+                    handoff: RECOVERED_HANDOFF,
+                    commit: plan.commit.clone(),
+                    operation: None,
+                };
+                store::state(plan.agent_id, AgentState::Done).await?;
+                tasks_store::clear(task, Utc::now()).await?;
+                store::save(task, &workflow).await?;
+                changed(task).await?;
+                Ok(RecoveryCommit::Committed)
+            })
+            .await?;
+            if let RecoveryCommit::AlreadyFinishing(commit) = committed {
+                return finish_already_finishing(host, task, commit).await;
+            }
+            tracing::info!(
+                task,
+                agent_id = plan.agent_id,
+                instance_id = plan.instance_id,
+                branch = %plan.branch,
+                base = %plan.base.as_str(),
+                commit = %plan.commit.as_str(),
+                pending_request_id = %plan.pending_request_id,
+                "Recovered verified interactive task-branch commit into checking"
+            );
+            let pending = pending_check(task).await?.ok_or_else(stale_check)?;
+            check::start(host, task, pending).await?;
+            let op_id = pending_check(task).await?.and_then(|p| p.operation);
             Ok(FinishOutcome {
                 task_id: task,
-                candidate_commit: commit,
-                check_operation_id: None,
-                already_finishing: true,
+                candidate_commit: plan.commit,
+                check_operation_id: op_id,
+                already_finishing: false,
             })
         }
         FinishPlan::Transition {
@@ -4348,6 +4966,9 @@ mod blocked_review_tests;
 
 #[cfg(test)]
 mod wake_tests;
+
+#[cfg(test)]
+mod finish_recovery_tests;
 
 #[cfg(test)]
 mod context_tests;

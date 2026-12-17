@@ -29,13 +29,14 @@ HUB = "hub-linux-x86_64"
 TECHNICIANS = ["technician-darwin-arm64", "technician-linux-x86_64"]
 STATIONS = ["station-darwin-arm64", "station-linux-x86_64"]
 COMMANDERS = ["commander-darwin-arm64", "commander-ios-arm64"]
+ORBIT_APP = "orbit-darwin-arm64"
 VERSION = "0.0.0-preview.4"
 # The versions each artifact last changed in, in the fictional previous release 0.0.0-fixture.3.
 LAST_CHANGED = {
     HUB: "0.0.0-fixture.3", "technician-linux-x86_64": "0.0.0-fixture.3",
     "technician-darwin-arm64": "0.0.0-fixture.3", "station-linux-x86_64": "0.0.0-fixture.2",
     "station-darwin-arm64": "0.0.0-fixture.2", "commander-darwin-arm64": "0.0.0-fixture.1",
-    "commander-ios-arm64": "0.0.0-fixture.2",
+    "commander-ios-arm64": "0.0.0-fixture.2", ORBIT_APP: "0.0.0-fixture.2",
 }
 PREVIOUS = "0.0.0-fixture.3"
 IDENTITY = {

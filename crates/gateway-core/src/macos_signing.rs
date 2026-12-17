@@ -225,6 +225,9 @@ pub enum ReleaseTarget {
     /// `conn-cef-renderer`) — operable `.app` release target gated on a Hub-verified
     /// [`SignedCefRuntimeBinding`].
     Commander,
+    /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, 0 helpers, 0 entitlements) —
+    /// operable `.app` release target.
+    OrbitApp,
 }
 
 /// Closed set of Hub-recognized standalone macOS arm64 executable targets under
@@ -351,6 +354,19 @@ const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
     ],
 };
 
+const ORBIT_APP_POLICY: ApprovedPolicy = ApprovedPolicy {
+    target: ReleaseTarget::OrbitApp,
+    id: "orbit-app",
+    repository: APPROVED_REPOSITORY,
+    signing_node: APPROVED_SIGNING_NODE,
+    team_id: APPROVED_TEAM_ID,
+    certificate_class: APPROVED_CERTIFICATE_CLASS,
+    developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
+    developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
+    bundle: ApprovedBundle::Orbit,
+    helpers: &[],
+};
+
 const DARWIN_TECHNICIAN_POLICY: ApprovedBinaryPolicy = ApprovedBinaryPolicy {
     target: BinaryTarget::DarwinTechnician,
     id: "darwin-technician",
@@ -382,6 +398,7 @@ impl ReleaseTarget {
         match self {
             Self::AgentStation => &AGENT_STATION_POLICY,
             Self::Commander => &COMMANDER_POLICY,
+            Self::OrbitApp => &ORBIT_APP_POLICY,
         }
     }
 
@@ -1340,6 +1357,7 @@ impl ApprovedArtifact {
             Self::App(release) => match release.target() {
                 ReleaseTarget::AgentStation => RetainedTarget::AgentStation,
                 ReleaseTarget::Commander => RetainedTarget::Commander,
+                ReleaseTarget::OrbitApp => RetainedTarget::OrbitApp,
             },
             Self::Binary(release) => match release.target() {
                 BinaryTarget::DarwinTechnician => RetainedTarget::DarwinTechnician,

@@ -262,6 +262,8 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         .await?,
         commander: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Commander)
             .await?,
+        orbit_app: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::OrbitApp)
+            .await?,
     })
 }
 
@@ -738,6 +740,7 @@ pub(crate) fn extract_and_bind_artifact_zip(
         SigningProduct::Commander => {
             extract_commander_outer_zip(candidate, &mut archive, expected_cef)
         }
+        SigningProduct::OrbitApp => extract_orbit_outer_zip(candidate, &mut archive),
     }
 }
 
@@ -1496,6 +1499,273 @@ fn verify_commander_unsigned_zip(
     Ok(())
 }
 
+fn extract_orbit_outer_zip(
+    candidate: &VerifiedCiSigningInput,
+    archive: &mut zip::ZipArchive<File>,
+) -> Result<BoundSigningInput, SignError> {
+    let max_zip = candidate.product.contract().max_inner_payload_bytes;
+    let mut entries = read_checked_flat_zip_entries(archive, 1, |name| {
+        if name.starts_with("orbit-") && name.ends_with("-macos-arm64-unsigned.zip") {
+            Ok(max_zip)
+        } else {
+            Err(SignError::ArchiveInvalid(format!(
+                "unexpected file {name:?} in verified Orbit signing artifact"
+            )))
+        }
+    })?;
+    let (zip_name, zip_bytes) = entries
+        .pop()
+        .ok_or_else(|| SignError::ArchiveInvalid("missing Orbit unsigned ZIP".into()))?;
+
+    let version = zip_name
+        .strip_prefix("orbit-")
+        .and_then(|rest| rest.strip_suffix("-macos-arm64-unsigned.zip"))
+        .ok_or_else(|| {
+            SignError::ArchiveInvalid(format!("unexpected Orbit ZIP name {zip_name:?}"))
+        })?
+        .to_owned();
+    if !is_valid_release_version(&version) {
+        return Err(SignError::ValidationFailed(format!(
+            "invalid Orbit release version {version:?} in {zip_name:?}"
+        )));
+    }
+    if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
+        return Err(SignError::ArchiveInvalid(
+            "extracted Orbit unsigned archive is missing PK local ZIP header".into(),
+        ));
+    }
+
+    verify_orbit_unsigned_zip(&zip_bytes, &version, &candidate.source_commit)?;
+
+    let actual_bytes = zip_bytes.len() as u64;
+    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
+    let actual_sha = Sha256Hex::parse(&actual_sha_hex)
+        .ok_or_else(|| SignError::Internal("computed Orbit SHA-256 invalid".into()))?;
+    let release = ApprovedRelease::new(
+        ReleaseTarget::OrbitApp,
+        APPROVED_REPOSITORY,
+        version,
+        candidate.source_commit.clone(),
+        actual_sha.clone(),
+    )?;
+
+    Ok(BoundSigningInput {
+        artifact: ApprovedArtifact::App(release),
+        input_sha256: actual_sha,
+        input_bytes: actual_bytes,
+        payload_bytes: zip_bytes,
+    })
+}
+
+fn verify_orbit_unsigned_zip(
+    zip_bytes: &[u8],
+    expected_version: &str,
+    expected_commit: &str,
+) -> Result<(), SignError> {
+    let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|err| {
+        SignError::ArchiveInvalid(format!("Orbit inner archive is not a valid ZIP: {err}"))
+    })?;
+    if inner.is_empty() || inner.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Orbit inner ZIP entry count {} must be within 1..={MAX_ARCHIVE_ENTRIES}",
+            inner.len()
+        )));
+    }
+
+    let policy = ReleaseTarget::OrbitApp.policy();
+    let app_prefix = format!("{}/", policy.bundle_name());
+    let macos_prefix = format!("{app_prefix}Contents/MacOS/");
+    let info_plist_path = format!("{app_prefix}Contents/Info.plist");
+    let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
+
+    let mut seen_names = HashSet::with_capacity(inner.len());
+    let mut macos_entries = BTreeSet::new();
+    let mut info_plist_bytes: Option<Vec<u8>> = None;
+    let mut icon_present = false;
+
+    for index in 0..inner.len() {
+        let mut entry = inner.by_index(index).map_err(|err| {
+            SignError::ArchiveInvalid(format!("read Orbit inner ZIP entry {index}: {err}"))
+        })?;
+        let name = entry
+            .name()
+            .map_err(|err| {
+                SignError::ArchiveInvalid(format!(
+                    "invalid Orbit inner ZIP entry name at {index}: {err}"
+                ))
+            })?
+            .into_owned();
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.as_bytes().contains(&0)
+            || name.split('/').any(|seg| seg == "..")
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unsafe path {name:?} in Orbit unsigned ZIP"
+            )));
+        }
+        let folded_name = name.trim_end_matches('/').to_ascii_lowercase();
+        if !seen_names.insert(folded_name) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "duplicate or case-colliding entry {name:?} in Orbit unsigned ZIP"
+            )));
+        }
+        if entry.is_symlink() {
+            return Err(SignError::ArchiveInvalid(format!(
+                "symlink entry {name:?} refused in Orbit unsigned ZIP"
+            )));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind != 0 && kind != 0o100_000 && kind != 0o040_000 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "non-regular entry {name:?} (mode {mode:#o}) in Orbit unsigned ZIP"
+                )));
+            }
+        }
+        if name.contains("_CodeSignature") {
+            return Err(SignError::PolicyViolation(format!(
+                "unsigned Orbit ZIP unexpectedly contains code signature metadata {name:?}"
+            )));
+        }
+        if name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("._"))
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "AppleDouble entry {name:?} refused in Orbit unsigned ZIP"
+            )));
+        }
+        if name != policy.bundle_name() && !name.starts_with(&app_prefix) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unexpected top-level entry {name:?} outside {app_prefix:?} in Orbit unsigned ZIP"
+            )));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+
+        if let Some(rel) = name.strip_prefix(&macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under Contents/MacOS/"
+                )));
+            }
+            macos_entries.insert(rel.to_owned());
+        } else if name == info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Orbit Info.plist size {declared} must be within 1..={MAX_COMMANDER_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read Orbit Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "Orbit Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            info_plist_bytes = Some(raw);
+        } else if name == icon_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_ARCHIVE_BYTES {
+                return Err(SignError::PolicyViolation(format!(
+                    "Orbit app icon {icon_path:?} size {declared} must be non-empty and within bounds"
+                )));
+            }
+            let mut probe = [0u8; 4];
+            let read = entry.read(&mut probe).map_err(|err| {
+                SignError::ArchiveInvalid(format!("read Orbit app icon {icon_path:?}: {err}"))
+            })?;
+            if read == 0 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Orbit app icon {icon_path:?} extracted empty despite header size {declared}"
+                )));
+            }
+            icon_present = true;
+        }
+    }
+
+    if !icon_present {
+        return Err(SignError::PolicyViolation(format!(
+            "Orbit unsigned ZIP is missing required app icon {icon_path}"
+        )));
+    }
+
+    let expected_macos: BTreeSet<String> = [policy.bundle.executable_name().to_owned()].into();
+    if macos_entries != expected_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "Orbit Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
+        )));
+    }
+
+    let Some(plist_raw) = info_plist_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Orbit unsigned ZIP is missing {info_plist_path}"
+        )));
+    };
+    let plist_xml = std::str::from_utf8(&plist_raw).map_err(|_| {
+        SignError::PolicyViolation("Orbit Info.plist is not valid UTF-8 XML".into())
+    })?;
+    let plist = parse_top_level_plist_values(plist_xml)?;
+
+    let require_str = |key: &str, want: &str| -> Result<(), SignError> {
+        match plist.strings.get(key).map(String::as_str) {
+            Some(actual) if actual == want => Ok(()),
+            Some(actual) => Err(SignError::PolicyViolation(format!(
+                "Orbit Info.plist {key} ({actual:?}) does not match expected {want:?}"
+            ))),
+            None => Err(SignError::PolicyViolation(format!(
+                "Orbit Info.plist is missing required string key {key}"
+            ))),
+        }
+    };
+    require_str("CFBundleIdentifier", policy.bundle_id())?;
+    require_str("CFBundleExecutable", policy.bundle.executable_name())?;
+    require_str("CFBundlePackageType", "APPL")?;
+    require_str("CFBundleShortVersionString", expected_version)?;
+    require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
+    match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        Some(actual) if policy.bundle.matches_icon_plist_value(actual) => {}
+        Some(actual) => {
+            return Err(SignError::PolicyViolation(format!(
+                "Orbit Info.plist CFBundleIconFile ({actual:?}) does not match expected {:?}",
+                policy.bundle.icon_name()
+            )));
+        }
+        None => {
+            return Err(SignError::PolicyViolation(
+                "Orbit Info.plist is missing required string key CFBundleIconFile".into(),
+            ));
+        }
+    }
+
+    for key in &plist.present_keys {
+        let lower = key.to_ascii_lowercase();
+        if key != policy.bundle.source_commit_plist_key()
+            && (lower.starts_with("orbit")
+                || lower.contains("cef")
+                || lower.contains("chromium")
+                || lower.contains("bootstrap"))
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "Orbit Info.plist contains disallowed key {key:?}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 struct TopLevelPlistValues {
     present_keys: BTreeSet<String>,
     strings: BTreeMap<String, String>,
@@ -1874,7 +2144,7 @@ pub(crate) async fn check_signing_fleet_ready(
             )
             .await;
         }
-        SigningProduct::Commander => {
+        SigningProduct::Commander | SigningProduct::OrbitApp => {
             // Commander capability depends strictly on the compatible Technician release selected
             // by this Hub's fleet rollout — never on Commander's own app `source_commit`, so
             // GPUI-only builds ahead of the last agent commit sign immediately without waiting for
@@ -3300,7 +3570,7 @@ where
             .await;
             if matches!(
                 candidate.product,
-                SigningProduct::AgentStation | SigningProduct::Commander
+                SigningProduct::AgentStation | SigningProduct::Commander | SigningProduct::OrbitApp
             ) {
                 crate::gateway_release::app_delivery::spawn_reconcile(
                     gateway.clone(),

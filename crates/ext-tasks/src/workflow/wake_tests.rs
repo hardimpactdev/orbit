@@ -28,17 +28,28 @@ use uuid::Uuid;
 use super::*;
 use crate::{lifecycle, model::SubtaskStatus};
 
-const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
-const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
-const NAME: &str = "task-1-copy";
-const INSTANCE: i64 = 41;
+pub(super) const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+pub(super) const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
+pub(super) const NAME: &str = "task-1-copy";
+pub(super) const INSTANCE: i64 = 41;
 /// GitHub's ID for the task's repository.
 const REPOSITORY_ID: i64 = 1_486_801_149;
 
+pub(super) type InstanceOverride = Box<dyn Fn(&mut InstanceFacts) + Send + Sync>;
+
+/// One `Host::instance_check` invocation recorded by [`Fake`].
+#[derive(Debug, Clone)]
+pub(super) struct CheckCall {
+    pub(super) instance: i64,
+    pub(super) candidate: Commit,
+    pub(super) command: Option<String>,
+    pub(super) merge_round: Option<MergeRound>,
+}
+
 /// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
 #[derive(Default)]
-struct Fake {
-    power: Mutex<&'static str>,
+pub(super) struct Fake {
+    pub(super) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
     /// While set, a wake waits for it, as one the node is still carrying out.
@@ -60,14 +71,16 @@ struct Fake {
     /// What a usage reading answers, while set; otherwise Conn has no metrics.
     metrics_reply: Mutex<Option<orbit_proto::rpc::TaskMetricsReply>>,
     /// Lock keys another request holds now: `try_lock` refuses them, as the Gateway does.
-    busy: Mutex<Vec<String>>,
+    pub(super) busy: Mutex<Vec<String>>,
     calls: Mutex<Vec<&'static str>>,
     /// The prompt of each agent turn sent, in order.
-    prompts: Mutex<Vec<String>>,
+    pub(super) prompts: Mutex<Vec<String>>,
     /// How the Conn Server refuses the next agent turns, while set.
-    turn_refusal: Mutex<Option<Refusal>>,
+    pub(super) turn_refusal: Mutex<Option<Refusal>>,
     /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
+    pub(super) task_lock_barriers: Mutex<HashMap<String, Arc<tokio::sync::Barrier>>>,
     operations: Mutex<Vec<Run>>,
     /// How GitHub refuses the next pull request publications, while set.
     publish_refusal: Mutex<Option<Refusal>>,
@@ -81,12 +94,18 @@ struct Fake {
     turn_status: Mutex<Option<TaskTurnStatus>>,
     /// While set, `Host::task_turn_status` waits for it (to test unlocked Conn RPC discipline).
     turn_status_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    turn_status_reads: std::sync::atomic::AtomicUsize,
+    pub(super) turn_status_reads: std::sync::atomic::AtomicUsize,
+    pub(super) node_offline: Mutex<bool>,
+    pub(super) instance_override: Mutex<Option<InstanceOverride>>,
+    pub(super) check_calls: Mutex<Vec<CheckCall>>,
+    pub(super) check_results: Mutex<std::collections::VecDeque<HostResult<Checked>>>,
+    pub(super) check_entered: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(super) check_gates: Mutex<std::collections::VecDeque<Option<Arc<tokio::sync::Notify>>>>,
     /// The receipt files in the task checkout by handoff ID, and the handoff IDs read, in order.
-    receipts: Mutex<HashMap<String, ReceiptFile>>,
-    receipt_reads: Mutex<Vec<String>>,
+    pub(super) receipts: Mutex<HashMap<String, ReceiptFile>>,
+    pub(super) receipt_reads: Mutex<Vec<String>>,
     /// How the node refuses receipt reads, while set.
-    receipt_refusal: Mutex<Option<Refusal>>,
+    pub(super) receipt_refusal: Mutex<Option<Refusal>>,
 }
 
 /// A task lock the Fake counts while it is held; it does not exclude anyone.
@@ -132,8 +151,18 @@ impl Fake {
     }
 
     /// The steps in the order they were called.
-    fn calls(&self) -> Vec<&'static str> {
+    pub(super) fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().unwrap().clone()
+    }
+
+    pub(super) fn check_operations(&self) -> Vec<Uuid> {
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.facts.kind == "tasks.check")
+            .map(|run| run.facts.id)
+            .collect()
     }
 
     fn find(&self, id: Uuid) -> Option<OperationFacts> {
@@ -146,7 +175,7 @@ impl Fake {
     }
 
     /// Waits for Operation `id`'s job to end and records its outcome.
-    async fn settle(&self, id: Uuid) -> Option<OperationFacts> {
+    pub(super) async fn settle(&self, id: Uuid) -> Option<OperationFacts> {
         let job = self
             .operations
             .lock()
@@ -169,7 +198,7 @@ impl Fake {
         self.find(id)
     }
 
-    fn host(self: &Arc<Self>) -> Arc<dyn Host> {
+    pub(super) fn host(self: &Arc<Self>) -> Arc<dyn Host> {
         let fake: Arc<Self> = Arc::clone(self);
         fake
     }
@@ -263,11 +292,12 @@ impl Host for Fake {
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
         let name = name.to_owned();
         let task_slots = *self.node_task_slots.lock().unwrap();
+        let online = !*self.node_offline.lock().unwrap();
         Box::pin(async move {
             Ok(Some(NodeFacts {
                 name,
                 platform: "linux".into(),
-                online: true,
+                online,
                 private_address: None,
                 wireguard_peer: false,
                 wireguard_address: None,
@@ -361,21 +391,23 @@ impl Host for Fake {
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         let power = self.power();
         let busy = *self.sleeping.lock().unwrap();
-        Box::pin(async move {
-            Ok(Some(InstanceFacts {
-                id,
-                project_id: 1,
-                node: "dev".into(),
-                name: NAME.into(),
-                branch: Some(NAME.into()),
-                domain: None,
-                production: false,
-                restricted: true,
-                status: "active".into(),
-                power,
-                busy,
-            }))
-        })
+        let mut facts = InstanceFacts {
+            id,
+            project_id: 1,
+            node: "dev".into(),
+            name: NAME.into(),
+            branch: Some(NAME.into()),
+            domain: None,
+            production: false,
+            restricted: true,
+            status: "active".into(),
+            power,
+            busy,
+        };
+        if let Some(adjust) = self.instance_override.lock().unwrap().as_ref() {
+            adjust(&mut facts);
+        }
+        Box::pin(async move { Ok(Some(facts)) })
     }
 
     fn instance_named<'a>(
@@ -418,17 +450,34 @@ impl Host for Fake {
 
     fn instance_check(
         &self,
-        _instance: i64,
-        _candidate: Commit,
-        _command: Option<String>,
-        _merge_round: Option<MergeRound>,
+        instance: i64,
+        candidate: Commit,
+        command: Option<String>,
+        merge_round: Option<MergeRound>,
     ) -> BoxFuture<'_, HostResult<Checked>> {
+        let entered = self.check_entered.lock().unwrap().clone();
+        let gate = self.check_gates.lock().unwrap().pop_front().flatten();
+        let queued = self.check_results.lock().unwrap().pop_front();
+        self.check_calls.lock().unwrap().push(CheckCall {
+            instance,
+            candidate,
+            command,
+            merge_round,
+        });
         Box::pin(async move {
             self.awake("instance.check_unavailable")?;
             self.called("instance_check");
-            Ok(Checked {
-                exit_code: 0,
-                output: String::new(),
+            if let Some(entered) = entered {
+                entered.notify_one();
+            }
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            queued.unwrap_or_else(|| {
+                Ok(Checked {
+                    exit_code: 0,
+                    output: String::new(),
+                })
             })
         })
     }
@@ -911,6 +960,7 @@ impl Host for Fake {
         _extension: &'static str,
         key: &str,
     ) -> BoxFuture<'a, HostResult<HostLock>> {
+        let barrier = self.task_lock_barriers.lock().unwrap().remove(key);
         // Only a task's wake lock is real here: one wake runs per task at a time.
         let wake = key.starts_with("wake:").then(|| {
             Arc::clone(
@@ -923,6 +973,9 @@ impl Host for Fake {
         });
         let locks = Arc::clone(&self.task_locks);
         Box::pin(async move {
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
             Ok(match wake {
                 Some(lock) => HostLock::new(lock.lock_owned().await),
                 None => HostLock::new(TaskLock::held(locks)),
@@ -1000,7 +1053,7 @@ impl TaskMergeQueue for MergeQueue {
 
 /// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it, and a
 /// [`MergeQueue`] that starts no round until a test gives it one.
-fn app() -> Application {
+pub(super) fn app() -> Application {
     crate::tests::app_with(|services| {
         services.instance(crate::wake::WakeState::default());
         services.instance(crate::park::ParkState::default());
@@ -1020,7 +1073,7 @@ fn app() -> Application {
 }
 
 /// The test's Fake, its task instance `power`.
-async fn fake(power: &'static str) -> Arc<Fake> {
+pub(super) async fn fake(power: &'static str) -> Arc<Fake> {
     let fake = laravel::container::resolve::<Fake>().await.unwrap();
     *fake.power.lock().unwrap() = power;
     fake.into()
@@ -1769,7 +1822,7 @@ async fn evidence_on_a_task_that_is_not_blocked_is_refused_before_not_ready(_app
 }
 
 /// An interactive task on its task instance with its first turn queued, as `task:start` leaves it.
-async fn interactive_started() -> Row {
+pub(super) async fn interactive_started() -> Row {
     tasks_store::sql(
         "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
     )
