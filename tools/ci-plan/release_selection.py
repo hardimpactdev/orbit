@@ -255,7 +255,7 @@ class ConnGraph:
 
 
 def load_conn(root):
-    return ConnGraph(root, {ws.key: surfaces.cargo_metadata(root, ws.dir) for ws in surfaces.CONN_WORKSPACES})
+    return ConnGraph(root, surfaces.load_all_metadata(root))
 
 
 def production_file(root, folder, targets, features, path):

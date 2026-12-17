@@ -41,6 +41,14 @@ on:
       docs:
         type: boolean
         default: false
+      api_runner:
+        description: Leased Linux runner for api job (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
+      contracts_runner:
+        description: Leased Linux runner for contracts job (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
       cold:
         description: Skip Rust cache restore
         type: boolean
@@ -106,10 +114,11 @@ jobs:
     name: Gateway API contract and decode-check
     if: inputs.gateway_api || inputs.decode_check
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && inputs.api_runner == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -117,6 +126,9 @@ jobs:
       && !endsWith(github.triggering_actor, '[bot]')
       && github.event.sender.type == 'User'
       && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'merge_group'
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
+      && github.actor_id == '18613261')
       || (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
       && github.event.pull_request.user.type == 'User'
@@ -148,7 +160,16 @@ jobs:
       || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
-      && github.event.sender.id == 118344674))
+      && github.event.sender.id == 118344674)
+      || (github.event_name == 'merge_group'
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
+      && github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && (github.triggering_actor == 'orbit-nckrtl[bot]'
+      || github.triggering_actor == 'nckrtl')
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173))
       && 'orbit-linux' || 'ubuntu-24.04'
       }}
     # A cold Orbit Gateway test build plus conn-gateway-api and conn-orbit.
@@ -203,12 +224,13 @@ jobs:
           umask 077
           work_root="$(mktemp -d /tmp/ol.XXXXXXXX)"
           chmod 700 "$work_root"
-          mkdir -m 700 "$work_root/root" "$work_root/contracts" "$work_root/conn" "$work_root/gateway-api" "$work_root/tmp"
+          mkdir -m 700 "$work_root/root" "$work_root/contracts" "$work_root/conn" "$work_root/gateway-api" "$work_root/negative" "$work_root/tmp"
           {
             echo "CARGO_TARGET_DIR=$work_root/root"
             echo "CONTRACTS_TARGET=$work_root/contracts"
             echo "CONN_ROOT_TARGET=$work_root/conn"
             echo "CONN_GATEWAY_API_TARGET=$work_root/gateway-api"
+            echo "CHECK_GATEWAY_NEGATIVE_TARGET=$work_root/negative"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"
           } >> "$GITHUB_ENV"
@@ -226,12 +248,13 @@ jobs:
           if (( used_kb > 28 * 1024 * 1024 || avail_kb < 20 * 1024 * 1024 )); then
             rm -rf -- "$warm_root"
           fi
-          mkdir -p "$warm_root/root" "$warm_root/contracts" "$warm_root/conn" "$warm_root/gateway-api"
+          mkdir -p "$warm_root/root" "$warm_root/contracts" "$warm_root/conn" "$warm_root/gateway-api" "$warm_root/negative"
           {
             echo "CARGO_TARGET_DIR=$warm_root/root"
             echo "CONTRACTS_TARGET=$warm_root/contracts"
             echo "CONN_ROOT_TARGET=$warm_root/conn"
             echo "CONN_GATEWAY_API_TARGET=$warm_root/gateway-api"
+            echo "CHECK_GATEWAY_NEGATIVE_TARGET=$warm_root/negative"
           } >> "$GITHUB_ENV"
       # The server's sealed test runner (conn/apps/server/.cargo/config.toml) runs on Node.
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -349,10 +372,11 @@ jobs:
     name: Contracts workspace and Cargo boundaries
     if: inputs.contracts
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && inputs.contracts_runner == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -360,6 +384,9 @@ jobs:
       && !endsWith(github.triggering_actor, '[bot]')
       && github.event.sender.type == 'User'
       && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'merge_group'
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
+      && github.actor_id == '18613261')
       || (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
       && github.event.pull_request.user.type == 'User'
@@ -391,7 +418,16 @@ jobs:
       || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'github-merge-queue[bot]'
-      && github.event.sender.id == 118344674))
+      && github.event.sender.id == 118344674)
+      || (github.event_name == 'merge_group'
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
+      && github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && (github.triggering_actor == 'orbit-nckrtl[bot]'
+      || github.triggering_actor == 'nckrtl')
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173))
       && 'orbit-linux' || 'ubuntu-24.04'
       }}
     timeout-minutes: 20

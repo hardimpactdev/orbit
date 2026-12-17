@@ -12,14 +12,63 @@ import unittest
 from unittest import mock
 
 import apple_signing_plan as asp
+import plan
 import release_selection as rs
+import surfaces
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+_CACHE: dict = {}
 real_graph = unittest.skipUnless(
     os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
     "reads the real Cargo graphs; set ORBIT_TEST_RELEASE_GRAPH=1",
 )
+
+
+def setUpModule():
+    real_conn, real_metadata, real_graphs, real_cm = (
+        rs.load_conn,
+        plan.metadata,
+        surfaces.load_graphs,
+        surfaces.cargo_metadata,
+    )
+    resolved_root = ROOT.resolve()
+
+    def load_conn(root):
+        key = ("conn", Path(root).resolve())
+        if key not in _CACHE:
+            _CACHE[key] = real_conn(root)
+        return _CACHE[key]
+
+    def metadata(root):
+        key = ("orbit", Path(root).resolve())
+        if key not in _CACHE:
+            _CACHE[key] = real_metadata(root)
+        return _CACHE[key]
+
+    def load_graphs(root):
+        key = ("graphs", Path(root).resolve())
+        if key not in _CACHE:
+            _CACHE[key] = real_graphs(root)
+        return _CACHE[key]
+
+    def cargo_metadata(root, folder):
+        resolved = Path(root).resolve()
+        if resolved == resolved_root:
+            key = ("cm", resolved, folder)
+            if key not in _CACHE:
+                _CACHE[key] = real_cm(root, folder)
+            return _CACHE[key]
+        return real_cm(root, folder)
+
+    for patcher in (
+        mock.patch.object(rs, "load_conn", load_conn),
+        mock.patch.object(plan, "metadata", metadata),
+        mock.patch.object(surfaces, "load_graphs", load_graphs),
+        mock.patch.object(surfaces, "cargo_metadata", cargo_metadata),
+    ):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 class EligibilityTests(unittest.TestCase):

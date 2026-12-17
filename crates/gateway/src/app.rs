@@ -894,6 +894,7 @@ mod tests {
             "DROP TABLE ci_scaleset_macos_assignments".to_owned(),
             "DROP TABLE ci_scaleset_macos_sets".to_owned(),
             "DROP TABLE ci_scaleset_proofs".to_owned(),
+            "DROP TABLE ci_runner_leases".to_owned(),
             "DROP TABLE ci_actions_jobs".to_owned(),
             "DROP TABLE ci_actions_attempts".to_owned(),
             "DROP TABLE ci_actions_sources".to_owned(),

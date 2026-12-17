@@ -409,6 +409,22 @@ impl Fake {
             .map(|file| ((file.uid, file.gid, file.mode), file.content.clone()))
     }
 
+    /// The file URL of every guest file, folder and link the fake holds, in order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn guest_file_urls(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("state")
+            .guest_files
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Every recorded exec stdin payload as `(instance, argv, stdin_bytes)`.
     ///
     /// # Panics
