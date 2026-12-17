@@ -95,6 +95,9 @@ jobs:
       actions: read
     outputs:
       run_attempt: ${{ steps.checks.outputs.run_attempt }}
+      merge_group_run: ${{ steps.checks.outputs.merge_group_run }}
+      merge_group_attempt: ${{ steps.checks.outputs.merge_group_attempt }}
+      merge_group_sha: ${{ steps.checks.outputs.merge_group_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,7 +110,10 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/ci-plan/github.py station-checks "$GITHUB_SHA" | tee "$RUNNER_TEMP/checks"
-          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          {
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            grep -E '^merge_group_(run|attempt|sha)=' "$RUNNER_TEMP/checks"
+          } >> "$GITHUB_OUTPUT"
           {
             echo "### Protected checks for \`$GITHUB_SHA\`"
             echo "ci.yml main push run $(sed -n 's/^main_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^main_attempt=//p' "$RUNNER_TEMP/checks"): Required checks passed"
@@ -121,14 +127,18 @@ jobs:
 
   build:
     name: Build Linux Station
-    needs: plan
-    if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true'
+    needs: [plan, checks]
+    if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true' && needs.checks.result == 'success'
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/station-linux-build.yml
     with:
       reproduce: false
       upload: true
+      promote_run_id: ${{ needs.checks.outputs.merge_group_run }}
+      promote_run_attempt: ${{ needs.checks.outputs.merge_group_attempt }}
+      promote_sha: ${{ needs.checks.outputs.merge_group_sha }}
 
   publish:
     name: Publish Linux Station archive
