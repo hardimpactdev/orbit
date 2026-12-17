@@ -1406,6 +1406,16 @@ impl ScheduledTasks {
                 "Expected a non-blank string for title and prompt".into(),
             ));
         }
+        // A scheduled task never binds a thread to an existing folder: that launch option is
+        // for a direct launch only. Refused before anything is saved or any secretRef is spent.
+        if matches!(
+            input.workspace_strategy,
+            OrchestrationV2ThreadLaunchWorkspaceStrategy::ExistingFolder(_)
+        ) {
+            return Err(Failure::Invalid(
+                "A scheduled task cannot use an existing folder as its workspace.".into(),
+            ));
+        }
         // A webhook schedule decodes here too, so its input errors come before the
         // destination check and before its secretRef is spent.
         let decoded = match schedule::decode_upsert_schedule(&input.schedule)

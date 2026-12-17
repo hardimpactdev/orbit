@@ -114,6 +114,41 @@ fn unknown_tag_is_an_error_not_a_guess() {
 }
 
 #[test]
+fn existing_folder_launch_strategy_decodes_and_unknown_tag_fails() {
+    use conn_contract::OrchestrationV2ThreadLaunchWorkspaceStrategy as Strategy;
+    let value = serde_json::json!({"type": "existing_folder", "folderPath": "/srv/work/a"});
+    let decoded: Strategy =
+        conn_contract::from_json(value.clone()).expect("existing_folder decodes");
+    match &decoded {
+        Strategy::ExistingFolder(folder) => assert_eq!(folder.folder_path, "/srv/work/a"),
+        other => panic!("wrong variant: {other:?}"),
+    }
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), value);
+
+    // The path is required, and an unknown tag is still refused.
+    let missing = serde_json::json!({"type": "existing_folder"});
+    assert!(conn_contract::from_json::<Strategy>(missing).is_err());
+    let unknown = serde_json::json!({"type": "existing_folder_nope", "folderPath": "/srv/work/a"});
+    assert!(conn_contract::from_json::<Strategy>(unknown).is_err());
+    let unknown = serde_json::json!({"type": "scratch_folder", "folderPath": "/srv/work/a"});
+    assert!(conn_contract::from_json::<Strategy>(unknown).is_err());
+
+    // The launch input carries it through unchanged.
+    let input = serde_json::json!({
+        "commandId": "c1",
+        "projectId": "p1",
+        "title": "t",
+        "modelSelection": {"instanceId": "i", "model": "m"},
+        "runtimeMode": "auto",
+        "interactionMode": "default",
+        "workspaceStrategy": value,
+    });
+    let decoded: conn_contract::OrchestrationV2ThreadLaunchInput =
+        conn_contract::from_json(input.clone()).expect("launch input decodes");
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), input);
+}
+
+#[test]
 fn optional_nullable_project_cleanup_preserves_missing_null_and_value() {
     use conn_contract::ServerSettingsProjectSettingsOverridesValue as Overrides;
     for value in [

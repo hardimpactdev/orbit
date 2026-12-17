@@ -68,6 +68,14 @@ The T3 sources are under `apps/server/src/orchestration-v2/` unless a path says 
 
 ## Behaviour worth knowing
 
+- **Launch in an existing folder** (`src/directory.rs`). `launch_thread` accepts the workspace
+  option `existing_folder` with a `folderPath`; a thread starts in that folder instead of a
+  worktree. `EngineConfig::folder_launch` guards every new directory-bound thread (launch and
+  `Engine::create_thread_in_folder`) and is off by default; saved bindings still resolve.
+  `directory::canonical_destination` (and `canonical_destination_async`) checks the path: it
+  must be absolute and an existing, readable directory. It resolves symlinks and strips trailing
+  separators, and the result is the stored `folderPath`. It creates nothing. Each turn and
+  restart check the folder again.
 - **Checkpoints** (`src/checkpoint.rs`, on with `EngineConfig::checkpoints`). A thread has one
   root scope in its run's folder. Before the provider gets a message the workspace is captured
   as the baseline (ordinal `run - 1`, 5 s budget). A provider turn that completes leaves the

@@ -392,6 +392,50 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Launch in an existing folder (Phase 2G-3, 2026-12-17)
+
+A thread can now start in a folder that already exists. `orchestration.launchThread` and the
+`conn_thread_launch` tool take a new workspace option: `existing_folder` with a `folderPath`
+(`{type, folderPath}`). It is a distinct option, not a flag on another one. An older server
+rejects the unknown option, so a new client cannot start a thread in the wrong place by mistake.
+The engine switch `EngineConfig.folder_launch` guards every new directory-bound thread. It is off
+by default and the server leaves it off. Activation is 2G-8. While it is off, a launch or batch
+child that needs a folder is refused with "Launching a thread in an existing folder is turned off
+on this server." Saved bindings still resolve.
+
+`directory::canonical_destination` checks the destination, with the same canonical form as 2G-2.
+The path must be absolute. Trailing separators are stripped. A symlink resolves to its target, and
+the target is what the thread stores as `folderPath`. A missing path, a file and an unreadable
+folder are refused. The engine creates nothing. The thread row keeps the launch's `projectId`, with
+`worktreePath` and `branch` empty. The project list and count do not change.
+
+These conflicts are refused: a `worktreePath`, `baseRef` or `branch` beside the option; reuse of an
+existing thread; a folder that is the root of another registered project; and a
+`delegate_task` with `isolation: "worktree"` from a bound thread. A refusal makes no thread, run or
+folder. The engine never registers a project, creates a folder or falls back to scratch.
+
+A shared `delegate_task` child of a bound thread inherits the folder. So does a `create_threads`
+child, through `Engine::create_thread_in_folder`, which the switch guards and which validates like
+a launch. Every turn and every restart check the folder again. A folder that was removed or
+retargeted keeps its saved binding and refuses the turn before any provider session. A warm
+session must still be in the folder, and a cold resume starts in it. Grok and Antigravity start
+their agent process in the folder. Codex gets it as the thread's `cwd` on its shared app-server,
+and Claude as the SDK host's `cwd`, as the T3 server does.
+
+Proof: `engine_tests::folder_launch` (9: two folders, non-Git, nested Git, an existing worktree,
+trailing separator and symlink, launch, retry, follow-up on the warm session, cold resume,
+shared and isolated children, a removed folder warm and cold, refusals that leave threads, runs,
+sessions, folders and projects unchanged, the switch off, root/worktree/legacy controls),
+conn-mcp `tests::folder_launch` (8, with `create_threads` children), `directory::tests` (11 new),
+the provider `folder_cwd` tests (8: Codex, Claude, Grok and Antigravity, fresh and cold resume,
+through stub executables), and one conn-scheduled and one conn-contract test. On the base
+(6be71f91) with the switch line emptied, 8 of 9 engine tests and 7 of 8 conn-mcp tests fail in
+behavior: the launch is refused with "cannot prepare a `existing_folder` workspace yet"; the
+controls pass. `tools/check.sh`: `cargo test` 3205 passed, 0 failed; `cargo deny` and
+instances-flow skipped here (tool and `npm ci` missing). Left: remote checks (2G-5), terminals
+and Files (2G-6/7), activation (2G-8), and checkpoints and cleanup (2G-10, owned by #227).
+Nothing proves the option on an installed server yet (2Z, 2Z-2).
+
 ## Saved thread folders (Phase 2G-2, 2026-12-17)
 
 A thread can carry an optional `folderPath`: the canonical absolute path of its own existing
@@ -403,11 +447,12 @@ inaccessible, malformed or retargeted folder fails the turn before any provider 
 So does a binding of another type, a binding beside a managed worktree, or a policy override
 that names another folder. Nothing is created, restored or owned, and nothing falls back to
 the project root. A bound folder takes no checkpoints yet. Terminals, Files (live and
-archived), definitions and the panel path tools refuse bound threads. No client can create a
-binding yet: `thread.create` with `folderPath` is refused. Proof:
+archived), definitions and the panel path tools refuse bound threads. `thread.create` with
+`folderPath` is still refused for clients. 2G-3 adds the launch option behind a switch that is
+off (see the section above). Proof:
 `engine_tests::directory_binding` (fails on the base with the provider in the project root and
-the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Left: creation
-and launch (2G-3), terminals and Files (2G-6/7), checkpoints and cleanup (2G-10).
+the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Left: terminals
+and Files (2G-6/7), checkpoints and cleanup (2G-10).
 
 ## Automatic settlement and idle compaction (2026-11-23)
 

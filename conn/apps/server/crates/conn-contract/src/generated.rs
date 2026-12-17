@@ -154,6 +154,7 @@ pub mod lit {
     literal!(EnvironmentThemesUpdated = "environmentThemesUpdated");
     literal!(Error = "error");
     literal!(Event = "event");
+    literal!(ExistingFolder = "existing_folder");
     literal!(ExistingWorktree = "existing_worktree");
     literal!(Exists = "exists");
     literal!(Exited = "exited");
@@ -5117,6 +5118,13 @@ pub struct OrchestrationV2RunWorkspacePreparationRoot {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OrchestrationV2RunWorkspacePreparationExistingFolder {
+    pub r#type: lit::ExistingFolder,
+    pub folder_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrchestrationV2RunWorkspacePreparationExistingWorktree {
     pub r#type: lit::ExistingWorktree,
     pub worktree_path: String,
@@ -9083,9 +9091,10 @@ pub struct OrchestrationV2ThreadLaunchError {
 
 tagged_union! {
     OrchestrationV2ThreadLaunchWorkspaceStrategy, "type",
-    variants { Root(OrchestrationV2RunWorkspacePreparationRoot), ExistingWorktree(OrchestrationV2RunWorkspacePreparationExistingWorktree), Worktree(OrchestrationV2RunWorkspacePreparationWorktree) },
+    variants { Root(OrchestrationV2RunWorkspacePreparationRoot), ExistingFolder(OrchestrationV2RunWorkspacePreparationExistingFolder), ExistingWorktree(OrchestrationV2RunWorkspacePreparationExistingWorktree), Worktree(OrchestrationV2RunWorkspacePreparationWorktree) },
     dispatch {
         "root" => [Root(OrchestrationV2RunWorkspacePreparationRoot)],
+        "existing_folder" => [ExistingFolder(OrchestrationV2RunWorkspacePreparationExistingFolder)],
         "existing_worktree" => [ExistingWorktree(OrchestrationV2RunWorkspacePreparationExistingWorktree)],
         "worktree" => [Worktree(OrchestrationV2RunWorkspacePreparationWorktree)],
     },

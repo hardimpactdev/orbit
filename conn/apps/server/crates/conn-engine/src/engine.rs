@@ -86,6 +86,10 @@ pub struct EngineConfig {
     /// Captures a git checkpoint of the thread's workspace at each turn, as the T3 server
     /// does (`checkpoint.rs`). Off by default; the server turns it on.
     pub checkpoints: bool,
+    /// Lets a new thread start bound to an existing folder (`existing_folder` launches and
+    /// batch children of a bound thread, Phase 2G-3). Off by default, and the server leaves
+    /// it off until activation (2G-8). Saved bindings resolve either way.
+    pub folder_launch: bool,
     /// Laid over every turn's runtime policy, as T3's `RuntimePolicy.layerWithOverride`. The
     /// server sets none; the T3 fixture replay sets the fixture's policy.
     pub runtime_policy_override: Option<RuntimePolicyOverride>,
@@ -185,6 +189,7 @@ impl EngineConfig {
             title_generator: None,
             turn_observer: None,
             checkpoints: false,
+            folder_launch: false,
             runtime_policy_override: None,
             command_output_tap: None,
             clock: Arc::new(crate::SystemClock),
@@ -368,6 +373,8 @@ pub(crate) struct Inner {
     pub(crate) shutdown_wake: Arc<tokio::sync::Notify>,
     /// Git checkpoints per turn (`checkpoint.rs`); `None` when off.
     pub(crate) checkpoints: Option<Arc<crate::checkpoint::Checkpoints>>,
+    /// [`EngineConfig::folder_launch`].
+    pub(crate) folder_launch: bool,
     /// OS filesystem dirty tracker (`dirty_watch.rs`) so clean repos skip baseline git spawns.
     pub(crate) dirty_watch: crate::dirty_watch::WorkspaceDirtyTracker,
     /// [`EngineConfig::runtime_policy_override`].
@@ -689,6 +696,7 @@ impl SqliteEngine {
                 checkpoints: config
                     .checkpoints
                     .then(Arc::<crate::checkpoint::Checkpoints>::default),
+                folder_launch: config.folder_launch,
                 dirty_watch: crate::dirty_watch::WorkspaceDirtyTracker::default(),
                 policy_override: config.runtime_policy_override.clone(),
                 output_tap: config.command_output_tap.clone(),
@@ -2077,6 +2085,45 @@ impl Inner {
         }
     }
 
+    /// The folder a new directory-bound thread starts in (Phase 2G-3), checked before
+    /// anything is made: the switch is on, the path is an existing, readable directory, and no
+    /// other registered project owns it. Returns the canonical path the thread stores. Nothing
+    /// here creates, registers or falls back to anything.
+    pub(crate) async fn admit_launch_folder(
+        &self,
+        project_id: &str,
+        folder_path: &str,
+    ) -> Result<String, (String, bool)> {
+        if !self.folder_launch {
+            return Err((crate::directory::FOLDER_LAUNCH_OFF.to_owned(), false));
+        }
+        let folder = crate::directory::canonical_destination_async(folder_path.to_owned())
+            .await
+            .map_err(|e| (e, false))?;
+        let (project, wanted) = (project_id.to_owned(), folder.clone());
+        let owner = self
+            .db(move |store| -> Result<Option<String>, String> {
+                let tx = store.tx()?;
+                let owner = tx.project_by_root(&wanted);
+                tx.rollback();
+                Ok(owner?
+                    .filter(|p| p["deletedAt"].is_null() && p["id"] != project.as_str())
+                    .and_then(|p| p["id"].as_str().map(str::to_owned)))
+            })
+            .await
+            .map_err(|e| (e, true))?;
+        if let Some(owner) = owner {
+            return Err((
+                format!(
+                    "The folder {folder} is the folder of project {owner}. Launch the thread \
+                     in that project instead; Conn starts no thread here."
+                ),
+                false,
+            ));
+        }
+        Ok(folder)
+    }
+
     /// T3's `replayCommandReceipt`, before the launch makes anything: a receipt proves
     /// execution only for the thread it was recorded against.
     async fn refuse_receipt_for_other_thread(
@@ -2170,6 +2217,7 @@ impl Inner {
             .await?;
         let strategy = &input["workspaceStrategy"];
         let mut provisioned = None;
+        let mut launch_folder = None;
         let (branch, worktree_path) = match strategy["type"].as_str() {
             // `launchBranch`: a project-folder launch that names no branch records the
             // folder's checkout, as the composer does.
@@ -2180,6 +2228,36 @@ impl Inner {
             Some("existing_worktree") => {
                 self.refuse_unmanaged_worktree(&input).await?;
                 (strategy["branch"].clone(), strategy["worktreePath"].clone())
+            }
+            // Phase 2G-3: the thread starts bound to a folder that already exists. It is
+            // checked on a retry too, since the folder is what the thread binds.
+            Some("existing_folder") => {
+                if ["worktreePath", "baseRef", "branch", "startFromOrigin"]
+                    .iter()
+                    .any(|key| strategy.get(*key).is_some_and(|v| !v.is_null()))
+                {
+                    return Err((
+                        "An existing_folder launch cannot also name a worktree, base or \
+                         branch."
+                            .to_owned(),
+                        false,
+                    ));
+                }
+                if input["reuseExistingThread"] == true {
+                    return Err((
+                        "An existing_folder launch cannot reuse an existing thread.".to_owned(),
+                        false,
+                    ));
+                }
+                let Some(path) = strategy["folderPath"].as_str() else {
+                    return Err((
+                        "An existing_folder launch needs a folderPath.".to_owned(),
+                        false,
+                    ));
+                };
+                let project = input["projectId"].as_str().unwrap_or_default();
+                launch_folder = Some(self.admit_launch_folder(project, path).await?);
+                (Value::Null, Value::Null)
             }
             // The worktree is made before the thread exists, so the launch answers once it is
             // ready; T3's `prepared-run.*` progress commands stay refused.
@@ -2305,6 +2383,9 @@ impl Inner {
                 "createdBy": created_by,
                 "creationSource": creation_source,
             });
+            if let Some(folder) = &launch_folder {
+                create[crate::directory::LAUNCH_FOLDER] = json!(folder);
+            }
             // The link a linked caller acts for: the thread carries it (`startsThreads`).
             if let Some(origin) = input.get("linkOrigin").filter(|o| o.is_object()) {
                 create["linkOrigin"] = origin.clone();
@@ -2637,6 +2718,45 @@ fn projection_error(
 }
 
 impl Engine for SqliteEngine {
+    fn create_thread_in_folder(
+        &self,
+        command: Command,
+        folder: String,
+    ) -> BoxFuture<'_, Result<DispatchCommandResult, EngineError<DispatchCommandError>>> {
+        Box::pin(async move {
+            let mut command = to_json(&command);
+            let refuse = |command: &Value, message: String| {
+                Err(dispatch_refusal(command, DispatchError::Rejected(message)))
+            };
+            if command["type"] != "thread.create" {
+                return refuse(&command, "Only a new thread can start in a folder.".into());
+            }
+            let project = command["projectId"].as_str().unwrap_or_default().to_owned();
+            let checked = match self.inner.admit_launch_folder(&project, &folder).await {
+                Ok(checked) => checked,
+                Err((message, true)) => return Err(EngineError::Internal(message)),
+                Err((message, false)) => return refuse(&command, message),
+            };
+            // The child binds the parent's exact folder: one that now resolves elsewhere is
+            // not followed.
+            if checked != folder {
+                return refuse(
+                    &command,
+                    format!(
+                        "The folder {folder} now resolves to {checked}. Conn will not start \
+                         the thread there."
+                    ),
+                );
+            }
+            command[crate::directory::LAUNCH_FOLDER] = json!(checked);
+            match self.inner.dispatch_value(command.clone()).await {
+                Ok((sequence, _)) => from_json(json!({"sequence": sequence}))
+                    .map_err(|e| EngineError::Internal(e.to_string())),
+                Err(error) => Err(dispatch_refusal(&command, error)),
+            }
+        })
+    }
+
     fn thread_folder_bound(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
         let id = thread_id.to_owned();
         Box::pin(async move {
