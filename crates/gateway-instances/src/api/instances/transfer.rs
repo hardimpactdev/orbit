@@ -29,7 +29,7 @@ struct Body {
 }
 
 /// The node must be an active app-dev node (Orbit's `instance.node_not_app_dev`) and online.
-async fn app_dev(state: &AppState, name: &str, side: &str) -> ApiResult<()> {
+async fn app_dev(state: &AppState, name: &str, side: &str) -> ApiResult<db::Node> {
     let node = db::get_node(name)
         .await?
         .ok_or_else(|| ApiError::validation("node", format!("node {name} not found")))?;
@@ -49,7 +49,7 @@ async fn app_dev(state: &AppState, name: &str, side: &str) -> ApiResult<()> {
             format!("The {side} Node {name} is offline."),
         )
     })?;
-    Ok(())
+    Ok(node)
 }
 
 async fn start(
@@ -75,7 +75,39 @@ async fn start(
             crate::api::routes::guard_private_routing(&body.node).await?;
         }
         app_dev(&state, &i.node, "source").await?;
-        app_dev(&state, &body.node, "destination").await?;
+        let destination = app_dev(&state, &body.node, "destination").await?;
+        // A restricted Linux task copy only transfers onto a Linux app-dev destination opted in
+        // for task Instances with a free slot in `task_slots` (counting both awake task copies and
+        // in-flight incoming task transfers).
+        if !i.is_default()
+            && idb::restricted_guest(i.id).await?
+            && idb::vm_template(i.id).await?.is_none()
+        {
+            if destination.platform != "linux"
+                || destination.settings.task_instances != Some(true)
+                || destination.settings.task_slots.is_none_or(|s| s < 1)
+            {
+                return Err(ApiError::conflict(
+                    orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE,
+                    format!(
+                        "Destination Node {} is not opted in to host Linux task Instances.",
+                        destination.name
+                    ),
+                ));
+            }
+            let cap = destination.settings.task_slots.expect("checked above");
+            let occupied = idb::reserved_linux_task_slots(&destination.name).await?;
+            if occupied >= usize::from(cap) {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+                    format!(
+                        "Destination Node {} is at its Linux task slot ceiling ({occupied}/{cap}).",
+                        destination.name
+                    ),
+                ));
+            }
+        }
         // Also a default a promotion replaced: its copies still start from its seed.
         if !i.is_production() && idb::copies(i.id).await? > 0 {
             return Err(ApiError::conflict(
@@ -112,9 +144,6 @@ async fn start(
         let conn_to = match conn_from {
             None => None,
             Some(_) => {
-                let destination = db::get_node(&body.node).await?.ok_or_else(|| {
-                    ApiError::validation("node", format!("node {} not found", body.node))
-                })?;
                 crate::api::private_address(&destination)?;
                 let port = crate::db::conn::free_port(&body.node, state.conn_ports)
                     .await?

@@ -18761,7 +18761,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -18772,6 +18772,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "429": {
+            "description": "The destination node is at its Linux `task_slots` ceiling (`instance.task_capacity_reached`) when transferring a restricted Linux task copy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -25070,6 +25080,11 @@
             "$ref": "#/components/schemas/NodeRoleSettings",
             "description": "Stored per-node role settings overrides (`{}` when every field uses its default)."
           },
+          "task_slots_used": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of awake Linux task Instances currently occupying `task_slots` on this node (counting creating, active, and destroying restricted Linux task copies; defaults, feature Instances, sleeping task copies, and macOS VMs never count)."
+          },
           "conn": {
             "oneOf": [
               {
@@ -26571,6 +26586,20 @@
               }
             ],
             "description": "Conn Server environment details for a development Instance, or null."
+          },
+          "is_task": {
+            "type": "boolean",
+            "description": "Whether the Instance is a restricted task copy (shown by `instance:list`, `instance:show`, and `instance:promote`)."
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "default",
+              "feature",
+              "task",
+              "production"
+            ],
+            "description": "High-level role of the Instance (`default` including staged and previous defaults, `feature`, `task`, or `production`; shown by `instance:list`, `instance:show`, and `instance:promote`)."
           },
           "nested": {
             "type": "boolean",
