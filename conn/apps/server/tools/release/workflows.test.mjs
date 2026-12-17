@@ -200,7 +200,7 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replaceAll("331678173", "5011494"),
       reviewed.runsOn.replaceAll("331678173", "164772419"),
       reviewed.runsOn.replaceAll("orbit-nckrtl[bot]", "dependabot[bot]"),
-      // Merge queue bot push mutants
+      // Merge queue bot push & merge_group mutants
       reviewed.runsOn.replace(
         "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
         "|| ((github.event_name == 'push' || github.event_name == 'merge_group') && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
@@ -208,6 +208,18 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replace(
         "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
         "|| (github.event_name == 'push' && github.actor == 'github-merge-queue[bot]'",
+      ),
+      reviewed.runsOn.replace(
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor_id == '18613261')",
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-'))",
+      ),
+      reviewed.runsOn.replace(
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor_id == '18613261')",
+        "|| (github.event_name == 'merge_group' && github.actor_id == '18613261')",
+      ),
+      reviewed.runsOn.replace(
+        "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor == 'orbit-nckrtl[bot]'",
+        "|| (github.event_name == 'merge_group' && github.actor == 'orbit-nckrtl[bot]'",
       ),
       reviewed.runsOn.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
       reviewed.runsOn.replace("&& github.actor_id == '118344674' ", ""),
@@ -273,7 +285,7 @@ test("workflows: only the owner can rerun a verified app PR on a self-hosted run
       NodeAssert.equal(triggers.slice(1).includes(actor) ? labels[1] : labels[2], expected, `${job} ${actor}`);
     }
   }
-  NodeAssert.equal(expressions.size, 2);
+  NodeAssert.equal(expressions.size, 10);
 });
 
 /** Every workflow file above this folder, by its path from the repository that holds it. */
@@ -482,24 +494,30 @@ test("station: the shared build reuses the release Linux job's pins and locked s
   NodeAssert.match(NodeFS.readFileSync(NodePath.join(here, "../../rust-toolchain.toml"), "utf8"), /channel = "1\.99\.1"/);
   NodeAssert.equal(envValue(build, "NODE_VERSION"), "26.12.1");
   NodeAssert.equal(envValue(build, "NODE_VERSION"), envValue(release, "NODE_VERSION"));
-  const archive = jobBlocks(build).archive;
+  const buildJobs = jobBlocks(build);
+  const archive = buildJobs.archive;
+  const reproduce = buildJobs.reproduce;
   const linux = jobBlocks(release).linux;
   for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools",
     "/contracts/gateway-operations/", "/contracts/target-notices/", "/conn/apps/server/"]) {
     NodeAssert.ok(archive.includes(line), line);
+    NodeAssert.ok(reproduce.includes(line), line);
     NodeAssert.ok(linux.includes(line), line);
   }
   for (const action of ["actions/checkout@", "dtolnay/rust-toolchain@", "actions/setup-node@"]) {
     const pin = (text) => new RegExp(`uses: (${action.replace(/[/@]/g, "\\$&")}[0-9a-f]{40})`).exec(text)?.[1];
     NodeAssert.equal(pin(archive), pin(linux), action);
+    NodeAssert.equal(pin(reproduce), pin(linux), action);
   }
   NodeAssert.match(archive, /cargo metadata --locked --no-deps/);
-  // Both builds at one absolute target path (OUT_DIR is in the binary), deleted between them.
-  NodeAssert.equal(archive.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 2);
-  NodeAssert.match(archive, /rm -rf "\$RUNNER_TEMP\/target"\n/);
-  NodeAssert.doesNotMatch(archive, /target-[ab]/);
+  NodeAssert.match(reproduce, /cargo metadata --locked --no-deps/);
+  // Both parallel clean VMs build at one absolute target path (OUT_DIR is in the binary), verified empty.
+  NodeAssert.equal(build.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 2);
+  NodeAssert.doesNotMatch(build, /target-[ab]/);
   NodeAssert.doesNotMatch(archive, /--binary/);
+  NodeAssert.doesNotMatch(reproduce, /--binary/);
   NodeAssert.match(archive, /git log -1 --format=%ct HEAD/);
+  NodeAssert.match(reproduce, /git log -1 --format=%ct HEAD/);
   NodeAssert.match(build, /CARGO_INCREMENTAL: 0/);
   NodeAssert.match(archive, /printf '%s {2}%s\\n' "\$digest" "\$archive"/);
   NodeAssert.match(archive, /archive="orbit-station-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);

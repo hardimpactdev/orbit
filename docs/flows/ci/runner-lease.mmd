@@ -1,0 +1,36 @@
+sequenceDiagram
+  %% command: ci:runner-lease
+  %% kind: ci.runner_lease
+  autonumber
+  %% lane C icon=workflow pill=caller tone=gray
+  %% lane GW icon=gateway pill=leases tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane GH icon=cloud pill=jwks tone=green
+  participant C as GitHub Actions<br/>plan job (OIDC)
+  participant GW as Gateway<br/>orbit-gateway
+  participant GH as GitHub OIDC<br/>JWKS
+  participant D as Database<br/>ci_runner_leases
+  C->>GW: Request atomic runner leases<br/>POST /api/v1/ci/runner-lease
+  %%> Request:
+  %%> - `POST /api/v1/ci/runner-lease` with `Authorization: Bearer <github-oidc-jwt>`
+  %%> - JSON body `{ "pool": "orbit-linux", "jobs": [{ "id": "...", "priority": 100 }] }`
+  %%> - open admission outside WireGuard peer check; exposed on the managed GitHub webhook Route alongside `/api/v1/github/webhook`
+  Note over GW: Verify RS256 OIDC JWT<br/>iss · aud · exp · repo ID · ci.yml
+  GW->>GH: Fetch cached JWKS (on miss or TTL)<br/>/.well-known/jwks
+  alt missing, malformed, or invalid OIDC JWT
+    %% path: unauthorized
+    GW--xC: 401 ci.oidc_missing / ci.oidc_invalid
+  else invalid pool or job list
+    %% path: validation
+    GW--xC: 422 validation_failed
+  else ineligible event or capacity 0
+    %% path: overflow_all
+    GW-->>C: 200 OK (all ubuntu-24.04, leased: 0)
+  else eligible pull_request or push to main
+    %% path: leased
+    GW->>D: Reap expired, reconcile observed completions, replay or lease free slots atomically
+    %%> Allocation:
+    %%> - inside one SQLite transaction: expires stale leases, releases leases for completed observed attempts/jobs, counts active leases plus observed unleased pool jobs, grants top-priority jobs up to capacity (`orbit-linux`), and overflows remaining jobs to `ubuntu-24.04`
+    %%> - idempotent replay on retries for the same `(repository_id, pool, run_id, run_attempt)`
+    GW-->>C: 200 OK (assignments map)
+  end

@@ -223,7 +223,7 @@ def tested_for_main(run, tree, base_tree, repo, trusted):
             and commit_tree(parents[0]) == base_tree and carries(tree, trusted))
 
 
-def proof_runs(tree, base_tree, plan_digest):
+def proof_runs(tree, base_tree, plan_digest, *, merge_group_only=False):
     """Each (run id, its latest attempt) of a pull request or merge group run that recorded the proof
     of `tree` against `base_tree` with this plan, tested it for main and ran main's own CI definition."""
     repo = os.environ["GITHUB_REPOSITORY"]
@@ -239,6 +239,8 @@ def proof_runs(tree, base_tree, plan_digest):
             run = api(f"actions/runs/{run_id}")
             attempt = field(run, "run_attempt")
             if field(run, "path") != WORKFLOW or field(run, "id") != run_id or type(attempt) is not int or attempt < 1:
+                continue
+            if merge_group_only and text(run, "event") != "merge_group":
                 continue
             # A run whose commit changes the CI definition could name and pass any proof it likes.
             if trusted is None:
@@ -259,12 +261,73 @@ def attempt_jobs(run_id, attempt):
     return jobs
 
 
-def proved(tree, base_tree, plan_digest):
+def proved(tree, base_tree, plan_digest, *, merge_group_only=False):
     """Whether a run that tested `tree` against `base_tree` with the same plan passed Required checks with main's own CI definition."""
-    for run_id, attempt in proof_runs(tree, base_tree, plan_digest):
+    for run_id, attempt in proof_runs(tree, base_tree, plan_digest, merge_group_only=merge_group_only):
         if "success" in attempt_jobs(run_id, attempt).get(CHECK, []):
             return True
     return False
+
+
+# Maximum number of batched merge-group commits chained on a single main push.
+MAX_BATCH_STEPS = 8
+
+
+def _git_out(root, *args):
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True).stdout
+
+
+def proved_batch(root, head_sha, base_sha, push_digest, *, max_steps=MAX_BATCH_STEPS):
+    """Whether a batched main push `base_sha..head_sha` (2..=max_steps first-parent commits) is
+    proved step-by-step by canonical merge-group runs, with every intermediate commit carrying the
+    same trusted CI definition, never requiring a clean run, AND the final commit's proven plan
+    matching `push_digest` so every check in the combined push plan actually ran on `head_sha`."""
+    if not (COMMIT.fullmatch(head_sha or "") and COMMIT.fullmatch(base_sha or "")):
+        return False
+    if not re.fullmatch(r"[0-9a-f]{16}", push_digest or ""):
+        return False
+    if head_sha == base_sha:
+        return False
+    try:
+        commits = _git_out(root, "rev-list", "--first-parent", "--reverse", f"{base_sha}..{head_sha}").decode().splitlines()
+        if not (2 <= len(commits) <= max_steps) or commits[-1] != head_sha:
+            return False
+        first_parent = _git_out(root, "rev-parse", f"{commits[0]}^1").decode().strip()
+        if first_parent != base_sha:
+            return False
+        base_tree = _git_out(root, "rev-parse", f"{base_sha}^{{tree}}").decode().strip()
+    except subprocess.CalledProcessError:
+        return False
+
+    entries = {}
+    trusted = {path: object_at(base_tree, path, entries) for path in TRUSTED}
+    if None in trusted.values():
+        return False
+
+    import plan as ci_plan
+
+    parent = base_sha
+    parent_tree = base_tree
+    for idx, commit in enumerate(commits):
+        try:
+            step_tree = _git_out(root, "rev-parse", f"{commit}^{{tree}}").decode().strip()
+            raw_changed = _git_out(root, "diff", "--no-renames", "--name-only", "-z", parent, commit, "--")
+        except subprocess.CalledProcessError:
+            return False
+        if not carries(step_tree, trusted):
+            return False
+        changed = set(raw_changed.decode().split("\0")) - {""}
+        orbit, selection = ci_plan.plan_paths(root, changed, base=parent)
+        step_outputs = ci_plan.outputs(orbit, selection)
+        if step_outputs["clean"]:
+            return False
+        if idx == len(commits) - 1 and step_outputs["plan_digest"] != push_digest:
+            return False
+        if not proved(step_tree, parent_tree, step_outputs["plan_digest"], merge_group_only=True):
+            return False
+        parent = commit
+        parent_tree = step_tree
+    return True
 
 
 def assets(release_id):
@@ -458,6 +521,8 @@ def station_trusted_run(sha, environ=None):
 # jobs of a reusable workflow call `<caller> / <callee>`.
 VERDICT = "Checks verdict"
 STATION_CHECKS = ("Linux Station archive / Linux Station archive",
+                  "Linux Station archive / Linux Station archive (reproduce)",
+                  "Linux Station archive / Linux Station reproducibility",
                   "Linux Station archive / Release selection graphs")
 # How long the guard waits for ci.yml's own main push run of the commit to finish. Past this the
 # Station run fails at stage selection; a full rerun after ci.yml finished publishes it.
@@ -816,6 +881,9 @@ def main():
     lookup.add_argument("tree")
     lookup.add_argument("base_tree")
     lookup.add_argument("plan_digest")
+    lookup.add_argument("--head")
+    lookup.add_argument("--base")
+    lookup.add_argument("--root", type=Path, default=Path("."))
     delivery = commands.add_parser("publish")
     delivery.add_argument("directory", type=Path)
     delivery.add_argument("sha")
@@ -857,6 +925,12 @@ def main():
         except (subprocess.CalledProcessError, KeyError, ValueError) as error:
             print(f"Could not verify an earlier Required checks result: {error}", file=sys.stderr)
             result = False
+        if not result and args.head and args.base:
+            try:
+                result = proved_batch(args.root.resolve(), args.head, args.base, args.plan_digest)
+            except Exception as error:  # noqa: BLE001 — batch fallback must never fail main Plan
+                print(f"Could not verify batched merge-group proofs: {error}", file=sys.stderr)
+                result = False
         print(f"proved={json.dumps(result)}")
     else:
         try:
