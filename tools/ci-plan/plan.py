@@ -141,10 +141,16 @@ class Workspace:
             for dep in self.packages[pk]["dependencies"] if dep["kind"] != "dev"
         ]
 
-    def includes(self, changed):
-        tests, release, nightly = set(), set(), False
+    def _include_entries(self):
+        cached = getattr(self, "_cached_include_entries", None)
+        if cached is not None:
+            return cached
+        entries = []
         for name, path in self.paths.items():
-            for source in (self.root / path).rglob("*.rs"):
+            base_dir = self.root / path
+            if not base_dir.is_dir():
+                continue
+            for source in base_dir.rglob("*.rs"):
                 relative = source.relative_to(self.root).as_posix()
                 text = source.read_text()
                 spans = None
@@ -152,19 +158,32 @@ class Workspace:
                     folder = path if match[1] else posixpath.dirname(relative)
                     file = match[2].lstrip("/") if match[1] else match[2]
                     included = posixpath.normpath(posixpath.join(folder, file))
-                    if included in changed and relative.startswith(NIGHTLY_SOURCES):
-                        nightly = True  # read only by the nightly updater
-                    elif included in changed:
-                        tests.add(name)
-                        # Test fixtures are also included inside inline test modules.
-                        # README and the node-add docs are read by access.rs's tests.
-                        if test_path(relative) or test_path(included) \
-                                or included in {"README.md", "docs/api/node/add.mdx"}:
-                            continue
+                    is_nightly = relative.startswith(NIGHTLY_SOURCES)
+                    is_release = False
+                    if not is_nightly and not (
+                        test_path(relative) or test_path(included)
+                        or included in {"README.md", "docs/api/node/add.mdx"}
+                    ):
                         if spans is None:
                             spans = inline_test_spans(text)
-                        if not any(start <= match.start() < end for start, end in spans):
-                            release.add(name)
+                        is_release = not any(start <= match.start() < end for start, end in spans)
+                    entries.append((included, name, is_nightly, is_release))
+        self._cached_include_entries = entries
+        return entries
+
+    def includes(self, changed):
+        tests, release, nightly = set(), set(), False
+        if not changed:
+            return tests, release, nightly
+        for included, name, is_nightly, is_release in self._include_entries():
+            if included not in changed:
+                continue
+            if is_nightly:
+                nightly = True  # read only by the nightly updater
+            else:
+                tests.add(name)
+                if is_release:
+                    release.add(name)
         return tests, release, nightly
 
 

@@ -16,6 +16,7 @@ from check import ROOT, surfaces  # noqa: E402
 import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 
 GRAPHS = surfaces.load_graphs(ROOT)
+WORKSPACE = check.ci_plan.metadata(ROOT)
 SHARED_OPERATIONS = "contracts/gateway-operations"
 EXPORTER = "contracts/gateway-openapi"
 TYPESCRIPT = "contracts/typescript"
@@ -40,7 +41,7 @@ def heavy(result):
 
 
 def selected(*paths):
-    steps, info = check.plan(list(paths))
+    steps, info = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
     return {(s.group, s.label) for s in steps}, info
 
 
