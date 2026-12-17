@@ -47,15 +47,15 @@ the server fetches none). SIGTERM or SIGINT stops it cleanly. A turn that was ru
 server stopped continues on the next start in the same provider thread (at most 3 restarts in
 a row within 5 minutes).
 
-## Pair a client
+## Connect a client
 
-The server serves the remote-environment path: bearer token plus WebSocket ticket. In Conn,
-open **Settings › Connections › Add environment › Remote link** and paste the
-`Pairing URL` (`http://<host>:<port>/pair#token=<code>`) that `conn-server pair` or
-`auth pairing create` prints. The server prints none at start. The code is single use. Sessions and pairing links persist in `<state-dir>/auth.json`, so a paired client
-reconnects after a restart without pairing again; **Settings › Sharing & access** lists and
-revokes them. There are no browser cookie sessions, so the server's own origin (`/pair` in a
-browser) does not work; use Connections.
+Since plan 227, Orbit (the Hub) authorizes every incoming connection. A remote client reaches
+the server through a session the Orbit Gateway holds for it; the local desktop app uses its
+own bootstrap. The server prints no pairing URL at start. `conn-server pair` and
+`auth pairing create` still issue one-time codes, but a session from such a code is refused
+on every incoming route, so they do not connect a client. `conn-server auth session issue`
+gives a bearer for scripts and checks on this machine. Sessions persist in
+`<state-dir>/auth.json`, so an admitted client reconnects after a restart.
 
 ## Checks
 

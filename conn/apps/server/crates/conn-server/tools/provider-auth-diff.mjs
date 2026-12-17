@@ -182,33 +182,35 @@ class Side {
       } catch {}
       // Outside the `try`: a failed `pair` ends the run at once and is not retried for 90 s.
       if (ready) {
-        const code = this.pairingCode();
-        if (code !== undefined) return code;
+        const credential = this.credential();
+        if (credential !== undefined) return credential;
       }
     }
     throw new Error(`${this.name} server did not start in 90 s; see ${this.out}`);
   }
 
   /**
-   * A one-time pairing code for the running server. The T3 server prints its own at start. The
-   * Conn Server prints none, so the code comes from `conn-server pair` on the same state folder.
+   * How a client signs in to the running server. The T3 server prints a one-time pairing code
+   * at start (`{ code }`). The Conn Server prints none, and since plan 227 it refuses sessions
+   * from an ordinary pairing code, so its bearer comes from `conn-server auth session issue` on
+   * the same state folder (`{ bearer }`).
    */
-  pairingCode() {
+  credential() {
     if (this.kind === "ts") {
       // `undefined` until the T3 server has printed the line; `start` asks again.
-      return NodeFS.readFileSync(this.out, "utf8").match(/pair#token=([A-Za-z0-9]+)/)?.[1];
+      const code = NodeFS.readFileSync(this.out, "utf8").match(/pair#token=([A-Za-z0-9]+)/)?.[1];
+      return code === undefined ? undefined : { code };
     }
     if (/pair#token=|pairingUrl/.test(NodeFS.readFileSync(this.out, "utf8"))) {
       throw new Error(`${this.name} server printed a pairing URL at start; see ${this.out}`);
     }
-    const printed = NodeChildProcess.execFileSync(
+    const bearer = NodeChildProcess.execFileSync(
       rustBinary,
-      ["pair", "--state-dir", NodePath.join(this.dir, "state")],
+      ["auth", "session", "issue", "--token-only", "--state-dir", NodePath.join(this.dir, "state")],
       { env: this.env(), encoding: "utf8", timeout: 30_000 },
-    );
-    const code = printed.match(/^Token: (\S+)$/m)?.[1];
-    if (code === undefined) throw new Error(`${this.name} \`pair\` printed no token`);
-    return code;
+    ).trim();
+    if (bearer === "") throw new Error(`${this.name} \`auth session issue\` printed no token`);
+    return { bearer };
   }
 
   /** Stub runs so far, the side's folder replaced. */
@@ -277,11 +279,13 @@ function reply(exit, stream) {
 }
 
 async function drive(side) {
-  const code = await side.start();
+  const credential = await side.start();
   await side.quiet();
   const pairing = Effect.gen(function* () {
-    const access = yield* bootstrapRemoteBearerSession({ httpBaseUrl: side.origin, credential: code });
-    const ticket = yield* issueRemoteWebSocketTicket({ httpBaseUrl: side.origin, bearerToken: access.access_token, use: "rpc" });
+    const bearerToken =
+      credential.bearer ??
+      (yield* bootstrapRemoteBearerSession({ httpBaseUrl: side.origin, credential: credential.code })).access_token;
+    const ticket = yield* issueRemoteWebSocketTicket({ httpBaseUrl: side.origin, bearerToken, use: "rpc" });
     return Redacted.value(ticket.ticket);
   }).pipe(Effect.provide(FetchHttpClient.layer));
   const ticket = await Effect.runPromise(pairing);
