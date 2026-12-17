@@ -511,9 +511,197 @@ class AgentShellTest(unittest.TestCase):
                          ('approved', candidate_b, []))
 
 
+PARALLEL = [
+    {'id': 'ask-and-approve', 'when': r'PROOF-PARALLEL (?P<label>[a-z]+)',
+     'tools': [{'name': 'AskUserQuestion',
+                'input': {'questions': [{'question': 'Pick {{label}} for {{RUN_ID}}?', 'header': 'Pick',
+                                         'options': [{'label': 'one', 'description': 'First {{label}}'},
+                                                     {'label': 'two', 'description': 'Second'}],
+                                         'multiSelect': False}]}},
+               {'name': 'Bash', 'input': {'command': 'cat /tmp/orbit-proof-approval-{{RUN_ID}}',
+                                          'description': 'Read the approval marker'}}]},
+]
+PARALLEL_TOOLS = [{'name': 'AskUserQuestion'}, {'name': 'Bash'}]
+
+
+def parallel_body(prompt='PROOF-PARALLEL alpha', **extra):
+    return {'model': 'claude-opus-5-5', 'tools': PARALLEL_TOOLS, 'messages': [user(relayed(prompt))], **extra}
+
+
+def tool_results(*ids):
+    return {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': i, 'content': 'ok'} for i in ids]}
+
+
+class ParallelToolsTest(unittest.TestCase):
+    def answer(self, body=None, rules=PARALLEL):
+        kind, value, call = model.decide(body or parallel_body(), rules)
+        return kind, model.message(body or parallel_body(), kind, value, call)
+
+    def test_one_message_holds_every_tool_use_with_substitution_and_distinct_ids(self):
+        kind, reply = self.answer()
+        self.assertEqual(kind, 'tools')
+        self.assertEqual((reply['role'], reply['stop_reason']), ('assistant', 'tool_use'))
+        first, second = reply['content']
+        self.assertEqual([block['type'] for block in reply['content']], ['tool_use', 'tool_use'])
+        self.assertEqual((first['name'], second['name']), ('AskUserQuestion', 'Bash'))
+        question = first['input']['questions'][0]
+        self.assertEqual(question['question'], 'Pick alpha for run:thread-7:1?')
+        self.assertEqual(question['options'][0]['description'], 'First alpha')
+        self.assertIs(question['multiSelect'], False)
+        self.assertEqual(second['input']['command'], 'cat /tmp/orbit-proof-approval-run:thread-7:1')
+        self.assertTrue(all(block['id'].startswith(model.TOOL_PREFIX) for block in reply['content']))
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertNotIn('{{', json.dumps(reply))
+
+    def test_the_rule_needs_its_tools_offered_and_does_not_edit_its_own_template(self):
+        body = parallel_body(tools=[{'name': 'AskUserQuestion'}, {'name': 'Bash'}, {'name': 'Read'}])
+        kind, _, call = model.decide(body, PARALLEL)
+        self.assertEqual((kind, call['rule']), ('tools', 'ask-and-approve'))
+        self.assertIn('{{RUN_ID}}', json.dumps(PARALLEL))
+        # A title or summary request that carries the same prompt but offers no tools, or not all of them, gets text.
+        for tools in (None, [{'name': 'Bash'}]):
+            with self.subTest(tools=tools):
+                body = parallel_body()
+                if tools is None:
+                    del body['tools']
+                else:
+                    body['tools'] = tools
+                self.assertEqual(model.decide(body, PARALLEL), ('text', 'OK.', None))
+
+    def test_every_tool_result_set_closes_the_turn_even_a_partial_one(self):
+        _, reply = self.answer()
+        ids = [block['id'] for block in reply['content']]
+        calls = {'role': 'assistant', 'content': reply['content']}
+        for answered in (ids, ids[:1], ids[1:]):
+            with self.subTest(answered=answered):
+                body = {**parallel_body(), 'messages': [user(relayed('PROOF-PARALLEL alpha')), calls,
+                                                         tool_results(*answered)]}
+                kind, closing = self.answer(body)
+                self.assertEqual((kind, closing['stop_reason'], closing['content']),
+                                 ('text', 'end_turn', [{'type': 'text', 'text': 'Done.'}]))
+
+    def test_a_failed_result_closes_with_the_failure_text(self):
+        _, reply = self.answer()
+        ids = [block['id'] for block in reply['content']]
+        failed = tool_results(*ids)
+        failed['content'][1]['is_error'] = True
+        body = {**parallel_body(), 'messages': [user(relayed('PROOF-PARALLEL alpha')),
+                                                 {'role': 'assistant', 'content': reply['content']}, failed]}
+        self.assertEqual(model.decide(body, PARALLEL), ('text', 'The proof edit failed.', None))
+
+    def test_a_value_that_is_not_plain_gets_a_text_answer(self):
+        for prompt, thread in (("PROOF-PARALLEL alpha", "t'1"), ('PROOF-PARALLEL alpha', 't$(x)')):
+            with self.subTest(thread):
+                body = {'tools': PARALLEL_TOOLS, 'messages': [user(relayed(prompt, thread=thread))]}
+                kind, text, call = model.decide(body, PARALLEL)
+                self.assertEqual((kind, call), ('text', None))
+                self.assertIn('not a plain value', text)
+        rules = [{'id': 'g', 'when': r'PROOF-GROUP (?P<word>\S+)',
+                  'tools': [{'name': 'Bash', 'input': {'command': 'echo {{word}}'}}]}]
+        body = {'tools': PARALLEL_TOOLS, 'messages': [user(relayed('PROOF-GROUP $(x)'))]}
+        self.assertEqual(model.decide(body, rules), ('text', 'The value of word is not a plain value.', None))
+
+    def test_a_run_id_without_a_relayed_thread_gets_a_text_answer(self):
+        body = {'tools': PARALLEL_TOOLS, 'messages': [user('PROOF-PARALLEL alpha')]}
+        self.assertEqual(model.decide(body, PARALLEL), ('text', 'No Conn thread named in the prompt.', None))
+
+    def test_substitution_reaches_nested_strings_only_and_keeps_other_values(self):
+        rules = [{'id': 'n', 'when': r'PROOF-NEST (?P<word>[a-z]+)',
+                  'tools': [{'name': 'Bash', 'input': {'list': ['{{word}}', {'deep': ['x-{{word}}', 3, None, True]}],
+                                                       '{{word}}': 'key stays'}}]}]
+        body = {'tools': PARALLEL_TOOLS, 'messages': [user(relayed('PROOF-NEST beta'))]}
+        _, _, call = model.decide(body, rules)
+        self.assertEqual(call['tools'][0]['input'], {'list': ['beta', {'deep': ['x-beta', 3, None, True]}],
+                                                      '{{word}}': 'key stays'})
+
+    def test_run_rules_and_tools_rules_mix_and_first_match_wins(self):
+        rules = [PARALLEL[0], *RULES]
+        body = {'tools': TOOLS + PARALLEL_TOOLS, 'messages': [user(relayed('PROOF-EDIT-A PROOF-PARALLEL x'))]}
+        self.assertEqual(model.decide(body, rules)[0], 'tools')
+        body['messages'] = [user(relayed('PROOF-EDIT-A'))]
+        self.assertEqual(model.decide(body, rules)[2]['rule'], 'edit-a')
+
+    def test_stream_events_carry_every_tool_input(self):
+        body = parallel_body()
+        kind, value, call = model.decide(body, PARALLEL)
+        reply = model.message(body, kind, value, call)
+        events = list(model.events(reply))
+        self.assertEqual([name for name, _ in events],
+                         ['message_start'] + ['content_block_start', 'content_block_delta', 'content_block_stop'] * 2
+                         + ['message_delta', 'message_stop'])
+        deltas = [data for name, data in events if name == 'content_block_delta']
+        self.assertEqual([data['index'] for data in deltas], [0, 1])
+        self.assertEqual(json.loads(deltas[1]['delta']['partial_json'])['command'],
+                         'cat /tmp/orbit-proof-approval-run:thread-7:1')
+        self.assertEqual(events[-2][1]['delta']['stop_reason'], 'tool_use')
+
+    def test_over_http_one_hit_per_match_and_no_prompt_text_in_the_log(self):
+        server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), model.handler(model.State(PARALLEL)))
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_address[1]}'
+
+        def post(body):
+            request = urllib.request.Request(base + '/v1/messages', json.dumps(body).encode(),
+                                             {'Content-Type': 'application/json'})
+            with urllib.request.urlopen(request, timeout=5) as answer:
+                return answer.read().decode()
+
+        reply = json.loads(post(parallel_body()))
+        self.assertEqual([block['type'] for block in reply['content']], ['tool_use', 'tool_use'])
+        streamed = post(parallel_body(stream=True))
+        self.assertEqual(streamed.count('event: content_block_start'), 2)
+        ids = [block['id'] for block in reply['content']]
+        closing = json.loads(post({**parallel_body(), 'messages': [user(relayed('PROOF-PARALLEL alpha')),
+                                                                    {'role': 'assistant', 'content': reply['content']},
+                                                                    tool_results(*ids)]}))
+        self.assertEqual((closing['stop_reason'], closing['content'][0]['text']), ('end_turn', 'Done.'))
+        with urllib.request.urlopen(base + '/__stub/requests', timeout=5) as answer:
+            log = answer.read().decode()
+        self.assertEqual(json.loads(log), {'hits': {'ask-and-approve': 2}, 'requests': 3})
+        self.assertNotIn('PROOF-PARALLEL', log)
+
+
 class RuleProblemsTest(unittest.TestCase):
     def test_accepts_the_proof_rules(self):
         self.assertEqual(step.rule_problems(RULES), [])
+
+    def test_accepts_tools_rules(self):
+        self.assertEqual(step.rule_problems(PARALLEL), [])
+        four = [{'name': f'T{n}', 'input': {}} for n in range(4)]
+        self.assertEqual(step.rule_problems([{'id': 'a', 'when': 'x', 'tools': four}]), [])
+        longest = 'A' + 'b' * 63
+        self.assertEqual(step.rule_problems([{'id': 'a', 'when': 'x', 'tools': [{'name': longest, 'input': {}}]}]), [])
+
+    def test_refuses_malformed_tools_rules(self):
+        entry = {'name': 'Bash', 'input': {}}
+        base = {'id': 'a', 'when': 'x'}
+        bad = {
+            'both run and tools': {**base, 'run': 'true', 'tools': [entry]},
+            'neither run nor tools': dict(base),
+            'empty list': {**base, 'tools': []},
+            'five entries': {**base, 'tools': [entry] * 5},
+            'not a list': {**base, 'tools': entry},
+            'entry not an object': {**base, 'tools': ['Bash']},
+            'name with a dash': {**base, 'tools': [{'name': 'Ba-sh', 'input': {}}]},
+            'name starts with a digit': {**base, 'tools': [{'name': '1Bash', 'input': {}}]},
+            'name too long': {**base, 'tools': [{'name': 'A' * 65, 'input': {}}]},
+            'empty name': {**base, 'tools': [{'name': '', 'input': {}}]},
+            'name with a newline': {**base, 'tools': [{'name': 'Bash\n', 'input': {}}]},
+            'name not a string': {**base, 'tools': [{'name': 7, 'input': {}}]},
+            'input is a list': {**base, 'tools': [{'name': 'Bash', 'input': []}]},
+            'input is a string': {**base, 'tools': [{'name': 'Bash', 'input': 'ls'}]},
+            'input missing': {**base, 'tools': [{'name': 'Bash'}]},
+            'name missing': {**base, 'tools': [{'input': {}}]},
+            'unknown key': {**base, 'tools': [{'name': 'Bash', 'input': {}, 'extra': 1}]},
+            'unknown rule key': {**base, 'tools': [entry], 'extra': 1},
+            'one bad entry among good ones': {**base, 'tools': [entry, {'name': 'x y', 'input': {}}]},
+        }
+        for name, rule in bad.items():
+            with self.subTest(name):
+                self.assertTrue(step.rule_problems([rule]), name)
 
     def test_refuses_malformed_rules(self):
         self.assertTrue(step.rule_problems([]))

@@ -17,14 +17,35 @@ import steps
 SERVER = Path(__file__).resolve().parents[2] / 'task' / 'scripted_model.py'
 
 
+TOOL_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,63}')
+MAX_TOOLS = 4
+
+
+def tools_problems(name, tools):
+    """Problems of a rule's `tools`: one assistant message answers with one tool_use block per entry."""
+    if not isinstance(tools, list) or not 1 <= len(tools) <= MAX_TOOLS:
+        return [f'rule {name}: tools must be a list of 1 to {MAX_TOOLS} entries']
+    problems = []
+    for position, entry in enumerate(tools):
+        if not isinstance(entry, dict) or set(entry) != {'name', 'input'}:
+            problems.append(f'rule {name}: tool {position} must have exactly name and input')
+            continue
+        if not isinstance(entry['name'], str) or not TOOL_NAME.fullmatch(entry['name']):
+            problems.append(f'rule {name}: tool {position} name must match [A-Za-z][A-Za-z0-9_]{{0,63}}')
+        if not isinstance(entry['input'], dict):
+            problems.append(f'rule {name}: tool {position} input must be a JSON object')
+    return problems
+
+
 def rule_problems(rules):
     if not isinstance(rules, list) or not rules:
         return ['rules must be a nonempty list']
     problems = []
     seen = set()
     for index, rule in enumerate(rules):
-        if not isinstance(rule, dict) or set(rule) != {'id', 'when', 'run'}:
-            problems.append(f'rule {index} must have exactly id, when and run')
+        if (not isinstance(rule, dict) or not {'id', 'when'} <= set(rule)
+                or set(rule) - {'id', 'when'} not in ({'run'}, {'tools'})):
+            problems.append(f'rule {index} must have id, when and exactly one of run or tools')
             continue
         if not isinstance(rule['id'], str) or not rule['id'] or rule['id'] in seen:
             problems.append(f'rule {index}: id must be a unique nonempty string')
@@ -33,7 +54,9 @@ def rule_problems(rules):
             re.compile(str(rule['when']))
         except re.error as error:
             problems.append(f"rule {rule['id']}: when is not a regular expression ({error})")
-        if not isinstance(rule['run'], str) or not rule['run'].strip():
+        if 'tools' in rule:
+            problems.extend(tools_problems(rule['id'], rule['tools']))
+        elif not isinstance(rule['run'], str) or not rule['run'].strip():
             problems.append(f"rule {rule['id']}: run must be a nonblank shell script")
     return problems
 

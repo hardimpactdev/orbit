@@ -15,6 +15,14 @@ short text and `end_turn`, so a turn without a matching rule ends without a rece
 the Orbit relay names the thread in every prompt it sends), and `{{name}}` for a named group of `when`. A value outside
 `SAFE_VALUE` gets a text answer instead of a call.
 
+A rule may carry `tools` instead of `run`: a list of 1 to 4 `{"name": tool name, "input": JSON object}` entries. A
+matching prompt is then answered with ONE assistant message (`tool_use`) that holds one `tool_use` block per entry, in
+order, each with its own ID, so a real agent gets parallel tool calls (a question and an approval at once). A request
+that does not offer every named tool (a title or a summary request) gets text instead. The same
+placeholders fill every string value of each `input`, nested ones included, under the same `SAFE_VALUE` rule. The agent
+may answer some or all of the IDs: any request whose newest message carries a result of this provider's IDs gets the
+closing text and `end_turn`. A rule counts one hit per match, whichever form it has.
+
 Contextual messages are not conversational turns: a `system` message and a user message whose every text block is a
 `<system-reminder>`, as the agent sends beside a first prompt, a reviewer prompt or a follow-up. A reminder block inside
 a prompt's own message is left out of its text too.
@@ -168,13 +176,65 @@ def run_id(messages):
     return f'run:{thread}:{ordinal}'
 
 
+def offered_tools(body):
+    """The names of the tools the request offers the model."""
+    return {tool.get('name') for tool in body.get('tools') or [] if isinstance(tool, dict)}
+
+
 def shell_tool(body):
     names = [tool.get('name') for tool in body.get('tools') or [] if isinstance(tool, dict)]
     return next((name for name in SHELL_TOOLS if name in names), None)
 
 
+class Refusal(Exception):
+    """A rule whose placeholders cannot be filled with plain values: `str(error)` is the text answer."""
+
+
+def _strings(node):
+    """Every string value of a JSON document, nested lists and objects included."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, list):
+        for item in node:
+            yield from _strings(item)
+    elif isinstance(node, dict):
+        for item in node.values():
+            yield from _strings(item)
+
+
+def _fill(node, replacements):
+    """`node` with every string value's placeholders replaced, in order; other values are kept."""
+    if isinstance(node, str):
+        for placeholder, value in replacements:
+            node = node.replace(placeholder, value)
+        return node
+    if isinstance(node, list):
+        return [_fill(item, replacements) for item in node]
+    if isinstance(node, dict):
+        return {key: _fill(item, replacements) for key, item in node.items()}
+    return node
+
+
+def _replacements(texts, found, messages):
+    """The (placeholder, value) pairs for a rule whose string values are `texts`; raises `Refusal`."""
+    pairs = []
+    if any('{{RUN_ID}}' in text for text in texts):
+        turn = run_id(messages)
+        if turn is None:
+            raise Refusal('No Conn thread named in the prompt.')
+        if not SAFE_VALUE.fullmatch(turn):
+            raise Refusal('The Conn run ID is not a plain value.')
+        pairs.append(('{{RUN_ID}}', turn))
+    for name, value in found.groupdict().items():
+        if not SAFE_VALUE.fullmatch(value or ''):
+            raise Refusal(f'The value of {name} is not a plain value.')
+        pairs.append(('{{' + name + '}}', value or ''))
+    return pairs
+
+
 def decide(body, rules):
-    """What to answer: `('text', text, None)` or `('tool', tool name, {'command': ..., 'rule': id})`."""
+    """What to answer: `('text', text, None)`, `('tool', tool name, {'command': ..., 'rule': id})` for a `run` rule or
+    `('tools', None, {'tools': [{'name': ..., 'input': {...}}, ...], 'rule': id})` for a `tools` rule."""
     messages = _conversation(body.get('messages') or [])
     last = messages[-1] if messages else {}
     if last.get('role') == 'user' and any(str(r.get('tool_use_id', '')).startswith(TOOL_PREFIX)
@@ -184,26 +244,28 @@ def decide(body, rules):
     tool = shell_tool(body)
     prompts = _prompts(messages)
     # Only a prompt that is the newest message starts a scripted call, so a resumed conversation never replays one.
-    if tool is None or not prompts or not _is_prompt(last):
+    if not prompts or not _is_prompt(last):
         return 'text', 'OK.', None
     prompt = prompts[-1]
     for rule in rules:
         found = re.search(rule['when'], prompt)
         if not found:
             continue
-        script = rule['run']
-        turn = run_id(messages)
-        if '{{RUN_ID}}' in script:
-            if turn is None:
-                return 'text', 'No Conn thread named in the prompt.', None
-            if not SAFE_VALUE.fullmatch(turn):
-                return 'text', 'The Conn run ID is not a plain value.', None
-            script = script.replace('{{RUN_ID}}', turn)
-        for name, value in found.groupdict().items():
-            if not SAFE_VALUE.fullmatch(value or ''):
-                return 'text', f'The value of {name} is not a plain value.', None
-            script = script.replace('{{' + name + '}}', value or '')
-        return 'tool', tool, {'command': strict(script), 'rule': rule['id']}
+        calls = rule.get('tools')
+        # A side request (a title, a summary) offers no tools: it gets text, never a scripted call.
+        if calls is None and tool is None:
+            return 'text', 'OK.', None
+        if calls is not None and not {call['name'] for call in calls} <= offered_tools(body):
+            return 'text', 'OK.', None
+        try:
+            if calls is None:
+                pairs = _replacements([rule['run']], found, messages)
+                return 'tool', tool, {'command': strict(_fill(rule['run'], pairs)), 'rule': rule['id']}
+            pairs = _replacements(list(_strings([call['input'] for call in calls])), found, messages)
+        except Refusal as refusal:
+            return 'text', str(refusal), None
+        return 'tools', None, {'tools': [{'name': call['name'], 'input': _fill(call['input'], pairs)}
+                                         for call in calls], 'rule': rule['id']}
     return 'text', 'OK.', None
 
 
@@ -217,6 +279,10 @@ def message(body, kind, value, call):
     if kind == 'tool':
         content = [{'type': 'tool_use', 'id': TOOL_PREFIX + uuid.uuid4().hex, 'name': value,
                     'input': {'command': call['command'], 'description': f"Proof edit {call['rule']}"}}]
+        stop = 'tool_use'
+    elif kind == 'tools':
+        content = [{'type': 'tool_use', 'id': TOOL_PREFIX + uuid.uuid4().hex, 'name': entry['name'],
+                    'input': entry['input']} for entry in call['tools']]
         stop = 'tool_use'
     else:
         content = [{'type': 'text', 'text': value}]

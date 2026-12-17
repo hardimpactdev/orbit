@@ -1,0 +1,312 @@
+# Conn relay requests across a reconnect (Phase 2D-6, plan 227): real Station events reach the Hub through the
+# Technician (`orbit-agent` on app-dev) and the clone's own NATS, and every open request survives a cut link.
+#
+# A task copy's Claude agent, driven by the scripted provider, asks a question and runs a command that a Claude `ask`
+# rule holds for approval, in one assistant message, so the Station holds both requests open on one run. The
+# Station shows the approval first, so the question is hidden behind it. The case cuts the Technician's link to the
+# Station, answers the hidden question at the Station while the relay is cut, restores the link, restarts the
+# Technician to replay its stream, and stops the task. After every transition it reads the observations the
+# Technician stored in the clone's NATS stream and checks their exact event IDs and the open-request set
+# (`relay_transition`), and it reads the Hub's own open requests from the task workflow (`hub_requests`).
+#
+# The question's resolution `{thread}:input_resolved:{question}` must be stored exactly once, after the reconnect,
+# and never again on the replay. When the relay drops it, the `reconnect` transition fails with the missing event and
+# the question still open at the Hub: that is a Technician defect and the verdict stays red.
+#
+# Fails closed: `relay_guard` refuses unless the runner is inside a fan-out clone and the Gateway and the Technician
+# both use the clone's own NATS server. `relay_selftest` replays the case's real records with one dropped event and
+# then with one duplicated event, and requires the checker to fail each time.
+#
+# Timing: the Technician's replay after its restart republishes the still open approval under the same message ID.
+# JetStream drops it within its 15-minute duplicate window, so the restart must follow the start within that time.
+command: task:relay-requests
+chart: task/start
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+batches:
+  relay-requests:
+    summary: >-
+      Clean clone with app-dev (app-dev role) and app-prod (app-prod role) enrolled, for one interactive web task whose
+      agent opens a question and an approval through the scripted provider.
+    budget_seconds: 3600
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev]
+            app-prod: [app-prod]
+
+cases:
+  - id: relay-keeps-every-open-request-across-a-reconnect-and-replay
+    batch: relay-requests
+    exclusive: true
+    timeout: 3600
+    covers:
+      - "filing and renaming a task store no Conn observation"
+      - "task:start of an interactive web task: the Station holds one question and one approval on the run; the stream stores exactly their two waits and the Hub holds both requests"
+      - "while the Technician's link to the Station is cut, the hidden question is answered at the Station: nothing is stored and the Hub still holds both requests"
+      - "after the link is restored the stream stores exactly {thread}:input_resolved:{question}, once; the Hub holds only the approval"
+      - "a Technician restart replays the Station: no event is stored again and the question's events never reappear on the wire"
+      - "task:cancel stores no event and ends the Hub's workflow"
+      - "the event identity checker fails on the case's real records with one dropped event, and with one duplicated event"
+    summary: >-
+      Drive filing, rename, start, a question and an approval, an offline answer, reconnect, replay and stop of a real
+      Station through the Technician and the clone's NATS into the Hub, and check exact event identities and open
+      requests after every transition.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api:
+          method: GET
+          path: nodes/app-dev
+          expect:
+            status: 200
+            json:
+              - {path: data.agent.state, equals: online}
+      # Fails closed unless NATS is the clone's own; sets the stream cursor before anything is filed.
+      - relay_guard: {as: relay}
+      # One assistant message with two tool calls: AskUserQuestion opens the question, and the `cat` call matches the
+      # `ask` rule below, so the Station also opens an approval on the same run.
+      - model_stub:
+          as: model
+          rules:
+            - id: ask-and-approve
+              when: PROOF-RELAY-REQUESTS
+              tools:
+                - name: AskUserQuestion
+                  input:
+                    questions:
+                      - question: Which proof marker should the page keep?
+                        header: Marker
+                        multiSelect: false
+                        options:
+                          - {label: Keep A, description: Keep proof marker A.}
+                          - {label: Keep B, description: Keep proof marker B.}
+                - name: Bash
+                  input:
+                    command: "cat /tmp/orbit-proof-approval-{{RUN_ID}}"
+                    description: Read the proof approval marker.
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${model.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      # A managed Claude setting in the default, which the task copy inherits: the proof's `cat` asks for approval
+      # even in the task's full-access mode. Nothing else in the copy changes.
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${def.container}" -- sh -es
+          stdin: |
+            mkdir -p /etc/claude-code
+            test ! -e /etc/claude-code/managed-settings.json
+            printf '%s\n' '{"permissions":{"ask":["Bash(cat /tmp/orbit-proof-approval-:*)","Bash(cat /tmp/orbit-proof-approval-*)"]}}' > /etc/claude-code/managed-settings.json
+            chmod 0644 /etc/claude-code/managed-settings.json
+            echo ask-rule-set
+          contains: [ask-rule-set]
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 2}
+          expect: {status: 200}
+      # Filing: the task is filed in the Project.
+      - task_fixture:
+          as: task
+          project_id: "${proj.id}"
+          title: Proof relay requests
+          mode: interactive
+          brief: |
+            **Problem:**
+            - PROOF-RELAY-REQUESTS: the agent must ask which proof marker to keep and read the approval marker.
+
+            **Expected outcome:**
+            - The agent's question and approval stay open until a person answers them.
+
+            **Guardrails:**
+            - Must hold: nothing is edited, pushed or published.
+    stages:
+      # Startup and filing: the Technician and the Hub are converged and filing stores no observation.
+      - act:
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+        expect:
+          - relay_transition: {relay: relay, transition: filing, expect_new: [], expect_open: []}
+      # Rename.
+      - act:
+          - api:
+              method: PATCH
+              path: "tasks/${task.id}"
+              body: {title: Proof relay requests renamed}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.title, equals: Proof relay requests renamed}
+        expect:
+          - relay_transition: {relay: relay, transition: rename, expect_new: [], expect_open: []}
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.title, equals: Proof relay requests renamed}
+                  - {path: data.needs_attention, equals: false}
+      # Start: the Station holds a question and an approval together on the first run.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task.id}/start"
+              save:
+                operation.result.instance_id: copy_id
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${task.id}"}
+                  - {path: result.instance_id, not_null: true}
+          - station_requests: {relay: relay, instance: "${copy_id}", as: req, until_seconds: 900}
+        expect:
+          - relay_transition:
+              relay: relay
+              transition: start
+              instance: "${copy_id}"
+              thread: "${req.thread}"
+              order: any
+              until_seconds: 300
+              expect_new: ["${req.first}", "${req.second}"]
+              expect_open: [["${req.input}", input], ["${req.approval}", approval]]
+          - hub_requests:
+              task: "${task.id}"
+              expect_open: [["${req.input}", input], ["${req.approval}", approval]]
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.instance_id, equals: "${copy_id}"}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, in: [agent_question, approval]}
+      # Cut, then answer the hidden question at the Station while the relay is cut.
+      - act:
+          - relay_cut: {relay: relay, instance: "${copy_id}"}
+          - station_answer: {relay: relay, instance: "${copy_id}", thread: "${req.thread}", request: "${req.input}"}
+          - station_requests:
+              relay: relay
+              instance: "${copy_id}"
+              expect_open: [["${req.approval}", approval]]
+        expect:
+          - relay_transition:
+              relay: relay
+              transition: offline-answer
+              instance: "${copy_id}"
+              thread: "${req.thread}"
+              expect_new: []
+              expect_open: [["${req.input}", input], ["${req.approval}", approval]]
+          - hub_requests:
+              task: "${task.id}"
+              expect_open: [["${req.input}", input], ["${req.approval}", approval]]
+      # Reconnect: the question's resolution reaches the Hub exactly once; the approval stays open.
+      - act:
+          - relay_restore: {relay: relay}
+        expect:
+          - relay_transition:
+              relay: relay
+              transition: reconnect
+              instance: "${copy_id}"
+              thread: "${req.thread}"
+              until_seconds: 120
+              expect_new: ["${req.thread}:input_resolved:${req.input}"]
+              expect_open: [["${req.approval}", approval]]
+          - hub_requests:
+              task: "${task.id}"
+              expect_open: [["${req.approval}", approval]]
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: approval}
+      # Replay: a Technician restart replays the Station from an empty memory and stores nothing new.
+      - act:
+          - technician_restart:
+              relay: relay
+              instance: "${copy_id}"
+              forbid:
+                - "${req.thread}:waiting_for_input:${req.input}"
+                - "${req.thread}:input_resolved:${req.input}"
+        expect:
+          - relay_transition:
+              relay: relay
+              transition: replay
+              instance: "${copy_id}"
+              thread: "${req.thread}"
+              expect_new: []
+              expect_open: [["${req.approval}", approval]]
+          - hub_requests:
+              task: "${task.id}"
+              expect_open: [["${req.approval}", approval]]
+          - station_requests:
+              relay: relay
+              instance: "${copy_id}"
+              expect_open: [["${req.approval}", approval]]
+      # Stop: task:cancel removes the copy without another event and ends the Hub's workflow.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task.id}/cancel"
+              operation_seconds: 300
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - relay_transition:
+              relay: relay
+              transition: stop
+              instance: "${copy_id}"
+              thread: "${req.thread}"
+              expect_new: []
+              expect_open: [["${req.approval}", approval]]
+          - hub_requests: {task: "${task.id}", expect_open: [], ended: true}
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+          # The checker must fail on these real records with the question's resolution dropped, and with the first
+          # wait duplicated, each on its own.
+          - relay_selftest:
+              relay: relay
+              drop: "${req.thread}:input_resolved:${req.input}"
+              duplicate: "${req.first}"
