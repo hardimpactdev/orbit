@@ -67,9 +67,9 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (18, 56, 1))
-        self.assertEqual(counts["served_ids_called"], 31)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 27, "orbit": 4, "orbit_local": 2})
+                          counts["use_records_test_only"]), (18, 57, 1))
+        self.assertEqual(counts["served_ids_called"], 32)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 28, "orbit": 4, "orbit_local": 2})
 
     def test_the_known_gaps_and_their_states(self):
         state = {(c["method"], c["path"]): (c["status"], c["id"]) for c in self.calls
