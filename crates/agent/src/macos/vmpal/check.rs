@@ -10,7 +10,7 @@
 use orbit_agent::task_check;
 use orbit_git::HardenedGit;
 use orbit_proto::ActionError;
-use orbit_proto::instance_check::{Check, Checked, TIMEOUT};
+use orbit_proto::instance_check::{Check, Checked, Commit, MergeRound, TIMEOUT};
 use serde_json::{Value, json};
 
 use super::git::parse;
@@ -19,18 +19,18 @@ use super::lifecycle::{CmdOutput, Host};
 
 /// `$1` is the candidate commit, `$2` the application folder, `$3` the Project command and `$4` the branch or empty.
 const LAUNCH_HEAD: &str = r#"
+app=$2
 branch=$4
-"#;
-
-/// The command writes to a private file whose tail is printed after the verification byte, so a command that closes or
-/// floods its output cannot hide the status and the answer stays bounded. It runs in a child, never `exec`, so the
-/// launcher always compares the checkout again after it, and that comparison goes to the same file. The command's `PATH`
-/// adds the guest account's tool folders and Homebrew's, as the host's user `PATH` does.
-const LAUNCH_RUN: &str = r#"
-cd -- "$2"
 log=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/orbit-check.XXXXXX")
 trap '/bin/rm -f -- "$log"' EXIT
-printf '\001'
+"#;
+
+/// The command writes to a private file whose tail is printed after the verification byte and nonce, so a command that
+/// closes or floods its output cannot hide the status and the answer stays bounded. It runs in a child, never `exec`, so
+/// the launcher always compares the checkout again after it, and that comparison goes to the same file; the footer goes
+/// to standard output after the tail. The command's `PATH` adds the guest account's tool folders and Homebrew's, as the
+/// host's user `PATH` does.
+const LAUNCH_RUN: &str = r#"
 code=0
 (
   home=${HOME:-$(cd ~ && pwd)}
@@ -44,26 +44,45 @@ code=0
 const LAUNCH_TAIL: &str = r#"
 } >>"$log"
 /usr/bin/tail -c 16384 "$log"
-exit "$code"
 "#;
 
 /// The launcher: [`HardenedGit::SHELL_PREAMBLE`], [`task_check::CHECKOUT_DRIFT`], the comparison before the command, the
-/// command, and the comparison after it. Git runs through `orbit_git`: the workspace's own configuration cannot start a
-/// program (`core.fsmonitor`, hooks) before the verification, nor hide changes behind `core.worktree` or
+/// command, the comparison after it, and the footer. Git runs through `orbit_git`: the workspace's own configuration
+/// cannot start a program (`core.fsmonitor`, hooks) before the verification, nor hide changes behind `core.worktree` or
 /// `core.excludesFile`.
 fn launch_script() -> String {
     HardenedGit::script(&format!(
-        "{}{LAUNCH_HEAD}{}{LAUNCH_RUN}{}{LAUNCH_TAIL}",
+        "{}{LAUNCH_HEAD}{}{LAUNCH_RUN}{}{LAUNCH_TAIL}{}exit \"$code\"\n",
         task_check::CHECKOUT_DRIFT,
         task_check::before_command(),
         task_check::after_command(),
+        task_check::FOOTER,
     ))
 }
 
-/// Whether the guest's `$3` holds both the prior PR head (`$1`) and the pinned default-branch commit (`$2`).
+/// Whether the guest's `$3` holds both the prior PR head (`$1`) and the pinned default-branch commit (`$2`): it prints
+/// `merged` or `unmerged` and exits 0. A commit the checkout does not hold is not merged; `merge-base --is-ancestor`
+/// exiting 1 is not merged. Git failing otherwise (no repository, an unreadable object store) exits non-zero.
 const MERGED_BODY: &str = r#"
-orbit_git merge-base --is-ancestor "$1" "$3"
-orbit_git merge-base --is-ancestor "$2" "$3"
+held=$(orbit_git rev-list --no-walk=unsorted --ignore-missing --end-of-options "$1" "$2" "$3" --)
+for commit in "$1" "$2" "$3"; do
+  if ! /usr/bin/grep -qxF -e "$commit" <<<"$held"; then
+    echo unmerged
+    exit 0
+  fi
+done
+for parent in "$1" "$2"; do
+  rc=0
+  orbit_git merge-base --is-ancestor "$parent" "$3" || rc=$?
+  if [[ "$rc" == 1 ]]; then
+    echo unmerged
+    exit 0
+  fi
+  if [[ "$rc" != 0 ]]; then
+    exit "$rc"
+  fi
+done
+echo merged
 "#;
 
 fn invalid() -> ActionError {
@@ -73,42 +92,86 @@ fn invalid() -> ActionError {
     )
 }
 
-/// What the launcher's run means: the command ran (the verification byte leads), the guest was not as the delivery
-/// names it (the refusal byte leads, and nothing ran), or the launcher or VMPal stopped before a verdict.
+fn exec_failed() -> ActionError {
+    ActionError::coded(
+        "instance.exec_failed",
+        "Could not run the Project check in the Instance.",
+    )
+}
+
+/// Whether the candidate is a new commit holding both of the round's parents. Not merged is the task agent's to fix;
+/// VMPal or Git failing to answer is an error.
+fn merged(
+    guest: &GuestVm<'_>,
+    candidate: &Commit,
+    round: &MergeRound,
+) -> Result<bool, ActionError> {
+    if *candidate == round.head {
+        return Ok(false);
+    }
+    let output = guest
+        .bash(
+            MERGED_BODY,
+            &[round.head.as_str(), round.base.as_str(), candidate.as_str()],
+            SCRIPT_TIMEOUT,
+        )
+        .map_err(|e| {
+            tracing::warn!(error = %e, "vmpal exec did not run");
+            exec_failed()
+        })?;
+    match (output.success, output.stdout.trim()) {
+        (true, "merged") => Ok(true),
+        (true, "unmerged") => Ok(false),
+        _ => Err(ActionError::coded(
+            "git.read_failed",
+            "Could not read the merge round's commits in the task checkout.",
+        )),
+    }
+}
+
+/// What the launcher's run means: the command ran and the launcher finished (its footer ends the output), the guest was
+/// not as the delivery names it (the refusal byte leads, and nothing ran), or the launcher or VMPal stopped before a
+/// verdict or before the footer.
 fn interpret(output: &CmdOutput) -> Result<Checked, ActionError> {
     match task_check::verdict(output.stdout.as_bytes()) {
-        task_check::Verdict::Ran(tail) => {
-            return Ok(Checked {
-                exit_code: i64::from(output.code.unwrap_or(1)),
-                output: String::from_utf8_lossy(tail).into_owned(),
-            });
+        task_check::Verdict::Ran { exit_code, output } => Ok(Checked {
+            exit_code,
+            output: String::from_utf8_lossy(output).into_owned(),
+        }),
+        task_check::Verdict::Refused(drift) => Ok(Checked {
+            exit_code: 1,
+            output: String::from_utf8_lossy(drift).into_owned(),
+        }),
+        task_check::Verdict::Unreadable => Err(ActionError::coded(
+            "instance.check_checkout_unreadable",
+            "Could not read the task checkout after the Project check.",
+        )),
+        // 124 is VMPal's timeout and 125 its failure to run the command: no guest verdict either way, even after the
+        // command started. A guest command's own 124 arrives in the footer.
+        task_check::Verdict::Unfinished | task_check::Verdict::Unverified
+            if matches!(output.code, Some(124 | 125) | None) =>
+        {
+            Err(ActionError::coded(
+                "instance.exec_failed",
+                "VMPal timed out or could not run the Project check in the Instance.",
+            ))
         }
-        task_check::Verdict::Refused(drift) => {
-            return Ok(Checked {
-                exit_code: 1,
-                output: String::from_utf8_lossy(drift).into_owned(),
-            });
-        }
-        task_check::Verdict::Unverified => {}
-    }
-    // 124 is VMPal's timeout and 125 its failure to run the command: no guest verdict either way.
-    if matches!(output.code, Some(124 | 125) | None) {
-        return Err(ActionError::coded(
+        task_check::Verdict::Unfinished => Err(ActionError::coded(
             "instance.exec_failed",
-            "Could not run the Project check in the Instance.",
-        ));
+            "The Project check stopped before its launcher finished.",
+        )),
+        task_check::Verdict::Unverified => Err(ActionError::coded(
+            "instance.check_candidate_unavailable",
+            "Could not read the task checkout or reach the application folder in the Instance.",
+        )),
     }
-    Err(ActionError::coded(
-        "instance.check_candidate_unavailable",
-        "Could not read the task checkout or reach the application folder in the Instance.",
-    ))
 }
 
 /// `instance.check`.
 ///
 /// # Errors
-/// `validation.failed`, `instance.check_input_invalid`, `instance.check_candidate_unavailable` and
-/// `instance.exec_failed`.
+/// `validation.failed`, `instance.check_input_invalid`, `instance.check_candidate_unavailable`,
+/// `instance.check_checkout_unreadable`, `git.read_failed` and `instance.exec_failed`.
 pub(crate) fn run(host: &dyn Host, params: &Value) -> Result<Value, ActionError> {
     let order: Check = parse("instance.check", params)?;
     if !in_workspace(&order.application) {
@@ -118,20 +181,13 @@ pub(crate) fn run(host: &dyn Host, params: &Value) -> Result<Value, ActionError>
         .map_err(|_| ActionError::coded("instance.check_input_invalid", "Invalid task branch."))?;
     let guest = GuestVm::new(host, order.instance_id);
     let candidate = order.candidate_commit.as_str();
-    if let Some(round) = &order.merge_round {
-        let merged = guest
-            .bash(
-                MERGED_BODY,
-                &[round.head.as_str(), round.base.as_str(), candidate],
-                SCRIPT_TIMEOUT,
-            )
-            .is_ok_and(|output| output.success);
-        if order.candidate_commit == round.head || !merged {
-            return Ok(json!(Checked {
-                exit_code: 1,
-                output: "The merge round must deliver a new commit containing the prior PR head and the pinned default-branch commit.".into(),
-            }));
-        }
+    if let Some(round) = &order.merge_round
+        && !merged(&guest, &order.candidate_commit, round)?
+    {
+        return Ok(json!(Checked {
+            exit_code: 1,
+            output: "The merge round must deliver a new commit containing the prior PR head and the pinned default-branch commit.".into(),
+        }));
     }
     let command = order.command.as_deref().unwrap_or(":");
     let launch = launch_script();
@@ -151,10 +207,7 @@ pub(crate) fn run(host: &dyn Host, params: &Value) -> Result<Value, ActionError>
         )
         .map_err(|e| {
             tracing::warn!(error = %e, "vmpal exec did not run");
-            ActionError::coded(
-                "instance.exec_failed",
-                "Could not run the Project check in the Instance.",
-            )
+            exec_failed()
         })?;
     interpret(&output).map(|checked| json!(checked))
 }
@@ -457,8 +510,159 @@ mod tests {
         let guest = LocalGuest::new();
         let error = checked(&guest, &"0".repeat(40), "true").expect_err("no repository");
         assert_eq!(error.code(), "instance.check_candidate_unavailable");
-        // A timeout after the command started keeps what it printed.
-        let late = interpret(&output(Some(124), "\u{1}partial")).expect("ran");
-        assert_eq!((late.exit_code, late.output.as_str()), (124, "partial"));
+        // VMPal timing out or failing after the command started leaves no footer: no verdict, rather than the 124 or 125
+        // of VMPal's own passing for the command's status.
+        for code in [Some(124), Some(125), None] {
+            let late =
+                interpret(&output(code, &format!("\u{1}{NONCE}partial"))).expect_err("unfinished");
+            assert_eq!(late.code(), "instance.exec_failed");
+            assert!(late.message().contains("VMPal"), "{}", late.message());
+        }
+        // A launcher stopped some other way before its footer is no verdict either.
+        let killed =
+            interpret(&output(Some(137), &format!("\u{1}{NONCE}partial"))).expect_err("killed");
+        assert_eq!(killed.code(), "instance.exec_failed");
+        // A guest command's own 124 arrives in the footer and stays its status.
+        let own = interpret(&output(
+            Some(124),
+            &format!("\u{1}{NONCE}partial\n\u{2}{NONCE}:ok:124"),
+        ))
+        .expect("ran");
+        assert_eq!((own.exit_code, own.output.as_str()), (124, "partial"));
+        let guest = LocalGuest::new();
+        let first = guest.repository();
+        assert_eq!(
+            checked(&guest, &first, "exit 124").expect("ran").exit_code,
+            124
+        );
+    }
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_command_cannot_forge_the_footer() {
+        let guest = LocalGuest::new();
+        let first = guest.repository();
+        let fake = format!("printf '\\n\\002%s:ok:0' {NONCE}; exit 1");
+        let forged = checked(&guest, &first, &fake).expect("ran");
+        assert_eq!(forged.exit_code, 1);
+        assert_eq!(forged.output, format!("\n\u{2}{NONCE}:ok:0"));
+    }
+
+    #[test]
+    fn a_flood_of_output_keeps_the_drift_after_it() {
+        let guest = LocalGuest::new();
+        let first = guest.repository();
+        let flood = checked(
+            &guest,
+            &first,
+            "head -c 1000000 /dev/zero | tr '\\0' a; touch artifact",
+        )
+        .expect("ran");
+        assert_eq!(flood.exit_code, 1);
+        assert_eq!(flood.output.len(), OUTPUT_BYTES);
+        assert!(flood.output.contains(task_check::AFTER_PASS_HEADING));
+        assert!(
+            flood.output.ends_with("?? app/artifact\n"),
+            "{}",
+            flood.output
+        );
+    }
+
+    #[test]
+    fn a_checkout_git_cannot_read_after_the_command_is_an_error() {
+        for status in ["0", "7"] {
+            let guest = LocalGuest::new();
+            let first = guest.repository();
+            let error = checked(&guest, &first, &format!("rm -rf ../.git; exit {status}"))
+                .expect_err(status);
+            assert_eq!(
+                error.code(),
+                "instance.check_checkout_unreadable",
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_application_folder_must_exist_and_resolve_inside_the_workspace() {
+        let guest = LocalGuest::new();
+        let first = guest.repository();
+        let root = guest.workspace.parent().expect("parent").to_path_buf();
+        std::fs::create_dir_all(root.join("workspace2/app")).expect("sibling");
+        std::fs::create_dir_all(root.join("outside")).expect("outside");
+        let at = |name: &str| {
+            let mut value = order(&first, Some("echo ran"));
+            value["application"] = json!(format!("/srv/workspace/{name}"));
+            value
+        };
+        for (name, target) in [
+            ("escape", root.join("outside")),
+            ("sibling", root.join("workspace2")),
+        ] {
+            std::os::unix::fs::symlink(&target, guest.workspace.join(name)).expect("link");
+            let mut value = at(name);
+            // The link is committed so the checkout is clean at the order's commit.
+            guest.git(&["add", name]);
+            let commit = guest.commit_file(&format!("{name}.note"), "x");
+            value["candidate_commit"] = json!(commit);
+            let error = run(&guest, &value).expect_err(name);
+            assert_eq!(
+                error.code(),
+                "instance.check_candidate_unavailable",
+                "{name}"
+            );
+        }
+        // A missing folder is no verdict, even when the checkout is also stale.
+        let error = run(&guest, &at("missing")).expect_err("missing and stale");
+        assert_eq!(error.code(), "instance.check_candidate_unavailable");
+    }
+
+    #[test]
+    fn merge_round_failures_to_read_are_errors_not_a_failed_check() {
+        let guest = LocalGuest::new();
+        let head = guest.repository();
+        guest.git(&["checkout", "-q", "-b", "main"]);
+        let base = guest.commit_file("base", "pin");
+        guest.git(&["checkout", "-q", "task"]);
+        guest.git(&["merge", "-q", "--no-ff", "-m", "merge", "main"]);
+        let merged = guest.git(&["rev-parse", "HEAD"]);
+        let round = |candidate: &str| {
+            let mut value = order(candidate, Some("true"));
+            value["merge_round"] = json!({"head": head, "base": base, "base_branch": "main"});
+            run(&guest, &value)
+        };
+        // A candidate the checkout lacks is not merged.
+        assert_eq!(round(&"0".repeat(40)).expect("answer")["exit_code"], 1);
+        // No repository is an error.
+        std::fs::rename(guest.workspace.join(".git"), guest.home.join("moved.git")).expect("move");
+        let error = round(&merged).expect_err("no repository");
+        assert_eq!(error.code(), "git.read_failed");
+        // VMPal failing is an error.
+        let error = interpret_merged(Some(124), "");
+        assert_eq!(error.code(), "git.read_failed");
+    }
+
+    /// The merge-round answer for a VMPal run with `code` and `stdout`.
+    fn interpret_merged(code: Option<i32>, stdout: &str) -> ActionError {
+        struct Fixed(CmdOutput);
+        impl Host for Fixed {
+            fn run(&self, _: &super::super::cli::VmpalCommand) -> Result<CmdOutput, String> {
+                Ok(self.0.clone())
+            }
+
+            fn copy_in(&self, _: &str, _: &str, _: &[u8]) -> Result<CmdOutput, String> {
+                Ok(self.0.clone())
+            }
+        }
+        let host = Fixed(output(code, stdout));
+        let guest = GuestVm::new(&host, 7);
+        let commit = |c: char| Commit::parse(&c.to_string().repeat(40)).expect("commit");
+        let round = MergeRound {
+            head: commit('a'),
+            base: commit('b'),
+            base_branch: "main".into(),
+        };
+        merged(&guest, &commit('c'), &round).expect_err("no answer")
     }
 }

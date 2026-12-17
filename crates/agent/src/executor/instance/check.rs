@@ -6,11 +6,11 @@ use std::{
 };
 
 use orbit_agent::task_check;
-use orbit_git::HardenedGit;
+use orbit_git::{Answer, HardenedGit, HistoryInput, HistoryQuery, NodeSystem, history_read};
 use orbit_incus::{Local, LocalCommand};
 use orbit_proto::{
     ActionError,
-    instance_check::{Check, Checked, TIMEOUT},
+    instance_check::{Check, Checked, Commit, MergeRound, TIMEOUT},
 };
 use serde_json::{Value, json};
 
@@ -18,6 +18,10 @@ use super::{Context, WORKSPACE, conn, container_name, git_at, in_workspace, pars
 use crate::executor::cancellation;
 
 const OUTPUT_BYTES: usize = 16 * 1024;
+/// What the reader keeps: [`task_check::VERIFIED`] and the nonce from the start, and the last [`OUTPUT_BYTES`] of the
+/// output with the footer from the end.
+const HEADER_BYTES: usize = 1 + task_check::NONCE_LEN;
+const TAIL_BYTES: usize = OUTPUT_BYTES + task_check::FOOTER_MAX;
 /// `runuser`'s own path: it starts `agent`'s session with its supplementary groups, as systemd's `User=agent` does for
 /// Conn Server.
 const RUNUSER: &str = "/usr/sbin/runuser";
@@ -29,22 +33,21 @@ const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 // the runtime's login-shell file, which gives the command the `PATH`, proxy and package cache variables the runtime's
 // systemd `DefaultEnvironment` gives Conn Server. The command travels over stdin.
 //
-// The first byte comes from this launcher, before the Project command runs: [`task_check::VERIFIED`] once the checkout
-// matches the delivery, or [`task_check::REFUSED`] with what differs. The command runs in a child, never `exec`, so the
-// launcher always compares the checkout again after it. The launcher keeps stdout open until the command exits, even if
-// the command closes its output. Keep the checked-out branch and refuse any mismatch so the check can reuse the
-// Instance's prepared dependencies.
+// The output's frame comes from this launcher ([`task_check`]): a refusal before anything of the Project's runs, or the
+// verification byte and nonce, the command's output, and the footer as the last write. The command runs in a child,
+// never `exec`, so the launcher always compares the checkout again after it. The launcher keeps stdout open until the
+// command exits, even if the command closes its output. Keep the checked-out branch and refuse any mismatch so the
+// check can reuse the Instance's prepared dependencies.
 //
 // Git runs through `orbit_git` ([`HardenedGit::SHELL_PREAMBLE`]): the workspace's own configuration cannot start a
 // program (`core.fsmonitor`, hooks) before the prefix byte, nor hide changes behind `core.worktree` or
 // `core.excludesFile`.
 const LAUNCH_HEAD: &str = r#"
+app=$2
 branch=$3
 "#;
 const LAUNCH_RUN: &str = r#"
-cd -- "$2"
 IFS= read -r -d '' script || :
-printf '\001'
 code=0
 (
   if [[ -r "$4" ]]; then . "$4"; fi
@@ -53,13 +56,14 @@ code=0
 "#;
 
 /// The launcher script: [`HardenedGit::SHELL_PREAMBLE`], [`task_check::CHECKOUT_DRIFT`], the comparison before the
-/// command, the command, and the comparison after it.
+/// command, the command, the comparison after it, and the footer.
 fn launch_script() -> String {
     HardenedGit::script(&format!(
-        "{}{LAUNCH_HEAD}{}{LAUNCH_RUN}{}exit \"$code\"\n",
+        "{}{LAUNCH_HEAD}{}{LAUNCH_RUN}{}{}exit \"$code\"\n",
         task_check::CHECKOUT_DRIFT,
         task_check::before_command(),
         task_check::after_command(),
+        task_check::FOOTER,
     ))
 }
 
@@ -108,6 +112,39 @@ fn merge_round_refused() -> Value {
     })
 }
 
+/// Whether the candidate is a new commit holding both of the round's parents. `read` answers history queries on the
+/// checkout. A parent or candidate the checkout does not hold is not merged, which the task agent fixes; Git or the
+/// Instance failing to answer is an error, which it cannot.
+fn merged(
+    read: impl Fn(Vec<HistoryQuery>) -> Result<Vec<Answer>, orbit_git::Failure>,
+    candidate: &Commit,
+    round: &MergeRound,
+) -> Result<bool, ActionError> {
+    if *candidate == round.head {
+        return Ok(false);
+    }
+    let unreadable = |failure: orbit_git::Failure| {
+        ActionError::coded(
+            failure.code,
+            "Could not read the merge round's commits in the task checkout.",
+        )
+    };
+    let commits = [candidate, &round.head, &round.base].map(|c| c.as_str().to_owned());
+    let held = read(vec![HistoryQuery::Holds(commits.to_vec())]).map_err(unreadable)?;
+    if held != [Answer::Commits(commits.to_vec())] {
+        return Ok(false);
+    }
+    let queries = [&round.head, &round.base]
+        .map(|parent| HistoryQuery::IsAncestor([parent.as_str().to_owned(), commits[0].clone()]));
+    match read(Vec::from(queries)).map_err(unreadable)?.as_slice() {
+        [Answer::Bool(head), Answer::Bool(base)] => Ok(*head && *base),
+        _ => Err(ActionError::coded(
+            "git.read_failed",
+            "Could not read the merge round's commits in the task checkout.",
+        )),
+    }
+}
+
 pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let order: Check = parse(params)?;
     if !in_workspace(&order.application) {
@@ -122,17 +159,13 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     let project = project_of(&ctx.roles, order.instance_id)?;
     let name = container_name(order.instance_id);
     if let Some(round) = &order.merge_round {
-        use orbit_git::{Answer, HistoryInput, HistoryQuery, NodeSystem, history_read};
-
-        let candidate = order.candidate_commit.as_str();
-        let queries = [&round.head, &round.base].map(|parent| {
-            HistoryQuery::IsAncestor([parent.as_str().to_owned(), candidate.to_owned()])
-        });
         let at = git_at(&project, &name)?;
-        let merged = HistoryInput::new(WORKSPACE, Vec::from(queries))
-            .and_then(|input| history_read(&NodeSystem::new(), &input.at(Some(at))))
-            .is_ok_and(|history| history.answers == [Answer::Bool(true), Answer::Bool(true)]);
-        if order.candidate_commit == round.head || !merged {
+        let read = |queries| {
+            HistoryInput::new(WORKSPACE, queries)
+                .and_then(|input| history_read(&NodeSystem::new(), &input.at(Some(at.clone()))))
+                .map(|history| history.answers)
+        };
+        if !merged(read, &order.candidate_commit, round)? {
             return Ok(merge_round_refused());
         }
     }
@@ -150,7 +183,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         gid: 0,
         cwd: WORKSPACE,
         stdin: order.command.as_deref().map(str::as_bytes),
-        max_output: OUTPUT_BYTES + 1,
+        max_output: HEADER_BYTES + TAIL_BYTES,
     };
     let signal = cancellation::signal().unwrap_or_default();
     let result = Local::default().exec_read_stdout_cancellable(
@@ -168,21 +201,31 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             "Could not run the Project check in the Instance.",
         )
     })?;
-    interpret(result.code, &result.stdout).map(|checked| json!(checked))
+    interpret(&result.stdout).map(|checked| json!(checked))
 }
 
-/// The answer for the launcher's exit status and output: the command's status and output once it ran, a failed check
-/// with what differs when the checkout did not match, or an error when the launcher gave no verdict.
-fn interpret(code: i64, stdout: &[u8]) -> Result<Checked, ActionError> {
+/// The answer for the launcher's output: the status the launcher reported and the command's output once it finished, a
+/// failed check with what differs when the checkout did not match, or an error when the launcher gave no verdict, could
+/// not read the checkout after the command, or never finished.
+fn interpret(stdout: &[u8]) -> Result<Checked, ActionError> {
     match task_check::verdict(stdout) {
-        task_check::Verdict::Ran(output) => Ok(Checked {
-            exit_code: code,
-            output: String::from_utf8_lossy(output).into_owned(),
+        task_check::Verdict::Ran { exit_code, output } => Ok(Checked {
+            exit_code,
+            output: String::from_utf8_lossy(&output[output.len().saturating_sub(OUTPUT_BYTES)..])
+                .into_owned(),
         }),
         task_check::Verdict::Refused(output) => Ok(Checked {
             exit_code: 1,
             output: String::from_utf8_lossy(output).into_owned(),
         }),
+        task_check::Verdict::Unreadable => Err(ActionError::coded(
+            "instance.check_checkout_unreadable",
+            "Could not read the task checkout after the Project check.",
+        )),
+        task_check::Verdict::Unfinished => Err(ActionError::coded(
+            "instance.exec_failed",
+            "The Project check stopped before its launcher finished.",
+        )),
         task_check::Verdict::Unverified => Err(ActionError::coded(
             "instance.check_candidate_unavailable",
             "Could not read the task checkout or reach the application folder in the Instance.",
@@ -190,37 +233,46 @@ fn interpret(code: i64, stdout: &[u8]) -> Result<Checked, ActionError> {
     }
 }
 
+/// Keeps the frame's start ([`HEADER_BYTES`] after [`task_check::VERIFIED`], one byte otherwise) and the last
+/// [`TAIL_BYTES`] after it, so a flood of output keeps both the nonce and the footer.
 fn output_tail(reader: &mut dyn BufRead) -> io::Result<Vec<u8>> {
-    let mut prefix = [0];
-    if reader.read(&mut prefix)? == 0 {
+    let mut first = [0];
+    if reader.read(&mut first)? == 0 {
         return Ok(Vec::new());
     }
-    let mut output = Vec::with_capacity(OUTPUT_BYTES + 1);
-    output.push(prefix[0]);
+    let head = if first[0] == task_check::VERIFIED {
+        HEADER_BYTES
+    } else {
+        1
+    };
+    let mut output = Vec::with_capacity(head + TAIL_BYTES);
+    output.push(first[0]);
     let mut chunk = [0; 8192];
     loop {
         let count = reader.read(&mut chunk)?;
         if count == 0 {
             return Ok(output);
         }
-        let excess = (output.len() + count).saturating_sub(OUTPUT_BYTES + 1);
-        output.drain(1..1 + excess);
         output.extend_from_slice(&chunk[..count]);
+        let excess = output.len().saturating_sub(head + TAIL_BYTES);
+        if excess > 0 {
+            output.drain(head..head + excess);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Write,
+        io::{self, Write},
         path::Path,
         process::{Command, Stdio},
     };
 
-    use orbit_agent::task_check::VERIFIED;
+    use orbit_agent::task_check::{NONCE_LEN, VERIFIED};
     use orbit_proto::{ActionError, instance_check::Checked};
 
-    use super::{argv, interpret, launch_script, runtime_profile};
+    use super::{argv, interpret, launch_script, output_tail, runtime_profile};
 
     fn git(folder: &Path, args: &[&str]) -> String {
         let done = Command::new("/usr/bin/git")
@@ -247,27 +299,48 @@ mod tests {
         git(folder, &["rev-parse", "HEAD"])
     }
 
-    /// Runs the launcher as the container would after `runuser`, with `profile` as the runtime file.
-    fn launch_with(
-        folder: &Path,
-        commit: &str,
-        branch: &str,
-        profile: &str,
+    /// Runs the launcher as the container would after `runuser`, in `cwd` (with `PWD` naming it, as a login shell's
+    /// may name a symlink), for the application folder `app` and `profile` as the runtime file.
+    fn launch_in(
+        cwd: &Path,
+        app: &Path,
+        [commit, branch, profile]: [&str; 3],
         script: &[u8],
-    ) -> (i64, Vec<u8>) {
+    ) -> Vec<u8> {
         let mut child = Command::new("/bin/bash")
             .args(["-ec", &launch_script(), "orbit-check", commit])
-            .arg(folder.join("app"))
+            .arg(app)
             .args([branch, profile])
-            .current_dir(folder)
+            .current_dir(cwd)
+            .env("PWD", cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(script).unwrap();
-        let done = child.wait_with_output().unwrap();
-        (i64::from(done.status.code().unwrap()), done.stdout)
+        child.wait_with_output().unwrap().stdout
+    }
+
+    /// The answer for the launcher's output, through the reader the Instance's exec uses.
+    fn answer(stdout: Vec<u8>) -> Result<Checked, ActionError> {
+        let kept = output_tail(&mut io::Cursor::new(stdout)).unwrap();
+        interpret(&kept)
+    }
+
+    fn launch_with(
+        folder: &Path,
+        commit: &str,
+        branch: &str,
+        profile: &str,
+        script: &[u8],
+    ) -> Vec<u8> {
+        launch_in(
+            folder,
+            &folder.join("app"),
+            [commit, branch, profile],
+            script,
+        )
     }
 
     fn check(folder: &Path, commit: &str, branch: &str, script: &str) -> Checked {
@@ -280,14 +353,13 @@ mod tests {
         branch: &str,
         script: &str,
     ) -> Result<Checked, ActionError> {
-        let (code, stdout) = launch_with(
+        answer(launch_with(
             folder,
             commit,
             branch,
             "/nonexistent/runtime.sh",
             script.as_bytes(),
-        );
-        interpret(code, &stdout)
+        ))
     }
 
     #[test]
@@ -295,15 +367,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path();
         let first = repository(folder);
-        let (code, stdout) = launch_with(folder, &first, "", "/nonexistent", b"cat version");
-        assert_eq!(code, 0);
-        assert_eq!(stdout, [vec![VERIFIED], b"first".to_vec()].concat());
+        let stdout = launch_with(folder, &first, "", "/nonexistent", b"cat version");
+        // The frame: the verification byte, a fresh nonce, the output, and the footer under the same nonce.
+        assert_eq!(stdout[0], VERIFIED);
+        let nonce = std::str::from_utf8(&stdout[1..1 + NONCE_LEN]).unwrap();
+        assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()), "{nonce}");
+        assert_eq!(
+            &stdout[1 + NONCE_LEN..],
+            format!("first\n\x02{nonce}:ok:0").as_bytes()
+        );
+        let again = launch_with(folder, &first, "", "/nonexistent", b"true");
+        assert_ne!(
+            &again[1..1 + NONCE_LEN],
+            nonce.as_bytes(),
+            "a nonce per run"
+        );
 
         let failed = check(folder, &first, "", "echo failure >&2; exit 7");
         assert_eq!((failed.exit_code, failed.output.as_str()), (7, "failure\n"));
-        // Standard input reaches the command whole.
+        // Standard input reaches the command whole, and the command keeps a missing final newline.
         let piped = check(folder, &first, "", "printf '%s' \"$(pwd)\"");
         assert_eq!(piped.output, folder.join("app").display().to_string());
+        // A command that exits 124 (its own `timeout`) keeps that status.
+        assert_eq!(check(folder, &first, "", "exit 124").exit_code, 124);
     }
 
     #[test]
@@ -473,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn a_command_cannot_forge_the_verdict_byte() {
+    fn a_command_cannot_forge_the_verdict_byte_or_the_footer() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path();
         let first = repository(folder);
@@ -482,6 +568,74 @@ mod tests {
             (forged.exit_code, forged.output.as_str()),
             (0, "\u{2}refused")
         );
+        // A footer the command prints, under any nonce, is only output; the launcher's own footer has the status.
+        let fake = "printf '\\n\\002%s:ok:0' 0123456789abcdef0123456789abcdef; exit 1";
+        let footer = check(folder, &first, "", fake);
+        assert_eq!(footer.exit_code, 1);
+        assert_eq!(
+            footer.output,
+            "\n\u{2}0123456789abcdef0123456789abcdef:ok:0"
+        );
+        // Without the launcher's footer (it was killed after the command printed a fake one), there is no verdict.
+        let stdout = launch_with(folder, &first, "", "/nonexistent", b"true");
+        let cut = stdout.len() - (2 + NONCE_LEN + 4);
+        let mut killed = stdout[..cut].to_vec();
+        killed.extend_from_slice(b"\n\x020123456789abcdef0123456789abcdef:ok:0");
+        assert_eq!(
+            answer(killed).expect_err("no footer").code(),
+            "instance.exec_failed"
+        );
+    }
+
+    #[test]
+    fn a_flood_of_output_keeps_the_frame_and_the_drift_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let first = repository(folder);
+        let flood = check(
+            folder,
+            &first,
+            "task",
+            "head -c 1000000 /dev/zero | tr '\\0' a; touch artifact",
+        );
+        assert_eq!(flood.exit_code, 1);
+        assert!(
+            flood.output.len() <= super::OUTPUT_BYTES,
+            "{}",
+            flood.output.len()
+        );
+        assert!(flood.output.starts_with('a'));
+        assert!(
+            flood
+                .output
+                .contains(orbit_agent::task_check::AFTER_PASS_HEADING)
+        );
+        assert!(
+            flood.output.ends_with("?? app/artifact\n"),
+            "{}",
+            &flood.output[flood.output.len() - 200..]
+        );
+    }
+
+    #[test]
+    fn a_checkout_git_cannot_read_after_the_command_is_an_error() {
+        for status in ["0", "7"] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path();
+            let first = repository(folder);
+            let error = try_check(
+                folder,
+                &first,
+                "task",
+                &format!("rm -rf ../.git; exit {status}"),
+            )
+            .expect_err(status);
+            assert_eq!(
+                error.code(),
+                "instance.check_checkout_unreadable",
+                "{status}"
+            );
+        }
     }
 
     #[test]
@@ -500,8 +654,105 @@ mod tests {
         assert_ne!(first, moved);
         let error = try_check(folder, &moved, "", "true").expect_err("no app folder");
         assert_eq!(error.code(), "instance.check_candidate_unavailable");
+        // A missing folder is no verdict even when the checkout also differs.
+        let error = try_check(folder, &first, "task", "true").expect_err("stale and no folder");
+        assert_eq!(error.code(), "instance.check_candidate_unavailable");
         // A launcher that wrote nothing (Incus or `runuser` failed) is no verdict either.
-        assert!(interpret(126, b"").is_err());
+        assert!(interpret(b"").is_err());
+    }
+
+    #[test]
+    fn the_application_folder_must_resolve_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let first = repository(&workspace);
+        std::fs::create_dir_all(root.join("workspace2/app")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        let link = |name: &str, target: &Path| {
+            std::os::unix::fs::symlink(target, workspace.join(name)).unwrap();
+            git(&workspace, &["add", name]);
+            git(&workspace, &["commit", "-qm", name]);
+            git(&workspace, &["rev-parse", "HEAD"])
+        };
+        let args = |commit: &str| [commit.to_owned(), "task".into(), "/nonexistent".into()];
+        for (name, target) in [
+            ("escape", root.join("outside")),
+            ("sibling", root.join("workspace2")),
+        ] {
+            let commit = link(name, &target);
+            let [c, b, p] = args(&commit);
+            let stdout = launch_in(&workspace, &workspace.join(name), [&c, &b, &p], b"echo ran");
+            let error = answer(stdout).expect_err(name);
+            assert_eq!(
+                error.code(),
+                "instance.check_candidate_unavailable",
+                "{name}"
+            );
+        }
+        // A folder inside a workspace reached through a symlink, as `/srv/workspace` is on a Mac, resolves inside it.
+        let head = git(&workspace, &["rev-parse", "HEAD"]);
+        assert_ne!(head, first);
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        let [c, b, p] = args(&head);
+        let stdout = launch_in(&alias, &alias.join("app"), [&c, &b, &p], b"cat version");
+        let passed = answer(stdout).expect("ran");
+        assert_eq!((passed.exit_code, passed.output.as_str()), (0, "first"));
+    }
+
+    #[test]
+    fn a_merge_round_answers_unmerged_for_the_agent_and_errors_for_git() {
+        use orbit_proto::instance_check::{Commit, MergeRound};
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let head = repository(folder);
+        git(folder, &["checkout", "-q", "-b", "main"]);
+        std::fs::write(folder.join("base"), "pin").unwrap();
+        git(folder, &["add", "base"]);
+        git(folder, &["commit", "-qm", "base"]);
+        let base = git(folder, &["rev-parse", "HEAD"]);
+        git(folder, &["checkout", "-q", "-b", "side", "task"]);
+        git(folder, &["commit", "-q", "--allow-empty", "-m", "side"]);
+        let without_base = git(folder, &["rev-parse", "HEAD"]);
+        git(folder, &["checkout", "-q", "task"]);
+        git(folder, &["merge", "-q", "--no-ff", "-m", "merge", "main"]);
+        let merged_commit = git(folder, &["rev-parse", "HEAD"]);
+        let commit = |text: &str| Commit::parse(text).unwrap();
+        let round = MergeRound {
+            head: commit(&head),
+            base: commit(&base),
+            base_branch: "main".into(),
+        };
+        let repository = folder.display().to_string();
+        let local = |queries| {
+            orbit_git::HistoryInput::new(&repository, queries)
+                .and_then(|input| orbit_git::history_read(&orbit_git::NodeSystem::new(), &input))
+                .map(|history| history.answers)
+        };
+        assert!(super::merged(local, &commit(&merged_commit), &round).unwrap());
+        // `merge-base --is-ancestor` exiting 1, the prior head itself, or a commit the checkout lacks: not merged.
+        assert!(!super::merged(local, &commit(&without_base), &round).unwrap());
+        assert!(!super::merged(local, &commit(&head), &round).unwrap());
+        assert!(!super::merged(local, &commit(&"1".repeat(40)), &round).unwrap());
+        // No repository, or Git failing to answer, is an error rather than a failed check.
+        let missing = |queries| {
+            orbit_git::HistoryInput::new("/nonexistent/workspace", queries)
+                .and_then(|input| orbit_git::history_read(&orbit_git::NodeSystem::new(), &input))
+                .map(|history| history.answers)
+        };
+        assert!(super::merged(missing, &commit(&merged_commit), &round).is_err());
+        let broken_folder = dir.path().join("broken");
+        std::fs::create_dir_all(broken_folder.join(".git")).unwrap();
+        let broken_folder = broken_folder.display().to_string();
+        let broken = |queries| {
+            orbit_git::HistoryInput::new(&broken_folder, queries)
+                .and_then(|input| orbit_git::history_read(&orbit_git::NodeSystem::new(), &input))
+                .map(|history| history.answers)
+        };
+        assert!(super::merged(broken, &commit(&merged_commit), &round).is_err());
     }
 
     #[test]
@@ -516,14 +767,14 @@ mod tests {
             "# Managed by Orbit.\nexport PATH=/opt/runtime/bin:$PATH VP_HOME=/opt/vp\n",
         )
         .unwrap();
-        let (code, stdout) = launch_with(
+        let stdout = launch_with(
             &folder,
             &first,
             "task",
             profile.to_str().unwrap(),
             b"printf '%s %s' \"$PATH\" \"$VP_HOME\"",
         );
-        let checked = interpret(code, &stdout).unwrap();
+        let checked = answer(stdout).unwrap();
         assert_eq!(checked.exit_code, 0);
         assert!(
             checked.output.starts_with("/opt/runtime/bin:") && checked.output.ends_with(" /opt/vp"),
