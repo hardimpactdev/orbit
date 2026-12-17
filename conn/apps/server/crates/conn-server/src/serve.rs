@@ -115,16 +115,11 @@ impl ServeOptions {
         }
         // Adopt systemd socket activation (if any) before `login_env::hydrate()` or any provider
         // spawns a subprocess, ensuring original raw fd 3 is closed and the adopted fd has
-        // `FD_CLOEXEC`.
-        let activated_listener = match crate::systemd_socket::take_tcp_listener() {
-            Ok(listener) => listener,
-            Err(error) => {
-                eprintln!(
-                    "conn-server: failed to adopt systemd socket activation fd (falling back to bind): {error}"
-                );
-                None
-            }
-        };
+        // `FD_CLOEXEC`. Fail fast if systemd handed us `LISTEN_FDS` that cannot be adopted.
+        let activated_listener = or_exit(
+            crate::systemd_socket::take_tcp_listener(),
+            "cannot adopt systemd socket activation fd",
+        );
         Self {
             listen: args.listen,
             state_dir: args.state_dir,
@@ -188,14 +183,10 @@ pub async fn serve_with_instances(
     // Also adopt systemd socket activation here if `serve_with_instances` was invoked without
     // going through `ServeOptions::from_serve_args`, before `AgentScope` or providers spawn.
     if activated_listener.is_none() {
-        match crate::systemd_socket::take_tcp_listener() {
-            Ok(listener) => activated_listener = listener,
-            Err(error) => {
-                eprintln!(
-                    "conn-server: failed to adopt systemd socket activation fd (falling back to bind): {error}"
-                );
-            }
-        }
+        activated_listener = or_exit(
+            crate::systemd_socket::take_tcp_listener(),
+            "cannot adopt systemd socket activation fd",
+        );
     }
     // SIGHUP asks for a reload (`reload.rs`). Its default action stops the process, so the
     // handler goes in before any startup work an Orbit finalize could overlap.

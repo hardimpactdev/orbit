@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use orbit_agent::conn_guest::{
     self, ENVIRONMENT_PATH, IssueParams, MAX_ANSWER, RevokeParams, TurnActivity, http, issue, text,
 };
+use orbit_command::BoundedCommand;
 use orbit_incus::{DeviceRequest, FileKind, FileOwner, FilePath, Local, LocalCommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,6 +53,10 @@ const SOCKETS_WANTS_DIR: &str = "/etc/systemd/system/sockets.target.wants";
 /// Marker printed in `conn-server serve --help` by Station binaries that support systemd
 /// `LISTEN_FDS` socket activation.
 pub(crate) const SOCKET_ACTIVATION_MARKER: &str = "LISTEN_FDS";
+/// Timeout for probing `<binary> serve --help` for `LISTEN_FDS` socket-activation support.
+const CAPABILITY_PROBE_LIMIT: Duration = Duration::from_secs(5);
+/// Maximum stdout bytes captured from `<binary> serve --help` during capability detection.
+const CAPABILITY_PROBE_STDOUT_LIMIT: usize = 64 * 1024;
 const LEGACY_ROOT: &str = "/opt/conn-server";
 const LEGACY_BINARY: &str = "/opt/conn-server/current/conn-server";
 const USER: &str = "agent";
@@ -237,15 +242,20 @@ pub(crate) fn binary_supports_socket_activation(binary: &Path) -> bool {
 }
 
 fn probe_binary_socket_activation(binary: &Path) -> bool {
-    let Ok(output) = std::process::Command::new(binary)
+    probe_binary_socket_activation_with_limit(binary, CAPABILITY_PROBE_LIMIT)
+}
+
+fn probe_binary_socket_activation_with_limit(binary: &Path, limit: Duration) -> bool {
+    let mut command = BoundedCommand::new(binary, limit);
+    command
         .args(["serve", "--help"])
-        .stdin(std::process::Stdio::null())
-        .output()
-    else {
+        .env_clear()
+        .stdout_limit(CAPABILITY_PROBE_STDOUT_LIMIT)
+        .discard_stderr();
+    let Ok(output) = command.run() else {
         return false;
     };
-    output.status.success()
-        && String::from_utf8_lossy(&output.stdout).contains(SOCKET_ACTIVATION_MARKER)
+    output.success() && output.stdout_lossy().contains(SOCKET_ACTIVATION_MARKER)
 }
 
 /// Before a copy's first start: its own unit, optional socket unit, and proxy port in place of its seed's.
@@ -1419,37 +1429,80 @@ pub(crate) fn relay_session(
     )
 }
 
-/// Waits until the Conn Server of a container that just woke answers: migrates a legacy unit when
-/// inactive, starts `conn-server.service` when it is not running (a container that sleep stopped
-/// boots it, and its start waits until the server answers, see [`unit`]'s `ExecStartPost`), then
-/// reads the server's environment where the node publishes it. `conn.unready` when it does not
-/// answer.
+/// Converges an inactive container's systemd units before `ensure_ready` starts `conn-server.service`.
+///
+/// When rolling back (`!socket_supported`) on a container that just booted with a previously
+/// enabled `conn-server.socket`, stops and disables `conn-server.socket` BEFORE removing the
+/// socket unit files and reloading systemd so port 3773 is released and the legacy binary never
+/// hits `EADDRINUSE`.
+fn converge_inactive_before_start(
+    socket_supported: bool,
+    socket_active: bool,
+    socket_unit_present: bool,
+    mut migrate_unit: impl FnMut(bool) -> Result<bool, String>,
+    mut run: impl FnMut(u64, &[&str]) -> Result<String, String>,
+) {
+    if socket_supported {
+        if migrate_unit(true).unwrap_or(false) {
+            let _ = run(30, &["systemctl", "daemon-reload"]);
+        }
+        let _ = run(
+            30,
+            &[
+                "systemctl",
+                "enable",
+                "--no-reload",
+                "--quiet",
+                "--",
+                SOCKET_UNIT,
+            ],
+        );
+    } else {
+        let stopped_socket = if socket_active || socket_unit_present {
+            let _ = run(
+                30,
+                &[
+                    "sh",
+                    "-c",
+                    DISABLE_SOCKET_ACTIVATION_SCRIPT,
+                    "sh",
+                    UNIT,
+                    SOCKET_UNIT,
+                ],
+            );
+            true
+        } else {
+            false
+        };
+        let migrated = migrate_unit(false).unwrap_or(false);
+        if stopped_socket || migrated {
+            let _ = run(30, &["systemctl", "daemon-reload"]);
+        }
+    }
+}
+
+/// Waits until the Conn Server of a container that just woke answers: migrates a legacy unit or
+/// rolls back an incompatible `conn-server.socket` when inactive, starts `conn-server.service`
+/// when it is not running (a container that sleep stopped boots it, and its start waits until the
+/// server answers, see [`unit_for_mode`]'s `ExecStartPost`), then reads the server's environment
+/// where the node publishes it. `conn.unready` when it does not answer.
 pub(super) fn ensure_ready(s: &roles::Settings, project: &str, name: &str) -> Result<(), String> {
     if let Some((_, expected_path)) =
         roles::runtime::active_station(Path::new(&roles::runtime::root(s)))
         && running_service_exe(project, name).ok().flatten().is_none()
     {
+        let client = Local::default();
         let socket_supported = binary_supports_socket_activation(&expected_path);
-        if migrate_unit_for_mode(&Local::default(), s, project, name, Some(socket_supported))
-            .unwrap_or(false)
-        {
-            let _ = exec(project, name, 30, &["systemctl", "daemon-reload"]);
-        }
-        if socket_supported {
-            let _ = exec(
-                project,
-                name,
-                30,
-                &[
-                    "systemctl",
-                    "enable",
-                    "--no-reload",
-                    "--quiet",
-                    "--",
-                    SOCKET_UNIT,
-                ],
-            );
-        }
+        let socket_active = !socket_supported && is_socket_unit_active(project, name);
+        let socket_unit_present =
+            !socket_supported && read_unit_file(&client, project, name, SOCKET_UNIT_PATH).is_some();
+        converge_inactive_before_start(
+            socket_supported,
+            socket_active,
+            socket_unit_present,
+            |enabled| migrate_unit_for_mode(&client, s, project, name, Some(enabled)),
+            |secs, argv| exec(project, name, secs, argv),
+        );
     }
     exec(project, name, 75, &["systemctl", "start", "--", UNIT])
         .map_err(|error| format!("conn.unready: conn-server.service did not start: {error}"))?;
@@ -2069,6 +2122,101 @@ mod tests {
         assert!(!binary_supports_socket_activation(
             &dir.path().join("missing-binary")
         ));
+
+        // A wedged/hanging binary is killed by BoundedCommand's timeout and fails closed (`false`).
+        let hanging_bin = dir.path().join("conn-server-hang");
+        std::fs::write(&hanging_bin, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+        std::fs::set_permissions(&hanging_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        assert!(!probe_binary_socket_activation_with_limit(
+            &hanging_bin,
+            Duration::from_millis(150),
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded capability probe must abort hanging binary promptly"
+        );
+    }
+
+    #[test]
+    fn ensure_ready_rolls_back_active_socket_before_deleting_unit_files_and_reloading() {
+        use std::cell::RefCell;
+
+        // 1. Sleeping socket-activated container wakes after host rolled back to legacy binary:
+        //    systemd already started `conn-server.socket`, so we MUST stop/disable the socket
+        //    before deleting its unit files and reloading systemd.
+        let events = RefCell::new(Vec::new());
+        converge_inactive_before_start(
+            false,
+            true,
+            true,
+            |enabled| {
+                events.borrow_mut().push(format!("migrate:{enabled}"));
+                Ok(true)
+            },
+            |_, argv| {
+                if argv.len() >= 3 && argv[0] == "sh" && argv[2] == DISABLE_SOCKET_ACTIVATION_SCRIPT
+                {
+                    events.borrow_mut().push("disable-socket-script".into());
+                } else {
+                    events.borrow_mut().push(argv.join(" "));
+                }
+                Ok(String::new())
+            },
+        );
+        assert_eq!(
+            events.into_inner(),
+            [
+                "disable-socket-script",
+                "migrate:false",
+                "systemctl daemon-reload",
+            ]
+        );
+
+        // 2. Legacy container waking on a legacy host: no socket active or present, no changes.
+        let legacy_events = RefCell::new(Vec::new());
+        converge_inactive_before_start(
+            false,
+            false,
+            false,
+            |enabled| {
+                legacy_events
+                    .borrow_mut()
+                    .push(format!("migrate:{enabled}"));
+                Ok(false)
+            },
+            |_, argv| {
+                legacy_events.borrow_mut().push(argv.join(" "));
+                Ok(String::new())
+            },
+        );
+        assert_eq!(legacy_events.into_inner(), ["migrate:false"]);
+
+        // 3. Container waking on a socket-activation-capable host: migrates, reloads, enables socket.
+        let upgrade_events = RefCell::new(Vec::new());
+        converge_inactive_before_start(
+            true,
+            false,
+            false,
+            |enabled| {
+                upgrade_events
+                    .borrow_mut()
+                    .push(format!("migrate:{enabled}"));
+                Ok(true)
+            },
+            |_, argv| {
+                upgrade_events.borrow_mut().push(argv.join(" "));
+                Ok(String::new())
+            },
+        );
+        assert_eq!(
+            upgrade_events.into_inner(),
+            [
+                "migrate:true",
+                "systemctl daemon-reload",
+                "systemctl enable --no-reload --quiet -- conn-server.socket",
+            ]
+        );
     }
 
     #[test]

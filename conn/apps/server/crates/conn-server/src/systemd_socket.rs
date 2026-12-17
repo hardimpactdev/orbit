@@ -100,25 +100,55 @@ pub fn take_tcp_listener() -> io::Result<Option<std::net::TcpListener>> {
     Ok(None)
 }
 
-/// Adopts the listening TCP socket described by `plan` and closes the original inherited fd(s)
-/// so no child process can inherit a non-`FD_CLOEXEC` listening socket.
+/// Closes inherited systemd socket-activation fds (`start .. start + count`) on drop,
+/// skipping an already-adopted duplicate fd if one was created in the same numeric range.
 #[cfg(target_os = "linux")]
-pub(crate) fn adopt_tcp_listener(plan: ListenFdPlan) -> io::Result<std::net::TcpListener> {
-    use std::os::fd::AsRawFd;
+struct InheritedFdCloseGuard {
+    start: i32,
+    count: usize,
+    skip_fd: Option<i32>,
+}
 
-    let listener = claim_tcp_listener_from_fd(plan.selected_fd)?;
-    let adopted_raw_fd = listener.as_raw_fd();
-    for offset in 0..plan.inherited_count {
-        let Some(fd) = i32::try_from(offset)
-            .ok()
-            .and_then(|o| SD_LISTEN_FDS_START.checked_add(o))
-        else {
-            break;
-        };
-        if fd != adopted_raw_fd {
-            let _ = nix::unistd::close(fd);
+#[cfg(target_os = "linux")]
+impl Drop for InheritedFdCloseGuard {
+    fn drop(&mut self) {
+        for offset in 0..self.count {
+            let Some(fd) = i32::try_from(offset)
+                .ok()
+                .and_then(|o| self.start.checked_add(o))
+            else {
+                break;
+            };
+            if self.skip_fd != Some(fd) {
+                let _ = nix::unistd::close(fd);
+            }
         }
     }
+}
+
+/// Adopts the listening TCP socket described by `plan` and closes all original inherited fd(s)
+/// on both success and failure so no child process can inherit a non-`FD_CLOEXEC` socket.
+#[cfg(target_os = "linux")]
+pub(crate) fn adopt_tcp_listener(plan: ListenFdPlan) -> io::Result<std::net::TcpListener> {
+    adopt_tcp_listener_range(SD_LISTEN_FDS_START, plan.selected_fd, plan.inherited_count)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn adopt_tcp_listener_range(
+    start_fd: i32,
+    selected_fd: i32,
+    inherited_count: usize,
+) -> io::Result<std::net::TcpListener> {
+    use std::os::fd::AsRawFd;
+
+    let mut close_guard = InheritedFdCloseGuard {
+        start: start_fd,
+        count: inherited_count,
+        skip_fd: None,
+    };
+    let listener = claim_tcp_listener_from_fd(selected_fd)?;
+    close_guard.skip_fd = Some(listener.as_raw_fd());
+    drop(close_guard);
     Ok(listener)
 }
 
@@ -298,16 +328,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_claim_rejects_non_tcp_socket_fd() {
-        use std::os::fd::AsRawFd;
+    fn linux_adopt_failure_rejects_non_tcp_and_closes_inherited_fd() {
+        use std::os::fd::IntoRawFd;
+
+        use rustix::process::{PidfdFlags, PidfdGetfdFlags, getpid, pidfd_getfd, pidfd_open};
 
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp");
-        let err = claim_tcp_listener_from_fd(udp.as_raw_fd())
+        // Transfer ownership to the simulated inherited fd range so the RAII guard closes it.
+        let raw_fd = udp.into_raw_fd();
+        let err = adopt_tcp_listener_range(raw_fd, raw_fd, 1)
             .expect_err("UDP socket must be rejected as non-TCP");
         assert_eq!(
             err.kind(),
             io::ErrorKind::InvalidInput,
             "non-TCP socket yields InvalidInput"
+        );
+        let me = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open self");
+        let probe = pidfd_getfd(&me, raw_fd, PidfdGetfdFlags::empty());
+        assert_eq!(
+            probe.err(),
+            Some(rustix::io::Errno::BADF),
+            "adopt_tcp_listener must close inherited raw fd even on error"
         );
     }
 }
