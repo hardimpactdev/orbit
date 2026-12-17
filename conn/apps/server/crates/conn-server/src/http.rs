@@ -889,6 +889,831 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- Incoming access (plan 227, 2B-4): who may enter this server, by route ----
+
+    /// A disk-backed server with `/mcp`, Linked environments on or off, and the `/mcp` service
+    /// so a test can issue thread credentials.
+    struct Incoming {
+        dir: std::path::PathBuf,
+        addr: std::net::SocketAddr,
+        auth: Arc<AuthStore>,
+        mcp: Arc<conn_mcp::McpService>,
+    }
+
+    impl Drop for Incoming {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const INCOMING_INIT: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"incoming","version":"1"}}}"#;
+    const INCOMING_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    const INCOMING_EXCHANGE: &str =
+        "POST /oauth/token HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded";
+
+    impl Incoming {
+        async fn start(name: &str, links_on: bool) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "conn-http-incoming-{name}-{}",
+                conn_support::uuid_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("settings.json"),
+                format!(r#"{{"linkedEnvironmentsEnabled":{links_on}}}"#),
+            )
+            .unwrap();
+            let auth = AuthStore::open(dir.join("auth.json")).unwrap();
+            let environment = Arc::new(
+                crate::environment::Environment::load(&dir, None, dir.clone(), Default::default())
+                    .unwrap(),
+            );
+            let engine: Arc<dyn Engine> = Arc::new(
+                conn_engine::SqliteEngine::open(conn_engine::EngineConfig::new(
+                    dir.join("engine.sqlite"),
+                ))
+                .unwrap(),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut deps = crate::methods::Deps {
+                peers: Some(crate::peers::PeerLinks::new(
+                    environment.clone(),
+                    engine.clone(),
+                )),
+                environment: Some(environment),
+                engine: Some(engine),
+                ..Default::default()
+            };
+            deps.mcp = crate::routes::mcp::service(&deps, addr);
+            let mcp = deps.mcp.clone().unwrap();
+            let state =
+                AppState {
+                    table: Arc::new(MethodTable::new()),
+                    auth: auth.clone(),
+                    descriptor: crate::environment::fixed_descriptor(
+                        crate::environment::descriptor("env-incoming", "Incoming", false, None),
+                    ),
+                    engine: None,
+                    deps,
+                };
+            tokio::spawn(async move { axum::serve(listener, router(state)).await });
+            Self {
+                dir,
+                addr,
+                auth,
+                mcp,
+            }
+        }
+
+        fn standard() -> Vec<String> {
+            auth::STANDARD_SCOPES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        }
+
+        /// A session this server's CLI issues (`auth session issue`).
+        fn cli(&self, subject: Option<&str>, label: &str, scopes: Vec<String>) -> String {
+            self.auth
+                .issue_session(auth::SessionRequest {
+                    scopes,
+                    label: Some(label.into()),
+                    subject: subject.map(str::to_owned),
+                    ttl_ms: auth::SESSION_TTL_MS,
+                })
+                .unwrap()
+                .token
+        }
+
+        /// The admin session `t3-orbit-register` issues for the Orbit Gateway.
+        fn gateway(&self) -> String {
+            self.cli(None, "Orbit Gateway", Self::standard())
+        }
+
+        /// A pairing code minted over HTTP with `token`: (status, body).
+        async fn mint(&self, token: &str, body: &str) -> (u16, String) {
+            call(
+                self.addr,
+                &format!(
+                    "POST /api/auth/pairing-token HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json"
+                ),
+                body,
+            )
+            .await
+        }
+
+        /// Spends `credential` at `/oauth/token`, as the Gateway and the desktop do: (status, body).
+        async fn exchange(&self, credential: &str, label: &str) -> (u16, String) {
+            let enc = conn_support::ids::encode_component;
+            let form = format!(
+                "grant_type={}&subject_token={}&subject_token_type={}&requested_token_type={}&client_label={}",
+                "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange",
+                enc(credential),
+                "urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap",
+                "urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token",
+                enc(label),
+            );
+            call(self.addr, INCOMING_EXCHANGE, &form).await
+        }
+
+        /// The Gateway's host held session, as `issue_host_held_session` makes it: an
+        /// `orbitHeld` code minted by the admin session, spent at `/oauth/token`.
+        async fn host_held(&self, admin: &str, body: &str, label: &str) -> String {
+            let (status, reply) = self.mint(admin, body).await;
+            assert_eq!(status, 200, "held mint: {reply}");
+            let code = serde_json::from_str::<Value>(&reply).unwrap()["credential"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (status, reply) = self.exchange(&code, label).await;
+            assert_eq!(status, 200, "held exchange: {reply}");
+            serde_json::from_str::<Value>(&reply).unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+
+        /// The Gateway's instance held session, as the Node agent issues it
+        /// (`conn.session_issue`): CLI-issued under `orbit-held-<UUID>`.
+        fn instance_held(&self) -> String {
+            let subject = format!("orbit-held-{}", conn_support::uuid_v4().replace('-', ""));
+            self.cli(Some(&subject), "nick via Orbit", Self::standard())
+        }
+
+        /// An ordinary pairing code, spent by a client that names itself `label`.
+        async fn paired(&self, label: &str) -> String {
+            let code = self
+                .auth
+                .issue_pairing_code(None, auth::PAIRING_CODE_TTL_MS)
+                .unwrap()
+                .code;
+            let (status, reply) = self.exchange(&code, label).await;
+            assert_eq!(status, 200, "the exchange itself still answers: {reply}");
+            serde_json::from_str::<Value>(&reply).unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+
+        async fn http(&self, line: &str, token: Option<&str>, body: &str) -> (u16, String) {
+            let auth = token.map_or(String::new(), |t| format!("\r\nauthorization: Bearer {t}"));
+            let json = if body.is_empty() {
+                ""
+            } else {
+                "\r\ncontent-type: application/json"
+            };
+            call(self.addr, &format!("{line} HTTP/1.1{auth}{json}"), body).await
+        }
+
+        /// Whether `GET /api/auth/session` says the bearer is signed in.
+        async fn signed_in(&self, token: &str) -> bool {
+            let (_, body) = self.http("GET /api/auth/session", Some(token), "").await;
+            serde_json::from_str::<Value>(&body).unwrap()["authenticated"] == true
+        }
+
+        /// `POST /api/auth/websocket-ticket/rpc`: (status, ticket).
+        async fn ticket(&self, token: Option<&str>) -> (u16, Option<String>) {
+            let (status, body) = self
+                .http("POST /api/auth/websocket-ticket/rpc", token, "")
+                .await;
+            let ticket = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["ticket"].as_str().map(str::to_owned));
+            (status, ticket)
+        }
+
+        /// The status of a `/ws` upgrade with a ticket or a bearer header.
+        async fn ws(&self, ticket: Option<&str>, token: Option<&str>) -> u16 {
+            let query = ticket.map_or(String::new(), |t| format!("&wsTicket={t}"));
+            let auth = token.map_or(String::new(), |t| format!("\r\nauthorization: Bearer {t}"));
+            call(
+                self.addr,
+                &format!("GET /ws?orchestrationProtocol=2{query} HTTP/1.1\r\n{UPGRADE}{auth}"),
+                "",
+            )
+            .await
+            .0
+        }
+
+        /// An `/mcp` request: (status, `mcp-session-id`, body).
+        async fn mcp(
+            &self,
+            token: Option<&str>,
+            session: Option<&str>,
+            body: &str,
+        ) -> (u16, Option<String>, String) {
+            let auth = token.map_or(String::new(), |t| format!("\r\nauthorization: Bearer {t}"));
+            let session = session.map_or(String::new(), |s| {
+                format!("\r\nmcp-session-id: {s}\r\nmcp-protocol-version: 2025-06-18")
+            });
+            let (status, head, reply) = call_full(
+                self.addr,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream{auth}{session}"
+                ),
+                body,
+            )
+            .await;
+            let id = head
+                .lines()
+                .find_map(|l| l.strip_prefix("mcp-session-id:"))
+                .map(|s| s.trim().to_owned());
+            (status, id, reply)
+        }
+
+        /// What the access list shows: every session and pairing link, connection marks
+        /// included. A refused request leaves it as it was.
+        fn access(&self) -> Value {
+            json!({
+                "sessions": serde_json::to_value(self.auth.client_sessions(None)).unwrap(),
+                "links": serde_json::to_value(self.auth.pairing_links()).unwrap(),
+            })
+        }
+
+        /// [`Self::access`] without connection marks, which sockets of earlier admitted calls
+        /// may still move while they close.
+        fn grants(&self) -> Value {
+            let mut access = self.access();
+            for session in access["sessions"].as_array_mut().into_iter().flatten() {
+                if let Some(session) = session.as_object_mut() {
+                    session.remove("connected");
+                    session.remove("lastConnectedAt");
+                }
+            }
+            access
+        }
+    }
+
+    /// Every incoming route refuses `token`, and nothing changes in what the server holds.
+    /// Collects every route that lets it in, so one run names them all.
+    async fn assert_refused_everywhere(server: &Incoming, token: &str, what: &str) {
+        let mut entered: Vec<String> = Vec::new();
+        /// Records a route that answered otherwise, with only the error code it gave: never
+        /// the body, which may hold a ticket or a code.
+        fn want_status(
+            entered: &mut Vec<String>,
+            route: &str,
+            status: u16,
+            want: u16,
+            reply: &str,
+        ) {
+            if status != want {
+                let gist = serde_json::from_str::<Value>(reply)
+                    .ok()
+                    .and_then(|v| {
+                        ["reason", "error", "code"]
+                            .iter()
+                            .find_map(|k| v[*k].as_str().map(str::to_owned))
+                    })
+                    .unwrap_or_default();
+                entered.push(format!("{route}: {status}, want {want} {gist}"));
+            }
+        }
+        let before = server.access();
+        // MCP initialization.
+        let (status, session, reply) = server.mcp(Some(token), None, INCOMING_INIT).await;
+        want_status(&mut entered, "/mcp initialize", status, 401, &reply);
+        if let Some(session) = session {
+            let (status, _, reply) = server.mcp(Some(token), Some(&session), INCOMING_LIST).await;
+            want_status(
+                &mut entered,
+                "/mcp tools/list in the session it opened",
+                status,
+                401,
+                &reply,
+            );
+        }
+        // WebSocket bearer.
+        want_status(
+            &mut entered,
+            "/ws bearer",
+            server.ws(None, Some(token)).await,
+            401,
+            "",
+        );
+        // Ticket issue over HTTP, bound and unbound, and in the store; then ticket use.
+        let (status, ticket) = server.ticket(Some(token)).await;
+        want_status(&mut entered, "ticket issue (rpc)", status, 401, "");
+        let (status, unbound) = server
+            .http("POST /api/auth/websocket-ticket", Some(token), "")
+            .await;
+        want_status(
+            &mut entered,
+            "ticket issue (unbound)",
+            status,
+            401,
+            &unbound,
+        );
+        let stored = server
+            .auth
+            .issue_ticket(token, Some("rpc"))
+            .unwrap()
+            .map(|(t, _)| t);
+        if stored.is_some() {
+            entered.push("the store issued a ticket".into());
+        }
+        for ticket in ticket.iter().chain(stored.iter()) {
+            want_status(
+                &mut entered,
+                "/ws ticket use",
+                server.ws(Some(ticket), None).await,
+                401,
+                "",
+            );
+        }
+        // Protected HTTP, reads and privileged writes.
+        if server.signed_in(token).await {
+            entered.push("/api/auth/session: authenticated".into());
+        }
+        let (status, reply) = server.http("GET /api/auth/clients", Some(token), "").await;
+        want_status(&mut entered, "GET /api/auth/clients", status, 401, &reply);
+        for (line, body) in [
+            ("POST /api/auth/pairing-token", "{}"),
+            ("POST /api/auth/pairing-token", r#"{"orbitHeld":true}"#),
+            ("POST /api/auth/clients/revoke-others", ""),
+            (
+                "POST /api/auth/clients/extend",
+                r#"{"sessionTtl":"until-revoked"}"#,
+            ),
+        ] {
+            let (status, reply) = server.http(line, Some(token), body).await;
+            want_status(&mut entered, &format!("{line} {body}"), status, 401, &reply);
+        }
+        // No privileged action and no session side effect: no link minted, no session
+        // revoked, extended or marked connected.
+        let after = server.access();
+        if after != before {
+            let count = |v: &Value, k: &str| v[k].as_array().map_or(0, Vec::len);
+            entered.push(format!(
+                "access changed: sessions {} -> {}, links {} -> {}, or a session's end or connection mark moved",
+                count(&before, "sessions"),
+                count(&after, "sessions"),
+                count(&before, "links"),
+                count(&after, "links"),
+            ));
+        }
+        assert!(
+            entered.is_empty(),
+            "{what} entered:\n{}",
+            entered.join("\n")
+        );
+    }
+
+    /// Sessions from an ordinary pairing code are obsolete under plan 227. On every incoming
+    /// route they are refused: `/mcp`, `/ws` by bearer, ticket issue, protected HTTP. A client
+    /// label that copies the Gateway's or a held session's changes nothing, and the refusal
+    /// creates, extends, revokes or marks nothing. The old client may still log out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_refuses_ordinary_pairing_sessions() {
+        let server = Incoming::start("pairing", true).await;
+        let admin = server.gateway();
+        // A code an access:write session mints, as an ordinary device link.
+        let (status, reply) = server.mint(&admin, "{}").await;
+        assert_eq!(status, 200, "{reply}");
+        let minted = serde_json::from_str::<Value>(&reply).unwrap()["credential"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (status, reply) = server.exchange(&minted, "Phone").await;
+        assert_eq!(status, 200, "{reply}");
+        let device = serde_json::from_str::<Value>(&reply).unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_refused_everywhere(&server, &device, "minted device").await;
+        for label in ["Orbit Gateway", "nick via Orbit", "nick via Orbit 1a2b3c4d"] {
+            let spoof = server.paired(label).await;
+            assert_refused_everywhere(&server, &spoof, &format!("labeled {label}")).await;
+        }
+        // Logout still ends the old session.
+        let (status, reply) = server
+            .http("POST /api/auth/logout", Some(&device), "")
+            .await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap()["revoked"],
+            true
+        );
+    }
+
+    /// A stored peer link's MCP session is obsolete: Orbit's held sessions carry calls between
+    /// environments. `/mcp` refuses it at initialization and for a session opened before, and it
+    /// cannot extend itself or reach any native route.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_refuses_stored_peer_links() {
+        let server = Incoming::start("peer-link", true).await;
+        for access in ["full-access", "auto", "read-only"] {
+            let link = server
+                .auth
+                .issue_mcp_client_session(
+                    "nick via Orbit",
+                    access,
+                    true,
+                    ClientInfo::default(),
+                    60_000,
+                )
+                .unwrap();
+            assert_refused_everywhere(&server, &link.token, &format!("peer link {access}")).await;
+            let (status, _, reply) = server
+                .mcp(Some(&link.token), Some("any"), INCOMING_LIST)
+                .await;
+            assert_eq!(status, 401, "peer link {access}: tools/list: {reply}");
+            let expires = server
+                .auth
+                .client_session(&link.principal.session_id, None)
+                .map(|s| serde_json::to_value(s).unwrap()["expiresAt"].clone());
+            assert!(expires.is_some());
+            let (status, _) = server
+                .http(
+                    "POST /api/auth/clients/extend",
+                    Some(&link.token),
+                    r#"{"sessionTtl":"until-revoked"}"#,
+                )
+                .await;
+            assert_ne!(status, 200, "peer link {access} extended itself");
+            assert_eq!(
+                server
+                    .auth
+                    .client_session(&link.principal.session_id, None)
+                    .map(|s| serde_json::to_value(s).unwrap()["expiresAt"].clone()),
+                expires,
+                "peer link {access}: its end moved"
+            );
+        }
+        // An MCP client that is no link (an outside agent) keeps its access.
+        let agent = server
+            .auth
+            .issue_mcp_client_session("Agent", "auto", false, ClientInfo::default(), 60_000)
+            .unwrap();
+        let (status, _, reply) = server.mcp(Some(&agent.token), None, INCOMING_INIT).await;
+        assert_eq!(status, 200, "outside agent: {reply}");
+    }
+
+    /// Both kinds of session the Orbit Gateway holds enter every route: a host's
+    /// (`orbit-held-session`, from a code only the Gateway's admin session mints) and an
+    /// instance's (`orbit-held-<UUID>`, CLI-issued by the Node agent). Each is a held session on
+    /// `/mcp`, so it waits while Linked environments is off. An MCP session stays with the
+    /// principal that opened it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_admits_host_and_instance_hub_sessions() {
+        let server = Incoming::start("hub-on", true).await;
+        let admin = server.gateway();
+        let host = server
+            .host_held(
+                &admin,
+                r#"{"orbitHeld":true,"label":"nick via Orbit 1a2b3c4d","sessionTtl":"until-revoked"}"#,
+                "nick via Orbit 1a2b3c4d",
+            )
+            .await;
+        let instance = server.instance_held();
+        let mut sessions = Vec::new();
+        for (what, token) in [("host", &host), ("instance", &instance)] {
+            assert!(server.signed_in(token).await, "{what}");
+            let (status, reply) = server.http("GET /api/auth/clients", Some(token), "").await;
+            assert_eq!(status, 200, "{what}: {reply}");
+            let (status, ticket) = server.ticket(Some(token)).await;
+            assert_eq!(status, 200, "{what}: ticket");
+            assert_eq!(
+                server.ws(ticket.as_deref(), None).await,
+                101,
+                "{what}: /ws ticket"
+            );
+            assert_eq!(
+                server.ws(None, Some(token)).await,
+                101,
+                "{what}: /ws bearer"
+            );
+            let (status, session, reply) = server.mcp(Some(token), None, INCOMING_INIT).await;
+            assert_eq!(status, 200, "{what}: /mcp: {reply}");
+            let session = session.unwrap();
+            let (status, _, reply) = server.mcp(Some(token), Some(&session), INCOMING_LIST).await;
+            assert_eq!(status, 200, "{what}: tools/list: {reply}");
+            sessions.push(session);
+        }
+        // A later call with another principal's MCP session finds none.
+        let (status, _, _) = server
+            .mcp(Some(&instance), Some(&sessions[0]), INCOMING_LIST)
+            .await;
+        assert_eq!(
+            status, 404,
+            "the instance session used the host's MCP session"
+        );
+        let (status, _, _) = server
+            .mcp(Some(&host), Some(&sessions[1]), INCOMING_LIST)
+            .await;
+        assert_eq!(
+            status, 404,
+            "the host session used the instance's MCP session"
+        );
+
+        // With Linked environments off, both wait; the Gateway's own session does not.
+        let off = Incoming::start("hub-off", false).await;
+        let admin = off.gateway();
+        let host = off
+            .host_held(&admin, r#"{"orbitHeld":true}"#, "nick via Orbit 1a2b3c4d")
+            .await;
+        let instance = off.instance_held();
+        for (what, token) in [("host", &host), ("instance", &instance)] {
+            let (status, session, reply) = off.mcp(Some(token), None, INCOMING_INIT).await;
+            assert_eq!(status, 403, "{what}: {reply}");
+            assert!(reply.contains("linked_environments_off"), "{what}: {reply}");
+            assert!(session.is_none(), "{what}");
+            // Native routes do not depend on the setting.
+            assert_eq!(off.ws(None, Some(token)).await, 101, "{what}: /ws");
+        }
+        let (status, _, reply) = off.mcp(Some(&admin), None, INCOMING_INIT).await;
+        assert_eq!(status, 200, "the Gateway's session: {reply}");
+        // A subject that only looks like an instance's is not one.
+        let lookalike = off.cli(
+            Some("orbit-held-not-a-uuid"),
+            "nick via Orbit",
+            Incoming::standard(),
+        );
+        let (status, _, reply) = off.mcp(Some(&lookalike), None, INCOMING_INIT).await;
+        assert_eq!(status, 200, "a CLI session of its own: {reply}");
+    }
+
+    /// The supported Gateway lifecycle, and the refusals around it: only the Gateway mints a
+    /// held code; a held session needs the scopes a route asks; an absent or unknown identity
+    /// is refused; a revoked held session loses its routes, its tickets and its open socket;
+    /// the Gateway logs out last.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_withdraws_revoked_hub_sessions_and_their_tickets() {
+        let server = Incoming::start("lifecycle", true).await;
+        let admin = server.gateway();
+        assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());
+
+        // No caller but the Gateway mints a held code, and a refusal leaves no link.
+        let swamp = server.cli(None, "Orbit Swamp", Incoming::standard());
+        let held = server
+            .host_held(&admin, r#"{"orbitHeld":true}"#, "nick via Orbit 1a2b3c4d")
+            .await;
+        let instance = server.instance_held();
+        for (what, token) in [
+            ("other CLI", &swamp),
+            ("host held", &held),
+            ("instance held", &instance),
+        ] {
+            let before = server.grants();
+            let (status, reply) = server.mint(token, r#"{"orbitHeld":true}"#).await;
+            assert_eq!(status, 403, "{what}: {reply}");
+            assert!(
+                reply.contains("orbit_gateway_session_required"),
+                "{what}: {reply}"
+            );
+            assert_eq!(server.grants(), before, "{what}");
+        }
+
+        // Wrong scope: a read-only held session reads but manages nothing.
+        let reader = server
+            .host_held(
+                &admin,
+                r#"{"orbitHeld":true,"scopes":["orchestration:read"]}"#,
+                "mini via Orbit 5e6f7a8b",
+            )
+            .await;
+        let (status, _, reply) = server.mcp(Some(&reader), None, INCOMING_INIT).await;
+        assert_eq!(status, 200, "{reply}");
+        for (line, body) in [
+            ("GET /api/auth/clients", ""),
+            ("POST /api/auth/pairing-token", "{}"),
+            ("POST /api/auth/clients/revoke-others", ""),
+        ] {
+            let before = server.grants();
+            let (status, reply) = server.http(line, Some(&reader), body).await;
+            assert_eq!(status, 403, "{line}: {reply}");
+            assert_eq!(server.grants(), before, "{line}");
+        }
+
+        // Absent and unknown identities.
+        assert_eq!(server.ticket(None).await.0, 401);
+        assert_eq!(server.ws(None, None).await, 401);
+        assert_eq!(server.mcp(None, None, INCOMING_INIT).await.0, 401);
+        assert_eq!(server.http("GET /api/auth/clients", None, "").await.0, 401);
+        let unknown = auth::random_hex(32);
+        assert_eq!(server.ticket(Some(&unknown)).await.0, 401);
+        assert_eq!(server.ws(Some(&unknown), None).await, 401);
+        assert_eq!(server.mcp(Some(&unknown), None, INCOMING_INIT).await.0, 401);
+
+        // Revocation: the Gateway lists the held session and revokes it.
+        let (_, ticket) = server.ticket(Some(&held)).await;
+        let ticket = ticket.unwrap();
+        let (status, session, _) = server.mcp(Some(&held), None, INCOMING_INIT).await;
+        assert_eq!(status, 200);
+        let mut socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\n{UPGRADE}\r\nauthorization: Bearer {held}\r\nhost: {}\r\n\r\n",
+                    server.addr
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = socket.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 101"), "the socket opened");
+        let (status, reply) = server.http("GET /api/auth/clients", Some(&admin), "").await;
+        assert_eq!(status, 200, "{reply}");
+        let listed: Value = serde_json::from_str(&reply).unwrap();
+        let held_id = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["client"]["label"] == "nick via Orbit 1a2b3c4d")
+            .and_then(|s| s["sessionId"].as_str())
+            .unwrap()
+            .to_owned();
+        let (status, reply) = server
+            .http(
+                "POST /api/auth/clients/revoke",
+                Some(&admin),
+                &json!({"sessionId": held_id}).to_string(),
+            )
+            .await;
+        assert_eq!(status, 200, "{reply}");
+        // The open socket ends at once.
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the revoked session's socket stayed open");
+        // The ticket issued before, the bearer and its MCP session are all refused.
+        assert_eq!(
+            server.ws(Some(&ticket), None).await,
+            401,
+            "an earlier ticket"
+        );
+        assert_eq!(server.ws(None, Some(&held)).await, 401);
+        assert_eq!(server.ticket(Some(&held)).await.0, 401);
+        assert_eq!(
+            server
+                .mcp(Some(&held), session.as_deref(), INCOMING_LIST)
+                .await
+                .0,
+            401
+        );
+        assert_eq!(
+            server
+                .http("GET /api/auth/clients", Some(&held), "")
+                .await
+                .0,
+            401
+        );
+        // The instance's held session is unaffected.
+        assert_eq!(server.ws(None, Some(&instance)).await, 101);
+
+        // The Gateway logs out last; then its session is gone too.
+        let (status, reply) = server.http("POST /api/auth/logout", Some(&admin), "").await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(
+            server
+                .http("GET /api/auth/clients", Some(&admin), "")
+                .await
+                .0,
+            401
+        );
+        assert!(!server.auth.has_session_labeled("Orbit Gateway").unwrap());
+    }
+
+    /// The local callers keep their own routes only: the desktop by its validated bootstrap
+    /// credential (a loopback connection alone proves nothing), the agent relay at its purpose's
+    /// scopes, and thread MCP tokens on `/mcp` only, each bound to its own MCP session.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_keeps_desktop_relay_threads_and_registration() {
+        let server = Incoming::start("local", true).await;
+        // Desktop.
+        let credential = auth::random_hex(32);
+        server
+            .auth
+            .set_desktop_bootstrap(auth::DesktopBootstrap::new(credential.clone(), None, false));
+        let (status, reply) = server.exchange(&auth::random_hex(32), "Conn").await;
+        assert_eq!(status, 401, "a wrong desktop credential: {reply}");
+        let (status, reply) = server.exchange(&credential, "Conn").await;
+        assert_eq!(status, 200, "{reply}");
+        let desktop = serde_json::from_str::<Value>(&reply).unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(server.signed_in(&desktop).await);
+        assert_eq!(
+            server
+                .http("GET /api/auth/clients", Some(&desktop), "")
+                .await
+                .0,
+            200
+        );
+        let (status, ticket) = server.ticket(Some(&desktop)).await;
+        assert_eq!(status, 200);
+        assert_eq!(server.ws(ticket.as_deref(), None).await, 101);
+        assert_eq!(server.mcp(Some(&desktop), None, INCOMING_INIT).await.0, 200);
+        // Over loopback, no credential is no desktop.
+        let (_, body) = server.http("GET /api/auth/session", None, "").await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["authenticated"],
+            false
+        );
+        assert_eq!(server.http("GET /api/auth/clients", None, "").await.0, 401);
+        assert_eq!(server.ws(None, None).await, 401);
+
+        // The agent relay, on loopback, at its purpose's scopes.
+        let read = vec!["orchestration:read".to_owned()];
+        let mut operate = read.clone();
+        operate.push("orchestration:operate".into());
+        for (subject, scopes) in [
+            ("orbit-agent-conn-observe", read),
+            ("orbit-agent-conn-prompt", operate),
+        ] {
+            let relay = server.cli(Some(subject), "Orbit agent", scopes);
+            let (status, ticket) = server.ticket(Some(&relay)).await;
+            assert_eq!(status, 200, "{subject}");
+            assert_eq!(server.ws(ticket.as_deref(), None).await, 101, "{subject}");
+            assert_eq!(
+                server.mcp(Some(&relay), None, INCOMING_INIT).await.0,
+                200,
+                "{subject}"
+            );
+            for (line, body) in [
+                ("GET /api/auth/clients", ""),
+                ("POST /api/auth/pairing-token", "{}"),
+                ("POST /api/auth/pairing-token", r#"{"orbitHeld":true}"#),
+            ] {
+                let before = server.grants();
+                let (status, reply) = server.http(line, Some(&relay), body).await;
+                assert_eq!(status, 403, "{subject}: {line}: {reply}");
+                assert_eq!(server.grants(), before, "{subject}: {line}");
+            }
+        }
+
+        // Thread MCP: each token on `/mcp` only, in its own MCP session.
+        let thread = |id: &str| {
+            let entry = server
+                .mcp
+                .issue_thread_credential(conn_mcp::ThreadCredentialRequest {
+                    thread_id: id.into(),
+                    provider_instance_id: "codex".into(),
+                    preview: false,
+                    device: false,
+                    subagent: false,
+                });
+            entry
+                .authorization
+                .strip_prefix("Bearer ")
+                .unwrap()
+                .to_owned()
+        };
+        let (a, b) = (thread("thread-a"), thread("thread-b"));
+        let (status, session_a, reply) = server.mcp(Some(&a), None, INCOMING_INIT).await;
+        assert_eq!(status, 200, "{reply}");
+        let session_a = session_a.unwrap();
+        assert_eq!(
+            server
+                .mcp(Some(&a), Some(&session_a), INCOMING_LIST)
+                .await
+                .0,
+            200
+        );
+        let (status, _, _) = server.mcp(Some(&b), Some(&session_a), INCOMING_LIST).await;
+        assert_eq!(status, 404, "another thread used thread A's MCP session");
+        let (status, _, _) = server
+            .mcp(Some(&desktop), Some(&session_a), INCOMING_LIST)
+            .await;
+        assert_eq!(status, 404, "the desktop used thread A's MCP session");
+        assert_eq!(
+            server.ws(None, Some(&a)).await,
+            401,
+            "a thread token on /ws"
+        );
+        assert_eq!(
+            server.ticket(Some(&a)).await.0,
+            401,
+            "a thread token for a ticket"
+        );
+        assert_eq!(
+            server.http("GET /api/auth/clients", Some(&a), "").await.0,
+            401
+        );
+
+        // Registration: the Gateway's session is what `thread_push` and peers look for.
+        assert!(!server.auth.has_session_labeled("Orbit Gateway").unwrap());
+        let admin = server.gateway();
+        assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());
+        assert_eq!(
+            server
+                .http("GET /api/auth/clients", Some(&admin), "")
+                .await
+                .0,
+            200
+        );
+    }
+
     /// One HTTP/1.1 request; returns the status and the body.
     async fn call(addr: std::net::SocketAddr, head: &str, body: &str) -> (u16, String) {
         let (status, _, body) = call_full(addr, head, body).await;
