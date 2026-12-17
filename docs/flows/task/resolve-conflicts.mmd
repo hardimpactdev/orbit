@@ -35,17 +35,43 @@ sequenceDiagram
   %%> Checks:
   %%> - no start, cancel, complete, finish, publication, correction or other round step holds the task (`409 extension.busy`); an event waits for the lock instead
   %%> - everything below is checked again under the lock, so a racing event and request, or two requests, act once
-  alt a saved round needs recovery
+  alt a saved round for this conflict is active or done
+    G->>D: Read the saved round<br/>key · Operation · step
+    %%> Checks:
+    %%> - a request matches the task's saved round for its current pull request; an event matches when its pull request, head and base are the round's key, or when the round is still active for that pull request
+    %%> - the round is pending, running, reviewing or completed and needs no recovery: its implementer turn is accepted or done, or its approved commit is published
+    G-->>C: 202 Accepted<br/>the round's Operation · outcome existing · replayed true
+    %%> Result:
+    %%> - nothing is sent, read from GitHub or recorded again: no second implementer turn, no second fetch, no new round, whichever path started the saved one
+    %%> - this is how the loser of a race between a signed event and a request, or a repeated request, ends; an event gets no reply of its own, and the webhook answers GitHub as `github/webhook` describes
+    %%> - it comes before the new-round checks below, which a running round would fail with `409 tasks.merge_round_unavailable`
+  else a saved round needs recovery
     G->>D: Read the saved round<br/>step · dispatch record · approved commit
+    %%> Checks:
+    %%> - only an explicit Resolve conflicts recovers a round; an event that finds a round needing recovery changes nothing
+    %%> - the task's own flag for this round, `turn_failed` or `publish_failed`, is what recovery clears; it is not an operator hold for this path
     alt its implementer turn was never delivered
       G->>I: Ask Conn about the saved client request ID<br/>no new turn yet
       %%> Checks:
       %%> - the dispatch record shows the turn refused, timed out or lost, and Conn confirms that no run with that client request ID is active or accepted
       alt Conn confirms no turn
-        G->>I: Send the saved turn again<br/>same prompt · same client request ID
-        G-->>C: 202 Accepted<br/>tasks.resolve_conflicts · outcome resumed
-        %%> Result:
-        %%> - only a request resumes a saved turn; an event never does. The round keeps its key, its pinned commits and its review count
+        G->>GH: Check the task and pull request again<br/>Instance · capacity · holds · state · head · base
+        %%> Checks:
+        %%> - the task's own Instance is still active in the task's Project (`409 tasks.instance_unavailable`) and has room to run the turn now (`409 tasks.capacity_unavailable`)
+        %%> - no other hold arrived since: no other `needs_attention` flag, no trusted feedback waiting, no other round running (`409 tasks.repair_held`)
+        %%> - the pull request is still the task's own, open and not a draft, on the task's branch (`409 tasks.not_published`)
+        %%> - its live head is still the round's pinned head and its base is still the expected target branch (`409 tasks.publication_moved`); a base branch that moved past the pinned base is not a refusal, because the round merges the pinned base and a later event or request checks the new one after this round ends
+        %%> - GitHub could not be read: `503 github.unavailable`, and nothing is sent
+        alt a check fails
+          G--xC: Error reply<br/>409 · 503 · round kept · turn_failed kept
+          %%> Errors:
+          %%> - nothing is sent; the saved round, its pins and its flag stay, and the message names what changed
+        else still eligible
+          G->>I: Send the saved turn again<br/>same prompt · same client request ID
+          G-->>C: 202 Accepted<br/>tasks.resolve_conflicts · outcome resumed
+          %%> Result:
+          %%> - the round keeps its key, its pinned commits and its review count
+        end
       else Conn has the turn
         G->>D: Adopt the accepted turn<br/>round continues
         G-->>C: 202 Accepted<br/>the round's Operation · outcome existing

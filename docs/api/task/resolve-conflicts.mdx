@@ -34,7 +34,7 @@ An answer that GitHub computed for an older base commit counts as unknown. When 
 
 ## Which tasks qualify
 
-The Gateway checks every condition again under the task lock, so a request and an event racing for the same conflict act once:
+These conditions admit a new round. The Gateway checks them under the task lock, after it has looked for a saved round, so a request and an event racing for the same conflict act once. A saved round that is running or done is replayed, and one that needs recovery follows its own checks (see [Repeats, recovery and publication retry](#repeats-recovery-and-publication-retry)):
 
 - The record is a top-level task that is `waiting_for_review`, with an approved commit that is also its recorded publication.
 - The pull request is the one this task published: open, not a draft, opened by the Orbit GitHub App on the task's branch.
@@ -56,11 +56,11 @@ No new task, Instance, branch or pull request is created. The round never merges
 
 ## Repeats, recovery and publication retry
 
-A repeat is safe. For the same task, pull request, head and base, `task:resolve-conflicts` returns the saved round's Operation with `replayed: true`, whichever path started it, and sends nothing again.
+A repeat is safe. The Gateway looks for a saved round first. When the task's current pull request has a round for that head and base that is running or done, `task:resolve-conflicts` returns the round's Operation with `outcome: existing` and `replayed: true`, whichever path started it. It sends nothing, reads nothing from GitHub and records nothing. The loser of a race between a signed event and a request ends the same way.
 
-When the saved round needs recovery, the same command resumes it:
+When the saved round needs recovery, only an explicit `task:resolve-conflicts` resumes it; an event changes nothing. The round's own `turn_failed` or `publish_failed` flag does not count as a hold here, because recovery is what clears it:
 
-- **Undelivered implementer turn** (`turn_failed`): the Gateway checks its dispatch record and asks Conn about the turn's saved client request ID. When Conn confirms that no run with that ID is active or accepted, it sends the saved turn again with the same prompt and the same client request ID. When Conn has the turn, the round adopts it. When delivery stays uncertain, the reply is `409 tasks.dispatch_unacknowledged`, nothing is sent, and the task stays flagged; reconcile the named turn in Conn first.
+- **Undelivered implementer turn** (`turn_failed`): the Gateway checks its dispatch record and asks Conn about the turn's saved client request ID. When Conn confirms that no run with that ID is active or accepted, the Gateway checks the task again before it sends anything: its own Instance is still active (`tasks.instance_unavailable`) and has room (`tasks.capacity_unavailable`), no other hold or trusted feedback arrived (`tasks.repair_held`), the pull request is still the task's own, open and not a draft (`tasks.not_published`), and its live head is still the pinned head on the expected target branch (`tasks.publication_moved`). A failed check sends nothing and keeps the round and its flag. Then it sends the saved turn again with the same prompt and the same client request ID. When Conn has the turn, the round adopts it. When delivery stays uncertain, the reply is `409 tasks.dispatch_unacknowledged`, nothing is sent, and the task stays flagged; reconcile the named turn in Conn first.
 - **Approved fix not published** (`publish_failed`): the Gateway retries only the publication. It reads the task's branch first. If the approved commit is already the head of the pull request, it records the publication without pushing. If the branch still has the pinned head, it checks the pull request, the approval and any holds again, then pushes over the pinned head. Any other change stops the retry with `409 tasks.publication_moved`. The implementer and reviewer never run again, and the Instance is kept.
 
 A Gateway restart resumes a round from its saved step and reconciles the branch before any push. [`task:cancel`](/api/task/cancel), or a pull request that merges or closes, ends the task at any step.
