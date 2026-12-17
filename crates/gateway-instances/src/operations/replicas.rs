@@ -1,6 +1,6 @@
 //! A replica refresh runs separately from deployment. Each send has an Operation-scoped
 //! journal id. Only sealed, one-use capabilities cross the Gateway, never snapshot bytes.
-use super::{JobError, db_err, require_online, send_action};
+use super::{JobError, db_err, instances::secs, require_online, send_action};
 use crate::{
     AppState,
     api::instances::replicas::{current, ineligible},
@@ -8,11 +8,21 @@ use crate::{
 };
 use orbit_proto::{
     action,
-    replica::{Identity, Offer, Order, Plan, Step, Verified},
+    replica::{Identity, Offer, Order, Part, Plan, Step, Verified},
 };
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::time::Instant;
 use uuid::Uuid;
+
+type Phases = Map<String, Value>;
+
+fn record(phases: &mut Phases, name: &str, since: Instant) {
+    phases.insert(
+        name.into(),
+        json!({"state": "done", "seconds": secs(since)}),
+    );
+}
 
 pub fn start(state: &AppState, op: db::Operation) {
     let input = op.input.clone();
@@ -26,14 +36,17 @@ pub fn start(state: &AppState, op: db::Operation) {
         state,
         op,
         move |state| async move {
+            let started = Instant::now();
             let id = input["source_instance_id"].as_i64().ok_or_else(stale)?;
             let destination = input["destination"].as_str().ok_or_else(stale)?;
             let plan = load(&state, id, destination, generation).await?;
             require_online(&state, &plan.destination).await?;
             require_online(&state, &plan.source).await?;
-            refresh(&state, plan).await
+            let mut phases = Phases::new();
+            let (p, v) = refresh(&state, plan, &mut phases).await?;
+            Ok((p, v, phases, started))
         },
-        move |(p, v)| publish(gateway, p, v),
+        move |(p, v, phases, started)| publish(gateway, p, v, phases, started),
     );
 }
 
@@ -110,8 +123,14 @@ async fn send<T: DeserializeOwned>(
         .map_err(|_| JobError::coded("instance.replica_invalid", "Invalid replication receipt."))
 }
 
-async fn refresh(state: &AppState, mut p: Plan) -> Result<(Plan, Verified), JobError> {
+async fn refresh(
+    state: &AppState,
+    mut p: Plan,
+    phases: &mut Phases,
+) -> Result<(Plan, Verified), JobError> {
+    let t = Instant::now();
     let ip: std::net::Ipv4Addr = send(state, &p, Step::Probe).await?;
+    record(phases, "probe", t);
     if p.destination_ip.is_some_and(|expected| ip != expected)
         || !ip.is_private()
         || ip == p.source_ip
@@ -120,36 +139,53 @@ async fn refresh(state: &AppState, mut p: Plan) -> Result<(Plan, Verified), JobE
     }
     p.destination_ip = Some(ip);
     replicas::track(&p).await.map_err(db_err)?;
-    let v = copy(state, &p).await?;
+    let v = copy(state, &p, phases).await?;
     replicas::remember(&v).await.map_err(db_err)?;
     check(state, &p).await?;
     Ok((p, v))
 }
 
 // This runs under the same write transaction as the successful Operation receipt.
-async fn publish(state: AppState, p: Plan, v: Verified) -> db::Result<Value> {
+async fn publish(
+    state: AppState,
+    p: Plan,
+    v: Verified,
+    mut phases: Phases,
+    started: Instant,
+) -> db::Result<Value> {
+    let t = Instant::now();
     let id = p.instance_id as i64;
     if check(&state, &p).await.is_err() || !replicas::publish(id, &p.destination, &v).await? {
         return Err(laravel::Error::msg("replica superseded before publication"));
     }
     crate::extensions::linux_task_capacity_changed().await?;
-    Ok(
-        json!({"source":p.source,"destination":p.destination,"generation":p.generation,"snapshot":p.snapshot}),
-    )
+    record(&mut phases, "publish", t);
+    Ok(json!({
+        "source": p.source, "destination": p.destination,
+        "generation": p.generation, "snapshot": p.snapshot,
+        "phases": phases, "seconds": secs(started),
+    }))
 }
 
-async fn copy(state: &AppState, p: &Plan) -> Result<Verified, JobError> {
+async fn copy(state: &AppState, p: &Plan, phases: &mut Phases) -> Result<Verified, JobError> {
     let recipient = db::node_seal_key(&p.destination)
         .await
         .map_err(db_err)?
         .flatten()
         .ok_or_else(stale)?;
+    let t = Instant::now();
     let before: Identity = send(state, p, Step::Inspect).await?;
+    record(phases, "inspect_before", t);
     if !before.complete(p.nested.is_some()) {
         return Err(stale());
     }
     for part in p.parts() {
         check(state, p).await?;
+        let (offer_phase, pull_phase, finish_phase) = match part {
+            Part::Container => ("root_offer", "root_pull", "root_finish"),
+            Part::Inner => ("inner_offer", "inner_pull", "inner_finish"),
+        };
+        let t = Instant::now();
         let offer: Offer = send(
             state,
             p,
@@ -160,17 +196,26 @@ async fn copy(state: &AppState, p: &Plan) -> Result<Verified, JobError> {
             },
         )
         .await?;
+        record(phases, offer_phase, t);
         let operation = offer.operation.clone();
         check(state, p).await?;
+        let t = Instant::now();
         send::<Value>(state, p, Step::Pull { part, offer }).await?;
+        record(phases, pull_phase, t);
+        let t = Instant::now();
         send::<Value>(state, p, Step::Finish { part, operation }).await?;
+        record(phases, finish_phase, t);
     }
     check(state, p).await?;
+    let t = Instant::now();
     let after: Identity = send(state, p, Step::Inspect).await?;
+    record(phases, "inspect_after", t);
     if before != after {
         return Err(stale());
     }
+    let t = Instant::now();
     let verified: Verified = send(state, p, Step::Verify).await?;
+    record(phases, "verify", t);
     if verified.generation != p.generation || !verified.identity.complete(p.nested.is_some()) {
         return Err(stale());
     }
