@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { CatalogPage, Item } from "@/catalog";
 import { projectKeyOf, useMcpPanelStore } from "@/store";
 import type { Timed } from "@/host";
 import { ResponseView } from "./ResponseView";
-import { Empty, Rail, Tabs } from "./Chrome";
+import { Empty, FieldLabel, FieldsList, Rail, Tabs } from "./Chrome";
 import { Icon } from "./Icon";
 
 export type ListKind = "resources" | "prompts";
@@ -89,7 +89,7 @@ export function CatalogBrowser({
   const item = items.find((i) => i.id === selected) ?? items[0];
   const title = kind === "resources" ? "Resources" : "Prompts";
   return (
-    <div className="split">
+    <div className="mcp-catalog">
       <Rail
         kind={title}
         items={items.map((i) => ({
@@ -202,7 +202,7 @@ function CatalogDetail({
     }
   }
   return (
-    <section className="detail">
+    <section className="mcp-item">
       <Tabs
         label="Item detail"
         items={[{ id: "Overview" }, { id: "Playground" }]}
@@ -210,66 +210,63 @@ function CatalogDetail({
         onSelect={(t) => setPlay(t === "Playground")}
       />
       {!play ? (
-        <div className="overview">
-          <div>
-            <header>
+        <div className="mcp-info mcp-scroll">
+          <div className="mcp-item-summary">
+            <div className="mcp-item-title">
               <strong>{item.title || item.name}</strong>
               {!resource && item.title && item.title !== item.name && <code>{item.name}</code>}
-              {item.mimeType && <i className="badge">{item.mimeType}</i>}
-            </header>
+              {item.mimeType && <small>{item.mimeType}</small>}
+            </div>
             {item.description && <p>{item.description}</p>}
           </div>
           {resource ? (
             <code>{item.uri ?? item.uriTemplate}</code>
           ) : (
             !!fields.length && (
-              <div className="field-list">
-                {fields.map((f) => (
-                  <div className="field-info" key={f.name}>
-                    <code>{f.name}</code> <small>string {f.required && "required"}</small>
-                    {f.description && <p>{f.description}</p>}
-                  </div>
-                ))}
-              </div>
+              <FieldsList
+                fields={fields.map((f) => ({
+                  name: f.name,
+                  type: "string",
+                  required: f.required,
+                  description: f.description,
+                }))}
+              />
             )
           )}
         </div>
       ) : (
         <>
           <form
-            className="play-form"
+            className="mcp-call"
             onSubmit={(e) => {
               e.preventDefault();
               void run();
             }}
           >
-            <header>
+            <div className="mcp-call-toolbar">
               <code>{item.name}</code>
-              <button className="run" disabled={!canRead || busy}>
+              <button type="submit" className="mcp-action" disabled={!canRead || busy}>
                 <Icon name="play" />
                 {verb}
               </button>
-            </header>
-            {fields.length === 0 && (
+            </div>
+            {fields.length === 0 ? (
               <p>This {resource ? "resource" : "prompt"} takes no arguments.</p>
+            ) : (
+              <div className="mcp-fields-form">
+                {fields.map((f) => (
+                  <CatalogField
+                    key={f.name}
+                    field={f}
+                    value={Object.hasOwn(values, f.name) ? values[f.name] : ""}
+                    onChange={(v) => setValues({ ...values, [f.name]: v })}
+                  />
+                ))}
+              </div>
             )}
-            {fields.map((f) => (
-              <label className="pair-field" key={f.name}>
-                <span>
-                  <code>{f.name}</code>
-                  {f.required && " *"}
-                  <small>{f.description || "string"}</small>
-                </span>
-                <input
-                  required={f.required}
-                  value={Object.hasOwn(values, f.name) ? values[f.name] : ""}
-                  onChange={(e) => setValues({ ...values, [f.name]: e.target.value })}
-                />
-              </label>
-            ))}
           </form>
           {error ? (
-            <p className="warning" role="alert">
+            <p className="mcp-notice" role="alert">
               {error}
             </p>
           ) : result !== undefined ? (
@@ -290,5 +287,36 @@ function CatalogDetail({
         </>
       )}
     </section>
+  );
+}
+
+function CatalogField({
+  field,
+  value,
+  onChange,
+}: {
+  field: { name: string; required?: boolean; description?: string };
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const descId = useId();
+  return (
+    <label>
+      <FieldLabel
+        name={field.name}
+        type="string"
+        required={field.required}
+        description={field.description}
+        descriptionId={descId}
+      />
+      <input
+        required={field.required}
+        spellCheck={false}
+        aria-label={field.name}
+        aria-describedby={field.description ? descId : undefined}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </label>
   );
 }
