@@ -1,0 +1,17 @@
+flowchart TD
+  subgraph p[Producers]
+    p1[Orders] & p2[Payments] & p3[Shipping] & p4[Inventory] & p5[Users] & p6[Search] & p7[Billing] & p8[Audit]
+  end
+  subgraph c[Consumers]
+    c1[Mailer] & c2[Warehouse] & c3[Analytics] & c4[Fraud] & c5[CRM] & c6[Ledger] & c7[Archive] & c8[Alerts]
+  end
+  p1 & p2 & p3 & p4 & p5 & p6 & p7 & p8 --> hub((Event bus))
+  hub --> c1 & c2 & c3 & c4 & c5 & c6 & c7 & c8
+  c4 --> p2
+  c6 --> p7
+  c8 --> hub
+  c1 --> p5
+  c3 --> p6
+  c2 --> p4
+  p1 --> c2
+  p8 --> c7

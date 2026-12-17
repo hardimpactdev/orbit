@@ -14,6 +14,7 @@ use orbit_gateway_core::state::GitHubWebhookSignal;
 
 use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, presence};
 use operations::auto_deploy::AutoDeployWake;
+use orbit_gateway_projects::github::actions::observe::ActionsObserver;
 
 /// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
@@ -57,6 +58,8 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
                 Ok(crate::gateway_release::macos_signing::TestProofOverride::default())
             });
             services.singleton(|_| async { Ok(AutoDeployWake::default()) });
+            // The Actions observer; webhook and publication hints ask it for a refresh.
+            services.singleton(|_| async { Ok(ActionsObserver::default()) });
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
             services.singleton(|_| async {
                 Ok(orbit_gateway_projects::github::scaleset::MacosScaleSetHub::default())
@@ -330,6 +333,10 @@ pub fn serve(
             laravel::task::spawn(async move {
                 operations::auto_deploy::run(deploys, &wake).await;
             });
+            // Observation only: its startup pass runs in the background and a failure stays inside it.
+            let observer = app.resolve::<ActionsObserver>().await?;
+            let github_api = state.github_api.to_string();
+            laravel::task::spawn(async move { observer.run(&github_api).await });
             laravel::task::spawn(crate::gateway_release::automation::run(
                 (*state).clone(),
                 (*release).clone(),
@@ -877,6 +884,7 @@ mod tests {
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
+            "DROP TABLE task_conflict_rounds".to_owned(),
             "DROP TABLE task_corrections".to_owned(),
             "DROP TABLE task_publications".to_owned(),
             "DROP TABLE task_project_publish_modes".to_owned(),

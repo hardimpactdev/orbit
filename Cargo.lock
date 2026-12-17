@@ -3591,6 +3591,7 @@ dependencies = [
 name = "orbit-ext-tasks"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
  "axum",
  "chrono",
  "futures",

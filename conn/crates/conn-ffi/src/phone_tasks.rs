@@ -941,6 +941,7 @@ mod tests {
                 setup: FfiTaskSetup::Ready,
                 station: FfiTaskStation::Unknown,
                 available_actions: vec![FfiTaskAction::Start, FfiTaskAction::Cancel],
+                review_approval_id: None,
             })
         );
 
@@ -959,6 +960,7 @@ mod tests {
                 setup: FfiTaskSetup::Ready,
                 station: FfiTaskStation::Unavailable,
                 available_actions: vec![FfiTaskAction::Complete, FfiTaskAction::Cancel],
+                review_approval_id: None,
             })
         );
         let att = detail_102.summary.attention.as_ref().expect("attention");
@@ -1010,7 +1012,7 @@ mod tests {
             })
         );
 
-        // 104: List saw blocked backlog (stale move_to_todo stripped); detail saw readiness restored.
+        // 104: List saw blocked backlog, yet Hub's move_to_todo stays; detail saw readiness restored.
         let backlog_view = phone_tasks_view(phone, FfiTaskLane::Backlog, String::new(), NOW_MS);
         assert_eq!(
             backlog_view.rows[0].todo_readiness,
@@ -1028,7 +1030,7 @@ mod tests {
                 .as_ref()
                 .expect("hub")
                 .available_actions,
-            vec![FfiTaskAction::Cancel]
+            vec![FfiTaskAction::MoveToTodo, FfiTaskAction::Cancel]
         );
         assert_eq!(
             detail_104.summary.todo_readiness,

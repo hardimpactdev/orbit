@@ -8,6 +8,9 @@ use orbit_extension::{
 
 use crate::merge::{self, TASKS, connected_repository, github_error, queued, resolve_services};
 
+/// The internal Operation that sends a recorded fix-up round's turn, waking the task instance first when it sleeps.
+pub(super) const DISPATCH: &str = "tasks.feedback_dispatch";
+
 /// Gateway-owned repository allowlist for GitHub feedback, keyed by stable account ID.
 #[derive(Clone, Debug, Default)]
 pub(super) struct TrustedReviewers(BTreeMap<String, Option<BTreeSet<u64>>>);
@@ -86,7 +89,7 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
         return Ok(false);
     };
     let task = *task;
-    let _lock = host.lock(TASKS, &task.to_string()).await?;
+    let lock = host.lock(TASKS, &task.to_string()).await?;
     merge::enabled(&*host).await?;
     let Some(branch) = reviews
         .branch(&*host, task)
@@ -134,6 +137,14 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
             .await
             .map_err(github_error)?;
     }
-    reviews.dispatch_feedback(&*host, task).await?;
+    // The round's turn may first wake the task instance, which can outlast the webhook request: it runs as its own
+    // Operation under the task lock, so GitHub closing the delivery never drops it.
+    let worker = std::sync::Arc::clone(&host);
+    host.start_internal_operation(
+        DISPATCH,
+        lock,
+        Box::pin(async move { reviews.dispatch_feedback(&*worker, task).await }),
+    )
+    .await?;
     Ok(admission == FeedbackAdmission::Recorded)
 }

@@ -3,7 +3,7 @@ title: "Tasks"
 description: "Gateway extension that drives coding tasks from backlog to a merged pull request through Conn Server events, receipt gates, pull-only usage, and zero-credential task containers."
 ---
 
-**Tasks** (`tasks`) is an Orbit [extension](/concepts/extensions) (depending on [`ai-router`](/concepts/ai-router)) that runs coding tasks in isolated development Instances, from a prepared brief to a merged pull request. Agents implement and review the work inside the task's Instance, and the Gateway publishes it, keeps the Instance alive while the pull request is open, and removes the Instance once the pull request merges or closes.
+**Tasks** (`tasks`) is an Orbit [extension](/concepts/extensions) (depending on [`ai-router`](/concepts/ai-router)) that runs coding tasks in isolated development Instances, from a prepared brief to a merged pull request. Agents implement and review the work inside the task's Instance, and the Gateway publishes it, keeps the task instance while the pull request is open, wakes it whenever work on it resumes, and removes it once the pull request merges or closes.
 
 ## Task lifecycle
 
@@ -15,7 +15,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `todo` | Ready to start. The task met the todo brief contract; its title and brief are fixed. A start that waits for the Project's default or for a macOS VM slot keeps the task in `todo` and shows `start_waiting`. |
 | `running` | The task has its Instance, and the implementer agent works on the current subtask, a fixup or a requested correction. |
 | `reviewing` | The Project check passed on the implementer's commit, and the reviewer agent reviews it. |
-| `waiting_for_review` | The reviewer approved the last subtask. The pull request is open and ready for review, and the task Instance stays alive. |
+| `waiting_for_review` | The reviewer approved the last subtask. The pull request is open and ready for review, and the task keeps its task instance, awake or asleep. |
 | `completed` | The pull request merged. The Instance and its model guard are gone. |
 | `cancelled` | [`task:cancel`](/api/task/cancel) ended the task, or its pull request closed without merging. Any open pull request is closed, and the Instance and its model guard are gone. |
 
@@ -30,6 +30,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `check_failed` | The Project check failed after three repairs in a row. A delivery that names the commit the reviewer last rejected counts as a failed check; after such a failure, `task:start` gives the implementer one new turn with the refusal and the reviewer's last findings instead of checking the same commit again. |
 | `start_failed` | An automatic resume of a waiting start failed. Start the task again with `task:start`. |
 | `publish_failed` | The approved commit could not be published. Retry with `task:start`. |
+| `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
 | `review_limit` | The reviewer requested changes three times on the same piece of work. The implementer's next turn is held with the reviewer's last findings, shown in the message. `task:start` sends it for one more round. |
 | `ci_failed` | CI stayed red after three fixup rounds in a row on the open pull request. |
 | `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`. |
@@ -46,9 +47,9 @@ The count and the rejected commit are saved with the task's workflow, so a nudge
 
 <div className="flow-at" data-chart="task/lifecycle"></div>
 
-### The Instance lives until the pull request merges
+### The task instance lives until the pull request merges
 
-Opening a pull request never completes a task or destroys its Instance. CI can still fail, a reviewer can still request changes, and the default branch can move under the pull request, and each of these needs the same Instance, branch and agents to fix. The task stays `waiting_for_review` with its Instance alive until one of these ends it:
+Opening a pull request never completes a task or destroys its task instance. CI can still fail, a reviewer can still request changes, and the default branch can move under the pull request, and each of these needs the same task instance, branch and agents to fix. The task stays `waiting_for_review` with its task instance until one of these ends it:
 
 - **The pull request merges.** The Gateway records `merged_at`, destroys the task Instance and its model guard, releases its macOS VM slot, and marks the task `completed`. A teardown that fails keeps the task `waiting_for_review` and flags it `needs_attention` with reason `cleanup_failed`.
 - **The pull request closes without merging.** The Gateway tears the task down the same way and marks it `cancelled`.
@@ -91,6 +92,14 @@ A conflict round starts only when every check passes: the repository, Project, p
 The round invalidates the old head's approval for merging at once, and the new head needs green CI and the usual merge queue admission. Resolving a conflict never merges, never queues the pull request and never changes `auto_merge`. When the implementer turn was not delivered or the approved fix could not be published, `task:resolve-conflicts` resumes that saved round or retries only its publication, without running the implementer or reviewer again. A conflict round acts only on a published pull request; an approved task held before publication is corrected with [`task:request-changes`](#request-changes-before-publication).
 
 <div className="flow-at" data-chart="task/resolve-conflicts"></div>
+
+### A waiting task gives its room back
+
+A task instance can sleep while its task waits: an operator can put it to sleep with [`instance:sleep`](/api/instance/sleep). Before any step that needs it again (an agent turn for a fixup, merge or correction round, a turn that [`task:start`](/api/task/start) resends, the Project check, or the export that starts a publication), the Gateway records that the step waits for a wake and wakes the task instance in its own Operation, without holding the task: the step stays pending, and the task can still be started, cancelled or given more feedback meanwhile. The wake waits for any Operation that holds the task instance, then waits until it is ready: the wake succeeded and its Conn Server answers. Then the step goes on. A wake that fails flags the task `needs_attention` with reason `wake_failed` and the wake's error. Nothing is sent to the sleeping task instance, and `task:start` requests the wake again. Opening a sleeping task in Station does not wake it.
+
+Orbit will also put a task instance to sleep by itself once its task only waits, for CI, a review, a merge, a held approval, a `ci_failed` hold or a conflict, with no agent turn unsettled, no check running and no publication in flight. The task stays `waiting_for_review` and keeps its checkout, branch and receipts. Completion and cancellation remove a sleeping task instance without waking it, except to run the Project's teardown steps. A macOS task VM cannot sleep and keeps its slot, and a task flagged before publication stays awake. This part is being built.
+
+<div className="flow-at" data-chart="task/park-and-wake"></div>
 
 <Note>
 Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, completing the task when its pull request merges, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds and conflict rounds also need the Factory extension on; conflict rounds do not need its `auto_merge` setting.

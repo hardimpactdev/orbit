@@ -215,6 +215,8 @@ pub struct InstanceFacts {
     pub status: String,
     /// Its power state.
     pub power: String,
+    /// Whether a lifecycle Operation (a sleep, a wake, a deploy) holds it now, so its power may be about to change.
+    pub busy: bool,
 }
 
 /// The Conn conversation and run that accepted an Orbit agent prompt.
@@ -721,6 +723,10 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
     /// Uses core Instance admission to destroy an Instance, if it still exists.
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
+    /// Wakes sleeping restricted Instance `id` for a step that needs it, as an `instance.wake` Operation. Waits first
+    /// for any Operation that holds the Instance, then for the wake, and answers once the Instance is awake and its
+    /// Conn Server answers. An Instance that is not asleep needs no wake. Refuses with the wake's error when it fails.
+    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
     /// A node-owned Process by node and name.
     fn process<'a>(
         &'a self,

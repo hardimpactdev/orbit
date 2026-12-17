@@ -11,7 +11,7 @@ use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{SLUG, model::AttentionReason, store, tasks, workflow};
+use crate::{SLUG, model::AttentionReason, store, tasks, wake, workflow};
 
 pub(crate) const PROJECT_SETTING: &str = "task_pr_mode";
 const TIMEOUT: Duration = Duration::from_mins(10);
@@ -145,6 +145,11 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     };
     if already_published(task, &review.commit).await? {
         return Ok(());
+    }
+    // A release starts only on an awake task instance; nothing counts as published meanwhile. The end of the wake
+    // starts a publication that should publish; `task:complete` answers `tasks.instance_waking` and is repeated.
+    if !wake::ready(&**host, task).await? {
+        return Err(wake::waking());
     }
     // Recorded before the first step, so a release that fails or ends without a known outcome still counts as started.
     tasks::transaction(async { mark_release_started(task, Utc::now()).await }).await?;
