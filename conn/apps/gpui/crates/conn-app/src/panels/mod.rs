@@ -3697,6 +3697,29 @@ impl RightPanel {
 
 /// Handles host actions from bridged web panels, whatever their panel id.
 impl RightPanel {
+    /// Opens a specific pull request detail page inside `pull-request-addon`, dispatching or
+    /// queuing `open_pull_request` and switching the active tab to `RightPanelTab::PullRequest`.
+    pub(crate) fn open_pull_request(
+        &mut self,
+        project_id: String,
+        host: Option<String>,
+        repository: String,
+        number: i64,
+        url: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let args = serde_json::json!({
+            "projectId": project_id,
+            "host": host,
+            "repository": repository,
+            "number": number,
+            "url": url,
+        });
+        self.dispatch_or_queue_pr_command(PrAddonMode::Detail, "open_pull_request", args, cx);
+        self.set_tab_internal(RightPanelTab::PullRequest, false, cx);
+        cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequest));
+    }
+
     fn handle_web_panel_host_action(
         &mut self,
         owner: Option<conn_state::PanelOwner>,

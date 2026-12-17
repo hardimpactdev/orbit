@@ -164,7 +164,7 @@ impl RightPanelTab {
         Self::Terminal,
         Self::Files,
         Self::Diff,
-        Self::PullRequest,
+        Self::PullRequests,
         Self::LinkedItems,
         Self::Device,
     ];
@@ -181,10 +181,10 @@ impl RightPanelTab {
             Self::Terminal => "T",
             Self::Files => "F",
             Self::Diff => "D",
-            Self::PullRequest => "P",
+            Self::PullRequests => "P",
             Self::LinkedItems => "L",
             Self::Device => "M",
-            Self::PullRequests | Self::File | Self::Addon(_) => "",
+            Self::PullRequest | Self::File | Self::Addon(_) => "",
         }
     }
 

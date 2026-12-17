@@ -142,6 +142,10 @@ pub struct MarkdownOptions<'a> {
     pub workspace_root: Option<&'a str>,
     /// Optional callback invoked when a user clicks a workspace file link or inline file path.
     pub on_open_file: Option<Rc<dyn Fn(FileLink, &mut Window, &mut App)>>,
+    /// Optional callback invoked when a user clicks an external web URL (`http://` / `https://`).
+    /// Return `true` if handled inside the app (e.g. opening a PR link in the Pull Request panel);
+    /// returning `false` falls back to `cx.open_url(url)`.
+    pub on_open_url: Option<OpenUrlCallback>,
     /// Optional callback invoked with the link and the window position when a user right-clicks a
     /// web link or a workspace file link (Conn's link and file context menus).
     pub on_link_menu: Option<LinkMenuCallback>,
@@ -171,6 +175,9 @@ pub struct MarkdownOptions<'a> {
 
 /// Opens the thread a clicked thread link chip names.
 pub type OpenThreadCallback = Rc<dyn Fn(ThreadLink, &mut Window, &mut App)>;
+
+/// Handles a clicked external web URL; return `true` when handled in-app.
+pub type OpenUrlCallback = Rc<dyn Fn(&str, &mut Window, &mut App) -> bool>;
 
 /// Opens a clicked Conn deep link (its URL, which [`parse_deep_link`] accepts) in the app.
 pub type OpenDeepLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -242,6 +249,7 @@ impl fmt::Debug for MarkdownOptions<'_> {
                 &self.on_toggle_wrap_code.is_some(),
             )
             .field("has_on_open_file", &self.on_open_file.is_some())
+            .field("has_on_open_url", &self.on_open_url.is_some())
             .field("has_on_link_menu", &self.on_link_menu.is_some())
             .field(
                 "has_is_previewable_link",
@@ -2147,6 +2155,7 @@ fn render_inline_spans_with_look(
     let directory = options.thread_directory.clone();
     let callbacks = LinkCallbacks {
         on_open_file: options.on_open_file.clone(),
+        on_open_url: options.on_open_url.clone(),
         on_link_menu: options.on_link_menu.clone(),
         is_previewable_link: options.is_previewable_link,
         on_link_hover: options.on_link_hover.clone(),
@@ -2277,6 +2286,7 @@ fn render_inline_spans_with_look(
 #[derive(Clone)]
 struct LinkCallbacks {
     on_open_file: Option<Rc<dyn Fn(FileLink, &mut Window, &mut App)>>,
+    on_open_url: Option<OpenUrlCallback>,
     on_link_menu: Option<LinkMenuCallback>,
     is_previewable_link: Option<fn(&str) -> bool>,
     on_link_hover: Option<LinkHoverCallback>,
@@ -2311,6 +2321,7 @@ fn interactive_inline_text(
     }
     let LinkCallbacks {
         on_open_file,
+        on_open_url,
         on_link_menu,
         is_previewable_link,
         on_link_hover,
@@ -2347,7 +2358,11 @@ fn interactive_inline_text(
             match target {
                 // A path the panel cannot open (no thread, a relative path with no workspace)
                 // does nothing rather than reach the system's URL handler.
-                ClickTarget::Url(url) if opens_externally(url) => cx.open_url(url),
+                ClickTarget::Url(url) if opens_externally(url) => {
+                    if !on_open_url.as_ref().is_some_and(|cb| cb(url, window, cx)) {
+                        cx.open_url(url);
+                    }
+                }
                 ClickTarget::Url(_) => {}
                 ClickTarget::WorkspaceFile(link) => {
                     if let Some(cb) = &on_open_file {

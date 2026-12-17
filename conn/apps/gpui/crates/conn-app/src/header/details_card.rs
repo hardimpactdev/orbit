@@ -222,15 +222,6 @@ pub(crate) fn resolve_lineage<'a, 'b>(
     }
 }
 
-/// `#number: title` labels for the thread's linked PRs, current first.
-#[must_use]
-pub(crate) fn pull_request_lines(thread: ThreadRecord<'_>) -> Vec<String> {
-    conn_state::thread_details::thread_pull_requests(thread)
-        .iter()
-        .map(conn_state::thread_details::ThreadPullRequest::line)
-        .collect()
-}
-
 /// What names a child agent's model and provider: the parent environment's catalog and each
 /// subagent entry's child thread (by entry id), whose driver comes from its own environment.
 pub(crate) struct AgentSources<'a> {
@@ -821,7 +812,7 @@ fn render_version_control_section(
     }
 
     // Linked PRs (`ThreadDetailsPrRows`).
-    let prs = pull_request_lines(thread);
+    let prs = conn_state::thread_details::thread_pull_requests(thread);
     if !prs.is_empty() {
         any = true;
         let expanded = props.state.prs_expanded;
@@ -830,7 +821,12 @@ fn render_version_control_section(
         } else {
             PR_INITIAL_COUNT
         };
-        for (idx, line) in prs.iter().take(shown).enumerate() {
+        for (idx, pr) in prs.iter().take(shown).enumerate() {
+            let line = pr.line();
+            let pr_host = pr.host.clone();
+            let pr_repo = pr.repository.clone();
+            let pr_number = pr.number;
+            let pr_url = pr.url.clone();
             rows = rows.child(
                 row_base(("thread-details-pr", idx), tokens)
                     .a11y_button(
@@ -839,12 +835,21 @@ fn render_version_control_section(
                     )
                     .cursor_pointer()
                     .hover(move |s| s.bg(highlight))
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.select_right_panel_tab(conn_state::RightPanelTab::PullRequest, cx);
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.toggle_thread_details(window, cx);
+                        if !app.open_pull_request_detail(
+                            pr_host.clone(),
+                            pr_repo.clone(),
+                            pr_number,
+                            pr_url.clone(),
+                            cx,
+                        ) {
+                            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequest, cx);
+                        }
                     }))
                     .conn_tooltip(line.clone(), tokens)
                     .child(icons::concept(icons::PULL_REQUEST, ICON_PX, muted))
-                    .child(label(line.clone())),
+                    .child(label(line)),
             );
         }
         let rest = prs.len().saturating_sub(PR_INITIAL_COUNT);

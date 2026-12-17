@@ -286,7 +286,7 @@ pub(crate) fn panel_menu_items(
         let is_mcp = mcp_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
         let is_linked_items =
             linked_items.is_some_and(|client| client.manifest.id == addon.manifest.id);
-        // `RightPanelTab::Tasks` (`K`) and `RightPanelTab::PullRequest` (`P`) already own their
+        // `RightPanelTab::Tasks` (`K`) and `RightPanelTab::PullRequests` (`P`) already own their
         // canonical menu slots and mount `tasks-addon` / `pull-request-addon`.
         if addon.manifest.id == super::addons::TASKS_ADDON_ID
             || addon.manifest.id == super::addons::PULL_REQUEST_ADDON_ID
@@ -1333,7 +1333,7 @@ mod tests {
                 ("Terminal", "T"),
                 ("Files", "F"),
                 ("Diff", "D"),
-                ("Pull request", "P"),
+                ("Pull requests", "P"),
                 ("Linked items", "L"),
                 ("Device", "M"),
             ]
@@ -1359,11 +1359,11 @@ mod tests {
             .map(|item| item.label.as_str())
             .collect();
         assert_eq!(available, ["Browser", "Tasks"]);
-        let pull_request = items
+        let pull_requests = items
             .iter()
-            .find(|item| item.tab == RightPanelTab::PullRequest)
-            .expect("pull request item");
-        assert_eq!(pull_request.slug(), "pull-request");
+            .find(|item| item.tab == RightPanelTab::PullRequests)
+            .expect("pull requests item");
+        assert_eq!(pull_requests.slug(), "pull-requests");
         assert_eq!(
             items[0].icon,
             panel_tab_icon_path(&RightPanelTab::Browser, &[])
@@ -1809,12 +1809,12 @@ mod tests {
             );
             let pr_rows: Vec<_> = items
                 .iter()
-                .filter(|item| item.tab == RightPanelTab::PullRequest)
+                .filter(|item| item.tab == RightPanelTab::PullRequests)
                 .collect();
             assert_eq!(pr_rows.len(), 1, "has_project={has_project}");
             assert_eq!(
                 pr_rows[0].shortcut,
-                RightPanelTab::PullRequest.menu_shortcut()
+                RightPanelTab::PullRequests.menu_shortcut()
             );
         }
     }

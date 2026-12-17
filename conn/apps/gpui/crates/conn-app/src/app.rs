@@ -725,6 +725,17 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenDeepLink(url) => {
                     app.open_chat_deep_link(url, cx);
                 }
+                crate::chat::ChatEvent::OpenPullRequestLink(pr) => {
+                    if !app.open_pull_request_detail(
+                        Some(pr.host.clone()),
+                        pr.repository.clone(),
+                        pr.number,
+                        pr.url.clone(),
+                        cx,
+                    ) {
+                        cx.open_url(&pr.url);
+                    }
+                }
                 crate::chat::ChatEvent::OpenImageViewer { images, index } => {
                     app.open_image_viewer(images.clone(), *index, window, cx);
                 }

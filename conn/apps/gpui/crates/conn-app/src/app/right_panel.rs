@@ -683,6 +683,29 @@ impl ConnApp {
         self.show_right_panel_surface(cx);
     }
 
+    /// Opens a specific pull request detail view inside the right panel (`RightPanelTab::PullRequest`).
+    /// Returns `false` if the active thread/draft has no project context (allowing callers to fall
+    /// back to opening `url` externally).
+    pub(crate) fn open_pull_request_detail(
+        &mut self,
+        host: Option<String>,
+        repository: String,
+        number: i64,
+        url: String,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(project_id) = self.context_project_id() else {
+            return false;
+        };
+        self.right_panel.update(cx, |panel, cx| {
+            panel.open_pull_request(project_id, host, repository, number, url, cx);
+        });
+        self.right_panel_tabs
+            .activate(PanelSurface::Kind(RightPanelTab::PullRequest));
+        self.show_right_panel_surface(cx);
+        true
+    }
+
     /// Shows `surface` (opening its tab) and opens the right panel if it was closed.
     pub(crate) fn select_right_panel_surface(
         &mut self,

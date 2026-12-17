@@ -236,6 +236,8 @@ pub(crate) enum ChatEvent {
     /// Any other Conn deep link in a message was clicked, or chosen from its menu: the app
     /// opens it (`conn://workspace/...`, `conn://thread/<id>`, `conn://open-thread?...`).
     OpenDeepLink(String),
+    /// A pull request URL in a message was clicked: open that specific PR detail in the right panel.
+    OpenPullRequestLink(crate::pr_link::ParsedPullRequestRef),
     /// Continue an interrupted thread (`Resume thread`).
     Resume,
     /// Start a new thread that implements the proposed plan.

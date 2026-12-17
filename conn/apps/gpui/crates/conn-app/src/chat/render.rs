@@ -34,6 +34,7 @@ impl ChatView {
         let entity_copy = cx.entity().downgrade();
         let entity_wrap = cx.entity().downgrade();
         let entity_file = cx.entity().downgrade();
+        let entity_pr_link = cx.entity().downgrade();
         let entity_link = cx.entity().downgrade();
         let entity_hover = cx.entity().downgrade();
         let entity_template = cx.entity().downgrade();
@@ -55,6 +56,17 @@ impl ChatView {
                 let _ = entity_file.update(cx, |_view, cx| {
                     cx.emit(ChatEvent::OpenFile(path));
                 });
+            })),
+            on_open_url: Some(Rc::new(move |url, _window, cx| {
+                let Some(parsed) = crate::pr_link::parse_change_request_url(url) else {
+                    return false;
+                };
+                entity_pr_link
+                    .update(cx, |_view, cx| {
+                        cx.emit(ChatEvent::OpenPullRequestLink(parsed));
+                        true
+                    })
+                    .unwrap_or(false)
             })),
             on_link_menu: Some(Rc::new(move |target, position, window, cx| {
                 let _ = entity_link.update(cx, |view, cx| match &target {
