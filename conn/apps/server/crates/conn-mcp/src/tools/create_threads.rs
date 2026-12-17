@@ -26,6 +26,12 @@ pub(super) async fn create(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .get("threads")
         .and_then(Value::as_array)
         .ok_or_else(|| internal("missing threads"))?;
+    // A parent bound to its own folder, valid or not: its children bind the same folder.
+    let folder = conn_engine::directory::is_bound(&parent["thread"]).then(|| {
+        parent["thread"][conn_engine::directory::FOLDER_FIELD]
+            .as_str()
+            .unwrap_or_default()
+    });
     let mut created = Vec::with_capacity(requests.len());
     for (index, request) in requests.iter().enumerate() {
         let command_id = format!("{}:{index}", cx.stable_id("command", "create-thread", &key));
@@ -71,13 +77,25 @@ pub(super) async fn create(cx: &Cx<'_>, args: &Args) -> ToolResult {
             "branch":parent["thread"]["branch"], "worktreePath":parent["thread"]["worktreePath"],
             "createdBy":"agent", "creationSource":"mcp",
         });
+        if folder.is_some() {
+            command["branch"] = Value::Null;
+            command["worktreePath"] = Value::Null;
+        }
         if let Some(prompt) = request["prompt"].as_str() {
             command["initialMessage"] = json!({"senderThreadId":caller.thread_id,"messageId":message_id,"text":prompt,"attachments":[]});
         }
         if let Some(origin) = parent["thread"].get("linkOrigin") {
             command["linkOrigin"] = origin.clone();
         }
-        cx.dispatch(command).await.map_err(|e| {
+        // A bound parent's child starts in the parent's folder, never in the project root
+        // (Phase 2G-3); the engine checks the folder and its switch again.
+        let dispatched = match folder {
+            Some(folder) => {
+                super::dispatch_in_folder_to(cx.engine(), command, folder.to_owned()).await
+            }
+            None => cx.dispatch(command).await,
+        };
+        dispatched.map_err(|e| {
             indexed_dispatch_error(e, &format!("Unable to create thread {}", index + 1))
         })?;
         let created_run = cx
