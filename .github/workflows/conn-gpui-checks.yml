@@ -581,7 +581,7 @@ jobs:
                 if (cp -cR "$src_dir/Conn Web.bundle" "$stage/Conn Web.bundle" 2>/dev/null || cp -R "$src_dir/Conn Web.bundle" "$stage/Conn Web.bundle") \
                   && (cp -c "$src_dir/installed.json" "$stage/installed.json" 2>/dev/null || cp "$src_dir/installed.json" "$stage/installed.json"); then
                   touch "$stage/.verified"
-                  mv "$stage" "$cef_store" 2>/dev/null || rm -rf "$stage"
+                  python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$stage" "$cef_store" 2>/dev/null || rm -rf "$stage"
                 else
                   rm -rf "$stage"
                 fi

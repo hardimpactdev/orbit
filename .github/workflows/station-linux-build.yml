@@ -334,7 +334,7 @@ jobs:
           [[ "$ARCHIVE_RESULT" == "success" ]] || { echo "::error::archive job did not succeed ($ARCHIVE_RESULT)"; exit 1; }
           [[ "$REPRODUCE_RESULT" == "success" ]] || { echo "::error::reproduce job did not succeed ($REPRODUCE_RESULT)"; exit 1; }
           [[ "$ATTEMPT_A" == "$GITHUB_RUN_ATTEMPT" && "$ATTEMPT_B" == "$GITHUB_RUN_ATTEMPT" ]] || {
-            echo "::error::mismatched run attempts (a=${ATTEMPT_A:-missing}, b=${ATTEMPT_B:-missing}, current=$GITHUB_RUN_ATTEMPT)"; exit 1;
+            echo "::error::mismatched run attempts (a=${ATTEMPT_A:-missing}, b=${ATTEMPT_B:-missing}, current=$GITHUB_RUN_ATTEMPT) — use 'Re-run all jobs'"; exit 1;
           }
           [[ -n "$VERSION_A" && "$VERSION_A" == "$VERSION_B" ]] || { echo "::error::version mismatch ($VERSION_A vs $VERSION_B)"; exit 1; }
           [[ -n "$EPOCH_A" && "$EPOCH_A" == "$EPOCH_B" ]] || { echo "::error::SOURCE_DATE_EPOCH mismatch ($EPOCH_A vs $EPOCH_B)"; exit 1; }
