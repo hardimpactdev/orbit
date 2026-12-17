@@ -26,6 +26,8 @@ struct Fixture {
     secrets: Option<feature_ports::FakeSecretsPort>,
     test_logins: Option<feature_ports::FakeTestLoginsPort>,
     annotations: Option<feature_ports::FakeAnnotationsPort>,
+    /// The engine itself, for test-only seeding of stored rows.
+    sqlite: Arc<SqliteEngine>,
 }
 
 impl Drop for Fixture {
@@ -159,7 +161,7 @@ fn build_fixture(
             tool_results: Some(conn_provider::McpToolResults::default()),
             ..crate::Features::default()
         },
-        engine,
+        engine: engine.clone(),
         environment_id: "env-test".into(),
         label: "Test".into(),
         server_version: "0.0.0".into(),
@@ -174,6 +176,7 @@ fn build_fixture(
         secrets: Some(secrets),
         test_logins: Some(test_logins),
         annotations: None,
+        sqlite: engine,
     }
 }
 
@@ -2162,6 +2165,7 @@ async fn fixture_with_tasks(name: &str) -> Fixture {
     let dir = base.dir.clone();
     let secrets = base.secrets.clone();
     let test_logins = base.test_logins.clone();
+    let sqlite = base.sqlite.clone();
     std::mem::forget(base);
     Fixture {
         service,
@@ -2171,6 +2175,7 @@ async fn fixture_with_tasks(name: &str) -> Fixture {
         secrets,
         test_logins,
         annotations: Some(annotations),
+        sqlite,
     }
 }
 
@@ -8447,4 +8452,45 @@ async fn preview_run_end_to_end_flows_and_guards() {
             "must not type when value is missing"
         );
     }
+}
+
+/// The panel path tools read no workspace for a thread bound to its own folder: Files reveal,
+/// Files selection and definitions are refused before any desktop or project-root work.
+#[tokio::test(flavor = "current_thread")]
+async fn folder_binding_panel_paths_refuse_a_bound_thread() {
+    let f = fixture("folder-binding-panels");
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let thread = launch_as_swamp(&mut swamp, "Bound", "hang", "full-access", "default").await;
+    let folder = f.dir.join("bound");
+    std::fs::create_dir_all(&folder).unwrap();
+    f.sqlite
+        .seed_thread_fields(&thread, json!({"folderPath": folder}))
+        .await
+        .unwrap();
+    let broker = f.panels.as_ref().unwrap();
+    let mut files = broker
+        .subscribe_for(0, Some(thread.clone()), false)
+        .unwrap();
+    let mut agent = Client::open(&f.service, agent_of(&f, &thread)).await;
+    for (tool, args) in [
+        ("files_selection", json!({})),
+        (
+            "files_reveal",
+            json!({"path":"example.php","startLine":1,"endLine":1,"excerpt":"x"}),
+        ),
+        (
+            "files_definition",
+            json!({"path":"example.php","line":1,"column":1}),
+        ),
+    ] {
+        let reply = agent
+            .request("tools/call", json!({"name":tool,"arguments":args}))
+            .await;
+        assert_eq!(reply["result"]["isError"], true, "{tool}: {reply}");
+        let text = error_text(&reply);
+        assert!(text.contains("own folder"), "{tool}: {text}");
+        assert!(!text.contains(ROOT), "{tool}: {text}");
+    }
+    assert!(files.try_recv().is_err(), "no desktop was asked");
+    f.service.config.engine.shutdown().await;
 }
