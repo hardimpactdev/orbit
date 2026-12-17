@@ -656,7 +656,7 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
- * UniFFI handle to a running `conn-server` connection, state reducer, and Tokio runtime.
+ * UniFFI handle to a running `conn-server` connection, state reducer, and Tokio runtime handle.
  */
 public protocol ConnCoreProtocol: AnyObject, Sendable {
     
@@ -867,13 +867,19 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func prepareOffline(directory: String, identity: String) async throws  -> OfflineReader
     
     /**
+     * Probes liveness of the active transport (e.g. when returning from iOS background)
+     * without unconditionally tearing down a working socket.
+     */
+    func probe(rebindQuic: Bool) 
+    
+    /**
      * Runs a pull request operation on this environment's authenticated connection.
      */
     func pullRequest(operation: FfiPullRequestOperation, input: String) async throws  -> String
     
     /**
      * Drops the active socket or reconnect backoff and reconnects immediately (e.g. when the
-     * iOS app returns to the foreground).
+     * user taps Retry).
      */
     func reconnect() 
     
@@ -1028,7 +1034,7 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     
 }
 /**
- * UniFFI handle to a running `conn-server` connection, state reducer, and Tokio runtime.
+ * UniFFI handle to a running `conn-server` connection, state reducer, and Tokio runtime handle.
  */
 open class ConnCore: ConnCoreProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -1642,6 +1648,19 @@ open func prepareOffline(directory: String, identity: String)async throws  -> Of
 }
     
     /**
+     * Probes liveness of the active transport (e.g. when returning from iOS background)
+     * without unconditionally tearing down a working socket.
+     */
+open func probe(rebindQuic: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_conncore_probe(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(rebindQuic),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Runs a pull request operation on this environment's authenticated connection.
      */
 open func pullRequest(operation: FfiPullRequestOperation, input: String)async throws  -> String  {
@@ -1662,7 +1681,7 @@ open func pullRequest(operation: FfiPullRequestOperation, input: String)async th
     
     /**
      * Drops the active socket or reconnect backoff and reconnects immediately (e.g. when the
-     * iOS app returns to the foreground).
+     * user taps Retry).
      */
 open func reconnect()  {try! rustCall() {
         uniffiCallStatus in
@@ -3927,7 +3946,7 @@ public func FfiConverterTypeOfflineReader_lower(_ value: OfflineReader) -> UInt6
 
 
 /**
- * UniFFI handle to the Orbit Gateway client, NATS realtime follower, and Tokio runtime.
+ * UniFFI handle to the Orbit Gateway client, NATS realtime follower, and shared Tokio runtime handle.
  */
 public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
@@ -4145,7 +4164,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
 }
 /**
- * UniFFI handle to the Orbit Gateway client, NATS realtime follower, and Tokio runtime.
+ * UniFFI handle to the Orbit Gateway client, NATS realtime follower, and shared Tokio runtime handle.
  */
 open class OrbitCore: OrbitCoreProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -22729,10 +22748,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_prepare_offline() != 8828) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_conncore_probe() != 33463) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_conncore_pull_request() != 12943) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_reconnect() != 9304) {
+    if (uniffi_conn_ffi_checksum_method_conncore_reconnect() != 8608) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_rename_thread() != 26659) {
