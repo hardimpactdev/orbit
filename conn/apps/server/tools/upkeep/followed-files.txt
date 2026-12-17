@@ -9,6 +9,10 @@
 # This map is not complete on purpose: upstream adds files every day, so a check that every
 # upstream file is mapped would be red every night. The report lists new upstream files that
 # no part follows, as a short list to read.
+#
+# Upstream #55591 (68e94006f) dropped the V2 suffix from the adapters (`ClaudeAdapterV2.ts` is
+# `ClaudeAdapter.ts` now). Keep both names: a review range that starts before the rename needs
+# the old ones. T3 retired Grok ACP (#46363) and deleted packages/provider-grok.
 
 [crates/conn-devices]
 apps/server/src/device
@@ -29,18 +33,32 @@ packages/shared/src/mcpApp.ts
 packages/shared/src/htmlRender.ts
 
 [crates/conn-provider-claude]
+apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts
+apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.test.ts
 apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
 apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts
+apps/server/src/orchestration-v2/Adapters/ClaudeAdapterSupport.ts
+apps/server/src/orchestration-v2/Adapters/ClaudeModeAvailability.ts
 apps/server/src/orchestration-v2/Adapters/ClaudeTaskOutputTail.ts
+apps/server/src/orchestration-v2/Adapters/claudeAutoMemoryRollback.ts
+apps/server/src/orchestration-v2/Adapters/claudePreparedCompaction.ts
 apps/server/src/orchestration-v2/Adapters/claudeWorkflowProgress.ts
+apps/server/src/provider/ClaudeAuth.ts
 apps/server/src/provider/ClaudeProvider.ts
+apps/server/src/provider/Drivers/ClaudeChrome.ts
 apps/server/src/provider/Drivers/ClaudeDriver.ts
 apps/server/src/provider/Drivers/ClaudeExecutable.ts
 apps/server/src/provider/Drivers/ClaudeHome.ts
 
 [crates/conn-provider-codex]
+apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts
+apps/server/src/orchestration-v2/Adapters/CodexAdapter.test.ts
 apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
 apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.test.ts
+apps/server/src/orchestration-v2/Adapters/CodexAdapterSupport.ts
+apps/server/src/orchestration-v2/Adapters/CodexSteerReceipts.ts
+apps/server/src/provider/CodexAudio.ts
+apps/server/src/provider/CodexCliAuth.ts
 apps/server/src/provider/CodexProvider.ts
 apps/server/src/provider/codexLaunchArgs.ts
 apps/server/src/provider/CodexInstallation.ts
@@ -55,12 +73,14 @@ packages/effect-codex-app-server
 [crates/conn-provider-acp]
 packages/effect-acp
 packages/provider-acp
-packages/provider-grok
 packages/provider-kiro
 packages/provider-fx
 packages/provider-acp-registry
 apps/server/src/provider/acp
+apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.ts
 apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts
+apps/server/src/provider/Drivers/AntigravityDriver.ts
+apps/server/src/provider/antigravityAuthSupport.ts
 apps/server/scripts/acp-replay-agent.ts
 packages/provider-core/src/server/runtimeInstructions.ts
 packages/provider-core/src/server/pathExpansion.ts
@@ -70,6 +90,7 @@ packages/shared/src/toolActivity.ts
 
 [crates/conn-provider-support]
 packages/provider-core/src/server/ProviderAdapter.ts
+apps/server/src/orchestration-v2/Adapters/ProviderTextDeltaCoalescer.ts
 packages/provider-core/src/server/orchestrationInstructions.ts
 packages/shared/src/cliArgs.ts
 

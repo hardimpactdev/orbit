@@ -22,6 +22,6 @@ The Conn `t3.json` supplies the project actions that installed Conn clients can 
 - The Mac app ships the panels listed in its [bundle manifest](apps/gpui/panels/bundled-panels.txt). Use the [panel starter](tools/panel-starter/README.md) to create a panel.
 - Architecture, concepts, and interactive sequence diagrams live in the [Mintlify docs](docs/README.md) (`python3 docs/flows/build.py` rebuilds diagram data, `cd docs && npx mint dev` previews locally).
 
-For provider maintenance, the [audit guide](.agents/skills/audit-t3-providers/SKILL.md) explains how to inspect upstream T3 Code, compare recorded provider behavior, and port a change into Conn Server. The upstream checkout is only needed for an audit.
+For provider maintenance, the [AI CLI provider guide](../.agents/skills/audit-ai-cli-providers/SKILL.md) explains how to check new vendor releases of Codex, Claude Code, the Claude Agent SDK, Grok and Antigravity and prove them against Conn Server's drivers. Comparing with upstream T3 Code is an optional reference check, and only that check needs an upstream checkout.
 
 Conn originated in T3 Code. The [MIT license](LICENSE) includes the original copyright notice.

@@ -118,7 +118,7 @@ finish() {
   printf 'passed  %d\n' "${#passed[@]}"
   for name in "${failed[@]+"${failed[@]}"}"; do printf 'FAILED  %s\n' "$name"; done
   for name in "${skipped_tools[@]+"${skipped_tools[@]}"}"; do
-    printf 'skipped %s (a tool or npm ci is missing; see above)\n' "$name"
+    printf 'skipped %s (see the reason above)\n' "$name"
     printf 'skip %s\n' "$name" >>"$summary"
   done
   [ "${#failed[@]}" -eq 0 ]

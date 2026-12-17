@@ -1,6 +1,6 @@
 // Conformance tool, not a test of the adapter. `run.sh` copies this file next to
-// ClaudeAdapterV2.ts in the Conn monorepo and runs it with vitest. It drives the T3 server's own
-// ClaudeAdapterV2 with its real Agent SDK query runner against stub-claude, through the scenarios
+// ClaudeAdapter.ts in the Conn monorepo and runs it with vitest. It drives the T3 server's own
+// Claude adapter with its real Agent SDK query runner against stub-claude, through the scenarios
 // in scenarios.json, so the stub records what the CLI receives from the T3 server. The Conn
 // Server runs the same scenarios (examples/conformance.rs); compare.mjs diffs the records.
 // @effect-diagnostics nodeBuiltinImport:off -- reads the scenario file and the base environment
@@ -47,7 +47,11 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { makeClaudeEnvironment, mergeClaudeProcessEnvironment } from "../../provider/Drivers/ClaudeHome.ts";
-import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
+// run.sh fills in the adapter module (`ClaudeAdapter.ts`, or `ClaudeAdapterV2.ts` before
+// upstream #55591) and tools/t3-exports.mjs, which resolves the renamed exports. Type names
+// follow current upstream; types are erased at run time, so either layout runs.
+import * as ClaudeAdapter from "__T3_CLAUDE_ADAPTER__";
+import { t3Export } from "__T3_EXPORTS__";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { fixPath } from "../../os-jank.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -93,7 +97,7 @@ interface Scenario {
   readonly expectedFirstContext?: { readonly maxTokens: number | null; readonly autoCompactThreshold: number };
   /**
    * A `providerInstances` entry: its id, `config` (ClaudeSettings) and `environment`, as
-   * createClaudeAdapterV2 receives them. `{side}` in a string value is "t3" here.
+   * createClaudeAdapter receives them. `{side}` in a string value is "t3" here.
    */
   readonly instance?: {
     readonly id?: string;
@@ -140,7 +144,14 @@ const selection = (model?: string): ModelSelection => ({
   model: model ?? file.model,
 });
 
-const runQueryRunner = ClaudeAdapterV2.layerQueryRunner.pipe(
+const makeClaudeAdapter = t3Export([ClaudeAdapter], "makeClaudeAdapter", "makeClaudeAdapterV2");
+const RuntimePolicy = t3Export(
+  [ProviderAdapter],
+  "ProviderAdapterRuntimePolicy",
+  "ProviderAdapterV2RuntimePolicy",
+);
+
+const runQueryRunner = ClaudeAdapter.layerQueryRunner.pipe(
   Layer.provide(PortScanner.layerTest),
   Layer.provide(Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined })),
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -198,7 +209,7 @@ const runScenario = (scenario: Scenario) =>
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
-    const runner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
+    const runner = yield* ClaudeAdapter.ClaudeAgentSdkQueryRunner;
     let firstContext: unknown;
     const stub = NodePath.join(ROOT, scenario.name, "stub-claude");
     const settingsFile =
@@ -219,7 +230,7 @@ const runScenario = (scenario: Scenario) =>
       value: side(variable.value) as string,
     }));
     const decoded = Schema.decodeSync(ClaudeSettings)({ binaryPath: stub, ...instanceConfig });
-    // As createClaudeAdapterV2 builds it.
+    // As createClaudeAdapter builds it.
     const environment = yield* makeClaudeEnvironment(
       decoded,
       yield* mergeClaudeProcessEnvironment(decoded, instanceEnvironment as any, baseEnvironment),
@@ -228,7 +239,7 @@ const runScenario = (scenario: Scenario) =>
       ...decoded,
       binaryPath: expandHomePath(decoded.binaryPath, baseEnvironment.HOME ?? ""),
     };
-    const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+    const adapter = yield* makeClaudeAdapter({
       instanceId: ProviderInstanceId.make(INSTANCE),
       settings,
       environment,
@@ -240,7 +251,7 @@ const runScenario = (scenario: Scenario) =>
       continuationRequests: { offer: () => Effect.void },
       queryRunner: runner,
     });
-    const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    const runtimePolicy = RuntimePolicy.make({
       runtimeMode: scenario.runtimeMode,
       interactionMode: "default",
       cwd: WORKSPACE,
@@ -270,7 +281,7 @@ const runScenario = (scenario: Scenario) =>
           promptSuggestions: Effect.succeed(false),
         })
         .pipe(Effect.provideService(Scope.Scope, scope));
-      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
       yield* runtime.events.pipe(
         Stream.runForEach((event) => Queue.offer(events, event)),
         Effect.forkIn(scope),
@@ -420,7 +431,7 @@ const runScenario = (scenario: Scenario) =>
     if (scenario.expectedFirstContext) deepStrictEqual(firstContext, scenario.expectedFirstContext);
   });
 
-describe("conformance: what claude receives from ClaudeAdapterV2", () => {
+describe("conformance: what claude receives from the T3 Claude adapter", () => {
   it.live.each(scenarios.map((s) => [s.name, s] as const))(
     "%s",
     ([, scenario]) =>

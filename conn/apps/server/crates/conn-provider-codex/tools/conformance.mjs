@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Conformance check for the Codex launch and wire: does conn-provider-codex start
-// `codex app-server` and write to it exactly as the T3 server's CodexAdapterV2 does?
+// `codex app-server` and write to it exactly as the T3 server's Codex adapter does?
 //
 //   node crates/conn-provider-codex/tools/conformance.mjs [--keep] [scenario ...]
 //
@@ -8,8 +8,9 @@
 // argv, environment and every stdin line, and replays a recorded app-server transcript:
 //
 // 1. TS: one temporary vitest file in apps/server/src/orchestration-v2/testkit runs each
-//    scenario through the orchestrator fixture runner with the real CodexAdapterV2 and its
-//    real process factory (`layerAppServerClientFactory`), `binaryPath` set to the stub. It
+//    scenario through the orchestrator fixture runner with the real Codex adapter
+//    (`CodexAdapter.ts`, `CodexAdapterV2.ts` before upstream #55591) and its real process
+//    factory (`layerAppServerClientFactory`), `binaryPath` set to the stub. It
 //    records the adapter calls and events, and the materialized transcript. The file is
 //    deleted afterwards.
 // 2. Rust: `cargo run --example conformance` replays the same adapter calls into
@@ -32,6 +33,8 @@ import { isDeepStrictEqual } from "node:util";
 import { contextKeys, reviewInstruction } from "./context-comparison.mjs";
 import { exampleBinary } from "../../../tools/check-binaries.mjs";
 import {
+  t3AdapterModule,
+  t3OptionalServerModule,
   t3Root,
   repoRoot,
   t3ServerFixtureFile,
@@ -41,6 +44,7 @@ import {
 } from "../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../tools/no-outside-fetch.mjs";
+import { T3_EXPORT_IMPORT } from "../../../tools/t3-exports.mjs";
 
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const STUB = NodePath.join(HERE, "codex-stub.mjs");
@@ -146,7 +150,7 @@ const SCENARIOS = {
   },
   attachment: { fixture: "simple", attachments: true, covers: "a turn with attachments" },
   // A `providerInstances` entry (`instance`: `config` over the scenario's binary and home, and
-  // `environment`), applied as each server applies it: T3's createCodexAdapterV2, our
+  // `environment`), applied as each server applies it: T3's createCodexAdapter, our
   // CodexConfig::with_instance. Sensitive values are fake.
   instanceSettings: {
     fixture: "simple",
@@ -583,6 +587,21 @@ function prepareScenario(work, name) {
 // 1. TS
 // ---------------------------------------------------------------------------------------
 
+// The Codex adapter's modules in this upstream revision. Upstream #50768 moved the client
+// factory and the default instance id into CodexAdapterSupport.ts; before that the adapter
+// module exported them. t3Export takes each from whichever module has it.
+const codexImports = (TESTKIT_DIR, MONOREPO) => {
+  const relative = (underServer) => JSON.stringify(t3ServerRelativeImport(TESTKIT_DIR, underServer, MONOREPO));
+  const support = t3OptionalServerModule("src/orchestration-v2/Adapters/CodexAdapterSupport.ts", MONOREPO);
+  return [
+    `import * as CodexAdapter from ${relative(t3AdapterModule("CodexAdapter.ts", MONOREPO))};`,
+    support === null
+      ? "const CodexAdapterSupport = {};"
+      : `import * as CodexAdapterSupport from ${relative(support)};`,
+    `import { CodexOrchestratorReplayHarness } from ${relative(t3AdapterModule("CodexAdapter.testkit.ts", MONOREPO))};`,
+  ].join("\n");
+};
+
 const testSource = (TESTKIT_DIR, MONOREPO) => `
 import * as fs from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -604,8 +623,7 @@ import * as Stream from "effect/Stream";
 import * as ServerConfig from "${t3ServerRelativeImport(TESTKIT_DIR, "src/config.ts", MONOREPO)}";
 import { fixPath } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/os-jank.ts", MONOREPO)}";
 import * as PortScanner from "${t3ServerRelativeImport(TESTKIT_DIR, "src/preview/PortScanner.ts", MONOREPO)}";
-import * as CodexAdapterV2 from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.ts", MONOREPO)}";
-import { CodexOrchestratorReplayHarness } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.testkit.ts", MONOREPO)}";
+${codexImports(TESTKIT_DIR, MONOREPO)}
 import * as ProviderAdapterRegistry from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/ProviderAdapterRegistry.ts", MONOREPO)}";
 import { makeReplayServerConfig } from "./ProviderReplayHarness.ts";
 import { findReplayFixture, runReplayFixture } from "./ProviderReplayFixtures.ts";
@@ -614,6 +632,10 @@ import { buildThreadTitlePrompt } from "@t3tools/provider-core/server/textGenera
 import { toJsonSchemaObject } from "@t3tools/provider-core/server/textGenerationUtils";
 
 const PLAN = JSON.parse(fs.readFileSync(__PLAN__, "utf8"));
+const CODEX_MODULES = [CodexAdapter, CodexAdapterSupport];
+const layerAppServerClientFactory = t3Export(CODEX_MODULES, "layerAppServerClientFactory");
+const createCodexAdapter = t3Export(CODEX_MODULES, "createCodexAdapter", "createCodexAdapterV2");
+const CODEX_DEFAULT_INSTANCE_ID = t3Export(CODEX_MODULES, "CODEX_DEFAULT_INSTANCE_ID");
 const DEFAULT_CODEX_SETTINGS = Schema.decodeSync(CodexSettings)({});
 // Calls whose answer is compared with the Rust provider's.
 const RESULTS = new Set(["rollbackThread", "forkThread"]);
@@ -666,7 +688,7 @@ const mcpLayer = (scenario: any) =>
   ).pipe(Layer.provide(McpProviderSessions.layer));
 
 const harnessFor = (scenario: any, log: Array<unknown>) => {
-  const factory = CodexAdapterV2.layerAppServerClientFactory.pipe(
+  const factory = layerAppServerClientFactory.pipe(
     Layer.provide(NodeServices.layer),
     Layer.provide(PortScanner.layerTest),
     Layer.provide(
@@ -686,8 +708,8 @@ const harnessFor = (scenario: any, log: Array<unknown>) => {
       fs.writeFileSync(\`\${scenario.dir}/ts/env.json\`, JSON.stringify(process.env));
     }
     const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
-      CodexAdapterV2.createCodexAdapterV2({
-        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+      createCodexAdapter({
+        instanceId: CODEX_DEFAULT_INSTANCE_ID,
         displayName: undefined,
         environment: scenario.instance?.environment ?? [],
         enabled: true,
@@ -718,7 +740,7 @@ const harnessFor = (scenario: any, log: Array<unknown>) => {
       ),
     ).pipe(
       Layer.provide(
-        // The adapter reads PortDiscovery itself (T3's CodexAdapterV2.testkit gives layerTest).
+        // The adapter reads PortDiscovery itself (T3's Codex adapter testkit gives layerTest).
         Layer.mergeAll(
           factory,
           serverConfig,
@@ -912,6 +934,7 @@ function main(args) {
   NodeFS.writeFileSync(
     testFile,
     GUARD_IMPORT +
+      T3_EXPORT_IMPORT +
       testSource(TESTKIT_DIR, MONOREPO).replace("__PLAN__", JSON.stringify(NodePath.join(work, "plan.json"))),
   );
   let tsStatus;

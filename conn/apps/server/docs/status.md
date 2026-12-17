@@ -176,7 +176,7 @@ call). Not yet proven on a lab fleet.
 **Native CI (2026-11-28):** CI runs no TypeScript for the Conn Server. `tools/check.sh` keeps
 the checks that need nothing outside `apps/server` (`--group rust`, `--group flows`). The
 provider comparisons against the T3 server moved to the audit kit, `tools/audit.sh`, which the
-`audit-t3-providers` skill runs. The generated contract, `/mcp` catalog, upstream tables,
+`audit-ai-cli-providers` skill (formerly `audit-t3-providers`) runs as an optional reference check. The generated contract, `/mcp` catalog, upstream tables,
 instruction texts and case files are hand-owned now; their generators and the checks against
 Conn's forked TypeScript client and Conn-only areas are gone (README.md, "Frozen files"). The
 server writes its bundled model manifest to `model-manifest.json` at start and fetches none.

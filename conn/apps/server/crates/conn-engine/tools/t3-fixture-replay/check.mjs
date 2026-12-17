@@ -36,6 +36,7 @@ import { parseArgs } from "node:util";
 
 import { exampleBinary } from "../../../../tools/check-binaries.mjs";
 import {
+  t3AdapterModule,
   t3Root,
   repoRoot,
   t3ServerRelativeImport,
@@ -70,7 +71,14 @@ const { keep, only } = requireCoverage(options);
 const MONOREPO = requireCoverage(t3Root);
 const TESTKIT_DIR = requireCoverage(() => t3ServerTestkitDir(MONOREPO));
 const VP_BIN = requireCoverage(() => t3VpBin(MONOREPO));
-const HAS_GROK_HARNESS = NodeFS.existsSync(NodePath.join(MONOREPO, "apps/server/src/orchestration-v2/Adapters/GrokAdapterV2.testkit.ts"));
+// The replay harnesses, with or without the V2 suffix that upstream #55591 dropped. Grok's
+// harness left upstream with its ACP adapter (#46363), so it is optional.
+const CLAUDE_TESTKIT = requireCoverage(() => t3AdapterModule("ClaudeAdapter.testkit.ts", MONOREPO));
+const CODEX_TESTKIT = requireCoverage(() => t3AdapterModule("CodexAdapter.testkit.ts", MONOREPO));
+const GROK_TESTKIT = requireCoverage(() =>
+  t3AdapterModule("GrokAdapter.testkit.ts", MONOREPO, { optional: true }),
+);
+const HAS_GROK_HARNESS = GROK_TESTKIT !== null;
 const HAS_MERGE_BACK_TEST = NodeFS.existsSync(NodePath.join(TESTKIT_DIR, "ThreadMergeBack.integration.test.ts"));
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const CODEX_STUB = NodePath.join(repoRoot, "crates/conn-provider-codex/tools/codex-stub.mjs");
@@ -108,10 +116,10 @@ const config = {
 };
 NodeFS.writeFileSync(NodePath.join(work, "config.json"), JSON.stringify(config));
 
-const CLAUDE_TESTKIT_IMPORT = t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/ClaudeAdapterV2.testkit.ts", MONOREPO);
-const CODEX_TESTKIT_IMPORT = t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.testkit.ts", MONOREPO);
+const CLAUDE_TESTKIT_IMPORT = t3ServerRelativeImport(TESTKIT_DIR, CLAUDE_TESTKIT, MONOREPO);
+const CODEX_TESTKIT_IMPORT = t3ServerRelativeImport(TESTKIT_DIR, CODEX_TESTKIT, MONOREPO);
 const GROK_TESTKIT_IMPORT = HAS_GROK_HARNESS
-  ? `import { GrokOrchestratorReplayHarness } from ${JSON.stringify(t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/GrokAdapterV2.testkit.ts", MONOREPO))};`
+  ? `import { GrokOrchestratorReplayHarness } from ${JSON.stringify(t3ServerRelativeImport(TESTKIT_DIR, GROK_TESTKIT, MONOREPO))};`
   : "";
 const MERGE_BACK_IMPORT = HAS_MERGE_BACK_TEST ? 'import "./ThreadMergeBack.integration.test.ts";' : "";
 
@@ -477,7 +485,7 @@ describe("conn engine: T3 replay fixtures", () => {
         }
         if (driver === "grok") {
           if (!__HAS_GROK_HARNESS__) {
-            throw new Error("Upstream T3 checkout has no GrokAdapterV2.testkit.ts");
+            throw new Error("Upstream T3 checkout has no Grok replay harness (GrokAdapterV2.testkit.ts)");
           }
           return runReplayFixture({ ...input, harness: __GROK_HARNESS_EXPR__ });
         }
