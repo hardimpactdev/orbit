@@ -176,7 +176,11 @@ async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
         return Ok(None);
     };
     // A macOS task VM cannot sleep and keeps its slot; a requested wake runs or waits for `task:start`.
-    if binding.host.is_some() || store::wake_requested(task).await? {
+    // A running wake, also one only `task:wake` asked for, keeps the task instance awake until it ends.
+    if binding.host.is_some()
+        || store::wake_requested(task).await?
+        || crate::wake::running(host, task).await?.is_some()
+    {
         return Ok(None);
     }
     let Some(instance) = binding.instance_id else {

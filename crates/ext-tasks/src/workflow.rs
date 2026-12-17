@@ -27,8 +27,7 @@ use self::{
     store::Receipt,
 };
 use crate::{
-    SLUG, check, feedback,
-    metrics::{self, Pull},
+    SLUG, check, feedback, metrics,
     model::{AgentScope, AttentionReason, TaskOrchestration, TaskStatus},
     publish,
     receipt::{self, Delivery, Finding, Review, Verdict},
@@ -130,7 +129,6 @@ pub(crate) struct Agent {
     created_at: String,
     usage: Option<Usage>,
     line_diff: Option<LineDiff>,
-    pub(crate) scope_status: TaskStatus,
 }
 
 impl Agent {
@@ -154,11 +152,6 @@ impl Agent {
             created_at: row.try_get(10).map_err(db)?,
             usage: store::metric(row, 11)?,
             line_diff: store::metric(row, 12)?,
-            scope_status: row
-                .try_get::<String>(13)
-                .map_err(db)?
-                .parse()
-                .map_err(store::invalid_record)?,
         })
     }
 
@@ -622,9 +615,10 @@ impl ActiveAgent {
     }
 }
 
-pub(crate) async fn list(host: &dyn Host, id: i64) -> HostResult<Value> {
+/// `task:agent:list`: the task's agents with the usage and line diff stored at their last workflow checkpoint. A read
+/// never reaches Conn or the task instance.
+pub(crate) async fn list(id: i64) -> HostResult<Value> {
     let task = tasks::find(id).await?;
-    inspect(host, &task).await?;
     let group = task.parent_id.unwrap_or(task.id);
     let work = task.parent_id.map(|_| task.id);
     let records = store::agents(group, work).await?;
@@ -636,35 +630,9 @@ pub(crate) async fn list(host: &dyn Host, id: i64) -> HostResult<Value> {
     ))
 }
 
-pub(crate) async fn inspect(host: &dyn Host, task: &Row) -> HostResult<()> {
-    if !tasks::status_of(task)?.active() {
-        return Ok(());
-    }
-    let group = task.parent_id.unwrap_or(task.id);
-    let _lock = match host.try_lock(SLUG, &group.to_string()) {
-        Ok(lock) => lock,
-        Err(error) if error.code == "extension.busy" => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if tasks::status_of(&tasks::find(task.id).await?)?.active()
-        && let Some(instance) = instance(group).await?
-    {
-        let agents = store::agents(group, task.parent_id.map(|_| task.id)).await?;
-        metrics::refresh(host, instance, &agents, Pull::Inspect).await?;
-    }
-    Ok(())
-}
-
-async fn instance(group: i64) -> HostResult<Option<u64>> {
-    Ok(tasks_store::task_instance(group)
-        .await?
-        .and_then(|binding| binding.instance_id)
-        .and_then(|id| u64::try_from(id).ok()))
-}
-
 pub(crate) async fn complete(host: &dyn Host, group: i64, instance: u64) -> HostResult<()> {
     let agents = store::agents(group, None).await?;
-    metrics::refresh(host, instance, &agents, Pull::Checkpoint).await
+    metrics::refresh(host, instance, &agents).await
 }
 
 pub(crate) async fn changed(task: i64) -> HostResult<()> {
@@ -1435,16 +1403,11 @@ fn dispatch_inner<'a>(
                     if let Some((instance_id, work, approved_subtask)) = replayed_finish {
                         if approved_subtask {
                             let agents = store::agents(task, Some(work)).await?;
-                            metrics::refresh(host, instance_id, &agents, Pull::Checkpoint).await?;
+                            metrics::refresh(host, instance_id, &agents).await?;
                         } else {
                             let agent = store::agent(agent_id).await?;
-                            metrics::refresh(
-                                host,
-                                instance_id,
-                                std::slice::from_ref(&agent),
-                                Pull::Checkpoint,
-                            )
-                            .await?;
+                            metrics::refresh(host, instance_id, std::slice::from_ref(&agent))
+                                .await?;
                         }
                     }
 
@@ -1568,14 +1531,12 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
                 && matches!(&turn.transition, Transition::Review(_, review) if matches!(review.verdict, Verdict::Approved { .. }))
             {
                 let agents = store::agents(task, Some(work)).await?;
-                metrics::refresh(&*host, observation.instance_id, &agents, Pull::Checkpoint)
-                    .await?;
+                metrics::refresh(&*host, observation.instance_id, &agents).await?;
             } else {
                 metrics::refresh(
                     &*host,
                     observation.instance_id,
                     std::slice::from_ref(&turn.agent),
-                    Pull::Checkpoint,
                 )
                 .await?;
             }

@@ -592,6 +592,19 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
+    fn instance_named<'a>(
+        &'a self,
+        project: i64,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>> {
+        Box::pin(async move {
+            match instances::by_name(project, name).await.map_err(db_error)? {
+                Some(instance) => self.instance(instance.id).await,
+                None => Ok(None),
+            }
+        })
+    }
+
     fn instance_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,
@@ -1070,6 +1083,68 @@ impl<S: Resources> Host for GatewayHost<S> {
                 .map_err(db_error)?;
             let job = extension_job(async move { job.await.map(|()| OperationOutput::default()) });
             crate::operations::run_internal(&self.state, op.clone(), job, lock);
+            Ok(operation_facts(op))
+        })
+    }
+
+    fn start_internal_operation_with_output(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let node = crate::access::gateway_node(&self.state)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| {
+                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                })?;
+            let op = crate::operations::record(&node, kind, serde_json::json!({}))
+                .await
+                .map_err(db_error)?;
+            crate::operations::run_internal(&self.state, op.clone(), extension_job(job), lock);
+            Ok(operation_facts(op))
+        })
+    }
+
+    fn start_admitted_internal_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        admit: orbit_extension::AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let node = crate::access::gateway_node(&self.state)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| {
+                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                })?;
+            // One transaction records the Operation, a keyed request's Idempotency-Key receipt and the work `admit`
+            // writes for it; the job is dispatched only after that commit. When `admit` refuses, all of it rolls back:
+            // no Operation, no receipt, nothing dispatched, so the same key and request start once on a retry.
+            let mut recorded = None;
+            let admitted = api::transaction(async || {
+                let op = crate::operations::record(&node, kind, serde_json::json!({})).await?;
+                recorded = Some(op.id);
+                admit(op.id).await?;
+                Ok(op)
+            })
+            .await;
+            let op = match admitted {
+                Ok(op) => op,
+                Err(error) => {
+                    if let Some(id) = recorded {
+                        crate::db::idempotency::rolled_back(id);
+                    }
+                    return Err(error.into());
+                }
+            };
+            crate::operations::run_internal(&self.state, op.clone(), extension_job(job), lock);
             Ok(operation_facts(op))
         })
     }

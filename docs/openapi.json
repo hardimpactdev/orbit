@@ -21547,6 +21547,98 @@
         }
       }
     },
+    "/api/v1/tasks/{task}/wake": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-wake",
+        "summary": "Wake a task's sleeping task instance",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Wakes a top-level task's sleeping task instance on request, for example to open its agents in Station, without starting or advancing the task: no agent turn, check, publication or merge round starts, and the task keeps its status and attention flag. Offered as `wake` in `hub.available_actions` only while `hub.instance_state` is `asleep` and no other Operation holds the task instance. Send the `instance_id` the read returned in `hub.instance_id`: the Gateway checks the caller's access, the task, that it still names that task instance and its state again under the task lock, and the wake checks the task instance again before it sends anything. Every accepted request answers the task's one `tasks.wake` Operation, the same one Orbit's own wake before a step uses: a wake that is already requested or running is shared, an awake task instance gets an Operation that already succeeded with `outcome` `already_awake`, and a macOS task VM one with `never_sleeps`. Its result names `task_id`, `instance_id` and `outcome` (`woken`, `already_awake` or `never_sleeps`); a wake that fails ends the Operation `failed` with the wake's error and does not flag the task. The request is bound to its Operation before anything is dispatched. Repeat a `request_id` with the same task and `instance_id` to get the Operation it first answered back after a lost response or a restart, also when that Operation failed; send a new `request_id` to try again.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "request_id",
+                  "instance_id"
+                ],
+                "properties": {
+                  "request_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "The caller's non-nil UUID for this request. Repeat it with the same task and instance_id to retry safely. A request_id names one task and one task instance."
+                  },
+                  "instance_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The task instance to wake, as `hub.instance_id` of the caller's last read. A task instance replaced since is refused with `tasks.instance_unavailable`."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the task's `tasks.wake` Operation: a new or shared running wake, or one that already succeeded because no wake was needed. Its result names `task_id`, `instance_id` and `outcome`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task has ended or its task instance is unassigned, being created, failed, being removed, missing, unverifiable or no longer the `instance_id` sent (`tasks.instance_unavailable`), another Operation such as a sleep or a deploy holds the task instance (`instance.lifecycle_busy`), or `request_id` was already used for another task or `instance_id` (`tasks.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID, `request_id` or `instance_id` (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}": {
       "parameters": [
         {
@@ -30422,6 +30514,8 @@
               "power",
               "setup",
               "station",
+              "instance_state",
+              "instance_id",
               "available_actions",
               "review_approval_id"
             ],
@@ -30453,6 +30547,28 @@
                 ],
                 "description": "A current Station binding for the task's persisted agent conversations."
               },
+              "instance_state": {
+                "type": "string",
+                "enum": [
+                  "unassigned",
+                  "creating",
+                  "asleep",
+                  "waking",
+                  "awake",
+                  "failed",
+                  "removing",
+                  "missing",
+                  "unknown"
+                ],
+                "description": "The task instance's situation, including a task wake in progress. Independent of the task's lifecycle, power, setup and Station: `waking` is a task wake only, never another Operation that holds the task instance."
+              },
+              "instance_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "The ID of the verified task instance that `instance_state` describes, otherwise null: unassigned, missing or unknown, and a copy still being created or that failed before the task recorded it. Send it with task:wake, which refuses a task instance that was replaced since."
+              },
               "available_actions": {
                 "type": "array",
                 "description": "Admitted transitions. An empty list grants nothing.",
@@ -30463,7 +30579,8 @@
                     "start",
                     "complete",
                     "cancel",
-                    "request_changes"
+                    "request_changes",
+                    "wake"
                   ],
                   "description": "Transitions offered by the task read."
                 }

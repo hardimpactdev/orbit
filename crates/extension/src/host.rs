@@ -675,6 +675,13 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'a, HostResult<()>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
+    /// An Instance by its Project and name, for a read that observes a copy before its owner records the ID. Grants
+    /// nothing by itself.
+    fn instance_named<'a>(
+        &'a self,
+        project: i64,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>>;
     /// Reads the lockfiles on the node owning an Instance through Core NATS.
     fn instance_dependencies<'a>(
         &'a self,
@@ -858,6 +865,27 @@ pub trait Host: Transactions {
         kind: &'static str,
         lock: HostLock,
         job: BoxFuture<'static, HostResult<()>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// [`Host::start_internal_operation`] for a job whose successful result `operation:show` returns. A Host that keeps
+    /// no results runs the job and drops its result.
+    fn start_internal_operation_with_output(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        self.start_internal_operation(kind, lock, Box::pin(async move { job.await.map(drop) }))
+    }
+    /// [`Host::start_internal_operation_with_output`] whose Operation, a keyed request's `Idempotency-Key` receipt and the
+    /// work `admit` writes for it commit in one transaction before `job` is dispatched. `admit` runs inside that
+    /// transaction and must not open its own or wait. When it refuses, everything rolls back, `job` never runs and the
+    /// refusal is returned: no Operation, receipt or record is left, so a retry with the same key starts once.
+    fn start_admitted_internal_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        admit: AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// Commits local Project changes and their completed Operation together. If the callback
     /// returns `false`, there was no change to record. The callback runs in SQLite and must not

@@ -446,39 +446,34 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         db::sql("INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state,
                     environment_id, conversation_id, created_at)
                  VALUES (?1, ?1, 'implementer', 'per_task_group', 'codex', 'test-model', 'high', 'working', ?2, ?3, 'now')")
-            .unwrap().bind(task).bind(sent.environment_id).bind(sent.thread_id).statement().await.unwrap();
+            .unwrap().bind(task).bind(&sent.environment_id).bind(&sent.thread_id).statement().await.unwrap();
         let (status, price) = call(&state, Method::POST, "/api/v1/model-prices", Some(json!({
             "model": "test-model", "effective_from": "2026-01-01T04:00:00+04:00",
             "input": 2, "cached_input": 0.5, "cache_creation": 4, "output": 8
         }))).await;
         assert_eq!(status, StatusCode::CREATED, "{price}");
 
+        // Reads never reach Conn: the agent list and the task answer what the last workflow checkpoint stored (nothing
+        // yet), however often, over HTTP and MCP, with no metrics read on the sidecar.
         let agents_path = format!("{T}/{task}/agents");
-        let (status, agents) = call(&state, Method::GET, &agents_path, None).await;
-        assert_eq!(status, StatusCode::OK, "{agents}");
-        let agent = &agents["data"][0];
-        assert_eq!(agent["usage"]["costSource"], "estimated");
-        assert!((agent["usage"]["costUsd"].as_f64().unwrap() - 0.00335).abs() < 1e-12);
-        assert_eq!(agent["line_diff"]["additions"], 3);
-        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 2);
+        for _ in 0..2 {
+            let (status, agents) = call(&state, Method::GET, &agents_path, None).await;
+            assert_eq!(status, StatusCode::OK, "{agents}");
+            assert!(agents["data"][0]["usage"].is_null(), "{agents}");
+            assert!(agents["data"][0]["line_diff"].is_null(), "{agents}");
+            let (status, task_view) = call(&state, Method::GET, &format!("{T}/{task}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{task_view}");
+        }
+        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 0, "a read pulls no metrics");
 
-        sidecar.sample.store(2, Ordering::SeqCst);
-        let (_, cached) = call(&state, Method::GET, &agents_path, None).await;
-        assert_eq!(cached, agents);
+        // A checkpoint's pull goes through the relay to the sidecar and back.
+        let pulled = crate::conn_relay::metrics(&state, &sent.environment_id, &orbit_proto::rpc::TaskMetrics {
+            instance_id: first as u64,
+            thread_id: THREAD.into(),
+        }).await.unwrap();
+        assert_eq!(pulled.line_diff.unwrap().additions, 3);
+        assert!(pulled.usage.is_ok());
         assert_eq!(sidecar.reads.load(Ordering::SeqCst), 2);
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::time::resume();
-        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 2);
-
-        let (status, task_view) = call(&state, Method::GET, &format!("{T}/{task}"), None).await;
-        assert_eq!(status, StatusCode::OK, "{task_view}");
-        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 4);
-        let (_, fresh) = call(&state, Method::GET, &agents_path, None).await;
-        assert_eq!(fresh["data"][0]["usage"]["costSource"], "provider_reported");
-        assert_eq!(fresh["data"][0]["usage"]["costUsd"].as_f64(), Some(0.0));
-        assert_eq!(fresh["data"][0]["line_diff"]["additions"], 6);
-        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 4);
 
         // The prompt has returned. Only now does Conn emit turn progress and completion.
         frame(&first_stream, "input-1", "waiting_for_input", false,

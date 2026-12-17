@@ -4,8 +4,8 @@
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
-//! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`) and
-//!   `/resolve-conflicts` (`task:resolve-conflicts`).
+//! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
+//!   `/resolve-conflicts` (`task:resolve-conflicts`) and `/wake` (`task:wake`).
 //! - MCP exposes the same routes and JSON.
 //! - Project setting: `task_orchestration`, shown by `project:show` and set with `project:update`.
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
@@ -100,6 +100,7 @@ impl Extension for Tasks {
             "/tasks/{task}/resolve-conflicts",
             resolve_conflicts_route,
         );
+        route.post("task:wake", "/tasks/{task}/wake", wake_route);
         route.get("model-price:list", "/model-prices", pricing::list);
         route.post("model-price:create", "/model-prices", pricing::create);
     }
@@ -436,8 +437,8 @@ async fn show_route(
     host: Inject<dyn Host>,
     Path(task): Path<String>,
 ) -> HostResult<Json<Value>> {
+    // A read reports stored records only: it never pulls metrics, wakes the task instance or opens a Conn session.
     let id = tasks::task_id(&json!(task))?;
-    workflow::inspect(&*host, &tasks::find(id).await?).await?;
     Ok(data(
         tasks::read(
             tasks::Reader {
@@ -450,10 +451,8 @@ async fn show_route(
     ))
 }
 
-async fn agents_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Json<Value>> {
-    Ok(data(
-        workflow::list(&*host, tasks::task_id(&json!(task))?).await?,
-    ))
+async fn agents_route(Path(task): Path<String>) -> HostResult<Json<Value>> {
+    Ok(data(workflow::list(tasks::task_id(&json!(task))?).await?))
 }
 
 async fn update_route(
@@ -536,6 +535,16 @@ async fn resolve_conflicts_route(
     Path(task): Path<String>,
 ) -> HostResult<Response> {
     conflict::request(host.into(), tasks::task_id(&json!(task))?).await
+}
+
+async fn wake_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
+    let task = tasks::task_id(&json!(task))?;
+    wake::explicit(host.into(), &caller, task, wake::Input::parse(&body)?).await
 }
 
 #[cfg(test)]

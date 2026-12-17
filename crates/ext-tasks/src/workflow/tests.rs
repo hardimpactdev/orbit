@@ -1221,7 +1221,6 @@ fn agent_with_profile(role: Role, provider: &str, model: &str, effort: &str) -> 
         created_at: "2026-12-15T00:00:00Z".into(),
         usage: None,
         line_diff: None,
-        scope_status: TaskStatus::Running,
     }
 }
 

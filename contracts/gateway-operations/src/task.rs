@@ -13,6 +13,13 @@ pub struct HubTaskState {
     pub setup: TaskSetup,
     /// A current Station binding for the task's persisted agent conversations.
     pub station: TaskStation,
+    /// The task instance's situation, including a task wake in progress. Independent of the task's lifecycle, power,
+    /// setup and Station: `waking` is a task wake only, never another Operation that holds the task instance.
+    pub instance_state: TaskInstanceState,
+    /// The ID of the verified task instance that `instance_state` describes, otherwise null: unassigned, missing or
+    /// unknown, and a copy still being created or that failed before the task recorded it. Send it with task:wake, which
+    /// refuses a task instance that was replaced since.
+    pub instance_id: Option<i64>,
     /// Admitted transitions. An empty list grants nothing.
     pub available_actions: Vec<TaskAction>,
     /// The current verified approval while `request_changes` is offered, otherwise null. Opaque and unique to each
@@ -62,6 +69,32 @@ pub enum TaskStation {
     Usable,
 }
 
+/// What a top-level task's task instance is doing, from the Gateway's records only. A read never wakes it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
+pub enum TaskInstanceState {
+    /// The task never reserved a task instance: `backlog`, or `todo` before a start or while the start waits.
+    Unassigned,
+    /// The task reserved its task instance and creation has not finished.
+    Creating,
+    /// Active and asleep, with no task wake requested or running.
+    Asleep,
+    /// A task wake is requested or its `tasks.wake` Operation runs, whether a step or `task:wake` asked for it.
+    Waking,
+    /// Active and awake. It can still be waiting for setup or Station.
+    Awake,
+    /// Creating the task instance failed.
+    Failed,
+    /// The task instance is being destroyed.
+    Removing,
+    /// The task's binding names an Instance that no longer exists.
+    Missing,
+    /// Unreadable or mismatched records, an ended task, or a caller without Gateway access.
+    #[default]
+    Unknown,
+}
+
 /// Transitions offered by the task read.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,4 +110,6 @@ pub enum TaskAction {
     Cancel,
     /// Send an approved task held before publication back for one correction round with task:request-changes.
     RequestChanges,
+    /// Wake the sleeping task instance with task:wake, without starting or advancing the task.
+    Wake,
 }

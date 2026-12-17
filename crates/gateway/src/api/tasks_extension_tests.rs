@@ -121,8 +121,8 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
     assert_eq!(
         shown.as_object_mut().unwrap().remove("hub").unwrap(),
         json!({
-            "power": "unknown", "setup": "unknown", "station": "unknown", "available_actions": ["cancel"],
-            "review_approval_id": null,
+            "power": "unknown", "setup": "unknown", "station": "unknown", "instance_state": "unassigned",
+            "instance_id": null, "available_actions": ["cancel"], "review_approval_id": null,
         })
     );
     assert_eq!(shown, *task);
@@ -1916,14 +1916,16 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert!(!error);
             assert_eq!(shown["data"], show(&s, task).await);
             assert_eq!(shown["data"]["hub"], json!({
-                "power": "awake", "setup": "ready", "station": "usable", "available_actions": ["start", "cancel"], "review_approval_id": null,
+                "power": "awake", "setup": "ready", "station": "usable", "instance_state": "awake", "instance_id": instance,
+                "available_actions": ["start", "cancel"], "review_approval_id": null,
             }));
             if ending == "complete" {
                 let now = chrono::Utc::now();
                 db::instances::set_power(instance, "asleep", now).await.unwrap();
                 let sleeping = show(&s, task).await;
                 assert_eq!(sleeping["hub"], json!({
-                    "power": "asleep", "setup": "ready", "station": "unavailable", "available_actions": ["start", "cancel"], "review_approval_id": null,
+                    "power": "asleep", "setup": "ready", "station": "unavailable", "instance_state": "asleep", "instance_id": instance,
+                    "available_actions": ["start", "cancel", "wake"], "review_approval_id": null,
                 }));
                 assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
                 db::instances::set_power(instance, "awake", now).await.unwrap();
@@ -2174,7 +2176,10 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 assert!(!error);
                 assert_eq!(shown["data"], show(&s, task).await);
                 assert_eq!(shown["data"]["hub"]["station"], "unavailable");
-                assert_eq!(shown["data"]["hub"]["available_actions"], json!(["complete", "cancel"]));
+                // The sleeping task instance is eligible for an explicit wake, which the read only offers.
+                assert_eq!(shown["data"]["hub"]["instance_state"], "asleep");
+                assert_eq!(shown["data"]["hub"]["instance_id"], json!(instance));
+                assert_eq!(shown["data"]["hub"]["available_actions"], json!(["complete", "cancel", "wake"]));
                 assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
                 // Final usage sampling during teardown needs a reachable Instance.
                 db::instances::set_power(instance, "awake", chrono::Utc::now()).await.unwrap();
@@ -2261,6 +2266,2816 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
         tasks_check_gate(&app, &s, project, NODE).await;
         assert!(db::instances::get(seed.id).await.unwrap().is_some());
         publisher.abort();
+    })
+    .await;
+}
+
+// ---- task:wake: distinct task instance states and one guarded explicit wake ----
+//
+// Every fixture is synthetic: a fake node agent answers each order and counts it, so a read that woke a task instance or
+// opened a Conn session would show up as an order. The task instance's records are the Gateway's own JSON and SQL.
+
+const WAKE_NODE: &str = "wake-node";
+
+/// The fake node: every order and call that reached it, by kind, whether each `instance.wake` fails and whether each
+/// `instance.create` fails.
+#[derive(Default)]
+struct WakeNode {
+    fails: std::sync::atomic::AtomicBool,
+    create_fails: std::sync::atomic::AtomicBool,
+    orders: std::sync::Mutex<Vec<String>>,
+}
+
+/// A Gateway with MCP whose fake node agent answers every order and call, fails each `instance.wake` while
+/// `node.fails` is set and each `instance.create` while `node.create_fails` is set.
+fn wake_app(node: std::sync::Arc<WakeNode>) -> Application {
+    crate::app::testing_mcp_with(move |state| {
+        let node = std::sync::Arc::clone(&node);
+        let agent = crate::bus::fake::Agent::new(move |kind, params| {
+            node.orders.lock().unwrap().push(kind.to_owned());
+            if kind == orbit_proto::action::INSTANCE_WAKE
+                && node.fails.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(orbit_proto::ActionError::coded(
+                    "instance.wake_failed",
+                    "The container did not serve in time.",
+                ));
+            }
+            if kind == orbit_proto::action::INSTANCE_CREATE
+                && node.create_fails.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(orbit_proto::ActionError::coded(
+                    "instance.create_failed",
+                    "The clone did not finish.",
+                ));
+            }
+            if kind == orbit_proto::action::INSTANCE_REPLICA {
+                let identity = json!({"container": "c".repeat(64), "inner": null});
+                return match params["action"]["step"].as_str().unwrap_or_default() {
+                    "probe" => Ok(json!("192.168.42.11")),
+                    "inspect" => Ok(identity),
+                    "offer" => Ok(json!({"sealed": "fixture", "operation": "fixture"})),
+                    "verify" => Ok(
+                        json!({"generation": params["plan"]["generation"], "identity": identity}),
+                    ),
+                    "cleanup" => Ok(json!({"generation": params["plan"]["generation"]})),
+                    _ => Ok(json!({})),
+                };
+            }
+            Ok(json!({}))
+        });
+        state.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// [`wake_gateway`]'s Project on a Linux node that places task starts: it hosts the Project's default and allows task
+/// Instances, so a real `task:start` clones a restricted copy there. Answers the Project and the node's name.
+async fn wake_placing_gateway(app: &Application) -> (TestState, i64, &'static str) {
+    const PLACING: &str = "wake-beast";
+    let (s, project) = ready(app).await;
+    let now = chrono::Utc::now();
+    db::insert_node(PLACING, "10.44.0.5", &["app-dev".into()], now)
+        .await
+        .unwrap();
+    db::set_role(PLACING, "app-dev", "active", now)
+        .await
+        .unwrap();
+    db::set_nats_key(PLACING, &format!("nats-{PLACING}"))
+        .await
+        .unwrap();
+    db::record_seal_key(PLACING, &s.bus.agent().unwrap().seal_key(PLACING))
+        .await
+        .unwrap();
+    db::node_settings::set_lan_ip(PLACING, Some("192.168.42.10".parse().unwrap()))
+        .await
+        .unwrap();
+    crate::presence::test_seen(PLACING, "0.1.0", now)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/nodes/{PLACING}/settings"),
+        Some(json!({"task_instances": true, "task_slots": 2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let default = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: PLACING.into(),
+            worker_node: None,
+            name: db::instances::DEFAULT.into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::set_seed(default.id, &format!("seed-{C1}"), C1, now)
+        .await
+        .unwrap();
+    db::instances::set_status(default.id, db::instances::status::ACTIVE, now)
+        .await
+        .unwrap();
+    (s, project, PLACING)
+}
+
+async fn wake_gateway(app: &Application) -> (TestState, i64) {
+    let (s, project) = ready(app).await;
+    runner::node(&s, WAKE_NODE, "linux", true).await;
+    (s, project)
+}
+
+/// A started top-level task in `status` whose binding names its own restricted copy on [`WAKE_NODE`] in
+/// `instance_status` with `power`, as provisioning and parking leave them. Answers the task and the copy's ID.
+async fn wake_fixture(
+    s: &TestState,
+    project: i64,
+    status: &str,
+    instance_status: &str,
+    power: &str,
+) -> (Value, i64) {
+    let (code, body) = create(
+        s,
+        json!({"project_id": project, "title": "Wake", "status": "todo", "brief": READY, "deliverables": command()}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    let task = body["data"]["id"].clone();
+    let instance = wake_bind(project, &task, status, instance_status, power).await;
+    (task, instance)
+}
+
+/// Binds existing todo task `task` to its own restricted copy on [`WAKE_NODE`] in `instance_status` with `power`, then
+/// sets the task's `status`. Answers the copy's ID.
+async fn wake_bind(
+    project: i64,
+    task: &Value,
+    status: &str,
+    instance_status: &str,
+    power: &str,
+) -> i64 {
+    let id = task.as_i64().unwrap();
+    let name = format!("task-{id}-wake");
+    let now = chrono::Utc::now();
+    let instance = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: WAKE_NODE.into(),
+            worker_node: None,
+            name: name.clone(),
+            branch: Some(name.clone()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::set_status(instance.id, instance_status, now)
+        .await
+        .unwrap();
+    db::instances::restrict_guest(instance.id).await.unwrap();
+    wake_sql(
+        "UPDATE instances SET power = ?2 WHERE id = ?1",
+        instance.id,
+        power,
+    )
+    .await;
+    db::sql("INSERT INTO task_instances (task_id, name, instance_id) VALUES (?1, ?2, ?3)")
+        .unwrap()
+        .bind(id)
+        .bind(&name)
+        .bind(instance.id)
+        .statement()
+        .await
+        .unwrap();
+    wake_sql("UPDATE tasks SET status = ?2 WHERE id = ?1", id, status).await;
+    instance.id
+}
+
+async fn wake_sql(sql: &'static str, id: i64, value: &str) {
+    db::sql(sql)
+        .unwrap()
+        .bind(id)
+        .bind(value)
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// A task with no task instance in `status`.
+async fn unbound_task(s: &TestState, project: i64, status: &str) -> Value {
+    let (code, body) = create(
+        s,
+        json!({"project_id": project, "title": "Unbound", "status": "todo", "brief": READY, "deliverables": command()}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    wake_sql(
+        "UPDATE tasks SET status = ?2 WHERE id = ?1",
+        body["data"]["id"].as_i64().unwrap(),
+        status,
+    )
+    .await;
+    body["data"]["id"].clone()
+}
+
+/// The task as HTTP `task:show` answers it, after checking that MCP `task-show` and both lists answer the same.
+async fn wake_read(s: &TestState, task: &Value) -> Value {
+    let shown = show(s, task).await;
+    let (tool_shown, error) = tool(s, "task-show", json!({"task": task})).await;
+    assert!(!error, "{tool_shown}");
+    assert_eq!(tool_shown["data"], shown);
+    let (status, listed) = call(s, Method::GET, &format!("{T}?limit=200"), None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let row = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == *task)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        row["hub"], shown["hub"],
+        "list and detail agree for task {task}"
+    );
+    let (tool_listed, error) = tool(s, "task-list", json!({"limit": 200})).await;
+    assert!(!error, "{tool_listed}");
+    assert_eq!(tool_listed, listed);
+    shown
+}
+
+/// `hub.instance_state` and whether `wake` is offered.
+fn wake_offer(shown: &Value) -> (String, bool) {
+    let actions = shown["hub"]["available_actions"].as_array().unwrap();
+    (
+        shown["hub"]["instance_state"]
+            .as_str()
+            .unwrap_or("<absent>")
+            .to_owned(),
+        actions.contains(&json!("wake")),
+    )
+}
+
+/// The Instance ID a caller names in `task:wake`: the `hub.instance_id` a read of the task answers now or, when the read
+/// names none (the task instance is not verified), the ID its binding records, or 1 for a task with no binding.
+async fn wake_instance_of(s: &TestState, task: &Value) -> Value {
+    let (status, body) = call(s, Method::GET, &format!("{T}/{task}"), None).await;
+    if status == StatusCode::OK && body["data"]["hub"]["instance_id"].is_i64() {
+        return body["data"]["hub"]["instance_id"].clone();
+    }
+    let bound = match task.as_i64() {
+        Some(id) => {
+            db::sql("SELECT coalesce(instance_id, 0) FROM task_instances WHERE task_id = ?1")
+                .unwrap()
+                .bind(id)
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .filter(|bound| *bound > 0)
+        }
+        None => None,
+    };
+    json!(bound.unwrap_or(1))
+}
+
+/// `task:wake` over HTTP naming `instance`.
+async fn wake_http_as(
+    s: &TestState,
+    task: &Value,
+    request: uuid::Uuid,
+    instance: &Value,
+) -> (StatusCode, Value) {
+    call(
+        s,
+        Method::POST,
+        &format!("{T}/{task}/wake"),
+        Some(json!({"request_id": request, "instance_id": instance})),
+    )
+    .await
+}
+
+/// `task:wake` over MCP naming `instance`.
+async fn wake_tool_as(
+    s: &TestState,
+    task: &Value,
+    request: uuid::Uuid,
+    instance: &Value,
+) -> (Value, bool) {
+    tool(
+        s,
+        "task-wake",
+        json!({"task": task, "request_id": request, "instance_id": instance}),
+    )
+    .await
+}
+
+/// `task:wake` over HTTP naming the task instance a read of the task shows now.
+async fn wake_http(s: &TestState, task: &Value, request: uuid::Uuid) -> (StatusCode, Value) {
+    let instance = wake_instance_of(s, task).await;
+    wake_http_as(s, task, request, &instance).await
+}
+
+/// `task:wake` over MCP naming the task instance a read of the task shows now.
+async fn wake_tool(s: &TestState, task: &Value, request: uuid::Uuid) -> (Value, bool) {
+    let instance = wake_instance_of(s, task).await;
+    wake_tool_as(s, task, request, &instance).await
+}
+
+/// The orders and calls of `kind` that reached the node, or all of them.
+fn agent_orders(node: &WakeNode, kind: Option<&str>) -> usize {
+    node.orders
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|order| kind.is_none_or(|kind| *order == kind))
+        .count()
+}
+
+async fn operations_of(kind: &str) -> i64 {
+    db::sql("SELECT COUNT(*) FROM operations WHERE kind = ?1")
+        .unwrap()
+        .bind(kind)
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// What the Gateway recorded for tasks and their task instances, to show that a read or a refusal changed nothing.
+async fn task_records() -> String {
+    let rows = db::sql(
+        "SELECT t.id, t.status, coalesce(t.attention_reason, ''), t.updated_at, coalesce(b.instance_id, 0),
+                coalesce(b.wake_requested_at, ''), coalesce(i.power, ''), coalesce(i.status, '')
+         FROM tasks t LEFT JOIN task_instances b ON b.task_id = t.id LEFT JOIN instances i ON i.id = b.instance_id
+         ORDER BY t.id",
+    )
+    .unwrap()
+    .select()
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|r| {
+            format!(
+                "{}:{}:{}:{}:{}:{}:{}:{}",
+                r.try_get::<i64>(0).unwrap(),
+                r.try_get::<String>(1).unwrap(),
+                r.try_get::<String>(2).unwrap(),
+                r.try_get::<String>(3).unwrap(),
+                r.try_get::<i64>(4).unwrap(),
+                r.try_get::<String>(5).unwrap(),
+                r.try_get::<String>(6).unwrap(),
+                r.try_get::<String>(7).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `task.updated` events committed since the last call, as clients receive them.
+async fn wake_updates(app: &Application) -> Vec<Value> {
+    let state = app.resolve::<crate::AppState>().await;
+    let events = std::sync::Mutex::new(Vec::new());
+    crate::realtime::drain(&state, |subject, payload| {
+        if subject.ends_with(".events.task.updated") {
+            events
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice::<Value>(&payload).unwrap());
+        }
+        async { true }
+    })
+    .await;
+    events.into_inner().unwrap()
+}
+
+/// Ends a fixture Operation that held an Instance.
+async fn release(mut held: db::Operation) {
+    held.status = db::Status::Succeeded;
+    held.finished_at = Some(chrono::Utc::now());
+    db::finish_operation(&held).await.unwrap();
+}
+
+fn wake_result(op: &db::Operation) -> Value {
+    op.result.clone().unwrap_or(Value::Null)
+}
+
+/// Reads tell creating, sleeping, waking, awake, failed, removing, missing, unknown, stale and never assigned task
+/// instances apart, independent of status, power, setup and Station; a busy Operation is never `waking`; `wake` is
+/// offered only for a sleeping task instance nothing holds. However often HTTP, MCP and the list read them, nothing
+/// reaches the node (no wake, no Conn session), no Operation starts, no record changes and no update is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_reads_tell_task_instance_states_apart_and_never_wake() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let backlog = {
+            let (code, body) = create(
+                &s,
+                json!({"project_id": project, "title": "Draft", "brief": "Draft."}),
+            )
+            .await;
+            assert_eq!(code, StatusCode::CREATED, "{body}");
+            body["data"]["id"].clone()
+        };
+        let todo = unbound_task(&s, project, "todo").await;
+        let contradictory = unbound_task(&s, project, "running").await;
+        let (creating, creating_instance) =
+            wake_fixture(&s, project, "running", "creating", "awake").await;
+        let (asleep, asleep_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let (waking, waking_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql(
+            "UPDATE task_instances SET wake_requested_at = ?2 WHERE task_id = ?1",
+            waking.as_i64().unwrap(),
+            "2026-12-17T00:00:00Z",
+        )
+        .await;
+        let (awake, awake_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "awake").await;
+        let (failed, failed_instance) =
+            wake_fixture(&s, project, "running", "failed", "awake").await;
+        let (removing, removing_instance) =
+            wake_fixture(&s, project, "running", "destroying", "awake").await;
+        let (missing, missing_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        db::sql("UPDATE task_instances SET instance_id = 987654 WHERE instance_id = ?1")
+            .unwrap()
+            .bind(missing_instance)
+            .statement()
+            .await
+            .unwrap();
+        let (stale, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql(
+            "UPDATE task_instances SET name = ?2 WHERE task_id = ?1",
+            stale.as_i64().unwrap(),
+            "task-replaced",
+        )
+        .await;
+        let (unverifiable, unverifiable_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql(
+            "UPDATE instances SET power = ?2 WHERE id = ?1",
+            unverifiable_instance,
+            "frozen",
+        )
+        .await;
+        let (ended, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql(
+            "UPDATE tasks SET status = ?2 WHERE id = ?1",
+            ended.as_i64().unwrap(),
+            "cancelled",
+        )
+        .await;
+        let (held_asleep, held_asleep_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let (held_awake, held_awake_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "awake").await;
+        let held = [
+            orbit_gateway_core::operations::record(
+                WAKE_NODE,
+                "instance.deploy",
+                json!({"instance_id": held_asleep_instance}),
+            )
+            .await
+            .unwrap(),
+            orbit_gateway_core::operations::record(
+                WAKE_NODE,
+                "instance.sleep",
+                json!({"instance_id": held_awake_instance}),
+            )
+            .await
+            .unwrap(),
+        ];
+        let expected = [
+            (&backlog, "unassigned", false),
+            (&todo, "unassigned", false),
+            (&contradictory, "unknown", false),
+            (&creating, "creating", false),
+            (&asleep, "asleep", true),
+            (&waking, "waking", false),
+            (&awake, "awake", false),
+            (&failed, "failed", false),
+            (&removing, "removing", false),
+            (&missing, "missing", false),
+            (&stale, "unknown", false),
+            (&unverifiable, "unknown", false),
+            (&ended, "unknown", false),
+            (&held_asleep, "asleep", false),
+            (&held_awake, "awake", false),
+        ];
+        wake_updates(&app).await;
+        let records = task_records().await;
+        let operations = db::sql("SELECT COUNT(*) FROM operations")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap();
+        for round in 0..3 {
+            for (task, state, offered) in expected {
+                let shown = wake_read(&s, task).await;
+                assert_eq!(
+                    wake_offer(&shown),
+                    (state.to_owned(), offered),
+                    "round {round}, task {task}: {}",
+                    shown["hub"]
+                );
+            }
+        }
+        // Lifecycle, power, setup and Station stay separate facts.
+        let shown = show(&s, &asleep).await;
+        assert_eq!(
+            (
+                &shown["status"],
+                &shown["hub"]["power"],
+                &shown["hub"]["setup"],
+                &shown["hub"]["station"]
+            ),
+            (
+                &json!("waiting_for_review"),
+                &json!("asleep"),
+                &json!("ready"),
+                &json!("unavailable")
+            ),
+        );
+        let shown = show(&s, &held_awake).await;
+        assert_eq!(
+            (&shown["hub"]["power"], &shown["hub"]["setup"]),
+            (&json!("awake"), &json!("ready"))
+        );
+        let shown = show(&s, &creating).await;
+        assert_eq!(
+            (&shown["hub"]["setup"], &shown["hub"]["station"]),
+            (&json!("not_ready"), &json!("unavailable"))
+        );
+        assert_eq!(
+            show(&s, &asleep).await["instance_id"],
+            json!(asleep_instance)
+        );
+        // `hub.instance_id` names the verified task instance that `instance_state` describes, and nothing else.
+        for (task, state, instance) in [
+            (&asleep, "asleep", Some(asleep_instance)),
+            (&waking, "waking", Some(waking_instance)),
+            (&awake, "awake", Some(awake_instance)),
+            (&creating, "creating", Some(creating_instance)),
+            (&failed, "failed", Some(failed_instance)),
+            (&removing, "removing", Some(removing_instance)),
+            (&backlog, "unassigned", None),
+            (&todo, "unassigned", None),
+            (&contradictory, "unknown", None),
+            (&missing, "missing", None),
+            (&stale, "unknown", None),
+            (&unverifiable, "unknown", None),
+            (&ended, "unknown", None),
+        ] {
+            let shown = wake_read(&s, task).await;
+            assert_eq!(shown["hub"]["instance_state"], state, "task {task}");
+            assert_eq!(
+                shown["hub"]["instance_id"],
+                json!(instance),
+                "task {task}: {}",
+                shown["hub"]
+            );
+        }
+
+        // Repeated reads made zero wake and zero session calls: nothing reached the node at all.
+        assert_eq!(
+            agent_orders(&node, None),
+            0,
+            "{:?}",
+            node.orders.lock().unwrap()
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            0
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::CONN_SESSION_ISSUE)),
+            0
+        );
+        assert_eq!(operations_of("tasks.wake").await, 0);
+        assert_eq!(operations_of("instance.wake").await, 0);
+        assert_eq!(
+            db::sql("SELECT COUNT(*) FROM operations")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap(),
+            operations
+        );
+        assert_eq!(
+            task_records().await,
+            records,
+            "reads changed no task or task instance record"
+        );
+        assert_eq!(
+            wake_updates(&app).await,
+            Vec::<Value>::new(),
+            "reads publish no update"
+        );
+        for held in held {
+            release(held).await;
+        }
+        // Once nothing holds it, the sleeping task instance offers wake.
+        assert_eq!(
+            wake_offer(&wake_read(&s, &held_asleep).await),
+            ("asleep".to_owned(), true)
+        );
+    })
+    .await;
+}
+
+/// The explicit wake over HTTP and MCP: one `tasks.wake` Operation per wake with `task_id`, `instance_id` and `outcome`,
+/// the same answer and code over both for every row, replay by request_id over either, an awake task instance answered
+/// without a node order, a request_id that cannot name another task, validation and not-found. The task never moves on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_answers_alike_over_http_and_mcp_and_replays_by_request_id() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (task, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let (other, other_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_updates(&app).await;
+        assert_eq!(
+            wake_read(&s, &task).await["hub"]["instance_id"],
+            json!(instance),
+            "a read names the instance a wake must name"
+        );
+
+        // Asleep: a new wake over HTTP.
+        let r1 = uuid::Uuid::new_v4();
+        let (status, body) = wake_http(&s, &task, r1).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{op:?}"
+        );
+        let stored = db::get_operation(op.id).await.unwrap().unwrap();
+        assert_eq!(
+            wake_result(&stored),
+            json!({"task_id": task, "instance_id": instance, "outcome": "woken"})
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+        let shown = wake_read(&s, &task).await;
+        assert_eq!(wake_offer(&shown), ("awake".to_owned(), false));
+        assert_eq!(
+            (&shown["status"], &shown["needs_attention"]),
+            (&json!("waiting_for_review"), &json!(false))
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::rpc::kind::TASK_TURN)),
+            0,
+            "no turn was sent"
+        );
+        // Hub saw the request and the wake's end; events never carry Hub actions.
+        let updates = wake_updates(&app).await;
+        assert!(
+            updates.iter().filter(|e| e["id"] == task).count() >= 2,
+            "{updates:?}"
+        );
+        assert!(
+            updates.iter().all(|e| e["data"].get("hub").is_none()),
+            "{updates:?}"
+        );
+
+        // The same request_id over HTTP and MCP replays the Operation and wakes nothing again.
+        let (status, again) = wake_http(&s, &task, r1).await;
+        assert_eq!(
+            (status, &again["data"]["id"]),
+            (StatusCode::ACCEPTED, &json!(op.id)),
+            "{again}"
+        );
+        let (replayed, error) = wake_tool(&s, &task, r1).await;
+        assert!(!error, "{replayed}");
+        assert_eq!(replayed["operation"]["id"], json!(op.id), "{replayed}");
+        assert_eq!(replayed["operation"]["status"], again["data"]["status"]);
+
+        // Awake: MCP answers an Operation that already succeeded, with no order to the node; HTTP replays it.
+        let r2 = uuid::Uuid::new_v4();
+        let (accepted, error) = wake_tool(&s, &task, r2).await;
+        assert!(!error, "{accepted}");
+        assert_eq!(accepted["operation"]["kind"], "tasks.wake");
+        assert_eq!(accepted["operation"]["status"], "succeeded", "{accepted}");
+        let awake = db::get_operation(
+            accepted["operation"]["id"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(wake_result(&awake)["outcome"], "already_awake");
+        let (status, body) = wake_http(&s, &task, r2).await;
+        assert_eq!(
+            (status, &body["data"]["id"]),
+            (StatusCode::ACCEPTED, &accepted["operation"]["id"])
+        );
+        let r3 = uuid::Uuid::new_v4();
+        let (status, body) = wake_http(&s, &task, r3).await;
+        assert_eq!(
+            (status, &body["data"]["status"]),
+            (StatusCode::ACCEPTED, &json!("succeeded")),
+            "{body}"
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+
+        // A request_id names one task: another task cannot replay or reuse it, over either transport.
+        let records = task_records().await;
+        let (status, body) = wake_http(&s, &other, r1).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "tasks.idempotency_conflict"),
+            "{body}"
+        );
+        assert!(body.get("data").is_none());
+        let (refused, error) = wake_tool(&s, &other, r1).await;
+        assert!(error);
+        assert_eq!(
+            (&refused["status"], &refused["error"]["code"]),
+            (&json!(409), &json!("tasks.idempotency_conflict"))
+        );
+        assert_eq!(
+            wake_offer(&wake_read(&s, &other).await),
+            ("asleep".to_owned(), true)
+        );
+
+        // Invalid bodies and unknown tasks: the same status and code over HTTP and MCP.
+        for body in [
+            json!({"instance_id": other_instance}),
+            json!({"request_id": "nope", "instance_id": other_instance}),
+            json!({"request_id": uuid::Uuid::nil(), "instance_id": other_instance}),
+            json!({"request_id": r1, "instance_id": other_instance, "start": true}),
+            json!({"request_id": uuid::Uuid::new_v4()}),
+        ] {
+            let (status, refused) = call(
+                &s,
+                Method::POST,
+                &format!("{T}/{other}/wake"),
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(
+                (status, code(&refused)),
+                (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+                "{body}"
+            );
+            let mut arguments = body.clone();
+            arguments["task"] = other.clone();
+            let (refused, error) = tool(&s, "task-wake", arguments).await;
+            assert!(error, "{refused}");
+            assert_eq!(refused["status"], 422, "{refused}");
+        }
+        let (status, refused) = wake_http(&s, &json!(999_999), uuid::Uuid::new_v4()).await;
+        assert_eq!(
+            (status, code(&refused)),
+            (StatusCode::NOT_FOUND, "not_found")
+        );
+        let (refused, error) = wake_tool(&s, &json!(999_999), uuid::Uuid::new_v4()).await;
+        assert!(error);
+        assert_eq!(
+            (&refused["status"], &refused["error"]["code"]),
+            (&json!(404), &json!("not_found"))
+        );
+        assert_eq!(task_records().await, records, "refusals changed nothing");
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+        assert_eq!(operations_of("instance.wake").await, 1);
+    })
+    .await;
+}
+
+/// Refusals over HTTP and MCP with the same status and code, recording nothing: a task instance that is unassigned,
+/// being created, failed, being removed, missing, replaced (stale identity), unverifiable or belongs to an ended task is
+/// `tasks.instance_unavailable`; one another Operation holds is `instance.lifecycle_busy`, never a wake; a subtask is
+/// `tasks.subtask_lifecycle`; a caller without Gateway access is `403`. Once the holder ends the same task wakes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_refuses_ineligible_task_instances_alike_and_records_nothing() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let mut unavailable = vec![unbound_task(&s, project, "todo").await];
+        let (code_, body) = create(
+            &s,
+            json!({"project_id": project, "title": "Draft", "brief": "Draft."}),
+        )
+        .await;
+        assert_eq!(code_, StatusCode::CREATED, "{body}");
+        unavailable.push(body["data"]["id"].clone());
+        for (status, instance_status) in [
+            ("running", "creating"),
+            ("running", "failed"),
+            ("running", "destroying"),
+        ] {
+            unavailable.push(
+                wake_fixture(&s, project, status, instance_status, "awake")
+                    .await
+                    .0,
+            );
+        }
+        let (missing, missing_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        db::sql("UPDATE task_instances SET instance_id = 987654 WHERE instance_id = ?1")
+            .unwrap()
+            .bind(missing_instance)
+            .statement()
+            .await
+            .unwrap();
+        unavailable.push(missing);
+        let (stale, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql(
+            "UPDATE task_instances SET name = ?2 WHERE task_id = ?1",
+            stale.as_i64().unwrap(),
+            "task-replaced",
+        )
+        .await;
+        unavailable.push(stale);
+        let (foreign, foreign_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        db::sql("DELETE FROM instance_restricted_guests WHERE instance_id = ?1")
+            .unwrap()
+            .bind(foreign_instance)
+            .statement()
+            .await
+            .unwrap();
+        unavailable.push(foreign);
+        let (ended, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql(
+            "UPDATE tasks SET status = ?2 WHERE id = ?1",
+            ended.as_i64().unwrap(),
+            "cancelled",
+        )
+        .await;
+        unavailable.push(ended);
+        let (held, held_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let holder = orbit_gateway_core::operations::record(
+            WAKE_NODE,
+            "instance.deploy",
+            json!({"instance_id": held_instance}),
+        )
+        .await
+        .unwrap();
+        let (group, body) = create(
+            &s,
+            json!({
+                "project_id": project, "title": "Group", "brief": READY,
+                "subtasks": [
+                    {"title": "One", "brief": READY, "deliverables": command()},
+                    {"title": "Two", "brief": READY, "deliverables": command()},
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(group, StatusCode::CREATED, "{body}");
+        let subtask = body["data"]["subtasks"][0]["id"].clone();
+
+        let records = task_records().await;
+        let operations = db::sql("SELECT COUNT(*) FROM operations")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rows: Vec<(&Value, StatusCode, &str)> = unavailable
+            .iter()
+            .map(|task| (task, StatusCode::CONFLICT, "tasks.instance_unavailable"))
+            .collect();
+        rows.push((&held, StatusCode::CONFLICT, "instance.lifecycle_busy"));
+        rows.push((&subtask, StatusCode::CONFLICT, "tasks.subtask_lifecycle"));
+        for (task, status, expected) in rows {
+            let request = uuid::Uuid::new_v4();
+            let (http_status, body) = wake_http(&s, task, request).await;
+            assert_eq!(
+                (http_status, code(&body)),
+                (status, expected),
+                "task {task}: {body}"
+            );
+            let (refused, error) = wake_tool(&s, task, request).await;
+            assert!(error, "task {task}: {refused}");
+            assert_eq!(
+                (&refused["status"], &refused["error"]["code"]),
+                (&json!(status.as_u16()), &json!(expected)),
+                "task {task}"
+            );
+        }
+        // An unknown peer and a node without Gateway access cannot wake, and never see the action.
+        db::insert_node("outsider", "10.44.0.82", &[], chrono::Utc::now())
+            .await
+            .unwrap();
+        db::access::set_address("outsider", Some("10.44.0.82"))
+            .await
+            .unwrap();
+        let response = s
+            .app
+            .request(Method::POST, format!("{T}/{held}/wake"))
+            .with_ip(std::net::Ipv4Addr::new(10, 44, 0, 82))
+            .json(json!({"request_id": uuid::Uuid::new_v4(), "instance_id": held_instance}))
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        assert_eq!(task_records().await, records, "no refusal changed a record");
+        assert_eq!(
+            db::sql("SELECT COUNT(*) FROM operations")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap(),
+            operations
+        );
+        assert_eq!(operations_of("tasks.wake").await, 0);
+        assert_eq!(agent_orders(&node, None), 0);
+
+        // The holder ends: the same task wakes with a fresh request.
+        release(holder).await;
+        let (status, body) = wake_http(&s, &held, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded);
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+    })
+    .await;
+}
+
+/// Concurrent and repeated requests share one running `tasks.wake` Operation and reads show `waking` meanwhile; a failed
+/// wake ends its Operation `failed` with the wake's error, flags nothing and replays as failed, also after a Gateway
+/// restart's recovery; a fresh request_id on the still eligible task wakes it with a new Operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_shares_one_operation_and_retries_after_a_failed_wake() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (task, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let agent = s.bus.agent().unwrap();
+        agent.hold_kind(orbit_proto::action::INSTANCE_WAKE);
+
+        let (status, first) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        agent.wait_for_held_receipt().await;
+        let running = first["data"]["id"].clone();
+        let shown = wake_read(&s, &task).await;
+        assert_eq!(
+            wake_offer(&shown),
+            ("waking".to_owned(), false),
+            "{}",
+            shown["hub"]
+        );
+        let (status, second) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
+        assert_eq!(
+            (status, &second["data"]["id"]),
+            (StatusCode::ACCEPTED, &running),
+            "{second}"
+        );
+        let (third, error) = wake_tool(&s, &task, uuid::Uuid::new_v4()).await;
+        assert!(!error, "{third}");
+        assert_eq!(third["operation"]["id"], running);
+        assert_eq!(operations_of("tasks.wake").await, 1);
+        assert_eq!(operations_of("instance.wake").await, 1);
+
+        agent.hold(false);
+        s.bus.release_held();
+        let op = lifecycle_done(&app, &first["data"], "tasks.wake").await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{op:?}"
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+        assert_eq!(
+            wake_offer(&wake_read(&s, &task).await),
+            ("awake".to_owned(), false)
+        );
+
+        // A wake that fails: the Operation fails with the wake's error and the task is not flagged.
+        let (task, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        node.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r1 = uuid::Uuid::new_v4();
+        let (status, body) = wake_http(&s, &task, r1).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let failed = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(
+            failed.status,
+            orbit_extension::OperationStatus::Failed,
+            "{failed:?}"
+        );
+        assert_eq!(
+            failed.error_code.as_deref(),
+            Some("instance.wake_failed"),
+            "{failed:?}"
+        );
+        let shown = wake_read(&s, &task).await;
+        assert_eq!(
+            (&shown["status"], &shown["needs_attention"]),
+            (&json!("waiting_for_review"), &json!(false))
+        );
+        assert_eq!(wake_offer(&shown), ("asleep".to_owned(), true));
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            2
+        );
+
+        // The failed Operation is kept: its request_id replays it, also after a restart's recovery, and wakes nothing.
+        crate::extensions::reconcile_runtime("tasks").await;
+        for _ in 0..2 {
+            let (status, again) = wake_http(&s, &task, r1).await;
+            assert_eq!(
+                (status, &again["data"]["id"], &again["data"]["status"]),
+                (StatusCode::ACCEPTED, &json!(failed.id), &json!("failed"))
+            );
+            let (replayed, error) = wake_tool(&s, &task, r1).await;
+            assert!(!error, "{replayed}");
+            assert_eq!(replayed["operation"]["id"], json!(failed.id));
+        }
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            2
+        );
+
+        // A fresh request_id on the still eligible task wakes it with a new Operation.
+        node.fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let retried = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_ne!(retried.id, failed.id);
+        assert_eq!(retried.status, orbit_extension::OperationStatus::Succeeded);
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            3
+        );
+        assert_eq!(
+            wake_offer(&wake_read(&s, &task).await),
+            ("awake".to_owned(), false)
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::rpc::kind::TASK_TURN)),
+            0
+        );
+    })
+    .await;
+}
+
+/// Runs `sql` with the one integer it binds.
+async fn wake_exec(sql: &'static str, id: i64) {
+    db::sql(sql).unwrap().bind(id).statement().await.unwrap();
+}
+
+/// A refusal of `task:wake` over HTTP and MCP with the same status and code, on one request_id.
+async fn wake_refused(s: &TestState, task: &Value, status: StatusCode, expected: &str) {
+    let instance = wake_instance_of(s, task).await;
+    wake_refused_as(s, task, &instance, status, expected).await;
+}
+
+/// A refusal of `task:wake` naming `instance`, over HTTP and MCP with the same status and code, on one request_id.
+async fn wake_refused_as(
+    s: &TestState,
+    task: &Value,
+    instance: &Value,
+    status: StatusCode,
+    expected: &str,
+) {
+    let request = uuid::Uuid::new_v4();
+    let (http, body) = wake_http_as(s, task, request, instance).await;
+    assert_eq!(
+        (http, code(&body)),
+        (status, expected),
+        "task {task}, instance {instance}: {body}"
+    );
+    assert!(body.get("data").is_none(), "task {task}: {body}");
+    let (refused, error) = wake_tool_as(s, task, request, instance).await;
+    assert!(error, "task {task}: {refused}");
+    assert_eq!(
+        (&refused["status"], &refused["error"]["code"]),
+        (&json!(status.as_u16()), &json!(expected)),
+        "task {task}: {refused}"
+    );
+}
+
+/// One `task:wake` over HTTP or MCP: the status, and the Operation's ID when it was accepted or the error code if not.
+async fn wake_via(s: &TestState, task: &Value, request: uuid::Uuid, mcp: bool) -> (u16, Value) {
+    let instance = wake_instance_of(s, task).await;
+    wake_via_as(s, task, request, &instance, mcp).await
+}
+
+/// [`wake_via`] naming `instance`.
+async fn wake_via_as(
+    s: &TestState,
+    task: &Value,
+    request: uuid::Uuid,
+    instance: &Value,
+    mcp: bool,
+) -> (u16, Value) {
+    if mcp {
+        let (body, error) = wake_tool_as(s, task, request, instance).await;
+        if error {
+            (
+                u16::try_from(body["status"].as_u64().unwrap()).unwrap(),
+                body["error"]["code"].clone(),
+            )
+        } else {
+            (
+                StatusCode::ACCEPTED.as_u16(),
+                body["operation"]["id"].clone(),
+            )
+        }
+    } else {
+        let (status, body) = wake_http_as(s, task, request, instance).await;
+        if status == StatusCode::ACCEPTED {
+            (status.as_u16(), body["data"]["id"].clone())
+        } else {
+            (status.as_u16(), json!(code(&body)))
+        }
+    }
+}
+
+/// What a task's workflow holds that a wake must never touch: status, flag, workflow state, agents and handoffs.
+async fn workflow_records() -> String {
+    let rows = db::sql(
+        "SELECT t.id, t.status, coalesce(t.attention_reason, ''), coalesce(w.state, ''),
+                (SELECT COUNT(*) FROM task_agents a WHERE a.task_id = t.id),
+                (SELECT COUNT(*) FROM task_handoffs h WHERE h.task_id = t.id)
+         FROM tasks t LEFT JOIN task_workflows w ON w.task_id = t.id ORDER BY t.id",
+    )
+    .unwrap()
+    .select()
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|r| {
+            format!(
+                "{}:{}:{}:{}:{}:{}",
+                r.try_get::<i64>(0).unwrap(),
+                r.try_get::<String>(1).unwrap(),
+                r.try_get::<String>(2).unwrap(),
+                r.try_get::<String>(3).unwrap(),
+                r.try_get::<i64>(4).unwrap(),
+                r.try_get::<i64>(5).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A task instance whose records contradict each other or the task's binding (another Project, a production Instance,
+/// an unrestricted one, another node, a renamed one, a power nothing defines) or that a started task lacks is `unknown`:
+/// reads offer nothing, and `task:wake` refuses it with the same status and code over HTTP and MCP, recording nothing and
+/// sending nothing to the node. A control task beside them still wakes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_reads_contradictory_task_instance_facts_as_unknown_and_refuses_them() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "slug": "elsewhere",
+                "type": "laravel-app",
+                "repository_url": "https://github.com/acme/elsewhere.git",
+                "root": "public",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let elsewhere = body["data"]["id"].as_i64().unwrap();
+        let mut unknown = vec![
+            unbound_task(&s, project, "running").await,
+            unbound_task(&s, project, "waiting_for_review").await,
+        ];
+        let (other_project, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        db::sql("UPDATE instances SET project_id = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(instance)
+            .bind(elsewhere)
+            .statement()
+            .await
+            .unwrap();
+        unknown.push(other_project);
+        let (production, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_exec(
+            "UPDATE instances SET kind = 'production' WHERE id = ?1",
+            instance,
+        )
+        .await;
+        unknown.push(production);
+        let (unrestricted, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_exec(
+            "DELETE FROM instance_restricted_guests WHERE instance_id = ?1",
+            instance,
+        )
+        .await;
+        unknown.push(unrestricted);
+        let (other_node, _) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql(
+            "UPDATE task_instances SET host = ?2 WHERE task_id = ?1",
+            other_node.as_i64().unwrap(),
+            "elsewhere",
+        )
+        .await;
+        unknown.push(other_node);
+        let (renamed, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql(
+            "UPDATE instances SET name = ?2 WHERE id = ?1",
+            instance,
+            "task-replaced-by-newer",
+        )
+        .await;
+        unknown.push(renamed);
+        let (frozen, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql(
+            "UPDATE instances SET power = ?2 WHERE id = ?1",
+            instance,
+            "frozen",
+        )
+        .await;
+        unknown.push(frozen);
+        let (control, _) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+
+        let records = task_records().await;
+        let operations = db::sql("SELECT COUNT(*) FROM operations")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap();
+        for task in &unknown {
+            let shown = wake_read(&s, task).await;
+            assert_eq!(
+                wake_offer(&shown),
+                ("unknown".to_owned(), false),
+                "task {task}: {}",
+                shown["hub"]
+            );
+            wake_refused(&s, task, StatusCode::CONFLICT, "tasks.instance_unavailable").await;
+            // Reading it again after the refusal still says unknown: a refusal repairs and records nothing.
+            assert_eq!(
+                wake_offer(&wake_read(&s, task).await),
+                ("unknown".to_owned(), false),
+                "task {task}"
+            );
+        }
+        assert_eq!(task_records().await, records, "no refusal changed a record");
+        assert_eq!(
+            db::sql("SELECT COUNT(*) FROM operations")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap(),
+            operations
+        );
+        assert_eq!(
+            db::sql("SELECT COUNT(*) FROM task_wake_requests")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(agent_orders(&node, None), 0);
+
+        // Only the control task, whose records agree, is offered the wake and gets it.
+        assert_eq!(
+            wake_offer(&wake_read(&s, &control).await),
+            ("asleep".to_owned(), true)
+        );
+        let (status, body) = wake_http(&s, &control, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{op:?}"
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+        assert_eq!(operations_of("tasks.wake").await, 1);
+    })
+    .await;
+}
+
+/// A macOS task VM (its task instance names a host) never sleeps: reads never offer `wake`, and `task:wake` answers a
+/// `tasks.wake` Operation that succeeded with `never_sleeps` over HTTP and MCP, replays it by request_id, sends no wake
+/// to the node, starts no `instance.wake` and changes no record. A host that is not the Instance's node is `unknown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_answers_a_task_vm_that_never_sleeps_without_a_node_wake() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (awake, awake_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "awake").await;
+        let (asleep, asleep_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        for task in [&awake, &asleep] {
+            wake_sql(
+                "UPDATE task_instances SET host = ?2 WHERE task_id = ?1",
+                task.as_i64().unwrap(),
+                WAKE_NODE,
+            )
+            .await;
+        }
+        let records = task_records().await;
+        assert_eq!(
+            wake_offer(&wake_read(&s, &awake).await),
+            ("awake".to_owned(), false)
+        );
+        assert_eq!(
+            wake_offer(&wake_read(&s, &asleep).await),
+            ("asleep".to_owned(), false),
+            "a task VM never offers wake"
+        );
+
+        for (task, instance) in [(&awake, awake_instance), (&asleep, asleep_instance)] {
+            let request = uuid::Uuid::new_v4();
+            let (status, body) = wake_http(&s, task, request).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "task {task}: {body}");
+            let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+            assert_eq!(
+                op.status,
+                orbit_extension::OperationStatus::Succeeded,
+                "{op:?}"
+            );
+            let stored = db::get_operation(op.id).await.unwrap().unwrap();
+            assert_eq!(
+                wake_result(&stored),
+                json!({"task_id": task, "instance_id": instance, "outcome": "never_sleeps"})
+            );
+            // The same request_id over MCP replays it; a fresh one over MCP answers a succeeded Operation too.
+            let (replayed, error) = wake_tool(&s, task, request).await;
+            assert!(!error, "{replayed}");
+            assert_eq!(replayed["operation"]["id"], json!(op.id));
+            let (fresh, error) = wake_tool(&s, task, uuid::Uuid::new_v4()).await;
+            assert!(!error, "{fresh}");
+            assert_eq!(fresh["operation"]["status"], "succeeded", "{fresh}");
+            let fresh =
+                db::get_operation(fresh["operation"]["id"].as_str().unwrap().parse().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(wake_result(&fresh)["outcome"], "never_sleeps");
+        }
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            0
+        );
+        assert_eq!(operations_of("instance.wake").await, 0);
+        assert_eq!(
+            task_records().await,
+            records,
+            "a task VM's wake changes no record"
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::rpc::kind::TASK_TURN)),
+            0
+        );
+
+        // A host other than the Instance's node contradicts the binding.
+        wake_sql(
+            "UPDATE task_instances SET host = ?2 WHERE task_id = ?1",
+            awake.as_i64().unwrap(),
+            "elsewhere",
+        )
+        .await;
+        assert_eq!(
+            wake_offer(&wake_read(&s, &awake).await),
+            ("unknown".to_owned(), false)
+        );
+        wake_refused(
+            &s,
+            &awake,
+            StatusCode::CONFLICT,
+            "tasks.instance_unavailable",
+        )
+        .await;
+    })
+    .await;
+}
+
+/// Requests that run at the same time, with the same request_id and with different ones, over HTTP and MCP, share one
+/// running `tasks.wake` Operation and one node wake: each answer is that Operation or a refusal for the task lock held
+/// meanwhile (`409`), and retrying every request afterwards answers the same Operation. Nothing is doubled once it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_concurrent_requests_share_one_operation_and_one_node_wake() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (task, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let agent = s.bus.agent().unwrap();
+        agent.hold_kind(orbit_proto::action::INSTANCE_WAKE);
+        let (r1, r2, r3) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let attempts = [(r1, false), (r1, true), (r2, false), (r2, true), (r3, true)];
+
+        let (a, b, c, d, e) = tokio::join!(
+            wake_via(&s, &task, attempts[0].0, attempts[0].1),
+            wake_via(&s, &task, attempts[1].0, attempts[1].1),
+            wake_via(&s, &task, attempts[2].0, attempts[2].1),
+            wake_via(&s, &task, attempts[3].0, attempts[3].1),
+            wake_via(&s, &task, attempts[4].0, attempts[4].1),
+        );
+        let answers = [a, b, c, d, e];
+        let running = answers
+            .iter()
+            .find(|(status, _)| *status == StatusCode::ACCEPTED.as_u16())
+            .map(|(_, id)| id.clone())
+            .expect("one concurrent request wakes the task");
+        for (status, answer) in &answers {
+            if *status == StatusCode::ACCEPTED.as_u16() {
+                assert_eq!(
+                    answer, &running,
+                    "every accepted answer is the one Operation: {answers:?}"
+                );
+            } else {
+                assert_eq!(
+                    *status,
+                    StatusCode::CONFLICT.as_u16(),
+                    "a lost race is a conflict: {answers:?}"
+                );
+            }
+        }
+        agent.wait_for_held_receipt().await;
+        assert_eq!(
+            wake_offer(&wake_read(&s, &task).await),
+            ("waking".to_owned(), false)
+        );
+
+        // Retrying each request meanwhile answers the running Operation, never another.
+        for (request, mcp) in attempts {
+            assert_eq!(
+                wake_via(&s, &task, request, mcp).await,
+                (StatusCode::ACCEPTED.as_u16(), running.clone())
+            );
+        }
+        assert_eq!(operations_of("tasks.wake").await, 1);
+        assert_eq!(operations_of("instance.wake").await, 1);
+
+        agent.hold(false);
+        s.bus.release_held();
+        let op = lifecycle_done(
+            &app,
+            &json!({"kind": "tasks.wake", "id": running}),
+            "tasks.wake",
+        )
+        .await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{op:?}"
+        );
+        for (request, mcp) in attempts {
+            assert_eq!(
+                wake_via(&s, &task, request, mcp).await,
+                (StatusCode::ACCEPTED.as_u16(), running.clone())
+            );
+        }
+        assert_eq!(
+            operations_of("tasks.wake").await,
+            1,
+            "replays start nothing"
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+        assert_eq!(
+            wake_offer(&wake_read(&s, &task).await),
+            ("awake".to_owned(), false)
+        );
+    })
+    .await;
+}
+
+/// An offer the caller read is only a hint: `task:wake` reads every condition again under the task lock. After a read
+/// offered `wake`, an Operation that took the task instance, a replaced identity, an ended task or a task instance being
+/// removed is refused with the same status and code over HTTP and MCP and records nothing; one that woke meanwhile is
+/// answered `already_awake` without a node wake. A busy Operation on an awake task instance is refused too, never woken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_rereads_the_task_instance_after_a_stale_offer() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let mut holders = Vec::new();
+        let mut refused = Vec::new();
+        for change in ["held", "replaced", "ended", "removing"] {
+            let (task, instance) =
+                wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+            let shown = wake_read(&s, &task).await;
+            assert_eq!(
+                wake_offer(&shown),
+                ("asleep".to_owned(), true),
+                "{change}: {}",
+                shown["hub"]
+            );
+            let (expected, state) = match change {
+                "held" => {
+                    holders.push(
+                        orbit_gateway_core::operations::record(
+                            WAKE_NODE,
+                            "instance.deploy",
+                            json!({"instance_id": instance}),
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    ("instance.lifecycle_busy", "asleep")
+                }
+                "replaced" => {
+                    wake_sql(
+                        "UPDATE task_instances SET name = ?2 WHERE task_id = ?1",
+                        task.as_i64().unwrap(),
+                        "task-replaced",
+                    )
+                    .await;
+                    ("tasks.instance_unavailable", "unknown")
+                }
+                "ended" => {
+                    wake_sql(
+                        "UPDATE tasks SET status = ?2 WHERE id = ?1",
+                        task.as_i64().unwrap(),
+                        "cancelled",
+                    )
+                    .await;
+                    ("tasks.instance_unavailable", "unknown")
+                }
+                _ => {
+                    db::instances::set_status(instance, "destroying", chrono::Utc::now())
+                        .await
+                        .unwrap();
+                    ("tasks.instance_unavailable", "removing")
+                }
+            };
+            refused.push((task, expected, state, change));
+        }
+        // An awake task instance that another Operation holds is busy, not waking, and not woken.
+        let (busy, busy_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "awake").await;
+        holders.push(
+            orbit_gateway_core::operations::record(
+                WAKE_NODE,
+                "instance.sleep",
+                json!({"instance_id": busy_instance}),
+            )
+            .await
+            .unwrap(),
+        );
+        refused.push((busy, "instance.lifecycle_busy", "awake", "busy"));
+
+        let records = task_records().await;
+        let operations = db::sql("SELECT COUNT(*) FROM operations")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap();
+        for (task, expected, state, change) in &refused {
+            wake_refused(&s, task, StatusCode::CONFLICT, expected).await;
+            let shown = wake_read(&s, task).await;
+            assert_eq!(
+                wake_offer(&shown),
+                ((*state).to_owned(), false),
+                "{change}: {}",
+                shown["hub"]
+            );
+        }
+        assert_eq!(task_records().await, records, "no refusal changed a record");
+        assert_eq!(
+            db::sql("SELECT COUNT(*) FROM operations")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap(),
+            operations
+        );
+        assert_eq!(operations_of("tasks.wake").await, 0);
+        assert_eq!(agent_orders(&node, None), 0);
+
+        // It woke meanwhile: the answer is a succeeded `already_awake` Operation and nothing goes to the node.
+        let (woke, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        assert_eq!(
+            wake_offer(&wake_read(&s, &woke).await),
+            ("asleep".to_owned(), true)
+        );
+        wake_sql(
+            "UPDATE instances SET power = ?2 WHERE id = ?1",
+            instance,
+            "awake",
+        )
+        .await;
+        let (status, body) = wake_http(&s, &woke, uuid::Uuid::new_v4()).await;
+        assert_eq!(
+            (status, &body["data"]["status"]),
+            (StatusCode::ACCEPTED, &json!("succeeded")),
+            "{body}"
+        );
+        let stored = db::get_operation(body["data"]["id"].as_str().unwrap().parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wake_result(&stored),
+            json!({"task_id": woke, "instance_id": instance, "outcome": "already_awake"})
+        );
+        assert_eq!(agent_orders(&node, None), 0);
+        assert_eq!(operations_of("instance.wake").await, 0);
+        assert_eq!(
+            wake_offer(&wake_read(&s, &woke).await),
+            ("awake".to_owned(), false)
+        );
+        for holder in holders {
+            release(holder).await;
+        }
+    })
+    .await;
+}
+
+/// Read access to a task instance's node never authorizes the write: a node that holds a grant to the task instance's
+/// node, and a node with no grant, are refused `task:wake` (`403`) over HTTP and MCP, and a read never offers it `wake`.
+/// Nothing is recorded or sent to the node; a caller with Gateway access then wakes the same task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_read_access_to_the_task_instance_node_never_authorizes_the_write() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (task, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let now = chrono::Utc::now();
+        db::insert_node("reader", "10.44.0.83", &[], now).await.unwrap();
+        db::access::set_address("reader", Some("10.44.0.83")).await.unwrap();
+        db::access::add_grant("reader", WAKE_NODE, now).await.unwrap();
+        db::insert_node("stranger", "10.44.0.84", &[], now).await.unwrap();
+        db::access::set_address("stranger", Some("10.44.0.84")).await.unwrap();
+        assert_eq!(wake_offer(&wake_read(&s, &task).await), ("asleep".to_owned(), true));
+        let records = task_records().await;
+        let operations = db::sql("SELECT COUNT(*) FROM operations").unwrap().scalar::<i64>().await.unwrap().unwrap();
+
+        for ip in [std::net::Ipv4Addr::new(10, 44, 0, 83), std::net::Ipv4Addr::new(10, 44, 0, 84)] {
+            let request = uuid::Uuid::new_v4();
+            let response = s
+                .app
+                .request(Method::POST, format!("{T}/{task}/wake"))
+                .with_ip(ip)
+                .json(json!({"request_id": request, "instance_id": instance}))
+                .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{ip}");
+            let response = s
+                .app
+                .request(Method::POST, "/mcp")
+                .with_ip(ip)
+                .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "task-wake", "arguments": {"task": task, "request_id": request, "instance_id": instance}}}))
+                .await;
+            let (status, text) = (response.status(), response.text());
+            let refused: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                (status, &refused["error"]["code"]),
+                (StatusCode::FORBIDDEN, &json!("node_access.required")),
+                "{ip} over MCP: {text}"
+            );
+            assert!(!text.contains("tasks.wake"), "{ip} over MCP got an Operation: {text}");
+            // Whatever a read answers it, `wake` is not among its actions.
+            let response = s.app.request(Method::GET, format!("{T}/{task}")).with_ip(ip).await;
+            if response.status() == StatusCode::OK {
+                let shown: Value = serde_json::from_str(&response.text()).unwrap();
+                let actions = shown["data"]["hub"]["available_actions"].as_array().cloned().unwrap_or_default();
+                assert!(!actions.contains(&json!("wake")), "{ip}: {shown}");
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{ip}");
+            }
+        }
+        assert_eq!(task_records().await, records, "a refused caller changed nothing");
+        assert_eq!(db::sql("SELECT COUNT(*) FROM operations").unwrap().scalar::<i64>().await.unwrap().unwrap(), operations);
+        assert_eq!(db::sql("SELECT COUNT(*) FROM task_wake_requests").unwrap().scalar::<i64>().await.unwrap().unwrap(), 0);
+        assert_eq!(agent_orders(&node, None), 0);
+
+        let (status, body) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded, "{op:?}");
+        assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)), 1);
+    })
+    .await;
+}
+
+/// A request_id that was answered keeps its answer whatever happened since, also after a Gateway restart's recovery, and
+/// over either transport (in any letter case): the task ended meanwhile, the task instance was replaced, and a fresh
+/// request_id is refused. It cannot reach another task, change its payload or an unknown task; a conflict consumes
+/// nothing, so that other task wakes with its own request_id. Nothing starts twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_replays_an_answered_request_id_after_changes_and_a_restart() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (task, task_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let (other, other_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let r1 = uuid::Uuid::new_v4();
+        let (status, body) = wake_http(&s, &task, r1).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{op:?}"
+        );
+        let answer = (StatusCode::ACCEPTED.as_u16(), json!(op.id));
+
+        // The task ends and its task instance is replaced: the answered request_id still answers, a fresh one is refused.
+        wake_sql(
+            "UPDATE tasks SET status = ?2 WHERE id = ?1",
+            task.as_i64().unwrap(),
+            "cancelled",
+        )
+        .await;
+        wake_sql(
+            "UPDATE task_instances SET name = ?2 WHERE task_id = ?1",
+            task.as_i64().unwrap(),
+            "task-replaced",
+        )
+        .await;
+        assert_eq!(
+            wake_offer(&wake_read(&s, &task).await),
+            ("unknown".to_owned(), false)
+        );
+        wake_refused(
+            &s,
+            &task,
+            StatusCode::CONFLICT,
+            "tasks.instance_unavailable",
+        )
+        .await;
+        let records = task_records().await;
+        let operations = db::sql("SELECT COUNT(*) FROM operations")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap();
+        for restart in [false, true] {
+            if restart {
+                crate::extensions::reconcile_runtime("tasks").await;
+            }
+            for (request, mcp) in [(r1, false), (r1, true)] {
+                assert_eq!(
+                    wake_via(&s, &task, request, mcp).await,
+                    answer,
+                    "restart {restart}"
+                );
+            }
+            // The same UUID in capitals is the same request_id.
+            let (status, again) = call(
+                &s,
+                Method::POST,
+                &format!("{T}/{task}/wake"),
+                Some(json!({"request_id": r1.to_string().to_uppercase(), "instance_id": task_instance})),
+            )
+            .await;
+            assert_eq!(
+                (status, &again["data"]["id"]),
+                (StatusCode::ACCEPTED, &answer.1),
+                "restart {restart}: {again}"
+            );
+            // The request_id names this task only, over both transports.
+            for mcp in [false, true] {
+                let (status, refused) = wake_via(&s, &other, r1, mcp).await;
+                assert_eq!(
+                    (status, refused),
+                    (
+                        StatusCode::CONFLICT.as_u16(),
+                        json!("tasks.idempotency_conflict")
+                    ),
+                    "restart {restart}"
+                );
+            }
+            let (status, refused) = wake_http(&s, &json!(999_999), r1).await;
+            assert_eq!(
+                (status, code(&refused)),
+                (StatusCode::NOT_FOUND, "not_found")
+            );
+            // A changed payload is a validation error, never the recorded answer.
+            for body in [
+                json!({"request_id": r1, "instance_id": task_instance, "start": true}),
+                json!({"request_id": r1, "instance_id": task_instance, "task": other}),
+                json!({"request_id": r1, "instance_id": other_instance, "task": other}),
+            ] {
+                let (status, refused) = call(
+                    &s,
+                    Method::POST,
+                    &format!("{T}/{task}/wake"),
+                    Some(body.clone()),
+                )
+                .await;
+                assert_eq!(
+                    (status, code(&refused)),
+                    (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+                    "{body}"
+                );
+                assert!(refused.get("data").is_none(), "{refused}");
+            }
+        }
+        assert_eq!(
+            task_records().await,
+            records,
+            "replays and refusals changed nothing"
+        );
+        assert_eq!(
+            db::sql("SELECT COUNT(*) FROM operations")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap(),
+            operations
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+
+        // The conflict consumed nothing: the other task wakes with a request_id of its own, once.
+        let r2 = uuid::Uuid::new_v4();
+        let (status, body) = wake_http(&s, &other, r2).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let woken = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_ne!(woken.id, op.id);
+        assert_eq!(woken.status, orbit_extension::OperationStatus::Succeeded);
+        assert_eq!(wake_via(&s, &task, r1, false).await, answer);
+        assert_eq!(
+            wake_via(&s, &other, r2, true).await,
+            (StatusCode::ACCEPTED.as_u16(), json!(woken.id))
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            2
+        );
+        assert_eq!(operations_of("tasks.wake").await, 2);
+    })
+    .await;
+}
+
+/// A step that waits for a wake (the task's wake request that an automatic park-and-wake step records) and an explicit
+/// `task:wake` share one `tasks.wake` Operation and one node wake: the read says `waking` and offers nothing, an explicit
+/// request starts or joins that one wake over HTTP and MCP, and the wake ends the request. A wake Operation that ended
+/// or never existed never reads as `waking`; the task instance wakes with a new Operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_explicit_and_automatic_requests_share_one_wake_operation() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (task, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        wake_sql("UPDATE task_instances SET wake_requested_at = ?2 WHERE task_id = ?1", task.as_i64().unwrap(), "2026-12-17T00:00:00Z").await;
+        let shown = wake_read(&s, &task).await;
+        assert_eq!(wake_offer(&shown), ("waking".to_owned(), false), "{}", shown["hub"]);
+        let agent = s.bus.agent().unwrap();
+        agent.hold_kind(orbit_proto::action::INSTANCE_WAKE);
+
+        let (status, first) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        agent.wait_for_held_receipt().await;
+        let running = first["data"]["id"].clone();
+        let (joined, error) = wake_tool(&s, &task, uuid::Uuid::new_v4()).await;
+        assert!(!error, "{joined}");
+        assert_eq!(joined["operation"]["id"], running);
+        assert_eq!(operations_of("tasks.wake").await, 1);
+        assert_eq!(operations_of("instance.wake").await, 1);
+        assert_eq!(wake_offer(&wake_read(&s, &task).await), ("waking".to_owned(), false));
+
+        agent.hold(false);
+        s.bus.release_held();
+        let op = lifecycle_done(&app, &first["data"], "tasks.wake").await;
+        assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded, "{op:?}");
+        assert_eq!(wake_result(&db::get_operation(op.id).await.unwrap().unwrap())["outcome"], "woken");
+        assert_eq!(operations_of("tasks.wake").await, 1);
+        assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)), 1);
+        // The wake ended the request: the step no longer waits, so the read is not `waking`.
+        assert_eq!(
+            db::sql("SELECT COUNT(*) FROM task_instances WHERE task_id = ?1 AND wake_requested_at IS NOT NULL")
+                .unwrap()
+                .bind(task.as_i64().unwrap())
+                .scalar::<i64>()
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let shown = wake_read(&s, &task).await;
+        assert!(!matches!(shown["hub"]["instance_state"].as_str(), Some("waking" | "unknown" | "unassigned")), "{}", shown["hub"]);
+        assert_eq!(agent_orders(&node, Some(orbit_proto::rpc::kind::TASK_TURN)), 0);
+
+        // A recorded wake Operation that ended, or that no record holds, is not a wake in progress.
+        for recorded in [op.id.to_string(), uuid::Uuid::new_v4().to_string()] {
+            let (idle, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+            wake_sql("UPDATE task_instances SET wake_operation_id = ?2 WHERE task_id = ?1", idle.as_i64().unwrap(), &recorded).await;
+            let shown = wake_read(&s, &idle).await;
+            assert_eq!(wake_offer(&shown), ("asleep".to_owned(), true), "{recorded}: {}", shown["hub"]);
+            let (status, body) = wake_http(&s, &idle, uuid::Uuid::new_v4()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let fresh = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+            assert_ne!(fresh.id, op.id);
+            assert_eq!(fresh.status, orbit_extension::OperationStatus::Succeeded, "{fresh:?}");
+        }
+        assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)), 3);
+    })
+    .await;
+}
+
+/// A wake never moves the task: its status, flag, workflow state, agents and handoffs stay as they were whether the wake
+/// succeeded, failed or found the task instance awake, and no agent turn or Conn session is sent to the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_changes_nothing_in_the_task_workflow_and_sends_no_turn() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (waiting, _) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let (running, _) = wake_fixture(&s, project, "running", "active", "asleep").await;
+        let (failing, _) = wake_fixture(&s, project, "running", "active", "asleep").await;
+        let (awake, _) = wake_fixture(&s, project, "waiting_for_review", "active", "awake").await;
+        let before = workflow_records().await;
+        let flags = |shown: &Value| {
+            (
+                shown["status"].clone(),
+                shown["needs_attention"].clone(),
+                shown["attention"].clone(),
+            )
+        };
+        let tasks = [&waiting, &running, &failing, &awake];
+        let mut shown = Vec::new();
+        for task in tasks {
+            shown.push(flags(&show(&s, task).await));
+        }
+
+        for task in [&waiting, &running, &awake] {
+            let (status, body) = wake_http(&s, task, uuid::Uuid::new_v4()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "task {task}: {body}");
+            let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+            assert_eq!(
+                op.status,
+                orbit_extension::OperationStatus::Succeeded,
+                "{op:?}"
+            );
+        }
+        node.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = wake_http(&s, &failing, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Failed,
+            "{op:?}"
+        );
+
+        assert_eq!(
+            workflow_records().await,
+            before,
+            "no wake moved a task or its workflow"
+        );
+        for (task, expected) in tasks.into_iter().zip(&shown) {
+            assert_eq!(&flags(&show(&s, task).await), expected, "task {task}");
+        }
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::rpc::kind::TASK_TURN)),
+            0,
+            "no turn was sent"
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::CONN_SESSION_ISSUE)),
+            0,
+            "no Conn session was opened"
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            3,
+            "only the asleep task instances were woken"
+        );
+    })
+    .await;
+}
+
+/// The number of rows `sql` counts.
+async fn wake_count(sql: &'static str) -> i64 {
+    db::sql(sql)
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Replaces `task`'s task instance `old` by a new one that agrees with the binding in every fact: the same name, node and
+/// Project, restricted, not production, active and asleep. The binding names the new ID. `old` stays, under another name.
+/// Answers the new ID, which an AUTOINCREMENT key never gave before.
+async fn wake_replace(project: i64, task: &Value, old: i64) -> i64 {
+    let name = format!("task-{task}-wake");
+    wake_sql(
+        "UPDATE instances SET name = ?2 WHERE id = ?1",
+        old,
+        &format!("retired-{old}"),
+    )
+    .await;
+    let now = chrono::Utc::now();
+    let new = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: WAKE_NODE.into(),
+            worker_node: None,
+            name: name.clone(),
+            branch: Some(name),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::set_status(new.id, "active", now)
+        .await
+        .unwrap();
+    db::instances::restrict_guest(new.id).await.unwrap();
+    wake_sql(
+        "UPDATE instances SET power = ?2 WHERE id = ?1",
+        new.id,
+        "asleep",
+    )
+    .await;
+    db::sql("UPDATE task_instances SET instance_id = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(task.as_i64().unwrap())
+        .bind(new.id)
+        .statement()
+        .await
+        .unwrap();
+    assert_ne!(new.id, old);
+    new.id
+}
+
+/// `task`'s binding records no Instance ID, so a read shows `state` (an unbound copy found by name or none) with no
+/// `instance_id`, power, setup and Station `unknown` and no `wake`; `task:wake` naming `copy` or any other ID is refused
+/// `tasks.instance_unavailable` over HTTP and MCP.
+async fn wake_unbound_is_inert(s: &TestState, task: &Value, copy: i64, state: &str) {
+    let shown = wake_read(s, task).await;
+    assert_eq!(
+        wake_offer(&shown),
+        (state.to_owned(), false),
+        "task {task}: {}",
+        shown["hub"]
+    );
+    assert!(shown["instance_id"].is_null(), "task {task}: {shown}");
+    assert!(
+        shown["hub"]["instance_id"].is_null(),
+        "task {task}: {}",
+        shown["hub"]
+    );
+    for key in ["power", "setup", "station"] {
+        assert_eq!(
+            shown["hub"][key], "unknown",
+            "task {task}: {}",
+            shown["hub"]
+        );
+    }
+    for instance in [json!(copy), json!(1)] {
+        wake_refused_as(
+            s,
+            task,
+            &instance,
+            StatusCode::CONFLICT,
+            "tasks.instance_unavailable",
+        )
+        .await;
+    }
+}
+
+/// A real `task:start` binds the Instance only after its clone succeeded, but the restricted copy exists under the
+/// reserved name from the start. While the clone is held in `creating`, every read (HTTP, MCP, list) says `creating`
+/// with no `instance_id`, `unknown` power, setup and Station and no `wake`, and sends nothing to the node; `task:wake`
+/// naming that copy or any other ID is refused 409 and records nothing. A sibling task never reaches the copy, with the
+/// copy's ID either. Once the clone failed, the read says `failed` and still grants nothing, and so do `active` (not yet
+/// bound) and `destroying` (`removing`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_never_reaches_a_task_instance_that_is_still_being_created() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    node.create_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project, _) = wake_placing_gateway(&app).await;
+        let task = todo_task(&s, project).await;
+        let sibling = todo_task(&s, project).await;
+        // A sibling with a name reserved and no copy: its own copy is not the one being created.
+        let sibling_name = format!("task-{sibling}-sibling");
+        wake_sql(
+            "INSERT INTO task_instances (task_id, name) VALUES (?1, ?2)",
+            sibling.as_i64().unwrap(),
+            &sibling_name,
+        )
+        .await;
+        let agent = std::sync::Arc::clone(s.bus.agent().unwrap());
+        agent.hold_kind(orbit_proto::action::INSTANCE_CREATE);
+        let (status, started) = call(&s, Method::POST, &format!("{T}/{task}/start"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        agent.wait_for_held_receipt().await;
+
+        // The copy exists and is being created; the binding records no Instance.
+        let name = reserved(&task).await.unwrap();
+        let copy = db::instances::by_name(project, &name)
+            .await
+            .unwrap()
+            .expect("the restricted copy exists under the reserved name");
+        assert_eq!(copy.status, db::instances::status::CREATING);
+        assert!(show(&s, &task).await["instance_id"].is_null());
+        let sent = agent_orders(&node, None);
+        let operations = wake_count("SELECT COUNT(*) FROM operations").await;
+
+        for round in 0..3 {
+            for (read, state) in [(&task, "creating"), (&sibling, "unassigned")] {
+                let shown = wake_read(&s, read).await;
+                assert_eq!(
+                    wake_offer(&shown),
+                    (state.to_owned(), false),
+                    "round {round}, task {read}: {}",
+                    shown["hub"]
+                );
+                assert!(
+                    shown["hub"]["instance_id"].is_null(),
+                    "round {round}, task {read}: {}",
+                    shown["hub"]
+                );
+                for key in ["power", "setup", "station"] {
+                    assert_eq!(
+                        shown["hub"][key], "unknown",
+                        "round {round}, task {read}: {}",
+                        shown["hub"]
+                    );
+                }
+            }
+        }
+        // The start holds the task: a wake is refused whatever it names, over HTTP and MCP alike, and starts nothing.
+        for instance in [json!(copy.id), json!(1)] {
+            let request = uuid::Uuid::new_v4();
+            let (status, body) = wake_http_as(&s, &task, request, &instance).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(
+                matches!(code(&body), "extension.busy" | "tasks.instance_unavailable"),
+                "{body}"
+            );
+            assert!(body.get("data").is_none(), "{body}");
+            let (refused, error) = wake_tool_as(&s, &task, request, &instance).await;
+            assert!(error, "{refused}");
+            assert_eq!(
+                (&refused["status"], &refused["error"]["code"]),
+                (&json!(409), &json!(code(&body)))
+            );
+        }
+        // A sibling that holds no lock is refused as unavailable, with the copy's ID too.
+        wake_refused_as(
+            &s,
+            &sibling,
+            &json!(copy.id),
+            StatusCode::CONFLICT,
+            "tasks.instance_unavailable",
+        )
+        .await;
+        assert_eq!(
+            agent_orders(&node, None),
+            sent,
+            "reads and refusals sent nothing to the node"
+        );
+        assert_eq!(
+            wake_count("SELECT COUNT(*) FROM operations").await,
+            operations
+        );
+        assert_eq!(operations_of("tasks.wake").await, 0);
+        assert_eq!(operations_of("instance.wake").await, 0);
+        assert_eq!(
+            wake_count("SELECT COUNT(*) FROM task_wake_requests").await,
+            0
+        );
+
+        // The clone fails: the copy is `failed`, the task is not bound, and nothing grants a wake.
+        agent.hold(false);
+        s.bus.release_held();
+        let done = lifecycle_done(&app, &started["data"], "tasks.provision").await;
+        assert_eq!(
+            done.status,
+            orbit_extension::OperationStatus::Failed,
+            "{done:?}"
+        );
+        task_settled(&app, &task).await;
+        let copy = db::instances::by_name(project, &name)
+            .await
+            .unwrap()
+            .expect("a failed copy stays under the reserved name");
+        assert_eq!(copy.status, db::instances::status::FAILED);
+        assert!(show(&s, &task).await["instance_id"].is_null());
+        wake_unbound_is_inert(&s, &task, copy.id, "failed").await;
+        wake_unbound_is_inert(&s, &sibling, copy.id, "unassigned").await;
+
+        let now = chrono::Utc::now();
+        db::instances::set_status(copy.id, db::instances::status::ACTIVE, now)
+            .await
+            .unwrap();
+        db::instances::set_power(copy.id, db::instances::power::ASLEEP, now)
+            .await
+            .unwrap();
+        wake_unbound_is_inert(&s, &task, copy.id, "creating").await;
+        db::instances::set_status(copy.id, db::instances::status::DESTROYING, now)
+            .await
+            .unwrap();
+        wake_unbound_is_inert(&s, &task, copy.id, "removing").await;
+        wake_unbound_is_inert(&s, &sibling, copy.id, "unassigned").await;
+
+        assert_eq!(operations_of("tasks.wake").await, 0);
+        assert_eq!(operations_of("instance.wake").await, 0);
+        assert_eq!(
+            wake_count("SELECT COUNT(*) FROM task_wake_requests").await,
+            0
+        );
+        for kind in [
+            orbit_proto::action::INSTANCE_WAKE,
+            orbit_proto::action::CONN_SESSION_ISSUE,
+        ] {
+            assert_eq!(agent_orders(&node, Some(kind)), 0, "{kind}");
+        }
+    })
+    .await;
+}
+
+/// A binding with no Instance ID and a copy already made under its name, as a start leaves them before it records the
+/// Instance (or after a restart cut it off), reads `creating` (also `active`, not yet bound), `failed` or `removing`
+/// by the copy's status, for a started task in any status that has not ended; a copy that does not match the binding
+/// (not restricted, production, another node than the binding's host) or a task that ended is never a task instance.
+/// None of them names an Instance or grants `wake`: `task:wake` is refused `tasks.instance_unavailable` with no start
+/// holding the task, and nothing is recorded or sent to the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_reads_an_unbound_copy_by_name_and_grants_nothing() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let mut expected = Vec::new();
+        for (task_status, instance_status, power, state) in [
+            ("todo", "creating", "awake", "creating"),
+            ("todo", "active", "asleep", "creating"),
+            ("todo", "active", "awake", "creating"),
+            ("todo", "failed", "awake", "failed"),
+            ("todo", "destroying", "awake", "removing"),
+            ("running", "active", "asleep", "creating"),
+            ("running", "failed", "awake", "failed"),
+            ("cancelled", "creating", "awake", "unknown"),
+        ] {
+            let (task, copy) =
+                wake_fixture(&s, project, task_status, instance_status, power).await;
+            wake_exec(
+                "UPDATE task_instances SET instance_id = NULL, start_requested_at = '2026-12-17T00:00:00Z' WHERE task_id = ?1",
+                task.as_i64().unwrap(),
+            )
+            .await;
+            expected.push((task, copy, state));
+        }
+        // A copy that is not the binding's: another kind, unrestricted, or on another node than the host.
+        let (production, production_copy) =
+            wake_fixture(&s, project, "todo", "active", "asleep").await;
+        wake_exec(
+            "UPDATE instances SET kind = 'production' WHERE id = ?1",
+            production_copy,
+        )
+        .await;
+        let (unrestricted, unrestricted_copy) =
+            wake_fixture(&s, project, "todo", "active", "asleep").await;
+        wake_exec(
+            "DELETE FROM instance_restricted_guests WHERE instance_id = ?1",
+            unrestricted_copy,
+        )
+        .await;
+        let (elsewhere, elsewhere_copy) =
+            wake_fixture(&s, project, "todo", "active", "asleep").await;
+        wake_sql(
+            "UPDATE task_instances SET host = ?2 WHERE task_id = ?1",
+            elsewhere.as_i64().unwrap(),
+            "elsewhere",
+        )
+        .await;
+        for (task, copy) in [
+            (&production, production_copy),
+            (&unrestricted, unrestricted_copy),
+            (&elsewhere, elsewhere_copy),
+        ] {
+            wake_exec(
+                "UPDATE task_instances SET instance_id = NULL, start_requested_at = '2026-12-17T00:00:00Z' WHERE task_id = ?1",
+                task.as_i64().unwrap(),
+            )
+            .await;
+            let shown = wake_read(&s, task).await;
+            let (state, offered) = wake_offer(&shown);
+            assert!(
+                matches!(state.as_str(), "unassigned" | "unknown") && !offered,
+                "task {task}: {}",
+                shown["hub"]
+            );
+            assert!(shown["hub"]["instance_id"].is_null(), "{}", shown["hub"]);
+            for instance in [json!(copy), json!(1)] {
+                wake_refused_as(
+                    &s,
+                    task,
+                    &instance,
+                    StatusCode::CONFLICT,
+                    "tasks.instance_unavailable",
+                )
+                .await;
+            }
+        }
+
+        let records = task_records().await;
+        let operations = wake_count("SELECT COUNT(*) FROM operations").await;
+        for (task, copy, state) in &expected {
+            wake_unbound_is_inert(&s, task, *copy, state).await;
+        }
+        assert_eq!(task_records().await, records, "reads and refusals changed nothing");
+        assert_eq!(
+            wake_count("SELECT COUNT(*) FROM operations").await,
+            operations
+        );
+        assert_eq!(wake_count("SELECT COUNT(*) FROM task_wake_requests").await, 0);
+        assert_eq!(operations_of("tasks.wake").await, 0);
+        assert_eq!(agent_orders(&node, None), 0);
+    })
+    .await;
+}
+
+/// A replacement that agrees with the binding in every fact (same name, node, Project, restricted, not production) but
+/// has a new Instance ID is another task instance: a wake naming the old ID from a stale read is refused 409
+/// `tasks.instance_unavailable` over HTTP and MCP, records nothing and sends no node wake; the read names the new ID
+/// and a wake naming it succeeds, waking the new Instance only. A request_id is scoped to its task and Instance: the same
+/// request_id replays its Operation for the same pair and is `tasks.idempotency_conflict` for another task or another
+/// Instance, which consumes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_refuses_a_replaced_task_instance_and_scopes_replays_to_task_and_instance() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (task, old) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let (other, other_instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let stale = wake_read(&s, &task).await;
+        assert_eq!(wake_offer(&stale), ("asleep".to_owned(), true));
+        assert_eq!(stale["hub"]["instance_id"], json!(old));
+
+        let new = wake_replace(project, &task, old).await;
+        let shown = wake_read(&s, &task).await;
+        assert_eq!(
+            wake_offer(&shown),
+            ("asleep".to_owned(), true),
+            "{}",
+            shown["hub"]
+        );
+        assert_eq!(shown["hub"]["instance_id"], json!(new));
+        assert_eq!(shown["instance_id"], json!(new));
+
+        // The stale ID is refused, with nothing recorded or sent.
+        let records = task_records().await;
+        let operations = wake_count("SELECT COUNT(*) FROM operations").await;
+        wake_refused_as(
+            &s,
+            &task,
+            &json!(old),
+            StatusCode::CONFLICT,
+            "tasks.instance_unavailable",
+        )
+        .await;
+        assert_eq!(task_records().await, records, "the refusal changed nothing");
+        assert_eq!(
+            wake_count("SELECT COUNT(*) FROM operations").await,
+            operations
+        );
+        assert_eq!(
+            wake_count("SELECT COUNT(*) FROM task_wake_requests").await,
+            0
+        );
+        assert_eq!(agent_orders(&node, None), 0);
+
+        // The ID the read names wakes the new Instance, and only it.
+        let r1 = uuid::Uuid::new_v4();
+        let (status, body) = wake_http_as(&s, &task, r1, &json!(new)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{op:?}"
+        );
+        assert_eq!(
+            wake_result(&db::get_operation(op.id).await.unwrap().unwrap()),
+            json!({"task_id": task, "instance_id": new, "outcome": "woken"})
+        );
+        let woken: Vec<_> = s
+            .bus
+            .agent()
+            .unwrap()
+            .runs()
+            .into_iter()
+            .filter(|run| run.kind == orbit_proto::action::INSTANCE_WAKE)
+            .collect();
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0].params["instance_id"], json!(new));
+
+        // The same request_id replays for the same task and Instance, over either transport.
+        for mcp in [false, true] {
+            assert_eq!(
+                wake_via_as(&s, &task, r1, &json!(new), mcp).await,
+                (StatusCode::ACCEPTED.as_u16(), json!(op.id)),
+                "mcp {mcp}"
+            );
+        }
+        // Another Instance (the retired one, or one that never existed) or another task is a conflict that consumes nothing.
+        for mcp in [false, true] {
+            for (task, instance) in [
+                (&task, json!(old)),
+                (&task, json!(new + 1000)),
+                (&other, json!(other_instance)),
+            ] {
+                assert_eq!(
+                    wake_via_as(&s, task, r1, &instance, mcp).await,
+                    (
+                        StatusCode::CONFLICT.as_u16(),
+                        json!("tasks.idempotency_conflict")
+                    ),
+                    "task {task}, instance {instance}, mcp {mcp}"
+                );
+            }
+        }
+        assert_eq!(operations_of("tasks.wake").await, 1);
+        assert_eq!(operations_of("instance.wake").await, 1);
+        assert_eq!(
+            wake_count("SELECT COUNT(*) FROM task_wake_requests").await,
+            1
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+        // The conflicts consumed nothing: the other task wakes with a request_id of its own.
+        let (status, body) = wake_http(&s, &other, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let woken = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(woken.status, orbit_extension::OperationStatus::Succeeded);
+        assert_eq!(operations_of("tasks.wake").await, 2);
+    })
+    .await;
+}
+
+/// `instance_id` is required and must be an integer of at least 1, over HTTP and MCP alike: a body without it, with null,
+/// 0, a negative number, a string, a fraction or a boolean is refused 422 `validation_failed` and records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_requires_a_positive_integer_instance_id() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (task, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let records = task_records().await;
+        let operations = wake_count("SELECT COUNT(*) FROM operations").await;
+        for (label, value) in [
+            ("missing", None),
+            ("null", Some(Value::Null)),
+            ("zero", Some(json!(0))),
+            ("negative", Some(json!(-3))),
+            ("string", Some(json!(instance.to_string()))),
+            ("fraction", Some(json!(1.5))),
+            ("boolean", Some(json!(true))),
+        ] {
+            let mut body = json!({"request_id": uuid::Uuid::new_v4()});
+            if let Some(value) = value {
+                body["instance_id"] = value;
+            }
+            let (status, refused) = call(
+                &s,
+                Method::POST,
+                &format!("{T}/{task}/wake"),
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(
+                (status, code(&refused)),
+                (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+                "{label}: {refused}"
+            );
+            assert!(refused.get("data").is_none(), "{label}: {refused}");
+            let mut arguments = body;
+            arguments["task"] = task.clone();
+            let (refused, error) = tool(&s, "task-wake", arguments).await;
+            assert!(error, "{label}: {refused}");
+            assert_eq!(refused["status"], 422, "{label}: {refused}");
+        }
+        assert_eq!(task_records().await, records, "refusals changed nothing");
+        assert_eq!(
+            wake_count("SELECT COUNT(*) FROM operations").await,
+            operations
+        );
+        assert_eq!(
+            wake_count("SELECT COUNT(*) FROM task_wake_requests").await,
+            0
+        );
+        assert_eq!(agent_orders(&node, None), 0);
+
+        // An integer of at least 1 is accepted.
+        let (status, body) = wake_http_as(&s, &task, uuid::Uuid::new_v4(), &json!(instance)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        lifecycle_done(&app, &body["data"], "tasks.wake").await;
+    })
+    .await;
+}
+
+/// One `task:wake` over HTTP with an `Idempotency-Key`: the status and the body.
+async fn wake_keyed(
+    s: &TestState,
+    task: &Value,
+    key: &str,
+    request: uuid::Uuid,
+    instance: i64,
+) -> (StatusCode, Value) {
+    let response = s
+        .app
+        .request(Method::POST, format!("{T}/{task}/wake"))
+        .with_ip(crate::api::tests::SERVING_IP)
+        .header("Idempotency-Key", key)
+        .json(json!({"request_id": request, "instance_id": instance}))
+        .await;
+    let status = response.status();
+    (status, serde_json::from_str(&response.text()).unwrap())
+}
+
+/// A request cut off where its wake is bound to it (the database refuses the request row, as a failed write does)
+/// fails with `500 internal` and leaves nothing: the Operation, an HTTP request's `Idempotency-Key` receipt, the request
+/// row and the task's running wake are written in one transaction that rolls back whole, and nothing reaches the node.
+/// This holds for the wake of a sleeping task instance (dispatched) and for the answer that one is already awake
+/// (settled), over HTTP with a real `Idempotency-Key` and over MCP. Once the fault is gone, the identical request (the
+/// same key, request_id, task and instance) starts exactly one Operation with at most one node wake, and every repeat on
+/// either transport replays it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_interrupted_at_the_admit_boundary_wakes_nothing_and_a_retry_starts_once() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        for (power, outcome, wakes) in [("asleep", "woken", 1), ("awake", "already_awake", 0)] {
+            for mcp in [false, true] {
+                let (task, instance) =
+                    wake_fixture(&s, project, "waiting_for_review", "active", power).await;
+                let request = uuid::Uuid::new_v4();
+                let key = format!("wake-{request}");
+                let wake_orders = agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE));
+                let operations = operations_of("tasks.wake").await;
+                let all_operations = wake_count("SELECT COUNT(*) FROM operations").await;
+                let receipts = wake_count("SELECT COUNT(*) FROM operation_idempotency_keys").await;
+                let requests = wake_count("SELECT COUNT(*) FROM task_wake_requests").await;
+                db::sql("CREATE TRIGGER t202_fail BEFORE INSERT ON task_wake_requests BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+                    .unwrap()
+                    .statement()
+                    .await
+                    .unwrap();
+
+                let send = async |mcp: bool| -> (u16, Value) {
+                    if mcp {
+                        wake_via_as(&s, &task, request, &json!(instance), true).await
+                    } else {
+                        let (status, body) = wake_keyed(&s, &task, &key, request, instance).await;
+                        if status == StatusCode::ACCEPTED {
+                            (status.as_u16(), body["data"]["id"].clone())
+                        } else {
+                            (status.as_u16(), json!(code(&body)))
+                        }
+                    }
+                };
+                assert_eq!(
+                    send(mcp).await,
+                    (StatusCode::INTERNAL_SERVER_ERROR.as_u16(), json!("internal")),
+                    "{power} mcp {mcp}"
+                );
+                // Nothing of the request is left: no Operation, receipt, request row or running wake, nothing sent.
+                assert_eq!(operations_of("tasks.wake").await, operations);
+                assert_eq!(wake_count("SELECT COUNT(*) FROM operations").await, all_operations);
+                assert_eq!(
+                    wake_count("SELECT COUNT(*) FROM operation_idempotency_keys").await,
+                    receipts,
+                    "no Idempotency-Key receipt"
+                );
+                assert_eq!(wake_count("SELECT COUNT(*) FROM task_wake_requests").await, requests);
+                assert_eq!(
+                    db::sql(
+                        "SELECT COUNT(*) FROM task_instances WHERE task_id = ?1 AND wake_operation_id IS NOT NULL"
+                    )
+                    .unwrap()
+                    .bind(task.as_i64().unwrap())
+                    .scalar::<i64>()
+                    .await
+                    .unwrap(),
+                    Some(0),
+                    "no running wake is mapped"
+                );
+                assert_eq!(
+                    agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+                    wake_orders,
+                    "nothing was sent to the node"
+                );
+
+                // The fault is gone: the identical request starts one Operation.
+                db::sql("DROP TRIGGER t202_fail")
+                    .unwrap()
+                    .statement()
+                    .await
+                    .unwrap();
+                let (status, id) = send(mcp).await;
+                assert_eq!(status, StatusCode::ACCEPTED.as_u16(), "{id}");
+                let op = lifecycle_done(&app, &json!({"kind": "tasks.wake", "id": id}), "tasks.wake").await;
+                assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded, "{op:?}");
+                assert_eq!(
+                    wake_result(&db::get_operation(op.id).await.unwrap().unwrap())["outcome"],
+                    outcome
+                );
+                assert_eq!(operations_of("tasks.wake").await, operations + 1);
+                assert_eq!(
+                    agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+                    wake_orders + wakes
+                );
+                assert_eq!(wake_count("SELECT COUNT(*) FROM task_wake_requests").await, requests + 1);
+                assert_eq!(
+                    wake_count("SELECT COUNT(*) FROM operation_idempotency_keys").await,
+                    receipts + i64::from(!mcp),
+                    "the key's receipt names the one Operation"
+                );
+                // Every repeat replays it: the keyed HTTP request, MCP, and HTTP without a key.
+                for _ in 0..2 {
+                    for repeat in [false, true] {
+                        assert_eq!(send(repeat).await, (StatusCode::ACCEPTED.as_u16(), id.clone()));
+                    }
+                    assert_eq!(
+                        wake_via_as(&s, &task, request, &json!(instance), false).await,
+                        (StatusCode::ACCEPTED.as_u16(), id.clone())
+                    );
+                }
+                assert_eq!(operations_of("tasks.wake").await, operations + 1);
+                assert_eq!(
+                    agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+                    wake_orders + wakes,
+                    "exactly one dispatch"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+/// A wake that was accepted and mapped, then cut off by a Gateway restart while its node wake was still running, ends
+/// `failed`: the same request_id replays that Operation (202, the same ID, `failed`) over HTTP and MCP, however often, and
+/// sends no second node wake; a new request_id on the still sleeping task instance starts a fresh wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_replays_a_cut_off_wake_after_a_restart_and_a_new_request_starts_a_fresh_one() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (task, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let agent = std::sync::Arc::clone(s.bus.agent().unwrap());
+        agent.hold_kind(orbit_proto::action::INSTANCE_WAKE);
+        let r1 = uuid::Uuid::new_v4();
+        let (status, first) = wake_http(&s, &task, r1).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        agent.wait_for_held_receipt().await;
+        let running: uuid::Uuid = first["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            db::get_operation(running).await.unwrap().unwrap().status,
+            db::Status::Running
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+
+        // The Gateway restarts while the node wake runs: the wake is cut off and ends failed.
+        crate::operations::resume(&s).await.unwrap();
+        crate::extensions::reconcile_runtime("tasks").await;
+        assert_eq!(
+            db::get_operation(running).await.unwrap().unwrap().status,
+            db::Status::Failed
+        );
+        for _ in 0..2 {
+            for mcp in [false, true] {
+                assert_eq!(
+                    wake_via_as(&s, &task, r1, &json!(instance), mcp).await,
+                    (StatusCode::ACCEPTED.as_u16(), json!(running)),
+                    "mcp {mcp}"
+                );
+            }
+        }
+        let (status, again) = wake_http_as(&s, &task, r1, &json!(instance)).await;
+        assert_eq!(
+            (status, &again["data"]["id"], &again["data"]["status"]),
+            (StatusCode::ACCEPTED, &json!(running), &json!("failed")),
+            "{again}"
+        );
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1,
+            "a replay sends no second node wake"
+        );
+        assert_eq!(operations_of("tasks.wake").await, 1);
+        assert_eq!(
+            wake_offer(&wake_read(&s, &task).await),
+            ("asleep".to_owned(), true),
+            "a cut off wake is not waking"
+        );
+
+        // A new request_id starts a fresh wake, which the node serves now.
+        agent.hold(false);
+        let r2 = uuid::Uuid::new_v4();
+        let (status, body) = wake_http_as(&s, &task, r2, &json!(instance)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_ne!(body["data"]["id"], json!(running));
+        let fresh = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(
+            fresh.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{fresh:?}"
+        );
+        assert_eq!(operations_of("tasks.wake").await, 2);
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            2
+        );
+        assert_eq!(
+            wake_via_as(&s, &task, r1, &json!(instance), true).await,
+            (StatusCode::ACCEPTED.as_u16(), json!(running)),
+            "the first request_id still replays the failed wake"
+        );
+        assert_eq!(
+            wake_offer(&wake_read(&s, &task).await),
+            ("awake".to_owned(), false)
+        );
     })
     .await;
 }
@@ -2667,4 +5482,106 @@ async fn ids_from(base: i64, table: &str) {
         .statement()
         .await
         .unwrap();
+}
+
+/// Reads never pull agent metrics or open a Conn session. An awake running task and its running subtask have agents
+/// with persisted Conn conversations on the task instance's live environment, and nothing was pulled before (a cold
+/// start). Repeated detail, list and agent-list reads over HTTP and MCP, and the updates drained after them, send no
+/// call or order to the node, no `task_metrics` and no Conn session, and answer the stored records unchanged. A workflow
+/// checkpoint still pulls (see the live provisioning test).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_reads_of_an_awake_task_with_conversations_never_pull_metrics_or_open_sessions() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (code, body) = create(
+            &s,
+            json!({"project_id": project, "title": "Group", "brief": READY,
+                "subtasks": [
+                    {"title": "Sub", "brief": READY, "deliverables": command()},
+                    {"title": "Other", "brief": READY, "deliverables": command()},
+                ]}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body}");
+        let task = body["data"]["id"].clone();
+        let subtask = body["data"]["subtasks"][0]["id"].clone();
+        let instance = wake_bind(project, &task, "running", "active", "awake").await;
+        let id = task.as_i64().unwrap();
+        let now = chrono::Utc::now();
+        db::conn::reserve(instance, WAKE_NODE, "127.0.0.1", (11000, 11001), now)
+            .await
+            .unwrap()
+            .unwrap();
+        db::conn::set_environment_id(instance, &format!("env-{instance}"), now)
+            .await
+            .unwrap();
+        db::sql("UPDATE tasks SET status = 'running' WHERE id = ?1")
+            .unwrap()
+            .bind(subtask.as_i64().unwrap())
+            .statement()
+            .await
+            .unwrap();
+        for (scope, scope_kind, thread) in [
+            (id, "per_task_group", "agent-group"),
+            (subtask.as_i64().unwrap(), "per_subtask", "agent-sub"),
+        ] {
+            db::sql(
+                "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state,
+                    environment_id, conversation_id, created_at)
+                 VALUES (?1, ?2, 'implementer', ?3, 'codex', 'gpt-6.2-sol', 'high', 'working', ?4, ?5,
+                    '2026-01-01 00:00:00+00:00')",
+            )
+            .unwrap()
+            .bind(id)
+            .bind(scope)
+            .bind(scope_kind)
+            .bind(format!("env-{instance}"))
+            .bind(thread)
+            .statement()
+            .await
+            .unwrap();
+        }
+        wake_updates(&app).await;
+        let records = task_records().await;
+        let workflow = workflow_records().await;
+        let (_, group_agents) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+        let (_, sub_agents) = call(&s, Method::GET, &format!("{T}/{subtask}/agents"), None).await;
+        assert_eq!(group_agents["data"].as_array().unwrap().len(), 2, "{group_agents}");
+        // A subtask lists its own agent and the group's.
+        assert_eq!(sub_agents["data"].as_array().unwrap().len(), 2, "{sub_agents}");
+        assert_eq!(agent_orders(&node, None), 0, "{:?}", node.orders.lock().unwrap());
+
+        for _ in 0..3 {
+            for read in [&task, &subtask] {
+                let shown = show(&s, read).await;
+                let (tool_shown, error) = tool(&s, "task-show", json!({"task": read})).await;
+                assert!(!error, "{tool_shown}");
+                assert_eq!(tool_shown["data"], shown);
+                let (status, agents) =
+                    call(&s, Method::GET, &format!("{T}/{read}/agents"), None).await;
+                assert_eq!(status, StatusCode::OK, "{agents}");
+                let (tool_agents, error) = tool(&s, "task-agent-list", json!({"task": read})).await;
+                assert!(!error, "{tool_agents}");
+                assert_eq!(tool_agents, agents);
+                let stored = if read == &task { &group_agents } else { &sub_agents };
+                assert_eq!(&agents, stored, "a read answers the stored records");
+            }
+            assert_eq!(wake_read(&s, &task).await["hub"]["instance_state"], "awake");
+            let (status, listed) = call(&s, Method::GET, &format!("{T}?limit=200"), None).await;
+            assert_eq!(status, StatusCode::OK, "{listed}");
+            let (_, error) = tool(&s, "task-list", json!({"limit": 200})).await;
+            assert!(!error);
+        }
+        assert!(wake_updates(&app).await.is_empty(), "reads publish no update");
+
+        assert_eq!(agent_orders(&node, None), 0, "{:?}", node.orders.lock().unwrap());
+        assert_eq!(agent_orders(&node, Some(orbit_proto::rpc::kind::TASK_METRICS)), 0);
+        assert_eq!(agent_orders(&node, Some(orbit_proto::action::CONN_SESSION_ISSUE)), 0);
+        assert_eq!(operations_of("conn.session_hold").await, 0);
+        assert_eq!(task_records().await, records);
+        assert_eq!(workflow_records().await, workflow);
+    })
+    .await;
 }

@@ -7,16 +7,28 @@
 //! caller releases the task lock. The wake runs as its own internal Operation, `tasks.wake`, which holds only the
 //! task's wake key. When the wake ends, it takes the task lock again and resumes the pending step, or flags
 //! `wake_failed` and keeps the step for `task:start`.
+//!
+//! `task:wake` (`task/wake`) asks for the same wake on request. It shares the task's one `tasks.wake` Operation: a wake
+//! that a step or another request started is answered, never doubled. A wake that only explicit requests asked for
+//! resumes no step, clears no flag and parks nothing when it ends. Reads derive `hub.instance_state` here
+//! ([`observe`]) from records only, without a lock, a wake or a Conn session.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
-use orbit_extension::{Host, HostResult, Refusal, task_merge::TaskMergeQueue};
+use orbit_extension::{
+    AdmitOperation, Caller, Host, HostLock, HostResult, InstanceFacts, OperationOutput,
+    OperationStatus, Refusal, task_merge::TaskMergeQueue,
+};
+use orbit_gateway_operations::task::TaskInstanceState;
+use serde::Serialize;
+use serde_json::Value;
+use uuid::Uuid;
 
 use crate::{
     SLUG,
     model::{AttentionReason, TaskStatus},
-    store::{self, Row},
+    store::{self, Row, TaskInstance},
     tasks, workflow,
 };
 
@@ -89,48 +101,196 @@ async fn run(task: i64) -> HostResult<()> {
         .map_err(|_| Refusal::new(500, "internal", "The Gateway Host is unavailable."))?
         .into();
     let lock = host.lock(SLUG, &format!("wake:{task}")).await?;
-    if !store::wake_requested(task).await? {
+    let _start = host.lock(SLUG, &start_key(task)).await?;
+    // A wake that `task:wake` started without the wake key runs already: its end resumes the waiting steps.
+    if !store::wake_requested(task).await? || running(&*host, task).await?.is_some() {
         return Ok(());
     }
-    let worker = Arc::clone(&host);
-    host.start_internal_operation(
-        KIND,
-        lock,
-        Box::pin(async move { wake(&worker, task).await }),
-    )
-    .await?;
+    begin(&host, task, lock, None).await?;
     Ok(())
 }
 
+/// The short claim under which a wake Operation starts and records itself, so one wake runs per task. Nothing waits for
+/// anything else while it holds this claim.
+fn start_key(task: i64) -> String {
+    format!("wake:{task}:start")
+}
+
+/// The `task:wake` request a `tasks.wake` Operation answers: its `request_id` and the task instance it named.
+#[derive(Debug, Clone, Copy)]
+struct Request {
+    id: Uuid,
+    instance: i64,
+}
+
+impl Request {
+    /// Records, in the caller's transaction, that this request on `task` answered `operation`.
+    async fn record(self, task: i64, operation: Uuid) -> HostResult<()> {
+        store::record_wake_request(
+            &self.id.to_string(),
+            task,
+            self.instance,
+            &operation.to_string(),
+            Utc::now(),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// Starts task `task`'s `tasks.wake` Operation, holding `lock` until it ends. The transaction that records the Operation
+/// (and a keyed request's `Idempotency-Key`) also records it as the task's running wake and, for `task:wake`, binds the
+/// request to it; only then is the wake dispatched. A failure there rolls all of it back with nothing sent. A wake for `request` wakes only the task instance it named. Called
+/// with [`start_key`] held, after [`running`] found none.
+async fn begin(
+    host: &Arc<dyn Host>,
+    task: i64,
+    lock: HostLock,
+    request: Option<Request>,
+) -> HostResult<Uuid> {
+    let worker = Arc::clone(host);
+    // Runs in the transaction that records the Operation.
+    let admit: AdmitOperation = Box::new(move |operation| {
+        Box::pin(async move {
+            store::set_wake_operation(task, Some(&operation.to_string())).await?;
+            if let Some(request) = request {
+                request.record(task, operation).await?;
+                workflow::changed(task).await?;
+            }
+            Ok(())
+        })
+    });
+    let expected = request.map(|request| request.instance);
+    let operation = host
+        .start_admitted_internal_operation(
+            KIND,
+            lock,
+            admit,
+            Box::pin(async move { wake(&worker, task, expected).await }),
+        )
+        .await?;
+    Ok(operation.id)
+}
+
+/// Task `task`'s `tasks.wake` Operation while it runs. A recorded Operation that ended, or that a
+/// Gateway restart cut off, is none.
+pub(crate) async fn running(host: &dyn Host, task: i64) -> HostResult<Option<Uuid>> {
+    let Some(id) = store::wake_operation(task)
+        .await?
+        .and_then(|id| id.parse::<Uuid>().ok())
+    else {
+        return Ok(None);
+    };
+    Ok(host
+        .operation(id)
+        .await?
+        .filter(|op| op.status == OperationStatus::Running)
+        .map(|op| op.id))
+}
+
+/// Whether a task wake is requested or running for task `task`: the `waking` state.
+async fn pending(host: &dyn Host, task: i64) -> HostResult<bool> {
+    Ok(store::wake_requested(task).await? || running(host, task).await?.is_some())
+}
+
+/// The result of a `tasks.wake` Operation.
+#[derive(Debug, Serialize)]
+struct Output {
+    task_id: i64,
+    instance_id: Option<i64>,
+    outcome: Outcome,
+}
+
+/// How a `tasks.wake` Operation ended well.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    /// The wake ran.
+    Woken,
+    /// The task instance was awake: nothing was sent to the node.
+    AlreadyAwake,
+    /// A macOS task VM, which cannot sleep: nothing was sent to the node.
+    NeverSleeps,
+}
+
 /// The `tasks.wake` Operation: wakes the task instance without the task lock, then takes the lock and resumes the
-/// steps that waited, or flags `wake_failed`. An end of a merged task that the wake held off runs once it is over.
-async fn wake(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
-    let woken = wake_and_resume(host, task).await;
+/// steps that waited, or flags `wake_failed`. A wake no step waits for (only `task:wake` asked for it, or the task ended
+/// meanwhile) changes nothing on the task: its result or error is the whole answer. An end of a merged task that the wake
+/// held off runs once it is over.
+///
+/// A wake that `task:wake` started (`expected`) first checks that the task still names the task instance the request
+/// named; if it was replaced since, nothing is sent and the Operation fails with `tasks.instance_unavailable`.
+pub(crate) async fn wake(
+    host: &Arc<dyn Host>,
+    task: i64,
+    expected: Option<i64>,
+) -> HostResult<OperationOutput> {
+    let woken = wake_and_resume(host, task, expected).await;
     crate::merged::after_hold(task).await?;
     woken
 }
 
-async fn wake_and_resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+async fn wake_and_resume(
+    host: &Arc<dyn Host>,
+    task: i64,
+    expected: Option<i64>,
+) -> HostResult<OperationOutput> {
     let instance = store::task_instance(task)
         .await?
         .and_then(|binding| binding.instance_id);
+    if let Some(expected) = expected
+        && instance != Some(expected)
+    {
+        return replaced(host, task).await;
+    }
     let woken = match instance {
         Some(instance) => host.instance_wake(instance).await,
         None => Ok(()),
     };
+    let output = || {
+        OperationOutput::new(Output {
+            task_id: task,
+            instance_id: instance,
+            outcome: Outcome::Woken,
+        })
+    };
     let lock = host.lock(SLUG, &task.to_string()).await?;
     // A cancel or completion that ran meanwhile ended the request with the task.
     if !store::wake_requested(task).await? {
-        return Ok(());
+        tasks::transaction(async { Ok(store::set_wake_operation(task, None).await?) }).await?;
+        drop(lock);
+        if let Err(error) = tasks::transaction(async { workflow::changed(task).await }).await {
+            tracing::warn!(task, code = error.code, "Could not announce the wake's end");
+        }
+        return match woken {
+            Ok(()) => output(),
+            Err(error) => {
+                tracing::warn!(task, code = error.code, "Could not wake the task instance");
+                Err(error)
+            }
+        };
     }
     // A merged task that only waits resumes nothing: its end follows the wake.
     let row = tasks::find(task).await?;
     if row.merged_at.is_some() && tasks::status_of(&row)? == TaskStatus::WaitingForReview {
-        tasks::transaction(async { Ok(store::clear_wake(task).await?) }).await?;
-        return Ok(());
+        tasks::transaction(async {
+            store::clear_wake(task).await?;
+            store::set_wake_operation(task, None).await?;
+            workflow::changed(task).await
+        })
+        .await?;
+        drop(lock);
+        return match woken {
+            Ok(()) => output(),
+            Err(error) => {
+                tracing::warn!(task, code = error.code, "Could not wake the task instance");
+                Err(error)
+            }
+        };
     }
     tasks::transaction(async {
         store::clear_wake(task).await?;
+        store::set_wake_operation(task, None).await?;
         match &woken {
             Ok(()) => {
                 if flagged(&tasks::find(task).await?) {
@@ -180,7 +340,24 @@ async fn wake_and_resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
             "Could not look at parking the woken task"
         );
     }
-    Ok(())
+    output()
+}
+
+/// Ends a `task:wake` wake whose task instance was replaced before it ran: sends nothing, clears the running wake and,
+/// when a step waits for a wake, starts that wake for the task instance the task names now.
+async fn replaced(host: &Arc<dyn Host>, task: i64) -> HostResult<OperationOutput> {
+    let lock = host.lock(SLUG, &task.to_string()).await?;
+    tasks::transaction(async {
+        store::set_wake_operation(task, None).await?;
+        workflow::changed(task).await
+    })
+    .await?;
+    let waiting = store::wake_requested(task).await?;
+    drop(lock);
+    if waiting {
+        start(task);
+    }
+    Err(unavailable())
 }
 
 async fn clear_flag(task: i64) -> HostResult<()> {
@@ -199,4 +376,356 @@ pub(crate) fn flagged(task: &Row) -> bool {
     task.attention
         .as_ref()
         .is_some_and(|attention| attention.reason == AttentionReason::WakeFailed)
+}
+
+// ---- reads ----
+
+/// What a read reports about a top-level task's task instance: its state, and its facts when they match the task's
+/// binding. Records only: no lock, no wake, no Conn session.
+pub(crate) struct Observed {
+    pub state: TaskInstanceState,
+    pub facts: Option<InstanceFacts>,
+}
+
+impl Observed {
+    /// The verified task instance's ID that the state describes: none for `unknown`, even when its records match.
+    pub(crate) fn instance_id(&self) -> Option<i64> {
+        self.facts
+            .as_ref()
+            .filter(|_| self.state != TaskInstanceState::Unknown)
+            .map(|facts| facts.id)
+    }
+
+    fn unknown() -> Self {
+        Self {
+            state: TaskInstanceState::Unknown,
+            facts: None,
+        }
+    }
+}
+
+/// Whether Instance `facts` is still the task instance that `binding` names for `task`: the same ID, Project, node and
+/// name, a restricted copy and not a production Instance.
+fn matches(task: &Row, binding: &TaskInstance, id: i64, facts: &InstanceFacts) -> bool {
+    facts.id == id && copy_of(task, binding, facts)
+}
+
+/// Whether Instance `facts` is the restricted copy reserved for `task` under `binding`'s name, whatever its ID.
+fn copy_of(task: &Row, binding: &TaskInstance, facts: &InstanceFacts) -> bool {
+    facts.project_id == task.project_id
+        && binding.host.as_ref().is_none_or(|node| node == &facts.node)
+        && facts.name == binding.name
+        && facts.restricted
+        && !facts.production
+}
+
+/// Derives `hub.instance_state` for top-level task `task` in `status` with its `binding`. Anything unreadable,
+/// contradictory or mismatched is `unknown`, which offers nothing.
+pub(crate) async fn observe(
+    host: &dyn Host,
+    task: &Row,
+    status: TaskStatus,
+    binding: Option<&TaskInstance>,
+) -> Observed {
+    if status.ended() {
+        return Observed::unknown();
+    }
+    let Some((binding, id)) = binding.and_then(|b| b.instance_id.map(|id| (b, id))) else {
+        if let Some(state) = unbound(host, task, binding).await {
+            return Observed { state, facts: None };
+        }
+        // `provisioned` records the Instance and moves the task on together: a started task without one is contradictory.
+        return Observed {
+            state: if matches!(status, TaskStatus::Backlog | TaskStatus::Todo) {
+                TaskInstanceState::Unassigned
+            } else {
+                TaskInstanceState::Unknown
+            },
+            facts: None,
+        };
+    };
+    let facts = match host.instance(id).await {
+        Ok(Some(facts)) => facts,
+        Ok(None) => {
+            return Observed {
+                state: TaskInstanceState::Missing,
+                facts: None,
+            };
+        }
+        Err(_) => return Observed::unknown(),
+    };
+    if !matches(task, binding, id, &facts) {
+        return Observed::unknown();
+    }
+    let state = match facts.status.as_str() {
+        "creating" => TaskInstanceState::Creating,
+        "failed" => TaskInstanceState::Failed,
+        "destroying" => TaskInstanceState::Removing,
+        "active" if matches!(facts.power.as_str(), "awake" | "asleep") => {
+            match pending(host, task.id).await {
+                Ok(true) => TaskInstanceState::Waking,
+                Ok(false) if facts.power == "awake" => TaskInstanceState::Awake,
+                Ok(false) => TaskInstanceState::Asleep,
+                Err(_) => TaskInstanceState::Unknown,
+            }
+        }
+        _ => TaskInstanceState::Unknown,
+    };
+    Observed {
+        state,
+        facts: Some(facts),
+    }
+}
+
+/// The state of the copy a start reserved under `binding`'s name before `provisioned` recorded its ID: the clone runs,
+/// failed or is being rolled back. Read by Project and name for this answer only; it grants nothing, so the read keeps no
+/// facts and no ID of it.
+async fn unbound(
+    host: &dyn Host,
+    task: &Row,
+    binding: Option<&TaskInstance>,
+) -> Option<TaskInstanceState> {
+    let binding = binding.filter(|binding| binding.instance_id.is_none())?;
+    let copy = host
+        .instance_named(task.project_id, &binding.name)
+        .await
+        .ok()
+        .flatten()
+        .filter(|copy| copy_of(task, binding, copy))?;
+    Some(match copy.status.as_str() {
+        "creating" | "active" => TaskInstanceState::Creating,
+        "failed" => TaskInstanceState::Failed,
+        "destroying" => TaskInstanceState::Removing,
+        _ => TaskInstanceState::Unknown,
+    })
+}
+
+/// Whether a read offers `wake`: a sleeping Linux task instance that no Operation holds. The caller's Gateway access is
+/// checked before.
+pub(crate) fn offered(observed: &Observed, binding: Option<&TaskInstance>) -> bool {
+    observed.state == TaskInstanceState::Asleep
+        && observed.facts.as_ref().is_some_and(|facts| !facts.busy)
+        && binding.is_some_and(|binding| binding.host.is_none())
+}
+
+// ---- task:wake ----
+
+/// The validated body of `task:wake`: the caller's `request_id` and the task instance it read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Input {
+    pub request_id: Uuid,
+    pub instance_id: i64,
+}
+
+impl Input {
+    pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
+        let value: Value = serde_json::from_slice(body).map_err(|_| {
+            crate::validation("Send a JSON object with request_id and instance_id.")
+        })?;
+        let Some(map) = value.as_object() else {
+            return Err(crate::validation("body: must be a JSON object"));
+        };
+        let mut errors = crate::deliverable::Errors::default();
+        for key in map.keys() {
+            if key != "request_id" && key != "instance_id" {
+                errors.add(key.clone(), "is not a task:wake field");
+            }
+        }
+        let request_id = match map.get("request_id") {
+            Some(Value::String(text)) => match Uuid::parse_str(text) {
+                Ok(id) if !id.is_nil() => Some(id),
+                _ => {
+                    errors.add("request_id", "must be a non-nil UUID");
+                    None
+                }
+            },
+            None | Some(Value::Null) => {
+                errors.add("request_id", "is required");
+                None
+            }
+            Some(_) => {
+                errors.add("request_id", "must be a UUID string");
+                None
+            }
+        };
+        let instance_id = match map.get("instance_id") {
+            Some(Value::Number(number)) => match number.as_i64() {
+                Some(id) if id >= 1 => Some(id),
+                _ => {
+                    errors.add("instance_id", "must be a positive integer");
+                    None
+                }
+            },
+            None | Some(Value::Null) => {
+                errors.add("instance_id", "is required");
+                None
+            }
+            Some(_) => {
+                errors.add("instance_id", "must be a positive integer");
+                None
+            }
+        };
+        errors.finish()?;
+        let (Some(request_id), Some(instance_id)) = (request_id, instance_id) else {
+            unreachable!("a missing field added an error");
+        };
+        Ok(Self {
+            request_id,
+            instance_id,
+        })
+    }
+
+    fn request(self) -> Request {
+        Request {
+            id: self.request_id,
+            instance: self.instance_id,
+        }
+    }
+}
+
+fn unavailable() -> Refusal {
+    Refusal::conflict(
+        "tasks.instance_unavailable",
+        "The task has no task instance that can be woken: it has ended, never had one, or its task instance is being created, failed, is being removed, is missing, cannot be verified or was replaced. Read the task again.",
+    )
+}
+
+/// The write needs the Gateway access of the other task lifecycle commands, which reaches every node and with it the
+/// node access `instance:wake` needs. Checked again under the task lock.
+async fn authorize(host: &dyn Host, caller: &Caller) -> HostResult<()> {
+    if host.gateway_access(caller).await? {
+        Ok(())
+    } else {
+        Err(Refusal::new(
+            403,
+            "node_access.required",
+            "Waking a task needs Gateway access and node access to its task instance's node.",
+        ))
+    }
+}
+
+/// The Operation `input`'s `request_id` answered before, whatever happened since; a conflict when it named another task
+/// or another task instance.
+async fn replay(
+    host: &dyn Host,
+    task: i64,
+    input: Input,
+) -> HostResult<Option<axum::response::Response>> {
+    let Some(recorded) = store::wake_request(&input.request_id.to_string()).await? else {
+        return Ok(None);
+    };
+    if recorded.task != task || recorded.instance != input.instance_id {
+        return Err(Refusal::conflict(
+            "tasks.idempotency_conflict",
+            "This request_id was already used for another task or task instance.",
+        ));
+    }
+    let operation = recorded
+        .operation
+        .parse()
+        .map_err(|_| crate::database_error(laravel::Error::msg("stored wake operation")))?;
+    host.accepted_operation(operation)
+        .await?
+        .map(Some)
+        .ok_or_else(|| Refusal::new(500, "internal", "The wake's Operation is missing."))
+}
+
+/// A `tasks.wake` Operation that succeeds at once with `outcome`, for a task instance that needs no wake. `request` is
+/// bound to it before it is dispatched. Answers once it is recorded as ended, so the caller gets it settled.
+async fn settled(
+    host: &Arc<dyn Host>,
+    task: i64,
+    request: Request,
+    outcome: Outcome,
+) -> HostResult<Uuid> {
+    let output = OperationOutput::new(Output {
+        task_id: task,
+        instance_id: Some(request.instance),
+        outcome,
+    })?;
+    // Runs in the transaction that records the Operation.
+    let admit: AdmitOperation =
+        Box::new(move |operation| Box::pin(async move { request.record(task, operation).await }));
+    let operation = host
+        .start_admitted_internal_operation(
+            KIND,
+            HostLock::new(()),
+            admit,
+            Box::pin(async move { Ok(output) }),
+        )
+        .await?;
+    host.wait_operation(operation.id, Duration::from_secs(10))
+        .await?;
+    Ok(operation.id)
+}
+
+/// `task:wake`: wakes task `id`'s sleeping task instance on request, sharing the task's one `tasks.wake` Operation, and
+/// never advances the task. Every condition, the task instance's identity included, is read again under the task lock;
+/// a refusal records nothing. The request is bound to its Operation before anything is dispatched.
+pub(crate) async fn explicit(
+    host: Arc<dyn Host>,
+    caller: &Caller,
+    id: i64,
+    input: Input,
+) -> HostResult<axum::response::Response> {
+    let task = tasks::find(id).await?;
+    if task.parent_id.is_some() {
+        return Err(Refusal::conflict(
+            "tasks.subtask_lifecycle",
+            "Wake the top-level task.",
+        ));
+    }
+    authorize(&*host, caller).await?;
+    if let Some(answer) = replay(&*host, id, input).await? {
+        return Ok(answer);
+    }
+    // Concurrent deliveries of one request_id, on any task, are serialized; the later one replays the first.
+    let _request = host.try_lock(SLUG, &format!("wake-request:{}", input.request_id))?;
+    let lock = host.try_lock(SLUG, &id.to_string())?;
+    if let Some(answer) = replay(&*host, id, input).await? {
+        return Ok(answer);
+    }
+    authorize(&*host, caller).await?;
+    let task = tasks::find(id).await?;
+    let binding = store::task_instance(id).await?;
+    let observed = observe(&*host, &task, tasks::status_of(&task)?, binding.as_ref()).await;
+    let (Some(binding), Some(facts)) = (binding, observed.facts) else {
+        return Err(unavailable());
+    };
+    // A task instance replaced since the caller's read, however consistent, is not the one it asked to wake.
+    if facts.id != input.instance_id
+        || !matches!(
+            observed.state,
+            TaskInstanceState::Asleep | TaskInstanceState::Waking | TaskInstanceState::Awake
+        )
+    {
+        return Err(unavailable());
+    }
+    let request = input.request();
+    let start = host.lock(SLUG, &start_key(id)).await?;
+    let operation = if let Some(running) = running(&*host, id).await? {
+        tasks::transaction(async { request.record(id, running).await }).await?;
+        running
+    } else if binding.host.is_some() {
+        settled(&host, id, request, Outcome::NeverSleeps).await?
+    } else if store::wake_requested(id).await? || !(facts.busy || facts.power == "awake") {
+        // A step waits for a wake that has not started yet, or the task instance sleeps. A step's own start that holds
+        // the wake key waits behind this claim and then finds this wake running.
+        let wake = host
+            .try_lock(SLUG, &format!("wake:{id}"))
+            .unwrap_or_else(|_| HostLock::new(()));
+        begin(&host, id, wake, Some(request)).await?
+    } else if facts.busy {
+        return Err(Refusal::conflict(
+            "instance.lifecycle_busy",
+            "Another Operation holds the task instance. Repeat the request once it ends.",
+        ));
+    } else {
+        settled(&host, id, request, Outcome::AlreadyAwake).await?
+    };
+    drop(start);
+    drop(lock);
+    host.accepted_operation(operation)
+        .await?
+        .ok_or_else(|| Refusal::new(500, "internal", "The wake's Operation is missing."))
 }
