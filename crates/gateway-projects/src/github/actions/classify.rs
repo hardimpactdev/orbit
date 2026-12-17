@@ -52,17 +52,18 @@ fn rate_limit(
         return Some(RateLimit {
             kind: RateLimitKind::Secondary,
             retry_at: now + TimeDelta::seconds(seconds.clamp(0, 24 * 60 * 60)),
+            stated: true,
         });
     }
     if header("x-ratelimit-remaining") == Some("0") {
         let reset = header("x-ratelimit-reset")
             .and_then(|v| v.parse::<i64>().ok())
             .and_then(|epoch| DateTime::from_timestamp(epoch, 0))
-            .filter(|reset| *reset > now)
-            .unwrap_or(now + SECONDARY_WAIT);
+            .filter(|reset| *reset > now);
         return Some(RateLimit {
             kind: RateLimitKind::Primary,
-            retry_at: reset,
+            retry_at: reset.unwrap_or(now + SECONDARY_WAIT),
+            stated: reset.is_some(),
         });
     }
     let secondary = body["message"]
@@ -71,5 +72,6 @@ fn rate_limit(
     (secondary || status == StatusCode::TOO_MANY_REQUESTS).then(|| RateLimit {
         kind: RateLimitKind::Secondary,
         retry_at: now + SECONDARY_WAIT,
+        stated: false,
     })
 }
