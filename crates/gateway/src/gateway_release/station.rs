@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -50,6 +50,8 @@ const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
 
 /// Upper bound on tar entries inspected during Hub sanity verification.
 const MAX_ARCHIVE_INSPECT_ENTRIES: usize = 100_000;
+/// Upper bound on decompressed tar bytes scanned during Hub sanity verification (`2 * MAX_STATION_BYTES`).
+const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = MAX_STATION_BYTES.saturating_mul(2);
 
 /// Initial backoff after a failed or non-advancing Station converge attempt on a node.
 const BACKOFF_INITIAL: Duration = Duration::from_secs(60);
@@ -61,6 +63,12 @@ const BUSY_RETRY_DELAY: Duration = Duration::from_secs(30);
 const SOURCE_ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Process-local single-flight coordinator for background Linux Station sync & rollout.
+///
+/// Mirrors `app_delivery::SingleFlightCoalescer`:
+/// - Cold `try_enter` claims `in_flight` without storing a stale `Notify` permit so the first
+///   `RetryAfter` sleep is never woken spuriously at 0s.
+/// - Concurrent wakes mark `dirty` and notify only when a worker is already in flight.
+/// - A `Drop` [`PanicGuard`] releases `in_flight` on panic so background sync can never wedge.
 struct ReconcileCoordinator {
     in_flight: AtomicBool,
     dirty: AtomicBool,
@@ -77,6 +85,84 @@ impl ReconcileCoordinator {
             backoff: Mutex::new(RolloutBackoff::default()),
         }
     }
+
+    fn try_enter(&self) -> bool {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        self.dirty.store(true, Ordering::Release);
+        self.wake.notify_one();
+        self.in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn notify_if_in_flight(&self) {
+        if self.in_flight.load(Ordering::Acquire) {
+            self.dirty.store(true, Ordering::Release);
+            self.wake.notify_one();
+        }
+    }
+
+    fn should_continue_or_release(&self) -> bool {
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        self.in_flight.store(false, Ordering::Release);
+        self.dirty.load(Ordering::Acquire)
+            && self
+                .in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    /// Drives the single-flight worker loop once [`Self::try_enter`] returned `true`.
+    async fn run_loop<F, Fut>(&self, mut pass: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ReconcileOutcome>,
+    {
+        struct PanicGuard<'a> {
+            coord: &'a ReconcileCoordinator,
+            armed: bool,
+        }
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.coord.in_flight.store(false, Ordering::Release);
+                }
+            }
+        }
+        let mut guard = PanicGuard {
+            coord: self,
+            armed: true,
+        };
+
+        loop {
+            self.dirty.store(false, Ordering::Release);
+            let outcome = pass().await;
+            if let ReconcileOutcome::RetryAfter(delay) = outcome {
+                let wake_notified = self.wake.notified();
+                tokio::pin!(wake_notified);
+                wake_notified.as_mut().enable();
+                if !self.dirty.load(Ordering::Acquire) {
+                    tokio::select! {
+                        () = time::sleep(delay) => {}
+                        () = &mut wake_notified => {}
+                    }
+                }
+                continue;
+            }
+            if !self.should_continue_or_release() {
+                guard.armed = false;
+                break;
+            }
+        }
+    }
 }
 
 static COORDINATOR: OnceLock<ReconcileCoordinator> = OnceLock::new();
@@ -86,53 +172,24 @@ fn coordinator() -> &'static ReconcileCoordinator {
 }
 
 /// Signals any in-flight Linux Station reconciler that a relevant GitHub webhook arrived.
-/// Never spawns tasks or performs network I/O on its own.
+/// Never spawns tasks, performs network I/O, or stores a stale permit when idle.
 pub(crate) fn notify_webhook() {
-    let coord = coordinator();
-    coord.dirty.store(true, Ordering::Release);
-    coord.wake.notify_one();
+    coordinator().notify_if_in_flight();
 }
 
 /// Triggers a non-blocking, single-flight coalesced, error-isolated Linux Station sync & rollout
 /// pass. Safe to call on every `builds-main` webhook wakeup and periodic automation tick.
 pub(crate) fn spawn_reconcile(gateway: AppState, release: super::Service) {
     let coord = coordinator();
-    coord.dirty.store(true, Ordering::Release);
-    coord.wake.notify_one();
-    if coord
-        .in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    if !coord.try_enter() {
         return;
     }
 
-    tokio::spawn(async move {
+    laravel::task::spawn(async move {
         let coord = coordinator();
-        loop {
-            coord.dirty.store(false, Ordering::Release);
-            let outcome = reconcile_once(&gateway, &release, &coord.backoff).await;
-            if coord.dirty.load(Ordering::Acquire) {
-                continue;
-            }
-            if let ReconcileOutcome::RetryAfter(delay) = outcome {
-                tokio::select! {
-                    () = time::sleep(delay) => {}
-                    () = coord.wake.notified() => {}
-                }
-                continue;
-            }
-            coord.in_flight.store(false, Ordering::Release);
-            if coord.dirty.load(Ordering::Acquire)
-                && coord
-                    .in_flight
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                continue;
-            }
-            break;
-        }
+        coord
+            .run_loop(|| reconcile_once(&gateway, &release, &coord.backoff))
+            .await;
     });
 }
 
@@ -264,11 +321,18 @@ pub(crate) async fn mint_active_station_pin_at(
 
 /// Sanity-checks a downloaded Linux Station `.tar.gz` archive on Hub before S3 publication:
 /// - non-empty and within [`MAX_STATION_BYTES`],
-/// - valid gzip + tar archive with `<= MAX_ARCHIVE_INSPECT_ENTRIES` entries,
+/// - valid gzip + tar archive with `<= MAX_ARCHIVE_INSPECT_ENTRIES` entries and decompressed
+///   stream `<= MAX_DECOMPRESSED_ARCHIVE_BYTES`,
 /// - zero symlinks, hard links, device/FIFO entries, absolute paths, or `..` traversal,
-/// - single safe top-level directory containing executable regular `conn-server`, regular
-///   `chrome.json`, and regular `sdk-host/index.mjs`.
+/// - single safe top-level directory containing all required Station files matching the agent's
+///   `runtime::station::REQUIRED_FILES` contract: executable regular `conn-server`, regular
+///   `chrome.json`, `sdk-host/index.mjs`, `sdk-host/drivers/claude.mjs`, and
+///   `sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json`.
 pub(crate) fn verify_station_archive(path: &Path) -> Result<(), String> {
+    verify_station_archive_with_limit(path, MAX_DECOMPRESSED_ARCHIVE_BYTES)
+}
+
+fn verify_station_archive_with_limit(path: &Path, max_decompressed: u64) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat station archive: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_STATION_BYTES {
         return Err(format!(
@@ -279,13 +343,16 @@ pub(crate) fn verify_station_archive(path: &Path) -> Result<(), String> {
 
     let file =
         io::BufReader::new(fs::File::open(path).map_err(|e| format!("open station archive: {e}"))?);
-    let gz = flate2::bufread::GzDecoder::new(file);
+    let gz = flate2::bufread::GzDecoder::new(file).take(max_decompressed.saturating_add(1));
     let mut archive = tar::Archive::new(gz);
 
     let mut top_dir: Option<String> = None;
+    let mut total_entry_bytes: u64 = 0;
     let mut has_conn_server = false;
     let mut has_chrome_json = false;
     let mut has_sdk_host_index = false;
+    let mut has_sdk_host_claude = false;
+    let mut has_sdk_host_pkg = false;
 
     for (count, entry) in archive
         .entries()
@@ -311,6 +378,13 @@ pub(crate) fn verify_station_archive(path: &Path) -> Result<(), String> {
         ) {
             return Err(format!(
                 "station archive contains unsupported entry type {kind:?}"
+            ));
+        }
+
+        total_entry_bytes = total_entry_bytes.saturating_add(entry.size());
+        if total_entry_bytes > max_decompressed {
+            return Err(format!(
+                "station archive decompressed content exceeds {max_decompressed} bytes"
             ));
         }
 
@@ -388,8 +462,40 @@ pub(crate) fn verify_station_archive(path: &Path) -> Result<(), String> {
                     return Err("station archive sdk-host/index.mjs is empty".into());
                 }
                 has_sdk_host_index = true;
+            } else if rel == ["sdk-host", "drivers", "claude.mjs"] {
+                if size == 0 {
+                    return Err("station archive sdk-host/drivers/claude.mjs is empty".into());
+                }
+                has_sdk_host_claude = true;
+            } else if rel
+                == [
+                    "sdk-host",
+                    "node_modules",
+                    "@anthropic-ai",
+                    "claude-agent-sdk",
+                    "package.json",
+                ]
+            {
+                if size == 0 {
+                    return Err(
+                        "station archive sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json is empty"
+                            .into(),
+                    );
+                }
+                has_sdk_host_pkg = true;
             }
         }
+    }
+
+    // Drain any trailing gzip bytes within the bounded cap to verify gzip integrity and catch
+    // oversized padding bombs past the tar EOF marker.
+    let mut bounded = archive.into_inner();
+    io::copy(&mut bounded, &mut io::sink())
+        .map_err(|e| format!("finish reading station gzip stream: {e}"))?;
+    if bounded.limit() == 0 {
+        return Err(format!(
+            "station archive decompressed stream exceeds {max_decompressed} bytes"
+        ));
     }
 
     if top_dir.is_none() {
@@ -403,6 +509,15 @@ pub(crate) fn verify_station_archive(path: &Path) -> Result<(), String> {
     }
     if !has_sdk_host_index {
         return Err("station archive is missing sdk-host/index.mjs".into());
+    }
+    if !has_sdk_host_claude {
+        return Err("station archive is missing sdk-host/drivers/claude.mjs".into());
+    }
+    if !has_sdk_host_pkg {
+        return Err(
+            "station archive is missing sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -428,6 +543,10 @@ pub(crate) struct ReconcileReport {
     pub skipped_backoff: Vec<String>,
     pub retry_after: Option<Duration>,
     pub errors: Vec<String>,
+}
+
+fn current_time(fixed_now: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    fixed_now.unwrap_or_else(Utc::now)
 }
 
 async fn reconcile_once(
@@ -466,11 +585,10 @@ async fn reconcile_once(
         }
     };
 
-    let now = Utc::now();
     let report = reconcile_with(
         gateway,
         backoff,
-        now,
+        None,
         async |previous| {
             time::timeout(
                 CHECK_TIMEOUT,
@@ -494,7 +612,7 @@ async fn reconcile_once(
                 .await
                 .map_err(|err| err.to_string())
         },
-        |verified| publish_and_prune_linux_station(gateway, &storage_cfg, &http, verified, now),
+        |verified| publish_and_prune_linux_station(gateway, &storage_cfg, &http, verified, None),
     )
     .await;
 
@@ -529,7 +647,7 @@ async fn publish_and_prune_linux_station(
     storage_cfg: &ReleaseStorageConfig,
     http: &reqwest::Client,
     verified: VerifiedStationArchive,
-    now: DateTime<Utc>,
+    fixed_now: Option<DateTime<Utc>>,
 ) -> Result<PublicationRecord, String> {
     let s3 = storage_cfg.s3(http);
     let outcome = publish_artifact_with_options(
@@ -549,7 +667,7 @@ async fn publish_and_prune_linux_station(
             }),
         },
         MULTIPART_CHUNK_BYTES,
-        now,
+        current_time(fixed_now),
     )
     .await
     .map_err(|err| format!("publish linux/station to S3: {err}"))?;
@@ -567,7 +685,7 @@ async fn publish_and_prune_linux_station(
         &PruneOptions {
             artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
             newly_published: Some((ArtifactKey::LinuxStation, verified.commit.clone())),
-            now,
+            now: current_time(fixed_now),
             node_states: Some(&gateway.node_states),
             ..PruneOptions::default()
         },
@@ -607,10 +725,13 @@ async fn publish_and_prune_linux_station(
 }
 
 /// Core injectable discovery + verification + S3 mirror + scoped `app-dev` rollout pass.
+///
+/// Pass `fixed_now: None` in production so each stage (publish, prune, node freshness, backoff)
+/// samples a fresh `Utc::now()`, or `Some(ts)` in deterministic tests.
 pub(crate) async fn reconcile_with<F1, F2, F3, Fut1, Fut2, Fut3>(
     gateway: &AppState,
     backoff: &Mutex<RolloutBackoff>,
-    now: DateTime<Utc>,
+    fixed_now: Option<DateTime<Utc>>,
     newer_station: F1,
     download_station: F2,
     mut publish_station: F3,
@@ -712,7 +833,9 @@ where
             continue;
         }
 
-        let observed = gateway.node_states.fresh(&node.name, now);
+        let observed = gateway
+            .node_states
+            .fresh(&node.name, current_time(fixed_now));
         if observed
             .as_ref()
             .and_then(|s| s.station.as_deref())
@@ -770,7 +893,7 @@ where
                     let delay = backoff
                         .lock()
                         .expect("station backoff lock")
-                        .record_failure(&node.name, &target_digest, now);
+                        .record_failure(&node.name, &target_digest, current_time(fixed_now));
                     report.skipped_backoff.push(node.name);
                     merge_retry(&mut report.retry_after, delay);
                     continue;
@@ -779,7 +902,7 @@ where
                     let delay = backoff
                         .lock()
                         .expect("station backoff lock")
-                        .record_failure(&node.name, &target_digest, now);
+                        .record_failure(&node.name, &target_digest, current_time(fixed_now));
                     report.skipped_backoff.push(node.name);
                     merge_retry(&mut report.retry_after, delay);
                     continue;
@@ -795,13 +918,14 @@ where
             }
         }
 
+        let check_now = current_time(fixed_now);
         if let Some(next_at) = backoff
             .lock()
             .expect("station backoff lock")
             .next_retry_at(&node.name)
-            && now < next_at
+            && check_now < next_at
         {
-            let wait = (next_at - now).to_std().unwrap_or(BUSY_RETRY_DELAY);
+            let wait = (next_at - check_now).to_std().unwrap_or(BUSY_RETRY_DELAY);
             report.skipped_backoff.push(node.name);
             merge_retry(&mut report.retry_after, wait);
             continue;
@@ -855,7 +979,7 @@ where
                 let delay = backoff
                     .lock()
                     .expect("station backoff lock")
-                    .record_failure(&node.name, &target_digest, now);
+                    .record_failure(&node.name, &target_digest, current_time(fixed_now));
                 report.errors.push(format!(
                     "admit scoped app-dev converge for {}: {} ({})",
                     node.name, err.message, err.code
@@ -1032,6 +1156,18 @@ mod tests {
                 &format!("{top}/sdk-host/index.mjs"),
                 0o644,
                 b"export const ok = true;\n",
+            );
+            append_file(
+                b,
+                &format!("{top}/sdk-host/drivers/claude.mjs"),
+                0o644,
+                b"export default {};\n",
+            );
+            append_file(
+                b,
+                &format!("{top}/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"),
+                0o644,
+                b"{\"name\":\"@anthropic-ai/claude-agent-sdk\",\"version\":\"0.1.0\"}",
             );
         })
     }
@@ -1220,6 +1356,56 @@ mod tests {
                 .contains("sdk-host/index.mjs")
         );
 
+        // Missing sdk-host/drivers/claude.mjs rejected (parity with agent REQUIRED_FILES).
+        let missing_claude = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            append_file(
+                b,
+                "top/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                0o644,
+                b"{}",
+            );
+        });
+        assert!(
+            verify_station_archive(missing_claude.file.path())
+                .unwrap_err()
+                .contains("sdk-host/drivers/claude.mjs")
+        );
+
+        // Missing claude-agent-sdk package.json rejected.
+        let missing_pkg = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            append_file(b, "top/sdk-host/drivers/claude.mjs", 0o644, b"ok");
+        });
+        assert!(
+            verify_station_archive(missing_pkg.file.path())
+                .unwrap_err()
+                .contains("claude-agent-sdk/package.json")
+        );
+
+        // Decompression bomb exceeding bounded decompressed limit is rejected.
+        let bomb_dl = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, &vec![b'A'; 4096]);
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            append_file(b, "top/sdk-host/drivers/claude.mjs", 0o644, b"ok");
+            append_file(
+                b,
+                "top/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                0o644,
+                b"{}",
+            );
+        });
+        assert!(
+            verify_station_archive_with_limit(bomb_dl.file.path(), 2048)
+                .unwrap_err()
+                .contains("exceeds")
+        );
+
         // Corrupt non-gzip bytes rejected.
         let mut bad_gz = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         bad_gz.write_all(b"not-a-gzip-archive").unwrap();
@@ -1367,7 +1553,7 @@ mod tests {
         let report = reconcile_with(
             &state,
             &backoff,
-            now,
+            Some(now),
             async |prev| {
                 assert_eq!(prev, None);
                 Ok(Some(commit_for_dl.clone()))
@@ -1525,7 +1711,7 @@ mod tests {
         let r1 = reconcile_with(
             &state,
             &backoff,
-            now,
+            Some(now),
             async |_| Ok(None),
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
@@ -1540,7 +1726,7 @@ mod tests {
         let r2 = reconcile_with(
             &state,
             &backoff,
-            now + TimeDelta::seconds(5),
+            Some(now + TimeDelta::seconds(5)),
             async |_| Ok(None),
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
@@ -1554,7 +1740,7 @@ mod tests {
         let r3 = reconcile_with(
             &state,
             &backoff,
-            now + TimeDelta::seconds(30),
+            Some(now + TimeDelta::seconds(30)),
             async |_| Ok(None),
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
@@ -1583,7 +1769,7 @@ mod tests {
         let r4 = reconcile_with(
             &state,
             &backoff,
-            now + TimeDelta::seconds(35),
+            Some(now + TimeDelta::seconds(35)),
             async |_| Ok(None),
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
@@ -1606,5 +1792,64 @@ mod tests {
         let dbg = format!("{pin:?}");
         assert!(!dbg.contains("topsecret123"), "{dbg}");
         assert!(!dbg.contains("X-Amz-Signature"), "{dbg}");
+    }
+
+    #[tokio::test]
+    async fn coordinator_clears_in_flight_on_panic_and_has_no_spurious_cold_spawn_wake() {
+        use std::sync::atomic::AtomicUsize;
+
+        let coord = Arc::new(ReconcileCoordinator::new());
+
+        // 1. Cold `notify_if_in_flight` while idle must NOT store a stale Notify permit.
+        coord.notify_if_in_flight();
+
+        // 2. Cold `try_enter` + `RetryAfter(80ms)` must genuinely sleep (no 0s spurious wake).
+        assert!(coord.try_enter());
+        let passes = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+        {
+            let passes = Arc::clone(&passes);
+            coord
+                .run_loop(move || {
+                    let count = passes.fetch_add(1, Ordering::AcqRel);
+                    async move {
+                        if count == 0 {
+                            ReconcileOutcome::RetryAfter(Duration::from_millis(80))
+                        } else {
+                            ReconcileOutcome::Idle
+                        }
+                    }
+                })
+                .await;
+        }
+        assert_eq!(passes.load(Ordering::Acquire), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "cold spawn must not wake immediately on a stale Notify permit; elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(!coord.in_flight.load(Ordering::Acquire));
+
+        // 3. Panic inside worker task must release `in_flight` via `PanicGuard` so subsequent
+        //    `try_enter` succeeds immediately instead of wedging until Gateway restarts.
+        assert!(coord.try_enter());
+        let coord_for_panic = Arc::clone(&coord);
+        let handle = tokio::spawn(async move {
+            coord_for_panic
+                .run_loop(|| async {
+                    panic!("simulated panic in station reconcile");
+                })
+                .await;
+        });
+        assert!(handle.await.is_err(), "panic task must unwind");
+        assert!(
+            !coord.in_flight.load(Ordering::Acquire),
+            "PanicGuard must clear in_flight on unwind"
+        );
+        assert!(
+            coord.try_enter(),
+            "subsequent try_enter must succeed after panic cleanup"
+        );
+        assert!(!coord.should_continue_or_release());
     }
 }

@@ -243,19 +243,26 @@ pub async fn run_prune_with_config(
         };
 
         if let (Some(cfg), Some(client)) = (storage_config, http) {
-            let s3 = cfg.s3(client);
-            prune_s3_artifact(
-                &s3,
-                key,
-                &mut keep_set,
-                &active_rows,
-                max_releases,
-                options.grace_window,
-                options.now,
-                &mut summary,
-                &mut report.errors,
-            )
-            .await;
+            if *key == ArtifactKey::LinuxStation && options.node_states.is_none() {
+                tracing::warn!(
+                    artifact_key = %key_str,
+                    "skipping S3 deletion for linux/station because live node_states were not supplied (fail-closed pin protection)"
+                );
+            } else {
+                let s3 = cfg.s3(client);
+                prune_s3_artifact(
+                    &s3,
+                    key,
+                    &mut keep_set,
+                    &active_rows,
+                    max_releases,
+                    options.grace_window,
+                    options.now,
+                    &mut summary,
+                    &mut report.errors,
+                )
+                .await;
+            }
         }
 
         keep_sets_by_artifact.insert(key_str, keep_set);

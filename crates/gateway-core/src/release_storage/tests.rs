@@ -2398,9 +2398,38 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
             };
             node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
 
-            // Prune past the 10-minute grace window: commits[2..=6] are Top-5, commits[6] is
-            // active pin, and commits[0] is protected by dev-host-1! Only commits[1] is pruned.
+            // Defense-in-depth fail-closed guard: omitting `node_states` skips S3 deletion for
+            // `linux/station` so no caller can accidentally prune a revision active on a host.
             let prune_now = base_time + TimeDelta::hours(2);
+            let guarded_report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
+                    now: prune_now,
+                    node_states: None,
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+            assert!(
+                guarded_report.errors.is_empty(),
+                "errors: {:?}",
+                guarded_report.errors
+            );
+            assert!(guarded_report.artifacts[0].pruned_s3_revisions.is_empty());
+            assert_eq!(guarded_report.artifacts[0].pruned_s3_objects, 0);
+            assert!(
+                mock.state
+                    .lock()
+                    .expect("state")
+                    .objects
+                    .contains_key(&format!("linux/station/{}/manifest.json", commits[1])),
+                "linux/station objects must survive when node_states is omitted"
+            );
+
+            // Prune past the 10-minute grace window with `node_states`: commits[2..=6] are Top-5,
+            // commits[6] is active pin, and commits[0] is protected by dev-host-1! Only commits[1]
+            // is pruned.
             let report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
