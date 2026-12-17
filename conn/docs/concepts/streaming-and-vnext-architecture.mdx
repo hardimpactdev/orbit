@@ -1,0 +1,116 @@
+---
+title: "Live Streaming & Rust-Native vNext Architecture"
+description: "Why Conn separates ephemeral live streaming from durable SQLite authority, how Track 1 eliminates CLI and UI bottlenecks, and how Track 2 evolves to a Rust-native binary/QUIC architecture."
+---
+
+Conn runs coding-agent threads across a native macOS desktop app (`conn-app`, Rust + GPUI), a native iOS app (`conn-ffi`, SwiftUI + UniFFI), and a headless Rust server (`conn-server`) deployed locally and inside Orbit containers. This document records **why** we chose our current two-lane streaming architecture and our Rust-native vNext roadmap — including the research, independent architecture reviews (Astra 6.3 High and Fable 5.2 High), rejected alternatives, and same-clock benchmark proofs.
+
+<div className="flow-at" data-chart="live-streaming-and-vnext"></div>
+
+## 1. Why Conn felt slower than direct CLIs
+
+Early versions of Conn inherited T3 Code's TypeScript/browser event-sourced pipeline and added client-side SQLite caching on top. Direct CLIs (`claude`, `codex`, `agy`) felt noticeably snappier for seven compounding reasons:
+
+1. **Paragraph-buffered durable writes on the streaming hot path:** Every streaming token waited for provider flush timers (50 ms), `AssistantStreaming` paragraph/fence buffering (up to ~770 ms freeze inside fenced code blocks), a full SQLite transaction commit, and JSON event fan-out before reaching the UI.
+2. **Nagle's algorithm (`TCP_NODELAY` unset):** Small RPC frames and WebSocket `Ack` / delta packets stalled waiting on TCP delayed ACK timers.
+3. **Round-trip gated user sends and new-thread launches:** Submitting a message or launching a new thread waited for server round-trips and durable SQLite echo before displaying the user bubble or timeline.
+4. **Cold CLI process startup and redundant pre-turn work:** Cold turns paid full CLI boot + handshake latency (~1.5–4 s), ACP cold-resumes ran a wasted `session/new` before `session/resume`, and every warm turn spawned 2 `git` subprocesses (`is_repository` + `has_ref`) even when the workspace had zero edits.
+5. **High-overhead internal IPC:** Claude's `sdk-host` wrapped every root `text_delta` in ~307-byte nested JSON objects and ran a 1 Hz `ps -A` subprocess poll; `acp-mcp-bridge` opened a fresh `Connection: close` TCP/HTTP 1.1 connection per MCP tool call.
+6. **O(N²) syntax highlighting during streaming:** Active streaming fenced code blocks re-highlighted lines `0..N` via `syntect` on every 16 ms frame (23.8 ms per token at 500 lines — blowing the 16.6 ms 60 fps budget).
+7. **Upward-scroll history snap-back (RC1–RC4):** `gpui-pre`'s `FollowMode::Tail` auto-re-engaged on short tails, ephemeral `LivePreview` / optimistic IDs triggered doomed `engine.seek` → HTTP 400 → `follow_latest` loops every 16 ms, `splice()` collapsed item `size_hint` to `0 px`, and `bound_live` evicted the older edge while `loading_earlier` was active.
+
+## 2. Hard invariants (non-negotiable)
+
+Every design choice in this document obeys five hard constraints:
+
+1. **Strict provider CLI / SDK compliance:** Every AI provider is driven exclusively through its official CLI binary or official SDK (`@anthropic-ai/claude-agent-sdk` via `sdk-host`, `codex app-server`, `agy acp`, `grok agent stdio`). Conn never reimplements vendor HTTP APIs or bypasses provider CLIs.
+2. **Bounded memory:** Every preview buffer, highlight cache, dirty watcher, and warm pool enforces explicit hard byte/count caps. Idle Orbit containers with 0 connected clients keep 0 standby CLIs and low RSS.
+3. **Durable authority and crash safety:** Server SQLite remains the single durable commit authority; client sends commit to durable local `outbox.sqlite3` (`FULL` sync) before the composer discards user input.
+4. **Same-clock proof for every optimization:** Every milestone ships with an isolated (`--state-dir <tmp>`) before/after benchmark measured on one monotonic host clock (`process.hrtime.bigint` or `std::time::Instant`) verifying byte-identical final parity.
+5. **Dual-protocol fleet safety:** Wire improvements are opt-in or dual-protocol (`acceptLivePreviews`, `orchestrationProtocol=2` + `3`, `x-conn-mcp-uds`, QUIC → binary WS → JSON WS fallback) so mixed macOS, iOS, and Orbit `core.yaml` container fleets upgrade safely without lockstep cutovers.
+
+## 3. Architectural decisions & review rationale
+
+Before writing code, we ran a first-principles comparison against T3 Code and had independent architecture reviews from **Astra 6.3 High** and **Fable 5.2 High**. Those reviews drove four core decisions:
+
+### Decision A: Two-lane streaming instead of SQLite-first streaming or direct JSONL tailing
+
+| Option considered | Verdict | Why |
+| --- | --- | --- |
+| Keep T3 Code's SQLite-first streaming | Rejected | Couples visual smoothness to disk commits and paragraph buffering (~180–770 ms stalls). |
+| Stream provider CLI JSONL directly to clients / drop SQLite | Rejected | Breaks multi-device sync, offline/instant cold opens, crash recovery, subagent orchestration, and remote Orbit containers over WireGuard. |
+| **Two-lane architecture: bounded in-memory `LivePreviewHub` + durable SQLite authority** | **Chosen** | Delivers 2–6 ms TTFT and 16 ms burst-paced UTF-8 offset deltas while keeping SQLite as the durable source of truth and 100% wire compatibility for legacy clients. |
+
+**How the two lanes work together:**
+- **Fast lane (ephemeral, in-memory):** `conn-engine::live_preview::LivePreviewHub` (capped at `16` threads, `8` items/thread, `256 KiB`/item, `1 MiB` total) intercepts streaming assistant/reasoning updates *before* paragraph buffering and emits `livePreview` frames (`replace`, UTF-8 byte-offset `append`, `clear`) keyed by `(item_id, epoch, offset)` to clients that opt in with `acceptLivePreviews: true`. First chunk flushes at 0 ms after idle; subsequent chunks coalesce at 16 ms.
+- **Durable lane (SQLite authority):** Settled items, tool calls, checkpoints, and terminal runs commit atomically to SQLite. When an item settles (`streaming: false`), the server retires its preview slot and clients seamlessly swap to the durable row via zero-alloc `ThreadState::displayed_entries()` (shared by GPUI `conn-app` and iOS `conn-ffi`).
+- **Client-local 0 ms optimistic sends:** Outbound messages persist to an isolated client `outbox.sqlite3` (`FULL` sync) and render immediately (`0 ms`), including 0 ms new-thread creation (`launch_draft` with zero-flash handoff via `Threads::launched_state` and rollback on error).
+
+### Decision B: Separate Track 1 (additive speedups) from Track 2 (wire/storage vNext)
+
+Reviewers highlighted that combining protocol rewrites with immediate latency fixes would delay user-visible wins and complicate debugging. We therefore split execution into two clean tracks:
+
+- **Track 0 + Track 1 (zero breaking wire changes, shipped first):** Fixes daily pain points (M0.1 upward-scroll snap-back) and eliminates every measurable server, IPC, and client hot-path bottleneck (M1.1–M1.5) while keeping `orchestrationProtocol=2` untouched.
+- **Track 2 (dual-protocol Rust-native vNext, stacked behind negotiation):** Sheds the remaining TypeScript/browser abstractions inherited from T3 Code (26k-line JSON contract DOMs, TCP head-of-line blocking over WireGuard, multi-table per-token event-sourcing) in two cleanly isolated phases: **Track 2A (wire & transport)** followed by **Track 2B (server & client turn-blob storage)**.
+
+### Decision C: Why Track 1 chose these exact five server/client speedups
+
+- **M1.1 — Presence-driven CLI `WarmPool`:** Pre-warming CLIs unconditionally wastes RAM on idle Orbit containers; keeping 0 standby CLIs when `connected_clients == 0` and pre-warming 1 standby Claude `sdk-host` + at most 1 lazy ACP thread (with `Notify` in-flight adoption) when a client is active eliminates cold-boot wait while keeping idle container RSS flat.
+- **M1.2 — OS Workspace Dirty Watcher (`notify = "8.2"`):** Reuses `notify` already in the server lockfile (0 new deps), capped at 16 workspaces. Combines `FSEvents`/`inotify` with synchronous `.git/HEAD` + target ref fingerprinting and ignores internal checkpoint writes (`.git/objects`, `.git/refs/t3`, `t3-checkpoint-index-*`, `.git/index` refreshes). Clean turns skip all `git` subprocesses completely; dirty turns check `has_ref` before `is_repository`.
+- **M1.3 — Claude `sdk-host` compact delta pipe + Linux `cgroup.procs`:** Preserves Anthropic's `@anthropic-ai/claude-agent-sdk` `query()` untouched, forwarding root `text_delta`/`thinking_delta` frames over compact `{"ch":"sdk","t":"d","s","i","k","d"}` lines decoded via a zero-`Value` fast parser in Rust. On Linux Orbit nodes where `AgentScope` places each CLI in its own `.scope` cgroup, reads `cgroup.procs` directly on exit instead of spawning `/bin/ps -A` every second (falling back safely to `ps` on macOS or shared cgroups).
+- **M1.4 — Multiplexed Unix Domain Socket for `acp-mcp-bridge`:** Replaces per-call `Connection: close` TCP/HTTP 1.1 with one persistent length-prefixed multiplexed UDS (`0600` owner-only socket, 64 concurrent in-flight calls, zero head-of-line blocking), activated immediately via `CONN_ACP_MCP_UDS` or auto-upgraded from HTTP via the `x-conn-mcp-uds` header, with transparent HTTP fallback.
+- **M1.5 — Incremental `syntect` line-state highlighter:** Caches `ParseState` + `ScopeStack` + pre-skip spans at the end of `\n`-terminated completed lines (16-entry MRU thread-local cache in `conn-markdown`), reducing streaming code-fence highlighting from O(N) per tick to O(delta_lines) with exact span-for-span parity.
+
+### Decision D: Why Track 2 adopts `conn-proto` (`postcard` + LZ4), `quinn` QUIC, and turn-blob SQLite
+
+Because Conn owns all three endpoints in Rust (`conn-server`, GPUI `conn-app`, and iOS `conn-ffi`), keeping a browser-oriented Effect 4 JSON RPC protocol and row-per-token event-sourced SQLite tables leaves major latency, bandwidth, and complexity on the table:
+
+- **Track 2A — Wire & Transport (`M2.1` + `M2.2`):**
+  - **M2.1 (`conn-proto` + Binary WS v3):** A shared pure-Rust crate at `conn/apps/server/crates/conn-proto` (imported by path across all three workspaces, matching `conn-ws` and `conn-contract`) using `postcard` + `lz4_flex` (>4 KiB) with one canonical `Turn` / `TurnItem` / `LiveFrame` model. Served side-by-side at `orchestrationProtocol=3` alongside JSON WS v2.
+  - **M2.2 (`quinn` QUIC over WireGuard):** Eliminates TCP head-of-line blocking (a 1 MiB diff or terminal flood never stalls a 20-byte token or `Stop` RPC) via 3 prioritized streams (`0: Urgent RPC`, `1: Realtime LiveFrame`, `2: Bulk`), enables fast reconnect on Mac wake and Wi-Fi ↔ 5G migration on iPhone over WireGuard, and pins self-signed `rcgen` certs through existing paired discovery (`/.well-known/t3/environment`) with automatic fallback to binary WS v3.
+  - All Track 2A additions (`postcard`, `lz4_flex`, `quinn`, `rcgen`) are pure Rust (`MIT`/`Apache-2.0`, zero C deps, `cargo-deny` clean across musl + macOS + iOS).
+- **Track 2B — Storage Engine (`M2.3` + `M2.4`):**
+  - **M2.3 (`ThreadActor` + 4-table turn-blob SQLite):** Replaces the multi-stage CQRS pipeline with one serialized in-memory `ThreadActor` per active thread and 4 lean tables (`threads`, `turns` storing immutable `postcard`+LZ4 blobs, `active_draft` overwritten every ~3 s mid-turn for crash recovery, and `receipts` for `command_id` idempotency). Reconnecting clients send `{ thread_id, have_turn_idx }` to receive settled turns + in-RAM live snapshot + byte-offset deltas.
+  - **M2.4 (Client `turns.sqlite` + contiguous `turn_idx` pagination):** Stores 1 immutable `postcard` blob per `(env_id, thread_id, turn_idx)` with zero SQLite writes during streaming (while keeping `outbox.sqlite3` isolated with `FULL` sync). Contiguous `turn_idx` pagination eliminates cursor-hole pagination bugs permanently across GPUI and iOS.
+
+## 4. Verified same-clock benchmarks
+
+All measurements were taken on isolated temporary `--state-dir` instances using a single monotonic host clock, with byte-identical final output parity verified on every run.
+
+### Baseline live-streaming lane (`feat/conn-live-streaming`)
+
+| Workload / Metric | Legacy (SQLite-first) | LivePreview fast lane | Improvement |
+| --- | --- | --- | --- |
+| Codex first-token latency (p50 / p95) | `181.73 / 182.62 ms` | **`2.48 / 3.31 ms`** | **73× faster** |
+| Codex per-token latency (p50 / p95 / max) | `242.89 / 718.56 / 770.64 ms` | **`23.34 / 26.06 / 29.96 ms`** | **27.6× faster (p95)** |
+| Codex max visual freeze gap (p50 / max) | `770.18 / 773.04 ms` | **`45.79 / 46.46 ms`** | **16.8× smoother** |
+| ACP cold resume after server restart (TTFT / p95) | `192.35 / 718.85 ms` | **`4.30 / 28.69 ms`** (`session/new = 0`) | **44.7× faster TTFT** |
+| `thread.visit` RPC / dual-stream delivery | Nagle-delayed | **`1.05 / 1.51 ms`** | `TCP_NODELAY` |
+
+### Track 0 & Track 1 speedups (`feat/conn-track1-speedups`)
+
+| Milestone | Benchmark | Baseline / Off | Enabled | Improvement |
+| --- | --- | --- | --- | --- |
+| **M0.1** Upward scroll & pagination (RC1–RC4) | `conn-state`, `conn-cache` (72), `conn-app` UI tests (83) | Snapped back on short tails & every 16 ms live frame | **0 snap-backs**; deterministic GPUI UI tests green | Verified green |
+| **M1.1** Presence-driven `WarmPool` | `acp-resume-latency.mjs` (`INIT_DELAY_MS=250`) | `498.11 ms` (`initCount = 1`) | **`176.10 ms`** (`initCount = 0`, cools to 0 idle) | **2.83× faster (-322 ms)** |
+| **M1.2** Workspace dirty watcher | Clean baseline microbench / E2E warm `sendToPromptMs` | `22.35 ms` / `20.58 ms` p50 (`34.45 ms` p95) | **`0.1508 ms`** / **`8.12 ms`** p50 (`18.30 ms` p95) | **148.2×** check / **2.53×** E2E |
+| **M1.5** Incremental `syntect` highlighter | 500-line Rust fence streaming append (debug build) | `23.842 / 24.698 ms` (p50 / p95) | **`0.119 / 0.174 ms`** (p50 / p95), exact parity | **200.1× faster** |
+| **M1.3** Claude `sdk-host` delta pipe + `cgroup.procs` | 2,000 streaming tokens + Linux `.scope` cleanup | `17.17 ms` Rust decode, `614 KB` pipe, 1 Hz `ps -A` | **`0.87 ms`** decode, **`124 KB`** pipe, **0 Hz** `ps -A` | **19.7×** decode, **5.0×** smaller |
+| **M1.4** Multiplexed UDS `acp-mcp-bridge` | 200 sequential calls + concurrent 120 ms slow/fast calls | `30.02 ms` (`202` TCP conns) | **`24.10 ms`** (**`1`** UDS conn, zero HoL, `0600`) | **1.25×** faster, **202×** fewer conns |
+
+## Related documentation
+
+<CardGroup cols={2}>
+  <Card title="Architecture Overview" icon="layers" href="/architecture">
+    Monorepo workspace layout, boundaries, and Orbit integration.
+  </Card>
+  <Card title="Live Streaming & vNext Flow" icon="zap" href="/flows/live-streaming-and-vnext">
+    Interactive sequence diagram of the two-lane streaming pipeline and Track 2 vNext transport.
+  </Card>
+  <Card title="Threads & Engine" icon="database" href="/concepts/threads-and-engine">
+    SQLite event store, checkpoints, runs, queues, and rollback mechanics.
+  </Card>
+  <Card title="Wire Protocol" icon="plug" href="/reference/wire-protocol">
+    Canonical RPC framing and protocol compatibility details.
+  </Card>
+</CardGroup>
