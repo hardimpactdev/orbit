@@ -1609,7 +1609,10 @@ pub(crate) mod tests {
         connection
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper mirrors production enqueue_reply inputs"
+    )]
     async fn stage_bound_reply(
         dir: &Path,
         files_dir: &Path,
