@@ -1,6 +1,7 @@
 """Unit tests for the relay proof's same-seed fixture (step_ops/relay_seed.py), without a clone."""
 import hashlib
 import io
+import json
 import subprocess
 import sys
 import tarfile
@@ -148,6 +149,69 @@ class PureChecks(unittest.TestCase):
 
 
 class Steps(unittest.TestCase):
+    def test_seed_releases_only_its_own_repository_after_verified_upload(self):
+        for created, valid in ((201, True), (200, True), (201, False)):
+            with self.subTest(created=created, valid=valid), tempfile.TemporaryDirectory() as folder:
+                stage = Path(folder)
+                tarball = release(stage / 'conn-server-0.8.0-linux-x64.tar.gz')
+                (stage / 'COMMIT').write_text(HEAD)
+                (stage / (tarball.name + '.sha256')).write_text(f'{rs.sha256_path(tarball)}  {tarball.name}')
+                tree, _ = rs.tarball_tree(tarball)
+                archive = {'sha256': 'd' * 64, 'name': 'seed-test', 'bytes': 1234}
+                run = mock.Mock(names={}, background=[], calls=0, relays={'relay': {}})
+                run.fleet.gateway_url = 'http://10.232.2.11:8080'
+                calls = []
+                slug = None
+
+                def api(call, **kwargs):
+                    nonlocal slug
+                    calls.append((call['method'], call['path']))
+                    if call['method'] == 'POST':
+                        slug = call['body']['slug']
+                        self.assertRegex(slug, r'^proof-relay-seed-[a-f0-9]{6}$')
+                        return {'status': created, 'body': {'data': {'slug': slug}}}
+                    if call['method'] == 'DELETE':
+                        return {'status': 202, 'operation': {'status': 'succeeded'}} if 'instances/' in call['path'] else {'status': 200}
+                    return {'status': 200, 'body': {'data': [{'project': slug,
+                                                              'kind': 'development', 'default': True, 'id': 9}]}}
+
+                def instance(run, args):
+                    run.names[args['as'] + '.container'] = 'source'
+                    return []
+
+                def shell(node, command, **kwargs):
+                    if '/seed-archives' in command:
+                        calls.append(('POST', '/api/v1/seed-archives'))
+                        digest = archive['sha256'] if valid else 'c' * 64
+                        return mock.Mock(returncode=0, stdout=digest + '\n' + json.dumps({'data': archive}) + '\n201')
+                    return mock.Mock(returncode=0)
+
+                run.fleet.api.side_effect = api
+                run.fleet.sh.side_effect = shell
+                with (mock.patch.object(rs, 'STAGE', stage), mock.patch.object(rs, '_head', return_value=HEAD),
+                      mock.patch.object(rs, '_convergence', return_value=([], {})),
+                      mock.patch.object(steps, 'instance_fixture', side_effect=instance) as create,
+                      mock.patch.object(rs, '_project', return_value='orbit-instances'),
+                      mock.patch.object(rs, '_push_to_node'), mock.patch.object(rs, '_in_container', return_value=mock.Mock(returncode=0)),
+                      mock.patch.object(rs, '_station_facts', return_value=(tree, rs.pinned_conn_version(rs.CORE_YAML.read_text()),
+                                                                            None, rs.sha256_bytes(rs.ASK_RULE.encode())))):
+                    if created == 200 or not valid:
+                        with self.assertRaisesRegex(steps.Infra, 'freshly created' if created == 200 else 'exported digest'):
+                            rs.relay_seed(run, {'relay': 'relay'})
+                        self.assertNotIn('relay.seed', run.names)
+                        self.assertFalse(any(method == 'DELETE' for method, _ in calls))
+                        if created == 200:
+                            create.assert_not_called()
+                        else:
+                            self.assertTrue(any(isinstance(item, steps.ProjectCleanup) for item in run.background))
+                    else:
+                        self.assertEqual(rs.relay_seed(run, {'relay': 'relay'}), [])
+                        self.assertEqual(run.names['relay.seed'], archive)
+                        self.assertEqual(calls[-2:], [('DELETE', '/api/v1/instances/9'),
+                                                      ('DELETE', f'/api/v1/projects/{slug}')])
+                        self.assertIn(('POST', '/api/v1/seed-archives'), calls[:-2])
+                        self.assertFalse(any(isinstance(item, steps.ProjectCleanup) for item in run.background))
+
     def test_registration(self):
         table = registry.table()
         seed, verify = table['relay_seed'], table['relay_verify']

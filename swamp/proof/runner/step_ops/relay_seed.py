@@ -27,9 +27,9 @@ Staging, off-host, at the candidate commit (the clone's `/srv/workspace` HEAD):
     git rev-parse HEAD > "$OUT/COMMIT"
     # copy the tarball, its .sha256 and COMMIT into the clone's STAGE folder, readable by the runner
 
-Cleanup: the source Project and its default go with the case (`ProjectCleanup`); the stage container, its snapshot and
-the copies on app-dev go when the export ends, and `/run/orbit-proof-relay-seed` on app-dev at cleanup. An uploaded
-archive leaves the Gateway's store once the default imported it, or after a day.
+The source Project and its default go after upload to release the repository for the destination Project.
+On failure they stay registered for case cleanup. The export removes the stage container and snapshot on exit.
+The case removes the copy on app-dev. The Gateway expires an unused archive after a day.
 """
 import hashlib
 import json
@@ -402,11 +402,18 @@ def relay_seed(run, args):
 
     # The source default, through the API, as the proof's own Project and default are made.
     source = 'relay-seed'
+    before = len(run.background)
     found = steps.project_fixture(run, {'as': source, 'type': args.get('type', 'laravel-app'),
                                         'root': args.get('root', 'public')})
-    if not found:
-        found = steps.instance_fixture(run, {'as': f'{source}_def', 'project': run.names[f'{source}.slug'],
-                                             'node': NODE, 'name': 'default'})
+    if found:
+        return [f'relay_seed: {problem}' for problem in found]
+    slug = run.names[f'{source}.slug']
+    # Only a 201 registers ProjectCleanup. Never modify or remove a Project returned as an idempotent retry.
+    owned = [item for item in run.background[before:] if isinstance(item, steps.ProjectCleanup)
+             and item.project == slug]
+    if len(owned) != 1:
+        raise steps.Infra('relay_seed: the source Project was not freshly created')
+    found = steps.instance_fixture(run, {'as': f'{source}_def', 'project': slug, 'node': NODE, 'name': 'default'})
     if found:
         return [f'relay_seed: {problem}' for problem in found]
     container = run.names[f'{source}_def.container']
@@ -447,6 +454,9 @@ def relay_seed(run, args):
     data = (reply['body'] or {}).get('data') if isinstance(reply['body'], dict) else None
     if reply['status'] != 201 or not isinstance(data, dict) or data.get('sha256') != local_sha.strip():
         raise steps.Infra(f'relay_seed: POST /seed-archives answered {reply["status"]} without the exported digest')
+    # Orbit allows only one Project per repository. Keep cleanup registered until both deletes succeed.
+    owned[0].finish(steps.CLEANUP_SECONDS)
+    run.background.remove(owned[0])
     run.names[f"{args['relay']}.seed"] = data
     rr._evidence(run, 'relay-seed', {**seed, 'convergence': facts, 'source': container, 'archive': data})
     return []

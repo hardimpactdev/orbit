@@ -177,6 +177,7 @@ cases:
           - api:
               method: POST
               path: "tasks/${task.id}/start"
+              operation_seconds: 900
               save:
                 operation.result.instance_id: copy_id
               expect:
@@ -214,7 +215,7 @@ cases:
                   - {path: data.status, equals: running}
                   - {path: data.instance_id, equals: "${copy_id}"}
                   - {path: data.needs_attention, equals: true}
-                  - {path: data.attention.reason, in: [agent_question, approval]}
+                  - {path: data.attention.reason, equals: approval}
       # Cut, then answer the hidden question at the Station while the relay is cut.
       - act:
           - relay_cut: {relay: relay, instance: "${copy_id}"}
