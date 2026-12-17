@@ -178,6 +178,8 @@ pub enum TaskAction {
     Complete,
     /// Cancel the task.
     Cancel,
+    /// Send an approved task held before publication back for one correction round.
+    RequestChanges,
 }
 
 /// Authoritative read-only Hub snapshot for a task.
@@ -189,8 +191,13 @@ pub struct HubTaskState {
     pub setup: TaskSetup,
     #[serde(default, deserialize_with = "lenient_default")]
     pub station: TaskStation,
+    /// Hub's admitted transitions in Hub order. An empty list grants nothing.
     #[serde(default, deserialize_with = "lenient_actions")]
     pub available_actions: Vec<TaskAction>,
+    /// The current verified approval while Hub offers `request_changes`, exactly as Hub sent it.
+    /// `None` when Hub sent null, omitted it, or sent a non-string.
+    #[serde(default, deserialize_with = "lenient_default")]
+    pub review_approval_id: Option<String>,
 }
 
 impl HubTaskState {
@@ -629,7 +636,6 @@ fn finalize_summary(mut summary: TaskSummary, raw: &Value) -> TaskSummary {
     if !explicit_needs_attention && summary.attention.is_some() {
         summary.needs_attention = true;
     }
-    summary.sanitize_hub_actions();
     summary
 }
 
@@ -1388,53 +1394,6 @@ impl TaskSummary {
         task_label(self.status, None)
     }
 
-    /// Whether `action` is coherent with this task's current lifecycle, instance binding, and
-    /// backlog readiness facts.
-    #[must_use]
-    pub fn allows_hub_action(&self, action: TaskAction) -> bool {
-        match action {
-            TaskAction::MoveToTodo => {
-                self.status == TaskStatus::Backlog
-                    && self
-                        .todo_readiness
-                        .as_ref()
-                        .is_some_and(|readiness| readiness.ready && readiness.issues.is_empty())
-            }
-            TaskAction::Start => {
-                self.status == TaskStatus::Todo
-                    || (matches!(self.status, TaskStatus::Running | TaskStatus::Reviewing)
-                        && self.instance_id.is_some())
-            }
-            TaskAction::Complete => self.status == TaskStatus::WaitingForReview,
-            TaskAction::Cancel => !matches!(
-                self.status,
-                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
-            ),
-        }
-    }
-
-    /// Current recognised actions explicitly allowed by Hub and coherent with this task's facts.
-    #[must_use]
-    pub fn allowed_hub_actions(&self) -> Vec<TaskAction> {
-        let Some(hub) = &self.hub else {
-            return Vec::new();
-        };
-        let mut actions = Vec::with_capacity(hub.available_actions.len());
-        for &action in &hub.available_actions {
-            if self.allows_hub_action(action) && !actions.contains(&action) {
-                actions.push(action);
-            }
-        }
-        actions
-    }
-
-    pub(crate) fn sanitize_hub_actions(&mut self) {
-        let actions = self.allowed_hub_actions();
-        if let Some(hub) = self.hub.as_mut() {
-            hub.available_actions = actions;
-        }
-    }
-
     pub fn environment(&self) -> TaskEnvironment {
         let trimmed_env_id = |workspace: &TaskWorkspace| -> Option<String> {
             workspace
@@ -1794,6 +1753,7 @@ mod tests {
                 setup: TaskSetup::Unknown,
                 station: TaskStation::Unknown,
                 available_actions: vec![TaskAction::MoveToTodo, TaskAction::Cancel],
+                review_approval_id: None,
             })
         );
 
@@ -1828,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_unknowns_filters_stale_actions_and_grants_nothing_from_absent_or_invalid_fields() {
+    fn preserves_unknowns_keeps_hub_actions_and_grants_nothing_from_absent_or_invalid_fields() {
         // Future Hub enum literals degrade to Unknown while preserving recognised recovery actions.
         let mut future_hub = hub_task_row();
         future_hub["hub"] = json!({
@@ -1847,19 +1807,40 @@ mod tests {
                 setup: TaskSetup::Unknown,
                 station: TaskStation::Unknown,
                 available_actions: vec![TaskAction::Start, TaskAction::Cancel],
+                review_approval_id: None,
             })
         );
         assert_eq!(decoded.environment(), TaskEnvironment::Unreachable);
 
-        // Stale actions contradicting running status grant nothing.
-        let mut stale_actions = hub_task_row();
-        stale_actions["hub"]["available_actions"] = json!(["complete", "move_to_todo"]);
-        let decoded = try_decode_task_detail(&json!({ "data": stale_actions }))
-            .expect("stale actions")
+        // Hub is authoritative: actions it offers survive even when the task's other facts look
+        // contradictory, and the client never adds or removes one on its own.
+        let mut hub_offers = hub_task_row();
+        hub_offers["hub"]["available_actions"] =
+            json!(["complete", "move_to_todo", "request_changes"]);
+        hub_offers["hub"]["review_approval_id"] = json!("approval-1");
+        let decoded = try_decode_task_detail(&json!({ "data": hub_offers }))
+            .expect("hub offers")
             .summary;
-        assert!(decoded.hub.expect("hub").available_actions.is_empty());
+        let hub = decoded.hub.expect("hub");
+        assert_eq!(
+            hub.available_actions,
+            vec![
+                TaskAction::Complete,
+                TaskAction::MoveToTodo,
+                TaskAction::RequestChanges
+            ]
+        );
+        assert_eq!(hub.review_approval_id.as_deref(), Some("approval-1"));
 
-        // Backlog stale move_to_todo is stripped when todo_readiness is false or absent;
+        // A non-string approval ID reads as absent.
+        let mut odd_approval = hub_task_row();
+        odd_approval["hub"]["review_approval_id"] = json!(42);
+        let decoded = try_decode_task_detail(&json!({ "data": odd_approval }))
+            .expect("odd approval")
+            .summary;
+        assert_eq!(decoded.hub.expect("hub").review_approval_id, None);
+
+        // Backlog move_to_todo stays when Hub offers it, whatever readiness the read carried;
         // absent available_actions never invents permissions even when ready is true.
         let mut backlog_blocked = hub_task_row();
         backlog_blocked["status"] = json!("backlog");
@@ -1870,11 +1851,11 @@ mod tests {
         });
         backlog_blocked["hub"]["available_actions"] = json!(["move_to_todo", "cancel"]);
         let decoded = try_decode_task_detail(&json!({ "data": backlog_blocked }))
-            .expect("backlog stale")
+            .expect("backlog blocked")
             .summary;
         assert_eq!(
             decoded.hub.expect("hub").available_actions,
-            vec![TaskAction::Cancel]
+            vec![TaskAction::MoveToTodo, TaskAction::Cancel]
         );
 
         let mut backlog_no_readiness = hub_task_row();
@@ -1891,7 +1872,7 @@ mod tests {
         assert_eq!(decoded.todo_readiness, None);
         assert_eq!(
             decoded.hub.expect("hub").available_actions,
-            vec![TaskAction::Cancel]
+            vec![TaskAction::MoveToTodo, TaskAction::Cancel]
         );
 
         let mut backlog_no_actions = hub_task_row();
@@ -1922,7 +1903,7 @@ mod tests {
         assert!(!decoded.todo_readiness.as_ref().expect("readiness").ready);
         assert_eq!(
             decoded.hub.expect("hub").available_actions,
-            vec![TaskAction::Cancel]
+            vec![TaskAction::MoveToTodo, TaskAction::Cancel]
         );
 
         // Invalid non-object hub, todo_readiness, start_waiting, needs_attention grant nothing.

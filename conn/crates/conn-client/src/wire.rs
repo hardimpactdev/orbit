@@ -157,6 +157,22 @@ struct ThreadItemHead<'a> {
 /// dominant decode cost. This peeks `kind` (a scan that allocates nothing for the body) and
 /// decodes the variant struct directly from the text, so only the small per-turn-item unions
 /// still go through a DOM.
+/// Fast zero-allocation peek for a plain unescaped `"kind":"<value>"` field at the start of a
+/// top-level JSON object (the shape `conn-server` always emits). Falls back to full JSON parsing
+/// whenever `"kind"` is escaped, nested, or preceded by other keys.
+fn peek_leading_kind(raw: &str) -> Option<&str> {
+    let rest = raw.trim_start().strip_prefix('{')?.trim_start();
+    let rest = rest.strip_prefix("\"kind\"")?.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let value = rest.get(..end)?;
+    if value.as_bytes().contains(&b'\\') {
+        return None;
+    }
+    Some(value)
+}
+
 pub(crate) fn decode_thread_stream_item(
     raw: &str,
 ) -> Result<OrchestrationV2ThreadStreamItem, serde_json::Error> {
@@ -165,8 +181,15 @@ pub(crate) fn decode_thread_stream_item(
         OrchestrationV2ThreadStreamItemLivePreview as LivePreview,
         OrchestrationV2ThreadStreamItemSnapshot as Snapshot,
     };
-    let head: ThreadItemHead<'_> = serde_json::from_str(raw)?;
-    match head.kind.as_ref() {
+    let kind_owned;
+    let kind = if let Some(fast) = peek_leading_kind(raw) {
+        fast
+    } else {
+        let head: ThreadItemHead<'_> = serde_json::from_str(raw)?;
+        kind_owned = head.kind.into_owned();
+        kind_owned.as_str()
+    };
+    match kind {
         "snapshot" => {
             serde_json::from_str::<Snapshot>(raw).map(OrchestrationV2ThreadStreamItem::Snapshot)
         }

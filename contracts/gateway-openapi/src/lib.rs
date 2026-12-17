@@ -360,6 +360,19 @@ fn parameter(p: &Parameter, base: &Value) -> Result<Value, ExportError> {
             "schema": scalar(schema),
             "example": example,
         })),
+        Parameter::Query {
+            name,
+            description,
+            schema,
+            example,
+        } => Ok(json!({
+            "name": name,
+            "in": "query",
+            "required": true,
+            "description": description,
+            "schema": scalar(schema),
+            "example": example,
+        })),
     }
 }
 

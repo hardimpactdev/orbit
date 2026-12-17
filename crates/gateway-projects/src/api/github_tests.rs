@@ -17,7 +17,7 @@ use crate::github::{GitHubError, Repository};
 
 use orbit_gateway_test_support::github::{TEST_KEY, store_app_with_secret};
 
-const WEBHOOK_SECRET: &str = "whsec-test-0123456789abcdef";
+pub(super) const WEBHOOK_SECRET: &str = "whsec-test-0123456789abcdef";
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -30,7 +30,7 @@ fn conversion() -> Value {
         "client_id": "Iv1.x", "client_secret": "client-secret-not-kept",
         "webhook_secret": WEBHOOK_SECRET,
         "pem": TEST_KEY,
-        "events": gdb::DEPLOYMENT_EVENTS,
+        "events": gdb::APP_EVENTS,
     })
 }
 
@@ -303,12 +303,22 @@ async fn show_distinguishes_unobserved_empty_and_ready_webhook_events(app: Appli
     let s = state(&app).await;
     store_app_with_secret(TEST_KEY, Some(WEBHOOK_SECRET)).await;
     let (_, show) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+    let required = json!([
+        "push",
+        "check_suite",
+        "check_run",
+        "status",
+        "release",
+        "pull_request"
+    ]);
     assert!(show["data"]["events"].is_null());
+    assert_eq!(show["data"]["missing_events"], required);
     assert_eq!(show["data"]["webhook_events_ok"], false);
 
-    let required = json!(["push", "check_suite", "check_run", "status", "release"]);
+    let without_pull_request = json!(["push", "check_suite", "check_run", "status", "release"]);
     for (events, missing, ready) in [
         (json!([]), required.clone(), false),
+        (without_pull_request, json!(["pull_request"]), false),
         (required, json!([]), true),
     ] {
         let mut answer = app_answer();
@@ -501,7 +511,7 @@ async fn adopt_keeps_an_existing_app_s_key_once_github_accepts_it(app: Applicati
     assert_eq!(res["error"]["code"], "github.app_exists");
 }
 
-fn signature(body: &[u8]) -> String {
+pub(super) fn signature(body: &[u8]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
     mac.update(body);
     format!(
@@ -519,7 +529,7 @@ async fn deliver(
     deliver_with_guid(s, event, body, signature, None).await
 }
 
-async fn deliver_with_guid(
+pub(super) async fn deliver_with_guid(
     s: &TestState,
     event: &str,
     body: &str,

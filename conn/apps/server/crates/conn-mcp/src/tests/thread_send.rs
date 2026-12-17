@@ -1215,3 +1215,187 @@ async fn first_queued_send_upgrade_controls() {
         .await;
     completed(&mut c, &object, &sent["runId"]).await;
 }
+
+/// A synthetic private marker in model slugs and prompts: it may not reach `task_refusal`.
+const PRIVATE_MARKER: &str = "private-marker-51d0e2";
+
+/// A send's serialized failure, or `None` when it was accepted.
+async fn send_failure(c: &mut Client<'_>, send: &Value) -> Option<Value> {
+    let reply = c
+        .request(
+            "tools/call",
+            json!({"name": "conn_thread_send", "arguments": send}),
+        )
+        .await;
+    let result = &reply["result"];
+    (result["isError"] == true)
+        .then(|| serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap())
+}
+
+/// Asserts a refused first send keeps the legacy `code` and `message` and adds `task_refusal`
+/// with the `expected` code and safe, fixed text.
+fn assert_task_refusal(failure: &Value, expected: &str) {
+    assert_eq!(failure["_tag"], "OrchestratorMcpFailure", "{failure}");
+    assert_eq!(failure["code"], "invalid_request", "{failure}");
+    assert!(
+        failure["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("same clientRequestId")),
+        "{failure}"
+    );
+    let refusal = &failure["task_refusal"];
+    assert!(refusal.is_object(), "task_refusal missing: {failure}");
+    assert_eq!(refusal["code"], expected, "{failure}");
+    assert_eq!(refusal.as_object().unwrap().len(), 2, "{refusal}");
+    let text = refusal["message"].as_str().unwrap_or_default();
+    assert!(!text.trim().is_empty() && text.len() <= 512, "{refusal}");
+    assert!(!text.chars().any(char::is_control), "{refusal}");
+    let serialized = refusal.to_string().to_lowercase();
+    for private in [
+        PRIVATE_MARKER,
+        CLAUDE,
+        CODEX,
+        "\"high\"",
+        "2.1.280",
+        "hello",
+    ] {
+        assert!(!serialized.contains(private), "{private} leaked: {refusal}");
+    }
+}
+
+fn high(instance: &str, model: &str, id: &str) -> Value {
+    json!({"instanceId": instance, "model": model, "options": [{"id": id, "value": "high"}]})
+}
+
+/// A Station whose Claude instance lists an effort model and an older model, and whose Codex
+/// instance lists one model, each at low, medium and high; every name holds the private
+/// marker. Returns it with the three models.
+fn refusal_station(name: &str) -> (Station, [String; 3]) {
+    let models = [
+        format!("claude-{PRIVATE_MARKER}"),
+        format!("claude-old-{PRIVATE_MARKER}"),
+        format!("gpt-{PRIVATE_MARKER}"),
+    ];
+    let efforts: &[&str] = &["low", "medium", "high"];
+    let s = station(
+        name,
+        vec![
+            claude_model(&models[0], Some(efforts)),
+            claude_model(&models[1], Some(efforts)),
+        ],
+        vec![codex_model(&models[2], efforts)],
+    );
+    (s, models)
+}
+
+/// Discovery after the idle launches: `high` is gone from both effort models, and the older
+/// Claude model needs Claude Code 2.1.280.
+fn tighten(s: &Station, models: &[String; 3]) {
+    *s.claude.lock().unwrap() = vec![claude_model(&models[0], Some(&["low", "medium"]))];
+    *s.extra[CLAUDE_PROVIDER].lock().unwrap() = json!({"version": "2.1.200",
+        "updateRequiredModels": [{"slug": models[1], "minVersion": "2.1.280"}]});
+    s.codex.lock().unwrap()[0] = codex_model(&models[2], &["low", "medium"]);
+}
+
+/// Launches an idle thread on `selection`, tightens discovery, and sends its first queued
+/// prompt twice: both are refused with the same `expected` task refusal, and the thread stays
+/// idle with no message, run, session or turn.
+async fn assert_first_send_refused(name: &str, pick: usize, expected: &str) {
+    let (s, models) = refusal_station(name);
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let selection = match pick {
+        0 => high(CLAUDE, &models[0], "effort"),
+        1 => json!({"instanceId": CLAUDE, "model": models[1]}),
+        _ => high(CODEX, &models[2], "reasoningEffort"),
+    };
+    let thread = idle_launch(&mut c, name, selection).await;
+    tighten(&s, &models);
+    let mut send = first_send(&thread, name);
+    send["message"] = json!(format!("hello {PRIVATE_MARKER}"));
+    let first = send_failure(&mut c, &send)
+        .await
+        .unwrap_or_else(|| panic!("{name}: the stale selection was sent"));
+    assert_task_refusal(&first, expected);
+    assert_eq!(send_failure(&mut c, &send).await, Some(first), "{name}");
+    let idle = Work {
+        messages: 0,
+        runs: 0,
+        sessions: 0,
+        starts: 0,
+    };
+    assert_eq!(s.work(&thread).await, idle, "{name}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_safe_refusal_marks_first_send_claude_effort() {
+    assert_first_send_refused("refusal-claude-effort", 0, "effort_refused").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_safe_refusal_marks_first_send_claude_model() {
+    assert_first_send_refused("refusal-claude-model", 1, "model_refused").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_safe_refusal_marks_first_send_codex_effort() {
+    assert_first_send_refused("refusal-codex-effort", 2, "effort_refused").await;
+}
+
+/// A configure refusal, unrelated send failures and an accepted first send carry no
+/// `task_refusal`.
+#[tokio::test(flavor = "current_thread")]
+async fn task_safe_refusal_leaves_other_sends_unmarked() {
+    let (s, models) = refusal_station("refusal-unmarked");
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let claude_thread = idle_launch(&mut c, "claude", high(CLAUDE, &models[0], "effort")).await;
+    let codex_thread =
+        idle_launch(&mut c, "codex", high(CODEX, &models[2], "reasoningEffort")).await;
+    tighten(&s, &models);
+
+    let configure =
+        |thread: &str, selection: Value| json!({"threadId": thread, "modelSelection": selection});
+    for (thread, selection) in [
+        (
+            &claude_thread,
+            json!({"instanceId": CLAUDE, "model": models[0],
+            "options": [{"id": "effort", "value": "max"}]}),
+        ),
+        (&codex_thread, high(CODEX, &models[2], "reasoningEffort")),
+    ] {
+        let reply = c
+            .request(
+                "tools/call",
+                json!({"name": "conn_thread_configure", "arguments": configure(thread, selection)}),
+            )
+            .await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let failure: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(failure["code"], "invalid_request", "{failure}");
+        assert!(failure.get("task_refusal").is_none(), "{failure}");
+    }
+
+    for send in [
+        json!({"threadId": "no-such-thread", "message": "hello", "mode": "queue"}),
+        json!({"threadId": claude_thread, "message": "hello", "mode": "steer"}),
+    ] {
+        let failure = send_failure(&mut c, &send).await.expect("refused");
+        assert!(failure.get("task_refusal").is_none(), "{send}: {failure}");
+    }
+
+    c.ok(
+        "conn_thread_configure",
+        configure(
+            &codex_thread,
+            json!({"instanceId": CODEX, "model": models[2],
+                "options": [{"id": "reasoningEffort", "value": "medium"}]}),
+        ),
+    )
+    .await;
+    let sent = c
+        .ok("conn_thread_send", first_send(&codex_thread, "codex"))
+        .await;
+    assert!(sent.get("task_refusal").is_none(), "{sent}");
+    completed(&mut c, &codex_thread, &sent["runId"]).await;
+    assert_eq!(s.work(&codex_thread).await.runs, 1);
+}

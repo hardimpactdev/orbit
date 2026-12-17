@@ -48,6 +48,9 @@ fn check_length(value: &str, trimmed: bool, max: usize, field: &str) -> Result<(
     Ok(())
 }
 
+/// What Files calls itself in a refusal.
+const FILES: &str = "Files";
+
 /// Where the engine says projects and threads live. Empty without an engine.
 #[derive(Default)]
 pub(crate) struct Layout {
@@ -78,16 +81,31 @@ impl Layout {
             .map(str::to_owned)
     }
 
-    /// The thread's worktree, else its project's root.
-    pub(crate) fn thread_root(&self, thread_id: &str) -> Option<String> {
-        let thread = self.shell["threads"]
-            .as_array()?
-            .iter()
-            .find(|t| t["id"] == thread_id)?;
-        thread["worktreePath"]
+    /// The thread's worktree, else its project's root; `Ok(None)` when the shell does not
+    /// hold the thread. A thread bound to its own folder is refused, never given the root.
+    pub(crate) fn thread_root(
+        &self,
+        thread_id: &str,
+        what: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(thread) = self.shell["threads"]
+            .as_array()
+            .and_then(|threads| threads.iter().find(|t| t["id"] == thread_id))
+        else {
+            return Ok(None);
+        };
+        self.root_of(thread, what)
+    }
+
+    /// Where a live or archived thread's files are, by the engine's directory resolver.
+    fn root_of(&self, thread: &Value, what: &str) -> Result<Option<String>, String> {
+        conn_engine::directory::refuse_bound(thread, what)?;
+        let root = thread["projectId"]
             .as_str()
-            .map(str::to_owned)
-            .or_else(|| self.project_root(thread["projectId"].as_str()?))
+            .and_then(|project| self.project_root(project));
+        Ok(conn_engine::directory::resolve(thread, root)?
+            .cwd()
+            .map(str::to_owned))
     }
 
     fn project_by_root(&self, cwd: &str) -> Option<&Value> {
@@ -135,20 +153,20 @@ async fn archived_thread_root(
     engine: &Arc<dyn Engine>,
     layout: &Layout,
     thread_id: &str,
-) -> Option<String> {
-    let projection = engine
+    what: &str,
+) -> Result<Option<String>, String> {
+    let Ok(projection) = engine
         .get_thread_projection(ThreadId::from(thread_id.to_owned()))
         .await
-        .ok()?;
+    else {
+        return Ok(None);
+    };
     let thread = if projection["thread"].is_object() {
         &projection["thread"]
     } else {
         &projection
     };
-    thread["worktreePath"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| layout.project_root(thread["projectId"].as_str()?))
+    layout.root_of(thread, what)
 }
 
 #[derive(Deserialize)]
@@ -345,10 +363,15 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
                 context.project_favicon_path = project["faviconPath"].as_str().map(str::to_owned);
             } else if let Some(thread_id) = resource_thread(&resource).filter(|_| !absolute_media) {
                 let layout = Layout::load(e.as_ref()).await;
-                context.workspace_root = match layout.thread_root(thread_id) {
+                context.workspace_root = match layout
+                    .thread_root(thread_id, FILES)
+                    .map_err(Failure::die)?
+                {
                     Some(root) => Some(root),
                     None => match &e {
-                        Some(engine) => archived_thread_root(engine, &layout, thread_id).await,
+                        Some(engine) => archived_thread_root(engine, &layout, thread_id, FILES)
+                            .await
+                            .map_err(Failure::die)?,
                         None => None,
                     },
                 };

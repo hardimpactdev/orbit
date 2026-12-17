@@ -10,10 +10,18 @@ use super::{Encrypted, Result, encrypt, opt_time, sql, time, ts};
 /// The only public path on a managed GitHub webhook Route.
 pub const WEBHOOK_PATH: &str = "/api/v1/github/webhook";
 
-/// Subscriptions needed by each worker and by the App readiness view.
+/// Subscriptions needed by each worker and by the App readiness view. The workers check only their own list; the
+/// view also requires `pull_request`, without which no task merge is recorded.
 pub const RELEASE_EVENTS: &[&str] = &["check_suite", "check_run", "release"];
 pub const AUTO_DEPLOY_EVENTS: &[&str] = &["push", "check_suite", "check_run", "status"];
-pub const DEPLOYMENT_EVENTS: &[&str] = &["push", "check_suite", "check_run", "status", "release"];
+pub const APP_EVENTS: &[&str] = &[
+    "push",
+    "check_suite",
+    "check_run",
+    "status",
+    "release",
+    "pull_request",
+];
 
 /// Events GitHub has yet to confirm for this worker.
 pub fn missing_events<'a>(observed: Option<&[String]>, required: &'a [&str]) -> Vec<&'a str> {

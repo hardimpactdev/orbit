@@ -284,6 +284,8 @@ struct WorkspaceRootView: View {
             case .threads:
                 InboxView(store: store, searchQuery: query ?? "", selectedProjectFilter: $selectedProjectFilter,
                           environmentFilter: $environmentFilter, settledExpanded: $settledExpanded) { threadId, scope in
+                    if scope.isEmpty { store.openThread(threadId) }
+                    else { store.linked[scope]?.openThread(threadId) }
                     navigationPath.append(.thread(threadId, scope: scope))
                 }
             case .tasks: TasksTabView(model: tasks, searchQuery: query ?? "")

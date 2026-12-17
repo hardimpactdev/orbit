@@ -12,7 +12,7 @@ use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
     conn,
     jetstream::{self, Acknowledge, ConsumerPullStream, PullFailure, Verdict, with_progress_ack},
-    rpc::{TaskMetrics, TaskMetricsReply, TaskTurn},
+    rpc::{self, TaskMetrics, TaskMetricsReply, TaskTurn},
     stream,
 };
 
@@ -87,12 +87,41 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
         .bus
         .call(&target.node, &target.seal, call, PROMPT_TIMEOUT)
         .await
-        .map_err(|message| Refusal::new(502, "conn.prompt_failed", message))?;
+        .map_err(|message| {
+            task_refusal(&message)
+                .unwrap_or_else(|| Refusal::new(502, "conn.prompt_failed", message))
+        })?;
     Ok(AcceptedTaskTurn {
         environment_id: target.environment_id,
         thread_id: reply.thread_id,
         run_id: reply.run_id,
     })
+}
+
+/// The longest Conn Server refusal text relayed, in UTF-8 bytes, counted before the code is added.
+const MAX_TASK_REFUSAL: usize = 512;
+
+/// The Conn Server's model or effort refusal, as `orbit-agent` relays it: exactly
+/// [`rpc::TASK_MODEL_REFUSED`] or [`rpc::TASK_EFFORT_REFUSED`], `: ` and the Conn Server's safe text.
+/// The refusal keeps that code and the text unchanged. `None` for any other error, or when the text
+/// is not one nonblank printable line of at most [`MAX_TASK_REFUSAL`] bytes; it is never shortened.
+fn task_refusal(message: &str) -> Option<Refusal> {
+    [rpc::TASK_MODEL_REFUSED, rpc::TASK_EFFORT_REFUSED]
+        .into_iter()
+        .find_map(|code| {
+            let text = message.strip_prefix(code)?.strip_prefix(": ")?;
+            safe_refusal(text).then(|| Refusal::new(502, code, text))
+        })
+}
+
+/// Whether `text` is one nonblank line of printable characters of at most [`MAX_TASK_REFUSAL`]
+/// UTF-8 bytes.
+fn safe_refusal(text: &str) -> bool {
+    text.len() <= MAX_TASK_REFUSAL
+        && !text.trim().is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 pub async fn metrics(
@@ -911,5 +940,48 @@ mod tests {
         assert_eq!(settle(false, HOOK_DELIVERIES - 1), Settle::Redeliver);
         assert_eq!(settle(false, HOOK_DELIVERIES), Settle::Acknowledge);
         assert_eq!(settle(true, 1), Settle::Acknowledge);
+    }
+
+    /// Only the exact coded relay of a safe text keeps its code and text; every other error,
+    /// including a malformed or oversized refusal, takes `conn.prompt_failed`.
+    #[test]
+    fn only_a_safe_coded_conn_refusal_keeps_its_code_and_text() {
+        let text = "The Conn Server does not accept the task's model.";
+        let refusal = task_refusal(&format!("tasks.model_refused: {text}")).unwrap();
+        assert_eq!(
+            (refusal.code, refusal.message.as_str()),
+            (rpc::TASK_MODEL_REFUSED, text)
+        );
+        let refusal = task_refusal(&format!("tasks.effort_refused: {text}")).unwrap();
+        assert_eq!(
+            (refusal.code, refusal.message.as_str()),
+            (rpc::TASK_EFFORT_REFUSED, text)
+        );
+
+        // 512 bytes qualify, with a multibyte character ending exactly on the bound.
+        let at_bound = format!("{}é", "a".repeat(510));
+        assert_eq!(at_bound.len(), 512);
+        let refusal = task_refusal(&format!("tasks.effort_refused: {at_bound}")).unwrap();
+        assert_eq!(refusal.message, at_bound);
+
+        let over = format!("{}é", "a".repeat(511));
+        for message in [
+            format!("tasks.model_refused: {over}"),
+            format!("tasks.model_refused: {}", "a".repeat(513)),
+            "tasks.model_refused: ".into(),
+            "tasks.model_refused:    ".into(),
+            format!("tasks.model_refused: {text}\nsecond line"),
+            format!("tasks.model_refused: {text}\u{7}"),
+            format!("tasks.model_refused: {text}\u{2028}"),
+            format!("tasks.model_refused:{text}"),
+            format!("tasks.model_refused {text}"),
+            format!("model_refused {text}"),
+            format!("conn.unavailable: tasks.model_refused: {text}"),
+            format!("tasks.invalid_request: {text}"),
+            "conn.prompt_refused: Conn refused conn_thread_launch".into(),
+            "node mac has no agent that answers calls".into(),
+        ] {
+            assert!(task_refusal(&message).is_none(), "{message:?}");
+        }
     }
 }

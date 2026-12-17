@@ -7,7 +7,10 @@
 - a row's calls differ from what the source derives (the toolbar's process action words);
 - a boundary that guards dynamic calls changed shape;
 - a `supported` call is not served by `docs/openapi.json`;
-- the document now serves a gap.
+- the document now serves a gap;
+- an unsupported call (any gap) is not in the reviewed `unsupported` baseline, or has more call sites than its entry names;
+- a baseline entry's call is gone (a stale exception);
+- a call row whose path the scanner could not read (`{dynamic}`, or method `?`) names no calls.
 
 The inventory (`../gateway_inventory.py`) joins the result to each operation. You can also run it alone:
 
@@ -16,6 +19,7 @@ python3 -I contracts/gateway-inventory/callers.py check            # exit 0 ok, 
 python3 -I contracts/gateway-inventory/callers.py report --json -  # every call record, classified non-call and dev scope
 python3 -I contracts/gateway-inventory/callers.py files            # the files a sparse --root copy needs
 python3 -I contracts/gateway-inventory/test_callers.py             # the real tree, then mutations of a sparse copy
+python3 -I contracts/gateway-inventory/test_production_hub.py      # new unsupported Commander and Station calls
 ```
 
 ## What counts as a call
@@ -61,6 +65,16 @@ A row names a `file` and a `site`: `kind`, `method`, `shape`, and optionally `co
 
 A gap (`retirement-candidate`, `deferred`, `repair` or `test-only`) needs an owner and a concrete reason. For a release 2214 id, `inventory.json` holds them (`retirement`) and `operations.txt` holds the `GAP:` mark. For a call that has no operationId at all, the row's `retirement` holds them.
 
+### The unsupported baseline
+
+A gap row describes a call; it does not admit one. `unsupported` in `callers.json` is the reviewed, exact list of the unsupported Hub calls the clients make today. Each entry names the `caller` (the row's consumer), `file`, `method`, `path`, `status` and the number of call `sites`. Paths match by shape, so parameter names never matter, but literal segments and methods must be equal. The check fails when:
+
+- a gap call has no entry, even when its row has a valid retirement owner and reason. A new caller of an existing gap (another client, another file) needs its own entry;
+- an entry's call is no longer made. Removing a caller and its row also removes its entry, so the baseline only shrinks;
+- a file has more sites of a gap than its entry names, even when the row's `count` was raised.
+
+Adding an entry is a reviewed change. It never covers a prefix. The `check` summary lists each client's call records (`use_records_by_client`) and each unsupported call with its call site (`unsupported_calls`).
+
 `non_callers` lists code that only looks like a call, with a source check that fails once it becomes one. The native attention sender must keep returning `None`. `OrbitProfileClient::list_panels` must still send `GET /panels` itself, and only tests may call it.
 
 `dev_scope` lists dev and test tools that the scan leaves out, each with a reason: `dev/fanout`, `dev/fixture`, `tools/design-labs`, `conn/tools/design-labs`, and the iPhone QA fake Gateway scripts. `report` counts how many of their files name `/api/v1`.
@@ -71,12 +85,13 @@ Of the 104 rows, 74 give 78 call records and 30 make no call. Ten of those 30 tr
 
 - **Allowlist arms (18)** are permissions, not calls. Each one is a call that conn-orbit may send.
 - **Uses (60)** are the calls that code makes: 59 in shipped code, and 1 that only tests run (`GET /api/v1/conn/panels`, which the allowlist also refuses).
-- **Supported uses (48)** reach 30 distinct served operationIds. Conn reaches 26 of them. Orbit's own clients reach 4: the macOS app's `node-whoami` and `node-self-enroll`, and the agent's `gateway-status` and `node-show`. The agent's two go to a nested fleet's inner Gateway (`local`).
+- **Supported uses (49)** reach 31 distinct served operationIds. Conn reaches 27 of them, the Desktop toolbar's `GET /api/v1/instances/resolve?domain=` (`instance-resolve`) among them. Orbit's own clients reach 4: the macOS app's `node-whoami` and `node-self-enroll`, and the agent's `gateway-status` and `node-show`. The agent's two go to a nested fleet's inner Gateway (`local`).
 - **Retirement candidates (8)**, all under `/api/v1/conn`: POST `managed/{realtime,authority,introspect,ack,attention}`, POST `environments/{env}/pairings`, GET `environments/{env}/pairings/{id}` and POST `environments/{env}/threads`. Seven are release 2214 GAP ids. `managed/attention` has no id.
 - **Deferred (2):** the iPhone's PUT `me/push-device` and DELETE `me/push-device/{device_id}`. The DELETE runs only from PushRegistration's sign-out path. No root disconnect UI calls it.
-- **Repair (1):** the Desktop toolbar's `GET /api/v1/instances/resolve?domain=`, for Phase 2.
 - **Test-only (1):** `GET /api/v1/conn/panels`.
 - **Classified non-calls:** the native attention sender is inactive (it returns `None`), and `list_panels` is test-only.
+
+The `unsupported` baseline holds these 11 gap calls, one site each. It was checked against `docs/openapi.json` at this tree: none of them is served by method and path, and `GET /api/v1/instances/resolve` is served. The `/conn/projects` and `/conn/tasks` paths, branch and instance-name checks named in older docs are not sent by any shipped client (only doc comments and a fixture name them). The fixtures in `fixtures.rs` are not calls.
 
 The release 2214 list of 46 ids is history, not coverage. This file uses it only to name the seven GAP calls.
 

@@ -56,7 +56,7 @@ SELF_HOSTED_TRUST_CONDITION = (
     " && github.event.pull_request.user.id == 331678173"
     " && github.actor == 'orbit-nckrtl[bot]'"
     " && github.actor_id == '331678173'"
-    " && github.triggering_actor == 'orbit-nckrtl[bot]'"
+    " && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl')"
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'orbit-nckrtl[bot]'"
     " && github.event.sender.id == 331678173)"
@@ -386,7 +386,7 @@ class WorkflowTests(unittest.TestCase):
         for command in ("python3 -I contracts/gateway-inventory/callers.py check",
                         "python3 -I contracts/gateway_inventory.py check --require-callers",
                         "python3 -I tools/ci-plan/gate_names.py check",
-                        "python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py"):
+                        "python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py contracts/gateway-inventory/test_production_hub.py"):
             self.assertIn(command, run)
         self.assertIn("pipefail", run)
         # Static: no build, no catalogue (the API job joins the real one), no network.
@@ -394,7 +394,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn(word, run)
         for script in ("contracts/gateway-inventory/callers.py", "contracts/gateway_inventory.py",
                        "tools/ci-plan/gate_names.py", "contracts/test_gateway_inventory.py",
-                       "contracts/gateway-inventory/test_callers.py"):
+                       "contracts/gateway-inventory/test_callers.py",
+                       "contracts/gateway-inventory/test_production_hub.py"):
             self.assertTrue((ROOT / script).exists(), script)
         for output in ("gateway_inventory", "tooling_checks"):
             self.assertEqual(self.ci["jobs"]["plan"]["outputs"][output], f"${{{{ steps.plan.outputs.{output} }}}}")
@@ -563,7 +564,7 @@ class WorkflowTests(unittest.TestCase):
                 expected_expr.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
                 expected_expr.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
                 expected_expr.replace("&& github.actor_id == '331678173' ", ""),
-                expected_expr.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') ", ""),
                 expected_expr.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' ", "&& github.event.sender.login == 'orbit-nckrtl[bot]' "),
                 expected_expr.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
                 expected_expr.replace(" && github.event.sender.id == 331678173", ""),
@@ -683,7 +684,15 @@ class WorkflowTests(unittest.TestCase):
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-nick", False),
         )
 
+        # Compare the source before YAML folds whitespace.
+        blocks = set()
         for wf_name, job_name, flag_var, target_runner, has_full_diag in job_specs:
+            source = (WORKFLOWS / wf_name).read_bytes().split(f"\n  {job_name}:\n".encode(), 1)[1]
+            block = re.search(rb"^    runs-on: >-\n(?:      .+\n)+", source, re.MULTILINE)
+            self.assertIsNotNone(block, (wf_name, job_name))
+            blocks.add(block[0])
+            self.assertEqual(len(blocks), 1, (wf_name, job_name))
+
             job = load(wf_name)["jobs"][job_name]
             expr = job["runs-on"]
             self.assertEqual(expr, REVIEWED_SELF_HOSTED_RUNS_ON[(wf_name, job_name)], (wf_name, job_name))
@@ -727,6 +736,7 @@ class WorkflowTests(unittest.TestCase):
                 "github.event.pull_request.user.id": 331678173,
                 "github.event.pull_request.author_association": "CONTRIBUTOR",
             }
+            owner_bot_pr_rerun = official_app_bot_pr | {"github.triggering_actor": "nckrtl"}
             push_base = {
                 flag_key: "true",
                 "github.repository": "hardimpactdev/orbit",
@@ -789,6 +799,11 @@ class WorkflowTests(unittest.TestCase):
                             "github.event.pull_request.user.login": "Orbit-Nckrtl[bot]",
                         },
                     )),
+                    target_runner,
+                )
+                self.assertEqual(str(eval_github_expression(expr, owner_bot_pr_rerun)), target_runner)
+                self.assertEqual(
+                    str(eval_github_expression(expr, official_app_bot_pr | {"github.triggering_actor": "NCKRTL"})),
                     target_runner,
                 )
                 self.assertEqual(str(eval_github_expression(expr, push_base)), target_runner)
@@ -1087,8 +1102,18 @@ class WorkflowTests(unittest.TestCase):
                         "github.event.pull_request.user.login": "orbit-other[bot]",
                         "github.event.pull_request.user.id": 331678999,
                     }),
-                    ("mismatched trigger: human re-running official app bot PR", official_app_bot_pr | {
-                        "github.triggering_actor": "nckrtl",
+                    ("owner rerun of fork PR", owner_bot_pr_rerun | {
+                        "github.event.pull_request.head.repo.full_name": "outsider/orbit",
+                    }),
+                    ("owner rerun on alternate repo", owner_bot_pr_rerun | {"github.repository": "other-org/orbit"}),
+                    ("owner rerun of pull_request_target", owner_bot_pr_rerun | {"github.event_name": "pull_request_target"}),
+                    ("owner rerun with flag off", owner_bot_pr_rerun | {flag_key: "false"}),
+                    ("owner rerun with wrong author", owner_bot_pr_rerun | {"github.event.pull_request.user.id": 331678174}),
+                    ("owner rerun with wrong actor", owner_bot_pr_rerun | {"github.actor": "dependabot[bot]"}),
+                    ("owner rerun with wrong actor_id", owner_bot_pr_rerun | {"github.actor_id": "331678174"}),
+                    ("owner rerun with wrong sender", owner_bot_pr_rerun | {"github.event.sender.id": 331678174}),
+                    ("other human re-running official app bot PR", official_app_bot_pr | {
+                        "github.triggering_actor": "maintainer",
                     }),
                     ("mismatched trigger: other bot re-running official app bot PR", official_app_bot_pr | {
                         "github.triggering_actor": "github-actions[bot]",
@@ -1170,6 +1195,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertIs(eval_github_expression(account_match_expr, ctx), False, label)
 
                 self.assertIs(eval_github_expression(app_bot_match_expr, official_app_bot_pr), True)
+                self.assertIs(eval_github_expression(app_bot_match_expr, owner_bot_pr_rerun), True)
                 for label, ctx in (
                     ("human OWNER PR", pr_base),
                     ("verified human PR", verified_id_pr),
@@ -1190,7 +1216,7 @@ class WorkflowTests(unittest.TestCase):
                     ("wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
                     ("wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
                     ("leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
-                    ("mismatched triggering_actor", official_app_bot_pr | {"github.triggering_actor": "nckrtl"}),
+                    ("other human rerun", official_app_bot_pr | {"github.triggering_actor": "maintainer"}),
                     ("wrong sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
                     ("wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
                     ("wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),

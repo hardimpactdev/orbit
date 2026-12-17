@@ -10,14 +10,17 @@
 
 mod classify;
 pub mod model;
+pub mod observe;
+pub mod preflight;
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use laravel::http::client::reqwest::Method;
+use laravel::http::client::reqwest::{Method, header::HeaderMap};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -86,6 +89,9 @@ pub enum Denial {
 pub struct RateLimit {
     pub kind: RateLimitKind,
     pub retry_at: DateTime<Utc>,
+    /// Whether GitHub named the time (`retry-after` or a future `x-ratelimit-reset`); when it did not,
+    /// `retry_at` is GitHub's documented minimum of a minute and a caller may wait longer.
+    pub stated: bool,
 }
 
 /// Which of GitHub's limits applies.
@@ -130,12 +136,36 @@ impl std::error::Error for ReadError {}
 
 pub type Result<T> = std::result::Result<T, ReadError>;
 
+/// GitHub's rate-limit headers on an answer: the hourly budget, what is left and used of it, and when it resets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub limit: u64,
+    pub remaining: u64,
+    pub used: u64,
+    /// Unix seconds.
+    pub reset: i64,
+}
+
+impl Budget {
+    /// The budget `x-ratelimit-limit`, `-remaining`, `-used` and `-reset` name, when all four are numbers.
+    fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse().ok();
+        Some(Self {
+            limit: number("x-ratelimit-limit")?,
+            remaining: number("x-ratelimit-remaining")?,
+            used: number("x-ratelimit-used")?,
+            reset: i64::try_from(number("x-ratelimit-reset")?).ok()?,
+        })
+    }
+}
+
 /// A read-only Actions client for one source, holding a short-lived `actions: read` token.
 pub struct ActionsClient {
     api: String,
     source: Source,
     token: String,
     cache: ReadCache,
+    budget: Mutex<Option<Budget>>,
 }
 
 impl std::fmt::Debug for ActionsClient {
@@ -175,7 +205,13 @@ impl ActionsClient {
             source,
             token,
             cache,
+            budget: Mutex::new(None),
         })
+    }
+
+    /// The rate-limit budget of the last answer that carried one.
+    pub fn budget(&self) -> Option<Budget> {
+        *self.budget.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Recent discovery: every run created at or after `since`, newest first, across at most [`RUN_PAGES`] pages.
@@ -186,6 +222,50 @@ impl ActionsClient {
     pub async fn recent_runs(&self, since: DateTime<Utc>) -> Result<Vec<Run>> {
         let created = format!(">={}", since.to_rfc3339_opts(SecondsFormat::Secs, true));
         self.runs(vec![("created", created)]).await
+    }
+
+    /// One page of recent discovery: GitHub's count of runs created at or after `since`, and that page's runs, newest
+    /// first. The page must hold exactly the rows the count leaves for it.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Incomplete`] for a page shorter ([`Incomplete::Truncated`]) or longer ([`Incomplete::Changed`])
+    /// than the count gives it, or a run it lists twice, and any refusal.
+    pub async fn recent_runs_page(&self, since: DateTime<Utc>, page: usize) -> Result<RunsPage> {
+        let created = format!(">={}", since.to_rfc3339_opts(SecondsFormat::Secs, true));
+        let query = vec![
+            ("created", created),
+            ("per_page", PAGE_SIZE.to_string()),
+            ("page", page.to_string()),
+        ];
+        let (total, rows) = self
+            .get::<RunPage>(&self.runs_path(), &query)
+            .await?
+            .split();
+        let before = PAGE_SIZE.saturating_mul(page.saturating_sub(1));
+        let expected = usize::try_from(total)
+            .map_err(|_| ReadError::Unavailable)?
+            .saturating_sub(before)
+            .min(PAGE_SIZE);
+        if rows.len() < expected {
+            return Err(ReadError::Incomplete(Incomplete::Truncated));
+        }
+        if rows.len() > expected {
+            return Err(ReadError::Incomplete(Incomplete::Changed));
+        }
+        Ok(RunsPage {
+            total,
+            runs: self.decode_runs(rows)?,
+        })
+    }
+
+    /// Every run GitHub lists for one head commit, across pages until its count, at most [`RUN_PAGES`] pages.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::recent_runs`].
+    pub async fn head_runs(&self, head_sha: &str) -> Result<Vec<Run>> {
+        self.runs(vec![("head_sha", head_sha.to_owned())]).await
     }
 
     /// Active-status discovery: every run GitHub lists as requested, pending, waiting, queued or in progress. A run
@@ -265,6 +345,10 @@ impl ActionsClient {
         let rows = self
             .paged::<RunPage>(&self.runs_path(), &filter, RUN_PAGES)
             .await?;
+        self.decode_runs(rows)
+    }
+
+    fn decode_runs(&self, rows: Vec<RunRow>) -> Result<Vec<Run>> {
         let mut seen = HashSet::new();
         let mut runs = Vec::with_capacity(rows.len());
         for row in rows {
@@ -326,6 +410,9 @@ impl ActionsClient {
                 .query(query),
         )
         .await?;
+        if let Some(budget) = Budget::from_headers(answer.headers()) {
+            *self.budget.lock().unwrap_or_else(PoisonError::into_inner) = Some(budget);
+        }
         if let Some(refusal) = classify::refusal(
             answer.status(),
             answer.headers(),
@@ -343,6 +430,14 @@ impl ActionsClient {
         }
         answer.json().map_err(|_| ReadError::Unavailable)
     }
+}
+
+/// One page of a run listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsPage {
+    /// GitHub's `total_count` for the whole listing.
+    pub total: u64,
+    pub runs: Vec<Run>,
 }
 
 /// A page of a listing: GitHub's count and the page's rows.

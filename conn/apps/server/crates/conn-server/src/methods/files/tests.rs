@@ -575,3 +575,77 @@ async fn file_paths_keep_the_contract_limits() {
         json!({"cwd": cwd, "relativePath": format!("{}xy", "d/".repeat(255)), "allowMissing": true})).await;
     assert!(ok.is_ok(), "{ok:?}");
 }
+
+/// A thread bound to its own folder gets no Files URL, live or archived, and never one
+/// against its project's root; a legacy thread in the same project still does.
+#[tokio::test(flavor = "current_thread")]
+async fn folder_binding_files_refuse_current_and_archived_threads() {
+    use crate::methods::folder_binding_fixture::{THREAD, bound};
+    for archived in [false, true] {
+        let b = bound(&format!("files-{archived}"), archived).await;
+        // An archived thread leaves the live shell: Files reads its projection instead.
+        let shell = b.engine().shell_snapshot().await.unwrap();
+        let live = shell["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == THREAD);
+        assert_eq!(live, !archived, "{shell}");
+        let projection = b
+            .engine()
+            .get_thread_projection(THREAD.into())
+            .await
+            .unwrap();
+        assert_eq!(projection["thread"]["archivedAt"].is_null(), !archived);
+        let deps = Deps {
+            files: Some(Arc::new(
+                conn_files::Files::open(&b.dir.join("state")).unwrap(),
+            )),
+            engine: Some(b.engine()),
+            ..Deps::default()
+        };
+        let mut table = MethodTable::new();
+        register(&mut table, &deps);
+        let asset = |thread: &str| json!({"resource": {"_tag": "workspace-file", "threadId": thread, "path": "pic.png"}});
+        let refused = call(
+            &table,
+            with_scopes(&["filesystem:read", "orchestration:read"]),
+            "assets.createUrl",
+            asset(THREAD),
+        )
+        .await;
+        let Err(Failure::Die(defect)) = &refused else {
+            panic!("archived={archived}: a bound thread is refused: {refused:?}")
+        };
+        let text = defect.to_string();
+        assert!(text.contains("own folder"), "{text}");
+        assert!(
+            !text.contains(&b.project) && !text.contains(&b.folder),
+            "{text}"
+        );
+
+        if !archived {
+            let command = conn_contract::from_json(json!({
+                "type": "thread.create", "commandId": "legacy", "threadId": "thread-legacy",
+                "projectId": conn_engine::SqliteEngine::project_id_for(&b.project),
+                "title": "Legacy",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+                "runtimeMode": "full-access", "interactionMode": "default",
+                "branch": null, "worktreePath": null, "createdBy": "user", "creationSource": "web",
+            }))
+            .unwrap();
+            b.engine().dispatch(command).await.unwrap();
+            let served = call(
+                &table,
+                with_scopes(&["filesystem:read", "orchestration:read"]),
+                "assets.createUrl",
+                asset("thread-legacy"),
+            )
+            .await;
+            assert!(
+                served.is_ok(),
+                "a legacy thread keeps its project root: {served:?}"
+            );
+        }
+    }
+}

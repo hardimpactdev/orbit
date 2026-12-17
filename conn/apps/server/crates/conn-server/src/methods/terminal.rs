@@ -71,6 +71,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
                 input.provider_instance_id.as_deref(),
                 input.env.take(),
             )?;
+            r.refuse_bound(&input.thread_id).await?;
             m.adopt_t3_history(&input.thread_id, &input.terminal_id)
                 .await;
             let worktree = r.worktree_of(&input.thread_id, &input.cwd).await;
@@ -114,6 +115,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
                 let launches = m.attach_starts_shell(&input);
                 let mut worktree = None;
                 if launches {
+                    r.refuse_bound(&input.thread_id).await?;
                     m.adopt_t3_history(&input.thread_id, &input.terminal_id)
                         .await;
                     input.env = launch_env(
@@ -264,6 +266,21 @@ struct Restore {
 }
 
 impl Restore {
+    /// Terminals do not serve a thread bound to its own folder yet: the launch stops before
+    /// any history, lease or folder work, and never starts in the project root instead.
+    async fn refuse_bound(&self, thread_id: &str) -> Result<(), Failure> {
+        let Some(engine) = &self.engine else {
+            return Ok(());
+        };
+        match engine.thread_folder_bound(thread_id).await {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(Failure::die(conn_engine::directory::unsupported(
+                "A terminal",
+            ))),
+            Err(e) => Err(Failure::die(e)),
+        }
+    }
+
     /// The thread's worktree when the terminal's `cwd` lies in it; the launch records its path,
     /// as T3's `prepareTerminalLaunch` does.
     async fn worktree_of(&self, thread_id: &str, cwd: &str) -> Option<ThreadWorktree> {
@@ -932,5 +949,38 @@ mod tests {
             frames.last().unwrap()["values"][0],
             json!({"type": "snapshot", "terminals": []})
         );
+    }
+
+    /// A thread bound to its own folder gets no terminal, neither in its folder nor in its
+    /// project's root: open and a launching attach both fail, and no shell starts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn folder_binding_terminals_refuse_a_bound_thread() {
+        use crate::methods::folder_binding_fixture::{THREAD, bound};
+        let b = bound("terminal", false).await;
+        let deps = Deps {
+            engine: Some(b.engine()),
+            ..Deps::default()
+        };
+        let mut client = Client::connect_with(&deps);
+        let mut id = 0;
+        for tag in ["terminal.open", "terminal.attach"] {
+            for cwd in [&b.folder, &b.project] {
+                id += 1;
+                client.request(
+                    id,
+                    tag,
+                    json!({"threadId": THREAD, "terminalId": format!("t{id}"), "cwd": cwd,
+                        "cols": 80, "rows": 24, "env": {"PS1": "$ ", "HISTFILE": "/dev/null"}}),
+                );
+                let frames = client.until(|f| is_exit(f, id)).await;
+                assert!(
+                    frames.iter().all(|f| f["_tag"] != "Chunk"),
+                    "{tag} {cwd}: no shell output: {frames:#?}"
+                );
+                let exit = frames.last().unwrap();
+                assert_eq!(exit["exit"]["_tag"], "Failure", "{tag} {cwd}: {exit}");
+                assert!(exit.to_string().contains("own folder"), "{exit}");
+            }
+        }
     }
 }

@@ -165,7 +165,9 @@ impl PendingSends {
             }
             let scope = OutboxScope::new(account, "");
             crate::live::RT.block_on(async move {
-                let store = Outbox::open(&path, scope)
+                let outbox_file = conn_cache::outbox_path(&path);
+                let legacy = (path != std::path::Path::new(":memory:")).then_some(path.as_path());
+                let store = Outbox::open_dedicated(&outbox_file, legacy, scope)
                     .await
                     .map_err(|err| err.to_string())?;
                 store.recover().await.map_err(|err| err.to_string())?;
@@ -224,21 +226,52 @@ impl PendingSends {
             .filter(move |e| e.thread_id == thread_id && e.scope.environment == environment)
     }
 
-    /// The rows the tray shows for `thread_id` on `environment`, oldest first. A message saved a
-    /// moment ago on a live connection shows only after [`SLOW_SEND_AFTER`].
-    pub(crate) fn rows(
+    /// Splits `thread_id`'s pending sends into tray rows and optimistic timeline user bubbles so a
+    /// single send never shows in both places at once. Offline, retrying, failed, queued,
+    /// attachment, non-tail, and working-thread sends stay in the tray so their status and
+    /// edit/discard controls remain available.
+    pub(crate) fn presentation(
         &self,
         environment: Option<&str>,
         thread_id: &str,
         connected: bool,
+        working: bool,
+        at_tail: bool,
         now: i64,
-    ) -> Vec<PendingSendRow> {
+    ) -> (Vec<PendingSendRow>, Vec<conn_state::TimelineEntry>) {
         let slow_ms = i64::try_from(SLOW_SEND_AFTER.as_millis()).unwrap_or(500);
-        let mut rows: Vec<PendingSendRow> = environment
-            .map(|env| self.thread_entries(env, thread_id).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|entry| {
+        let mut rows = Vec::new();
+        let mut optimistic = Vec::new();
+        let mut can_show_optimistic = connected && !working && at_tail;
+        if let Some(env) = environment {
+            for entry in self.thread_entries(env, thread_id) {
+                let is_optimistic = can_show_optimistic
+                    // Messages with attachments carry temporary pre-claim upload ids; let the
+                    // server's echo adopt `ChatView::sent_images` under the claimed server ids.
+                    && entry.files.is_empty()
+                    && entry.intent != SendIntent::Queue
+                    && matches!(
+                        entry.state,
+                        OutboxState::Pending | OutboxState::Sending | OutboxState::Accepted
+                    );
+                if is_optimistic {
+                    optimistic.push(conn_state::TimelineEntry::User {
+                        id: format!("turn-item:{}", entry.message_id),
+                        text: entry.text.clone(),
+                        created_by_agent: false,
+                        sender: None,
+                        created_at: None,
+                        attachments: Vec::new(),
+                        is_steer: false,
+                        review_comments: Vec::new(),
+                        run_id: None,
+                    });
+                    continue;
+                }
+                // Outbox entries are FIFO per thread: once one entry needs the tray (offline,
+                // retrying, rejected, queued, or carrying attachments), later entries behind it
+                // stay in the tray instead of leapfrogging ahead into the timeline.
+                can_show_optimistic = false;
                 let state = match entry.state {
                     OutboxState::Pending | OutboxState::Sending if !connected => {
                         PendingSendState::Waiting
@@ -246,7 +279,7 @@ impl PendingSends {
                     OutboxState::Retrying if !connected => PendingSendState::Waiting,
                     OutboxState::Pending | OutboxState::Sending => {
                         if now - entry.created_at < slow_ms {
-                            return None;
+                            continue;
                         }
                         PendingSendState::Sending
                     }
@@ -264,7 +297,7 @@ impl PendingSends {
                         OutboxFile::Local { .. } => None,
                     })
                     .collect();
-                Some(PendingSendRow {
+                rows.push(PendingSendRow {
                     key: entry.message_id.clone(),
                     preview: crate::chat::queue_preview(&entry.text, entry.files.len()),
                     state,
@@ -272,9 +305,9 @@ impl PendingSends {
                     editable: entry.editable() && !self.delivering.contains(&entry.message_id),
                     text: entry.text.clone(),
                     attachments,
-                })
-            })
-            .collect();
+                });
+            }
+        }
         rows.extend(
             self.generated
                 .iter()
@@ -283,7 +316,7 @@ impl PendingSends {
                     PendingSendRow::new(send.id, &send.text, send.attachment_count, !connected)
                 }),
         );
-        rows
+        (rows, optimistic)
     }
 
     /// Records a generated send that is on its way and returns its id.
@@ -410,22 +443,32 @@ impl ConnApp {
         self.sends.ensure(&account);
         self.reconcile_outbox();
         self.pump_outbox(cx);
-        let rows = match self.layout.selected_thread_id.as_deref() {
-            Some(thread_id) if self.draft.is_none() => self.sends.rows(
-                self.thread_env(thread_id),
-                thread_id,
-                self.thread_connected(thread_id),
-                now_ms(),
-            ),
-            _ => Vec::new(),
+        let (rows, optimistic, selected_thread) = match self.layout.selected_thread_id.as_deref() {
+            Some(thread_id) if self.draft.is_none() => {
+                let env = self.thread_env(thread_id);
+                let connected = self.thread_connected(thread_id);
+                let thread = self.thread(thread_id);
+                let working = thread.is_some_and(|t| t.working);
+                let at_tail = thread.is_none_or(|t| !t.has_newer_history);
+                let (rows, optimistic) =
+                    self.sends
+                        .presentation(env, thread_id, connected, working, at_tail, now_ms());
+                (rows, optimistic, thread)
+            }
+            _ => (Vec::new(), Vec::new(), None),
         };
-        self.chat
-            .update(cx, |chat, cx| chat.set_pending_sends(rows, cx));
+        self.chat.update(cx, |chat, cx| {
+            chat.set_pending_sends(rows, cx);
+            chat.set_optimistic_sends(optimistic, selected_thread, cx);
+        });
     }
 
     /// Ends the entries whose message the thread in memory already shows, in whatever state:
     /// the row can come before the dispatch's answer.
     fn reconcile_outbox(&mut self) {
+        if self.sends.entries.is_empty() {
+            return;
+        }
         let Some(store) = self.sends.store.clone() else {
             return;
         };
@@ -473,6 +516,9 @@ impl ConnApp {
     /// connected, it is this environment's thread, and it is pending or due to retry. Schedules a
     /// wake for the next retry.
     pub(super) fn pump_outbox(&mut self, cx: &mut Context<'_, Self>) {
+        if self.sends.entries.is_empty() {
+            return;
+        }
         let Some(store) = self.sends.store.clone() else {
             return;
         };
@@ -521,16 +567,29 @@ impl ConnApp {
             };
             self.sends.delivering.insert(head.message_id.clone());
             let scoped = store.for_scope(head.scope.clone());
+            let reload_store = store.clone();
+            let reload_account = store.scope().account.clone();
             let message_id = head.message_id.clone();
             let thread_id = head.thread_id.clone();
             let task = crate::live::RT.spawn(async move {
-                conn_cache::deliver(&scoped, &message_id, &turn, &Wire(connection), SEND_TIMEOUT)
-                    .await
-                    .map_err(|err| err.to_string())
+                let outcome = conn_cache::deliver(
+                    &scoped,
+                    &message_id,
+                    &turn,
+                    &Wire(connection),
+                    SEND_TIMEOUT,
+                )
+                .await
+                .map_err(|err| err.to_string());
+                let entries = reload_store.list_account().await.ok();
+                (outcome, entries)
             });
             let message_id = head.message_id.clone();
             cx.spawn(async move |this, cx| {
-                let settled = task.await.map_err(|err| err.to_string()).and_then(|r| r);
+                let (settled, reloaded_entries) = match task.await {
+                    Ok((outcome, entries)) => (outcome, entries),
+                    Err(err) => (Err(err.to_string()), None),
+                };
                 let _ = this.update(cx, |app, cx| {
                     app.sends.delivering.remove(&message_id);
                     match &settled {
@@ -546,7 +605,17 @@ impl ConnApp {
                         Ok(_) => {}
                         Err(err) => eprintln!("outbox: delivery failed: {err}"),
                     }
-                    app.sends.reload();
+                    if let Some(entries) = reloaded_entries
+                        && app
+                            .sends
+                            .store
+                            .as_ref()
+                            .is_some_and(|s| s.scope().account == reload_account)
+                    {
+                        app.sends.entries = entries;
+                    } else {
+                        app.sends.reload();
+                    }
                     app.sync_pending_sends(cx);
                     cx.notify();
                 });
@@ -757,18 +826,41 @@ mod tests {
     #[test]
     fn a_saved_send_shows_at_once_offline_and_after_a_moment_online() {
         let sends = sends(vec![entry(OutboxState::Pending, 1_000)]);
-        assert!(sends.rows(Some("env"), "t-1", true, 1_100).is_empty());
-        let offline = sends.rows(Some("env"), "t-1", false, 1_100);
-        assert_eq!(offline.len(), 1);
+        assert!(
+            sends
+                .presentation(Some("env"), "t-1", true, true, true, 1_100)
+                .0
+                .is_empty(),
+            "fast online send on working thread stays hidden before SLOW_SEND_AFTER"
+        );
+        let (offline, offline_opt) =
+            sends.presentation(Some("env"), "t-1", false, false, true, 1_100);
+        assert!(
+            offline_opt.is_empty(),
+            "offline send never shows optimistically"
+        );
+        assert_eq!(offline.len(), 1, "offline send shows immediately in tray");
         assert_eq!(offline[0].status(), "Waiting for connection");
-        assert!(offline[0].editable);
+        assert!(offline[0].editable, "offline pending send remains editable");
         assert_eq!(
-            sends.rows(Some("env"), "t-1", true, 1_600)[0].status(),
+            sends
+                .presentation(Some("env"), "t-1", true, true, true, 1_600)
+                .0[0]
+                .status(),
             "Sending…"
         );
-        assert!(sends.rows(Some("env"), "t-2", false, 1_100).is_empty());
         assert!(
-            sends.rows(Some("other"), "t-1", false, 1_100).is_empty(),
+            sends
+                .presentation(Some("env"), "t-2", false, false, true, 1_100)
+                .0
+                .is_empty(),
+            "another thread's tray stays empty"
+        );
+        assert!(
+            sends
+                .presentation(Some("other"), "t-1", false, false, true, 1_100)
+                .0
+                .is_empty(),
             "another environment's thread of the same id"
         );
     }
@@ -780,11 +872,33 @@ mod tests {
             (OutboxState::Accepted, "Queued", false),
             (OutboxState::Rejected, "Not sent", true),
         ] {
-            let rows = sends(vec![entry(state, 0)]).rows(Some("env"), "t-1", true, 10_000);
+            let (rows, optimistic) = sends(vec![entry(state, 0)]).presentation(
+                Some("env"),
+                "t-1",
+                true,
+                true,
+                true,
+                10_000,
+            );
+            assert!(
+                optimistic.is_empty(),
+                "working thread keeps {state:?} in tray"
+            );
             assert_eq!(rows[0].status(), status, "{state:?}");
             assert_eq!(rows[0].editable, editable, "{state:?}");
         }
-        let failed = sends(vec![entry(OutboxState::Rejected, 0)]).rows(Some("env"), "t-1", true, 0);
+        let (failed, failed_opt) = sends(vec![entry(OutboxState::Rejected, 0)]).presentation(
+            Some("env"),
+            "t-1",
+            true,
+            false,
+            true,
+            0,
+        );
+        assert!(
+            failed_opt.is_empty(),
+            "rejected send never shows optimistically"
+        );
         assert_eq!(failed[0].detail.as_deref(), Some("refused"));
     }
 
@@ -792,6 +906,135 @@ mod tests {
     fn a_message_being_dispatched_cannot_be_edited() {
         let mut sends = sends(vec![entry(OutboxState::Pending, 0)]);
         sends.delivering.insert("m".to_owned());
-        assert!(!sends.rows(Some("env"), "t-1", false, 0)[0].editable);
+        assert!(
+            !sends
+                .presentation(Some("env"), "t-1", false, false, true, 0)
+                .0[0]
+                .editable,
+            "in-flight dispatch cannot be edited"
+        );
+    }
+
+    #[test]
+    fn optimistic_sends_never_duplicate_in_tray_while_keeping_offline_retry_and_failure_controls() {
+        // Connected, idle, at tail: Pending, Sending, and Accepted show optimistically ONLY, even
+        // past SLOW_SEND_AFTER, so the same send never appears in both timeline and tray.
+        for state in [
+            OutboxState::Pending,
+            OutboxState::Sending,
+            OutboxState::Accepted,
+        ] {
+            for now in [100, 10_000] {
+                let (rows, optimistic) = sends(vec![entry(state, 0)]).presentation(
+                    Some("env"),
+                    "t-1",
+                    true,
+                    false,
+                    true,
+                    now,
+                );
+                assert_eq!(
+                    optimistic.len(),
+                    1,
+                    "{state:?} at t={now} should render an optimistic bubble"
+                );
+                assert!(
+                    rows.is_empty(),
+                    "{state:?} at t={now} must not duplicate in the tray"
+                );
+            }
+        }
+
+        // Offline, retrying, and rejected states drop the optimistic bubble and preserve full tray
+        // status and edit/discard controls.
+        let (offline_rows, offline_opt) = sends(vec![entry(OutboxState::Pending, 0)]).presentation(
+            Some("env"),
+            "t-1",
+            false,
+            false,
+            true,
+            0,
+        );
+        assert!(offline_opt.is_empty(), "offline hides optimistic bubble");
+        assert_eq!(offline_rows.len(), 1, "offline shows tray row");
+        assert_eq!(offline_rows[0].status(), "Waiting for connection");
+        assert!(
+            offline_rows[0].editable,
+            "offline pending row stays editable"
+        );
+
+        let (retrying_rows, retrying_opt) = sends(vec![entry(OutboxState::Retrying, 0)])
+            .presentation(Some("env"), "t-1", true, false, true, 10_000);
+        assert!(retrying_opt.is_empty(), "retrying hides optimistic bubble");
+        assert_eq!(retrying_rows.len(), 1, "retrying shows tray row");
+        assert_eq!(retrying_rows[0].status(), "Retrying…");
+
+        let (failed_rows, failed_opt) = sends(vec![entry(OutboxState::Rejected, 0)]).presentation(
+            Some("env"),
+            "t-1",
+            true,
+            false,
+            true,
+            0,
+        );
+        assert!(failed_opt.is_empty(), "rejected hides optimistic bubble");
+        assert_eq!(failed_rows.len(), 1, "rejected shows tray row");
+        assert_eq!(failed_rows[0].status(), "Not sent");
+        assert!(
+            failed_rows[0].editable,
+            "rejected row keeps edit/discard controls"
+        );
+        assert_eq!(failed_rows[0].detail.as_deref(), Some("refused"));
+
+        // A pending send queued behind a rejected entry must not leapfrog into the timeline.
+        let mut behind = entry(OutboxState::Pending, 0);
+        behind.position = 2;
+        behind.message_id = "m2".to_owned();
+        let (blocked_rows, blocked_opt) = sends(vec![entry(OutboxState::Rejected, 0), behind])
+            .presentation(Some("env"), "t-1", true, false, true, 10_000);
+        assert!(
+            blocked_opt.is_empty(),
+            "pending send behind a rejected entry stays out of optimistic timeline"
+        );
+        assert_eq!(blocked_rows.len(), 2, "both entries stay visible in tray");
+        assert!(
+            blocked_rows[1].editable,
+            "blocked pending entry keeps edit controls"
+        );
+
+        // Non-tail, queued-intent, and attachment sends stay in the tray with no optimistic bubble.
+        let (scrolled_rows, scrolled_opt) = sends(vec![entry(OutboxState::Accepted, 0)])
+            .presentation(Some("env"), "t-1", true, false, false, 10_000);
+        assert!(
+            scrolled_opt.is_empty(),
+            "scrolled-away send is not optimistic"
+        );
+        assert_eq!(
+            scrolled_rows.len(),
+            1,
+            "scrolled-away accepted send shows in tray"
+        );
+
+        let mut queued = entry(OutboxState::Accepted, 0);
+        queued.intent = SendIntent::Queue;
+        let (queued_rows, queued_opt) =
+            sends(vec![queued]).presentation(Some("env"), "t-1", true, false, true, 10_000);
+        assert!(
+            queued_opt.is_empty(),
+            "queued-intent send is not optimistic"
+        );
+        assert_eq!(queued_rows.len(), 1, "queued-intent send shows in tray");
+
+        let mut with_file = entry(OutboxState::Accepted, 0);
+        with_file.files.push(OutboxFile::Local {
+            path: "/tmp/a.png".to_owned(),
+            name: "a.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 12,
+        });
+        let (file_rows, file_opt) =
+            sends(vec![with_file]).presentation(Some("env"), "t-1", true, false, true, 10_000);
+        assert!(file_opt.is_empty(), "attachment send is not optimistic");
+        assert_eq!(file_rows.len(), 1, "attachment send shows in tray");
     }
 }

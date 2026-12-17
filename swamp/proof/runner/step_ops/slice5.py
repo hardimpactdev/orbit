@@ -399,3 +399,70 @@ sys.exit(0 if found else 1)
     if done.returncode:
         return ['the Schedule did not produce its expected journal output']
     return []
+
+
+# Moves a deferred busy-swap retry's `next_retry_at` to now, so the restarted Gateway resumes it at
+# once instead of after the 30, 60 or 120 s wait. Only the wait changes: the stored attempt, its
+# retries and its history stay, and the Gateway's own restart path admits the retry.
+RETRY_DUE = r'''
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1], timeout=10) as connection:
+    changed = connection.execute(
+        "UPDATE gateway_fleet_rollout SET latest = json_set(latest, '$.next_retry_at', "
+        "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) "
+        "WHERE id = 1 AND json_extract(latest, '$.status') = 'deferred' "
+        "AND json_extract(latest, '$.next_retry_at') IS NOT NULL"
+    )
+    assert changed.rowcount == 1, 'no deferred busy-swap retry is stored'
+'''
+
+
+@registry.step('gateway_restart', ('act',), set(), {'retry_due'}, lock='global')
+def gateway_restart(run, args):
+    """Restart the clone Gateway; with `retry_due`, make the stored deferred retry due first."""
+    if not getattr(run.fleet, 'slice5_clone', False):
+        raise steps.Infra('gateway_restart requires the disposable slice5 runner')
+    command = 'systemctl stop orbit-gateway.service'
+    if args.get('retry_due'):
+        command += ' && ' + shlex.join(['python3', '-c', RETRY_DUE, '/var/lib/orbit/gateway.db'])
+    command += ' && systemctl start orbit-gateway.service'
+    done = run.fleet.sh('gateway', command, timeout=60)
+    if done.returncode:
+        run.fleet.sh('gateway', 'systemctl start orbit-gateway.service', timeout=60)
+        return [f'gateway: restart failed: {done.stderr.strip()[-240:]}']
+    run.fleet.wait_gateway_ready()
+    return []
+
+
+# Fixtures the 3-guest fan-out clone cannot provide yet. Each is declared so its cases validate,
+# and `validate` refuses any case that uses one unless the case is `pending` and names it.
+registry.register(
+    # Opens a development replica transfer from `on` to the second development node `destination`
+    # and keeps its relay streaming, so the agent refuses a swap with busy_reason replica_transfer.
+    # Binds `${as}.operation`. Needs a second same-Cluster app-dev node with a direct LAN path.
+    'replica_relay_hold', None, ('setup', 'act'), {'on', 'destination', 'as'}, lock='global',
+    names_node=True, binds=lambda args: (f"{args['as']}.operation",))
+registry.register(
+    # Lets the held transfer finish and checks that its replica Operation succeeded and that the
+    # destination copy matches the source snapshot byte for byte.
+    'replica_relay_finish', None, ('act', 'expect'), {'relay'}, lock='global')
+registry.register(
+    # Serves a synthetic GitHub API on the clone (ORBIT_GITHUB_API_URL with a synthetic App) that
+    # publishes a builds-main Gateway and Linux agent pair with passing checks for the running
+    # Gateway commit and a new agent commit built from the same source. `agent: bad` publishes a
+    # binary that fails its health check. Binds `${as}.gateway_sha` and `${as}.agent_sha`.
+    'release_source_fixture', None, ('setup',), {'as'}, {'agent'}, lock='global',
+    binds=lambda args: (f"{args['as']}.gateway_sha", f"{args['as']}.agent_sha"))
+registry.register(
+    # Publishes a newer descendant agent commit on the same synthetic source and wakes automation.
+    # Binds `${as}.agent_sha`.
+    'release_source_publish', None, ('act',), {'source', 'as'}, lock='global',
+    binds=lambda args: (f"{args['as']}.agent_sha",))
+registry.register(
+    # Serves a healthy candidate agent build (the clone runtime's source with another commit stamp) on the
+    # clone and plants it as the desired pin of the app-dev and app-prod agent Tools, as bad_agent_pins does.
+    'agent_candidate_pins', None, ('setup',), set(), lock='global')
+registry.register(
+    # Makes the next role converge of `on` fail with a role error that is not a busy swap, and
+    # undoes it when the case ends.
+    'converge_fault', None, ('setup', 'act'), {'on'}, lock='global', names_node=True)

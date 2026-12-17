@@ -159,7 +159,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
         | action::NODE_POOL_EXPAND => PROCESS_ACTION_TIMEOUT,
         action::PROCESS_UPDATE => DOCKER_PROCESS_ACTION_TIMEOUT,
-        action::INSTANCE_SLEEP | action::INSTANCE_WAKE => POWER_ACTION_TIMEOUT,
+        action::INSTANCE_SLEEP | action::INSTANCE_SLEEP_FROZEN | action::INSTANCE_WAKE => {
+            POWER_ACTION_TIMEOUT
+        }
         // Restarting the Instance's units may take up to 2 minutes.
         action::INSTANCE_CONNECTION_ENVIRONMENT
         | action::INSTANCE_SYNC_ENVIRONMENT
@@ -762,14 +764,15 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
     } else {
         outcome
     };
+    let kind = if op.kind == kind::ACTION {
+        op.input["kind"].as_str().unwrap_or(&op.kind)
+    } else {
+        &op.kind
+    }
+    .to_owned();
     match outcome {
         Ok(mut result) => {
-            let kind = if op.kind == kind::ACTION {
-                op.input["kind"].as_str().unwrap_or(&op.kind)
-            } else {
-                &op.kind
-            };
-            orbit_redact::redact_command_output(kind, &mut result);
+            orbit_redact::redact_command_output(&kind, &mut result);
             op.status = Status::Succeeded;
             op.result = (!result.is_null()).then_some(result);
             op.error = None;
@@ -781,7 +784,11 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
             } else {
                 Status::Failed
             };
-            op.result = None;
+            // A failure that names a structured outcome (such as each node's converge) keeps it.
+            op.result = error.details().cloned().map(|mut details| {
+                orbit_redact::redact_command_output(&kind, &mut details);
+                details
+            });
             op.error = Some(orbit_redact::redact_credentials(error.message()));
             op.error_code = Some(error.code().into());
         }
@@ -793,7 +800,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 10] = [
+pub const DURABLE: [&str; 11] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -804,6 +811,8 @@ pub const DURABLE: [&str; 10] = [
     kinds::CI_SCALESET_PROOF,
     kinds::CI_SCALESET_MACOS_NATIVE,
     kinds::MACOS_POLAR_RELEASE,
+    // Only a task instance's freeze-only sleep resumes; every other sleep still ends `failed` at a restart.
+    kinds::INSTANCE_SLEEP,
 ];
 
 /// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
@@ -1433,6 +1442,10 @@ mod tests {
         );
         assert_eq!(action_timeout(action::INSTANCE_WAKE), POWER_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::INSTANCE_SLEEP), POWER_ACTION_TIMEOUT);
+        assert_eq!(
+            action_timeout(action::INSTANCE_SLEEP_FROZEN),
+            POWER_ACTION_TIMEOUT
+        );
         for kind in [
             action::INSTANCE_TRANSFER_EXPORT,
             action::INSTANCE_TRANSFER_IMPORT,

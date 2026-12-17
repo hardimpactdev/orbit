@@ -182,6 +182,14 @@ pub struct ConnMe {
     pub profile: Option<BoundProfile>,
 }
 
+/// The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct InstanceResolution {
+    /// Numeric ID of the active Instance whose published Route binds the host name.
+    pub instance_id: i64,
+}
+
 /// A Conn profile as a bound node sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]

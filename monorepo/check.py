@@ -219,7 +219,8 @@ def plan(paths: list[str]) -> tuple[list[Step], dict]:
             Step("orbit-docs", "flows build", ".", ["python3", "docs/flows/build.py"]),
             Step("orbit-docs", "flows check", ".", ["python3", "docs/flows/check.py"]),
             Step("orbit-docs", "flows unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "docs/flows"]),
-            Step("orbit-docs", "flow renderer test", ".", ["node", "--test", "docs/flows/render_test.mjs"]),
+            Step("orbit-docs", "flow renderer test", ".", ["node", "--test", "docs/flows/render_test.mjs",
+                                                           "tools/sequence-diagram/test/conn-site.test.mjs"]),
         ]
     if orbit.swamp:
         steps += [
@@ -295,6 +296,8 @@ def plan(paths: list[str]) -> tuple[list[Step], dict]:
         steps += [
             Step("conn-docs", "flows build", "conn", ["python3", "docs/flows/build.py"]),
             Step("conn-docs", "flows data current", ".", ["git", "diff", "--exit-code", "--stat", "--", "conn/docs"]),
+            Step("conn-docs", "shared renderer copy current", ".", ["node", "tools/sequence-diagram/build.mjs", "--check"]),
+            Step("conn-docs", "site adapter test", ".", ["node", "--test", "tools/sequence-diagram/test/conn-site.test.mjs"]),
         ]
     if sel.ios:
         # The same steps as .github/workflows/conn-ios-checks.yml; the full app build and tests
@@ -318,7 +321,8 @@ def plan(paths: list[str]) -> tuple[list[Step], dict]:
                  [sys.executable, "-I", "contracts/gateway_inventory.py", "check", "--require-callers"]),
             Step("gateway-inventory", "gate test names", ".", [sys.executable, "-I", "tools/ci-plan/gate_names.py", "check"]),
             Step("gateway-inventory", "unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_gateway_inventory.py",
-                                                          "contracts/gateway-inventory/test_callers.py"]),
+                                                          "contracts/gateway-inventory/test_callers.py",
+                                                          "contracts/gateway-inventory/test_production_hub.py"]),
         ]
     if sel.tooling:
         steps += [
@@ -579,7 +583,8 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
     problems += [f"contract but not defined in {SHARED_OPERATIONS}: {o}" for o in contract if o not in defined]
     problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
     if not pinned or pinned.group(1) != digest:
-        problems.append("conn-gateway-api's pin is not the sha256 of the document")
+        problems.append("conn-gateway-api's pin is not the sha256 of the document; from the repository root run "
+                        "dev/regenerate-gateway-api-pins.sh (AGENTS.orbit.md#gateway-api-pins)")
     # The joined inventory of every Gateway operation (contracts/gateway_inventory.py): counts here, the full JSON from
     # its `report`. Without a catalogue it checks the document against the registering source; with the one the
     # Gateway's route export test wrote, against the real router too.

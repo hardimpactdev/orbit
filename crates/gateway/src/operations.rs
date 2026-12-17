@@ -234,7 +234,6 @@ mod resume_tests {
             (production::CLONE, json!({"instance_id": 4})),
             (production::ROLLBACK, json!({"instance_id": 4})),
             (production::ENV_SYNC, json!({"instance_id": 4})),
-            (power::SLEEP, json!({"instance_id": 4})),
             (power::WAKE, json!({"instance_id": 4})),
             (kind::PROCESS_CREATE, json!({"process": 2, "start": true})),
             (kind::PROCESS_UPDATE, json!({"process": 2})),
@@ -268,6 +267,10 @@ mod resume_tests {
             assert!(!DURABLE.contains(&kind), "{kind}");
             assert!(resumable(&state, &op(kind, input)).is_none(), "{kind}");
         }
+        // Only a task instance's freeze-only sleep resumes; an operator's or an automatic sleep still ends at a restart.
+        assert!(DURABLE.contains(&power::SLEEP));
+        assert!(resumable(&state, &op(power::SLEEP, json!({"instance_id": 4}))).is_none());
+        assert!(resumable(&state, &op(power::SLEEP, power::frozen_input(4))).is_some());
         // Without the input fields their job needs.
         assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::instances::CREATE, json!({}))).is_none());

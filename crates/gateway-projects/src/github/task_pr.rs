@@ -1,6 +1,8 @@
 //! Ready pull requests on branches published through the Gateway's GitHub App.
 
-use orbit_extension::{HostResult, Refusal, ReviewedPullRequest, TaskPullRequest};
+use orbit_extension::{
+    HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest, TaskPullRequest,
+};
 use reqwest::{Client, Method, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -95,6 +97,8 @@ struct Ref {
 #[derive(Deserialize)]
 struct PullRepo {
     full_name: String,
+    #[serde(default)]
+    id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -158,7 +162,7 @@ pub async fn ready(
     token: &str,
     branch: Branch<'_>,
     review: ReviewedPullRequest,
-) -> HostResult<TaskPullRequest> {
+) -> HostResult<PublishedPullRequest> {
     let client = client()?;
     let path = format!("{}/pulls", branch.repository.path());
     let call = |method, path: &str| request(&client, api, token, method, path);
@@ -196,10 +200,14 @@ pub async fn ready(
     if pull.draft {
         mark_ready(&client, api, token, &pull.node_id, commit).await?;
     }
-    Ok(TaskPullRequest {
-        number: pull.number,
-        url: pull.html_url,
-        commit: review.commit,
+    let repository_id = pull.base.repo.as_ref().and_then(|repo| repo.id);
+    Ok(PublishedPullRequest {
+        pull_request: TaskPullRequest {
+            number: pull.number,
+            url: pull.html_url,
+            commit: review.commit,
+        },
+        repository_id,
     })
 }
 

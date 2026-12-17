@@ -61,14 +61,15 @@ class RealTree(unittest.TestCase):
         counts = callers.counts(calls, other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
                           counts["use_records_test_only"]), (18, 59, 1))
-        self.assertEqual(counts["served_ids_called"], 30)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 26, "orbit": 4, "orbit_local": 2})
+        self.assertEqual(counts["served_ids_called"], 31)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 27, "orbit": 4, "orbit_local": 2})
 
     def test_the_known_gaps_and_their_states(self):
         calls, other, _ = callers.inventory(ROOT, callers.document_from(ROOT))
         state = {(c["method"], c["path"]): (c["status"], c["id"]) for c in calls
                  if c["kind"] != "allowlist"}
-        self.assertEqual(state[("GET", "/api/v1/instances/resolve")], ("repair", None))
+        self.assertEqual(state[("GET", "/api/v1/instances/resolve")], ("supported", "instance-resolve"))
+        self.assertNotIn("repair", {s for s, _ in state.values()})
         self.assertEqual(state[("PUT", "/api/v1/conn/me/push-device")], ("deferred", None))
         self.assertEqual(state[("POST", "/api/v1/conn/managed/attention")],
                          ("retirement-candidate", None))
@@ -90,8 +91,10 @@ class Matching(unittest.TestCase):
     doc = callers.document_from(ROOT)
 
     def test_a_literal_segment_never_matches_a_template(self):
-        served, _ = callers.lookup(self.doc, "GET", "/api/v1/instances/resolve")
+        served, _ = callers.lookup(self.doc, "GET", "/api/v1/instances/latest")
         self.assertIsNone(served)
+        served, _ = callers.lookup(self.doc, "GET", "/api/v1/instances/resolve")
+        self.assertEqual(served["id"], "instance-resolve")
         served, _ = callers.lookup(self.doc, "GET", "/api/v1/instances/{x}")
         self.assertEqual(served["id"], "instance-show")
 
@@ -208,10 +211,10 @@ class Mutations(unittest.TestCase):
     def test_a_gap_the_document_now_serves(self):
         path = self.tmp / callers.OPENAPI
         doc = json.loads(path.read_text())
-        doc["paths"]["/api/v1/instances/resolve"] = {"get": {"operationId": "instance-resolve"}}
+        doc["paths"]["/api/v1/conn/me/push-device"] = {"put": {"operationId": "conn-push-device-set"}}
         path.write_text(json.dumps(doc))
         self.assertEqual(problems(self.tmp), [
-            "now served: GET /api/v1/instances/resolve is instance-resolve; mark it supported"])
+            "now served: PUT /api/v1/conn/me/push-device is conn-push-device-set; mark it supported"])
 
     def test_the_native_attention_sender_starts_sending(self):
         self.edit(ATTENTION, "pub fn native_sender() -> Option<Arc<dyn AttentionSender>> {\n    None\n}",
@@ -230,12 +233,12 @@ class Mutations(unittest.TestCase):
     def test_a_gap_needs_an_owner_and_a_reason(self):
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
-        row = next(r for r in data["rows"] if r["site"]["shape"] == "/api/v1/instances/resolve")
+        row = next(r for r in data["rows"] if r["site"]["shape"] == "/api/v1/conn/me/push-device")
         row["retirement"] = {"owner": "", "reason": "later"}
         path.write_text(json.dumps(data))
         self.assertEqual(problems(self.tmp), [
             "gap without a retirement owner and a concrete reason: "
-            "GET /api/v1/instances/resolve (Desktop web toolbar)"])
+            "PUT /api/v1/conn/me/push-device (iPhone PushRegistration)"])
 
     def test_a_deleted_call_leaves_a_stale_row(self):
         self.edit(TOOLBAR, '"/api/v1/instances/{}/logs"', '"/api/v1/instances/{}/log-tail"')
@@ -391,6 +394,39 @@ class Regressions(Mutations):
         found = problems(self.tmp)
         self.assertEqual(len(found), 1, found)
         self.assertRegex(found[0], r"^allowlist is_allowed_conn_method admits Post outside a")
+
+    def test_a_raised_gap_count_needs_the_baseline_too(self):
+        self.edit(THREAD_PUSH, "fn request(base: &str, thread: &NewThread)",
+                  "pub fn other(base: &str) -> String {\n"
+                  "    format!(\"{base}/api/v1/conn/environments/{}/threads\", \"x\")\n}\n\n"
+                  "fn request(base: &str, thread: &NewThread)")
+        self.json_row(THREAD_PUSH, "/api/v1/conn/environments/{}/threads", count=2)
+        found = problems(self.tmp)
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0], r"^unsupported Hub call conn-server thread_push POST "
+                                   r"/api/v1/conn/environments/\{environment\}/threads \(retirement-candidate\) "
+                                   r"has 2 call sites .* \(lines 120, 125\), its baseline entry names 1$")
+
+    def test_baseline_entries_are_exact_and_unique(self):
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        data["unsupported"].append(dict(data["unsupported"][0]))
+        data["unsupported"].append({**data["unsupported"][0], "method": "FETCH"})
+        path.write_text(json.dumps(data))
+        found = problems(self.tmp)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(found[1].startswith("bad unsupported baseline entry: conn-server managed target FETCH"))
+        self.assertTrue(found[0].startswith("two unsupported baseline entries for conn-server managed target "
+                                            "POST /api/v1/conn/managed/authority"))
+
+    def test_the_check_counts_calls_by_client_and_lists_each_gap(self):
+        calls, other, _ = callers.inventory(ROOT, callers.document_from(ROOT))
+        counts = callers.counts(calls, other)
+        self.assertEqual(counts["use_records_by_client"]["iPhone PushRegistration"], 2)
+        self.assertEqual(sum(counts["use_records_by_client"].values()), counts["use_records"])
+        self.assertEqual(len(counts["unsupported_calls"]), len(callers.load(ROOT)["unsupported"]))
+        self.assertIn("iPhone PushRegistration PUT /api/v1/conn/me/push-device (deferred) at "
+                      f"{PUSH}:125", counts["unsupported_calls"])
 
     def test_cfg_test_module_files_are_test_code(self):
         real = ROOT / MANAGED / "mod.rs"

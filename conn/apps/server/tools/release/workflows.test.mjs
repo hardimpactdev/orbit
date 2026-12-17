@@ -186,7 +186,7 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
       reviewed.runsOn.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
       reviewed.runsOn.replace("&& github.actor_id == '331678173' ", ""),
-      reviewed.runsOn.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+      reviewed.runsOn.replace("&& (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') ", ""),
       reviewed.runsOn.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' ", "&& github.event.sender.login == 'orbit-nckrtl[bot]' "),
       reviewed.runsOn.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
       reviewed.runsOn.replace(" && github.event.sender.id == 331678173", ""),
@@ -205,9 +205,6 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
       reviewed.runsOn.replace("&& github.actor_id == '118344674' ", ""),
       reviewed.runsOn.replace("&& (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl') ", ""),
-      reviewed.runsOn.replace("|| github.triggering_actor == 'nckrtl'", "|| github.triggering_actor == 'other-user'"),
-      reviewed.runsOn.replace("|| github.triggering_actor == 'nckrtl'", "|| github.triggering_actor != ''"),
-      reviewed.runsOn.replace("|| github.triggering_actor == 'nckrtl'", "|| !endsWith(github.triggering_actor, '[bot]')"),
       reviewed.runsOn.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' ", "&& github.event.sender.login == 'github-merge-queue[bot]' "),
       reviewed.runsOn.replace("&& github.event.sender.login == 'github-merge-queue[bot]' ", ""),
       reviewed.runsOn.replace(" && github.event.sender.id == 118344674", ""),
@@ -217,6 +214,12 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replace(`'${runnerLabel}'`, `'${otherRunnerLabel}'`),
       reviewed.runsOn.replace(`'${runnerLabel}'`, "'other-vm'"),
     ];
+    for (const bot of ["orbit-nckrtl[bot]", "github-merge-queue[bot]"]) {
+      const trigger = `github.triggering_actor == '${bot}' || github.triggering_actor == 'nckrtl'`;
+      for (const other of ["github.triggering_actor == 'other-user'", "github.triggering_actor != ''", "!endsWith(github.triggering_actor, '[bot]')"]) {
+        alteredList.push(reviewed.runsOn.replace(trigger, `github.triggering_actor == '${bot}' || ${other}`));
+      }
+    }
     for (const altered of alteredList) {
       NodeAssert.notEqual(altered, reviewed.runsOn, reviewed.workflow);
       NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, makeDoc(reviewed.job, altered)).length, 1, `${reviewed.workflow}: ${altered}`);
@@ -238,6 +241,29 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       1,
       `workflow_call must reject release expression for ${reviewed.job}`,
     );
+  }
+});
+
+test("workflows: only the owner can rerun a verified app PR on a self-hosted Mac", () => {
+  const expressions = new Set();
+  for (const reviewed of R.REVIEWED_PR_SELF_HOSTED_RUNS_ON) {
+    const { job, runsOn } = reviewed;
+    const trusted = "orbit-nick";
+    expressions.add(runsOn);
+    NodeAssert.equal(expressions.size, 1, job);
+    // All other checks pass for a verified same-repo app PR. Read its trigger alternatives
+    // and runner labels from the reviewed expression, independently of the merge queue.
+    const triggers = runsOn.match(/github\.actor_id == '331678173' && \(github\.triggering_actor == '([^']+)' \|\| github\.triggering_actor == '([^']+)'\) && github\.event\.sender\.type/);
+    const labels = runsOn.match(/&& '([^']+)' \|\| '([^']+)' \}\}$/);
+    NodeAssert.ok(triggers && labels, job);
+    for (const [actor, expected] of [
+      ["orbit-nckrtl[bot]", trusted],
+      ["nckrtl", trusted],
+      ["maintainer", "xcode-27"],
+      ["github-merge-queue[bot]", "xcode-27"],
+    ]) {
+      NodeAssert.equal(triggers.slice(1).includes(actor) ? labels[1] : labels[2], expected, `${job} ${actor}`);
+    }
   }
 });
 

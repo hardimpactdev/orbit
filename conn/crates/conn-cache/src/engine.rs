@@ -100,6 +100,7 @@ pub struct Coverage {
 #[derive(Clone, Debug)]
 pub struct Images {
     pool: SqlitePool,
+    read_pool: SqlitePool,
     env: String,
 }
 
@@ -107,7 +108,7 @@ impl Images {
     /// # Errors
     /// Returns the database read error.
     pub async fn get(&self, thread: &str, version: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
-        db::image(&self.pool, &self.env, thread, version).await
+        db::image(&self.read_pool, &self.env, thread, version).await
     }
 
     /// # Errors
@@ -214,6 +215,8 @@ pub struct Engine {
     connection: Connection,
     jobs: mpsc::UnboundedSender<Job>,
     pool: SqlitePool,
+    read_pool: SqlitePool,
+    outbox_pool: SqlitePool,
     settings: Settings,
     index: HashMap<String, ThreadIndex>,
     held: HashMap<String, Held>,
@@ -318,9 +321,13 @@ impl Engine {
         settings: Settings,
     ) -> Result<Self, sqlx::Error> {
         let pool = db::open(path).await?;
-        let index = db::read_index(&pool, env).await?;
-        let live_subagents = db::read_live_subagents(&pool, env).await?;
-        let saved_shell = db::read_shell(&pool, env)
+        let read_pool = db::open_read(path, &pool).await?;
+        let outbox_file = crate::outbox::outbox_path(path);
+        let legacy = (path != Path::new(db::IN_MEMORY)).then_some(path);
+        let outbox_pool = crate::outbox::open_dedicated_pool(&outbox_file, legacy).await?;
+        let index = db::read_index(&read_pool, env).await?;
+        let live_subagents = db::read_live_subagents(&read_pool, env).await?;
+        let saved_shell = db::read_shell(&read_pool, env)
             .await?
             .and_then(|bytes| saved_shell(&bytes, env));
         let (jobs, rx) = mpsc::unbounded_channel();
@@ -333,6 +340,7 @@ impl Engine {
         ));
         tokio::spawn(run(
             pool.clone(),
+            read_pool.clone(),
             env.to_owned(),
             connection.clone(),
             rx,
@@ -343,6 +351,8 @@ impl Engine {
             connection,
             jobs,
             pool,
+            read_pool,
+            outbox_pool,
             settings,
             index,
             saved_shell,
@@ -397,15 +407,16 @@ impl Engine {
     + Send
     + 'static
     + use<> {
-        let pool = self.pool.clone();
+        let pool = self.read_pool.clone();
         async move { db::active_remote_children(&pool).await }
     }
 
-    /// The device outbox of `account` on this environment, in the same database.
+    /// The device outbox of `account` on this environment, stored in its own dedicated
+    /// `outbox.sqlite3` database so message sends never contend with thread cache I/O.
     #[must_use]
     pub fn outbox(&self, account: &str) -> crate::Outbox {
-        crate::Outbox::with_pool(
-            self.pool.clone(),
+        crate::Outbox::with_dedicated_pool(
+            self.outbox_pool.clone(),
             crate::OutboxScope::new(account, self.env.clone()),
         )
     }
@@ -414,6 +425,7 @@ impl Engine {
     pub fn images(&self) -> Images {
         Images {
             pool: self.pool.clone(),
+            read_pool: self.read_pool.clone(),
             env: self.env.clone(),
         }
     }
@@ -2279,6 +2291,7 @@ fn held_from(id: &str, window: Window) -> Held {
 /// blocked, runs incremental vacuum after deletions/evictions, and signals flush waiters.
 async fn run(
     pool: SqlitePool,
+    read_pool: SqlitePool,
     env: String,
     connection: Connection,
     mut jobs: mpsc::UnboundedReceiver<Job>,
@@ -2408,7 +2421,10 @@ async fn run(
                     let depth = if frozen.contains(&thread) {
                         None
                     } else {
-                        db::depth(&pool, &env, &thread, want).await.ok().flatten()
+                        db::depth(&read_pool, &env, &thread, want)
+                            .await
+                            .ok()
+                            .flatten()
                     };
                     let _ = reply.send(depth);
                 }
@@ -2433,7 +2449,7 @@ async fn run(
             read_turns += 1;
         }
         for (thread, read, reply) in reads.drain(..) {
-            let mut window = db::read_page(&pool, &env, &thread, &read, true)
+            let mut window = db::read_page(&read_pool, &env, &thread, &read, true)
                 .await
                 .ok()
                 .flatten();

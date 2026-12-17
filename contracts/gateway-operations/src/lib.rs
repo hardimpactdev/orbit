@@ -7,7 +7,7 @@
 //! derives the route's OpenAPI 3.1 operation from the same value.
 //!
 //! Only the routes migrated so far are here ([`conn_environment_session`], [`operation_show`],
-//! [`instance_wake`], [`conn_me`]);
+//! [`instance_wake`], [`conn_me`], [`instance_resolve`]);
 //! every other route is still written by hand in `docs/openapi.json`. The body schemas these
 //! routes name are derived from the wire types ([`schema`], with the `schema` feature) and
 //! published as that document's components, which the remaining routes share. Shared parameters
@@ -19,6 +19,7 @@
 
 pub mod conn_environment_session;
 pub mod conn_me;
+pub mod instance_resolve;
 pub mod instance_wake;
 mod kernel;
 pub mod operation_show;
@@ -33,8 +34,8 @@ pub use time::{
     DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,
 };
 pub use wire::{
-    BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorDetail, HeldSession, OperationRecord,
-    OperationStatus, ProgressPhase, Reply, TokenType,
+    BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorDetail, HeldSession, InstanceResolution,
+    OperationRecord, OperationStatus, ProgressPhase, Reply, TokenType,
 };
 
 /// The prefix the Gateway mounts every API route under.
@@ -46,6 +47,7 @@ pub const OPERATIONS: &[&Operation] = &[
     &operation_show::OPERATION,
     &instance_wake::OPERATION,
     &conn_me::OPERATION,
+    &instance_resolve::OPERATION,
 ];
 
 /// An HTTP method.
@@ -200,13 +202,26 @@ pub enum Parameter {
         /// An example value.
         example: &'static str,
     },
+    /// A required query parameter this operation owns, sent once.
+    Query {
+        /// The parameter's name (`domain`).
+        name: &'static str,
+        /// Its description.
+        description: &'static str,
+        /// Its scalar schema.
+        schema: Scalar,
+        /// An example value.
+        example: &'static str,
+    },
 }
 
 impl Parameter {
     /// The parameter's name on the wire.
     pub const fn name(&self) -> &'static str {
         match self {
-            Self::Component { name, .. } | Self::Path { name, .. } => name,
+            Self::Component { name, .. } | Self::Path { name, .. } | Self::Query { name, .. } => {
+                name
+            }
         }
     }
 
@@ -215,6 +230,7 @@ impl Parameter {
         match self {
             Self::Component { location, .. } => *location,
             Self::Path { .. } => Location::Path,
+            Self::Query { .. } => Location::Query,
         }
     }
 }

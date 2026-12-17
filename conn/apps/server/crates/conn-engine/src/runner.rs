@@ -232,6 +232,9 @@ struct TurnContext {
     cwd: Option<String>,
     /// The thread's own worktree, when the turn runs in it.
     worktree: Option<crate::ThreadWorktree>,
+    /// The thread's own folder (`folderPath`), checked again before each use and never
+    /// replaced, restored or created.
+    folder: Option<String>,
     provider_thread: Option<Value>,
     /// The source to fork natively, on a fork's first turn.
     fork: Option<crate::fork::NativeFork>,
@@ -912,18 +915,15 @@ impl Inner {
                         .as_ref()
                         .and_then(|p| p["workspaceRoot"].as_str())
                         .map(str::to_owned);
-                    let worktree =
-                        thread["worktreePath"]
-                            .as_str()
-                            .map(|path| crate::ThreadWorktree {
-                                worktree_path: path.to_owned(),
-                                branch: thread["branch"].as_str().map(str::to_owned),
-                                project_root: project_root.clone(),
-                            });
-                    let cwd = worktree
-                        .as_ref()
-                        .map(|w| w.worktree_path.clone())
-                        .or(project_root);
+                    // The one resolver: a malformed or conflicting binding fails the turn here,
+                    // before any provider or folder work.
+                    let directory = crate::directory::resolve(&thread, project_root)?;
+                    let cwd = directory.cwd().map(str::to_owned);
+                    let folder = directory.folder().map(str::to_owned);
+                    let worktree = match directory {
+                        crate::directory::ThreadDirectory::Worktree(worktree) => Some(worktree),
+                        _ => None,
+                    };
                     let instance = run["providerInstanceId"].as_str().unwrap_or_default();
                     let same_instance =
                         |pt: &Value| pt["providerInstanceId"].as_str() == Some(instance);
@@ -1006,10 +1006,16 @@ impl Inner {
                         None => crate::fork::native_fork_input(&tx, &tid)?,
                     };
                     let mut handoffs = all_handoffs.clone();
-                    let mut ready = crate::merge_back::pending_for_run(
-                        &all_handoffs, &tx.entities(&tid,"runs")?,
-                        &tx.entities(&tid,"messages")?, &run
-                    );
+                    let mut ready = if all_handoffs.is_empty() {
+                        Vec::new()
+                    } else {
+                        crate::merge_back::pending_for_run(
+                            &all_handoffs,
+                            &tx.entities(&tid, "runs")?,
+                            &tx.entities(&tid, "messages")?,
+                            &run,
+                        )
+                    };
                     if recover_history && let Some(pt) = provider_thread.as_ref() {
                         for pending in all_handoffs.iter().filter(|h| uncertain_for(h, pt)) {
                             if !ready.iter().any(|h| h["id"] == pending["id"]) {
@@ -1017,7 +1023,8 @@ impl Inner {
                             }
                         }
                     }
-                    let side_note = if thread["lineage"]["sideChat"] == true
+                    let side_note = if !all_handoffs.is_empty()
+                        && thread["lineage"]["sideChat"] == true
                         && !fresh
                         && !crate::merge_back::defers_inline(&message)
                     {
@@ -1051,6 +1058,7 @@ impl Inner {
                         message,
                         cwd,
                         worktree,
+                        folder,
                         provider_thread,
                         fork,
                         handoffs,
@@ -1069,8 +1077,20 @@ impl Inner {
             return Err(StartError::Abandoned);
         };
         if let Some(cwd) = self.policy_override.as_ref().and_then(|p| p.cwd.clone()) {
-            context.cwd = Some(cwd);
-            context.worktree = None;
+            match &context.folder {
+                // An override never moves a bound thread out of its folder.
+                Some(folder) if *folder != cwd => {
+                    return Err(StartError::Failed(format!(
+                        "This thread is bound to the folder {folder}; the server's policy \
+                         override names another folder ({cwd}). Conn will not start it there."
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    context.cwd = Some(cwd);
+                    context.worktree = None;
+                }
+            }
         }
         if context.run["status"] != "starting" {
             return Err(StartError::Abandoned);
@@ -1083,6 +1103,9 @@ impl Inner {
         };
         if let Some(worktree) = context.worktree.take() {
             self.ensure_worktree(worktree).await?;
+        }
+        if let Some(folder) = &context.folder {
+            crate::directory::verify_folder_async(folder.clone()).await?;
         }
         // For a brand-new thread (no historical native conversation to auto-resume), capture
         // the missing baseline in parallel with read-only session open while holding `lease`,
@@ -1260,6 +1283,16 @@ impl Inner {
             }
         };
 
+        // A warm session must still sit in the bound folder itself.
+        if let Some(folder) = &context.folder
+            && live.cwd.as_deref() != Some(folder.as_str())
+        {
+            return Err(StartError::Failed(format!(
+                "This thread's provider session runs in {}, not in its folder {folder}. \
+                 Conn will not continue the turn there.",
+                live.cwd.as_deref().unwrap_or("an unknown folder")
+            )));
+        }
         live.touch(self.clock.now_millis());
         let known = lock(&live.state).provider_thread.clone();
         let stored = match (known, context.provider_thread.take()) {
@@ -1601,11 +1634,13 @@ impl Inner {
         let fork_transfer = context.fork.as_ref().map(|f| f.transfer.clone());
         // The running row, for the handoff delivery after the write below takes its copy.
         let running_json = provider_thread_json.clone();
+        // A bound folder takes no checkpoints yet: a capture would enroll the Git checkout
+        // around a nested folder.
         let checkpoint_cwd = self
             .checkpoints
             .as_ref()
             .and(context.cwd.clone())
-            .filter(|_| context.thread["lineage"]["sideChat"] != true);
+            .filter(|_| context.thread["lineage"]["sideChat"] != true && context.folder.is_none());
         let started = self
             .write(move |tx| {
                 let Some(mut run) = tx.entity(&tid, "runs", &rid)? else {
@@ -2388,7 +2423,15 @@ impl Inner {
         // open detaches; the pump ends with a process that ended, and reads on while a shared
         // one (Codex's `app-server`) still reports the session's subagents.
         let mut closing: Option<conn_provider::Closed> = None;
+        // Consecutive pure event drafts already queued in `ahead` commit in one SQLite
+        // transaction so bursts avoid per-event lock/WAL/thread_shell amplification.
+        let mut pending_drafts: Vec<Draft> = Vec::new();
         loop {
+            if !pending_drafts.is_empty()
+                && (ahead.is_empty() || marks.iter().any(|(mark, _)| *mark <= taken))
+            {
+                self.commit(std::mem::take(&mut pending_drafts)).await;
+            }
             // A held snapshot is stored once its message was idle long enough. The timer
             // only runs on a clock that moves by itself; on a `ManualClock` a snapshot comes
             // due when the clock is moved, as a sleep on T3's `TestClock`.
@@ -2457,9 +2500,19 @@ impl Inner {
                     continue;
                 }
             };
-            let Some(event) = event else { break };
+            let Some(event) = event else {
+                if !pending_drafts.is_empty() {
+                    self.commit(std::mem::take(&mut pending_drafts)).await;
+                }
+                break;
+            };
             #[cfg(test)]
-            self.test_pause("pump.event").await;
+            {
+                if !pending_drafts.is_empty() {
+                    self.commit(std::mem::take(&mut pending_drafts)).await;
+                }
+                self.test_pause("pump.event").await;
+            }
             let event = self.capture_app_event(&live, event).await;
             taken += 1;
             // T3's adapters offer a continuation to `ProviderContinuationRequests`, a queue apart
@@ -2476,6 +2529,9 @@ impl Inner {
                 for next in ahead.drain(..) {
                     match next {
                         ProviderEvent::ContinuationRequested(request) => {
+                            if !pending_drafts.is_empty() {
+                                self.commit(std::mem::take(&mut pending_drafts)).await;
+                            }
                             self.request_continuation(
                                 &thread_id,
                                 request.detail,
@@ -2493,13 +2549,16 @@ impl Inner {
             // nothing after its runtime is interrupted, and the next start recovers the live
             // run (`restart.rs`). Stored, the close's turn end would end the run here.
             if self.shutting_down() {
+                if !pending_drafts.is_empty() {
+                    self.commit(std::mem::take(&mut pending_drafts)).await;
+                }
                 break;
             }
             let now = self.clock.now_millis();
             live.touch(now);
             // Snapshots that came due before this event go first, as T3's idle tick would.
             if streaming.next_idle_flush_at().is_some_and(|at| at <= now) {
-                self.commit(streaming.take_idle_flushes(now)).await;
+                pending_drafts.extend(streaming.take_idle_flushes(now));
             }
             streaming.set_mode(lock(&live.state).streaming_mode);
             // Live command output goes to the hub, not the store.
@@ -2542,6 +2601,11 @@ impl Inner {
                 _ => None,
             };
             let mut translated = translate(&thread_id, active.as_ref(), event);
+            if let Translated::Event(draft) = &mut translated
+                && draft.event_type == "turn-item.updated"
+            {
+                crate::store::cap_inline_tool_output(&mut draft.payload);
+            }
             // T3's `ProviderEventIngestor` names the session's instance on every event it
             // stores.
             if let Translated::Event(draft)
@@ -2613,8 +2677,9 @@ impl Inner {
                         active.provider_turn_id = Some(id);
                     }
                     let running = draft.payload["status"] == "running";
-                    self.commit(vec![draft]).await;
+                    pending_drafts.push(draft);
                     if running && let Some(run_id) = &run_id {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
                         self.deliver_deferred_steers(&thread_id, run_id).await;
                     }
                 }
@@ -2630,6 +2695,9 @@ impl Inner {
                             .zip(draft.payload["runId"].as_str())
                             .is_some_and(|(active, owner)| active != owner) =>
                 {
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
                     // A wake may poll an earlier run's command again after its last output.
                     // A native exit can also correct that command's earlier sparse completion.
                     let provider_thread = lock(&live.state)
@@ -2726,8 +2794,9 @@ impl Inner {
                         .map(|(tid, iid, _, _, _, _)| (tid.clone(), iid.clone()));
                     match streaming.filter(draft, self.clock.now_millis()) {
                         Some(draft) => {
-                            self.commit(vec![draft]).await;
+                            pending_drafts.push(draft);
                             if let Some((tid, iid)) = retire_settled {
+                                self.commit(std::mem::take(&mut pending_drafts)).await;
                                 self.live_preview.retire_item(&tid, &iid);
                             }
                         }
@@ -2738,6 +2807,9 @@ impl Inner {
                                 && !key.1.is_empty()
                                 && !reserved.iter().any(|(t, i, _)| t == &key.0 && i == &key.1)
                             {
+                                if !pending_drafts.is_empty() {
+                                    self.commit(std::mem::take(&mut pending_drafts)).await;
+                                }
                                 let ord = self.reserve_position(&key.0, &key.1).await;
                                 if reserved.len() >= crate::streaming::MAX_TRACKS {
                                     reserved.remove(0);
@@ -2748,11 +2820,15 @@ impl Inner {
                     }
                 }
                 Translated::CreateThread(thread, create_only) => {
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
                     self.create_provider_thread(thread, &live.instance, create_only)
                         .await;
                 }
                 Translated::Subagent(draft, subagent) => {
-                    self.commit(vec![draft]).await;
+                    pending_drafts.push(draft);
+                    self.commit(std::mem::take(&mut pending_drafts)).await;
                     self.sync_subagent_thread_model(subagent, &live.instance)
                         .await;
                 }
@@ -2761,13 +2837,22 @@ impl Inner {
                     status,
                     at_prompt_start,
                 } => {
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
                     self.steer_updated(&thread_id, message_id, status, at_prompt_start)
                         .await;
                 }
                 Translated::SteerDeclined { run_id, message_id } => {
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
                     self.steer_declined(&thread_id, run_id, message_id).await;
                 }
                 Translated::Continuation(detail, notification, delivery) => {
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
                     self.request_continuation(&thread_id, detail, notification, delivery)
                         .await;
                 }
@@ -2779,6 +2864,9 @@ impl Inner {
                     reason,
                     end,
                 } => {
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
                     // The root run's messages are closed; none of its text is flushed later.
                     streaming.forget_thread(&thread_id);
                     reserved.retain(|(tid, _, _)| *tid != thread_id);
@@ -2797,10 +2885,13 @@ impl Inner {
             if let Some((owner, item)) = ended_command {
                 self.command_output.finish(&owner, &item);
             }
-            if let Some(command) = pushed
-                && let Err(e) = self.dispatch_value(command).await
-            {
-                eprintln!("conn-engine: could not reopen watched checks after a push: {e}");
+            if let Some(command) = pushed {
+                if !pending_drafts.is_empty() {
+                    self.commit(std::mem::take(&mut pending_drafts)).await;
+                }
+                if let Err(e) = self.dispatch_value(command).await {
+                    eprintln!("conn-engine: could not reopen watched checks after a push: {e}");
+                }
             }
         }
         // A session that ended on its own (its process exited), still the thread's current
@@ -3931,11 +4022,18 @@ impl Inner {
                             Some(t) => tx.project(t["projectId"].as_str().unwrap_or_default())?,
                             None => None,
                         };
-                        let cwd = thread
+                        let project_root = project
                             .as_ref()
-                            .and_then(|t| t["worktreePath"].as_str())
-                            .or_else(|| project.as_ref().and_then(|p| p["workspaceRoot"].as_str()))
+                            .and_then(|p| p["workspaceRoot"].as_str())
                             .map(str::to_owned);
+                        // A bound folder is no managed checkout: nothing refreshes it.
+                        let cwd = match &thread {
+                            Some(t) => match crate::directory::resolve(t, project_root) {
+                                Ok(crate::directory::ThreadDirectory::Folder(_)) | Err(_) => None,
+                                Ok(directory) => directory.cwd().map(str::to_owned),
+                            },
+                            None => project_root,
+                        };
                         Ok(Some((run, cwd)))
                     })();
                     tx.rollback();

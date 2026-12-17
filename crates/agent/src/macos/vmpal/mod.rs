@@ -449,8 +449,8 @@ mod tests {
 
     use super::lifecycle::fake::{FakeHost, FakeOrigin, model_files, ok};
     use super::route::fake::{
-        FakeGuest, bind_released, echo, ended, open_stream, refused, routes_for, stand_in, status,
-        unreachable,
+        FakeGuest, bind_released, claim, claimed, claimed_guest, echo, ended, open_stream, refused,
+        refuses_now, retry_taken_port, routes_for, stand_in, status, unbound_port, unreachable,
     };
     use super::*;
     use serde_json::json;
@@ -534,25 +534,20 @@ mod tests {
         }
     }
 
-    /// A loopback port nothing holds now.
-    fn free_port() -> u16 {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     #[test]
     fn a_create_publishes_the_thread_on_the_advertised_address_and_a_destroy_removes_it() {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest = FakeGuest::start("env-1", &[HELD]);
-        let port = guest.forward.port();
-        let at = SocketAddrV4::new(listen, port);
+        let (_guest, claim) = claimed(
+            listen,
+            || FakeGuest::start("env-1", &[HELD]),
+            |guest| guest.forward.port(),
+            refuses_now,
+        );
+        let at = claim.at;
+        let port = at.port();
         let mac = Mac::new(listen);
-        assert!(refused(at));
         mac.probe.set(Some(at));
         let created = mac.create(&order(listen, port)).unwrap();
         assert_eq!(
@@ -595,7 +590,7 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let port = free_port();
+        let port = unbound_port(listen);
         let mac = Mac::new(listen);
         for listen in [
             json!("0.0.0.0"),
@@ -626,9 +621,10 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest = FakeGuest::start("env-1", &[HELD]);
-        let port = guest.forward.port();
-        let at = SocketAddrV4::new(listen, port);
+        // Only Instance 8's endpoint is claimed for the route; the endpoint another process holds below stays with it.
+        let (_guest, claim) = claimed_guest(listen, "env-1", &[HELD]);
+        let at = claim.at;
+        let port = at.port();
         let mac = Mac::new(listen);
         mac.create(&order_for(8, listen, port)).unwrap();
 
@@ -669,8 +665,10 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let port = free_port();
-        let at = SocketAddrV4::new(listen, port);
+        // No forward answers here: the test holds a port of the system's choice on the private address alone.
+        let claim = claim(SocketAddrV4::new(listen, 0)).unwrap();
+        let at = claim.at;
+        let port = at.port();
         let mac = Mac::new(listen);
         // An earlier attempt's reservation does not outlive the failure.
         mac.ports
@@ -718,9 +716,9 @@ mod tests {
             return;
         };
         // Another Conn Server holds the forward's port: it answers, but not with the id the clone names inside.
-        let stranger = FakeGuest::start("env-other", &[HELD]);
-        let port = stranger.forward.port();
-        let at = SocketAddrV4::new(listen, port);
+        let (stranger, claim) = claimed_guest(listen, "env-other", &[HELD]);
+        let at = claim.at;
+        let port = at.port();
         let mac = Mac::new(listen);
         mac.probe.set(Some(at));
         let error = mac.create(&order(listen, port)).unwrap_err();
@@ -738,8 +736,9 @@ mod tests {
         drop(stranger);
 
         // A service that is no Conn Server at all.
-        let (port, unrelated) = unrelated_listener();
-        let at = SocketAddrV4::new(listen, port);
+        let ((port, unrelated), claim) =
+            claimed(listen, unrelated_listener, |(port, _)| *port, |_| true);
+        let at = claim.at;
         mac.probe.set(Some(at));
         let error = mac.create(&order(listen, port)).unwrap_err();
         assert!(error.message().contains("conn.unready"), "{error:?}");
@@ -755,9 +754,9 @@ mod tests {
             return;
         };
         // The loopback port answers as if it were the clone, but the clone's own server never answers inside.
-        let impostor = FakeGuest::start("env-1", &[HELD]);
-        let port = impostor.forward.port();
-        let at = SocketAddrV4::new(listen, port);
+        let (_impostor, claim) = claimed_guest(listen, "env-1", &[HELD]);
+        let at = claim.at;
+        let port = at.port();
         let mac = Mac::new(listen);
         *mac.host.guest_environment.borrow_mut() = Some(Err("Conn Server did not answer".into()));
         mac.probe.set(Some(at));
@@ -777,12 +776,9 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let first = FakeGuest::start("env-1", &[HELD]);
-        let second = FakeGuest::start("env-1", &[HELD]);
-        let (at7, at8) = (
-            SocketAddrV4::new(listen, first.forward.port()),
-            SocketAddrV4::new(listen, second.forward.port()),
-        );
+        let (_first, claim7) = claimed_guest(listen, "env-1", &[HELD]);
+        let (_second, claim8) = claimed_guest(listen, "env-1", &[HELD]);
+        let (at7, at8) = (claim7.at, claim8.at);
         let mac = Mac::new(listen);
         mac.create(&order_for(7, listen, at7.port())).unwrap();
         mac.create(&order_for(8, listen, at8.port())).unwrap();
@@ -805,8 +801,8 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest = FakeGuest::start("env-7", &[HELD]);
-        let at7 = SocketAddrV4::new(listen, guest.forward.port());
+        let (_guest, claim7) = claimed_guest(listen, "env-7", &[HELD]);
+        let at7 = claim7.at;
         let state = tempfile::tempdir().unwrap();
         let ports = Ports::new(state.path());
         let reservation = |port: u16, environment: &str| Reservation {
@@ -816,7 +812,7 @@ mod tests {
         };
         ports.reserve(7, &reservation(at7.port(), "env-7")).unwrap();
         // A port file with no clone behind it: a stale record, never published and never removed.
-        let stale = free_port();
+        let stale = unbound_port(listen);
         ports.reserve(9, &reservation(stale, "env-9")).unwrap();
         // A clone whose record names only a port, as an earlier agent wrote it.
         let host = FakeHost::with_template("mac-base");
@@ -824,7 +820,7 @@ mod tests {
         for clone in ["orbit-task-7", "orbit-task-8"] {
             host.vms.borrow_mut().insert(clone.into());
         }
-        let legacy = free_port();
+        let legacy = unbound_port(listen);
         std::fs::write(
             state.path().join("conn-ports").join("8"),
             format!("{legacy}\n"),
@@ -867,41 +863,48 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let port = free_port();
-        let at = SocketAddrV4::new(listen, port);
-        let state = tempfile::tempdir().unwrap();
-        let ports = Ports::new(state.path());
-        ports
-            .reserve(
-                7,
-                &Reservation {
-                    port,
-                    listen,
-                    environment: "env-7".into(),
-                },
-            )
-            .unwrap();
-        let host = FakeHost::with_template("orbit-task-7");
-        *host.guest_environment.borrow_mut() = Some(Ok("env-7".into()));
-        let routes = routes_for(listen);
-        assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
-        assert!(refused(at));
-        let stranger = FakeGuest::start_on(Ipv4Addr::LOCALHOST, port, "env-other", &[HELD]);
-        assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
-        assert!(refused(at));
-        drop(stranger);
-        let _guest = FakeGuest::start_on(Ipv4Addr::LOCALHOST, port, "env-7", &[HELD]);
-        // The forward answers the recorded id, but the clone itself does not confirm it: no route.
-        *host.guest_environment.borrow_mut() = Some(Err("Conn Server did not answer".into()));
-        assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
-        assert!(refused(at));
-        *host.guest_environment.borrow_mut() = Some(Ok("env-new".into()));
-        assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
-        assert!(refused(at));
-        *host.guest_environment.borrow_mut() = Some(Ok("env-7".into()));
-        assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
-        assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
-        routes.close(7);
+        // The port must stay unbound while the guest boots, so another socket may take it meanwhile: then the test
+        // starts again on a new port.
+        retry_taken_port(|| {
+            let port = unbound_port(listen);
+            let at = SocketAddrV4::new(listen, port);
+            let state = tempfile::tempdir().unwrap();
+            let ports = Ports::new(state.path());
+            ports
+                .reserve(
+                    7,
+                    &Reservation {
+                        port,
+                        listen,
+                        environment: "env-7".into(),
+                    },
+                )
+                .unwrap();
+            let host = FakeHost::with_template("orbit-task-7");
+            *host.guest_environment.borrow_mut() = Some(Ok("env-7".into()));
+            let routes = routes_for(listen);
+            assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
+            assert!(refused(at));
+            let stranger =
+                FakeGuest::try_start_on(Ipv4Addr::LOCALHOST, port, "env-other", &[HELD])?;
+            assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
+            assert!(refused(at));
+            drop(stranger);
+            let _guest = FakeGuest::try_start_on(Ipv4Addr::LOCALHOST, port, "env-7", &[HELD])?;
+            // The forward answers the recorded id, but the clone itself does not confirm it: no route.
+            *host.guest_environment.borrow_mut() = Some(Err("Conn Server did not answer".into()));
+            assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
+            assert!(refused(at));
+            *host.guest_environment.borrow_mut() = Some(Ok("env-new".into()));
+            assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
+            assert!(refused(at));
+            *host.guest_environment.borrow_mut() = Some(Ok("env-7".into()));
+            let _claim = claim(at)?;
+            assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
+            assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
+            routes.close(7);
+            Ok(())
+        });
     }
 
     #[test]
@@ -912,9 +915,9 @@ mod tests {
         // The guest knows the held session and the revoker the CLI issues; a session's id is its token here.
         let revoker = "9354dac7-fe65-445a-ab19-958ffc2c08ce";
         let other = "6690253e-1e55-413e-b26f-600739fd1358";
-        let guest = FakeGuest::start("env-1", &[HELD, revoker, other]);
-        let port = guest.forward.port();
-        let at = SocketAddrV4::new(listen, port);
+        let (guest, claim) = claimed_guest(listen, "env-1", &[HELD, revoker, other]);
+        let at = claim.at;
+        let port = at.port();
         let mac = Mac::new(listen);
         mac.create(&order(listen, port)).unwrap();
         let mut held = open_stream(at, HELD);
@@ -966,10 +969,9 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let first = FakeGuest::start("env-1", &[HELD]);
-        let second = FakeGuest::start("env-1", &[HELD]);
-        let at7 = SocketAddrV4::new(listen, first.forward.port());
-        let at8 = SocketAddrV4::new(listen, second.forward.port());
+        let (_first, claim7) = claimed_guest(listen, "env-1", &[HELD]);
+        let (_second, claim8) = claimed_guest(listen, "env-1", &[HELD]);
+        let (at7, at8) = (claim7.at, claim8.at);
         let mac = Mac::new(listen);
         mac.create(&order_for(7, listen, at7.port())).unwrap();
         mac.create(&order_for(8, listen, at8.port())).unwrap();
@@ -1048,9 +1050,9 @@ mod tests {
             return;
         };
         let control = distinct_control_ip(listen);
-        let guest = FakeGuest::start("env-1", &[HELD]);
-        let port = guest.forward.port();
-        let at = SocketAddrV4::new(listen, port);
+        let (_guest, claim) = claimed_guest(listen, "env-1", &[HELD]);
+        let at = claim.at;
+        let port = at.port();
 
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
         let state = tempfile::tempdir().unwrap();
@@ -1122,9 +1124,9 @@ mod tests {
             return;
         };
         let control = distinct_control_ip(listen);
-        let guest = FakeGuest::start("env-1", &[HELD]);
-        let port = guest.forward.port();
-        let at = SocketAddrV4::new(listen, port);
+        let (_guest, claim) = claimed_guest(listen, "env-1", &[HELD]);
+        let at = claim.at;
+        let port = at.port();
 
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
         let state = tempfile::tempdir().unwrap();
@@ -1147,7 +1149,7 @@ mod tests {
         };
         reserving(&host, &ports, &routes, &services, &order(listen, port)).unwrap();
         // A stale reservation for a nonexistent clone must never create or revive a guest/route.
-        let stale_port = free_port();
+        let stale_port = unbound_port(listen);
         ports
             .reserve(
                 99,

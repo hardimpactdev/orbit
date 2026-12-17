@@ -106,6 +106,8 @@ words!(pub AttentionReason {
     CheckFailed = "check_failed",
     PublishFailed = "publish_failed",
     StartFailed = "start_failed",
+    WakeFailed = "wake_failed",
+    ReviewLimit = "review_limit",
 });
 
 words!(pub AgentScope {
@@ -164,6 +166,11 @@ pub enum AttentionReason {
     PublishFailed,
     /// A start that waited for the Project's default failed for another reason when it resumed.
     StartFailed,
+    /// The task instance slept and could not be woken for the step that needed it; the step waits for `task:start`.
+    WakeFailed,
+    /// The reviewer requested changes three times on the same piece of work; the next implementer turn waits for
+    /// `task:start`.
+    ReviewLimit,
 }
 
 /// How a task executes: automated check/review/publish, or interactive user-directed edits with explicit finish.

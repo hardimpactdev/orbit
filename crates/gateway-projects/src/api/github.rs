@@ -25,6 +25,7 @@ use crate::AppState;
 use crate::db::github::{self as gdb, App, Registration};
 use crate::github::{self, Credentials, GitHubError};
 
+mod actions_hints;
 mod deploy_events;
 mod merge_events;
 mod webhook_management;
@@ -156,13 +157,13 @@ fn view(app: Option<&App>, now: DateTime<Utc>) -> Value {
             "status": "pending",
             "name": null, "slug": null, "app_id": null, "owner": null, "url": null, "settings_url": null,
             "webhook_configured": false,
-            "events": null, "webhook_events_ok": false, "missing_events": gdb::DEPLOYMENT_EVENTS,
+            "events": null, "webhook_events_ok": false, "missing_events": gdb::APP_EVENTS,
             "webhook_domain": null, "webhook_url": null, "webhook_route_id": null,
             "installations": [], "installations_status": "unknown", "observed_at": null,
         });
     };
     let id = &app.identity;
-    let missing = gdb::missing_events(app.webhook_events.as_deref(), gdb::DEPLOYMENT_EVENTS);
+    let missing = gdb::missing_events(app.webhook_events.as_deref(), gdb::APP_EVENTS);
     json!({
         "status": "registered",
         "name": id.name,
@@ -182,6 +183,33 @@ fn view(app: Option<&App>, now: DateTime<Utc>) -> Value {
         "installations_status": installations_status(app.observed_at, now),
         "observed_at": observed(app.observed_at),
     })
+}
+
+/// [`view`] with the Actions observation summary: one entry per observed source, from stored records only.
+async fn app_view(app: Option<&App>, now: DateTime<Utc>) -> ApiResult<Value> {
+    let mut view = view(app, now);
+    view["actions_observation"] = actions_observation().await?;
+    Ok(view)
+}
+
+/// Per source: its state, its last complete reconciliation, its active attempts and its last refusal code.
+async fn actions_observation() -> ApiResult<Value> {
+    let sources = crate::db::actions::summaries().await?;
+    Ok(Value::Array(
+        sources
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "repository_id": s.repository_id,
+                    "installation_id": s.installation_id,
+                    "state": s.state.as_str(),
+                    "last_reconciled_at": observed(s.last_reconciled_at),
+                    "active_attempts": s.active_attempts,
+                    "last_refusal_code": s.last_refusal_code,
+                })
+            })
+            .collect(),
+    ))
 }
 
 async fn stored_app() -> ApiResult<Option<App>> {
@@ -498,7 +526,7 @@ async fn callback(
     let app = stored_app().await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        data(view(app.as_ref(), Utc::now())),
+        data(app_view(app.as_ref(), Utc::now()).await?),
     )
         .into_response())
 }
@@ -568,7 +596,9 @@ async fn adopt(
             "the Gateway already has a GitHub App; run github:app:destroy first",
         ));
     }
-    Ok(data(view(stored_app().await?.as_ref(), Utc::now())))
+    Ok(data(
+        app_view(stored_app().await?.as_ref(), Utc::now()).await?,
+    ))
 }
 
 /// `github:app:show`: the stored public state; `pending` while a registration waits for GitHub's redirect.
@@ -581,7 +611,7 @@ pub async fn show_data() -> ApiResult<Value> {
     if app.is_none() && gdb::registration().await?.is_none() {
         return Err(app_missing());
     }
-    Ok(view(app.as_ref(), Utc::now()))
+    app_view(app.as_ref(), Utc::now()).await
 }
 
 /// Reads the App's installations from GitHub and stores them. The last list stays when GitHub fails.
@@ -609,7 +639,7 @@ pub async fn sync_data(state: &AppState) -> ApiResult<Value> {
     let (installations, ()) =
         tokio::join!(refresh(state), refresh_webhook_events(state, &credentials));
     installations?;
-    Ok(view(stored_app().await?.as_ref(), Utc::now()))
+    app_view(stored_app().await?.as_ref(), Utc::now()).await
 }
 
 /// `github:app:destroy`: deletes the App's identity, key, webhook secret and installation list from the Gateway.
@@ -636,7 +666,7 @@ pub async fn destroy_data(state: &AppState) -> ApiResult<Value> {
         .await
         .map_err(github_error)?
         .clear();
-    let mut view = view(Some(&app), Utc::now());
+    let mut view = app_view(Some(&app), Utc::now()).await?;
     view["installations"] = json!([]);
     view["installations_status"] = json!("unknown");
     view["observed_at"] = Value::Null;
@@ -651,7 +681,8 @@ const INSTALLATION_EVENTS: [&str; 3] = [
 ];
 
 /// The App's webhook. Every delivery must carry `X-Hub-Signature-256` under the stored webhook secret. Installation
-/// events refresh the installations, `ping` is answered, and task PR events can start merges or fix-ups.
+/// events refresh the installations, `ping` is answered, and task PR events can start merges or fix-ups. A handled
+/// `check_run`, `check_suite` or `push` then hints Actions observation to re-read its head.
 async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
     let secret = stored_app()
         .await?
@@ -703,6 +734,8 @@ async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> Ap
     if let Some(guid) = guid {
         gdb::record_delivery(guid, None, &event, Utc::now()).await?;
     }
+    // Only after the delivery's own reactions and its record; it never changes the reply.
+    actions_hints::send(&event, &body).await;
     Ok(response)
 }
 
