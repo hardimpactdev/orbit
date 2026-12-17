@@ -339,12 +339,18 @@ async fn ws(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if query.get("orchestrationProtocol").map(String::as_str) != Some("2") {
-        return error(
-            StatusCode::UPGRADE_REQUIRED,
-            "orchestration_protocol_incompatible",
-        );
-    }
+    let protocol = match query.get("orchestrationProtocol").map(String::as_str) {
+        Some(conn_proto::ORCHESTRATION_PROTOCOL_V2) => conn_proto::PROTOCOL_VERSION_V2,
+        Some(conn_proto::ORCHESTRATION_PROTOCOL_V3) if crate::session_v3::enabled() => {
+            conn_proto::PROTOCOL_VERSION_V3
+        }
+        _ => {
+            return error(
+                StatusCode::UPGRADE_REQUIRED,
+                "orchestration_protocol_incompatible",
+            );
+        }
+    };
     let (principal, handle) =
         match admit_upgrade(&state, &query, &headers, conn.addr, Route::Rpc).await {
             Ok(admitted) => admitted,
@@ -369,15 +375,23 @@ async fn ws(
     // The handler is registered before the upgrade completes: a fence that lands now closes
     // the socket on its first check.
     let options = SessionOptions {
-        frame_parts: query.contains_key(conn_ws::frame_parts::QUERY_PARAM),
+        frame_parts: protocol == conn_proto::PROTOCOL_VERSION_V2
+            && query.contains_key(conn_ws::frame_parts::QUERY_PARAM),
         max_message_bytes: crate::http::MAX_MESSAGE_BYTES,
         context,
         gate: Some(SessionGate(handle)),
+        engine: state.app.engine.clone(),
     };
     upgrade
         .max_message_size(crate::http::MAX_MESSAGE_BYTES)
         .max_frame_size(crate::http::MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| session::run(socket, table, options))
+        .on_upgrade(move |socket| async move {
+            if protocol == conn_proto::PROTOCOL_VERSION_V3 {
+                crate::session_v3::run(socket, table, options).await;
+            } else {
+                session::run(socket, table, options).await;
+            }
+        })
 }
 
 fn engine(

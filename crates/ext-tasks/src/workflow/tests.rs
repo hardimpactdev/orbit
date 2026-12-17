@@ -1190,12 +1190,13 @@ async fn reconcile_flags_an_unpublished_merge_round(_app: Application) {
         base_branch: "main".into(),
     });
     store::save(group.id, &workflow).await.unwrap();
+    // A conflict round's publication is retried only by task:resolve-conflicts, never task:complete.
     assert_eq!(
         recovery_of(group.id).await,
         Recovery::Flag {
             operation: None,
             reason: AttentionReason::PublishFailed,
-            message: "Task publication did not finish. Use task:complete to retry it.",
+            message: PUBLISH_CONFLICT_RETRY,
         }
     );
 
@@ -1446,6 +1447,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         checked_mode: None,
         merge_round: None,
         feedback_base: None,
+        conflict_implementer: None,
         publish_operation: None,
         review_approval_id: None,
         correction: None,

@@ -204,6 +204,7 @@ pub mod lit {
     literal!(Link = "link");
     literal!(LinkRequest = "link_request");
     literal!(Live = "live");
+    literal!(LivePreview = "livePreview");
     literal!(LoadFailed = "LoadFailed");
     literal!(Loading = "Loading");
     literal!(LocalUpdated = "localUpdated");
@@ -2402,6 +2403,14 @@ pub struct OrchestrationV2AppThread {
     pub interaction_mode: ProviderInteractionMode,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// A thread bound to its own existing folder: the canonical absolute path. Missing or
+    /// null means the legacy project or managed-worktree directory.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::support::folder_binding::deserialize"
+    )]
+    pub folder_path: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2883,6 +2892,14 @@ pub struct OrchestrationV2ThreadShell {
     pub interaction_mode: ProviderInteractionMode,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// A thread bound to its own existing folder: the canonical absolute path. Missing or
+    /// null means the legacy project or managed-worktree directory.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::support::folder_binding::deserialize"
+    )]
+    pub folder_path: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -3332,6 +3349,10 @@ pub struct OrchestrationV2CommandThreadCreate {
     pub interaction_mode: ProviderInteractionMode,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// Not a creation option: the engine refuses any value, so a client that asks for a
+    /// folder binding is told, rather than getting a thread in the project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_origin: Option<OrchestrationV2LinkOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8903,6 +8924,8 @@ pub struct OrchestrationV2SubscribeThreadInput {
     pub accept_compact_ids: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes_after_sequence: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_live_previews: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -9248,13 +9271,37 @@ pub struct OrchestrationV2ThreadStreamItemEvent2 {
     pub event: OrchestrationV2ThreadStreamItemEvent2Event,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationV2ThreadStreamItemLivePreview {
+    pub kind: lit::LivePreview,
+    pub action: String,
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_type: Option<String>,
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Json>,
+}
+
 tagged_union! {
     OrchestrationV2ThreadStreamItem, "kind",
-    variants { Synchronized(OrchestrationV2ShellStreamItemSynchronized), Snapshot(OrchestrationV2ThreadStreamItemSnapshot), Event(OrchestrationV2ThreadStreamItemEvent), Event2(OrchestrationV2ThreadStreamItemEvent2) },
+    variants { Synchronized(OrchestrationV2ShellStreamItemSynchronized), Snapshot(OrchestrationV2ThreadStreamItemSnapshot), Event(OrchestrationV2ThreadStreamItemEvent), Event2(OrchestrationV2ThreadStreamItemEvent2), LivePreview(OrchestrationV2ThreadStreamItemLivePreview) },
     dispatch {
         "synchronized" => [Synchronized(OrchestrationV2ShellStreamItemSynchronized)],
         "snapshot" => [Snapshot(OrchestrationV2ThreadStreamItemSnapshot)],
         "event" => [Event(OrchestrationV2ThreadStreamItemEvent), Event2(OrchestrationV2ThreadStreamItemEvent2)],
+        "livePreview" => [LivePreview(OrchestrationV2ThreadStreamItemLivePreview)],
     },
     fallback []
 }

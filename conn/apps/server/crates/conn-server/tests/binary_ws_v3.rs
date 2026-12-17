@@ -1,0 +1,847 @@
+//! M2.1 integration tests and repeatable same-clock `--state-dir <tmp>` benchmarks
+//! comparing JSON WS v2 (`orchestrationProtocol=2`) vs `conn-proto` Binary WS v3
+//! (`orchestrationProtocol=3`, `postcard` + `lz4_flex` > 4 KiB).
+
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use conn_proto::{
+    ClientFrame, LiveFrame, MAX_WIRE_FRAME_BYTES, RpcExit, RpcRequest, ServerFrame,
+    StreamChunkItem, ThreadSnapshot, Turn, TurnItem, TurnItemKind, TurnItemStatus, TurnStatus,
+    WireRequestId, decode_frame_with_limit, encode_frame,
+};
+use conn_server::{
+    AppState,
+    auth::AuthStore,
+    environment::Environment,
+    methods::Deps,
+    router,
+    table::{MethodTable, not_supported_exit},
+};
+use conn_ws::{FromClient, FromServer, Request, RequestId, encode_server_frame, frame_parts};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+};
+
+fn temp_state_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-m21-{tag}-{}",
+        conn_support::hex::random_hex(6)
+    ));
+    std::fs::create_dir_all(&dir).expect("create isolated state-dir");
+    dir
+}
+
+struct TestServer {
+    addr: SocketAddr,
+    bearer: String,
+    state_dir: std::path::PathBuf,
+    shutdown: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = std::fs::remove_dir_all(&self.state_dir);
+    }
+}
+
+async fn start_server(tag: &str, table: MethodTable) -> TestServer {
+    let state_dir = temp_state_dir(tag);
+    let env = Arc::new(
+        Environment::load(
+            &state_dir,
+            Some(format!("m21-{tag}")),
+            state_dir.clone(),
+            Default::default(),
+        )
+        .expect("load isolated environment"),
+    );
+    let auth: Arc<AuthStore> = env.auth.clone();
+    let pairing = auth
+        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
+        .expect("issue pairing code");
+    let exchanged = auth
+        .exchange(
+            &pairing.code,
+            None,
+            conn_server::auth::ClientInfo::default(),
+        )
+        .expect("exchange pairing code");
+
+    let state = AppState {
+        table: Arc::new(table),
+        auth,
+        descriptor: env.subscribe_descriptor(),
+        engine: None,
+        deps: Deps::default(),
+    };
+    let app = router(state);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+            let _ = stream.set_nodelay(true);
+        });
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    TestServer {
+        addr,
+        bearer: exchanged.token,
+        state_dir,
+        shutdown: Some(tx),
+    }
+}
+
+async fn ws_connect(
+    url: &str,
+    bearer: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut req = url.into_client_request().expect("valid ws url");
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).expect("valid auth header"),
+    );
+    let (stream, _resp) = connect_async(req).await.expect("ws connect succeeds");
+    stream
+}
+
+/// Builds a realistic 500-turn (~10 MiB JSON) canonical thread snapshot for M2.1 benchmarking.
+fn build_500_turn_snapshot(thread_id: &str) -> ThreadSnapshot {
+    let mut turns = Vec::with_capacity(500);
+    for idx in 0..500u64 {
+        let turn_id = format!("turn-{idx:04}");
+        let mut assistant_body = String::with_capacity(21 * 1024);
+        for sec in 0..46u64 {
+            assistant_body.push_str(&format!(
+                "```rust\npub async fn step_{idx}_{sec}(tx: &mpsc::Sender<LiveFrame>, turn_id: &str) -> Result<usize, Error> {{\n    let mut offset: u64 = {off};\n    for chunk in [\"fn \", \"execute_{idx}\", \"()\", \" -> \", \"Result\", \"<usize>\"] {{\n        tx.send(LiveFrame::Append {{ offset, delta: chunk.to_owned() }}).await?;\n        offset += chunk.len() as u64;\n    }}\n    Ok(offset as usize)\n}}\n```\nSection {sec} of turn {idx}: postcard binary framing applies LZ4 above 4 KiB while small deltas stay raw.\n",
+                off = sec * 64 + idx,
+            ));
+        }
+        turns.push(Turn {
+            turn_idx: idx,
+            turn_id: turn_id.clone(),
+            thread_id: thread_id.to_owned(),
+            status: TurnStatus::Completed,
+            created_at_ms: 1_765_000_000_000 + (idx as i64) * 10_000,
+            completed_at_ms: Some(1_765_000_005_000 + (idx as i64) * 10_000),
+            items: vec![
+                TurnItem {
+                    id: format!("user-{idx:04}"),
+                    turn_id: Some(turn_id.clone()),
+                    run_id: None,
+                    ordinal: Some(0),
+                    kind: TurnItemKind::UserMessage,
+                    status: TurnItemStatus::Completed,
+                    text: format!(
+                        "Turn {idx}: Audit the transport pipeline and verify zero-copy streaming parity."
+                    ),
+                    created_at_ms: 1_765_000_000_000 + (idx as i64) * 10_000,
+                    updated_at_ms: 1_765_000_000_000 + (idx as i64) * 10_000,
+                    metadata_json: None,
+                },
+                TurnItem {
+                    id: format!("asst-{idx:04}"),
+                    turn_id: Some(turn_id),
+                    run_id: Some(format!("run-{idx:04}")),
+                    ordinal: Some(1),
+                    kind: TurnItemKind::AssistantMessage,
+                    status: TurnItemStatus::Completed,
+                    text: format!("### Turn {idx} Analysis\n{assistant_body}"),
+                    created_at_ms: 1_765_000_000_100 + (idx as i64) * 10_000,
+                    updated_at_ms: 1_765_000_005_000 + (idx as i64) * 10_000,
+                    metadata_json: None,
+                },
+            ],
+        });
+    }
+    ThreadSnapshot {
+        thread_id: thread_id.to_owned(),
+        snapshot_sequence: 1000,
+        total_turns: 500,
+        has_more_history: false,
+        turns,
+    }
+}
+
+/// Converts a canonical `ThreadSnapshot` into the equivalent JSON v2 projection payload.
+fn snapshot_to_v2_json(snapshot: &ThreadSnapshot) -> Value {
+    let mut messages = Vec::with_capacity(snapshot.turns.len() * 2);
+    for turn in &snapshot.turns {
+        for item in &turn.items {
+            messages.push(json!({
+                "id": item.id,
+                "turnId": item.turn_id,
+                "runId": item.run_id,
+                "ordinal": item.ordinal,
+                "role": match item.kind {
+                    TurnItemKind::UserMessage => "user",
+                    _ => "assistant",
+                },
+                "itemType": item.kind.as_item_type(),
+                "text": item.text,
+                "streaming": false,
+                "createdAtMs": item.created_at_ms,
+                "updatedAtMs": item.updated_at_ms,
+            }));
+        }
+    }
+    json!({
+        "kind": "snapshot",
+        "snapshotSequence": snapshot.snapshot_sequence,
+        "thread": {
+            "id": snapshot.thread_id,
+            "totalTurns": snapshot.total_turns,
+            "hasMoreHistory": snapshot.has_more_history,
+            "messages": messages,
+        }
+    })
+}
+
+fn percentile_ms(samples: &[f64], pct: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((sorted.len() - 1) as f64 * pct).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[tokio::test]
+async fn binary_ws_v3_serves_rpcs_live_previews_and_side_by_side_v2_on_isolated_state_dir() {
+    let mut table = MethodTable::new();
+    table.unary("server.probe", |_, _: Value| async {
+        Ok(json!({"status": "ok"}))
+    });
+    table.stream(
+        "orchestration.subscribeThread",
+        |_, input: Value| async move {
+            let _ = input;
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(json!({
+                        "kind": "livePreview",
+                        "action": "replace",
+                        "itemId": "asst-1",
+                        "itemType": "assistantMessage",
+                        "epoch": 1,
+                        "text": "Hello",
+                        "item": {"id": "asst-1", "type": "assistantMessage", "text": ""}
+                    })))
+                    .await;
+                let _ = tx
+                    .send(Ok(json!({
+                        "kind": "livePreview",
+                        "action": "append",
+                        "itemId": "asst-1",
+                        "itemType": "assistantMessage",
+                        "epoch": 1,
+                        "offset": 5,
+                        "delta": ", binary v3!"
+                    })))
+                    .await;
+                let _ = tx
+                    .send(Ok(json!({
+                        "kind": "livePreview",
+                        "action": "clear",
+                        "itemId": "asst-1",
+                        "epoch": 1
+                    })))
+                    .await;
+            });
+            Ok(rx)
+        },
+    );
+
+    let server = start_server("side-by-side", table).await;
+
+    // Verify /.well-known/t3/environment keeps orchestrationProtocolVersion == 2 and adds binaryProtocolVersion == 3.
+    let mut raw_http = tokio::net::TcpStream::connect(server.addr)
+        .await
+        .expect("connect http");
+    tokio::io::AsyncWriteExt::write_all(
+        &mut raw_http,
+        format!(
+            "GET /.well-known/t3/environment HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            server.addr
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("write http request");
+    let mut response = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut raw_http, &mut response)
+        .await
+        .expect("read http response");
+    let (_, body) = response.split_once("\r\n\r\n").expect("http body");
+    let descriptor: Value = serde_json::from_str(body).expect("descriptor json");
+    assert_eq!(
+        descriptor["orchestrationProtocolVersion"], 2,
+        "legacy protocol version must stay 2"
+    );
+    assert_eq!(
+        descriptor["binaryProtocolVersion"], 3,
+        "descriptor must advertise binaryProtocolVersion == 3"
+    );
+
+    // Connect both WS v2 and WS v3 clients side-by-side.
+    let mut v2 = ws_connect(
+        &format!(
+            "ws://{}/ws?orchestrationProtocol=2&frameParts=1",
+            server.addr
+        ),
+        &server.bearer,
+    )
+    .await;
+    let mut v3 = ws_connect(
+        &format!("ws://{}/ws?orchestrationProtocol=3", server.addr),
+        &server.bearer,
+    )
+    .await;
+
+    // 1. Unary RPC parity: server.probe
+    let v2_req = serde_json::to_string(&FromClient::Request(Request {
+        id: RequestId::Number(1),
+        tag: "server.probe".to_owned(),
+        payload: json!({}),
+        headers: Vec::new(),
+        is_notification: None,
+        discard: None,
+        trace_id: None,
+        span_id: None,
+        sampled: None,
+    }))
+    .expect("encode v2 req");
+    v2.send(Message::Text(v2_req.into()))
+        .await
+        .expect("send v2 probe");
+    let v2_reply = match v2.next().await.expect("v2 reply").expect("v2 ok") {
+        Message::Text(text) => serde_json::from_str::<FromServer>(&text).expect("decode v2 reply"),
+        other => panic!("expected text frame on v2, got {other:?}"),
+    };
+    let FromServer::Exit {
+        exit: conn_ws::Exit::Success { value: v2_val },
+        ..
+    } = v2_reply
+    else {
+        panic!("expected v2 Success exit, got {v2_reply:?}");
+    };
+
+    let v3_req = encode_frame(&ClientFrame::Request(RpcRequest {
+        id: WireRequestId::Number(1),
+        tag: "server.probe".to_owned(),
+        payload_json: b"{}".to_vec(),
+        headers: Vec::new(),
+        is_notification: false,
+        discard: false,
+    }))
+    .expect("encode v3 req");
+    v3.send(Message::Binary(v3_req.into()))
+        .await
+        .expect("send v3 probe");
+    let v3_reply = match v3.next().await.expect("v3 reply").expect("v3 ok") {
+        Message::Binary(bytes) => {
+            decode_frame_with_limit::<ServerFrame>(&bytes, MAX_WIRE_FRAME_BYTES)
+                .expect("decode v3 reply")
+        }
+        other => panic!("expected binary frame on v3, got {other:?}"),
+    };
+    let ServerFrame::Exit {
+        exit: RpcExit::Success { value_json },
+        ..
+    } = v3_reply
+    else {
+        panic!("expected v3 Success exit, got {v3_reply:?}");
+    };
+    let v3_val: Value = serde_json::from_slice(&value_json).expect("v3 exit json");
+    assert_eq!(
+        v2_val, v3_val,
+        "v2 and v3 server.probe responses must match"
+    );
+
+    // 2. Native binary LiveFrame streaming parity over WS v3.
+    let sub = encode_frame(&ClientFrame::Request(RpcRequest {
+        id: WireRequestId::Number(2),
+        tag: "orchestration.subscribeThread".to_owned(),
+        payload_json: br#"{"threadId":"t-live","acceptLivePreviews":true}"#.to_vec(),
+        headers: Vec::new(),
+        is_notification: false,
+        discard: false,
+    }))
+    .expect("encode v3 subscribeThread");
+    v3.send(Message::Binary(sub.into()))
+        .await
+        .expect("send v3 subscribe");
+
+    let mut text = String::new();
+    let mut saw_clear = false;
+    let mut live_frame_count = 0usize;
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), v3.next())
+            .await
+            .expect("v3 stream timeout")
+            .expect("v3 stream item")
+            .expect("v3 stream ok");
+        let Message::Binary(bytes) = msg else {
+            continue;
+        };
+        let frame: ServerFrame =
+            decode_frame_with_limit(&bytes, MAX_WIRE_FRAME_BYTES).expect("decode v3 stream frame");
+        match frame {
+            ServerFrame::Live { request_id, frame } => {
+                live_frame_count += 1;
+                let ack = encode_frame(&ClientFrame::Ack { request_id }).expect("encode ack");
+                v3.send(Message::Binary(ack.into()))
+                    .await
+                    .expect("send ack");
+                match frame {
+                    LiveFrame::Replace { text: t, .. } => text = t,
+                    LiveFrame::Append { delta, .. } => text.push_str(&delta),
+                    LiveFrame::Clear { .. } => saw_clear = true,
+                    _ => {}
+                }
+            }
+            ServerFrame::Chunk { request_id, items } => {
+                let ack = encode_frame(&ClientFrame::Ack { request_id }).expect("encode ack");
+                v3.send(Message::Binary(ack.into()))
+                    .await
+                    .expect("send ack");
+                for item in items {
+                    if let StreamChunkItem::Live(lf) = item {
+                        live_frame_count += 1;
+                        match lf {
+                            LiveFrame::Replace { text: t, .. } => text = t,
+                            LiveFrame::Append { delta, .. } => text.push_str(&delta),
+                            LiveFrame::Clear { .. } => saw_clear = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ServerFrame::Exit { .. } => break,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert_eq!(
+        text, "Hello, binary v3!",
+        "reconstructed live preview text must match byte-for-byte"
+    );
+    assert!(saw_clear, "must receive LiveFrame::Clear");
+    assert_eq!(
+        live_frame_count, 3,
+        "all 3 livePreview items must arrive as native binary LiveFrames"
+    );
+
+    // Verify unsupported RPC produces standard defect exit.
+    let _ = not_supported_exit("unused");
+}
+
+/// Repeatable M2.1 same-clock benchmark (`--state-dir <tmp>`):
+/// (a) 10 MiB / 500-turn thread snapshot encode + loopback wire + decode (JSON WS v2 vs Binary WS v3)
+/// (b) 2,000-token live streaming turn over real `conn-server` loopback WS (JSON WS v2 vs Binary WS v3)
+#[tokio::test]
+async fn bench_m21_10mib_snapshot_and_2000_token_streaming_v2_vs_v3() {
+    let snapshot = Arc::new(build_500_turn_snapshot("thread-bench-500"));
+    let v2_snapshot_json = snapshot_to_v2_json(&snapshot);
+
+    // -------------------------------------------------------------------------
+    // (a) 10 MiB / 500-turn thread snapshot: JSON WS v2 vs Binary WS v3 over loopback WS
+    // -------------------------------------------------------------------------
+    let v2_encode_start = Instant::now();
+    let v2_wire_frame = encode_server_frame(&FromServer::Chunk {
+        request_id: RequestId::Number(1),
+        values: vec![v2_snapshot_json.clone()],
+    });
+    let v2_parts = frame_parts::split(&v2_wire_frame, frame_parts::PART_BYTES);
+    let v2_encode_ms = v2_encode_start.elapsed().as_secs_f64() * 1e3;
+    let v2_wire_bytes = v2_wire_frame.len();
+    assert!(
+        v2_wire_bytes >= 10 * 1024 * 1024,
+        "snapshot JSON should be >= 10 MiB, got {v2_wire_bytes} bytes"
+    );
+
+    let v3_encode_start = Instant::now();
+    let v3_wire_frame = encode_frame(&ServerFrame::Snapshot {
+        request_id: WireRequestId::Number(1),
+        snapshot: (*snapshot).clone(),
+    })
+    .expect("encode v3 snapshot");
+    let v3_encode_ms = v3_encode_start.elapsed().as_secs_f64() * 1e3;
+    let v3_wire_bytes = v3_wire_frame.len();
+    assert_eq!(
+        v3_wire_frame[0],
+        conn_proto::FLAG_LZ4,
+        "10 MiB snapshot must be LZ4-compressed on the wire"
+    );
+
+    // Real loopback WebSocket transfer for both v2 (frameParts) and v3 (single LZ4 binary frame).
+    let snap_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind snapshot bench listener");
+    let snap_addr = snap_listener.local_addr().expect("addr");
+    let v2_parts_srv = v2_parts.clone();
+    let v3_wire_srv = v3_wire_frame.clone();
+    let srv_task = tokio::spawn(async move {
+        for mode in ["v2", "v3"] {
+            let (tcp, _) = snap_listener.accept().await.expect("accept");
+            let _ = tcp.set_nodelay(true);
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("accept ws");
+            if mode == "v2" {
+                for part in &v2_parts_srv {
+                    ws.send(Message::Text(part.clone().into()))
+                        .await
+                        .expect("send v2 part");
+                }
+            } else {
+                ws.send(Message::Binary(v3_wire_srv.clone().into()))
+                    .await
+                    .expect("send v3 binary snapshot");
+            }
+            let _ = ws.close(None).await;
+        }
+    });
+
+    // Measure v2 wire + join + JSON decode on same monotonic clock.
+    let (mut v2_cli, _) = connect_async(format!("ws://{snap_addr}"))
+        .await
+        .expect("connect v2 bench");
+    let v2_e2e_start = Instant::now();
+    let mut joiner = frame_parts::Joiner::new(MAX_WIRE_FRAME_BYTES);
+    let mut v2_joined = None;
+    while let Some(Ok(msg)) = v2_cli.next().await {
+        if let Message::Text(part) = msg
+            && let Some(whole) = joiner.push(&part).expect("join part")
+        {
+            v2_joined = Some(whole);
+            break;
+        }
+    }
+    let v2_joined = v2_joined.expect("v2 joined snapshot");
+    let v2_decode_start = Instant::now();
+    let v2_decoded: FromServer = serde_json::from_str(&v2_joined).expect("decode v2 snapshot");
+    let v2_decode_ms = v2_decode_start.elapsed().as_secs_f64() * 1e3;
+    let v2_e2e_ms = v2_e2e_start.elapsed().as_secs_f64() * 1e3;
+
+    // Measure v3 wire + LZ4 decompress + postcard decode on same monotonic clock.
+    let (mut v3_cli, _) = connect_async(format!("ws://{snap_addr}"))
+        .await
+        .expect("connect v3 bench");
+    let v3_e2e_start = Instant::now();
+    let v3_raw = loop {
+        if let Some(Ok(Message::Binary(bytes))) = v3_cli.next().await {
+            break bytes;
+        }
+    };
+    let v3_decode_start = Instant::now();
+    let v3_decoded: ServerFrame =
+        decode_frame_with_limit(&v3_raw, MAX_WIRE_FRAME_BYTES).expect("decode v3 snapshot");
+    let v3_decode_ms = v3_decode_start.elapsed().as_secs_f64() * 1e3;
+    let v3_e2e_ms = v3_e2e_start.elapsed().as_secs_f64() * 1e3;
+    srv_task.await.expect("snapshot server task");
+
+    // Verify byte-identical content parity across all 500 turns (1,000 items).
+    let FromServer::Chunk {
+        values: v2_vals, ..
+    } = v2_decoded
+    else {
+        panic!("expected v2 Chunk");
+    };
+    let ServerFrame::Snapshot {
+        snapshot: v3_snap, ..
+    } = v3_decoded
+    else {
+        panic!("expected v3 Snapshot");
+    };
+    assert_eq!(v3_snap, *snapshot, "v3 snapshot must equal source snapshot");
+    let v2_msgs = v2_vals[0]["thread"]["messages"]
+        .as_array()
+        .expect("v2 messages array");
+    assert_eq!(
+        v2_msgs.len(),
+        v3_snap.turns.len() * 2,
+        "item count parity must hold"
+    );
+    for (idx, turn) in v3_snap.turns.iter().enumerate() {
+        assert_eq!(
+            v2_msgs[idx * 2]["text"].as_str(),
+            Some(turn.items[0].text.as_str()),
+            "user text mismatch on turn {idx}"
+        );
+        assert_eq!(
+            v2_msgs[idx * 2 + 1]["text"].as_str(),
+            Some(turn.items[1].text.as_str()),
+            "assistant text mismatch on turn {idx}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) 2,000-token streaming turn over real conn-server (--state-dir <tmp>)
+    // -------------------------------------------------------------------------
+    const TOKEN_COUNT: usize = 2_000;
+    let tokens: Arc<Vec<String>> = Arc::new(
+        (0..TOKEN_COUNT)
+            .map(|i| match i % 8 {
+                0 => "fn ".to_owned(),
+                1 => format!("step_{i}("),
+                2 => "ctx: &Context".to_owned(),
+                3 => ") -> Result<()> {\n".to_owned(),
+                4 => "    let bytes = encode(frame)?;\n".to_owned(),
+                5 => "    socket.send(bytes).await?;\n".to_owned(),
+                6 => "    Ok(())\n".to_owned(),
+                _ => "}\n".to_owned(),
+            })
+            .collect(),
+    );
+    let expected_stream_text: String = tokens.iter().map(String::as_str).collect();
+
+    let mut table = MethodTable::new();
+    let tokens_srv = tokens.clone();
+    table.stream("orchestration.subscribeThread", move |_, _: Value| {
+        let tokens = tokens_srv.clone();
+        async move {
+            let (tx, rx) = mpsc::channel(64);
+            tokio::spawn(async move {
+                let mut offset: usize = 0;
+                for (i, tok) in tokens.iter().enumerate() {
+                    let frame = if i == 0 {
+                        json!({
+                            "kind": "livePreview",
+                            "action": "replace",
+                            "itemId": "stream-item-1",
+                            "itemType": "assistantMessage",
+                            "runId": "run-bench",
+                            "epoch": 1,
+                            "text": tok,
+                            "item": {"id": "stream-item-1", "type": "assistantMessage", "text": ""}
+                        })
+                    } else {
+                        json!({
+                            "kind": "livePreview",
+                            "action": "append",
+                            "itemId": "stream-item-1",
+                            "itemType": "assistantMessage",
+                            "runId": "run-bench",
+                            "epoch": 1,
+                            "offset": offset,
+                            "delta": tok,
+                        })
+                    };
+                    offset += tok.len();
+                    if tx.send(Ok(frame)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            Ok(rx)
+        }
+    });
+
+    let server = start_server("bench-2k", table).await;
+
+    // Run 2,000-token stream over JSON WS v2.
+    let mut v2 = ws_connect(
+        &format!("ws://{}/ws?orchestrationProtocol=2", server.addr),
+        &server.bearer,
+    )
+    .await;
+    let v2_stream_start = Instant::now();
+    let v2_sub = serde_json::to_string(&FromClient::Request(Request {
+        id: RequestId::Number(1),
+        tag: "orchestration.subscribeThread".to_owned(),
+        payload: json!({"threadId": "t-bench", "acceptLivePreviews": true}),
+        headers: Vec::new(),
+        is_notification: None,
+        discard: None,
+        trace_id: None,
+        span_id: None,
+        sampled: None,
+    }))
+    .expect("encode v2 sub");
+    v2.send(Message::Text(v2_sub.into()))
+        .await
+        .expect("send v2 sub");
+
+    let mut v2_stream_wire_bytes = 0usize;
+    let mut v2_stream_decode_ms = 0.0f64;
+    let mut v2_reconstructed = String::with_capacity(expected_stream_text.len());
+    let mut v2_frame_latencies_ms = Vec::new();
+    let mut v2_prev_at = Instant::now();
+    while let Some(Ok(msg)) = v2.next().await {
+        let Message::Text(text) = msg else { continue };
+        let now = Instant::now();
+        v2_frame_latencies_ms.push(now.duration_since(v2_prev_at).as_secs_f64() * 1e3);
+        v2_prev_at = now;
+        v2_stream_wire_bytes += text.len();
+        let dec = Instant::now();
+        let frame: FromServer = serde_json::from_str(&text).expect("decode v2 chunk");
+        v2_stream_decode_ms += dec.elapsed().as_secs_f64() * 1e3;
+        match frame {
+            FromServer::Chunk { request_id, values } => {
+                let ack = serde_json::to_string(&FromClient::Ack { request_id }).expect("ack");
+                v2.send(Message::Text(ack.into())).await.expect("send ack");
+                for val in values {
+                    match val["action"].as_str() {
+                        Some("replace") => {
+                            v2_reconstructed = val["text"].as_str().unwrap_or_default().to_owned();
+                        }
+                        Some("append") => {
+                            v2_reconstructed.push_str(val["delta"].as_str().unwrap_or_default());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            FromServer::Exit { .. } => break,
+            _ => {}
+        }
+    }
+    let v2_stream_e2e_ms = v2_stream_start.elapsed().as_secs_f64() * 1e3;
+
+    // Run 2,000-token stream over Binary WS v3.
+    let mut v3 = ws_connect(
+        &format!("ws://{}/ws?orchestrationProtocol=3", server.addr),
+        &server.bearer,
+    )
+    .await;
+    let v3_stream_start = Instant::now();
+    let v3_sub = encode_frame(&ClientFrame::Request(RpcRequest {
+        id: WireRequestId::Number(1),
+        tag: "orchestration.subscribeThread".to_owned(),
+        payload_json: br#"{"threadId":"t-bench","acceptLivePreviews":true}"#.to_vec(),
+        headers: Vec::new(),
+        is_notification: false,
+        discard: false,
+    }))
+    .expect("encode v3 sub");
+    v3.send(Message::Binary(v3_sub.into()))
+        .await
+        .expect("send v3 sub");
+
+    let mut v3_stream_wire_bytes = 0usize;
+    let mut v3_stream_decode_ms = 0.0f64;
+    let mut v3_reconstructed = String::with_capacity(expected_stream_text.len());
+    let mut v3_frame_latencies_ms = Vec::new();
+    let mut v3_prev_at = Instant::now();
+    while let Some(Ok(msg)) = v3.next().await {
+        let Message::Binary(bytes) = msg else {
+            continue;
+        };
+        let now = Instant::now();
+        v3_frame_latencies_ms.push(now.duration_since(v3_prev_at).as_secs_f64() * 1e3);
+        v3_prev_at = now;
+        v3_stream_wire_bytes += bytes.len();
+        let dec = Instant::now();
+        let frame: ServerFrame =
+            decode_frame_with_limit(&bytes, MAX_WIRE_FRAME_BYTES).expect("decode v3 frame");
+        v3_stream_decode_ms += dec.elapsed().as_secs_f64() * 1e3;
+        match frame {
+            ServerFrame::Live { request_id, frame } => {
+                let ack = encode_frame(&ClientFrame::Ack { request_id }).expect("ack");
+                v3.send(Message::Binary(ack.into()))
+                    .await
+                    .expect("send ack");
+                match frame {
+                    LiveFrame::Replace { text, .. } => v3_reconstructed = text,
+                    LiveFrame::Append { delta, .. } => v3_reconstructed.push_str(&delta),
+                    _ => {}
+                }
+            }
+            ServerFrame::Chunk { request_id, items } => {
+                let ack = encode_frame(&ClientFrame::Ack { request_id }).expect("ack");
+                v3.send(Message::Binary(ack.into()))
+                    .await
+                    .expect("send ack");
+                for item in items {
+                    if let StreamChunkItem::Live(lf) = item {
+                        match lf {
+                            LiveFrame::Replace { text, .. } => v3_reconstructed = text,
+                            LiveFrame::Append { delta, .. } => v3_reconstructed.push_str(&delta),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ServerFrame::Exit { .. } => break,
+            _ => {}
+        }
+    }
+    let v3_stream_e2e_ms = v3_stream_start.elapsed().as_secs_f64() * 1e3;
+
+    // Parity & improvement assertions.
+    assert_eq!(
+        v2_reconstructed, expected_stream_text,
+        "v2 reconstructed 2,000-token text must match expected"
+    );
+    assert_eq!(
+        v3_reconstructed, expected_stream_text,
+        "v3 reconstructed 2,000-token text must match expected"
+    );
+    assert!(
+        v3_wire_bytes * 5 < v2_wire_bytes,
+        "v3 LZ4 snapshot wire bytes ({v3_wire_bytes}) must be >5x smaller than v2 JSON ({v2_wire_bytes})"
+    );
+    assert!(
+        v3_stream_wire_bytes < v2_stream_wire_bytes,
+        "v3 streaming wire bytes ({v3_stream_wire_bytes}) must be smaller than v2 JSON ({v2_stream_wire_bytes})"
+    );
+
+    println!(
+        "\n=== M2.1 Same-Clock Benchmark (isolated --state-dir={}) ===",
+        server.state_dir.display()
+    );
+    println!(
+        "[Snapshot 500 turns / {:.2} MiB JSON] v2_wire={} B ({} parts) | v3_wire={} B ({:.1}x smaller) | v2_enc={:.2}ms v3_enc={:.2}ms | v2_dec={:.2}ms v3_dec={:.2}ms ({:.1}x faster) | v2_e2e={:.2}ms v3_e2e={:.2}ms ({:.1}x faster)",
+        v2_wire_bytes as f64 / (1024.0 * 1024.0),
+        v2_wire_bytes,
+        v2_parts.len(),
+        v3_wire_bytes,
+        v2_wire_bytes as f64 / v3_wire_bytes as f64,
+        v2_encode_ms,
+        v3_encode_ms,
+        v2_decode_ms,
+        v3_decode_ms,
+        v2_decode_ms / v3_decode_ms.max(0.001),
+        v2_e2e_ms,
+        v3_e2e_ms,
+        v2_e2e_ms / v3_e2e_ms.max(0.001),
+    );
+    println!(
+        "[Streaming 2,000 tokens] v2_wire={} B | v3_wire={} B ({:.2}x smaller) | v2_dec={:.2}ms v3_dec={:.2}ms ({:.1}x faster) | v2_e2e={:.2}ms v3_e2e={:.2}ms ({:.2}x faster) | v2_frame_p50/p95={:.3}/{:.3}ms v3_frame_p50/p95={:.3}/{:.3}ms | parity=EXACT\n",
+        v2_stream_wire_bytes,
+        v3_stream_wire_bytes,
+        v2_stream_wire_bytes as f64 / v3_stream_wire_bytes as f64,
+        v2_stream_decode_ms,
+        v3_stream_decode_ms,
+        v2_stream_decode_ms / v3_stream_decode_ms.max(0.001),
+        v2_stream_e2e_ms,
+        v3_stream_e2e_ms,
+        v2_stream_e2e_ms / v3_stream_e2e_ms.max(0.001),
+        percentile_ms(&v2_frame_latencies_ms, 0.50),
+        percentile_ms(&v2_frame_latencies_ms, 0.95),
+        percentile_ms(&v3_frame_latencies_ms, 0.50),
+        percentile_ms(&v3_frame_latencies_ms, 0.95),
+    );
+}

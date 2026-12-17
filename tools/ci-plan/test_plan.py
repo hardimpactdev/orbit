@@ -145,7 +145,10 @@ class PlannerTests(unittest.TestCase):
     def test_shared_renderer_and_its_corpus_select_docs(self):
         for path in ("tools/sequence-diagram/src/parser.ts", "tools/sequence-diagram/src/flow.css",
                      "tools/sequence-diagram/build.mjs", "tools/sequence-diagram/test/renderer.test.mjs",
-                     "docs/sequence-diagram.js", "conn/docs/flows/remote-subagent.mmd", "conn/docs/index.mdx"):
+                     "tools/sequence-diagram/test/conn-site.test.mjs", "docs/sequence-diagram.js",
+                     "docs/flows/task/start.mmd", "conn/docs/flows/remote-subagent.mmd", "conn/docs/flow.js",
+                     "conn/docs/sequence-diagram.js", "conn/docs/flow.css", "conn/docs/flows-data.js",
+                     "conn/docs/index.mdx"):
             with self.subTest(path=path):
                 selection = surfaces.select({path}, self.root)
                 result = plan(self.workspace, None, selection.orbit_paths, bool(selection.full))

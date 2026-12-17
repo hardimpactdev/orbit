@@ -43,6 +43,9 @@ mod request_order;
 #[path = "engine_tests/restart_background.rs"]
 mod restart_background;
 
+#[path = "engine_tests/directory_binding.rs"]
+mod directory_binding;
+
 #[path = "engine_tests/existing_worktree.rs"]
 mod existing_worktree;
 
@@ -18978,5 +18981,303 @@ async fn queued_fresh_context_send_closes_old_busy_session() {
         provider.sessions.load(std::sync::atomic::Ordering::SeqCst),
         2,
         "freshContext opened a new session"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn streaming_preview_flushes_pending_drafts_before_reserving_ordinal() {
+    let db = TempDb::new("live-preview-ordinal-flush");
+    let (engine, provider) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+    let provider_thread = provider_thread_of_t1(&engine).await;
+    let events = provider
+        .last_events
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(tokio::sync::mpsc::WeakSender::upgrade)
+        .expect("the session's events");
+
+    let now = conn_support::time::now_iso();
+    // Queue a preceding tool item and the first streaming assistant chunk back-to-back in one
+    // burst so the runner drains both in the same batch. Reserving the assistant's ordinal must
+    // flush `pending_drafts` first so SQLite never assigns the assistant a lower ordinal than the
+    // preceding tool item.
+    events
+        .try_send(
+            from_json(json!({
+                "type": "turn_item.updated",
+                "turnItem": {
+                    "id": "turn-item:preceding-tool",
+                    "threadId": "t1",
+                    "runId": "run:t1:1",
+                    "nodeId": null,
+                    "providerThreadId": provider_thread,
+                    "providerTurnId": "turn:run:t1:1",
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "completed",
+                    "title": null,
+                    "startedAt": now,
+                    "completedAt": now,
+                    "updatedAt": now,
+                    "type": "command_execution",
+                    "input": "echo first",
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    events
+        .try_send(
+            from_json(json!({
+                "type": "turn_item.updated",
+                "turnItem": {
+                    "id": "turn-item:streamed-reply",
+                    "threadId": "t1",
+                    "runId": "run:t1:1",
+                    "nodeId": null,
+                    "providerThreadId": provider_thread,
+                    "providerTurnId": "turn:run:t1:1",
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "running",
+                    "title": null,
+                    "startedAt": now,
+                    "completedAt": null,
+                    "updatedAt": now,
+                    "type": "assistant_message",
+                    "messageId": "message:streamed-reply",
+                    "text": "Partial chunk",
+                    "streaming": true,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    events
+        .try_send(
+            from_json(json!({
+                "type": "turn_item.updated",
+                "turnItem": {
+                    "id": "turn-item:streamed-reply",
+                    "threadId": "t1",
+                    "runId": "run:t1:1",
+                    "nodeId": null,
+                    "providerThreadId": provider_thread,
+                    "providerTurnId": "turn:run:t1:1",
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "completed",
+                    "title": null,
+                    "startedAt": now,
+                    "completedAt": now,
+                    "updatedAt": now,
+                    "type": "assistant_message",
+                    "messageId": "message:streamed-reply",
+                    "text": "Partial chunk done.",
+                    "streaming": false,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    events
+        .try_send(
+            from_json(json!({
+                "type": "turn.terminal",
+                "providerThreadId": provider_thread,
+                "providerTurnId": "turn:run:t1:1",
+                "runOrdinal": 1,
+                "status": "completed",
+                "failure": null,
+                "threadDisposition": "reusable"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    let p = projection(&engine, "t1").await;
+    let items = p["turnItems"].as_array().unwrap();
+    let tool_ord = items
+        .iter()
+        .find(|i| i["id"] == "turn-item:preceding-tool")
+        .and_then(|i| i["ordinal"].as_i64())
+        .expect("preceding tool item in durable projection");
+    let reply_ord = items
+        .iter()
+        .find(|i| i["id"] == "turn-item:streamed-reply")
+        .and_then(|i| i["ordinal"].as_i64())
+        .expect("streamed reply item in durable projection");
+    assert!(
+        tool_ord < reply_ord,
+        "preceding tool item ordinal ({tool_ord}) must stay strictly less than streamed reply ordinal ({reply_ord})"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn warm_pool_prewarm_uses_bound_folder_and_skips_invalid_folder() {
+    let db = TempDb::new("warm-pool-folder-binding");
+    let bound_folder = db.0.join("bound-folder");
+    let vanished_folder = db.0.join("vanished-folder");
+    std::fs::create_dir_all(&bound_folder).unwrap();
+    std::fs::create_dir_all(&vanished_folder).unwrap();
+    let bound_canon = std::fs::canonicalize(&bound_folder)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let vanished_canon = std::fs::canonicalize(&vanished_folder)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("antigravity").with_driver("antigravity"),
+    );
+
+    // Seed two folder-bound threads through `thread.metadata-updated` (matching directory_binding).
+    for (tid, cid, folder) in [
+        ("t-bound", "c1", bound_canon.as_str()),
+        ("t-vanished", "c2", vanished_canon.as_str()),
+    ] {
+        let mut cmd = create(tid, cid);
+        cmd["modelSelection"] = json!({"instanceId": "antigravity", "model": "test"});
+        dispatch(&engine, cmd).await;
+        let tid_owned = tid.to_owned();
+        let folder_owned = folder.to_owned();
+        engine
+            .inner()
+            .write(move |tx| {
+                let mut row = tx.thread(&tid_owned)?.expect("thread");
+                row["folderPath"] = json!(folder_owned);
+                tx.append(crate::store::Draft::new(
+                    &tid_owned,
+                    "thread.metadata-updated",
+                    row,
+                ))
+            })
+            .await
+            .unwrap();
+    }
+    std::fs::remove_dir_all(&vanished_folder).unwrap();
+
+    let inner = engine.inner().clone();
+    inner
+        .connected_clients
+        .store(1, std::sync::atomic::Ordering::Release);
+    inner.on_client_presence_changed(true);
+
+    // Pre-warming the invalid-folder thread must skip without falling back to project_root.
+    inner.maybe_prewarm_thread("t-vanished".to_owned());
+    inner.wait_for_prewarm("t-vanished").await;
+    assert_eq!(
+        provider.sessions.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "pre-warm must skip a thread whose bound folder is missing instead of using project root"
+    );
+
+    // Pre-warming the valid folder-bound thread must pass the bound folder as `cwd`.
+    inner.maybe_prewarm_thread("t-bound".to_owned());
+    inner.wait_for_prewarm("t-bound").await;
+    assert_eq!(
+        provider.sessions.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "valid folder-bound thread must pre-warm once"
+    );
+    let policies = provider.opened_policies.lock().unwrap().clone();
+    assert_eq!(
+        policies[0]["cwd"].as_str(),
+        Some(bound_canon.as_str()),
+        "pre-warmed session must use bound folderPath, never project workspaceRoot"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn warm_pool_closes_superseded_and_disconnected_inflight_prewarms() {
+    let db = TempDb::new("warm-pool-race-cap");
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("antigravity").with_driver("antigravity"),
+    );
+
+    for (tid, cid) in [("t1", "c1"), ("t2", "c2"), ("t3", "c3")] {
+        let mut cmd = create(tid, cid);
+        cmd["modelSelection"] = json!({"instanceId": "antigravity", "model": "test"});
+        dispatch(&engine, cmd).await;
+    }
+
+    let inner = engine.inner().clone();
+    inner
+        .connected_clients
+        .store(1, std::sync::atomic::Ordering::Release);
+    inner.on_client_presence_changed(true);
+
+    // Pause t1's open_session in flight while rapidly switching to t2.
+    let (t1_entered_tx, t1_entered_rx) = tokio::sync::oneshot::channel();
+    let (t1_release_tx, t1_release_rx) = tokio::sync::oneshot::channel();
+    *provider.open_session_gate.lock().unwrap() = Some((t1_entered_tx, t1_release_rx));
+    inner.maybe_prewarm_thread("t1".to_owned());
+    t1_entered_rx.await.unwrap();
+
+    // Switch foreground to t2 before t1's open_live completes.
+    inner.maybe_prewarm_thread("t2".to_owned());
+    inner.wait_for_prewarm("t2").await;
+    assert_eq!(
+        inner.warm_thread.lock().unwrap().as_deref(),
+        Some("t2"),
+        "t2 should be installed as the single warm thread"
+    );
+
+    // Now release t1's stale in-flight open_live; it must self-close instead of leaking.
+    let _ = t1_release_tx.send(());
+    inner.wait_for_prewarm("t1").await;
+    assert_eq!(
+        inner.warm_thread.lock().unwrap().as_deref(),
+        Some("t2"),
+        "stale t1 must not overwrite warm_thread"
+    );
+    assert!(
+        inner.live_thread("t1").is_none(),
+        "stale t1 standby session must be closed immediately"
+    );
+    assert!(
+        inner.live_thread("t2").is_some(),
+        "active warm t2 standby session must remain open"
+    );
+
+    // Now pause t3's open_session in flight, then disconnect all clients (connected_clients -> 0).
+    let (t3_entered_tx, t3_entered_rx) = tokio::sync::oneshot::channel();
+    let (t3_release_tx, t3_release_rx) = tokio::sync::oneshot::channel();
+    *provider.open_session_gate.lock().unwrap() = Some((t3_entered_tx, t3_release_rx));
+    inner.maybe_prewarm_thread("t3".to_owned());
+    t3_entered_rx.await.unwrap();
+
+    inner
+        .connected_clients
+        .store(0, std::sync::atomic::Ordering::Release);
+    inner.on_client_presence_changed(false);
+    let _ = t3_release_tx.send(());
+    inner.wait_for_prewarm("t3").await;
+    assert!(
+        inner.warm_thread.lock().unwrap().is_none(),
+        "disconnected pre-warm must not install warm_thread at connected_clients == 0"
+    );
+    assert!(
+        inner.live_thread("t3").is_none(),
+        "disconnected pre-warm session must be closed immediately"
     );
 }

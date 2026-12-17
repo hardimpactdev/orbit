@@ -658,7 +658,21 @@ pub async fn take_put(
         admit(&hb).await?
     };
     let node = hb.node.clone();
+    // A new agent process on a node that stayed online: an update or any restart fits inside the presence window, and
+    // every agent reports the same `version`, so the process's own start time is what changes.
+    let restarted = state
+        .presence
+        .online_heartbeat(&node)
+        .is_some_and(|known| known.started_at != hb.started_at);
     let came_online = state.presence.put(hb, at);
+    if restarted && !came_online {
+        let node = node.clone();
+        laravel::task::spawn(async move {
+            if linux_app_dev(&node).await {
+                crate::extensions::spawn_node_agent_returned(node);
+            }
+        });
+    }
     if seal == SealKeyRecord::Recorded {
         match db::get_node(&node).await {
             Ok(Some(record)) if record.platform == "macos" && record.agent => {
@@ -725,7 +739,15 @@ async fn ingress_came_online(state: &AppState, node: &str) {
 }
 
 async fn linux_app_dev_came_online(node: &str) {
-    let eligible = match db::get_node(node).await {
+    if linux_app_dev(node).await {
+        crate::extensions::spawn_linux_task_capacity_signal();
+        crate::extensions::spawn_node_agent_returned(node.to_owned());
+    }
+}
+
+/// Whether `node` is a Linux node with an agent and an active `app-dev` role, where task instances run.
+async fn linux_app_dev(node: &str) -> bool {
+    match db::get_node(node).await {
         Ok(Some(n)) => {
             n.agent
                 && n.platform == "linux"
@@ -738,9 +760,6 @@ async fn linux_app_dev_came_online(node: &str) {
             tracing::warn!(%node, %err, "read node after coming online");
             false
         }
-    };
-    if eligible {
-        crate::extensions::spawn_linux_task_capacity_signal();
     }
 }
 

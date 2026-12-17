@@ -161,7 +161,7 @@ async fn wake_and_resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     workflow::resume(host, task).await?;
     let waiting = tasks::status_of(&tasks::find(task).await?)? == TaskStatus::WaitingForReview;
     drop(lock);
-    // A merge round records nothing before its wake: the merge queue looks at the task's pull request again.
+    // The resumed steps ran above, a conflict round's included; the merge queue looks at the task's pull request again.
     if waiting
         && let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await
         && let Err(error) = queue.task_published(task).await

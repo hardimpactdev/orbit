@@ -221,6 +221,9 @@ impl ChatView {
         attachments: &[ChatAttachment],
         cx: &mut Context<'_, Self>,
     ) {
+        if attachments.is_empty() {
+            return;
+        }
         let mut sent = self.sent_images.borrow_mut();
         let Some(message) = sent.messages.remove(message_id) else {
             return;

@@ -269,8 +269,175 @@ async fn mcp(
                 response.headers_mut().insert(name, value);
             }
         }
+        if let Some(uds_path) = &state.deps.mcp_uds_path
+            && let Ok(value) = HeaderValue::from_str(uds_path)
+        {
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static(crate::acp_mcp_bridge::MCP_UDS_HEADER),
+                value,
+            );
+        }
         response
     }
+}
+
+/// Handle to the local multiplexed UDS server for `acp-mcp-bridge`. Cleans up the socket file on drop.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct UdsServerHandle {
+    path: std::path::PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl UdsServerHandle {
+    pub fn abort(self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UdsServerHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Starts the multiplexed Unix Domain Socket listener for `acp-mcp-bridge` on `path`.
+/// Every accepted bridge connection runs concurrent in-flight MCP requests over a single persistent
+/// socket, calling the exact same authentication and `McpService::handle` pipeline as HTTP `/mcp`.
+#[cfg(unix)]
+pub fn start_uds_server(
+    state: AppState,
+    path: std::path::PathBuf,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> Option<UdsServerHandle> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!(
+                "conn-server: could not bind MCP UDS {}: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    // Restrict socket to the owning user so other local users cannot reach `/mcp`.
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let cleanup_path = path.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.wait_for(|stop| *stop) => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        serve_uds_connection(state, stream).await;
+                    });
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&cleanup_path);
+    });
+    Some(UdsServerHandle { path, task })
+}
+
+#[cfg(unix)]
+async fn serve_uds_connection(state: AppState, stream: tokio::net::UnixStream) {
+    use crate::acp_mcp_bridge::{UdsRequest, UdsResponse, read_uds_frame, write_uds_frame};
+
+    const MAX_INFLIGHT_PER_BRIDGE: usize = 64;
+
+    let (mut read_half, mut write_half) = stream.into_split();
+    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = write_rx.recv().await {
+            if write_uds_frame(&mut write_half, &frame).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_PER_BRIDGE));
+    let mut tasks = tokio::task::JoinSet::new();
+    while let Ok(Some(bytes)) = read_uds_frame(&mut read_half).await {
+        let Ok(req) = serde_json::from_slice::<UdsRequest>(&bytes) else {
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        let state = state.clone();
+        let write_tx = write_tx.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            headers.insert(
+                header::ACCEPT,
+                HeaderValue::from_static("application/json, text/event-stream"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&req.auth) {
+                headers.insert(header::AUTHORIZATION, v);
+            }
+            if let Some(sid) = &req.sid
+                && let Ok(v) = HeaderValue::from_str(sid)
+            {
+                headers.insert(axum::http::HeaderName::from_static("mcp-session-id"), v);
+            }
+            if let Some(ver) = &req.ver
+                && let Ok(v) = HeaderValue::from_str(ver)
+            {
+                headers.insert(
+                    axum::http::HeaderName::from_static("mcp-protocol-version"),
+                    v,
+                );
+            }
+            let response = mcp(State(state), Method::POST, headers, Bytes::from(req.body)).await;
+            let status = response.status().as_u16();
+            let sid = response
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let ct = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let body_bytes =
+                axum::body::to_bytes(response.into_body(), conn_mcp::MAX_MCP_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            let resp = UdsResponse {
+                seq: req.seq,
+                status,
+                sid,
+                ct,
+                body: String::from_utf8_lossy(&body_bytes).into_owned(),
+            };
+            if let Ok(encoded) = serde_json::to_vec(&resp) {
+                let _ = write_tx.send(encoded).await;
+            }
+        });
+        while tasks.try_join_next().is_some() {}
+    }
+    while tasks.join_next().await.is_some() {}
+    drop(write_tx);
+    let _ = writer.await;
 }
 
 /// An MCP OAuth client at its approved access, else a native bearer session with its scopes.
@@ -439,6 +606,59 @@ mod tests {
                 "orbit held {names}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_server_enforces_owner_mode_routes_requests_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "conn-server-mcp-uds-{}",
+            crate::auth::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mcp-bridge.sock");
+        let auth = crate::auth::AuthStore::open(dir.join("auth.json")).unwrap();
+        let (_desc_tx, descriptor) = tokio::sync::watch::channel(serde_json::json!({}));
+        let state = AppState {
+            table: Arc::new(crate::MethodTable::new()),
+            auth,
+            descriptor,
+            engine: None,
+            deps: Deps::default(),
+        };
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let handle = start_uds_server(state, sock.clone(), stop_rx).expect("bind UDS");
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "MCP UDS socket must be owner-only (0600)");
+
+        let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let req = crate::acp_mcp_bridge::UdsRequest {
+            seq: 7,
+            auth: "Bearer invalid".into(),
+            sid: None,
+            ver: None,
+            body: r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#.into(),
+        };
+        let encoded = serde_json::to_vec(&req).unwrap();
+        crate::acp_mcp_bridge::write_uds_frame(&mut stream, &encoded)
+            .await
+            .unwrap();
+        let raw_resp = crate::acp_mcp_bridge::read_uds_frame(&mut stream)
+            .await
+            .unwrap()
+            .expect("response frame");
+        let resp: crate::acp_mcp_bridge::UdsResponse = serde_json::from_slice(&raw_resp).unwrap();
+        assert_eq!(resp.seq, 7);
+        // Without McpService attached, routes::mcp returns 404 identically to HTTP /mcp.
+        assert_eq!(resp.status, 404);
+
+        drop(stream);
+        let _ = stop_tx.send(true);
+        handle.abort();
+        assert!(!sock.exists(), "socket file must be removed on shutdown");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

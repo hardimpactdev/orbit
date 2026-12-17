@@ -23,7 +23,7 @@ Configure autonomy per Project via extension-owned Project settings on [`project
 - **Webhook-driven:** Factory reacts to GitHub webhook events rather than polling CI in a loop.
 - **Authorship guard:** The merge queue verifies that every pull request was authored by the Orbit GitHub App before touching it, so outside pull requests are never modified or merged. A merged pull request completes its task (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)).
 - **Trusted feedback:** A `changes_requested` review or a `/fix` comment from an account on the repository's trusted list adds a fixup subtask to the task, withdraws its pull request from the merge queue, and wakes the task's Instance so its agents address the change and push to the same pull request.
-- **Merge conflicts:** When a task pull request cannot merge cleanly into the default branch, the node fetches the base commit and the implementer merges it in the task's Instance before the reviewer reviews the result.
+- **Merge conflicts:** When GitHub reports `mergeable: false` for a task pull request, the node fetches the pinned base commit and the task's implementer merges it in the task's Instance before a fresh reviewer reviews the result. Conflict rounds belong to Tasks and run with `auto_merge` off too (see [Resolve merge conflicts](/concepts/tasks#resolve-merge-conflicts)); a resolved conflict joins the merge queue only through the usual admission.
 
 ## Dependency scanning and maintenance rounds
 

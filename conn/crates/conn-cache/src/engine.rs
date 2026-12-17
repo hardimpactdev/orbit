@@ -216,6 +216,7 @@ pub struct Engine {
     jobs: mpsc::UnboundedSender<Job>,
     pool: SqlitePool,
     read_pool: SqlitePool,
+    outbox_pool: SqlitePool,
     settings: Settings,
     index: HashMap<String, ThreadIndex>,
     held: HashMap<String, Held>,
@@ -321,6 +322,9 @@ impl Engine {
     ) -> Result<Self, sqlx::Error> {
         let pool = db::open(path).await?;
         let read_pool = db::open_read(path, &pool).await?;
+        let outbox_file = crate::outbox::outbox_path(path);
+        let legacy = (path != Path::new(db::IN_MEMORY)).then_some(path);
+        let outbox_pool = crate::outbox::open_dedicated_pool(&outbox_file, legacy).await?;
         let index = db::read_index(&read_pool, env).await?;
         let live_subagents = db::read_live_subagents(&read_pool, env).await?;
         let saved_shell = db::read_shell(&read_pool, env)
@@ -348,6 +352,7 @@ impl Engine {
             jobs,
             pool,
             read_pool,
+            outbox_pool,
             settings,
             index,
             saved_shell,
@@ -406,11 +411,12 @@ impl Engine {
         async move { db::active_remote_children(&pool).await }
     }
 
-    /// The device outbox of `account` on this environment, in the same database.
+    /// The device outbox of `account` on this environment, stored in its own dedicated
+    /// `outbox.sqlite3` database so message sends never contend with thread cache I/O.
     #[must_use]
     pub fn outbox(&self, account: &str) -> crate::Outbox {
-        crate::Outbox::with_pool(
-            self.pool.clone(),
+        crate::Outbox::with_dedicated_pool(
+            self.outbox_pool.clone(),
             crate::OutboxScope::new(account, self.env.clone()),
         )
     }
@@ -625,6 +631,15 @@ impl Engine {
         if !self.is_current_generation(thread, generation) {
             return (false, false);
         }
+        // Ephemeral live preview frames never touch SQLite, never advance resume cursors,
+        // and apply straight into the in-memory `ThreadState` overlay if held.
+        if matches!(item, Item::LivePreview(_)) {
+            let changed = self
+                .held
+                .get_mut(thread)
+                .is_some_and(|held| held.state.apply(item));
+            return (changed, false);
+        }
         let was_fill_eligible = self.is_fill_eligible(thread);
         let mut live_subagents_changed = self.update_live_subagents(thread, &item);
         let mut write = ThreadWrite::default();
@@ -633,7 +648,7 @@ impl Engine {
         // The thread's own timeline row this event replaces: its id and place.
         let mut own_row: Option<(String, Option<f64>)> = None;
         match &item {
-            Item::Synchronized(_) => {}
+            Item::Synchronized(_) | Item::LivePreview(_) => {}
             Item::Snapshot(snapshot) => {
                 let mut projection =
                     serde_json::to_value(&snapshot.projection).unwrap_or(Value::Null);
@@ -773,7 +788,7 @@ impl Engine {
         };
 
         match item {
-            Item::Synchronized(_) => false,
+            Item::Synchronized(_) | Item::LivePreview(_) => false,
             Item::Snapshot(snapshot) => {
                 let rolled_back: HashSet<&str> = snapshot
                     .projection
@@ -1344,7 +1359,10 @@ impl Engine {
             let window =
                 match load_page(&connection, &pool, &env, &thread, &read, device, cursor).await {
                     Ok(window) => window,
-                    Err(error) if conn_client::is_invalid_history_cursor(&error) => {
+                    Err(error)
+                        if conn_client::is_invalid_history_cursor(&error)
+                            && !matches!(read, Read::Older(_) | Read::Before(_)) =>
+                    {
                         let (reply, rx) = oneshot::channel();
                         let _ = jobs.send(Job::Read {
                             thread,

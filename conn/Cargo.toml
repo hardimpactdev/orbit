@@ -32,6 +32,7 @@ conn-theme = { path = "crates/conn-theme" }
 
 # The wire and contract crates, still in the conn-server workspace.
 conn-ws = { path = "apps/server/crates/conn-ws" }
+conn-proto = { path = "apps/server/crates/conn-proto" }
 conn-contract = { path = "apps/server/crates/conn-contract" }
 # The typed Gateway operations, a standalone crate beside the server (its own workspace and lock).
 # Without its `gen` feature it builds on serde and serde_json only: no HTTP client, no generator.
@@ -49,6 +50,12 @@ tokio-tungstenite = "0.29"
 # conn-client's `/ws` with permessage-deflate (RFC 7692), which tungstenite lacks. `wss://`
 # through rustls with ring and webpki roots, already in the tree.
 yawc = { version = "0.5", default-features = false, features = ["rustls-ring"] }
+# Optional QUIC transport (M2.2): pure-Rust quinn + rustls/ring cert-pinned verification
+# (all crates already present in the shared workspace lockfile).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+subtle = { version = "2", default-features = false }
 tracing = "=0.1.44"
 # Orbit NATS (Slice 2b): Orbit `EVENTS` over NATS on a WebSocket when `GET /api/v1/realtime`
 # names a `url`. conn-orbit builds the `ConnectOptions` (platform TLS) and decodes each record

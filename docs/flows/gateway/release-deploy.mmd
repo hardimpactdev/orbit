@@ -84,7 +84,7 @@ sequenceDiagram
         %%> Requirements:
         %%> - `409 gateway.agent_asset_not_ready` defers macOS only without blocking or pausing Linux rollouts
         %%> - Initial fixed-path install requires `4397f0a3e78f52a436503c33f524f08c46c7cae3` or a proven descendant on protected `refs/heads/main` (transient GitHub ancestry errors defer and retry after 60 s)
-        %%> - Sequences canary `nick` online, idle, confirmed on `(commit, tarball_sha256, binary_sha256)`, and fixed-path complete before updating `mini`; skips any Mac holding a Node, signing, CI Scale Set, or Polar lock or open Operation
+        %%> - Sequences canary `nick` online, idle, confirmed on `(commit, tarball_sha256, binary_sha256)`, and fixed-path complete before updating `mini`; skips any Mac holding a Node, signing, CI Scale Set, or active Polar dispatch lock, or another non-Polar open Operation (an unlocked waiting `macos.polar_release` Operation does not block `tool.update`)
         %%> - Two-step fixed-path rollout: Pass 1 installs the verified signed build and waits for settlement and live heartbeat confirmation; Pass 2 sends an idempotent same signed `(commit, pin)` `tool.update` to switch onto the fixed live path and records durable completion (`gateway:auto-release:macos-fixed-path`); subsequent releases upgrade in one pass
         %%> - Interrupted or transient errors (`operation.interrupted`, `tool.node_offline`, `tool.agent_swap_unconfirmed`, `tool.agent_update_busy`) retry up to 3 times per `(node, commit)` with a 5 s cooldown; terminal errors halt that Mac without pausing Linux
         G->>D: Dispatch per-Node macOS tool.update with node-bound signed grant

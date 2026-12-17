@@ -302,6 +302,41 @@ const MARKDOWN_CACHE_ENTRY_MAX_BYTES: usize = 512 * 1024;
 /// Recent one-shot keys tracked before admitting a repeated Markdown source, so evolving
 /// streaming prefixes neither bloat the cache nor evict stable entries.
 const MARKDOWN_SEEN_LIMIT: usize = 512;
+const INCREMENTAL_HIGHLIGHT_CACHE_LIMIT: usize = 16;
+const MAX_CACHED_TEXT_BYTES: usize = 256 * 1024;
+
+/// Cached `syntect` parser state after all completed (`\n`-terminated) lines of a growing code
+/// block, allowing streaming tokens appended to the tail to parse in O(delta_lines) instead of
+/// re-highlighting lines `0..N` on every frame.
+struct IncrementalHighlightEntry {
+    syntax_name: String,
+    skip: usize,
+    completed_code: String,
+    parser: ParseState,
+    scopes: ScopeStack,
+    spans: Vec<SyntaxSpan>,
+}
+
+impl IncrementalHighlightEntry {
+    fn matches_prefix(&self, syntax_name: &str, skip: usize, code: &str) -> bool {
+        if self.syntax_name != syntax_name || self.skip != skip || self.completed_code.is_empty() {
+            return false;
+        }
+        let prefix = self.completed_code.as_bytes();
+        let bytes = code.as_bytes();
+        if bytes.len() < prefix.len() {
+            return false;
+        }
+        // Fast reject on leading/trailing sample bytes before full prefix comparison.
+        let sample = prefix.len().min(16);
+        if bytes[..sample] != prefix[..sample]
+            || bytes[prefix.len() - sample..prefix.len()] != prefix[prefix.len() - sample..]
+        {
+            return false;
+        }
+        bytes.starts_with(prefix)
+    }
+}
 
 /// Maximum entries retained in the thread-local syntax-highlight cache.
 const HIGHLIGHT_CACHE_LIMIT: usize = 512;
@@ -566,6 +601,8 @@ thread_local! {
             HIGHLIGHT_SEEN_LIMIT,
             HIGHLIGHT_CACHE_MAX_BYTES,
         ));
+    static INCREMENTAL_HIGHLIGHT_CACHE: RefCell<VecDeque<IncrementalHighlightEntry>> =
+        RefCell::new(VecDeque::with_capacity(INCREMENTAL_HIGHLIGHT_CACHE_LIMIT));
 }
 
 /// Parses GitHub-flavored Markdown into a list of render-ready [`MarkdownBlock`]s. Top-level
@@ -903,7 +940,69 @@ fn push_span(out: &mut Vec<InlineSpan>, text: &str, style: InlineStyle, link: Op
     });
 }
 
+/// Parses a single line into `spans`, advancing `parser` and `scopes`.
+fn highlight_line(
+    parser: &mut ParseState,
+    scopes: &mut ScopeStack,
+    spans: &mut Vec<SyntaxSpan>,
+    line: &str,
+    offset: usize,
+) {
+    let Ok(ops) = parser.parse_line(line, &SYNTAX_SET) else {
+        return;
+    };
+    let mut cursor = 0usize;
+    for (pos, op) in ops {
+        let pos = pos.min(line.len());
+        if pos > cursor {
+            let role = scope_role(scopes);
+            if role != SyntaxRole::Plain {
+                push_syntax_span(spans, (offset + cursor)..(offset + pos), role);
+            }
+            cursor = pos;
+        }
+        let _ = scopes.apply(&op);
+    }
+    if cursor < line.len() {
+        let role = scope_role(scopes);
+        if role != SyntaxRole::Plain {
+            push_syntax_span(spans, (offset + cursor)..(offset + line.len()), role);
+        }
+    }
+}
+
+/// Full uncached highlight pass from line 0. Used by parity tests and benchmark baselines.
+#[cfg(test)]
+fn highlight_code_spans_full_uncached(language: &str, code: &str) -> Vec<SyntaxSpan> {
+    let Some(syntax) = find_syntax(language) else {
+        return Vec::new();
+    };
+    let php_prefix = (syntax.name == "PHP" && !code.contains("<?")).then_some("<?php\n");
+    let skip = php_prefix.map_or(0, str::len);
+    let prefixed = php_prefix.map(|prefix| format!("{prefix}{code}"));
+    let code = prefixed.as_deref().unwrap_or(code);
+    let mut parser = ParseState::new(syntax);
+    let mut scopes = ScopeStack::new();
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    for line in LinesWithEndings::from(code) {
+        highlight_line(&mut parser, &mut scopes, &mut spans, line, offset);
+        offset += line.len();
+    }
+    if skip > 0 {
+        spans.retain(|span| span.range.end > skip);
+        for span in &mut spans {
+            span.range = span.range.start.saturating_sub(skip)..span.range.end - skip;
+        }
+    }
+    spans
+}
+
 /// Runs syntect over `code` for `language` and returns non-overlapping [`SyntaxSpan`]s.
+///
+/// For growing code blocks (such as active streaming responses), resumes from the cached
+/// `syntect::parsing::ParseState` + `ScopeStack` at the end of the longest matching completed
+/// line prefix so each appended token only parses the newly arrived/partial tail line(s).
 pub fn highlight_code_spans(language: &str, code: &str) -> Vec<SyntaxSpan> {
     highlight_code_spans_with_policy(language, code, HighlightCachePolicy::ReadWrite)
 }
@@ -932,36 +1031,113 @@ fn highlight_code_spans_with_policy(
     let skip = php_prefix.map_or(0, str::len);
     let prefixed = php_prefix.map(|prefix| format!("{prefix}{code}"));
     let code = prefixed.as_deref().unwrap_or(code);
-    let mut parser = ParseState::new(syntax);
-    let mut scopes = ScopeStack::new();
-    let mut spans: Vec<SyntaxSpan> = Vec::new();
-    let mut offset = 0usize;
 
-    for line in LinesWithEndings::from(code) {
-        let Ok(ops) = parser.parse_line(line, &SYNTAX_SET) else {
-            offset += line.len();
-            continue;
-        };
-        let mut cursor = 0usize;
-        for (pos, op) in ops {
-            let pos = pos.min(line.len());
-            if pos > cursor {
-                let role = scope_role(&scopes);
-                if role != SyntaxRole::Plain {
-                    push_syntax_span(&mut spans, (offset + cursor)..(offset + pos), role);
+    let mut spans = INCREMENTAL_HIGHLIGHT_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        let best_idx = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.matches_prefix(&syntax.name, skip, code))
+            .max_by_key(|(_, entry)| entry.completed_code.len())
+            .map(|(idx, _)| idx);
+
+        if let Some(idx) = best_idx
+            && let Some(mut entry) = entries.remove(idx)
+        {
+            let base_len = entry.completed_code.len();
+            let tail = &code[base_len..];
+            let completed_tail_len = tail.rfind('\n').map_or(0, |pos| pos + 1);
+            let newly_completed = &tail[..completed_tail_len];
+            let partial = &tail[completed_tail_len..];
+
+            if !newly_completed.is_empty() {
+                let mut offset = base_len;
+                for line in LinesWithEndings::from(newly_completed) {
+                    highlight_line(
+                        &mut entry.parser,
+                        &mut entry.scopes,
+                        &mut entry.spans,
+                        line,
+                        offset,
+                    );
+                    offset += line.len();
                 }
-                cursor = pos;
+                entry.completed_code.push_str(newly_completed);
             }
-            let _ = scopes.apply(&op);
-        }
-        if cursor < line.len() {
-            let role = scope_role(&scopes);
-            if role != SyntaxRole::Plain {
-                push_syntax_span(&mut spans, (offset + cursor)..(offset + line.len()), role);
+
+            let mut out = entry.spans.clone();
+            if !partial.is_empty() {
+                let mut partial_parser = entry.parser.clone();
+                let mut partial_scopes = entry.scopes.clone();
+                highlight_line(
+                    &mut partial_parser,
+                    &mut partial_scopes,
+                    &mut out,
+                    partial,
+                    entry.completed_code.len(),
+                );
             }
+
+            if entry.completed_code.len() <= MAX_CACHED_TEXT_BYTES {
+                entries.push_front(entry);
+            }
+            return out;
         }
-        offset += line.len();
-    }
+
+        // Cold miss: parse all completed lines into a new cacheable entry, then parse any
+        // trailing partial line without polluting the cached state.
+        let completed_len = code.rfind('\n').map_or(0, |pos| pos + 1);
+        let completed = &code[..completed_len];
+        let partial = &code[completed_len..];
+        let mut parser = ParseState::new(syntax);
+        let mut scopes = ScopeStack::new();
+        let mut committed_spans = Vec::new();
+        let mut offset = 0usize;
+        for line in LinesWithEndings::from(completed) {
+            highlight_line(&mut parser, &mut scopes, &mut committed_spans, line, offset);
+            offset += line.len();
+        }
+
+        let should_cache = !completed.is_empty() && completed.len() <= MAX_CACHED_TEXT_BYTES;
+        if should_cache {
+            let mut out = committed_spans.clone();
+            if !partial.is_empty() {
+                let mut partial_parser = parser.clone();
+                let mut partial_scopes = scopes.clone();
+                highlight_line(
+                    &mut partial_parser,
+                    &mut partial_scopes,
+                    &mut out,
+                    partial,
+                    completed.len(),
+                );
+            }
+            if entries.len() >= INCREMENTAL_HIGHLIGHT_CACHE_LIMIT {
+                entries.pop_back();
+            }
+            entries.push_front(IncrementalHighlightEntry {
+                syntax_name: syntax.name.clone(),
+                skip,
+                completed_code: completed.to_owned(),
+                parser,
+                scopes,
+                spans: committed_spans,
+            });
+            out
+        } else {
+            if !partial.is_empty() {
+                highlight_line(
+                    &mut parser,
+                    &mut scopes,
+                    &mut committed_spans,
+                    partial,
+                    completed.len(),
+                );
+            }
+            committed_spans
+        }
+    });
+
     if skip > 0 {
         spans.retain(|span| span.range.end > skip);
         for span in &mut spans {
@@ -3602,6 +3778,129 @@ mod tests {
             }
             other => panic!("expected code block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn incremental_highlight_matches_full_parse_across_multiline_constructs() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "rust",
+                concat!(
+                    "/* multi-line block comment\n",
+                    " * still inside comment\n",
+                    " * closing now */\n",
+                    "pub fn demo() -> &'static str {\n",
+                    "    let raw = r#\"hello\n",
+                    "multiline raw \"string\"\n",
+                    "end\"#;\n",
+                    "    // line comment\n",
+                    "    raw\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "typescript",
+                concat!(
+                    "const tmpl = `line one ${1 + 2}\n",
+                    "line two still template\n",
+                    "line three`;\n",
+                    "/* block\n",
+                    "   comment */\n",
+                    "export function greet(name: string) { return `${tmpl}:${name}`; }\n",
+                ),
+            ),
+            (
+                "php",
+                concat!(
+                    "$user = 'nick';\n",
+                    "/* multi-line\n",
+                    "   php comment */\n",
+                    "echo \"Hello $user\";\n",
+                ),
+            ),
+        ];
+
+        for &(lang, full_code) in cases {
+            // Stream in small uneven chunks (including mid-line, mid-comment, and across newlines)
+            // and verify exact span-for-span parity at every single step.
+            let mut end = 0usize;
+            let mut step = 0usize;
+            while end < full_code.len() {
+                let mut next = (end + 7 + (step % 11)).min(full_code.len());
+                while !full_code.is_char_boundary(next) {
+                    next += 1;
+                }
+                end = next;
+                step += 1;
+                let prefix = &full_code[..end];
+                let incremental = highlight_code_spans(lang, prefix);
+                let full = highlight_code_spans_full_uncached(lang, prefix);
+                assert_eq!(
+                    incremental,
+                    full,
+                    "incremental mismatch for lang={lang} at byte {end}/{}: prefix={prefix:?}",
+                    full_code.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_highlight_500_line_streaming_benchmark() {
+        // Generate a realistic 500-line Rust file with functions, structs, comments, and strings.
+        let mut lines = Vec::with_capacity(500);
+        for i in 0..100 {
+            lines.push(format!("/// Helper block {i} with doc comment\n"));
+            lines.push(format!("pub fn compute_{i}(input: usize) -> String {{\n"));
+            lines.push(format!("    let factor = input * {} + 42;\n", i + 1));
+            lines.push(format!(
+                "    format!(\"result_{{}}={{}}\", {i}, factor) // inline comment\n"
+            ));
+            lines.push("}\n".to_owned());
+        }
+        assert_eq!(lines.len(), 500);
+
+        // Warm syntax set once so measurements reflect pure highlighting work.
+        let _ = highlight_code_spans("rust", "fn warmup() {}\n");
+
+        // Build up to 480 lines, then time appending the final 20 lines one token/line at a time
+        // (both incremental cached path and full-reparse baseline on the same monotonic clock).
+        let mut streaming_code = String::with_capacity(24 * 1024);
+        for line in &lines[..480] {
+            streaming_code.push_str(line);
+        }
+        let _ = highlight_code_spans("rust", &streaming_code);
+
+        let mut inc_samples_ms = Vec::with_capacity(20);
+        let mut full_samples_ms = Vec::with_capacity(20);
+        for line in &lines[480..] {
+            streaming_code.push_str(line);
+            let t0 = std::time::Instant::now();
+            let inc = highlight_code_spans("rust", &streaming_code);
+            inc_samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            let full = highlight_code_spans_full_uncached("rust", &streaming_code);
+            full_samples_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+            assert_eq!(inc, full, "500-line incremental highlight parity mismatch");
+        }
+
+        inc_samples_ms.sort_by(f64::total_cmp);
+        full_samples_ms.sort_by(f64::total_cmp);
+        let inc_p50 = inc_samples_ms[inc_samples_ms.len() / 2];
+        let inc_p95 = inc_samples_ms[(inc_samples_ms.len() * 95) / 100];
+        let full_p50 = full_samples_ms[full_samples_ms.len() / 2];
+        let full_p95 = full_samples_ms[(full_samples_ms.len() * 95) / 100];
+        let speedup = full_p50 / inc_p50.max(0.0001);
+
+        eprintln!(
+            "M1.5_SYNTECT_BENCH lines=500 inc_p50_ms={inc_p50:.4} inc_p95_ms={inc_p95:.4} full_p50_ms={full_p50:.4} full_p95_ms={full_p95:.4} speedup={speedup:.1}x"
+        );
+        assert!(
+            speedup > 15.0,
+            "expected >15x speedup on 500-line incremental append (inc_p50={inc_p50:.4} ms, full_p50={full_p50:.4} ms, speedup={speedup:.1}x)"
+        );
     }
 
     #[test]

@@ -847,7 +847,11 @@ impl Render for ChatView {
             c.sync_draft_key(draft_key.as_deref(), window, cx)
         });
 
-        if self.draft.is_some() {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.has_optimistic_timeline)
+        {
             return div()
                 .flex()
                 .flex_col()
@@ -957,6 +961,20 @@ impl Render for ChatView {
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
+                .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
+                    // When the loaded tail fits inside the viewport (`total_height <= viewport`),
+                    // `List` may clamp scroll delta 0 -> 0 without invoking its scroll handler.
+                    // Handle upward wheel here so older history still loads reliably.
+                    let dy = event.delta.pixel_delta(px(20.0)).y;
+                    if dy > px(0.0) && this.has_more_history {
+                        this.last_scroll_up = true;
+                        this.scroll_pinned_away = true;
+                        this.list_state
+                            .set_follow_mode(gpui_kit::FollowMode::Normal);
+                        this.timeline_scrolled(cx);
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,
                     cx.listener(|view, _, _, cx| {

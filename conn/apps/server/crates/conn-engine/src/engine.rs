@@ -348,6 +348,16 @@ pub(crate) struct Inner {
     preparing: Mutex<std::collections::HashSet<String>>,
     /// Live output of running commands for `subscribeCommandOutput`; bounded, never stored.
     pub(crate) command_output: crate::output::CommandOutputHub,
+    /// Ephemeral live text previews for opt-in `subscribeThread` subscribers; bounded, never stored.
+    pub(crate) live_preview: crate::live_preview::LivePreviewHub,
+    /// Number of connected clients holding an active `subscribeShell` stream (drives `WarmPool`).
+    pub(crate) connected_clients: std::sync::atomic::AtomicUsize,
+    /// At most one idle pre-warmed ACP thread session kept ready while a client is connected.
+    pub(crate) warm_thread: Mutex<Option<String>>,
+    /// In-flight background pre-warm handles so a turn arriving mid-open adopts the warm session.
+    pub(crate) warm_inflight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Monotonic generation cancelling pending warm-idle shutdown timers when clients reconnect.
+    pub(crate) warm_generation: std::sync::atomic::AtomicU64,
     /// Set when shutdown begins (`begin_shutdown` or `shutdown`); no provider session opens after it.
     pub(crate) shutting_down: std::sync::atomic::AtomicBool,
     /// Set once `shutdown()` itself begins closing sessions (not during `begin_shutdown()` drain).
@@ -358,6 +368,8 @@ pub(crate) struct Inner {
     pub(crate) shutdown_wake: Arc<tokio::sync::Notify>,
     /// Git checkpoints per turn (`checkpoint.rs`); `None` when off.
     pub(crate) checkpoints: Option<Arc<crate::checkpoint::Checkpoints>>,
+    /// OS filesystem dirty tracker (`dirty_watch.rs`) so clean repos skip baseline git spawns.
+    pub(crate) dirty_watch: crate::dirty_watch::WorkspaceDirtyTracker,
     /// [`EngineConfig::runtime_policy_override`].
     pub(crate) policy_override: Option<RuntimePolicyOverride>,
     /// [`EngineConfig::command_output_tap`].
@@ -657,6 +669,11 @@ impl SqliteEngine {
                 kept_tools: Mutex::new(HashMap::new()),
                 thread_gates: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
+                live_preview: crate::live_preview::LivePreviewHub::default(),
+                connected_clients: std::sync::atomic::AtomicUsize::new(0),
+                warm_thread: Mutex::new(None),
+                warm_inflight: Mutex::new(HashMap::new()),
+                warm_generation: std::sync::atomic::AtomicU64::new(0),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 shutdown_entered,
                 steer_commit_gate,
@@ -672,6 +689,7 @@ impl SqliteEngine {
                 checkpoints: config
                     .checkpoints
                     .then(Arc::<crate::checkpoint::Checkpoints>::default),
+                dirty_watch: crate::dirty_watch::WorkspaceDirtyTracker::default(),
                 policy_override: config.runtime_policy_override.clone(),
                 output_tap: config.command_output_tap.clone(),
                 clock: config.clock.clone(),
@@ -1275,19 +1293,28 @@ impl Inner {
             .unwrap_or_default()
             .to_owned();
         let id = command_id.clone();
-        let (seen, found) = self
+        let (seen, found, bound) = self
             .db_store(
-                move |store| -> Result<(bool, Option<ChildCheckout>), String> {
+                move |store| -> Result<(bool, Option<ChildCheckout>, bool), String> {
                     let seen = store.receipt(&id)?.is_some();
                     let tx = store.tx()?;
+                    let bound = tx
+                        .thread(&parent_id)?
+                        .is_some_and(|t| crate::directory::is_bound(&t));
                     let found = child_checkout(&tx, &parent_id, &parent_run_id);
                     tx.rollback();
-                    Ok((seen, found?))
+                    Ok((seen, found?, bound))
                 },
             )
             .await?;
         if seen {
             return Ok((command, None));
+        }
+        // A thread in its own folder makes no managed checkout for its children.
+        if bound {
+            return Err(DispatchError::Rejected(
+                "A thread bound to its own folder cannot delegate into a new worktree.".into(),
+            ));
         }
         // The handler's refusals that need no write are checked first, so a command it would
         // refuse makes no checkout: no parent, project or running parent run, or no task.
@@ -2610,6 +2637,19 @@ fn projection_error(
 }
 
 impl Engine for SqliteEngine {
+    fn thread_folder_bound(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
+        let id = thread_id.to_owned();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| {
+                    Ok(store
+                        .thread_record(&id)?
+                        .is_some_and(|t| crate::directory::is_bound(&t)))
+                })
+                .await
+        })
+    }
+
     fn thread_worktree(
         &self,
         thread_id: &str,
@@ -2621,6 +2661,11 @@ impl Engine for SqliteEngine {
                     let Some(thread) = store.thread_record(&id)? else {
                         return Ok(None);
                     };
+                    // A bound folder is never a managed checkout, even beside a stray
+                    // `worktreePath`: nothing restores or owns it.
+                    if crate::directory::is_bound(&thread) {
+                        return Ok(None);
+                    }
                     let Some(worktree_path) = thread["worktreePath"].as_str() else {
                         return Ok(None);
                     };
@@ -3402,6 +3447,32 @@ impl Inner {
             pause.reached.notify_one();
             pause.resume.notified().await;
         }
+    }
+}
+
+#[cfg(any(test, feature = "fake-provider"))]
+impl SqliteEngine {
+    /// Test support: writes `fields` into a stored thread row through the event log, as a
+    /// record that another server version saved reads (the folder binding refusal tests).
+    #[doc(hidden)]
+    pub async fn seed_thread_fields(&self, thread_id: &str, fields: Value) -> Result<(), String> {
+        let tid = thread_id.to_owned();
+        self.inner
+            .write(move |tx| {
+                let mut row = tx.thread(&tid)?.ok_or("no such thread")?;
+                if let (Some(row), Some(fields)) = (row.as_object_mut(), fields.as_object()) {
+                    for (key, value) in fields {
+                        row.insert(key.clone(), value.clone());
+                    }
+                }
+                tx.append(crate::store::Draft::new(
+                    &tid,
+                    "thread.metadata-updated",
+                    row,
+                ))?;
+                Ok(())
+            })
+            .await
     }
 }
 

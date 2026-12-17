@@ -1201,6 +1201,14 @@ impl ConnApp {
     pub(crate) fn connection_status(&self) -> Option<&ConnectionStatus> {
         self.status.as_ref()
     }
+
+    #[expect(
+        dead_code,
+        reason = "exposed for GPUI diagnostics and transport verification"
+    )]
+    pub(crate) fn active_transport(&self) -> Option<conn_proto::TransportKind> {
+        self.connection.as_ref().map(Connection::active_transport)
+    }
 }
 
 /// Where a theme switch came from: it decides whether it is saved and pushed to Orbit.
@@ -1287,6 +1295,7 @@ fn thread_stream_item_kind(item: &conn_state::ThreadStreamItem) -> &'static str 
     match item {
         conn_state::ThreadStreamItem::Snapshot(_) => "snapshot",
         conn_state::ThreadStreamItem::Synchronized(_) => "synchronized",
+        conn_state::ThreadStreamItem::LivePreview(_) => "livePreview",
         conn_state::ThreadStreamItem::Event(_) | conn_state::ThreadStreamItem::Event2(_) => "event",
     }
 }

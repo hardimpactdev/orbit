@@ -1,0 +1,17 @@
+[package]
+name = "conn-proto"
+description = "Pure-Rust binary wire protocol (postcard + LZ4) and canonical turn/live-streaming frames for Conn."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lz4_flex.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

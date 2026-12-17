@@ -45,6 +45,13 @@ impl From<Vec<Arc<dyn Provider>>> for ProviderSet {
 
 impl ProviderSet {
     /// The instances now, in order. Hold the copy, not a lock, across an await.
+    /// Returns every registered provider instance in the current snapshot.
+    pub fn set_client_presence(&self, present: bool) {
+        for provider in self.snapshot() {
+            provider.set_client_presence(present);
+        }
+    }
+
     pub fn snapshot(&self) -> Vec<Arc<dyn Provider>> {
         // A poisoned lock means a panic, which aborts the process (`panic = "abort"`).
         self.list.read().map(|p| p.clone()).unwrap_or_default()

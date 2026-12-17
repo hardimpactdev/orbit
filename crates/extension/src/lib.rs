@@ -41,6 +41,7 @@ pub mod ci_places;
 pub mod task_groups;
 pub mod task_insights;
 pub mod task_merge;
+pub mod task_publication;
 pub mod task_pull_requests;
 use serde_json::{Map, Value, json};
 
@@ -49,9 +50,9 @@ pub use host::{
     DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort,
     DockerProcess, DockerRestart, DockerVolume, GitHubContentsAccess, GitHubQueueAccess,
     GitHubRunner, Host, HostLock, HostResult, InstanceFacts, MacRunner, NodeFacts, OperationFacts,
-    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
-    ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret,
-    StartProcess, TaskPullRequest, Transactions,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
+    PublishedPullRequest, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
+    RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest, Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 #[cfg(feature = "testing")]
@@ -244,6 +245,14 @@ pub trait Extension: Send + Sync + 'static {
 
     /// Notifies an enabled extension after a node successfully joins or converges.
     fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The typed signal that Linux `app-dev` node `node`'s agent is back: the node came online, or a new agent process
+    /// took over while the node stayed online (an update, a crash or a manual restart). Sent once per such change, never on a timer. An order the agent refused
+    /// or missed while it was offline, old or restarting may now succeed. The Gateway waits for the hook in a background
+    /// task, so it may wait for the extension's own locks.
+    fn node_agent_returned<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

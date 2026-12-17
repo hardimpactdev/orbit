@@ -16,28 +16,243 @@
 //!
 //! One thread; the process lives as long as the agent keeps its stdin open.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, watch};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// One agent line may be this long (T3 has no cap; a line past it is answered as a parse
 /// error).
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// A reply body may be this long.
 const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
+/// HTTP response header advertising the local multiplexed UDS socket for automatic upgrade.
+pub const MCP_UDS_HEADER: &str = "x-conn-mcp-uds";
+/// Environment variable naming the local multiplexed UDS socket for `acp-mcp-bridge`.
+pub const MCP_UDS_ENV: &str = "CONN_ACP_MCP_UDS";
+
+/// Whether multiplexed UDS transport is enabled (`CONN_MCP_UDS=0` disables for A/B benchmarking).
+pub fn uds_enabled() -> bool {
+    std::env::var_os("CONN_MCP_UDS").is_none_or(|v| v != "0")
+}
+
+/// Deterministic local UDS path for a server's `state_dir`, respecting the 104-byte macOS
+/// `sockaddr_un.sun_path` limit by falling back to a short hashed path in `temp_dir` when needed.
+pub fn mcp_uds_socket_path(state_dir: &Path) -> PathBuf {
+    let direct = state_dir.join("mcp-bridge.sock");
+    if direct.as_os_str().len() <= 96 {
+        return direct;
+    }
+    use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let hex = conn_support::hex::hex(&digest);
+    let short = hex.get(..16).unwrap_or(&hex);
+    std::env::temp_dir().join(format!("conn-mcp-{short}.sock"))
+}
+
+/// Multiplexed request frame sent from `acp-mcp-bridge` to `conn-server` over UDS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct UdsRequest {
+    pub seq: u64,
+    pub auth: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ver: Option<String>,
+    pub body: String,
+}
+
+/// Multiplexed response frame sent from `conn-server` to `acp-mcp-bridge` over UDS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct UdsResponse {
+    pub seq: u64,
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+    #[serde(default)]
+    pub ct: String,
+    pub body: String,
+}
+
+/// Writes one length-prefixed (`u32` big-endian) frame to a stream.
+pub(crate) async fn write_uds_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> Result<(), String> {
+    let len =
+        u32::try_from(payload.len()).map_err(|_| "UDS frame exceeds u32 length".to_owned())?;
+    if payload.len() > MAX_REPLY_BYTES {
+        return Err("UDS frame exceeds max reply size".to_owned());
+    }
+    writer
+        .write_all(&len.to_be_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    writer.write_all(payload).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Reads one length-prefixed (`u32` big-endian) frame from a stream. Returns `Ok(None)` on clean EOF.
+pub(crate) async fn read_uds_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut header = [0u8; 4];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_REPLY_BYTES {
+        return Err(format!("UDS frame length {len} exceeds cap"));
+    }
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(buf))
+}
 
 #[derive(Default)]
 struct Session {
     session_id: Option<String>,
     protocol_version: Option<String>,
+    uds_path: Option<String>,
+}
+
+#[cfg(unix)]
+enum UdsPostError {
+    /// Request was never handed to the UDS writer (connect failed, serialize failed, or writer
+    /// closed before enqueue): safe to fall back to HTTP/1.1 without risking double execution.
+    NotSent,
+    /// Request was already enqueued on the UDS writer and the socket failed mid-flight: do not
+    /// replay over HTTP/1.1 because the server may have already executed a non-idempotent tool.
+    InFlightLost(String),
+}
+
+#[cfg(unix)]
+type PendingReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<HttpReply, String>>>>>;
+
+#[cfg(unix)]
+struct UdsConn {
+    path: String,
+    next_seq: AtomicU64,
+    write_tx: mpsc::Sender<Vec<u8>>,
+    pending: PendingReplies,
+}
+
+#[cfg(unix)]
+impl UdsConn {
+    async fn connect(path: String) -> Result<Arc<Self>, String> {
+        let stream = tokio::net::UnixStream::connect(&path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut read_half, mut write_half) = stream.into_split();
+        let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(128);
+        let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
+
+        let write_pending = Arc::clone(&pending);
+        tokio::spawn(async move {
+            while let Some(frame) = write_rx.recv().await {
+                if write_uds_frame(&mut write_half, &frame).await.is_err() {
+                    if let Ok(mut map) = write_pending.lock() {
+                        for (_, tx) in map.drain() {
+                            let _ = tx.send(Err("UDS write failed".to_owned()));
+                        }
+                    }
+                    return;
+                }
+            }
+        });
+
+        let read_pending = Arc::clone(&pending);
+        tokio::spawn(async move {
+            loop {
+                match read_uds_frame(&mut read_half).await {
+                    Ok(Some(bytes)) => {
+                        let Ok(resp) = serde_json::from_slice::<UdsResponse>(&bytes) else {
+                            continue;
+                        };
+                        let waiter = read_pending
+                            .lock()
+                            .ok()
+                            .and_then(|mut map| map.remove(&resp.seq));
+                        if let Some(tx) = waiter {
+                            let _ = tx.send(Ok(HttpReply {
+                                status: resp.status,
+                                session_id: resp.sid,
+                                content_type: resp.ct.to_ascii_lowercase(),
+                                uds_path: None,
+                                body: resp.body.into_bytes(),
+                            }));
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        if let Ok(mut map) = read_pending.lock() {
+                            for (_, tx) in map.drain() {
+                                let _ = tx.send(Err("UDS connection closed".to_owned()));
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(Arc::new(Self {
+            path,
+            next_seq: AtomicU64::new(1),
+            write_tx,
+            pending,
+        }))
+    }
+
+    async fn send(
+        &self,
+        auth: &str,
+        sid: Option<String>,
+        ver: Option<String>,
+        body: &str,
+    ) -> Result<HttpReply, UdsPostError> {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let req = UdsRequest {
+            seq,
+            auth: auth.to_owned(),
+            sid,
+            ver,
+            body: body.to_owned(),
+        };
+        let payload = serde_json::to_vec(&req).map_err(|_| UdsPostError::NotSent)?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.pending.lock().map_err(|_| UdsPostError::NotSent)?;
+            map.insert(seq, tx);
+        }
+        if self.write_tx.send(payload).await.is_err() {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&seq);
+            }
+            return Err(UdsPostError::NotSent);
+        }
+        rx.await
+            .map_err(|_| UdsPostError::InFlightLost("UDS response channel dropped".to_owned()))?
+            .map_err(UdsPostError::InFlightLost)
+    }
 }
 
 struct Bridge {
     endpoint: Endpoint,
     authorization: String,
     session: Mutex<Session>,
+    #[cfg(unix)]
+    uds: tokio::sync::Mutex<Option<Arc<UdsConn>>>,
     out: mpsc::Sender<String>,
 }
 
@@ -67,11 +282,12 @@ impl Endpoint {
     }
 }
 
-/// An HTTP reply: status, `mcp-session-id`, body.
+/// An HTTP reply: status, `mcp-session-id`, content-type, optional UDS upgrade hint, body.
 struct HttpReply {
     status: u16,
     session_id: Option<String>,
     content_type: String,
+    uds_path: Option<String>,
     body: Vec<u8>,
 }
 
@@ -108,12 +324,97 @@ fn dechunk(mut body: &[u8]) -> Vec<u8> {
 }
 
 impl Bridge {
-    /// POSTs one JSON-RPC line (`fetch` with T3's headers).
-    async fn post(&self, line: &str) -> Result<HttpReply, String> {
-        let (session_id, protocol_version) = {
-            let session = self.session.lock().map_err(|_| "poisoned")?;
-            (session.session_id.clone(), session.protocol_version.clone())
+    #[cfg(unix)]
+    async fn post_uds(
+        &self,
+        uds_path: &str,
+        session_id: Option<String>,
+        protocol_version: Option<String>,
+        line: &str,
+    ) -> Result<HttpReply, UdsPostError> {
+        let conn = {
+            let mut guard = self.uds.lock().await;
+            if let Some(existing) = guard
+                .as_ref()
+                .filter(|c| c.path == uds_path && !c.write_tx.is_closed())
+            {
+                Arc::clone(existing)
+            } else {
+                let fresh = UdsConn::connect(uds_path.to_owned())
+                    .await
+                    .map_err(|_| UdsPostError::NotSent)?;
+                *guard = Some(Arc::clone(&fresh));
+                fresh
+            }
         };
+        match conn
+            .send(&self.authorization, session_id, protocol_version, line)
+            .await
+        {
+            Ok(reply) => Ok(reply),
+            Err(err) => {
+                // Drop broken connection so next call reconnects or falls back cleanly.
+                let mut guard = self.uds.lock().await;
+                if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+                    *guard = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// POSTs one JSON-RPC line: uses the persistent multiplexed UDS when available, otherwise
+    /// falls back transparently to HTTP/1.1 (`fetch` with T3's headers).
+    async fn post(&self, line: &str) -> Result<HttpReply, String> {
+        let (session_id, protocol_version, uds_path) = {
+            let session = self.session.lock().map_err(|_| "poisoned")?;
+            (
+                session.session_id.clone(),
+                session.protocol_version.clone(),
+                session.uds_path.clone(),
+            )
+        };
+        #[cfg(unix)]
+        if uds_enabled()
+            && let Some(path) = uds_path.as_deref()
+        {
+            match self
+                .post_uds(path, session_id.clone(), protocol_version.clone(), line)
+                .await
+            {
+                Ok(reply) => return Ok(reply),
+                Err(UdsPostError::NotSent) => {
+                    // Request was never queued on the UDS writer: safe to fall back to HTTP.
+                    if let Ok(mut session) = self.session.lock()
+                        && session.uds_path.as_deref() == Some(path)
+                    {
+                        session.uds_path = None;
+                    }
+                }
+                Err(UdsPostError::InFlightLost(err)) => {
+                    // Request was already sent over UDS: clear the broken path for future calls,
+                    // but do NOT replay over HTTP to avoid double-executing non-idempotent tools.
+                    if let Ok(mut session) = self.session.lock()
+                        && session.uds_path.as_deref() == Some(path)
+                    {
+                        session.uds_path = None;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = uds_path;
+        self.post_http(session_id, protocol_version, line).await
+    }
+
+    /// HTTP/1.1 fallback transport (`fetch` with T3's headers).
+    async fn post_http(
+        &self,
+        session_id: Option<String>,
+        protocol_version: Option<String>,
+        line: &str,
+    ) -> Result<HttpReply, String> {
         let mut request = format!(
             "POST {} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\nauthorization: {}\r\n",
             self.endpoint.path, self.endpoint.authority, self.authorization
@@ -131,6 +432,7 @@ impl Bridge {
         let mut stream = tokio::net::TcpStream::connect(&self.endpoint.authority)
             .await
             .map_err(|e| e.to_string())?;
+        let _ = stream.set_nodelay(true);
         stream
             .write_all(request.as_bytes())
             .await
@@ -161,6 +463,7 @@ impl Bridge {
             status,
             session_id: None,
             content_type: String::new(),
+            uds_path: None,
             body: body.to_vec(),
         };
         let mut chunked = false;
@@ -173,6 +476,7 @@ impl Bridge {
                 "mcp-session-id" => reply.session_id = Some(value.to_owned()),
                 "content-type" => reply.content_type = value.to_ascii_lowercase(),
                 "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
+                MCP_UDS_HEADER if !value.is_empty() => reply.uds_path = Some(value.to_owned()),
                 _ => {}
             }
         }
@@ -220,10 +524,17 @@ impl Bridge {
     async fn forward(&self, line: String, id: Option<Value>) {
         match self.post(&line).await {
             Ok(reply) => {
-                if let Some(session_id) = &reply.session_id
+                if (reply.session_id.is_some() || reply.uds_path.is_some())
                     && let Ok(mut session) = self.session.lock()
                 {
-                    session.session_id = Some(session_id.clone());
+                    if let Some(session_id) = &reply.session_id {
+                        session.session_id = Some(session_id.clone());
+                    }
+                    if let Some(uds_path) = &reply.uds_path
+                        && session.uds_path.is_none()
+                    {
+                        session.uds_path = Some(uds_path.clone());
+                    }
                 }
                 if !(200..300).contains(&reply.status) {
                     if let Some(id) = id {
@@ -267,6 +578,18 @@ impl Bridge {
 
 /// Runs the bridge on stdin and stdout until stdin ends and every request is answered.
 pub async fn run(endpoint: &str, authorization: String) -> Result<(), String> {
+    let uds_path = std::env::var_os(MCP_UDS_ENV)
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty());
+    run_with_uds(endpoint, authorization, uds_path).await
+}
+
+/// Runs the bridge with an optional local multiplexed UDS socket path (falling back to HTTP).
+pub async fn run_with_uds(
+    endpoint: &str,
+    authorization: String,
+    uds_path: Option<String>,
+) -> Result<(), String> {
     let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -284,7 +607,12 @@ pub async fn run(endpoint: &str, authorization: String) -> Result<(), String> {
     let bridge = Arc::new(Bridge {
         endpoint: Endpoint::parse(endpoint)?,
         authorization,
-        session: Mutex::new(Session::default()),
+        session: Mutex::new(Session {
+            uds_path,
+            ..Session::default()
+        }),
+        #[cfg(unix)]
+        uds: tokio::sync::Mutex::new(None),
         out: out_tx,
     });
     // Handshake messages run one after another; others wait while one is in flight.
@@ -435,6 +763,7 @@ mod tests {
             status: 200,
             session_id: None,
             content_type: "text/event-stream".into(),
+            uds_path: None,
             body: b"event: message\ndata: {\"id\":1}\n\ndata: [1,2]\n\n".to_vec(),
         };
         assert_eq!(

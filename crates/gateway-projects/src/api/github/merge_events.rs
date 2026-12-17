@@ -20,10 +20,19 @@ pub(super) const EVENTS: [&str; 8] = [
     "issue_comment",
 ];
 
+/// Events read only for a conflict on a task pull request. `push` is in the App's events already, for deployments.
+const CONFLICT_EVENTS: [&str; 1] = ["push"];
+
 #[derive(Deserialize)]
 struct Delivery {
     repository: RepositoryName,
     action: Option<String>,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    after: Option<String>,
+    #[serde(default)]
+    deleted: bool,
+    changes: Option<Changes>,
     check_suite: Option<Check>,
     check_run: Option<Check>,
     sha: Option<Commit>,
@@ -35,6 +44,11 @@ struct Delivery {
     review: Option<FeedbackRecord>,
     comment: Option<FeedbackRecord>,
     issue: Option<Issue>,
+}
+
+#[derive(Deserialize)]
+struct Changes {
+    base: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -174,12 +188,11 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
             } else {
                 delivery.check_run?
             };
-            if !matches!(
+            // A red check is only a reason to read the pull request for a conflict, never for the queue.
+            let green = matches!(
                 check.conclusion.as_deref(),
                 Some("success" | "neutral" | "skipped")
-            ) {
-                return None;
-            }
+            );
             Some(MergeEvent::Checks {
                 head: check.head_sha,
                 pulls: check
@@ -188,17 +201,41 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                     .map(|pr| pr.number)
                     .collect(),
                 branches: check.head_branch.into_iter().collect(),
+                green,
             })
         }
-        ("status", _) if delivery.state.as_deref() == Some("success") => Some(MergeEvent::Checks {
-            head: delivery.sha?,
-            pulls: Vec::new(),
-            branches: delivery
-                .branches
-                .into_iter()
-                .map(|branch| branch.name)
-                .collect(),
+        ("status", _)
+            if matches!(
+                delivery.state.as_deref(),
+                Some("success" | "failure" | "error")
+            ) =>
+        {
+            Some(MergeEvent::Checks {
+                green: delivery.state.as_deref() == Some("success"),
+                head: delivery.sha?,
+                pulls: Vec::new(),
+                branches: delivery
+                    .branches
+                    .into_iter()
+                    .map(|branch| branch.name)
+                    .collect(),
+            })
+        }
+        ("push", _) if !delivery.deleted => Some(MergeEvent::Push {
+            branch: delivery
+                .reference?
+                .strip_prefix("refs/heads/")
+                .filter(|branch| !branch.is_empty())?
+                .to_owned(),
+            head: Commit::parse(&delivery.after?)?,
         }),
+        ("pull_request", Some("edited")) if delivery.changes.is_some_and(|c| c.base.is_some()) => {
+            let pull = delivery.pull_request?;
+            Some(MergeEvent::PullRequest {
+                number: pull.number,
+                head: pull.head.sha,
+            })
+        }
         ("pull_request", Some("opened" | "reopened" | "ready_for_review" | "synchronize")) => {
             let pull = delivery.pull_request?;
             Some(MergeEvent::PullRequest {
@@ -247,7 +284,7 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
 }
 
 pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
-    if !EVENTS.contains(&kind) {
+    if !EVENTS.contains(&kind) && !CONFLICT_EVENTS.contains(&kind) {
         return Ok(0);
     }
     let Ok(delivery) = serde_json::from_slice::<Delivery>(body) else {
@@ -320,4 +357,70 @@ struct MergedBaseRef {
 struct BaseRef {
     #[serde(rename = "ref")]
     name: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn parse(kind: &str, mut body: Value) -> Option<MergeEvent> {
+        body["repository"] = json!({"full_name": "acme/shop"});
+        signal(kind, serde_json::from_value(body).unwrap())
+    }
+
+    #[test]
+    fn pushes_and_red_checks_are_read_for_conflicts_but_never_as_green() {
+        let push = parse("push", json!({"ref": "refs/heads/main", "after": SHA}));
+        assert!(
+            matches!(&push, Some(MergeEvent::Push { branch, head }) if branch == "main" && head.as_str() == SHA),
+            "{push:?}"
+        );
+        for ignored in [
+            json!({"ref": "refs/heads/main", "after": SHA, "deleted": true}),
+            json!({"ref": "refs/tags/v1", "after": SHA}),
+            json!({"ref": "refs/heads/main", "after": "not-a-sha"}),
+        ] {
+            assert!(parse("push", ignored.clone()).is_none(), "{ignored}");
+        }
+
+        let check = |conclusion: &str| {
+            parse(
+                "check_run",
+                json!({"action": "completed", "check_run": {"head_sha": SHA, "conclusion": conclusion}}),
+            )
+        };
+        assert!(matches!(
+            check("failure"),
+            Some(MergeEvent::Checks { green: false, .. })
+        ));
+        assert!(matches!(
+            check("skipped"),
+            Some(MergeEvent::Checks { green: true, .. })
+        ));
+        let status = |state: &str| parse("status", json!({"state": state, "sha": SHA}));
+        assert!(matches!(
+            status("error"),
+            Some(MergeEvent::Checks { green: false, .. })
+        ));
+        assert!(status("pending").is_none());
+
+        let pull = json!({"number": 7, "head": {"sha": SHA}});
+        let retargeted = parse(
+            "pull_request",
+            json!({"action": "edited", "pull_request": pull, "changes": {"base": {"ref": {"from": "dev"}}}}),
+        );
+        assert!(matches!(
+            retargeted,
+            Some(MergeEvent::PullRequest { number: 7, .. })
+        ));
+        let retitled = parse(
+            "pull_request",
+            json!({"action": "edited", "pull_request": pull, "changes": {"title": {"from": "x"}}}),
+        );
+        assert!(retitled.is_none());
+    }
 }

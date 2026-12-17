@@ -443,3 +443,169 @@ fn a_virtualized_sent_gallery_ends_three_pixels_above_the_bubble_edge(cx: &mut T
     })
     .expect("mounted gallery window");
 }
+
+#[gpui_kit::test]
+fn upward_scroll_on_short_tail_with_more_history_stays_pinned_away_from_bottom(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{ScrollDelta, point, px};
+    let (window, app) = mount_app(cx);
+    let mut thread = ThreadState::new("thread-selected".to_owned());
+    thread.synchronized = true;
+    thread.has_more_history = true;
+    thread.entries.push(TimelineEntry::User {
+        id: "u-tail".to_owned(),
+        text: "Short tail user message".to_owned(),
+        created_by_agent: false,
+        sender: None,
+        created_at: None,
+        attachments: Vec::new(),
+        is_steer: false,
+        review_comments: Vec::new(),
+        run_id: None,
+    });
+    thread.entries.push(TimelineEntry::Assistant {
+        id: "a-tail".to_owned(),
+        markdown: "Short reply that fits in viewport.".to_owned(),
+        streaming: false,
+        created_at: None,
+        run_id: None,
+        status: ItemStatus::Completed,
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll(
+            "chat-timeline-scroll",
+            ScrollDelta::Pixels(point(px(0.0), px(120.0))),
+            cx,
+        );
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .expect("scroll up on short tail");
+    cx.run_until_parked();
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    let reading = cx.read(|cx| chat.read(cx).reading_position());
+    assert!(
+        reading.is_some(),
+        "upward scroll on short tail with has_more_history must leave tail-follow and keep a reading position"
+    );
+}
+
+#[gpui_kit::test]
+fn upward_scroll_during_live_preview_streaming_never_snaps_back_to_bottom(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point, px};
+    let (window, app) = mount_app(cx);
+    let mut thread = ThreadState::new("thread-selected".to_owned());
+    thread.synchronized = true;
+    thread.working = true;
+    for i in 0..8 {
+        thread.entries.push(TimelineEntry::User {
+            id: format!("u-{i}"),
+            text: format!("Question {i}\n\nwith multiple\nlines of\ncontent to fill viewport"),
+            created_by_agent: false,
+            sender: None,
+            created_at: None,
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: None,
+        });
+        thread.entries.push(TimelineEntry::Assistant {
+            id: format!("a-{i}"),
+            markdown: format!("Answer {i}\n\nParagraph 1.\n\nParagraph 2.\n\nParagraph 3."),
+            streaming: false,
+            created_at: None,
+            run_id: None,
+            status: ItemStatus::Completed,
+        });
+    }
+    // Unseen ephemeral LivePreview overlay at the tail (not present in durable `thread.entries`).
+    let preview: conn_contract::OrchestrationV2ThreadStreamItem = conn_contract::from_json(
+        serde_json::json!({
+            "kind": "livePreview",
+            "itemId": "live-stream-1",
+            "itemType": "assistant_message",
+            "action": "replace",
+            "epoch": 1,
+            "offset": 0,
+            "text": "Streaming line 0\n\nStreaming line 1\n\nStreaming line 2\n\nStreaming line 3\n\nStreaming line 4\n\nStreaming line 5"
+        }),
+    )
+    .expect("livePreview");
+    thread.apply(preview);
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll(
+            "chat-timeline-scroll",
+            ScrollDelta::Pixels(point(px(0.0), px(400.0))),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("scroll up during live preview");
+    cx.run_until_parked();
+
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    let scrolled_pos = cx.read(|cx| chat.read(cx).reading_position());
+    assert!(
+        scrolled_pos.is_some(),
+        "must have a non-bottom reading position after scrolling up"
+    );
+
+    // Pump 6 consecutive live-preview streaming chunks and re-sync chat each time.
+    let mut offset =
+        "Streaming line 0\n\nStreaming line 1\n\nStreaming line 2\n\nStreaming line 3\n\nStreaming line 4\n\nStreaming line 5"
+            .len();
+    for step_idx in 0..6 {
+        let delta = format!("\n\nMore streamed output chunk {step_idx}...");
+        let frame: conn_contract::OrchestrationV2ThreadStreamItem =
+            conn_contract::from_json(serde_json::json!({
+                "kind": "livePreview",
+                "itemId": "live-stream-1",
+                "itemType": "assistant_message",
+                "action": "append",
+                "epoch": 1,
+                "offset": offset,
+                "delta": delta
+            }))
+            .expect("livePreview append");
+        offset += delta.len();
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.apply_event_for_test(
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "thread-selected".to_owned(),
+                        generation: None,
+                        item: frame,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render streaming frame");
+        cx.run_until_parked();
+    }
+
+    let after_pos = cx.read(|cx| chat.read(cx).reading_position());
+    assert!(
+        after_pos.is_some(),
+        "streaming live preview updates must never snap reader back to bottom"
+    );
+}

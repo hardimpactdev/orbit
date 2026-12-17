@@ -3,9 +3,9 @@ use std::{collections::BTreeSet, sync::Arc};
 use futures::future::BoxFuture;
 use orbit_extension::{
     GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
-    task_merge::{MergeEvent, TaskMergeQueue, TaskReviews},
+    task_merge::{LivePullRequest, MergeEvent, TaskMergeQueue, TaskReviews},
 };
-use orbit_proto::instance_check::{Commit, MergeRound};
+use orbit_proto::instance_check::Commit;
 
 use crate::{
     dependency,
@@ -36,6 +36,59 @@ impl TaskMergeQueue for Queue {
 
     fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(reactive::task_published(task))
+    }
+
+    fn conflict_pull(
+        &self,
+        project: i64,
+        number: u64,
+    ) -> BoxFuture<'_, HostResult<LivePullRequest>> {
+        Box::pin(async move {
+            let (host, _) = services().await?;
+            let repository = connected_repository(&*host, project).await?;
+            let pull = repository.pull(number).await?;
+            let commit =
+                |sha: &str| Commit::parse(sha).ok_or_else(|| github_error(Error::Response));
+            let head = commit(&pull.head.sha)?;
+            let base = commit(&pull.base.sha)?;
+            let tip = repository
+                .github
+                .branch_head(&pull.base.name)
+                .await
+                .map_err(github_error)?;
+            let open = pull.state == "open" && !pull.merged;
+            let queued = open && queued(&repository, &pull, &head).await?;
+            Ok(LivePullRequest {
+                number: pull.number,
+                head,
+                head_branch: pull.head.name,
+                base,
+                base_branch: pull.base.name,
+                base_tip: commit(&tip)?,
+                open,
+                draft: pull.draft,
+                mergeable: pull.mergeable,
+                queued,
+            })
+        })
+    }
+
+    fn withdraw(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            let (host, _) = services().await?;
+            let repository = connected_repository(&*host, project).await?;
+            let pull = repository.pull(number).await?;
+            let head =
+                Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
+            if queued(&repository, &pull, &head).await? {
+                repository
+                    .github
+                    .dequeue(&pull.node_id)
+                    .await
+                    .map_err(github_error)?;
+            }
+            Ok(())
+        })
     }
 
     fn start(&self, task: i64, pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
@@ -236,7 +289,7 @@ async fn admit(
 ) -> HostResult<()> {
     let head = reviewed_head(reviews, task, pull).await?;
     if pull.mergeable == Some(false) {
-        return merge_round(host, reviews, task, repository.project, pull, head).await;
+        return Err(conflicted(pull.number));
     }
     if !ci_green(repository, &head).await? {
         return Err(Refusal::conflict(
@@ -247,7 +300,7 @@ async fn admit(
     if queued(repository, pull, &head).await? {
         return Ok(());
     }
-    enqueue(host, reviews, task, repository, pull, head).await
+    enqueue(host, repository, pull, head).await
 }
 
 async fn reviewed_head(
@@ -295,14 +348,12 @@ pub(super) async fn queued(
 
 async fn enqueue(
     host: &dyn Host,
-    reviews: &dyn TaskReviews,
-    task: i64,
     repository: &Repository,
     pull: &PullRequest,
     head: Commit,
 ) -> HostResult<()> {
     if pull.mergeable == Some(false) {
-        return merge_round(host, reviews, task, repository.project, pull, head).await;
+        return Err(conflicted(pull.number));
     }
     auto_merge_enabled(host, repository.project).await?;
     // GitHub checks the expected head as part of the mutation, including pushes after the REST reads.
@@ -321,7 +372,7 @@ async fn enqueue(
                 && current.head == pull.head
                 && current.mergeable == Some(false)
             {
-                return merge_round(host, reviews, task, repository.project, &current, head).await;
+                return Err(conflicted(pull.number));
             }
             Err(github_error(Error::GraphQl))
         }
@@ -329,35 +380,15 @@ async fn enqueue(
     }
 }
 
-async fn merge_round(
-    host: &dyn Host,
-    reviews: &dyn TaskReviews,
-    task: i64,
-    project: i64,
-    pull: &PullRequest,
-    head: Commit,
-) -> HostResult<()> {
-    if !reviews
-        .merge_target(task)
-        .await?
-        .and_then(|target| target.pull_request)
-        .is_some_and(|pr| pr.number == pull.number && pr.commit == head)
-    {
-        return Err(outside_task());
-    }
-    let base = Commit::parse(&pull.base.sha).ok_or_else(|| github_error(Error::Response))?;
-    auto_merge_enabled(host, project).await?;
-    reviews
-        .start_merge_round(
-            host,
-            task,
-            MergeRound {
-                head,
-                base,
-                base_branch: pull.base.name.clone(),
-            },
-        )
-        .await
+/// The merge queue never admits a conflicted pull request. Tasks resolves the conflict in its own round, which a signed
+/// event or `task:resolve-conflicts` starts.
+fn conflicted(number: u64) -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.conflict",
+        format!(
+            "GitHub reports a merge conflict on pull request #{number}. A conflict round resolves it; use task:resolve-conflicts if none started."
+        ),
+    )
 }
 
 fn same_repository(pull: &PullRequest, repository: &str) -> bool {

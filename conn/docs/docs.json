@@ -76,6 +76,7 @@
             "group": "Subsystems",
             "pages": [
               "concepts/threads-and-engine",
+              "concepts/streaming-and-vnext-architecture",
               "concepts/providers",
               "concepts/subagents-and-linking",
               "concepts/profiles-and-orbit-sync",
@@ -93,6 +94,7 @@
             "pages": [
               "flows/index",
               "flows/thread-lifecycle",
+              "flows/live-streaming-and-vnext",
               "flows/orbit-project-thread",
               "flows/remote-subagent",
               "flows/profile-sync",

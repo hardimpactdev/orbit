@@ -476,6 +476,13 @@ pub async fn serve_with_instances(
         ..Deps::default()
     };
     deps.mcp = crate::routes::mcp::service(&deps, addr);
+    #[cfg(unix)]
+    let mcp_uds_path = (deps.mcp.is_some() && crate::acp_mcp_bridge::uds_enabled())
+        .then(|| crate::acp_mcp_bridge::mcp_uds_socket_path(&state_dir));
+    #[cfg(unix)]
+    if let Some(path) = &mcp_uds_path {
+        deps.mcp_uds_path = Some(Arc::from(path.to_string_lossy().as_ref()));
+    }
     // An inert rehearsal copy compacts and removes nothing: its threads belong to the original.
     let idle_compaction = (!inert).then(|| {
         crate::idle_compaction::IdleCompaction::new(sqlite_engine.clone(), environment.clone())
@@ -507,8 +514,30 @@ pub async fn serve_with_instances(
             host.settlement_wake.clone(),
         )
     });
+    let table = Arc::new(method_table(&deps));
+    let quic_listener = if !inert && crate::quic::enabled() {
+        match crate::quic::QuicListener::start(
+            &state_dir,
+            addr,
+            table.clone(),
+            auth.clone(),
+            Some(engine.clone()),
+            environment.environment_id().to_owned(),
+        ) {
+            Ok(listener) => {
+                deps.quic = Some(listener.endpoint_info());
+                Some(listener)
+            }
+            Err(error) => {
+                eprintln!("conn-server: QUIC listener unavailable (falling back to WS): {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let state = AppState {
-        table: Arc::new(method_table(&deps)),
+        table,
         auth: auth.clone(),
         descriptor: environment.subscribe_descriptor(),
         engine: Some(engine.clone()),
@@ -601,9 +630,14 @@ pub async fn serve_with_instances(
     }
 
     let mcp = state.deps.mcp.clone();
-    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    #[cfg(unix)]
+    let mcp_uds = mcp_uds_path.and_then(|path| {
+        crate::routes::mcp::start_uds_server(state.clone(), path, stop_rx.clone())
+    });
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+        let _ = stream.set_nodelay(true);
         crate::session::keep_alive(stream);
     });
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
@@ -631,6 +665,7 @@ pub async fn serve_with_instances(
         }
     }
     stop_in_order(StopParts {
+        quic_listener,
         managed_server,
         settlement,
         worktree_cleanup,
@@ -641,6 +676,10 @@ pub async fn serve_with_instances(
         laravel_app: &laravel_app,
     })
     .await;
+    #[cfg(unix)]
+    if let Some(handle) = mcp_uds {
+        handle.abort();
+    }
     let _ = tokio::task::spawn_blocking(move || runtime.clear(&state_dir)).await;
     if restart.requested() {
         // A failure exit also restarts units with Restart=on-failure.
@@ -649,6 +688,7 @@ pub async fn serve_with_instances(
 }
 
 struct StopParts<'a> {
+    quic_listener: Option<crate::quic::QuicListener>,
     managed_server: Option<tokio::task::JoinHandle<()>>,
     settlement: Option<tokio::task::JoinHandle<()>>,
     worktree_cleanup: Option<crate::worktree_cleanup::Running>,
@@ -665,6 +705,7 @@ struct StopParts<'a> {
 /// told the listener to stop.
 async fn stop_in_order(parts: StopParts<'_>) {
     let StopParts {
+        quic_listener,
         managed_server,
         settlement,
         worktree_cleanup,
@@ -674,6 +715,10 @@ async fn stop_in_order(parts: StopParts<'_>) {
         engine,
         laravel_app,
     } = parts;
+    // Stop QUIC ingress before draining settlement/engine so no new QUIC RPC enters shutdown.
+    if let Some(quic) = quic_listener {
+        quic.stop();
+    }
     if let Some(managed) = managed_server {
         managed.abort();
     }

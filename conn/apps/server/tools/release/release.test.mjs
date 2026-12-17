@@ -601,3 +601,204 @@ test("verify-release: a replaced, unattested, extra or moved file fails", () => 
   const truncated = verifyRelease({ change: (dir) => NodeFS.writeFileSync(NodePath.join(dir, N.linuxTarball), "x") });
   NodeAssert.notEqual(truncated.status, 0);
 });
+
+// ---- the Linux Agent Station on builds-main ---------------------------------------------------
+
+const STATION = "c".repeat(40);
+const SN = R.stationNames(STATION);
+
+/** A minimal static x86-64 ELF that prints `conn-server <version>` and exits 0, or one that names
+ * a program interpreter (dynamically linked). */
+function elf({ version = V, dynamic = false, machine = 62 } = {}) {
+  const message = Buffer.from(`conn-server ${version}\n`);
+  const code = Buffer.concat([
+    Buffer.from([0xb8, 1, 0, 0, 0, 0xbf, 1, 0, 0, 0, 0x48, 0x8d, 0x35, 16, 0, 0, 0, 0xba, message.length, 0, 0, 0, 0x0f, 0x05]),
+    Buffer.from([0xb8, 60, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05]),
+    message,
+  ]);
+  const phnum = dynamic ? 2 : 1;
+  const start = 64 + 56 * phnum;
+  const total = start + code.length;
+  const header = Buffer.alloc(64);
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]).copy(header);
+  header.writeUInt16LE(2, 16);
+  header.writeUInt16LE(machine, 18);
+  header.writeUInt32LE(1, 20);
+  header.writeBigUInt64LE(0x400000n + BigInt(start), 24);
+  header.writeBigUInt64LE(64n, 32);
+  header.writeUInt16LE(64, 52);
+  header.writeUInt16LE(56, 54);
+  header.writeUInt16LE(phnum, 56);
+  const load = Buffer.alloc(56);
+  load.writeUInt32LE(1, 0);
+  load.writeUInt32LE(5, 4);
+  load.writeBigUInt64LE(0x400000n, 16);
+  load.writeBigUInt64LE(0x400000n, 24);
+  load.writeBigUInt64LE(BigInt(total), 32);
+  load.writeBigUInt64LE(BigInt(total), 40);
+  load.writeBigUInt64LE(0x1000n, 48);
+  const interp = Buffer.alloc(56);
+  interp.writeUInt32LE(3, 0);
+  return Buffer.concat([header, load, ...(dynamic ? [interp] : []), code]);
+}
+
+/** The release folder's members, with a runnable static conn-server and a working SDK host. */
+function stationMembers({ exe = elf(), drop = [], extra = [] } = {}) {
+  const t = N.linuxFolder;
+  const sdk = `${t}/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk`;
+  return [
+    { path: t, type: "dir", mode: 0o755 },
+    { path: `${t}/chrome.json`, type: "file", data: '{"version":"1"}' },
+    { path: `${t}/conn-server`, type: "file", mode: 0o755, data: exe },
+    { path: `${t}/sdk-host`, type: "dir", mode: 0o755 },
+    { path: `${t}/sdk-host/index.mjs`, type: "file", data: 'process.stdin.on("data", () => { process.stdout.write(\'{"t":"ready"}\\n\'); process.exit(0); });\n' },
+    { path: `${t}/sdk-host/package.json`, type: "file", data: '{"type":"module"}' },
+    { path: `${t}/sdk-host/node_modules`, type: "dir", mode: 0o755 },
+    { path: `${t}/sdk-host/node_modules/@anthropic-ai`, type: "dir", mode: 0o755 },
+    { path: sdk, type: "dir", mode: 0o755 },
+    { path: `${sdk}/package.json`, type: "file", data: '{"name":"@anthropic-ai/claude-agent-sdk","type":"module","exports":"./index.js"}' },
+    { path: `${sdk}/index.js`, type: "file", data: "export function query() {}\n" },
+    ...extra,
+  ].filter((m) => !drop.some((rel) => m.path === `${t}/${rel}`));
+}
+
+/** A folder with the archive (GNU tar, as release-tarball.mjs packs it) and its sidecar. */
+function stationPair(options = {}, { sidecar } = {}) {
+  const dir = tmp();
+  const stage = NodePath.join(dir, "stage");
+  for (const m of stationMembers(options)) {
+    const path = NodePath.join(stage, m.path);
+    if (m.type === "dir") NodeFS.mkdirSync(path, { recursive: true });
+    else { NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true }); NodeFS.writeFileSync(path, m.data); NodeFS.chmodSync(path, m.mode ?? 0o644); }
+  }
+  const out = NodePath.join(dir, "out");
+  NodeFS.mkdirSync(out);
+  const archive = NodePath.join(out, SN.archive);
+  const tar = NodeChildProcess.spawnSync("sh", ["-c", `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"`, "sh", stage, N.linuxFolder, archive]);
+  NodeAssert.equal(tar.status, 0, String(tar.stderr));
+  const digest = R.sha256(NodeFS.readFileSync(archive));
+  NodeFS.writeFileSync(NodePath.join(out, SN.sidecar), sidecar ?? R.stationSidecar(digest, SN.archive));
+  return { out, archive, digest };
+}
+
+const checkStation = (out, extra = []) => cli(["check-station", out, "--sha", STATION, "--version", V, ...extra]);
+const VERIFY = NodePath.join(here, "station-verify.sh");
+const runsHere = process.platform === "linux" && process.arch === "x64";
+const verify = (out, extra = []) => NodeChildProcess.spawnSync("bash", [VERIFY, out, STATION, V, ...extra], {
+  encoding: "utf8",
+  env: { PATH: process.env.PATH, HOME: tmp() },
+});
+
+test("station: names are commit-keyed and refuse anything but a full lowercase commit", () => {
+  NodeAssert.deepEqual(SN, { archive: `orbit-station-${STATION}-linux-x86_64.tar.gz`, sidecar: `orbit-station-${STATION}-linux-x86_64.tar.gz.sha256` });
+  for (const bad of ["C".repeat(40), "c".repeat(39), "", undefined, `${"c".repeat(40)}/..`]) NodeAssert.throws(() => R.stationNames(bad), R.ReleaseError);
+});
+
+test("station: static ELF check accepts a static x86-64 executable and refuses the rest", () => {
+  NodeAssert.deepEqual(R.staticElfProblems(elf()), []);
+  NodeAssert.match(R.staticElfProblems(elf({ dynamic: true })).join(), /program interpreter/);
+  NodeAssert.match(R.staticElfProblems(elf({ machine: 183 })).join(), /not x86-64/);
+  NodeAssert.match(R.staticElfProblems(MACHO).join(), /not an ELF/);
+  NodeAssert.match(R.staticElfProblems(Buffer.from("\x7fELF")).join(), /not an ELF/);
+});
+
+test("station: check-station passes the real packager layout and binds the expected digest", () => {
+  const { out, digest } = stationPair();
+  const ok = checkStation(out, ["--sha256", digest]);
+  NodeAssert.equal(ok.status, 0, ok.stderr);
+  NodeAssert.match(ok.stdout, new RegExp(`ok ${SN.archive}: sha256 ${digest}`));
+  const other = checkStation(out, ["--sha256", "e".repeat(64)]);
+  NodeAssert.equal(other.status, 1);
+  NodeAssert.match(other.stderr, /expected e{64}/);
+});
+
+test("station: corrupted, incomplete and wrong archives fail with a recomputed sidecar", () => {
+  const cases = {
+    "missing chrome.json": [{ drop: ["chrome.json"] }, /chrome.json: missing/],
+    "missing runtime member": [{ drop: ["sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"] }, /claude-agent-sdk\/package.json: missing/],
+    "missing executable": [{ drop: ["conn-server"] }, /conn-server: missing/],
+    "dynamic executable": [{ exe: elf({ dynamic: true }) }, /program interpreter/],
+    "bare non-ELF executable": [{ exe: Buffer.from("#!/bin/sh\necho conn-server\n") }, /not an ELF/],
+    "extra node module": [{ extra: [{ path: `${N.linuxFolder}/sdk-host/node_modules/left-pad/index.js`, type: "file", data: "x" }] }, /left-pad: only/],
+  };
+  for (const [label, [options, pattern]] of Object.entries(cases)) {
+    const { out } = stationPair(options);
+    const result = checkStation(out);
+    NodeAssert.equal(result.status, 1, label);
+    NodeAssert.match(result.stderr, pattern, label);
+  }
+  // A corrupted archive: its bytes changed after the sidecar was written.
+  const { out, archive } = stationPair();
+  const bytes = NodeFS.readFileSync(archive);
+  bytes[bytes.length - 12] ^= 0xff;
+  NodeFS.writeFileSync(archive, bytes);
+  const corrupt = checkStation(out);
+  NodeAssert.equal(corrupt.status, 1);
+  NodeAssert.match(corrupt.stderr, /not exactly/);
+  // Truncated and unreadable, even with a matching sidecar.
+  NodeFS.writeFileSync(archive, bytes.subarray(0, 100));
+  NodeFS.writeFileSync(NodePath.join(out, SN.sidecar), R.stationSidecar(R.sha256(bytes.subarray(0, 100)), SN.archive));
+  NodeAssert.match(checkStation(out).stderr, /unreadable archive/);
+});
+
+test("station: only the strict sidecar and exactly the pair are accepted", () => {
+  const good = stationPair();
+  const sidecars = {
+    "packager name": (d) => `${d}  ${N.linuxTarball}\n`,
+    "one space": (d) => `${d} ${SN.archive}\n`,
+    "binary marker": (d) => `${d} *${SN.archive}\n`,
+    uppercase: (d) => `${d.toUpperCase()}  ${SN.archive}\n`,
+    "no LF": (d) => `${d}  ${SN.archive}`,
+    "CRLF": (d) => `${d}  ${SN.archive}\r\n`,
+    "two LF": (d) => `${d}  ${SN.archive}\n\n`,
+  };
+  for (const [label, line] of Object.entries(sidecars)) {
+    NodeFS.writeFileSync(NodePath.join(good.out, SN.sidecar), line(good.digest));
+    const result = checkStation(good.out);
+    NodeAssert.equal(result.status, 1, label);
+  }
+  NodeFS.writeFileSync(NodePath.join(good.out, SN.sidecar), R.stationSidecar(good.digest, SN.archive));
+  NodeAssert.equal(checkStation(good.out).status, 0);
+  NodeFS.writeFileSync(NodePath.join(good.out, "extra.txt"), "x");
+  NodeAssert.match(checkStation(good.out).stderr, /exactly/);
+  NodeFS.rmSync(NodePath.join(good.out, "extra.txt"));
+  NodeFS.rmSync(NodePath.join(good.out, SN.sidecar));
+  NodeAssert.match(checkStation(good.out).stderr, /exactly/);
+  const wrongCommit = cli(["check-station", good.out, "--sha", "d".repeat(40), "--version", V]);
+  NodeAssert.equal(wrongCommit.status, 1);
+  const wrongVersion = stationPair();
+  NodeAssert.match(cli(["check-station", wrongVersion.out, "--sha", STATION, "--version", "9.9.9"]).stderr, /outside conn-server-9.9.9-linux-x64/);
+});
+
+test("station-verify.sh: runs the extracted executable and SDK host after the read-only checks", { skip: !runsHere && "needs Linux x86-64" }, () => {
+  const { out, digest } = stationPair();
+  const ok = verify(out, [digest]);
+  NodeAssert.equal(ok.status, 0, `${ok.stdout}${ok.stderr}`);
+  NodeAssert.match(ok.stdout, new RegExp(`ok ${SN.archive}: conn-server ${V.replaceAll(".", "\\.")}, ${digest}`));
+  // An executable reporting another version fails after extraction.
+  const stale = stationPair({ exe: elf({ version: "0.0.1" }) });
+  const result = verify(stale.out);
+  NodeAssert.equal(result.status, 1);
+  NodeAssert.match(result.stderr, /not version/);
+  // A broken SDK host fails.
+  const host = stationPair({ extra: [] });
+  const work = tmp();
+  NodeChildProcess.spawnSync("tar", ["-xzf", host.archive, "-C", work]);
+  NodeFS.writeFileSync(NodePath.join(work, N.linuxFolder, "sdk-host/index.mjs"), "process.exit(0);\n");
+  NodeChildProcess.spawnSync("sh", ["-c", `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"`, "sh", work, N.linuxFolder, host.archive]);
+  NodeFS.writeFileSync(NodePath.join(host.out, SN.sidecar), R.stationSidecar(R.sha256(NodeFS.readFileSync(host.archive)), SN.archive));
+  NodeAssert.match(verify(host.out).stderr, /did not start/);
+  // The read-only checks still refuse first: a corrupted archive never runs.
+  const bytes = NodeFS.readFileSync(host.archive);
+  bytes[40] ^= 0xff;
+  NodeFS.writeFileSync(host.archive, bytes);
+  NodeAssert.equal(verify(host.out).status, 1);
+});
+
+test("station-verify.sh: refuses to run downloads while a GitHub token is set", () => {
+  const { out } = stationPair();
+  const result = NodeChildProcess.spawnSync("bash", [VERIFY, out, STATION, V], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: tmp(), GITHUB_TOKEN: "x" } });
+  NodeAssert.equal(result.status, 1);
+  NodeAssert.match(result.stderr, /token set/);
+  NodeAssert.equal(NodeChildProcess.spawnSync("bash", [VERIFY, out], { encoding: "utf8" }).status, 2);
+});

@@ -855,7 +855,9 @@ impl Inner {
             if restore_files && !progress.files_restored {
                 let reference = context.checkpoint["ref"].as_str().unwrap_or_default();
                 match git::restore(&path, reference).await {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        self.dirty_watch.mark_dirty(&path);
+                    }
                     Ok(false) => {
                         return Err(RollbackFailure::Failed(
                             "Checkpoint ref is unavailable.".into(),
@@ -900,6 +902,7 @@ impl Inner {
         })
         .await
         .map_err(RollbackFailure::Failed)?;
+        self.live_preview.retire_thread(&request.thread_id);
         #[cfg(test)]
         {
             let pause = crate::lock(&self.worker_hooks).rollback_committed.take();

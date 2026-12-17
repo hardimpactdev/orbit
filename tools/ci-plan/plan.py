@@ -268,9 +268,10 @@ def plan(current, base, changed, full=False):
     swamp = all_tests or "docs/openapi.json" in changed or any(
         p.startswith("swamp/") or (p.startswith("contracts/") and not p.startswith(surfaces.TYPESCRIPT))
         for p in swamp_paths)
-    # The Orbit docs job rebuilds the shared renderer and exercises both chart corpora.
+    # The Orbit docs job rebuilds the shared renderer, checks both sites' copies and exercises both
+    # chart corpora and both site adapters.
     docs = any(p.startswith(("docs/", "tools/sequence-diagram/"))
-               or surfaces.conn_chart(p) for p in changed)
+               or surfaces.conn_renderer_input(p) for p in changed)
     return Plan(sorted(tests), sorted(tests & current.doctests),
                 [p for p in BINARIES if p in release],
                 full or docs or ".github/workflows/ci.yml" in changed,

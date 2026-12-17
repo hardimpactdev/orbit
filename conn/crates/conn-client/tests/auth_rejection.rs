@@ -129,6 +129,7 @@ async fn the_bearer_goes_only_to_the_expected_environment() {
             StartOptions {
                 stop_on_auth_rejection: true,
                 expected_environment: Some("env-a".to_owned()),
+                ..StartOptions::default()
             },
         )
     };

@@ -76,6 +76,16 @@ fn is_queued_provider_thread_placeholder(row: &Value) -> bool {
         && row["providerSessionId"].is_null()
 }
 
+/// Whether a thread row write keeps the stored row's folder binding (or there is none).
+fn payload_keeps_binding(payload: &Value, old: Option<&Value>) -> bool {
+    match old {
+        Some(old) if crate::directory::is_bound(old) => {
+            payload.get(crate::directory::FOLDER_FIELD) == old.get(crate::directory::FOLDER_FIELD)
+        }
+        _ => true,
+    }
+}
+
 /// Events that change only a row's body: they move the shell only when they add a row.
 fn streams_only(event_type: &str, payload: &Value) -> bool {
     if event_type == "turn-item.updated"
@@ -437,6 +447,20 @@ impl Tx<'_> {
                 }
                 applied = thread;
                 &applied
+            } else if event_type != "thread.created"
+                && !payload_keeps_binding(&payload, self.thread(&thread_id)?.as_ref())
+            {
+                // A thread's folder binding outlives every later write of its row: a writer
+                // that rebuilds the row never drops or moves it.
+                let mut kept = payload.clone();
+                if let (Some(map), Some(old)) = (kept.as_object_mut(), self.thread(&thread_id)?) {
+                    map.insert(
+                        crate::directory::FOLDER_FIELD.into(),
+                        old[crate::directory::FOLDER_FIELD].clone(),
+                    );
+                }
+                applied = kept;
+                &applied
             } else {
                 &payload
             };
@@ -611,14 +635,26 @@ impl Tx<'_> {
 
     /// Takes the next turn item position for an item whose text is held and not stored yet
     /// (T3's `TurnItemPositionStore.allocate`). The item gets it when it is written; nothing
-    /// changes when the item has a position already.
+    /// changes when the item has a position already. Returns the reserved or existing ordinal.
     pub(crate) fn reserve_turn_item_position(
         &mut self,
         thread_id: &str,
         item_id: &str,
-    ) -> StoreResult<()> {
-        if self.entity(thread_id, "turnItems", item_id)?.is_some() {
-            return Ok(());
+    ) -> StoreResult<Option<i64>> {
+        if let Some(existing) = self.entity(thread_id, "turnItems", item_id)? {
+            return Ok(existing["ordinal"].as_i64());
+        }
+        let existing_reserved: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT ordinal FROM turn_item_positions WHERE thread_id = ?1 AND item_id = ?2",
+                params![thread_id, item_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        if existing_reserved.is_some() {
+            return Ok(existing_reserved);
         }
         let next = next_turn_item_ordinal(&self.tx, thread_id)?;
         self.tx
@@ -626,8 +662,8 @@ impl Tx<'_> {
                 "INSERT OR IGNORE INTO turn_item_positions (thread_id, item_id, ordinal) VALUES (?1, ?2, ?3)",
                 params![thread_id, item_id, next],
             )
-            .map(|_| ())
-            .map_err(err)
+            .map_err(err)?;
+        Ok(Some(next))
     }
 
     /// Drops the positions of a thread's held items that were never written (a run ended).

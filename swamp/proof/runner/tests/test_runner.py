@@ -273,6 +273,37 @@ class CasesValidationTest(unittest.TestCase):
         self.assertLess(calls.index(('POST', cancels[-1])), calls.index(next(c for c in calls if '/projects/' in c[1])))
         self.assertFalse(any(path.endswith('/start') for _, path in calls))
 
+    def test_github_signed_delivery_signs_the_exact_body_or_withholds_a_valid_signature(self):
+        import hashlib
+        import hmac
+
+        from step_ops import github_fixture
+
+        def reply(status, handled):
+            return {'status': status, 'headers': {}, 'request_id': None, 'body': {'data': {'event': 'push', 'handled': handled}},
+                    'text': None, 'secs': 0.01, 'operation': None, 'operation_error': None}
+
+        body = {'repository': {'full_name': 'orbit-proof/signed-push'}, 'ref': 'refs/heads/main', 'after': '1' * 40}
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeFleet(responses=[reply(202, 'ignored'), reply(401, 'x'), reply(401, 'x')])
+            run = runner.Run(fake, None, tmp, target='gateway')
+            ignored = {'status': 202, 'json': [{'path': 'data.handled', 'equals': 'ignored'}]}
+            self.assertEqual(github_fixture.github_signed_delivery(
+                run, {'event': 'push', 'delivery': 'guid-1', 'body': body, 'expect': ignored}), [])
+            github_fixture.github_signed_delivery(run, {'event': 'push', 'signature': 'none', 'body': body})
+            github_fixture.github_signed_delivery(run, {'event': 'push', 'signature': 'other_body', 'body': body})
+            signed, unsigned, other = fake.api_calls
+            raw = signed['raw_body'].encode()
+            want = 'sha256=' + hmac.new(github_fixture.WEBHOOK_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+            self.assertEqual(json.loads(raw), body)
+            self.assertEqual((signed['path'], signed['headers']['X-Hub-Signature-256']), ('/api/v1/github/webhook', want))
+            self.assertEqual((signed['headers']['X-GitHub-Event'], signed['headers']['X-GitHub-Delivery']), ('push', 'guid-1'))
+            self.assertNotIn('X-Hub-Signature-256', unsigned['headers'])
+            self.assertNotIn('X-GitHub-Delivery', unsigned['headers'])
+            self.assertNotEqual(other['headers']['X-Hub-Signature-256'], want)
+            with self.assertRaises(steps.Infra):
+                github_fixture.github_signed_delivery(run, {'event': 'push', 'signature': 'forged', 'body': body})
+
     def test_task_cleanup_waits_out_a_busy_provision_within_its_bound(self):
         def reply(status, code=None, op=None):
             body = {'error': {'code': code}} if code else {'data': {'id': 'op'}}
@@ -920,7 +951,8 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
         self.assertTrue({'replica_relay_hold', 'release_source_fixture'} <= unbuilt)
         names = set()
         for family, file in (('gateway', 'release-automation-busy-swap'), ('node', 'converge-busy-swap'),
-                             ('gateway', 'release-automation'), ('node', 'converge')):
+                             ('gateway', 'release-automation'), ('node', 'converge'),
+                             ('task', 'resolve-conflicts')):
             loaded = spec_module.load(PROOF_ROOT / family / f'{file}.cases.yaml', PROOF_ROOT / 'batches.yaml')
             for case in loaded.cases:
                 self.assertFalse({s.name for s in spec_module.case_steps(case)} & unbuilt, case.id)

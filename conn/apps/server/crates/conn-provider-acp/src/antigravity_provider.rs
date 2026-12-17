@@ -350,6 +350,7 @@ impl AntigravityProvider {
             default_model: workspace.then(|| self.resolved_default_model()).flatten(),
             observer: Some(self.observer(workspace.then(|| cwd.clone()))),
             tool_results: self.config.tool_results.clone(),
+            lazy_session_new: workspace,
         };
         let (tx, events) = mpsc::channel(session::EVENT_CAPACITY);
         let (session, _) =

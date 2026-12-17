@@ -413,9 +413,12 @@ pub struct Hooks {
     pub github_webhook: Option<NotifyGitHubWebhook>,
     pub github_webhook_changed: Option<fn() -> BoxFuture<'static, ()>>,
     pub refresh_replicas: Option<fn(AppState, i64)>,
-    /// Starts again the replica refreshes on a Node that failed because a Node was not ready, once it came online or
-    /// newly reported its settings applied.
+    /// Starts again the replica refreshes on a Node that failed because a Node was not ready, once it came online,
+    /// newly reported its settings applied, or finished a blocking Node Operation.
     pub retry_replicas: Option<fn(AppState, String)>,
+    /// Starts again enabled replica refreshes that missed a deployment or failed with a readiness error
+    /// after a blocking Gateway release settles (never bypassing the non-startup readiness allowlist).
+    pub retry_deferred_replicas: Option<fn(AppState)>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
     pub converge_runtimes: Option<ConvergeRuntimes>,
 }

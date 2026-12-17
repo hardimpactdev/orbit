@@ -36,6 +36,10 @@ pub(crate) struct DraftThreadState {
     pub(crate) start_from_origin: bool,
     #[serde(skip)]
     pub(crate) launching: bool,
+    /// Optimistic in-memory timeline rendered at 0 ms while `orchestration.launchThread` is in
+    /// flight so submitting the first message immediately enters the thread view.
+    #[serde(skip)]
+    pub(crate) launching_timeline: Option<conn_state::ThreadState>,
 }
 
 /// A fresh draft id.
@@ -106,6 +110,7 @@ impl DraftBook {
     pub(crate) fn clear_launching(&mut self) {
         for draft in self.parked.values_mut() {
             draft.launching = false;
+            draft.launching_timeline = None;
         }
     }
 
@@ -306,6 +311,7 @@ mod tests {
             worktree_path: None,
             start_from_origin: false,
             launching: false,
+            launching_timeline: None,
         }
     }
 

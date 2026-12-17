@@ -4,7 +4,8 @@
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
-//! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete` and `/request-changes` (`task:request-changes`).
+//! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`) and
+//!   `/resolve-conflicts` (`task:resolve-conflicts`).
 //! - MCP exposes the same routes and JSON.
 //! - Project setting: `task_orchestration`, shown by `project:show` and set with `project:update`.
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
@@ -12,6 +13,7 @@
 
 mod brief;
 mod check;
+mod conflict;
 mod correction;
 mod deliverable;
 mod feedback;
@@ -92,6 +94,11 @@ impl Extension for Tasks {
             "task:request-changes",
             "/tasks/{task}/request-changes",
             request_changes_route,
+        );
+        route.post(
+            "task:resolve-conflicts",
+            "/tasks/{task}/resolve-conflicts",
+            resolve_conflicts_route,
         );
         route.get("model-price:list", "/model-prices", pricing::list);
         route.post("model-price:create", "/model-prices", pricing::create);
@@ -177,6 +184,21 @@ impl Extension for Tasks {
                 .into();
             if store::has_linux_queued_starts().await? {
                 queue::wake_linux(&host).await;
+            }
+            Ok(())
+        })
+    }
+
+    /// A node's agent is back, online or updated: each waiting task whose task instance runs there looks at parking
+    /// again (`task/park-and-wake`). A sleep the agent refused while it was old or away may succeed now.
+    fn node_agent_returned<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            if host.extension_enabled(SLUG).await? {
+                workflow::park_on_node(&*host, node).await?;
             }
             Ok(())
         })
@@ -279,7 +301,10 @@ impl Extension for Tasks {
 
     /// Waits until every wake of a macOS host's task VM queue sent so far has been drained.
     fn background_settled(&self) -> BoxFuture<'_, ()> {
-        Box::pin(queue::settled())
+        Box::pin(async {
+            queue::settled().await;
+            park::settled().await;
+        })
     }
 
     fn destroying_project(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
@@ -504,6 +529,13 @@ async fn request_changes_route(
 ) -> HostResult<Response> {
     let task = tasks::task_id(&json!(task))?;
     correction::request(host.into(), task, correction::Input::parse(&body)?).await
+}
+
+async fn resolve_conflicts_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+) -> HostResult<Response> {
+    conflict::request(host.into(), tasks::task_id(&json!(task))?).await
 }
 
 #[cfg(test)]

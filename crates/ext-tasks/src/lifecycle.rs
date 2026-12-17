@@ -1026,7 +1026,9 @@ pub(crate) async fn close(worker: &Arc<dyn Host>, id: i64, end: End) -> HostResu
     match end {
         End::Cancel => check::cancel(&**worker, id).await?,
         // A merged pull request is the task's result: nothing is published, whatever the approval or the record.
-        End::Complete if merged => {}
+        // Cancel any in-flight Project check before destroying the Instance (for example when `task:complete` runs on a
+        // held-merge task in `Step::Checking`).
+        End::Complete if merged => check::cancel(&**worker, id).await?,
         End::Complete => publish::release(worker, id).await?,
     }
     let binding = store::task_instance(id).await?;

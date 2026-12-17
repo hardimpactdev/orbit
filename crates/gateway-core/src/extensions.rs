@@ -216,6 +216,36 @@ pub fn spawn_linux_task_capacity_signal() {
     });
 }
 
+/// Spawns the signal that `node`'s agent is back ([`orbit_extension::Extension::node_agent_returned`]). Counted with
+/// the copy-admission signals, so a test that settles those settles this one too.
+pub fn spawn_node_agent_returned(node: String) {
+    ADMISSION_SIGNALS.send_modify(|pending| *pending += 1);
+    laravel::task::spawn(async move {
+        tell_node_agent_returned(&node).await;
+        ADMISSION_SIGNALS.send_modify(|pending| *pending -= 1);
+    });
+}
+
+async fn tell_node_agent_returned(node: &str) {
+    let Ok(enabled) = crate::db::extensions::enabled().await else {
+        tracing::warn!(
+            node,
+            "could not read enabled extensions for a node agent signal"
+        );
+        return;
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.node_agent_returned(node).await {
+            tracing::warn!(
+                node,
+                extension = extension.slug(),
+                code = error.code,
+                "node agent hook failed"
+            );
+        }
+    }
+}
+
 /// Tells enabled extensions that Linux task Instance capacity or eligible node readiness may have reopened. A hook
 /// failure is logged and changes nothing in core.
 async fn tell_linux_task_capacity_changed() {

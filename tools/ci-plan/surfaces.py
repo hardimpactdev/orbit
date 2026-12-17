@@ -71,6 +71,7 @@ TRUSTED_PREFIXES = (
     ".github/workflows/conn-checks.yml",
     ".github/workflows/conn-ios-checks.yml",
     ".github/workflows/macos-ipc.yml",
+    ".github/workflows/station-linux-build.yml",
     "tools/ci-plan/",
     "monorepo/",
 )
@@ -293,8 +294,11 @@ def is_prose(path: str) -> bool:
     return path in TRUSTED_PROSE or any(match(path, pattern) for pattern in IOS_DOCS)
 
 
+# `station-linux` (the Linux Station archive) is added by station.py for pull requests, merge groups
+# and manual runs only; a main push builds and publishes it in station-linux.yml instead.
 CHECK_JOBS = ("rust", "nats", "macos-agent", "macos-ipc", "docs", "swamp", "tooling",
-              "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios")
+              "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios",
+              "station-linux")
 
 
 def match(path: str, pattern: str) -> bool:
@@ -311,6 +315,16 @@ def match(path: str, pattern: str) -> bool:
 
 def conn_chart(path: str) -> bool:
     return path.startswith("conn/docs/flows/") and path.endswith(".mmd")
+
+
+# The Conn site's adapter, its chart data and its generated copy of the shared renderer: the Orbit
+# docs job checks the copy against a fresh build and runs the adapter on the shared bundle.
+CONN_RENDERER_FILES = ("conn/docs/flow.js", "conn/docs/flows-data.js",
+                       "conn/docs/sequence-diagram.js", "conn/docs/flow.css")
+
+
+def conn_renderer_input(path: str) -> bool:
+    return conn_chart(path) or path in CONN_RENDERER_FILES
 
 
 def under(path: str, folder: str) -> bool:
@@ -874,8 +888,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             hit = True
         if path.startswith("conn/docs/"):
             result.conn_docs = True
-            if conn_chart(path):
-                result.orbit_paths.add(path)  # shared renderer corpus in the docs job
+            if conn_renderer_input(path):
+                result.orbit_paths.add(path)  # shared renderer corpus and Conn site copy in the docs job
             hit = True
         if any(match(path, pattern) for pattern in CONN_INERT):
             hit = True

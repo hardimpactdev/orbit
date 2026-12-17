@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use orbit_extension::{
     TaskPullRequest,
-    task_merge::{MergeEvent, TaskPublicationMatch},
+    task_merge::{ConflictCheck, MergeEvent, TaskPublicationMatch},
 };
 
 use super::{
@@ -22,7 +22,7 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
     {
         reviews.record_merge(project, *number, *merged_at).await?;
     }
-    if !enabled(&*host, project).await? {
+    if !conflicts_enabled(&*host).await? {
         return Ok(0);
     }
 
@@ -31,14 +31,65 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
         MergeEvent::PullRequest { number, .. }
         | MergeEvent::Merged { number, .. }
         | MergeEvent::MergeGroup { number } => TaskPublicationMatch::Number(*number),
+        MergeEvent::Push { branch, .. } => {
+            // GitHub sends no pull request event when the target branch moves: a push to the Project's default branch
+            // concerns every task publication of the Project.
+            let default = host
+                .project_by_id(project)
+                .await?
+                .and_then(|project| project.default_branch);
+            if default.as_deref() != Some(branch.as_str()) {
+                return Ok(0);
+            }
+            TaskPublicationMatch::Any
+        }
         _ => return Ok(0),
     };
+    let published: Vec<_> = reviews
+        .published_tasks(project, matching)
+        .await?
+        .into_iter()
+        .filter(|(_, number)| {
+            !matches!(&event, MergeEvent::Checks { pulls, .. }
+                if !pulls.is_empty() && !pulls.contains(number))
+        })
+        .collect();
+
+    // A confirmed conflict comes first, with or without `auto_merge`. A task under repair is never admitted to the queue.
     let mut started = 0;
-    for (task, number) in reviews.published_tasks(project, matching).await? {
-        if let MergeEvent::Checks { pulls, .. } = &event
-            && !pulls.is_empty()
-            && !pulls.contains(&number)
-        {
+    let mut repairing = BTreeSet::new();
+    if !matches!(
+        event,
+        MergeEvent::Merged { .. } | MergeEvent::MergeGroup { .. }
+    ) {
+        for &(task, number) in &published {
+            match reviews
+                .conflict_event(Arc::clone(&host), task, number)
+                .await?
+            {
+                ConflictCheck::Started => {
+                    started += 1;
+                    repairing.insert(task);
+                }
+                ConflictCheck::Repairing => {
+                    repairing.insert(task);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Queue admission keeps its own policy: `auto_merge` on, a green check, and never on a push.
+    let admits = match &event {
+        MergeEvent::Checks { green, .. } => *green,
+        MergeEvent::Push { .. } => false,
+        _ => true,
+    };
+    if !admits || !enabled(&*host, project).await? {
+        return Ok(started);
+    }
+    for (task, number) in published {
+        if repairing.contains(&task) {
             continue;
         }
         started += usize::from(consider(&host, &reviews, project, task, number, &event).await?);
@@ -51,9 +102,19 @@ pub(super) async fn task_published(task: i64) -> HostResult<()> {
     let Some(target) = reviews.merge_target(task).await? else {
         return Ok(());
     };
-    if let Some(TaskPullRequest { number, commit, .. }) = target.pull_request
-        && enabled(&*host, target.project).await?
+    let Some(TaskPullRequest { number, commit, .. }) = target.pull_request else {
+        return Ok(());
+    };
+    // The task's own publication reads its pull request for a conflict first, with or without `auto_merge`.
+    if !conflicts_enabled(&*host).await?
+        || reviews
+            .conflict_event(Arc::clone(&host), task, number)
+            .await?
+            != ConflictCheck::None
     {
+        return Ok(());
+    }
+    if enabled(&*host, target.project).await? {
         let event = MergeEvent::PullRequest {
             number,
             head: commit,
@@ -63,10 +124,14 @@ pub(super) async fn task_published(task: i64) -> HostResult<()> {
     Ok(())
 }
 
+/// Conflict rounds need Tasks and Factory, not `auto_merge`.
+async fn conflicts_enabled(host: &dyn Host) -> HostResult<bool> {
+    Ok(host.extension_enabled(FACTORY).await? && host.extension_enabled(TASKS).await?)
+}
+
+/// Queue admission also needs the Project's `auto_merge`.
 async fn enabled(host: &dyn Host, project: i64) -> HostResult<bool> {
-    Ok(host.extension_enabled(FACTORY).await?
-        && host.extension_enabled(TASKS).await?
-        && settings::auto_merge(project).await?)
+    Ok(conflicts_enabled(host).await? && settings::auto_merge(project).await?)
 }
 
 async fn consider(
@@ -140,21 +205,19 @@ async fn consider(
             return Ok(false);
         }
         let head = reviewed_head(&**reviews, task, &pull).await?;
-        // Like `admit`, a conflicted head goes to a merge round first: its CI may stay red until it merges the base.
-        if pull.mergeable != Some(false)
-            && (!ci_green(&repository, &head).await? || queued(&repository, &pull, &head).await?)
+        // A conflicted head never joins the queue: its conflict round, not admission, deals with it.
+        if pull.mergeable == Some(false)
+            || !ci_green(&repository, &head).await?
+            || queued(&repository, &pull, &head).await?
         {
             return Ok(false);
         }
         auto_merge_enabled(&**host, project).await?;
         let worker = Arc::clone(host);
-        let reviews = Arc::clone(reviews);
         host.start_internal_operation(
             kind,
             lock,
-            Box::pin(
-                async move { enqueue(&*worker, &*reviews, task, &repository, &pull, head).await },
-            ),
+            Box::pin(async move { enqueue(&*worker, &repository, &pull, head).await }),
         )
         .await?;
         Ok::<_, Refusal>(true)
@@ -169,6 +232,7 @@ async fn consider(
                     | "tasks.pr_merge.outside_author"
                     | "tasks.pr_merge.outside_task"
                     | "tasks.pr_merge.not_ready"
+                    | "tasks.pr_merge.conflict"
                     | "tasks.pr_merge.review_required"
             ) =>
         {

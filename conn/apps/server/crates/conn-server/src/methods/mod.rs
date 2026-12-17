@@ -12,6 +12,8 @@ mod annotations;
 mod checkout_guard;
 pub(crate) mod devices;
 pub(crate) mod files;
+#[cfg(test)]
+pub(crate) mod folder_binding_fixture;
 mod git;
 mod git_message;
 mod local_servers;
@@ -49,6 +51,8 @@ pub struct Deps {
     pub environment: Option<Arc<Environment>>,
     /// `/mcp`; `serve.rs` builds it with `routes::mcp::service`.
     pub mcp: Option<Arc<conn_mcp::McpService>>,
+    /// Local multiplexed Unix Domain Socket path for `acp-mcp-bridge` (Unix only).
+    pub mcp_uds_path: Option<Arc<str>>,
     pub vcs: vcs::VcsShared,
     /// One PR service for RPC reads, refreshes and HTTP diffs.
     pub pull_requests: pull_requests::Shared,
@@ -72,6 +76,8 @@ pub struct Deps {
     pub provider_auth: provider_auth::AuthFlows,
     /// Embedded `laravel-rust` application backed by `<state-dir>/app.sqlite`.
     pub laravel_app: Option<crate::laravel_app::AppHandle>,
+    /// Optional QUIC listener discovery metadata advertised in `/.well-known/t3/environment`.
+    pub quic: Option<conn_proto::QuicEndpointInfo>,
 }
 
 impl std::fmt::Debug for Deps {

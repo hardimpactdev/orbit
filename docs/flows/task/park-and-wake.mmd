@@ -22,10 +22,11 @@ sequenceDiagram
   %%> - a macOS task VM cannot sleep (core refuses `instance.sleep` with `node.unsupported_platform`), so it keeps running and holds its host's VM slot from admission until the VM is destroyed (see `task/slot-release`); an interactive task always runs on a macOS VM
   %%> - a task flagged `needs_attention` before its pull request is published (`agent_question`, `approval`, `turn_failed`, `missing_receipt`, `check_failed`, `publish_failed`) stays awake, so the operator can answer the agent in Conn or retry
   opt park: the task reached a point where it only waits
-    C->>G: The task may be only waiting<br/>pull request ready · round pushed · ci_failed · approval held
+    C->>G: The task may be only waiting<br/>pull request ready · round pushed · ci_failed · approval held · node agent back
     %%> What it does:
     %%> - the extension looks at parking after each step that can leave a task only waiting: a publication or republication recorded (see `task/publish-and-merge`), an approval held before publication in today's `review_before_pr` mode (see `task/request-changes`), a third red CI round flagged `ci_failed`, a merge round refused because its base was already tried, and a wake whose step turned out to have nothing left to do
-    %%> - at Gateway start it looks once at every open Linux task; it never parks on a timer and never polls
+    %%> - at Gateway start it looks once at every open Linux task, also one another step holds then (it looks once that step lets go); it never parks on a timer and never polls
+    %%> - when a Linux node's agent comes back, it looks once at each open task whose task instance runs there: the node came online, or its agent restarted while the node stayed online (a heartbeat from a new agent process, after an update, a crash or a manual restart; every agent reports the same `version`, so the process start time tells it); on every deploy the Gateway restarts before the node agents, so its startup pass meets agents that refuse `instance.sleep_frozen`, are away or restart, and this is the point that parks those tasks
     G->>D: Take the task lock and read the task<br/>status · approval · turns · checks · Operations
     Note over G: Check that the task is only waiting<br/>approved · agents settled · nothing running
     %%> Checks:
@@ -35,7 +36,7 @@ sequenceDiagram
     %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight or ended without a known outcome
     %%> - no round waits to start: no open fix-up subtask, no red CI round recorded and not yet run, no merge base fetched and not yet worked
     %%> - the task is not flagged for a reason raised before publication; after publication, a `ci_failed` hold still parks
-    %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this and to record the sleep Operation, which holds the task instance from then on
+    %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this again and to record the sleep Operation, which holds the task instance from then on; a first look and the last usage reading run before, without the task lock, so a `task:start` or `task:complete` meanwhile is never refused `extension.busy`
     alt work is pending or something runs
       G->>D: Leave the task instance awake<br/>nothing recorded
       %%> What it does:
@@ -43,7 +44,7 @@ sequenceDiagram
     else only waiting
       G->>T: Take a last usage reading<br/>every agent of the task
       %%> What it does:
-      %%> - usage is read while the task instance is still awake, so completing or cancelling a parked task needs no wake to read it
+      %%> - usage is read while the task instance is still awake, so completing or cancelling a parked task needs no wake to read it; it is read before the task lock is taken, and a round that started since fails the check under the lock, so a parked task's agents did no work after the reading
       G->>I: Put the task instance to sleep<br/>instance.sleep · freeze only · asked for by tasks
       %%> What it does:
       %%> - parking lets go of the task lock once the sleep Operation is recorded and waits for the sleep without it: nothing holds the task lock while it waits on a node, so GitHub deliveries, `task:start`, `task:cancel`, `task:complete` and `task:request-changes` go on meanwhile
@@ -86,7 +87,7 @@ sequenceDiagram
       G->>D: Record the wake request and keep the step pending<br/>wake_requested_at · turn queued · check pending · release not started
       %%> What it does:
       %%> - the step returns and its caller lets go of the task lock: a second GitHub delivery, `task:cancel` and `task:start` take the lock as usual, and a node's power notice for the task instance is never refused because of the step
-      %%> - a fix-up round's turn stays queued, a correction keeps its round, a pending check and an unstarted publication stay pending; a merge round records nothing and answers `409 tasks.instance_waking`, so its base is not marked tried
+      %%> - a fix-up round's turn stays queued, a correction keeps its round, a pending check and an unstarted publication stay pending; a conflict round stays recorded with its turn queued and fetches its pinned base only after the wake (see `task/resolve-conflicts`)
       %%> - `task:start` answers once the wake is requested; `task:complete` that must publish a held approval fails with `409 tasks.instance_waking` and is repeated once the task instance is awake
       G-)G: Start the wake as its own Operation<br/>tasks.wake · holds only the task's wake key
       %%> What it does:
@@ -104,7 +105,7 @@ sequenceDiagram
         G->>D: Clear a wake_failed flag<br/>task.updated
         G->>T: Carry on with the pending step<br/>pending check · publication · queued turn
         %%> What it does:
-        %%> - after it lets go of the task lock, the wake asks the merge queue to look at a waiting task's pull request again, which starts a merge round the wake held back
+        %%> - the resumed step of a conflict round fetches its pinned base first; after it lets go of the task lock, the wake asks the merge queue to look at a waiting task's pull request again
         %%> - the node's Conn relay follows the task instance again once it is recorded awake: a turn sent right after the wake is observed to its settle, because the relay's first read of the Conn Server replays the turn's end and then waits for its work to settle
         %%> - once the step ends with the task only waiting again, the park above runs again
       else wake fails or the task instance is not ready

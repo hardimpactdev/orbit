@@ -1,15 +1,17 @@
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use std::sync::Arc;
+
 use orbit_extension::{
     Host, HostResult,
     task_merge::{
-        FeedbackAdmission, GitHubFeedback, TaskBranch, TaskMergeTarget, TaskPublicationMatch,
-        TaskReviews,
+        ConflictCheck, FeedbackAdmission, GitHubFeedback, TaskBranch, TaskMergeTarget,
+        TaskPublicationMatch, TaskReviews,
     },
 };
-use orbit_proto::instance_check::{Commit, MergeRound};
+use orbit_proto::instance_check::Commit;
 
-use crate::{database_error, publish, receipt, store, workflow};
+use crate::{conflict, database_error, publish, receipt, store, workflow};
 
 pub(super) struct Reviews;
 
@@ -94,9 +96,11 @@ impl TaskReviews for Reviews {
         matching: TaskPublicationMatch,
     ) -> BoxFuture<'_, HostResult<Vec<(i64, u64)>>> {
         Box::pin(async move {
-            let (number, commit) = match &matching {
-                TaskPublicationMatch::Number(number) => (i64::try_from(*number).ok(), None),
-                TaskPublicationMatch::Commit(commit) => (None, Some(commit.as_str())),
+            let (number, commit, any) = match &matching {
+                TaskPublicationMatch::Number(number) => (i64::try_from(*number).ok(), None, false),
+                TaskPublicationMatch::Commit(commit) => (None, Some(commit.as_str()), false),
+                // Only tasks still open: an ended task has nothing left to repair.
+                TaskPublicationMatch::Any => (None, None, true),
                 _ => return Ok(Vec::new()),
             };
             let rows = store::sql(
@@ -104,12 +108,14 @@ impl TaskReviews for Reviews {
                  FROM task_publications p JOIN tasks t ON t.id = p.task_id
                  WHERE t.project_id = ?1 AND t.parent_id IS NULL
                    AND ((?2 IS NOT NULL AND json_extract(p.pull_request, '$.number') = ?2)
-                     OR (?3 IS NOT NULL AND json_extract(p.pull_request, '$.commit') = ?3))
+                     OR (?3 IS NOT NULL AND json_extract(p.pull_request, '$.commit') = ?3)
+                     OR (?4 AND t.ended_at IS NULL))
                  ORDER BY t.id",
             )?
             .bind(project)
             .bind(number)
             .bind(commit)
+            .bind(any)
             .select()
             .await
             .map_err(database_error)?;
@@ -148,13 +154,13 @@ impl TaskReviews for Reviews {
         })
     }
 
-    fn start_merge_round<'a>(
-        &'a self,
-        host: &'a dyn Host,
+    fn conflict_event(
+        &self,
+        host: Arc<dyn Host>,
         task: i64,
-        round: MergeRound,
-    ) -> BoxFuture<'a, HostResult<()>> {
-        Box::pin(workflow::start_merge_round(host, task, round))
+        number: u64,
+    ) -> BoxFuture<'_, HostResult<ConflictCheck>> {
+        Box::pin(conflict::event(host, task, number))
     }
 
     fn record_feedback(

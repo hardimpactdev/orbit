@@ -1,6 +1,6 @@
 //! Fleet rollout planning and its durable converge outcome.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -755,7 +755,11 @@ enum NodeLockCheck {
 }
 
 /// Returns `true` when `node` currently has any active node/tool operation, swap, CI Scale Set
-/// job, macOS signing run, Polar release, or other open operation targeting `node`.
+/// job, macOS signing run, actively locked Polar dispatch, or other open operation targeting `node`.
+///
+/// Open `macos.polar_release` Operations intentionally release `polar_lock_key()` and
+/// `polar_node_lock_key()` between retries/phases so `nick` can update `orbit-agent` without
+/// deadlock; therefore `macos.polar_release` blocks only while its active dispatch locks are held.
 async fn macos_node_busy(
     gateway: &AppState,
     node: &str,
@@ -789,9 +793,11 @@ async fn macos_node_busy(
          FROM operations
          WHERE node = ?1
            AND status IN ('queued', 'running')
+           AND kind != ?2
          LIMIT 1",
     )?
     .bind(node)
+    .bind(operations::kinds::MACOS_POLAR_RELEASE)
     .scalar()
     .await?;
     if open_op.is_some() {
@@ -1309,11 +1315,47 @@ struct Batch {
     behind: bool,
 }
 
+/// Linux nodes currently streaming as the source of an open enabled `instance.replica` Operation.
+///
+/// Deprioritized behind idle peers within the same canary risk tier so a replica transfer on one
+/// `app-dev` node (e.g. `beast`) does not select that node as the canary and hold the rest of the
+/// fleet behind `tool.agent_update_busy`.
+async fn active_replica_source_nodes() -> Result<HashSet<String>> {
+    let rows = db::sql(
+        "SELECT DISTINCT json_extract(params, '$.source')
+         FROM operations
+         WHERE kind = ?1
+           AND status IN ('queued', 'running')
+           AND json_extract(params, '$.enabled') = 1
+           AND json_extract(params, '$.source') IS NOT NULL",
+    )?
+    .bind(orbit_proto::action::INSTANCE_REPLICA)
+    .select()
+    .await?;
+    let mut sources = HashSet::with_capacity(rows.len());
+    for row in rows {
+        if let Ok(Some(node)) = row.try_get::<Option<String>>(0) {
+            sources.insert(node);
+        }
+    }
+    Ok(sources)
+}
+
 impl Batch {
     async fn select(gateway: &AppState, agent_sha: Option<&str>) -> Result<Self> {
         let mut nodes = db::list_nodes(None, i64::MAX as usize).await?;
         nodes.retain(|node| eligible(gateway, node));
-        nodes.sort_by(|a, b| risk(a).cmp(&risk(b)).then_with(|| a.name.cmp(&b.name)));
+        let busy_replica_sources = active_replica_source_nodes().await?;
+        nodes.sort_by(|a, b| {
+            risk(a)
+                .cmp(&risk(b))
+                .then_with(|| {
+                    busy_replica_sources
+                        .contains(&a.name)
+                        .cmp(&busy_replica_sources.contains(&b.name))
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
         let mut batch = Self {
             nodes: Vec::with_capacity(nodes.len()),
             repin: Vec::new(),

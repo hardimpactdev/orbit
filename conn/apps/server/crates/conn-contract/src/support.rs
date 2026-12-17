@@ -334,6 +334,20 @@ pub mod optional_json {
     }
 }
 
+/// A thread's `folderPath`: a stored binding of another type still reads as bound, with an
+/// empty (never usable) path, so one malformed row cannot break a thread's stream.
+pub mod folder_binding {
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        Ok(match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(path) => Some(path),
+            _ => Some(String::new()),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::JsNumber;

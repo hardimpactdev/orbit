@@ -29,6 +29,9 @@ use crate::{
 #[path = "factory_merge/webhook.rs"]
 mod webhook;
 
+#[path = "factory_merge/conflict.rs"]
+mod conflict;
+
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -46,6 +49,8 @@ struct GitHub {
     moved_green: bool,
     failing_ci: bool,
     ci_reads: usize,
+    /// The live tip of `main`, when it moved past [`BASE`].
+    tip: Option<&'static str>,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -74,6 +79,7 @@ fn factory_app_with(
         .route("/app/installations/5/access_tokens", post(mint))
         .route("/repos/acme/probe-project/pulls/{number}", get(pull))
         .route("/users/{login}", get(bot))
+        .route("/repos/acme/probe-project/commits/{reference}", get(tip))
         .route(
             "/repos/acme/probe-project/commits/{sha}/check-runs",
             get(checks),
@@ -177,6 +183,21 @@ async fn pull(
         _ => panic!("unexpected pull request {number}"),
     }
     Json(pr)
+}
+
+/// The live tip of the default branch, which a conflict round compares with the base GitHub computed against.
+async fn tip(
+    State(github): State<MockGitHub>,
+    Path(reference): Path<String>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    token_auth(&headers);
+    // Every branch the fixture serves has the same tip: a retargeted pull request is refused by its name.
+    assert!(
+        matches!(reference.as_str(), "main" | "release"),
+        "{reference}"
+    );
+    Json(json!({"sha": github.lock().unwrap().tip.unwrap_or(BASE)}))
 }
 
 async fn checks(
@@ -631,39 +652,31 @@ async fn observe(s: &TestState, instance: i64, thread: &str, receipt: Value) {
 #[tokio::test]
 async fn factory_conflict_round_requires_new_check_receipt_and_green_ci() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = factory_app_with(Arc::clone(&github), webhook::conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
-        let group = group(&s, &github, None).await;
-        let tasks = group.map(|(task, _)| task);
-        let (task, instance) = group[0];
-        let now = Utc::now();
+        let (task, instance) = webhook::conflict_task(&s, &github, None).await;
+        let tasks: Vec<i64> = db::sql("SELECT id FROM tasks WHERE parent_id IS NULL ORDER BY id")
+            .unwrap().select().await.unwrap()
+            .iter().map(|row| row.try_get(0).unwrap()).collect();
         let node = s.bus.agent().unwrap();
-        db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE)).await.unwrap();
-        assert!(crate::presence::test_seen(BUILD_NODE, "0.1.0", now).await.unwrap());
-        db::conn::reserve(instance, BUILD_NODE, "127.0.0.1", (3800, 3999), now).await.unwrap();
-        db::conn::set_environment_id(instance, "factory-task", now).await.unwrap();
-        instances::set_container(instance, "instance-fixture", "10.44.0.42", &format!("{BRANCH}-61"), PENDING, now)
-            .await.unwrap();
-        db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
-            .unwrap()
-            .bind(task)
-            .bind(json!({
-                "work": task,
-                "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
-                "checked_mode": "pr_when_done",
-                "step": {"Approved": HEAD}
-            }).to_string())
-            .statement()
-            .await.unwrap();
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
 
-        let op = advance(&app, &tasks).await;
-        assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error_code);
+        // The merge queue never admits a conflicted pull request, and never starts a round itself.
+        let refused = advance(&app, &tasks).await;
+        assert_eq!(refused.error_code.as_deref(), Some("tasks.pr_merge.conflict"));
+        assert!(node.runs().is_empty());
+
+        let path = format!("/api/v1/tasks/{task}/resolve-conflicts");
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let round = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(settled(&app, round, task).await.status, db::Status::Succeeded);
         assert_eq!(
             node.runs().iter().map(|run| run.kind.as_str()).collect::<Vec<_>>(),
             [action::INSTANCE_TASK_MERGE_BASE, rpc::kind::TASK_TURN]
         );
+        // The round revoked the published head's approval for merging.
         assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
 
         // Exercise the new remote head before its review receipt arrives.
@@ -683,12 +696,18 @@ async fn factory_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         assert!(github.lock().unwrap().queued.is_empty());
 
-        // The GitHub fixture stands in for publication of the updated branch.
-        publication(task, 61, MOVED).await;
         observe(&s, instance, "reviewer", json!({
             "commit": MOVED, "verdict": "approved", "blocking_findings": [],
             "title": "Ready after conflict resolution", "body": "Reviewed"
         })).await;
+        // The push did not reach the bundle store in this fixture, but the head landed: record it without pushing.
+        webhook::flagged_publication(&app, &s, task).await;
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(settled(&app, id, task).await.result.unwrap()["outcome"], "already_published");
+
+        // With auto_merge on, the repaired head still needs ordinary admission: green CI on the new head.
         assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.ci_not_green"));
         github.lock().unwrap().moved_green = true;
         assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);

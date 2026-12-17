@@ -10,12 +10,17 @@ rust-version.workspace = true
 [dependencies]
 bytes = "1"
 conn-contract.workspace = true
+conn-proto.workspace = true
 conn-ws.workspace = true
 futures.workspace = true
 http-body = "1"
+quinn.workspace = true
 reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

@@ -35,7 +35,7 @@ pub(crate) use oauth::Logins;
 pub const EVENT_CAPACITY: usize = 256;
 /// `CODEX_THREAD_IN_USE_MESSAGE`.
 const CODEX_THREAD_IN_USE_MESSAGE: &str = "This conversation is open in another Codex client, such as the Codex app, the Codex CLI, or an IDE extension. Codex lets one client write to a conversation at a time. Quit that client, then send your message again.";
-const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 const PLAN_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
 /// T3 gives up on a child's model read after this (`Effect.timeout("5 seconds")`).
 const CHILD_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1721,15 +1721,23 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
         let Some(strong) = inner.upgrade() else {
             return;
         };
-        let (dirty, retry, capacity_due) = {
+        let (dirty, immediate, retry, capacity_due) = {
             let state = strong.lock();
             (
                 state.mapper.has_dirty(true),
+                state.mapper.has_first_chunk(),
                 state.mapper.retry_deadline(),
                 state.capacity.as_ref().and_then(|cap| cap.deadline()),
             )
         };
         drop(strong);
+        if immediate {
+            flush_at = None;
+            let Some(inner) = inner.upgrade() else { return };
+            let outs = inner.lock().mapper.flush(false);
+            inner.deliver(outs).await;
+            continue;
+        }
         if !dirty {
             flush_at = None;
         }

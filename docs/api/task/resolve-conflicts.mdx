@@ -1,0 +1,100 @@
+---
+title: "task:resolve-conflicts"
+sidebarTitle: "task:resolve-conflicts"
+description: "Ask the task's own implementer to merge the default branch into a published task pull request that GitHub reports as conflicting, or retry the publication of an approved conflict fix."
+---
+
+Resolve a merge conflict between a published task pull request and its target branch. When GitHub confirms the conflict, the Gateway fetches the exact base commit into the task's original Instance and asks the task's existing implementer to merge it. A fresh independent reviewer then reviews the result, and the Gateway pushes the approved commit to the same pull request. Merging stays a separate decision.
+
+The Gateway starts the same round by itself when a signed GitHub event shows the conflict, so most conflicts need no request. Call `task:resolve-conflicts` when GitHub sent no event after it finished computing mergeability, to resume a round whose implementer turn was not delivered, or to retry a conflict fix that could not be published. It works the same with the Project's `auto_merge` on or off.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks/42/resolve-conflicts"
+```
+
+The request has no body. The MCP tool `task-resolve-conflicts` takes `{ "task": 42 }`. An optional `Idempotency-Key` header replays the HTTP response as for other Operations (see [Operations](/concepts/operations)).
+
+## Who can call it
+
+The caller needs Gateway access, as for the other task lifecycle commands (see [Authentication](/api/overview#authentication)). A restricted guest, such as a task's own copy, and an MCP caller without task access are refused with `403`. A prompt to the task's agents is not a substitute: conflict work on a task pull request always goes through this command or the automatic trigger, so the Gateway's checks and review apply.
+
+## What GitHub must confirm
+
+Only GitHub's explicit `mergeable: false` confirms a conflict. GitHub computes mergeability in the background, so the first read after the target branch moves often answers `null`, and GitHub may send no event when the answer is ready. The Gateway never waits on a timer or polls for it.
+
+| GitHub answers | Reply | What happens |
+| --- | --- | --- |
+| `mergeable: null` | `409 tasks.mergeability_unknown` | Nothing starts. The refusal is retryable: call `task:resolve-conflicts` again, or a later relevant event checks again. |
+| `mergeable: true` | `409 tasks.no_conflict` | Nothing starts. |
+| `mergeable: false` | `202 Accepted` | One conflict round starts. |
+
+An answer that GitHub computed for an older base commit counts as unknown. When GitHub cannot be read at all, the reply is `503 github.unavailable` and nothing changes.
+
+## Which tasks qualify
+
+These conditions admit a new round. The Gateway checks them under the task lock, after it has looked for a saved round, so a request and an event racing for the same conflict act once. A saved round that is still active on the current publication is replayed, and one that needs recovery follows its own checks (see [Repeats, recovery and publication retry](#repeats-recovery-and-publication-retry)):
+
+- The record is a top-level task that is `waiting_for_review`, with an approved commit that is also its recorded publication.
+- The pull request is the one this task published: open, not a draft, opened by the Orbit GitHub App on the task's branch.
+- Its live head is that approved publication, and its base is the expected target branch, the Project's default branch. A head that moved, for example after someone else pushed to the branch, or a pull request retargeted to another branch, is refused.
+- No operator hold: the task has no `needs_attention` flag, no trusted feedback waits, and no feedback, red CI or correction round runs.
+- The task's own Instance is active in the task's Project, and its Node is online. A task Instance that sleeps, or that another Operation holds, is accepted: the Gateway records the round, wakes the task Instance first, then fetches the pinned base and sends the turn. A wake that fails flags the task `wake_failed` and keeps the round; `task:start` or Resolve conflicts requests the wake again.
+
+## The conflict round
+
+A round belongs to one task, pull request, head commit and base commit. The Gateway pins both commits when it records the round, and the round keeps them through retries and restarts.
+
+1. The Gateway records the round and moves the task to `running`. From this moment the old head no longer counts as an approved head for merging, and the merge queue refuses the pull request while the round is pending.
+2. The Node fetches the pinned base commit into the task's original Instance. The task's existing implementer, in the same Conn conversation, merges it into the pinned head on the task's branch, resolves the conflicts and delivers a new commit.
+3. The Project check runs on the new commit. A commit that does not contain both pinned commits, or that equals the pinned head, fails the check and goes back to the implementer.
+4. A fresh independent reviewer reviews the merge. The round is its own piece of work for the [review round limit](/concepts/tasks#review-rounds-have-a-limit), so the third rejection stops it with `review_limit`.
+5. The Gateway pushes the approved commit to the same pull request, but only while the branch head is still the pinned head. The task returns to `waiting_for_review`.
+
+No new task, Instance, branch or pull request is created. The round never merges the pull request, never adds it to the merge queue, never enables auto-merge and never changes a Project setting. The new head needs green CI and, with `auto_merge` on, the usual merge queue admission, like any other new head (see [While the pull request is open](/concepts/tasks#while-the-pull-request-is-open)).
+
+## Repeats, recovery and publication retry
+
+A repeat is safe. The Gateway looks for a saved round first, keyed by task, pull request, pinned head and pinned base, using the task's recorded publication as the head without reading GitHub. When the current pull request has a round that is pending, running or reviewing and whose pinned head is still the recorded publication, `task:resolve-conflicts` returns the round's Operation as it was first returned, whichever path started it. It sends nothing, reads nothing from GitHub and records nothing. A signed event that loses a race with a request changes nothing. A request that arrives while the event still holds the task gets `409 extension.busy`, and a repeat then returns the round's Operation.
+
+A completed round is never replayed this way. Its approved commit is now the publication, so a request after it goes through the new-round checks. When the default branch has moved again and GitHub reports a new conflict on the new head, that request starts a new round; otherwise it gets GitHub's answer, such as `409 tasks.no_conflict`. A repeat with the same `Idempotency-Key` still replays its original Operation.
+
+When the saved round needs recovery, only an explicit `task:resolve-conflicts` resumes it; an event changes nothing. The round's own `turn_failed` or `publish_failed` flag does not count as a hold here, because recovery is what clears it:
+
+- **Undelivered implementer turn** (`turn_failed`): the Gateway checks the task again before it sends anything: its own Instance is still active (`tasks.instance_unavailable`) on an online Node (`tasks.capacity_unavailable`), woken first if it sleeps, no trusted feedback arrived (`tasks.repair_held`), the pull request is still the task's own, open and not a draft (`tasks.not_published`), and its live head is still the pinned head on the expected target branch (`tasks.publication_moved`). A failed check sends nothing and keeps the round and its flag. Then it sends the saved turn again with the same prompt and the same client request ID, after fetching the pinned base if that fetch had failed. Conn answers a client request ID it already accepted with that run, so this never starts a second turn. When Conn does not answer, the reply is `409 tasks.dispatch_unacknowledged`, the task stays flagged, and the message names the client request ID to reconcile in Conn first.
+- **Approved fix not published** (`publish_failed`): the Gateway retries only the publication. It reads the task's branch first. If the approved commit is already the head of the pull request, it records the publication without pushing. If the branch still has the pinned head, it checks the pull request, the approval and any holds again, then pushes over the pinned head. Any other change stops the retry with `409 tasks.publication_moved`. The implementer and reviewer never run again, and the Instance is kept.
+
+A Gateway restart resumes a round from its saved step and reconciles the branch before any push. [`task:cancel`](/api/task/cancel), or a pull request that merges or closes, ends the task at any step.
+
+## Behavior
+
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a `tasks.resolve_conflicts` Operation. Its result names `task_id`, `pull_request`, `head`, `base`, `base_branch`, `outcome` (`started`, `resumed`, `published` or `already_published`) and `replayed`.
+- **Competing commands**: Start, cancel, complete, finish, publication, correction and round steps take the same task lock (`409 extension.busy`).
+- **Reads stay local**: [`task:show`](/api/task/show) and [`task:list`](/api/task/list) never ask GitHub for mergeability.
+- **Before publication**: an approved task that has no pull request yet is corrected with [`task:request-changes`](/api/task/request-changes), not with this command.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-resolve-conflicts` when `tasks` is enabled.
+
+## Flow
+
+<div className="flow-at" data-chart="task/resolve-conflicts"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `extension.busy` | Another command or round step holds the task. |
+| `409` | `tasks.subtask_lifecycle` | The record is a subtask; call it on its top-level task. |
+| `409` | `tasks.merge_round_unavailable` | The task is not `waiting_for_review` with its approved commit published. |
+| `409` | `tasks.not_published` | No open, ready pull request that this task published on its branch. |
+| `409` | `tasks.publication_moved` | The pull request's head or base is not the expected one, or a publication retry found an unrelated change. |
+| `409` | `tasks.repair_held` | The task needs attention, trusted feedback waits, or another round runs. |
+| `409` | `tasks.instance_unavailable` | The task has no active Instance of its own. |
+| `409` | `tasks.capacity_unavailable` | The task's Node is offline. A sleeping task Instance is woken instead. |
+| `409` | `tasks.mergeability_unknown` | GitHub has not computed mergeability yet. Retry later. |
+| `409` | `tasks.no_conflict` | GitHub reports that the pull request merges cleanly. |
+| `409` | `tasks.dispatch_unacknowledged` | The saved implementer turn's delivery is uncertain; reconcile it in Conn first. |
+| `422` | `validation_failed` | Invalid task ID. |
+| `503` | `github.unavailable` | GitHub could not be read; nothing changed. |

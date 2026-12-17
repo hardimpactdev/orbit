@@ -58,6 +58,11 @@ impl ChatView {
             self.toc_hovered_slot = None;
             self.toc_pinned_slot = None;
             self.editing_queued_run_id = None;
+            self.optimistic_sends.clear();
+            self.seen_optimistic_ids.clear();
+            self.scroll_pinned_away = false;
+            self.last_scroll_up = false;
+            self.mouse_down_scroll_top = None;
             self.reset_card_state();
             self.list_state.reset(0);
             self.list_state.set_follow_mode(FollowMode::Tail);
@@ -85,6 +90,11 @@ impl ChatView {
             self.toc_hovered_slot = None;
             self.toc_pinned_slot = None;
             self.editing_queued_run_id = None;
+            self.optimistic_sends.clear();
+            self.seen_optimistic_ids.clear();
+            self.scroll_pinned_away = false;
+            self.last_scroll_up = false;
+            self.mouse_down_scroll_top = None;
             self.queue.forget_pointer();
             self.working_started_at_ms = None;
             self.reset_card_state();
@@ -223,14 +233,8 @@ impl ChatView {
         self.sync_question_panel(thread);
         self.sync_working_timer(cx);
         let sync_start = std::time::Instant::now();
-        let stats = self.cache.sync(
-            &thread.entries,
-            &self.entry_timings,
-            &self.turn_checkpoints,
-            self.working && !self.has_newer_history,
-            self.has_more_history,
-            self.loading_earlier,
-        );
+        let displayed = thread.displayed_entries();
+        let stats = self.sync_cache_entries(&displayed);
         self.reconcile_queue_state(cx);
         if let Some((perf_thread, opened_at)) = &self.perf_open
             && perf_thread == &thread.thread_id
@@ -244,33 +248,7 @@ impl ChatView {
                 conn_client::perf::ms_since(*opened_at),
             );
         }
-        if switched_thread || stats.old_item_count == 0 {
-            self.list_state.reset(stats.new_item_count);
-            self.list_state.set_follow_mode(FollowMode::Tail);
-            self.list_state.scroll_to_end();
-        } else if stats.splice_start < stats.splice_old_end
-            || stats.splice_start < stats.splice_new_end
-        {
-            self.list_state.splice(
-                stats.splice_start..stats.splice_old_end,
-                stats.splice_new_end - stats.splice_start,
-            );
-            // Both edges can change in one splice. GPUI then discards its index anchor.
-            if let Some(position) = position
-                && !self.restore_position(&position)
-                && stats.prepended_delta != 0
-                && stats.new_item_count > 0
-            {
-                let next_ix = prev_scroll
-                    .item_ix
-                    .saturating_add_signed(stats.prepended_delta)
-                    .min(stats.new_item_count - 1);
-                self.list_state.scroll_to(ListOffset {
-                    item_ix: next_ix,
-                    offset_in_item: prev_scroll.offset_in_item,
-                });
-            }
-        }
+        self.apply_list_sync(switched_thread, false, position, prev_scroll, &stats);
         cx.notify();
         let working = self.working;
         let can_resume = !working && self.interrupted_run_id.is_some();
@@ -291,6 +269,120 @@ impl ChatView {
             c.set_plan_follow_up(plan_follow_up, cx);
             c.set_context_window(context_window, cx);
         });
+    }
+
+    /// Updates optimistic user bubbles for newly sent messages on an idle connected thread and
+    /// immediately splices the virtualized list so Send appears at 0 ms before the server echo.
+    pub(crate) fn set_optimistic_sends(
+        &mut self,
+        entries: Vec<TimelineEntry>,
+        thread: Option<&ThreadState>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.optimistic_sends == entries {
+            return;
+        }
+        let mut newly_added = false;
+        for entry in &entries {
+            if self.seen_optimistic_ids.insert(entry.id().to_owned()) {
+                newly_added = true;
+            }
+        }
+        if newly_added {
+            self.scroll_pinned_away = false;
+            self.last_scroll_up = false;
+        }
+        self.optimistic_sends = entries;
+        if let Some(thread) = thread
+            && self.has_thread
+            && self.thread_id.as_deref() == Some(thread.thread_id.as_str())
+        {
+            let position = self.reading_position();
+            let prev_scroll = self.list_state.logical_scroll_top();
+            let displayed = thread.displayed_entries();
+            let stats = self.sync_cache_entries(&displayed);
+            self.apply_list_sync(false, newly_added, position, prev_scroll, &stats);
+            cx.notify();
+        }
+    }
+
+    fn sync_cache_entries(&mut self, base: &[TimelineEntry]) -> super::cache::SyncStats {
+        let show_working = self.working && !self.has_newer_history;
+        if self.optimistic_sends.is_empty() {
+            return self.cache.sync(
+                base,
+                &self.entry_timings,
+                &self.turn_checkpoints,
+                show_working,
+                self.has_more_history,
+                self.loading_earlier,
+            );
+        }
+        let mut combined = Vec::with_capacity(base.len() + self.optimistic_sends.len());
+        combined.extend_from_slice(base);
+        for opt in &self.optimistic_sends {
+            let opt_id = opt.id();
+            if !base.iter().any(|existing| existing.id() == opt_id) {
+                combined.push(opt.clone());
+            }
+        }
+        self.cache.sync(
+            &combined,
+            &self.entry_timings,
+            &self.turn_checkpoints,
+            show_working,
+            self.has_more_history,
+            self.loading_earlier,
+        )
+    }
+
+    fn apply_list_sync(
+        &mut self,
+        switched_thread: bool,
+        scroll_to_end: bool,
+        position: Option<super::navigation::ReadingPosition>,
+        prev_scroll: ListOffset,
+        stats: &super::cache::SyncStats,
+    ) {
+        if switched_thread || stats.old_item_count == 0 {
+            self.scroll_pinned_away = false;
+            self.list_state.reset(stats.new_item_count);
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
+        } else if stats.splice_start < stats.splice_old_end
+            || stats.splice_start < stats.splice_new_end
+        {
+            let old_span = stats.splice_old_end - stats.splice_start;
+            let new_span = stats.splice_new_end - stats.splice_start;
+            if old_span == new_span {
+                // In-place streaming edits preserve `size_hint` and `scroll_anchor` via
+                // `remeasure_items` instead of resetting measured heights to 0px via `splice`.
+                self.list_state
+                    .remeasure_items(stats.splice_start..stats.splice_old_end);
+            } else {
+                self.list_state
+                    .splice(stats.splice_start..stats.splice_old_end, new_span);
+            }
+            if scroll_to_end {
+                self.scroll_pinned_away = false;
+                self.list_state.set_follow_mode(FollowMode::Tail);
+                self.list_state.scroll_to_end();
+            } else if let Some(position) = position
+                && !self.restore_position(&position)
+                && stats.prepended_delta != 0
+                && stats.new_item_count > 0
+            {
+                let next_ix = prev_scroll
+                    .item_ix
+                    .saturating_add_signed(stats.prepended_delta)
+                    .min(stats.new_item_count - 1);
+                self.list_state.scroll_to(ListOffset {
+                    item_ix: next_ix,
+                    offset_in_item: prev_scroll.offset_in_item,
+                });
+            }
+        }
+        self.mouse_down_scroll_top = None;
     }
 
     /// Starts timing the open of `thread_id` for `CONN_GPUI_PERF_LOG` (logs its first paint).

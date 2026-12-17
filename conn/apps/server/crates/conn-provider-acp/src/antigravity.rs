@@ -2410,6 +2410,12 @@ pub(crate) fn session_started(
         .map(str::to_owned);
     let mut thinking_levels = previous.thinking_levels.clone();
     observe_thinking_levels(&mut thinking_levels, &setup["configOptions"], true);
+    let models = models_from_session(setup, &thinking_levels);
+    let models = if models.is_empty() && setup.is_null() {
+        previous.models.clone()
+    } else {
+        models
+    };
     Observed {
         installed: true,
         version: previous.version.clone().or(session_version),
@@ -2417,7 +2423,7 @@ pub(crate) fn session_started(
         authenticated: true,
         signed_out: false,
         message: None,
-        models: models_from_session(setup, &thinking_levels),
+        models,
         thinking_levels,
         slash_commands: previous.slash_commands.clone(),
         workspaces: {

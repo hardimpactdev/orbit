@@ -14,6 +14,7 @@ import {
   resolveSettings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { execFile, spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 
 /** Prompts waiting for the CLI to take them, per query. T3's queue is unbounded. */
@@ -22,8 +23,114 @@ const MAX_QUEUED_PROMPTS = 64;
 const STDERR_TAIL_LENGTH = 2048;
 /** T3's `CLAUDE_DESCENDANT_POLL`. */
 const DESCENDANT_POLL_MS = 1000;
+/** Delay before probing `/proc/<pid>/cgroup` after `systemd-run --user --scope` enters its scope. */
+const CGROUP_PROBE_DELAY_MS = 150;
 /** How long an ended query waits for its CLI to exit before it reports the end. */
 const EXIT_WAIT_MS = 10_000;
+
+/**
+ * Extracts a compact root-level streaming text/thinking delta from an official Claude Agent SDK
+ * `stream_event` message so `sdk-host` can forward it over the `t: "d"` fast pipe without
+ * serializing the full nested `stream_event` envelope. Returns `null` for any other message
+ * (subagent frames, tool deltas, lifecycle frames, or when `CONN_SDK_DELTA_PIPE=0`).
+ */
+export function extractFastDelta(message, env = process.env) {
+  if (env.CONN_SDK_DELTA_PIPE === "0") return null;
+  if (message === null || typeof message !== "object") return null;
+  if (message.type !== "stream_event") return null;
+  if (
+    message.parent_tool_use_id != null ||
+    message.user_message_uuid != null ||
+    message.user_message_uuids != null
+  ) {
+    return null;
+  }
+  const event = message.event;
+  if (event === null || typeof event !== "object" || event.type !== "content_block_delta") {
+    return null;
+  }
+  if (!Number.isInteger(event.index) || event.index < 0) return null;
+  const delta = event.delta;
+  if (delta === null || typeof delta !== "object") return null;
+  if (delta.type === "text_delta" && typeof delta.text === "string") {
+    return { index: event.index, kind: "t", delta: delta.text };
+  }
+  if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+    return { index: event.index, kind: "r", delta: delta.thinking };
+  }
+  return null;
+}
+
+/** Parses the unified cgroup v2 path (`0::<path>`) from `/proc/<pid>/cgroup` contents. */
+export function parseCgroupV2Path(content) {
+  if (typeof content !== "string") return null;
+  for (const line of content.split("\n")) {
+    if (line.startsWith("0::")) {
+      const path = line.slice(3).trim();
+      return path.startsWith("/") ? path : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves `/sys/fs/cgroup<path>/cgroup.procs` iff `cliPid` runs in a dedicated transient `.scope`
+ * cgroup distinct from `sdk-host`'s own cgroup (created on Linux by `AgentScope`). Returns `null`
+ * on non-Linux hosts, shared cgroups, missing cgroupfs, or when `CONN_CGROUP_TRACKER=0`.
+ */
+export async function resolveDedicatedCgroupProcsPath(
+  cliPid,
+  {
+    platform = process.platform,
+    env = process.env,
+    readText = (path) => readFile(path, "utf8"),
+    procRoot = "/proc",
+    cgroupRoot = "/sys/fs/cgroup",
+  } = {},
+) {
+  if (platform !== "linux" || env.CONN_CGROUP_TRACKER === "0") return null;
+  if (!Number.isSafeInteger(cliPid) || cliPid <= 0) return null;
+  try {
+    const [cliRaw, selfRaw] = await Promise.all([
+      readText(`${procRoot}/${cliPid}/cgroup`),
+      readText(`${procRoot}/self/cgroup`),
+    ]);
+    const cliPath = parseCgroupV2Path(cliRaw);
+    const selfPath = parseCgroupV2Path(selfRaw);
+    if (!cliPath || !selfPath || cliPath === selfPath) return null;
+    if (!cliPath.endsWith(".scope")) return null;
+    const procsPath = `${cgroupRoot}${cliPath}/cgroup.procs`;
+    await readText(procsPath);
+    return procsPath;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads remaining PIDs from a dedicated `cgroup.procs` file and sends SIGKILL to stragglers. */
+export async function killCgroupStragglers(
+  procsPath,
+  {
+    excludePids = [],
+    readText = (path) => readFile(path, "utf8"),
+    killPid = (pid, sig) => process.kill(pid, sig),
+  } = {},
+) {
+  const excluded = new Set(excludePids);
+  let killed = 0;
+  try {
+    const raw = await readText(procsPath);
+    for (const line of raw.split("\n")) {
+      const pid = Number(line.trim());
+      if (!Number.isSafeInteger(pid) || pid <= 1 || excluded.has(pid)) continue;
+      try {
+        killPid(pid, "SIGKILL");
+        killed += 1;
+      } catch {}
+    }
+  } catch {}
+  return killed;
+}
 
 // T3's CLAUDE_GROUP_WATCH_SCRIPT: the CLI runs as `t3-claude` under /bin/sh; a watcher stops the
 // CLI's process group when fd 3 (a pipe only this process holds) closes, also when we crash.
@@ -108,6 +215,8 @@ function sharedProcessTable() {
 }
 function trackDescendants(cliPid) {
   const tracked = new Map();
+  let cgroupProcsPath = null;
+  let stopped = false;
   const identity = (row) => `${row.pid} ${row.started}`;
   const refresh = (rows, cliRunning) => {
     const running = new Set(rows.map(identity));
@@ -117,16 +226,47 @@ function trackDescendants(cliPid) {
     return running;
   };
   const sample = (rows) => refresh(rows, true);
+  const detachPsPoll = () => {
+    processTrackers.delete(sample);
+    if (processTrackers.size === 0 && processPoll !== undefined) {
+      clearInterval(processPoll);
+      processPoll = undefined;
+    }
+  };
+  const probeCgroup = async () => {
+    if (stopped || cgroupProcsPath !== null) return cgroupProcsPath;
+    const found = await resolveDedicatedCgroupProcsPath(cliPid);
+    if (found !== null && !stopped) {
+      cgroupProcsPath = found;
+      // Dedicated kernel cgroup tracks all descendants automatically: stop 1 Hz `ps -A` polling.
+      detachPsPoll();
+      tracked.clear();
+    }
+    return cgroupProcsPath;
+  };
+
   processTrackers.add(sample);
   processPoll ??= setInterval(async () => {
     const rows = await sharedProcessTable();
     for (const tracker of processTrackers) tracker(rows);
   }, DESCENDANT_POLL_MS).unref();
+
+  let probeTimer;
+  if (process.platform === "linux" && process.env.CONN_CGROUP_TRACKER !== "0") {
+    probeTimer = setTimeout(() => {
+      probeCgroup().catch(() => {});
+    }, CGROUP_PROBE_DELAY_MS);
+    probeTimer.unref();
+  }
+
   const stop = async () => {
-    processTrackers.delete(sample);
-    if (processTrackers.size === 0) {
-      clearInterval(processPoll);
-      processPoll = undefined;
+    stopped = true;
+    if (probeTimer !== undefined) clearTimeout(probeTimer);
+    detachPsPoll();
+    if (cgroupProcsPath !== null) {
+      await killCgroupStragglers(cgroupProcsPath, { excludePids: [process.pid, cliPid] });
+      tracked.clear();
+      return;
     }
     const running = refresh(await sharedProcessTable(), false);
     for (const [key, row] of tracked) {
@@ -138,7 +278,13 @@ function trackDescendants(cliPid) {
     }
     tracked.clear();
   };
-  return { refresh: async () => sample(await sharedProcessTable()), stop };
+  return {
+    refresh: async () => {
+      if (cgroupProcsPath !== null || (await probeCgroup()) !== null) return;
+      sample(await sharedProcessTable());
+    },
+    stop,
+  };
 }
 
 function makeSpawner(state, describeError) {
@@ -478,7 +624,11 @@ export function createDriver(host) {
           // Iterate Query itself (T3's claudeQueryMessages).
           for await (const message of { [Symbol.asyncIterator]: () => q }) {
             state.answered = true;
-            const wait = session.emit(message);
+            const fastDelta = extractFastDelta(message);
+            const wait =
+              fastDelta !== null
+                ? session.emitDelta(fastDelta.index, fastDelta.kind, fastDelta.delta)
+                : session.emit(message);
             if (wait !== null) await wait;
           }
         } catch (cause) {

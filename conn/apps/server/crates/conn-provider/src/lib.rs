@@ -85,6 +85,11 @@ pub trait Provider: Send + Sync {
     fn open_session(&self, input: OpenSessionInput)
     -> BoxFuture<'_, ProviderResult<OpenedSession>>;
 
+    /// Notifies the provider when Conn client presence transitions (`0 <-> >0` connected clients)
+    /// so providers with expensive startup (e.g. `sdk-host`) can pre-warm at most one standby
+    /// process while a client is present and tear it down when idle.
+    fn set_client_presence(&self, _present: bool) {}
+
     /// `planSelectionTransition`: how a model selection change on this instance takes effect,
     /// given the live session's negotiated capabilities. Claude and Codex carry the selection
     /// per turn (`turnScopedSelectionTransition`); ACP rejects a model change its session
