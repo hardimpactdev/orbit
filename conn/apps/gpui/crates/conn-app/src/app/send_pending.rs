@@ -426,6 +426,9 @@ impl ConnApp {
     /// Ends the entries whose message the thread in memory already shows, in whatever state:
     /// the row can come before the dispatch's answer.
     fn reconcile_outbox(&mut self) {
+        if self.sends.entries.is_empty() {
+            return;
+        }
         let Some(store) = self.sends.store.clone() else {
             return;
         };
@@ -473,6 +476,9 @@ impl ConnApp {
     /// connected, it is this environment's thread, and it is pending or due to retry. Schedules a
     /// wake for the next retry.
     pub(super) fn pump_outbox(&mut self, cx: &mut Context<'_, Self>) {
+        if self.sends.entries.is_empty() {
+            return;
+        }
         let Some(store) = self.sends.store.clone() else {
             return;
         };
@@ -521,16 +527,29 @@ impl ConnApp {
             };
             self.sends.delivering.insert(head.message_id.clone());
             let scoped = store.for_scope(head.scope.clone());
+            let reload_store = store.clone();
+            let reload_account = store.scope().account.clone();
             let message_id = head.message_id.clone();
             let thread_id = head.thread_id.clone();
             let task = crate::live::RT.spawn(async move {
-                conn_cache::deliver(&scoped, &message_id, &turn, &Wire(connection), SEND_TIMEOUT)
-                    .await
-                    .map_err(|err| err.to_string())
+                let outcome = conn_cache::deliver(
+                    &scoped,
+                    &message_id,
+                    &turn,
+                    &Wire(connection),
+                    SEND_TIMEOUT,
+                )
+                .await
+                .map_err(|err| err.to_string());
+                let entries = reload_store.list_account().await.ok();
+                (outcome, entries)
             });
             let message_id = head.message_id.clone();
             cx.spawn(async move |this, cx| {
-                let settled = task.await.map_err(|err| err.to_string()).and_then(|r| r);
+                let (settled, reloaded_entries) = match task.await {
+                    Ok((outcome, entries)) => (outcome, entries),
+                    Err(err) => (Err(err.to_string()), None),
+                };
                 let _ = this.update(cx, |app, cx| {
                     app.sends.delivering.remove(&message_id);
                     match &settled {
@@ -546,7 +565,17 @@ impl ConnApp {
                         Ok(_) => {}
                         Err(err) => eprintln!("outbox: delivery failed: {err}"),
                     }
-                    app.sends.reload();
+                    if let Some(entries) = reloaded_entries
+                        && app
+                            .sends
+                            .store
+                            .as_ref()
+                            .is_some_and(|s| s.scope().account == reload_account)
+                    {
+                        app.sends.entries = entries;
+                    } else {
+                        app.sends.reload();
+                    }
                     app.sync_pending_sends(cx);
                     cx.notify();
                 });

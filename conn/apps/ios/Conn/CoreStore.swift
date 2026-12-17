@@ -43,11 +43,39 @@ final class InboxPublications {
 final class CoreStore {
     private(set) var state: FfiSessionState?
     private(set) var shell: FfiShellSnapshot?
+    private(set) var linkDirectoryVersion: Int = 0
+    @ObservationIgnored private var linkTitles: [String: String] = [:]
 
     /// A thread's project title as the thread list shows it, or nil when this store doesn't list it.
     func linkProjectTitle(threadId: String) -> String? {
-        guard let shell, let thread = shell.threads.first(where: { $0.id == threadId }) else { return nil }
-        return thread.orbitProjectSlug ?? shell.projects.first(where: { $0.id == thread.projectId })?.title
+        linkTitles[threadId]
+    }
+
+    private func setShell(_ snapshot: FfiShellSnapshot?) {
+        guard shell != snapshot else { return }
+        shell = snapshot
+        updateLinkDirectory(from: snapshot)
+    }
+
+    private func updateLinkDirectory(from snapshot: FfiShellSnapshot?) {
+        guard let snapshot else {
+            if !linkTitles.isEmpty {
+                linkTitles.removeAll(keepingCapacity: true)
+                linkDirectoryVersion &+= 1
+            }
+            return
+        }
+        let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0.title) })
+        var next: [String: String] = Dictionary(minimumCapacity: snapshot.threads.count)
+        for thread in snapshot.threads {
+            if let title = thread.orbitProjectSlug ?? projects[thread.projectId] {
+                next[thread.id] = title
+            }
+        }
+        if next != linkTitles {
+            linkTitles = next
+            linkDirectoryVersion &+= 1
+        }
     }
     private let publications: InboxPublications
     private(set) var openThread: FfiThreadSnapshot?
@@ -373,7 +401,7 @@ final class CoreStore {
                 let view = await session.launchView(identity: identity, threadId: threadId)
                 guard owner.coldLaunchSession != nil, owner.environmentId == identity || saved.orbitServerId == identity
                 else { return }
-                if owner.shell == nil, let shell = view.shell { owner.shell = shell }
+                if owner.shell == nil, let shell = view.shell { owner.setShell(shell) }
                 if let thread = view.thread, owner.openThreadId == thread.threadId, owner.openThread == nil {
                     owner.openThread = thread
                 }
@@ -638,6 +666,15 @@ final class CoreStore {
     func seekHistory(threadId: String, target: FeedScrollTarget) {
         guard threadId == openThreadId else { return }
         let request = FeedScrollRequest(target: target)
+        // Fast path: already viewing the live tail, so scrolling to `.end` needs no core
+        // seek round-trip (and must not arm `pendingSeek`, which drops live snapshots).
+        if case .end = target, let openThread, openThread.threadId == threadId, !openThread.hasNewer {
+            position = nil
+            pendingSeek = nil
+            feedScroll = request
+            persist(nil, for: threadId)
+            return
+        }
         guard let core, historyConnection != nil else {
             // A device preview can be visible before the session attaches.
             feedScroll = request
@@ -1247,7 +1284,7 @@ final class CoreStore {
             imageThumbnails.clear()
             discardComposerDrafts()
             coldLaunchSession = nil
-            shell = nil
+            setShell(nil)
             offlineReader = nil
             discoveredPrimary = nil
             hasPrimaryInventory = false
@@ -1264,7 +1301,7 @@ final class CoreStore {
         case let .idle(message):
             if let message { lastError = message }
             else {
-                shell = nil
+                setShell(nil)
                 offlineReader = nil
                 hasPrimaryInventory = false
                 discoveredPrimary = nil
@@ -1297,7 +1334,7 @@ final class CoreStore {
         guard session?.state().connectionId == connectionId else { return }
         publications.submit(scope: scope) { [weak self] in
             guard let self, let snapshot = session?.publishedShell(connectionId: connectionId) else { return }
-            if shell != snapshot { shell = snapshot }
+            setShell(snapshot)
             updateWorkspaceVisibility()
         }
     }
