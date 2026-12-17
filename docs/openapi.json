@@ -16445,6 +16445,7 @@
                       "required": [
                         "entry_id",
                         "revision",
+                        "link",
                         "version",
                         "content_text"
                       ],
@@ -16456,6 +16457,10 @@
                         "revision": {
                           "type": "integer",
                           "minimum": 1
+                        },
+                        "link": {
+                          "type": "string",
+                          "description": "Ready-to-paste Markdown deep link that opens the document in Conn\u2019s Files viewer."
                         },
                         "version": {
                           "$ref": "#/components/schemas/ProjectDocumentVersion"
@@ -16663,6 +16668,7 @@
                       "required": [
                         "entry_id",
                         "revision",
+                        "link",
                         "version",
                         "content_base64"
                       ],
@@ -16674,6 +16680,10 @@
                         "revision": {
                           "type": "integer",
                           "minimum": 1
+                        },
+                        "link": {
+                          "type": "string",
+                          "description": "Ready-to-paste Markdown deep link that opens the document in Conn\u2019s Files viewer."
                         },
                         "version": {
                           "$ref": "#/components/schemas/ProjectDocumentVersion"
@@ -28494,6 +28504,10 @@
                 "type": "null"
               }
             ]
+          },
+          "link": {
+            "type": "string",
+            "description": "Ready-to-paste Markdown deep link that opens a file document in Conn\u2019s Files viewer. Omitted for folders."
           }
         }
       },

@@ -1101,11 +1101,13 @@ async fn a_blocked_review_parks_and_task_start_with_evidence_reviews_the_same_co
     let Step::Agent(ActiveAgent {
         id: reviewer,
         turn: Turn::Accepted { run_id, .. },
+        handoffs,
         ..
     }) = store::workflow(group.id).await.unwrap().unwrap().step
     else {
         panic!("expected the accepted review")
     };
+    let handoff = handoffs.last().expect("the review's handoff ID").clone();
     let thread_id = store::agent(reviewer)
         .await
         .unwrap()
@@ -1128,6 +1130,10 @@ async fn a_blocked_review_parks_and_task_start_with_evidence_reviews_the_same_co
         "reason": "Swamp proof-verify runs only on the fan-out hosts.",
         "required_evidence": ["swamp proof-verify task/start"],
     });
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(handoff.clone(), ReceiptFile::Present(receipt.to_string()));
     fake.calls.lock().unwrap().clear();
     observe(
         Arc::clone(&host),
@@ -1137,16 +1143,11 @@ async fn a_blocked_review_parks_and_task_start_with_evidence_reviews_the_same_co
     .unwrap();
     observe(
         Arc::clone(&host),
-        &obs(
-            "settled",
-            crate::workflow::tests::settled(
-                &run_id,
-                &[(&run_id, ReceiptFile::Present(receipt.to_string()))],
-            ),
-        ),
+        &obs("settled", crate::workflow::tests::settled(&run_id, &[]).0),
     )
     .await
     .unwrap();
+    assert_eq!(*fake.receipt_reads.lock().unwrap(), [handoff]);
     park::settled().await;
 
     // The receipt pauses the review and the task instance parks: no turn is sent for the held review.

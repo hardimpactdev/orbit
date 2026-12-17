@@ -30,11 +30,13 @@ ALLOWED_RUNNERS = frozenset({POOL, HOSTED_FALLBACK})
 WALL_CLOCK_TIMEOUT_SECS = 10
 
 # (github_output_key, lease_job_id, priority) — highest-speedup / critical-path jobs first.
+# `rust`, `conn-server-test`, and `conn-checks-api` decide most PR/merge-group runs and benefit
+# most from warm caches; `conn-server-musl` gains ~1.2m warm and ranks behind them.
 LINUX_JOBS = (
-    ("runner_conn_server_test", "conn-server-test", 100),
-    ("runner_conn_server_musl", "conn-server-musl", 95),
-    ("runner_rust", "rust", 90),
-    ("runner_conn_checks_api", "conn-checks-api", 85),
+    ("runner_rust", "rust", 100),
+    ("runner_conn_server_test", "conn-server-test", 95),
+    ("runner_conn_checks_api", "conn-checks-api", 90),
+    ("runner_conn_server_musl", "conn-server-musl", 80),
     ("runner_nats", "nats", 60),
     ("runner_conn_server_lint", "conn-server-lint", 50),
     ("runner_conn_server_flows", "conn-server-flows", 40),

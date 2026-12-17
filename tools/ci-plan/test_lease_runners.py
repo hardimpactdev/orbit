@@ -74,10 +74,10 @@ class LeaseRunnersTests(unittest.TestCase):
         self.assertEqual(
             ids,
             [
-                "conn-server-test",
-                "conn-server-musl",
                 "rust",
+                "conn-server-test",
                 "conn-checks-api",
+                "conn-server-musl",
                 "nats",
                 "conn-server-lint",
                 "conn-server-flows",

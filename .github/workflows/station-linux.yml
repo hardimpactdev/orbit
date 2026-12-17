@@ -8,9 +8,10 @@ name: Linux Station
 # - Select: tools/ci-plan/station.py select, the same decision ci.yml's pull request and merge group
 #   check uses (release_selection.station_linux). An uncertain selection counts as selected.
 # - Protected checks: before publication, github.py station-checks requires ci.yml's own run for
-#   this main push (latest run and attempt, waiting while it is pending) to have passed Required
-#   checks, and the canonical merge-group ci.yml run that tested exactly this commit (or exactly its
-#   tree) to have passed Required checks, Checks verdict and the Linux Station check. No waiver.
+#   this main push (latest run and attempt, waiting while it is pending) to have passed Checks
+#   verdict, and the canonical merge-group ci.yml run that tested exactly this commit (or its
+#   validated Station ancestor in a mixed batch) to have passed Required checks, Checks verdict
+#   and the Linux Station check. No waiver.
 # - Build: station-linux-build.yml, the same build and verification pull requests must pass, once.
 # - Publish: the only job with contents: write. It takes this run attempt's artifact only and
 #   uploads through github.py station-publish, which refuses before any write while builds-main is
@@ -116,7 +117,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Protected checks for \`$GITHUB_SHA\`"
-            echo "ci.yml main push run $(sed -n 's/^main_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^main_attempt=//p' "$RUNNER_TEMP/checks"): Required checks passed"
+            echo "ci.yml main push run $(sed -n 's/^main_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^main_attempt=//p' "$RUNNER_TEMP/checks"): Checks verdict passed"
             echo "Linux Station validated by ci.yml merge-group run $(sed -n 's/^merge_group_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^merge_group_attempt=//p' "$RUNNER_TEMP/checks") of \`$(sed -n 's/^merge_group_sha=//p' "$RUNNER_TEMP/checks")\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Report the failed stage

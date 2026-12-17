@@ -57,15 +57,27 @@ SELF_HOSTED_TRUST_CONDITION = (
     " && github.triggering_actor == github.actor)))))"
     " || (github.event_name == 'pull_request'"
     " && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'"
-    " && github.event.pull_request.user.type == 'Bot'"
+    " && ((github.event.pull_request.user.type == 'Bot'"
     " && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'"
-    " && github.event.pull_request.user.id == 331678173"
-    " && github.actor == 'orbit-nckrtl[bot]'"
+    " && github.event.pull_request.user.id == 331678173)"
+    " || (github.event.pull_request.user.type == 'User'"
+    " && github.event.pull_request.user.login != ''"
+    " && !endsWith(github.event.pull_request.user.login, '[bot]')"
+    " && github.event.pull_request.user.id == 18613261))"
+    " && ((github.actor == 'orbit-nckrtl[bot]'"
     " && github.actor_id == '331678173'"
     " && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl')"
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'orbit-nckrtl[bot]'"
     " && github.event.sender.id == 331678173)"
+    " || (github.actor != ''"
+    " && !endsWith(github.actor, '[bot]')"
+    " && github.actor_id == '18613261'"
+    " && github.triggering_actor != ''"
+    " && !endsWith(github.triggering_actor, '[bot]')"
+    " && github.triggering_actor == github.actor"
+    " && github.event.sender.type == 'User'"
+    " && github.event.sender.id == 18613261)))"
     " || (github.event_name == 'push'"
     " && github.ref == 'refs/heads/main'"
     " && github.actor == 'github-merge-queue[bot]'"
@@ -143,6 +155,7 @@ def _self_hosted_release_mac_runs_on(flag_var, runner_label):
 
 
 ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
+ORBIT_STUDIO_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-studio")
 ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 ORBIT_LINUX_RELEASE_RUNS_ON = _self_hosted_main_linux_release_runs_on("ORBIT_LINUX_RELEASE_CI_ENABLED", "orbit-linux-release")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
@@ -150,7 +163,7 @@ REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("conn-gpui-checks.yml", "macos"): ORBIT_NICK_RUNS_ON,
     ("conn-ios-checks.yml", "apple"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
-    ("apple-signing-inputs.yml", "build-commander"): ORBIT_NICK_RUNS_ON,
+    ("apple-signing-inputs.yml", "build-commander"): ORBIT_STUDIO_RUNS_ON,
     ("ci.yml", "rust"): _self_hosted_linux_runs_on(
         "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust == 'orbit-linux'"
     ),
@@ -625,9 +638,10 @@ class WorkflowTests(unittest.TestCase):
         )
         for (wf_name, job_name), expected_expr in REVIEWED_PR_SELF_HOSTED_RUNS_ON.items():
             is_linux = "'orbit-linux'" in expected_expr
+            is_studio = "'orbit-studio'" in expected_expr
             flag_var = "ORBIT_LINUX_CI_ENABLED" if is_linux else "ORBIT_NICK_CI_ENABLED"
             other_flag_var = "ORBIT_NICK_CI_ENABLED" if is_linux else "ORBIT_MINI_VM_ENABLED"
-            runner_label = "orbit-linux" if is_linux else "orbit-nick"
+            runner_label = "orbit-linux" if is_linux else ("orbit-studio" if is_studio else "orbit-nick")
             other_runner_label = "orbit-nick" if is_linux else "orbit-mini-vm"
             self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
             # Never derive runner labels directly from caller inputs or upstream job outputs:
@@ -680,17 +694,17 @@ class WorkflowTests(unittest.TestCase):
                     1,
                 ),
                 expected_expr.replace(
-                    "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
-                    "|| (github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot'",
+                    "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && ((github.event.pull_request.user.type == 'Bot'",
+                    "|| (github.event_name == 'pull_request' && ((github.event.pull_request.user.type == 'Bot'",
                 ),
                 expected_expr.replace(
-                    "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
-                    "|| ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+                    "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && ((github.event.pull_request.user.type == 'Bot'",
+                    "|| ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && ((github.event.pull_request.user.type == 'Bot'",
                 ),
-                expected_expr.replace("&& github.event.pull_request.user.type == 'Bot' ", ""),
+                expected_expr.replace("github.event.pull_request.user.type == 'Bot' && ", ""),
                 expected_expr.replace("&& github.event.pull_request.user.login == 'orbit-nckrtl[bot]' ", ""),
-                expected_expr.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
-                expected_expr.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace(" && github.event.pull_request.user.id == 331678173", ""),
+                expected_expr.replace("github.actor == 'orbit-nckrtl[bot]' && ", ""),
                 expected_expr.replace("&& github.actor_id == '331678173' ", ""),
                 expected_expr.replace("&& (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') ", ""),
                 expected_expr.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' ", "&& github.event.sender.login == 'orbit-nckrtl[bot]' "),
@@ -865,7 +879,7 @@ class WorkflowTests(unittest.TestCase):
             ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
             ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
             ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
-            ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
+            ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("ci.yml", "rust", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust": "orbit-linux"}),
             ("ci.yml", "rust-clippy", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust_clippy": "orbit-linux"}),
             ("ci.yml", "nats", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_nats": "orbit-linux"}),
@@ -1006,6 +1020,40 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(str(eval_github_expression(expr, owner_bot_pr_rerun)), target_runner)
                 self.assertEqual(
                     str(eval_github_expression(expr, official_app_bot_pr | {"github.triggering_actor": "NCKRTL"})),
+                    target_runner,
+                )
+                # Mixed owner (18613261) / official app bot (331678173) same-repo PR pairings -> target_runner
+                self.assertEqual(
+                    str(eval_github_expression(expr, official_app_bot_pr | {
+                        "github.actor": "nckrtl",
+                        "github.actor_id": "18613261",
+                        "github.triggering_actor": "nckrtl",
+                        "github.event.sender.type": "User",
+                        "github.event.sender.login": "nckrtl",
+                        "github.event.sender.id": 18613261,
+                    })),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(expr, verified_id_pr | {
+                        "github.actor": "orbit-nckrtl[bot]",
+                        "github.actor_id": "331678173",
+                        "github.triggering_actor": "orbit-nckrtl[bot]",
+                        "github.event.sender.type": "Bot",
+                        "github.event.sender.login": "orbit-nckrtl[bot]",
+                        "github.event.sender.id": 331678173,
+                    })),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(expr, verified_id_pr | {
+                        "github.actor": "orbit-nckrtl[bot]",
+                        "github.actor_id": "331678173",
+                        "github.triggering_actor": "nckrtl",
+                        "github.event.sender.type": "Bot",
+                        "github.event.sender.login": "orbit-nckrtl[bot]",
+                        "github.event.sender.id": 331678173,
+                    })),
                     target_runner,
                 )
                 self.assertEqual(str(eval_github_expression(expr, push_base)), target_runner)
@@ -1354,13 +1402,13 @@ class WorkflowTests(unittest.TestCase):
                     ("mismatched trigger: missing triggering_actor on official app bot PR", {
                         k: v for k, v in official_app_bot_pr.items() if k != "github.triggering_actor"
                     }),
-                    ("mismatched trigger: human acting on official app bot PR", official_app_bot_pr | {
-                        "github.actor": "nckrtl",
-                        "github.actor_id": "18613261",
-                        "github.triggering_actor": "nckrtl",
+                    ("mismatched trigger: non-owner human acting on official app bot PR", official_app_bot_pr | {
+                        "github.actor": "maintainer",
+                        "github.actor_id": "42424242",
+                        "github.triggering_actor": "maintainer",
                         "github.event.sender.type": "User",
-                        "github.event.sender.login": "nckrtl",
-                        "github.event.sender.id": 18613261,
+                        "github.event.sender.login": "maintainer",
+                        "github.event.sender.id": 42424242,
                     }),
                     ("mismatched trigger: official app bot acting on OWNER human PR", pr_base | {
                         "github.actor": "orbit-nckrtl[bot]",
@@ -1370,7 +1418,17 @@ class WorkflowTests(unittest.TestCase):
                         "github.event.sender.login": "orbit-nckrtl[bot]",
                         "github.event.sender.id": 331678173,
                     }),
-                    ("mismatched trigger: official app bot acting on verified human PR", verified_id_pr | {
+                    ("mismatched trigger: owner acting on official app bot fork PR", official_app_bot_pr | {
+                        "github.event.pull_request.head.repo.full_name": "outsider/orbit",
+                        "github.actor": "nckrtl",
+                        "github.actor_id": "18613261",
+                        "github.triggering_actor": "nckrtl",
+                        "github.event.sender.type": "User",
+                        "github.event.sender.login": "nckrtl",
+                        "github.event.sender.id": 18613261,
+                    }),
+                    ("mismatched trigger: official app bot acting on verified human fork PR", verified_id_pr | {
+                        "github.event.pull_request.head.repo.full_name": "outsider/orbit",
                         "github.actor": "orbit-nckrtl[bot]",
                         "github.actor_id": "331678173",
                         "github.triggering_actor": "orbit-nckrtl[bot]",
@@ -2378,7 +2436,7 @@ class WorkflowTests(unittest.TestCase):
         macOS 27 arm64 image) — with the nine reviewed self-hosted macOS CI/release jobs opting into
         orbit-nick only under their reviewed expressions — checks that it got macOS 27
         with the macOS 27 SDK, and keeps compiled caches to 27. The apps' minimums are 27.0."""
-        for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 ", "orbit-mini-vm", "orbit-nick"):
+        for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 ", "orbit-mini-vm", "orbit-nick", "orbit-studio"):
             self.assertIsNone(HOSTED_RUNNER_RE.fullmatch(label), label)
         apple = []
         for path in sorted(WORKFLOWS.glob("*.yml")):
@@ -2412,7 +2470,7 @@ class WorkflowTests(unittest.TestCase):
                                  "macos-cache-warmup.yml gpui-cache", "macos-cache-warmup.yml ios-cache",
                                  "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
-                         ["ubuntu-26.04", "xcode-27", "orbit-nick"])
+                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-studio"])
         ios = ROOT / "conn/apps/ios"
         self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
         self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),
@@ -2707,7 +2765,8 @@ class WorkflowTests(unittest.TestCase):
         )
         for job_name, job in jobs.items():
             if job_name.startswith("build-"):
-                self.assertEqual(job["runs-on"], ORBIT_NICK_RUNS_ON, job_name)
+                expected_runs_on = ORBIT_STUDIO_RUNS_ON if job_name == "build-commander" else ORBIT_NICK_RUNS_ON
+                self.assertEqual(job["runs-on"], expected_runs_on, job_name)
                 self.assertEqual(job["permissions"], {"contents": "read"}, job_name)
             elif job_name.startswith("attest-"):
                 self.assertEqual(job["runs-on"], "ubuntu-24.04", job_name)
@@ -3066,7 +3125,7 @@ class WorkflowTests(unittest.TestCase):
             s for s in self.jobs["publish"]["steps"]
             if str(s.get("uses", "")).startswith("actions/download-artifact@")
         )
-        self.assertEqual(bin_upload["with"]["name"], "release-${{ matrix.binary }}-attempt-${{ github.run_attempt }}")
+        self.assertEqual(bin_upload["with"]["name"], "release-linux-attempt-${{ github.run_attempt }}")
         self.assertNotIn("overwrite", bin_upload["with"])
         self.assertEqual(darwin_upload["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}")
         self.assertNotIn("overwrite", darwin_upload["with"])

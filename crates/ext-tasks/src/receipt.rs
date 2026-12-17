@@ -1,6 +1,6 @@
-//! Typed receipts carried by Conn turn completion.
+//! Typed receipts the agent writes under a handoff ID, as the node reads them.
 
-use orbit_proto::conn::ReceiptFile;
+use orbit_proto::conn::{MAX_RECEIPT_BYTES, ReceiptFile};
 use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -163,8 +163,6 @@ fn evidence<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D
         .collect()
 }
 
-/// The largest receipt read, in bytes, as the node reads it.
-const MAX_RECEIPT_BYTES: usize = 128 * 1024;
 /// The longest diagnosis of one receipt shown to an agent or on a task, in UTF-8 bytes.
 pub(crate) const MAX_DIAGNOSIS: usize = 300;
 
@@ -174,7 +172,7 @@ pub(crate) fn read<T: for<'de> Deserialize<'de>>(file: &ReceiptFile) -> Result<T
         ReceiptFile::Missing => Err("the receipt file is missing".into()),
         ReceiptFile::Unreadable => Err("the receipt file could not be read".into()),
         ReceiptFile::Invalid => {
-            Err("the receipt file is larger than 128 KiB, too large to relay once JSON-encoded (for example many control characters), or not UTF-8 text".into())
+            Err("the receipt file is larger than 128 KiB or not UTF-8 text".into())
         }
         ReceiptFile::Present(text) if text.len() > MAX_RECEIPT_BYTES => {
             Err("the receipt file is larger than 128 KiB".into())

@@ -9,11 +9,16 @@
 //! built in, so an arm64 Mac never activates an unsigned, tampered, or ad-hoc agent.
 
 use std::ffi::OsString;
-use std::io;
+use std::fs;
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, lchown};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+use orbit_command::{BoundedCommand, Overflow};
+use uuid::Uuid;
 
 use super::swap::{self, Host, Plan, output, quiet};
 use super::{Health, Node, SWAP_ARG, abandon, plan_path, runtime, start_with};
@@ -21,15 +26,25 @@ use crate::{ToolError, write_file};
 
 /// The agent's LaunchDaemon label when `ORBIT_AGENT_UNIT` is not set.
 pub const DEFAULT_UNIT: &str = "dev.hardimpact.orbit-agent";
-/// Orbit.app's bundle identifier used for macOS Login Items & Extensions attribution.
-const ASSOCIATED_BUNDLE_ID: &str = "dev.hardimpact.orbit";
+/// Orbit Agent's bundle identifier used for macOS Login Items & Extensions attribution.
+const ASSOCIATED_BUNDLE_ID: &str = "dev.hardimpact.orbit-agent";
 /// The agent's own folder on macOS.
 pub const RUNTIME: &str = "/opt/orbit-agent";
 /// Where the swap logs when the folder exists; otherwise it logs in the agent's state folder.
 const LOG_DIR: &str = "/Library/Logs/Orbit";
 const LOG_FILE: &str = "agent-install-swap.log";
-/// How long a booted-out swap job may take to leave launchd before the new one is bootstrapped.
+/// System LaunchDaemons directory containing `<unit>.plist`.
+const LAUNCH_DAEMONS_DIR: &str = "/Library/LaunchDaemons";
+/// LaunchServices registration binary used (best-effort) to index `Orbit Agent.app` under `/opt`.
+const LSREGISTER_PATH: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+const LSREGISTER_LIMIT: Duration = Duration::from_secs(15);
+const PLUTIL_PATH: &str = "/usr/bin/plutil";
+const MAX_PLIST_BYTES: u64 = 256 * 1024;
+const PLIST_MODE: u32 = 0o644;
+/// How long a booted-out job may take to leave launchd before the new one is bootstrapped.
 const BOOTOUT_WAIT: Duration = Duration::from_secs(5);
+const BOOTSTRAP_ATTEMPTS: usize = 5;
+const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// The agent's LaunchDaemon label: `ORBIT_AGENT_UNIT`, or [`DEFAULT_UNIT`].
 pub fn unit() -> String {
@@ -98,6 +113,12 @@ pub(super) fn verify_binary(binary: &Path) -> Result<(), ToolError> {
     super::macos_signature::verify_binary(binary)
 }
 
+/// Requires a valid Apple Developer ID Application signature, `Info.plist`, and `Orbit.icns`
+/// matching the `Orbit Agent.app` signing policy before activation.
+pub(super) fn verify_app_bundle(app_dir: &Path) -> Result<(), ToolError> {
+    super::macos_signature::verify_app_bundle(app_dir)
+}
+
 /// The swap's job as the answer names it.
 pub(super) fn swap_job(node: &Node) -> String {
     node.swap_unit.clone()
@@ -127,7 +148,7 @@ fn xml_escape(text: &str) -> String {
 
 /// The one-shot LaunchDaemon that runs `plan`'s swap from the running version's binary with its own plan file.
 fn swap_plist(node: &Node, plan: &Plan, log: &Path) -> String {
-    let program = runtime::agent(&plan.root, &plan.previous);
+    let program = runtime::version_executable(&plan.root, &plan.previous);
     let plan_file = plan_path(&node.state, plan.id);
     let arguments = [
         program.to_string_lossy(),
@@ -216,6 +237,9 @@ fn remove_plist(path: &Path) {
 pub(super) fn swap_host(plan: &Plan) -> LaunchdHost {
     LaunchdHost {
         state: plan.state.clone(),
+        launch_daemons_dir: PathBuf::from(LAUNCH_DAEMONS_DIR),
+        plist_backup: None,
+        pending_reload: false,
     }
 }
 
@@ -310,13 +334,694 @@ fn all_pids() -> io::Result<Vec<u32>> {
         .collect())
 }
 
+struct PlistBackup {
+    path: PathBuf,
+    original_bytes: Vec<u8>,
+}
+
 /// The real Mac: launchd and `proc_pidpath`.
 pub struct LaunchdHost {
     state: PathBuf,
+    launch_daemons_dir: PathBuf,
+    plist_backup: Option<PlistBackup>,
+    pending_reload: bool,
+}
+
+fn register_app_bundle(app_dir: &Path) {
+    let mut command = BoundedCommand::new(LSREGISTER_PATH, LSREGISTER_LIMIT);
+    command
+        .arg("-f")
+        .arg(app_dir)
+        .discard_stdout()
+        .discard_stderr();
+    match command.run() {
+        Ok(out) if out.success() => {
+            tracing::info!(
+                bundle = %app_dir.display(),
+                "registered Orbit Agent.app with LaunchServices"
+            );
+        }
+        Ok(out) => {
+            tracing::warn!(
+                bundle = %app_dir.display(),
+                status = ?out.code(),
+                "lsregister exited non-zero; continuing best-effort"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                bundle = %app_dir.display(),
+                %err,
+                "lsregister could not run; continuing best-effort"
+            );
+        }
+    }
+}
+
+fn read_regular_plist(path: &Path) -> io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "{} must be a regular plist file, not a symlink",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_PLIST_BYTES {
+        return Err(io::Error::other(format!(
+            "{} exceeds maximum plist size ({MAX_PLIST_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PLIST_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PLIST_BYTES {
+        return Err(io::Error::other(format!(
+            "{} exceeds maximum plist size ({MAX_PLIST_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn plist_bytes_to_xml(path: &Path, raw: &[u8]) -> Result<String, String> {
+    if raw.starts_with(b"bplist") {
+        let mut command = BoundedCommand::new(PLUTIL_PATH, super::COMMAND_LIMIT);
+        command
+            .args(["-convert", "xml1", "-o", "-"])
+            .arg(path)
+            .output_limit(MAX_PLIST_BYTES as usize)
+            .on_overflow(Overflow::Kill);
+        let out = command
+            .run()
+            .map_err(|err| format!("plutil could not convert {}: {err}", path.display()))?;
+        if !out.success() {
+            return Err(format!("plutil failed to convert {}", path.display()));
+        }
+        return Ok(out.stdout_lossy());
+    }
+    String::from_utf8(raw.to_vec())
+        .map_err(|_| format!("{} is not valid UTF-8 XML plist", path.display()))
+}
+
+fn write_launchd_plist_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(io::Error::other(format!(
+                "{} must be a regular plist file, not a symlink",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("plist path has no parent directory"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("invalid plist filename"))?;
+    let staged = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PLIST_MODE)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&staged)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::set_permissions(&staged, fs::Permissions::from_mode(PLIST_MODE))?;
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        if unsafe { libc::geteuid() } == 0 {
+            lchown(&staged, Some(0), Some(0))?;
+        }
+        fs::rename(&staged, path)?;
+        fs::File::open(parent)?.sync_all()
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    write_res
+}
+
+fn xml_unescape(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return Err("malformed XML entity in LaunchDaemon plist".into());
+        };
+        match &after[..semi] {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            other => {
+                return Err(format!(
+                    "unsupported XML entity &{other}; in LaunchDaemon plist"
+                ));
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+#[derive(Debug)]
+struct TopLevelEntry {
+    key: String,
+    val_tag: String,
+    val_start: usize,
+    val_end: usize,
+}
+
+/// Scans top-level `<key>...</key>` + value spans inside the root `<dict>` of an XML plist.
+/// Returns `(entries, root_dict_close_offset)`.
+fn parse_root_dict(xml: &str) -> Result<(Vec<TopLevelEntry>, usize), String> {
+    let Some(plist_pos) = xml.find("<plist") else {
+        return Err("LaunchDaemon plist missing <plist> root".into());
+    };
+    let Some(plist_gt) = xml[plist_pos..].find('>') else {
+        return Err("LaunchDaemon plist has malformed <plist> tag".into());
+    };
+    let after_plist = plist_pos + plist_gt + 1;
+    let Some(rel_dict) = xml[after_plist..].find("<dict>") else {
+        return Err("LaunchDaemon plist missing top-level <dict>".into());
+    };
+    let mut pos = after_plist + rel_dict + "<dict>".len();
+    let mut entries = Vec::new();
+
+    while pos < xml.len() {
+        let Some(rel_lt) = xml[pos..].find('<') else {
+            break;
+        };
+        let tag_start = pos + rel_lt;
+        if xml[tag_start..].starts_with("<!--") {
+            let Some(end_c) = xml[tag_start + 4..].find("-->") else {
+                return Err("unclosed XML comment in LaunchDaemon plist".into());
+            };
+            pos = tag_start + 4 + end_c + 3;
+            continue;
+        }
+        let Some(rel_gt) = xml[tag_start..].find('>') else {
+            return Err("unclosed XML tag in LaunchDaemon plist".into());
+        };
+        let tag_end = tag_start + rel_gt + 1;
+        let tag_inner = xml[tag_start + 1..tag_end - 1].trim();
+        if tag_inner == "/dict" {
+            return Ok((entries, tag_start));
+        }
+        if tag_inner != "key" {
+            return Err(format!(
+                "expected <key> in LaunchDaemon plist root <dict>, found <{tag_inner}>"
+            ));
+        }
+        let Some(rel_close_key) = xml[tag_end..].find("</key>") else {
+            return Err("unclosed <key> in LaunchDaemon plist".into());
+        };
+        let key = xml_unescape(&xml[tag_end..tag_end + rel_close_key])?;
+        let after_key = tag_end + rel_close_key + "</key>".len();
+        let (val_tag, val_start, val_end) = scan_xml_element(xml, after_key)?;
+        entries.push(TopLevelEntry {
+            key,
+            val_tag,
+            val_start,
+            val_end,
+        });
+        pos = val_end;
+    }
+
+    Err("unclosed root <dict> in LaunchDaemon plist".into())
+}
+
+/// Scans one complete XML element starting at or after `from`, returning `(tag_name, start, end)`.
+fn scan_xml_element(xml: &str, mut pos: usize) -> Result<(String, usize, usize), String> {
+    loop {
+        let Some(rel_lt) = xml[pos..].find('<') else {
+            return Err("unexpected end of LaunchDaemon plist waiting for value".into());
+        };
+        let start = pos + rel_lt;
+        if xml[start..].starts_with("<!--") {
+            let Some(end_c) = xml[start + 4..].find("-->") else {
+                return Err("unclosed XML comment in LaunchDaemon plist".into());
+            };
+            pos = start + 4 + end_c + 3;
+            continue;
+        }
+        let Some(rel_gt) = xml[start..].find('>') else {
+            return Err("unclosed XML tag in LaunchDaemon plist".into());
+        };
+        let first_end = start + rel_gt + 1;
+        let inner = xml[start + 1..first_end - 1].trim();
+        let self_closing = inner.ends_with('/');
+        let tag_name = inner
+            .trim_end_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        if tag_name.is_empty() || tag_name.starts_with('/') {
+            return Err(format!("unexpected tag <{inner}> in LaunchDaemon plist"));
+        }
+        if self_closing {
+            return Ok((tag_name, start, first_end));
+        }
+        let mut depth = 1usize;
+        let mut cursor = first_end;
+        while cursor < xml.len() {
+            let Some(next_lt) = xml[cursor..].find('<') else {
+                return Err(format!(
+                    "unclosed <{tag_name}> element in LaunchDaemon plist"
+                ));
+            };
+            let t_start = cursor + next_lt;
+            if xml[t_start..].starts_with("<!--") {
+                let Some(end_c) = xml[t_start + 4..].find("-->") else {
+                    return Err("unclosed XML comment in LaunchDaemon plist".into());
+                };
+                cursor = t_start + 4 + end_c + 3;
+                continue;
+            }
+            let Some(t_gt) = xml[t_start..].find('>') else {
+                return Err("unclosed XML tag in LaunchDaemon plist".into());
+            };
+            let t_end = t_start + t_gt + 1;
+            let t_inner = xml[t_start + 1..t_end - 1].trim();
+            let t_self_closing = t_inner.ends_with('/');
+            let t_is_closing = t_inner.starts_with('/');
+            let t_name = t_inner
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if !t_self_closing && t_name == tag_name {
+                if t_is_closing {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok((tag_name, start, t_end));
+                    }
+                } else {
+                    depth += 1;
+                }
+            }
+            cursor = t_end;
+        }
+        return Err(format!(
+            "unclosed <{tag_name}> element in LaunchDaemon plist"
+        ));
+    }
+}
+
+/// Parses `<string>...</string>` elements inside an `<array>...</array>` slice, returning
+/// `(unescaped_value, start_offset_in_xml, end_offset_in_xml)` for each item.
+fn parse_string_array(
+    xml: &str,
+    arr_start: usize,
+    arr_end: usize,
+) -> Result<Vec<(String, usize, usize)>, String> {
+    let slice = &xml[arr_start..arr_end];
+    if slice.trim_end().ends_with("/>") {
+        return Ok(Vec::new());
+    }
+    let Some(open_gt) = slice.find('>') else {
+        return Err("malformed <array> in LaunchDaemon plist".into());
+    };
+    let mut pos = arr_start + open_gt + 1;
+    let mut items = Vec::new();
+    while pos < arr_end {
+        let Some(rel_lt) = xml[pos..arr_end].find('<') else {
+            break;
+        };
+        let t_start = pos + rel_lt;
+        if xml[t_start..arr_end].starts_with("<!--") {
+            let Some(end_c) = xml[t_start + 4..arr_end].find("-->") else {
+                return Err("unclosed XML comment in <array>".into());
+            };
+            pos = t_start + 4 + end_c + 3;
+            continue;
+        }
+        let Some(rel_gt) = xml[t_start..arr_end].find('>') else {
+            return Err("unclosed XML tag in <array>".into());
+        };
+        let t_end = t_start + rel_gt + 1;
+        let inner = xml[t_start + 1..t_end - 1].trim();
+        if inner == "/array" {
+            break;
+        }
+        if inner == "string" {
+            let Some(rel_close) = xml[t_end..arr_end].find("</string>") else {
+                return Err("unclosed <string> inside <array>".into());
+            };
+            let close_end = t_end + rel_close + "</string>".len();
+            let val = xml_unescape(&xml[t_end..t_end + rel_close])?;
+            items.push((val, t_start, close_end));
+            pos = close_end;
+        } else {
+            let (_, _, elem_end) = scan_xml_element(xml, t_start)?;
+            pos = elem_end;
+        }
+    }
+    Ok(items)
+}
+
+/// Reconciles an existing LaunchDaemon XML plist for an `Orbit Agent.app` activation.
+///
+/// Ensures:
+/// 1. `ProgramArguments[0]` equals `expected_program` (preserving any trailing arguments).
+/// 2. `AssociatedBundleIdentifiers` contains `dev.hardimpact.orbit-agent`.
+/// 3. All other keys (`EnvironmentVariables`, `StandardOutPath`, `StandardErrorPath`,
+///    `KeepAlive`, `RunAtLoad`, `Label`, etc.) are preserved verbatim.
+///
+/// Returns `Ok(None)` when the plist is already converged (idempotent no-op), or `Ok(Some(xml))`
+/// with the updated XML plist when changes are needed.
+pub(crate) fn reconcile_launchd_plist(
+    xml: &str,
+    expected_program: &str,
+) -> Result<Option<String>, String> {
+    let (entries, dict_close) = parse_root_dict(xml)?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+
+    // 1. Reconcile ProgramArguments[0].
+    let Some(prog_entry) = entries.iter().find(|e| e.key == "ProgramArguments") else {
+        return Err("LaunchDaemon plist is missing ProgramArguments".into());
+    };
+    if prog_entry.val_tag != "array" {
+        return Err("LaunchDaemon plist ProgramArguments is not an <array>".into());
+    }
+    let prog_args = parse_string_array(xml, prog_entry.val_start, prog_entry.val_end)?;
+    let Some((first_arg, first_start, first_end)) = prog_args.first() else {
+        return Err("LaunchDaemon plist ProgramArguments array is empty".into());
+    };
+    if first_arg != expected_program {
+        edits.push((
+            *first_start,
+            *first_end,
+            format!("<string>{}</string>", xml_escape(expected_program)),
+        ));
+    }
+
+    // 2. Reconcile AssociatedBundleIdentifiers.
+    match entries
+        .iter()
+        .find(|e| e.key == "AssociatedBundleIdentifiers")
+    {
+        Some(assoc) if assoc.val_tag == "array" => {
+            let existing = parse_string_array(xml, assoc.val_start, assoc.val_end)?;
+            if !existing
+                .iter()
+                .any(|(val, _, _)| val == ASSOCIATED_BUNDLE_ID)
+            {
+                let mut rebuilt = String::from("<array>\n        <string>");
+                rebuilt.push_str(&xml_escape(ASSOCIATED_BUNDLE_ID));
+                rebuilt.push_str("</string>\n");
+                for (val, _, _) in existing {
+                    rebuilt.push_str("        <string>");
+                    rebuilt.push_str(&xml_escape(&val));
+                    rebuilt.push_str("</string>\n");
+                }
+                rebuilt.push_str("    </array>");
+                edits.push((assoc.val_start, assoc.val_end, rebuilt));
+            }
+        }
+        Some(assoc) if assoc.val_tag == "string" => {
+            let slice = &xml[assoc.val_start..assoc.val_end];
+            let existing_val = slice
+                .strip_prefix("<string>")
+                .and_then(|s| s.strip_suffix("</string>"))
+                .ok_or_else(|| "malformed AssociatedBundleIdentifiers <string>".to_owned())
+                .and_then(xml_unescape)?;
+            if existing_val != ASSOCIATED_BUNDLE_ID {
+                let rebuilt = format!(
+                    "<array>\n        <string>{}</string>\n        <string>{}</string>\n    </array>",
+                    xml_escape(ASSOCIATED_BUNDLE_ID),
+                    xml_escape(&existing_val),
+                );
+                edits.push((assoc.val_start, assoc.val_end, rebuilt));
+            }
+        }
+        Some(_) => {
+            return Err(
+                "LaunchDaemon plist AssociatedBundleIdentifiers has unexpected type".into(),
+            );
+        }
+        None => {
+            let insertion = format!(
+                "    <key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>{}</string>\n    </array>\n",
+                xml_escape(ASSOCIATED_BUNDLE_ID),
+            );
+            edits.push((dict_close, dict_close, insertion));
+        }
+    }
+
+    if edits.is_empty() {
+        return Ok(None);
+    }
+
+    // Apply edits from end to start so byte offsets remain valid.
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    let mut updated = xml.to_owned();
+    for (start, end, replacement) in edits {
+        updated.replace_range(start..end, &replacement);
+    }
+
+    // Self-consistency check: reconciled output must parse cleanly and require zero further edits.
+    if reconcile_launchd_plist_converged(&updated, expected_program)? {
+        Ok(Some(updated))
+    } else {
+        Err("reconciled LaunchDaemon plist failed self-consistency check".into())
+    }
+}
+
+fn reconcile_launchd_plist_converged(xml: &str, expected_program: &str) -> Result<bool, String> {
+    let (entries, _) = parse_root_dict(xml)?;
+    let Some(prog) = entries.iter().find(|e| e.key == "ProgramArguments") else {
+        return Ok(false);
+    };
+    let args = parse_string_array(xml, prog.val_start, prog.val_end)?;
+    if args.first().map(|(s, _, _)| s.as_str()) != Some(expected_program) {
+        return Ok(false);
+    }
+    let Some(assoc) = entries
+        .iter()
+        .find(|e| e.key == "AssociatedBundleIdentifiers")
+    else {
+        return Ok(false);
+    };
+    if assoc.val_tag == "array" {
+        let ids = parse_string_array(xml, assoc.val_start, assoc.val_end)?;
+        Ok(ids.iter().any(|(s, _, _)| s == ASSOCIATED_BUNDLE_ID))
+    } else if assoc.val_tag == "string" {
+        let slice = &xml[assoc.val_start..assoc.val_end];
+        let val = slice
+            .strip_prefix("<string>")
+            .and_then(|s| s.strip_suffix("</string>"))
+            .ok_or_else(|| "malformed AssociatedBundleIdentifiers <string>".to_owned())
+            .and_then(xml_unescape)?;
+        Ok(val == ASSOCIATED_BUNDLE_ID)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Reconciles an existing LaunchDaemon XML plist when downgrading/activating a legacy bare
+/// `bin/orbit-agent` build.
+///
+/// Only touches the plist when `ProgramArguments[0]` still points at the `Orbit Agent.app`
+/// executable (e.g., after a previous upgrade to `Orbit Agent.app`). In that case, rewrites
+/// `ProgramArguments[0]` back to `bare_program` (preserving trailing arguments and all other
+/// keys verbatim). Bare -> Bare stays a zero-touch no-op (`Ok(None)`).
+pub(crate) fn reconcile_launchd_plist_for_bare(
+    xml: &str,
+    bundle_current_program: &str,
+    bundle_live_program: &str,
+    bare_program: &str,
+) -> Result<Option<String>, String> {
+    let (entries, _) = parse_root_dict(xml)?;
+    let Some(prog_entry) = entries.iter().find(|e| e.key == "ProgramArguments") else {
+        return Err("LaunchDaemon plist is missing ProgramArguments".into());
+    };
+    if prog_entry.val_tag != "array" {
+        return Err("LaunchDaemon plist ProgramArguments is not an <array>".into());
+    }
+    let prog_args = parse_string_array(xml, prog_entry.val_start, prog_entry.val_end)?;
+    let Some((first_arg, first_start, first_end)) = prog_args.first() else {
+        return Err("LaunchDaemon plist ProgramArguments array is empty".into());
+    };
+    if first_arg != bundle_current_program && first_arg != bundle_live_program {
+        return Ok(None);
+    }
+    let mut updated = xml.to_owned();
+    updated.replace_range(
+        *first_start..*first_end,
+        &format!("<string>{}</string>", xml_escape(bare_program)),
+    );
+    let (recheck_entries, _) = parse_root_dict(&updated)?;
+    let Some(recheck_prog) = recheck_entries.iter().find(|e| e.key == "ProgramArguments") else {
+        return Err("reconciled bare LaunchDaemon plist failed self-consistency check".into());
+    };
+    let recheck_args = parse_string_array(&updated, recheck_prog.val_start, recheck_prog.val_end)?;
+    if recheck_args.first().map(|(s, _, _)| s.as_str()) == Some(bare_program) {
+        Ok(Some(updated))
+    } else {
+        Err("reconciled bare LaunchDaemon plist failed self-consistency check".into())
+    }
+}
+
+/// Reloads `unit` by booting out its current registration, waiting until launchd unloads it, and
+/// bootstrapping `plist_path` so macOS refreshes Login Items (`AssociatedBundleIdentifiers`) and
+/// `ProgramArguments`.
+fn reload_launchd_job(unit: &str, plist_path: &Path) -> bool {
+    let target = format!("system/{unit}");
+    let _ = quiet("launchctl", &["bootout", &target]);
+    let deadline = Instant::now() + BOOTOUT_WAIT;
+    while print(unit).is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let Some(plist_str) = plist_path.to_str() else {
+        return false;
+    };
+    for attempt in 0..BOOTSTRAP_ATTEMPTS {
+        if quiet("launchctl", &["bootstrap", "system", plist_str]) {
+            return true;
+        }
+        if attempt + 1 < BOOTSTRAP_ATTEMPTS {
+            std::thread::sleep(BOOTSTRAP_RETRY_DELAY);
+        }
+    }
+    false
+}
+
+impl LaunchdHost {
+    /// Reconciles the LaunchDaemon plist inside `self.launch_daemons_dir` for `root`/`unit`
+    /// without invoking `lsregister` (shared between production and unit tests).
+    fn reconcile_plist_file(
+        &mut self,
+        root: &Path,
+        unit: &str,
+        is_app_bundle: bool,
+    ) -> Result<bool, ToolError> {
+        if !valid_label(unit) {
+            return Err(ToolError::new(
+                "tool.agent_replace_failed",
+                format!("invalid LaunchDaemon label {unit:?}"),
+            ));
+        }
+        let plist_file = self.launch_daemons_dir.join(format!("{unit}.plist"));
+        let original_bytes = match read_regular_plist(&plist_file) {
+            Ok(bytes) => bytes,
+            Err(err) if !is_app_bundle && err.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(err) => {
+                return Err(ToolError::new(
+                    "tool.agent_replace_failed",
+                    format!("read LaunchDaemon plist {}: {err}", plist_file.display()),
+                ));
+            }
+        };
+        let xml = plist_bytes_to_xml(&plist_file, &original_bytes).map_err(|err| {
+            ToolError::new(
+                "tool.agent_replace_failed",
+                format!("parse LaunchDaemon plist: {err}"),
+            )
+        })?;
+        let bundle_current = root.join(runtime::CURRENT).join(runtime::APP_BUNDLE_AGENT);
+        let bundle_current_str = bundle_current.to_str().ok_or_else(|| {
+            ToolError::new(
+                "tool.agent_replace_failed",
+                "expected app bundle path is not valid UTF-8",
+            )
+        })?;
+        let updated_xml = if is_app_bundle {
+            reconcile_launchd_plist(&xml, bundle_current_str)
+        } else {
+            let bundle_live = runtime::live_app_bundle_agent(root);
+            let bundle_live_str = bundle_live.to_str().ok_or_else(|| {
+                ToolError::new(
+                    "tool.agent_replace_failed",
+                    "expected live app bundle path is not valid UTF-8",
+                )
+            })?;
+            let bare_current = root.join(runtime::CURRENT).join(runtime::AGENT);
+            let bare_current_str = bare_current.to_str().ok_or_else(|| {
+                ToolError::new(
+                    "tool.agent_replace_failed",
+                    "expected bare binary path is not valid UTF-8",
+                )
+            })?;
+            reconcile_launchd_plist_for_bare(
+                &xml,
+                bundle_current_str,
+                bundle_live_str,
+                bare_current_str,
+            )
+        }
+        .map_err(|err| {
+            ToolError::new(
+                "tool.agent_replace_failed",
+                format!("reconcile LaunchDaemon plist: {err}"),
+            )
+        })?;
+        let Some(updated_xml) = updated_xml else {
+            return Ok(false);
+        };
+        write_launchd_plist_atomic(&plist_file, updated_xml.as_bytes()).map_err(|err| {
+            ToolError::new(
+                "tool.agent_replace_failed",
+                format!("write LaunchDaemon plist {}: {err}", plist_file.display()),
+            )
+        })?;
+        self.plist_backup = Some(PlistBackup {
+            path: plist_file,
+            original_bytes,
+        });
+        self.pending_reload = true;
+        Ok(true)
+    }
+
+    /// Restores the pre-swap LaunchDaemon plist backup if reconciliation modified it.
+    fn restore_plist_backup(&mut self) -> Result<bool, ToolError> {
+        let Some(backup) = self.plist_backup.take() else {
+            return Ok(false);
+        };
+        write_launchd_plist_atomic(&backup.path, &backup.original_bytes).map_err(|err| {
+            ToolError::new(
+                "tool.agent_rollback_failed",
+                format!(
+                    "restore LaunchDaemon plist {}: {err}",
+                    backup.path.display()
+                ),
+            )
+        })?;
+        self.pending_reload = true;
+        Ok(true)
+    }
 }
 
 impl Host for LaunchdHost {
     fn restart(&mut self, unit: &str) -> bool {
+        if self.pending_reload {
+            self.pending_reload = false;
+            let plist_file = self.launch_daemons_dir.join(format!("{unit}.plist"));
+            return reload_launchd_job(unit, &plist_file);
+        }
         quiet("launchctl", &["kickstart", "-k", &format!("system/{unit}")])
     }
 
@@ -342,6 +1047,42 @@ impl Host for LaunchdHost {
 
     fn verify_fixed_binary(&mut self, binary: &Path) -> Result<(), ToolError> {
         verify_binary(binary)
+    }
+
+    fn verify_fixed_app_bundle(&mut self, app_dir: &Path) -> Result<(), ToolError> {
+        verify_app_bundle(app_dir)
+    }
+
+    fn prepare_launch_environment(&mut self, root: &Path, unit: &str) -> Result<(), ToolError> {
+        let has_bundle = runtime::live_has_app_bundle(root);
+        if has_bundle {
+            register_app_bundle(&runtime::live_app_bundle(root));
+        }
+        let changed = self.reconcile_plist_file(root, unit, has_bundle)?;
+        if changed {
+            if has_bundle {
+                tracing::info!(
+                    unit,
+                    "updated LaunchDaemon plist for Orbit Agent.app; will reload via bootout + bootstrap"
+                );
+            } else {
+                tracing::info!(
+                    unit,
+                    "reverted LaunchDaemon plist ProgramArguments to bin/orbit-agent; will reload via bootout + bootstrap"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_launch_environment(&mut self, unit: &str) -> Result<(), ToolError> {
+        if self.restore_plist_backup()? {
+            tracing::warn!(
+                unit,
+                "restored pre-swap LaunchDaemon plist backup; will reload via bootout + bootstrap"
+            );
+        }
+        Ok(())
     }
 
     fn now(&self) -> Instant {
@@ -473,7 +1214,7 @@ mod tests {
         assert!(plist.contains("<string>dev.hardimpact.orbit-agent-install</string>"));
         assert!(
             plist.contains(
-                "<key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>dev.hardimpact.orbit</string>\n    </array>"
+                "<key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>dev.hardimpact.orbit-agent</string>\n    </array>"
             ),
             "{plist}"
         );
@@ -523,5 +1264,193 @@ mod tests {
         let err = verify_binary(&binary).unwrap_err();
         assert_eq!(err.code, "tool.agent_signature_invalid");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const LEGACY_LAUNCHDAEMON_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.hardimpact.orbit-agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/orbit-agent/current/bin/orbit-agent</string>
+        <string>--state-dir</string>
+        <string>/Library/Application Support/Orbit/agent</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>ORBIT_STATE_DIR</key>
+        <string>/Library/Application Support/Orbit/agent</string>
+        <key>ORBIT_NODE</key>
+        <string>mini</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/Orbit/agent.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/Orbit/agent.err.log</string>
+</dict>
+</plist>
+"#;
+
+    #[test]
+    fn reconcile_launchd_plist_updates_program_injects_bundle_id_preserves_env_and_is_idempotent() {
+        let expected_prog = "/opt/orbit-agent/current/Orbit Agent.app/Contents/MacOS/orbit-agent";
+        let updated = reconcile_launchd_plist(LEGACY_LAUNCHDAEMON_PLIST, expected_prog)
+            .unwrap()
+            .expect("legacy plist must be reconciled");
+
+        assert!(updated.contains(&format!("<string>{expected_prog}</string>")));
+        assert!(!updated.contains("/opt/orbit-agent/current/bin/orbit-agent"));
+        // Trailing ProgramArguments are preserved.
+        assert!(updated.contains("<string>--state-dir</string>"));
+        assert!(updated.contains("<string>/Library/Application Support/Orbit/agent</string>"));
+        // AssociatedBundleIdentifiers injected.
+        assert!(updated.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(updated.contains("<string>dev.hardimpact.orbit-agent</string>"));
+        // All existing keys preserved verbatim.
+        assert!(
+            updated.contains("<key>Label</key>\n    <string>dev.hardimpact.orbit-agent</string>")
+        );
+        assert!(updated.contains("<key>EnvironmentVariables</key>"));
+        assert!(updated.contains("<key>ORBIT_NODE</key>\n        <string>mini</string>"));
+        assert!(updated.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(updated.contains("<key>KeepAlive</key>\n    <true/>"));
+        assert!(updated.contains("<string>/Library/Logs/Orbit/agent.log</string>"));
+        assert!(updated.contains("<string>/Library/Logs/Orbit/agent.err.log</string>"));
+
+        // Running reconcile again on the converged plist is an idempotent no-op!
+        assert_eq!(
+            reconcile_launchd_plist(&updated, expected_prog).unwrap(),
+            None
+        );
+
+        // If an older AssociatedBundleIdentifiers=["dev.hardimpact.orbit"] was present,
+        // dev.hardimpact.orbit-agent is prepended while keeping the old plist valid.
+        let old_assoc = LEGACY_LAUNCHDAEMON_PLIST.replace(
+            "</dict>\n</plist>",
+            "    <key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>dev.hardimpact.orbit</string>\n    </array>\n</dict>\n</plist>",
+        );
+        let updated_assoc = reconcile_launchd_plist(&old_assoc, expected_prog)
+            .unwrap()
+            .expect("old bundle id must be updated");
+        assert!(updated_assoc.contains("<string>dev.hardimpact.orbit-agent</string>"));
+        assert_eq!(
+            reconcile_launchd_plist(&updated_assoc, expected_prog).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn launchd_host_plist_reconcile_backup_rollback_and_symlink_refusal() {
+        let dir = std::env::temp_dir().join(format!("orbit-launchd-plist-{}", Uuid::new_v4()));
+        let daemons = dir.join("LaunchDaemons");
+        fs::create_dir_all(&daemons).unwrap();
+        let plist_path = daemons.join("dev.hardimpact.orbit-agent.plist");
+        fs::write(&plist_path, LEGACY_LAUNCHDAEMON_PLIST).unwrap();
+
+        let mut host = LaunchdHost {
+            state: dir.join("state"),
+            launch_daemons_dir: daemons.clone(),
+            plist_backup: None,
+            pending_reload: false,
+        };
+
+        // First reconcile updates file, saves backup, marks pending_reload.
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, true)
+                .unwrap()
+        );
+        assert!(host.pending_reload);
+        assert_eq!(
+            fs::metadata(&plist_path).unwrap().permissions().mode() & 0o777,
+            PLIST_MODE
+        );
+        let on_disk = fs::read_to_string(&plist_path).unwrap();
+        assert!(
+            on_disk.contains("/opt/orbit-agent/current/Orbit Agent.app/Contents/MacOS/orbit-agent")
+        );
+        assert!(on_disk.contains("dev.hardimpact.orbit-agent"));
+
+        // Second reconcile on converged plist is a no-op (does not re-arm pending_reload).
+        host.pending_reload = false;
+        assert!(
+            !host
+                .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, true)
+                .unwrap()
+        );
+        assert!(!host.pending_reload);
+
+        // Rollback restores exact pre-swap plist bytes and arms pending_reload.
+        assert!(host.restore_plist_backup().unwrap());
+        assert!(host.pending_reload);
+        assert_eq!(
+            fs::read_to_string(&plist_path).unwrap(),
+            LEGACY_LAUNCHDAEMON_PLIST
+        );
+
+        // Bare -> Bare is a zero-touch no-op when ProgramArguments[0] already points at bin/orbit-agent.
+        host.pending_reload = false;
+        assert!(
+            !host
+                .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
+                .unwrap()
+        );
+        assert!(!host.pending_reload);
+        assert!(host.plist_backup.is_none());
+
+        // AppBundle -> Bare downgrade rewrites ProgramArguments[0] back to bin/orbit-agent,
+        // saves backup, arms pending_reload, and rollback restores the AppBundle plist.
+        let bundle_plist = reconcile_launchd_plist(
+            LEGACY_LAUNCHDAEMON_PLIST,
+            "/opt/orbit-agent/current/Orbit Agent.app/Contents/MacOS/orbit-agent",
+        )
+        .unwrap()
+        .unwrap();
+        fs::write(&plist_path, &bundle_plist).unwrap();
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
+                .unwrap()
+        );
+        assert!(host.pending_reload);
+        let downgraded = fs::read_to_string(&plist_path).unwrap();
+        assert!(downgraded.contains("<string>/opt/orbit-agent/current/bin/orbit-agent</string>"));
+        assert!(!downgraded.contains("Orbit Agent.app/Contents/MacOS/orbit-agent"));
+        assert!(downgraded.contains("<string>--state-dir</string>"));
+        assert!(downgraded.contains("<key>ORBIT_NODE</key>\n        <string>mini</string>"));
+
+        // Repeating Bare reconcile on the downgraded plist is a zero-touch no-op.
+        host.pending_reload = false;
+        assert!(
+            !host
+                .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
+                .unwrap()
+        );
+        assert!(!host.pending_reload);
+
+        // If downgrade health check fails, rollback restores the exact AppBundle plist!
+        assert!(host.restore_plist_backup().unwrap());
+        assert!(host.pending_reload);
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), bundle_plist);
+
+        // Symlinked plist is refused.
+        let target = dir.join("elsewhere.plist");
+        fs::write(&target, LEGACY_LAUNCHDAEMON_PLIST).unwrap();
+        fs::remove_file(&plist_path).unwrap();
+        std::os::unix::fs::symlink(&target, &plist_path).unwrap();
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, true)
+                .is_err()
+        );
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

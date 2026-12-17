@@ -834,6 +834,16 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
+    fn task_receipt(
+        &self,
+        call: orbit_proto::rpc::TaskReceipt,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::conn::ReceiptFile>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::receipt(&self.state, &call).await
+        })
+    }
+
     fn task_turn_status<'a>(
         &'a self,
         instance_id: i64,

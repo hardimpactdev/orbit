@@ -68,9 +68,9 @@ const ORBIT_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a server not yet registered with Orbit checks again.
 const ORBIT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-const LINKED_ENVIRONMENTS_OFF_THERE: &str =
-    "The linked environment has Linked environments turned off. Turn it on in its Settings → Labs.";
 const STOPPED_ANSWERING: &str = "The linked environment stopped answering.";
+/// Maximum HTTP 403 JSON body inspected for an allow-listed error reason.
+const MAX_FORBIDDEN_BODY_BYTES: usize = 4096;
 
 /// `PeerLinkError`: why listing links or calling a peer failed, in words a user can act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -962,10 +962,7 @@ impl PeerLinks {
             .await
             .map_err(|_| Attempt::failed("orchestration_error", STOPPED_ANSWERING))?;
             if initialized.status == 403 {
-                return Err(Attempt::failed(
-                    "orchestration_error",
-                    LINKED_ENVIRONMENTS_OFF_THERE,
-                ));
+                return Err(peer_forbidden(&initialized, PeerRequest::Initialize));
             }
             let session = initialized.header("mcp-session-id").map(str::to_owned);
             let Some(session) = session.filter(|_| initialized.status == 200) else {
@@ -1137,12 +1134,7 @@ impl PeerLinks {
         }
         match response.status {
             401 => return Err(Attempt::Unauthorized),
-            403 => {
-                return Err(Attempt::failed(
-                    "orchestration_error",
-                    LINKED_ENVIRONMENTS_OFF_THERE,
-                ));
-            }
+            403 => return Err(peer_forbidden(&response, PeerRequest::Call)),
             200 => {}
             status => {
                 return Err(Attempt::failed(
@@ -1359,6 +1351,50 @@ fn settled(resolved: &Resolved, outcome: Result<Value, Attempt>) -> Result<Value
             "The linked environment no longer accepts this Node's session from Orbit.",
         ))),
     }
+}
+
+/// Which outbound peer `/mcp` step received an HTTP 403 response.
+#[derive(Clone, Copy)]
+enum PeerRequest {
+    Initialize,
+    Call,
+}
+
+#[derive(Deserialize)]
+struct PeerForbiddenBody {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Maps a remote HTTP 403 without echoing arbitrary response text. Only allow-listed typed
+/// reasons emitted by Conn servers in small JSON responses are named; everything else reports
+/// a neutral HTTP 403 status.
+fn peer_forbidden(response: &HttpResponse, request: PeerRequest) -> Attempt {
+    let is_json = response.header("content-type").is_some_and(|ct| {
+        ct.split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    });
+    let reason =
+        (is_json && !response.truncated && response.body.len() <= MAX_FORBIDDEN_BODY_BYTES)
+            .then(|| serde_json::from_slice::<PeerForbiddenBody>(&response.body).ok())
+            .flatten()
+            .and_then(|body| match (body.error.as_deref(), body.code.as_deref()) {
+                (Some("linked_environments_off"), None) => Some("linked_environments_off"),
+                (None, Some("insufficient_scope")) => Some("insufficient_scope"),
+                _ => None,
+            });
+    let prefix = match request {
+        PeerRequest::Initialize => "The linked environment refused to start an MCP session",
+        PeerRequest::Call => "The linked environment refused the call",
+    };
+    let message = match reason {
+        Some(reason) => format!("{prefix} (HTTP 403: {reason})."),
+        None => format!("{prefix} (HTTP 403)."),
+    };
+    Attempt::failed("orchestration_error", message)
 }
 
 /// A second 401 in one call: the environment refused Orbit's fresh session too.
@@ -3538,6 +3574,305 @@ mod tests {
             store_link(&peers, dead_url(), now_ms() + 60_000).await;
             conn_support::secret_store::remove(&peers.secrets_dir, "peer-link-test").unwrap();
             assert_eq!(McpPeers(peers).get(PEER).await.unwrap(), None);
+        }
+    }
+
+    type McpReply = (u16, &'static str, &'static str, String);
+    type McpHandler = Arc<dyn Fn(&str, &str) -> McpReply + Send + Sync>;
+
+    /// A loopback peer answering `GET /.well-known/t3/environment` as `environment:peer` and
+    /// delegating `POST /mcp` to `handler(bearer, method)`.
+    async fn custom_mcp_peer(handler: McpHandler) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let (head, body) = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let length = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= length {
+                                break (head.to_owned(), body.to_owned());
+                            }
+                        }
+                    };
+                    let (status, content_type, extra, reply) = if head.starts_with("GET ") {
+                        (200, "application/json", "", good_descriptor().to_string())
+                    } else {
+                        let bearer = head
+                            .lines()
+                            .find_map(|l| {
+                                let (name, value) = l.split_once(':')?;
+                                name.eq_ignore_ascii_case("authorization")
+                                    .then(|| value.trim().trim_start_matches("Bearer ").to_owned())
+                            })
+                            .unwrap_or_default();
+                        let request: Value = serde_json::from_str(&body).unwrap_or_default();
+                        let method = request["method"].as_str().unwrap_or_default();
+                        handler(&bearer, method)
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// HTTP 403 on both `initialize` and `tools/call` reports only an allow-listed typed reason
+    /// or neutral HTTP 403 — never arbitrary bodies, credentials, or misleading Labs advice — and
+    /// does not trigger a second Orbit session read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn remote_http_403_maps_safely_on_initialize_and_call() {
+        let oversized = json!({
+            "error": "linked_environments_off",
+            "pad": "x".repeat(MAX_FORBIDDEN_BODY_BYTES + 64),
+        })
+        .to_string();
+        let cases: [(&str, &str, String, Option<&str>); 8] = [
+            (
+                "linked-off",
+                "application/json",
+                json!({
+                    "error": "linked_environments_off",
+                    "message": "Turn it on in Settings → Labs. SECRET_BODY held-secret-token"
+                })
+                .to_string(),
+                Some("linked_environments_off"),
+            ),
+            (
+                "insufficient-scope",
+                "application/json; charset=utf-8",
+                json!({
+                    "_tag": "EnvironmentScopeRequiredError",
+                    "code": "insufficient_scope",
+                    "requiredPermission": "secret:perm"
+                })
+                .to_string(),
+                Some("insufficient_scope"),
+            ),
+            (
+                "unknown-json",
+                "application/json",
+                json!({
+                    "error": "waf_block",
+                    "message": "Bearer held-secret-token SECRET_BODY"
+                })
+                .to_string(),
+                None,
+            ),
+            (
+                "html",
+                "text/html",
+                "<html>403 Forbidden: SECRET_BODY held-secret-token</html>".into(),
+                None,
+            ),
+            (
+                "wrong-content-type",
+                "text/plain",
+                r#"{"error":"linked_environments_off"}"#.into(),
+                None,
+            ),
+            ("empty", "application/json", String::new(), None),
+            ("oversized", "application/json", oversized, None),
+            (
+                "conflicting-fields",
+                "application/json",
+                r#"{"error":"linked_environments_off","code":"other"}"#.into(),
+                None,
+            ),
+        ];
+
+        for fail_on in ["initialize", "tools/call"] {
+            let prefix = if fail_on == "initialize" {
+                "The linked environment refused to start an MCP session"
+            } else {
+                "The linked environment refused the call"
+            };
+            for (name, content_type, body, expected_reason) in &cases {
+                let methods: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+                let recorded = methods.clone();
+                let body = body.clone();
+                let content_type = *content_type;
+                let url = custom_mcp_peer(Arc::new(move |_, method| {
+                    recorded.lock().unwrap().push(method.to_owned());
+                    if method == fail_on {
+                        return (403, content_type, "", body.clone());
+                    }
+                    match method {
+                        "initialize" => (
+                            200,
+                            "application/json",
+                            "mcp-session-id: s1\r\n",
+                            json!({"jsonrpc": "2.0", "id": 0, "result": {}}).to_string(),
+                        ),
+                        _ => (202, "application/json", "", String::new()),
+                    }
+                }))
+                .await;
+                let asked: Asked = Arc::default();
+                let transport = fake_gateway(asked.clone(), Duration::ZERO, move |_| {
+                    Ok((200, held_json(&url, "held-secret-token")))
+                });
+                let peers = links_with_orbit(
+                    &format!("peer-403-{name}"),
+                    None,
+                    Some(OrbitAccess::with_transport(transport)),
+                );
+                let err = peers.call(workflow_stop()).await.unwrap_err();
+                let expected = match expected_reason {
+                    Some(reason) => format!("{prefix} (HTTP 403: {reason})."),
+                    None => format!("{prefix} (HTTP 403)."),
+                };
+                assert_eq!(err.code, "orchestration_error", "{fail_on}/{name}: {err:?}");
+                assert_eq!(err.message, expected, "{fail_on}/{name}");
+                for forbidden in [
+                    "Settings",
+                    "Labs",
+                    "Turn it on",
+                    "SECRET_BODY",
+                    "held-secret-token",
+                    "secret:perm",
+                    "waf_block",
+                ] {
+                    assert!(
+                        !err.message.contains(forbidden),
+                        "{fail_on}/{name} leaked {forbidden:?} in {:?}",
+                        err.message
+                    );
+                }
+                assert_eq!(
+                    session_reads(&asked),
+                    1,
+                    "{fail_on}/{name} retried Orbit on 403"
+                );
+                let sent_methods = methods.lock().unwrap().clone();
+                if fail_on == "initialize" {
+                    assert_eq!(sent_methods, ["initialize"], "{fail_on}/{name}");
+                } else {
+                    assert_eq!(
+                        sent_methods,
+                        ["initialize", "notifications/initialized", "tools/call"],
+                        "{fail_on}/{name}"
+                    );
+                }
+                let _ = std::fs::remove_dir_all(&peers.environment.state_dir);
+            }
+        }
+    }
+
+    #[test]
+    fn peer_forbidden_ignores_truncated_json_body() {
+        let response = HttpResponse {
+            status: 403,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: br#"{"error":"linked_environments_off"}"#.to_vec(),
+            truncated: true,
+        };
+        for (request, expected) in [
+            (
+                PeerRequest::Initialize,
+                "The linked environment refused to start an MCP session (HTTP 403).",
+            ),
+            (
+                PeerRequest::Call,
+                "The linked environment refused the call (HTTP 403).",
+            ),
+        ] {
+            match peer_forbidden(&response, request) {
+                Attempt::Answered(Answered::Failed(failure)) => {
+                    assert_eq!(failure.code, "orchestration_error", "{expected}");
+                    assert_eq!(
+                        failure.message, expected,
+                        "truncated body matched typed code"
+                    );
+                }
+                Attempt::Answered(Answered::Refused(_)) | Attempt::Unauthorized => {
+                    panic!("expected failed attempt for 403")
+                }
+            }
+        }
+    }
+
+    /// HTTP 401 during `tools/call` still triggers a single bounded Orbit re-read and reopens the
+    /// MCP session with the rotated token (or fails after a second 401).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_target_401_on_tools_call_gets_one_bounded_orbit_read() {
+        for case in ["rotated", "rotated-refused"] {
+            let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            let recorded = calls.clone();
+            let url = custom_mcp_peer(Arc::new(move |bearer, method| match method {
+                "initialize" => (
+                    200,
+                    "application/json",
+                    "mcp-session-id: s1\r\n",
+                    json!({"jsonrpc": "2.0", "id": 0, "result": {}}).to_string(),
+                ),
+                "tools/call" => {
+                    recorded.lock().unwrap().push(bearer.to_owned());
+                    if case == "rotated" && bearer == "held-2" {
+                        (
+                            200,
+                            "application/json",
+                            "",
+                            json!({"jsonrpc": "2.0", "id": 1, "result": {
+                                "content": [{"type": "text", "text": "{}"}]}})
+                            .to_string(),
+                        )
+                    } else {
+                        (401, "application/json", "", String::new())
+                    }
+                }
+                _ => (202, "application/json", "", String::new()),
+            }))
+            .await;
+            let asked: Asked = Arc::default();
+            let transport = counting_gateway(
+                asked.clone(),
+                |_| Duration::ZERO,
+                move |_, n| Ok((200, held_json(&url, &format!("held-{}", n + 1)))),
+            );
+            let peers = links_with_orbit(
+                &format!("orbit-call-401-{case}"),
+                None,
+                Some(OrbitAccess::with_transport(transport)),
+            );
+            let answer = peers.call(workflow_stop()).await;
+            assert_eq!(session_reads(&asked), 2, "{case}");
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                ["held-1", "held-2"],
+                "{case}"
+            );
+            if case == "rotated" {
+                assert_eq!(answer.unwrap(), json!({}), "{case}");
+            } else {
+                let err = answer.unwrap_err();
+                assert_eq!(err.code, "capability_denied", "{case}: {err:?}");
+                assert!(err.message.contains("fresh session"), "{case}: {err:?}");
+            }
+            let _ = std::fs::remove_dir_all(&peers.environment.state_dir);
         }
     }
 }

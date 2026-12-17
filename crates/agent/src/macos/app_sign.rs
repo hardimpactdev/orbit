@@ -11,6 +11,9 @@
 //! Three closed release signing target families are operable over `macos.app_sign`:
 //! - **Agent Station** (`ApprovedBundle::Station`): `.app` bundle release signing target
 //!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
+//! - **Orbit Agent** (`ApprovedBundle::OrbitAgent`): `Orbit Agent.app` Darwin Technician bundle
+//!   release signing target (zero helpers, zero entitlements, library validation intact,
+//!   `OrbitAgentCommit`, `Orbit.icns`, no `signed_cef_runtime`).
 //! - **Darwin Technician** (`ApprovedBinary::DarwinTechnician`): standalone arm64
 //!   `orbit-agent` executable signing target (zero entitlements, library validation intact).
 //! - **Standalone Chromium (CEF) runtime** (`ApprovedChromium::CefFrameworkArm64`):
@@ -2919,6 +2922,9 @@ fn validate_bundle_policy(
         }
         (false, _, None) => {
             for key in &plist.all_keys {
+                if key == bundle.source_commit_plist_key() {
+                    continue;
+                }
                 let lower = key.to_ascii_lowercase();
                 if lower.starts_with("orbit")
                     || lower.contains("cef")
@@ -9032,6 +9038,158 @@ mod tests {
             )
             .expect_err(label);
             assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+        }
+    }
+
+    fn orbit_agent_plist_with_extra(extra_keys: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit-agent</string>
+  <key>CFBundleExecutable</key><string>orbit-agent</string>
+  <key>CFBundleIconFile</key><string>Orbit</string>
+  <key>CFBundleName</key><string>Orbit Agent</string>
+  <key>CFBundleDisplayName</key><string>Orbit Agent</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>CFBundleVersion</key><string>{SAMPLE_VERSION}</string>
+  <key>OrbitAgentCommit</key><string>{SAMPLE_COMMIT}</string>
+  <key>LSUIElement</key><true/>{extra_keys}
+</dict>
+</plist>"#
+        )
+    }
+
+    fn orbit_agent_zip_with(plist: &str, icns: Option<&[u8]>) -> Vec<u8> {
+        let exe = fake_macho(b"orbit-agent-app-bin");
+        let mut entries = vec![
+            ZipFixtureEntry {
+                path: "Orbit Agent.app/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Orbit Agent.app/Contents/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Orbit Agent.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Orbit Agent.app/Contents/Resources/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Orbit Agent.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Orbit Agent.app/Contents/MacOS/orbit-agent",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+        ];
+        if let Some(icon_bytes) = icns {
+            entries.push(ZipFixtureEntry {
+                path: "Orbit Agent.app/Contents/Resources/Orbit.icns",
+                unix_mode: 0o100_644,
+                data: icon_bytes,
+            });
+        }
+        build_zip(&entries)
+    }
+
+    #[test]
+    fn signs_orbit_agent_bundle_and_enforces_orbit_plist_and_icon_policy() {
+        let valid_plist = orbit_agent_plist_with_extra("");
+        let zip = orbit_agent_zip_with(&valid_plist, Some(b"icns-orbit-data"));
+        let params = order_json(ApprovedBundle::OrbitAgent, Vec::new(), &zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let runner = FakeRunner::new();
+
+        let out = run(&mini_root_host(), &objects, &runner, &params).expect("orbit_agent signed");
+        let out_keys: BTreeSet<&str> = out
+            .as_object()
+            .expect("receipt object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            out_keys,
+            APP_RECEIPT_FIELDS.iter().copied().collect::<BTreeSet<_>>(),
+            "OrbitAgent receipt must omit signed_cef_runtime and preserve exact wire shape"
+        );
+        let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
+        assert_eq!(receipt.bundle, ApprovedBundle::OrbitAgent);
+        assert_eq!(receipt.bundle_id, "dev.hardimpact.orbit-agent");
+        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert!(receipt.signed_helpers.is_empty());
+        assert!(receipt.signed_cef_runtime.is_none());
+
+        let calls = runner.calls.borrow();
+        let sign_call = calls
+            .iter()
+            .find(|a| a.contains(&CODESIGN_PATH.to_owned()) && a.contains(&"--force".to_owned()))
+            .expect("codesign sign call");
+        assert!(!sign_call.contains(&"--entitlements".to_owned()));
+        assert!(sign_call.contains(&format!(
+            "=designated => {}",
+            ApprovedBundle::OrbitAgent.designated_requirement()
+        )));
+        let verify_call = calls
+            .iter()
+            .find(|a| a.contains(&CODESIGN_PATH.to_owned()) && a.contains(&"--verify".to_owned()))
+            .expect("codesign verify call");
+        assert!(
+            verify_call
+                .last()
+                .unwrap()
+                .contains("/verify/Orbit Agent.app")
+        );
+
+        // Missing or empty Orbit.icns must be rejected.
+        for (label, icns) in [
+            ("missing_orbit_icns", None),
+            ("empty_orbit_icns", Some(&b""[..])),
+        ] {
+            let bad_zip = orbit_agent_zip_with(&valid_plist, icns);
+            let bad_params = order_json(ApprovedBundle::OrbitAgent, Vec::new(), &bad_zip);
+            let err = run(
+                &mini_root_host(),
+                &FakeObjects::with_input("sign-in-00000001", bad_zip),
+                &FakeRunner::new(),
+                &bad_params,
+            )
+            .expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+        }
+
+        // Unexpected Orbit* plist keys (other than OrbitAgentCommit) must still be rejected.
+        for unexpected_key in ["OrbitFoo", "OrbitSourceCommit", "OrbitBootstrap"] {
+            let bad_plist = orbit_agent_plist_with_extra(&format!(
+                "\n  <key>{unexpected_key}</key><string>bad</string>"
+            ));
+            let bad_zip = orbit_agent_zip_with(&bad_plist, Some(b"icns-orbit-data"));
+            let bad_params = order_json(ApprovedBundle::OrbitAgent, Vec::new(), &bad_zip);
+            let err = run(
+                &mini_root_host(),
+                &FakeObjects::with_input("sign-in-00000001", bad_zip),
+                &FakeRunner::new(),
+                &bad_params,
+            )
+            .expect_err(unexpected_key);
+            assert_eq!(
+                err.code(),
+                error_code::POLICY_VIOLATION,
+                "{unexpected_key}: {err}"
+            );
         }
     }
 }

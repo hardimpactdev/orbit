@@ -41,7 +41,7 @@ The cap covers RAM per copy. Two 10 GiB copies can use 20 GiB of RAM plus up to 
 
 ## Start a feature Instance
 
-1. Follow the returned [Operation](/api/operation/show). A repeated enable returns the current Operation while refreshing or ready. Use an [Idempotency-Key](/concepts/operations#safe-retries) to replay a particular request.
+1. Follow the returned [Operation](/api/operation/show). If you repeat `"enabled":true`, the endpoint returns the open transfer's Operation even if the transfer is already stale. If the replica is ready, it returns the current Operation. Use an [Idempotency-Key](/concepts/operations#safe-retries) to replay a particular request.
 2. Check [replica readiness](/api/instance/replica-list). Wait for `ready` before creating a copy.
 3. Call [instance:create](/api/instance/create) with the destination as `node` and a new Instance name. The copy gets its own writable storage, network access and Conn Server. The replica never starts.
 
@@ -53,7 +53,7 @@ curl -X POST -H 'Content-Type: application/json' \
 
 ## Refresh and recovery
 
-The source briefly holds the seed while Incus makes local copies of the container and, for nested defaults, the inner storage snapshot. Deployment can continue during the network transfer. A changed seed prevents publication.
+The source briefly holds the seed while Incus makes local copies of the container and, for nested defaults, the inner storage snapshot. Deployment can continue during the network transfer. If the default instance's seed changes during the transfer, the Operation fails with `instance.replica_stale`. If the destination is still enabled, Orbit automatically starts a new generation for the current seed with a new Operation ID.
 
 Each enabled destination pulls a full generation after successful default deployment. Budget one transfer of both snapshots per nested destination. The source needs room for each temporary staging pair. The destination needs space for a 40 GiB root plus the configured inner volume alongside current and previous generations. Local copies can share unchanged blocks on copy-on-write pools. The network transfer does not depend on shared snapshot history.
 
@@ -67,7 +67,7 @@ A failed refresh runs again by itself, for the default's current seed only, and 
 
 Orbit skips a retry while either node is offline, the destination is ineligible or the seed is in flight, and waits for the next signal. Nothing retries on a timer. A disabled or ready replica is left alone. To retry at once, correct the cause and send another enable with a new request key.
 
-Send `"enabled":false` for the same destination to stop new copies and automatic refreshes immediately. Existing writable Instances stay in place and follow normal reboot behavior. While enabled, Orbit keeps the latest verified generation and its predecessor. It retires older generations, or both generations after disable or source removal, once active copies release the seed. The Gateway records cleanup before allocating storage and retries unfinished cleanup after restart or a failed removal.
+Send `"enabled":false` for the same destination to stop new copies and automatic refreshes immediately, even during a transfer. Existing writable Instances stay in place and follow normal reboot behavior. While enabled, Orbit keeps the latest verified generation and its predecessor. It retires older generations, or both generations after disable or source removal, once active copies release the seed. The Gateway records cleanup before allocating storage and retries unfinished cleanup after restart or a failed removal.
 
 ## Flow
 

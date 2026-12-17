@@ -14,13 +14,43 @@ use crate::{bootstrap::testing::FakeBootstrap, db};
 // here, inside this test-only module, so it changes no release input of the Gateway.
 mod route_inventory_tests;
 
+/// The receipt files the fake nodes hold, by Instance and handoff ID. [`settle_run`] writes them; a fake agent answers
+/// `task.receipt` from them with [`receipt_answer`].
+static RECEIPTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u64, String), orbit_proto::conn::ReceiptFile>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A fake agent's answer to a `task.receipt` call: the file [`settle_run`] left under its handoff ID, else missing.
+pub(crate) fn receipt_answer(params: &Value) -> Value {
+    let call: orbit_proto::rpc::TaskReceipt = serde_json::from_value(params.clone()).unwrap();
+    let file = RECEIPTS
+        .lock()
+        .unwrap()
+        .get(&(call.instance_id, call.handoff.to_string()))
+        .cloned()
+        .unwrap_or(orbit_proto::conn::ReceiptFile::Missing);
+    serde_json::to_value(file).unwrap()
+}
+
 /// An agent's run ending as the node reports it: `turn_finished` for `run`, then the settle
-/// Conn Server answered for it, with `run` as Conn's result run and `run`'s receipt file.
+/// Conn Server answered for it, with `run` as Conn's result run, after the agent wrote `receipt`
+/// under handoff ID `run` (the fake agents answer each turn with its request ID as its run).
 /// `envelope` gives the other fields; the two event IDs are its own and its own with `:settled`.
 pub(crate) async fn finish_run(
     node: &str,
     envelope: &orbit_proto::conn::Observation,
     run: &str,
+    receipt: orbit_proto::conn::ReceiptFile,
+) {
+    finish_handoff(node, envelope, run, run, receipt).await;
+}
+
+/// [`finish_run`] for a run whose turn has handoff ID `handoff`.
+pub(crate) async fn finish_handoff(
+    node: &str,
+    envelope: &orbit_proto::conn::Observation,
+    run: &str,
+    handoff: &str,
     receipt: orbit_proto::conn::ReceiptFile,
 ) {
     use orbit_proto::conn::{Event, Observation};
@@ -29,27 +59,27 @@ pub(crate) async fn finish_run(
         ..envelope.clone()
     };
     crate::conn_relay::observed(node, &finished).await.unwrap();
-    settle_run(node, envelope, run, run, receipt).await;
+    settle_run(node, envelope, handoff, run, receipt).await;
 }
 
-/// The node's settle for `thread` with `result` as Conn's result run, carrying `run`'s receipt
-/// file. Its event ID is `envelope`'s with `:settled`.
+/// The agent writes `receipt` under handoff ID `handoff`, then the node settles `envelope`'s thread with `result` as
+/// Conn's result run. Its event ID is `envelope`'s with `:settled`.
 pub(crate) async fn settle_run(
     node: &str,
     envelope: &orbit_proto::conn::Observation,
-    run: &str,
+    handoff: &str,
     result: &str,
     receipt: orbit_proto::conn::ReceiptFile,
 ) {
-    use orbit_proto::conn::{Event, Observation, RunReceipt};
+    use orbit_proto::conn::{Event, Observation};
+    RECEIPTS
+        .lock()
+        .unwrap()
+        .insert((envelope.instance_id, handoff.to_owned()), receipt);
     let settled = Observation {
         event_id: format!("{}:settled", envelope.event_id),
         event: Event::WorkSettled {
             run_id: result.into(),
-            receipts: vec![RunReceipt {
-                run_id: run.into(),
-                receipt,
-            }],
         },
         ..envelope.clone()
     };

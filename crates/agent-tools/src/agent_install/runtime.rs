@@ -27,14 +27,44 @@ use uuid::Uuid;
 
 use crate::ToolError;
 
-/// The agent's path inside a version or `live` folder.
+/// The agent's path inside a version or `live` folder (real file for legacy bare builds, or
+/// relative compatibility symlink to `../Orbit Agent.app/Contents/MacOS/orbit-agent` for app
+/// bundle builds).
 pub const AGENT: &str = "bin/orbit-agent";
+/// The signed macOS app bundle directory name inside a version or `live` folder.
+pub const APP_BUNDLE_NAME: &str = "Orbit Agent.app";
+/// The agent's executable path inside an `Orbit Agent.app` bundle version or `live` folder.
+pub const APP_BUNDLE_AGENT: &str = "Orbit Agent.app/Contents/MacOS/orbit-agent";
+/// Relative compatibility symlink target stored at `<dir>/bin/orbit-agent` for app bundle builds.
+pub const COMPAT_BIN_SYMLINK_TARGET: &str = "../Orbit Agent.app/Contents/MacOS/orbit-agent";
 /// The stable active symlink name inside `<root>`.
 pub const CURRENT: &str = "current";
 /// The fixed-path active directory name inside `<root>` on macOS.
 pub const LIVE: &str = "live";
 const LIVE_STAGE_PREFIX: &str = ".orbit-agent.";
 const LIVE_STAGE_SUFFIX: &str = ".stage";
+const LIVE_APP_STAGE_PREFIX: &str = ".Orbit Agent.app.";
+const LIVE_APP_STAGE_SUFFIX: &str = ".stage";
+const LIVE_APP_OLD_SUFFIX: &str = ".old";
+
+/// On-disk layout of one `<root>/<version>` folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionLayout {
+    /// Legacy bare single-file executable at `<dir>/bin/orbit-agent`.
+    Bare { binary: PathBuf },
+    /// Signed macOS app bundle at `<dir>/Orbit Agent.app` with main executable at
+    /// `Contents/MacOS/orbit-agent` and compatibility symlink at `<dir>/bin/orbit-agent`.
+    AppBundle { app_dir: PathBuf, binary: PathBuf },
+}
+
+impl VersionLayout {
+    /// Path to the real executable file for this layout.
+    pub fn binary(&self) -> &Path {
+        match self {
+            Self::Bare { binary } | Self::AppBundle { binary, .. } => binary,
+        }
+    }
+}
 
 /// How an agent version is activated under `<root>`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +133,66 @@ pub fn live_agent(root: &Path) -> PathBuf {
     live_dir(root).join(AGENT)
 }
 
-/// The version folder `exe` sits in, when `exe` is `<root>/<version>/bin/orbit-agent`.
+/// The app bundle `<root>/<version>/Orbit Agent.app`.
+pub fn app_bundle(root: &Path, version: &str) -> PathBuf {
+    root.join(version).join(APP_BUNDLE_NAME)
+}
+
+/// The main executable inside `<root>/<version>/Orbit Agent.app`.
+pub fn app_bundle_agent(root: &Path, version: &str) -> PathBuf {
+    root.join(version).join(APP_BUNDLE_AGENT)
+}
+
+/// The fixed-path active app bundle `<root>/live/Orbit Agent.app`.
+pub fn live_app_bundle(root: &Path) -> PathBuf {
+    live_dir(root).join(APP_BUNDLE_NAME)
+}
+
+/// The fixed-path active app bundle executable `<root>/live/Orbit Agent.app/Contents/MacOS/orbit-agent`.
+pub fn live_app_bundle_agent(root: &Path) -> PathBuf {
+    live_dir(root).join(APP_BUNDLE_AGENT)
+}
+
+/// Whether `dir` holds a real `Orbit Agent.app` directory with a real main executable file.
+pub fn is_app_bundle_dir(dir: &Path) -> bool {
+    let app = dir.join(APP_BUNDLE_NAME);
+    let exe = dir.join(APP_BUNDLE_AGENT);
+    fs::symlink_metadata(&app).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && fs::symlink_metadata(&exe).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+/// Whether `<root>/<version>` holds an `Orbit Agent.app` bundle.
+pub fn has_app_bundle(root: &Path, version: &str) -> bool {
+    valid_version(version) && is_app_bundle_dir(&root.join(version))
+}
+
+/// Whether `<root>/live` currently holds an `Orbit Agent.app` bundle.
+pub fn live_has_app_bundle(root: &Path) -> bool {
+    is_app_bundle_dir(&live_dir(root))
+}
+
+/// Path to the real executable file inside `<root>/<version>` (bundle main executable if present,
+/// otherwise legacy `bin/orbit-agent`).
+pub fn version_executable(root: &Path, version: &str) -> PathBuf {
+    if has_app_bundle(root, version) {
+        app_bundle_agent(root, version)
+    } else {
+        agent(root, version)
+    }
+}
+
+/// Path to the real executable file inside `<root>/live` (bundle main executable if present,
+/// otherwise legacy `bin/orbit-agent`).
+pub fn live_executable(root: &Path) -> PathBuf {
+    if live_has_app_bundle(root) {
+        live_app_bundle_agent(root)
+    } else {
+        live_agent(root)
+    }
+}
+
+/// The version folder `exe` sits in, when `exe` is `<root>/<version>/bin/orbit-agent` or
+/// `<root>/<version>/Orbit Agent.app/Contents/MacOS/orbit-agent`.
 pub fn version_of(root: &Path, exe: &Path) -> Option<String> {
     let rest = exe.strip_prefix(root).ok()?;
     let parts: Vec<_> = rest.components().collect();
@@ -116,12 +205,26 @@ pub fn version_of(root: &Path, exe: &Path) -> Option<String> {
             let version = version.to_str()?;
             valid_version(version).then(|| version.to_owned())
         }
+        [
+            Component::Normal(version),
+            Component::Normal(app),
+            Component::Normal(contents),
+            Component::Normal(macos),
+            Component::Normal(name),
+        ] if *app == APP_BUNDLE_NAME
+            && *contents == "Contents"
+            && *macos == "MacOS"
+            && *name == "orbit-agent" =>
+        {
+            let version = version.to_str()?;
+            valid_version(version).then(|| version.to_owned())
+        }
         _ => None,
     }
 }
 
 /// Whether `exe` has path components `<root>/live/bin/orbit-agent` (pure component check).
-fn has_live_components(root: &Path, exe: &Path) -> bool {
+fn has_live_bare_components(root: &Path, exe: &Path) -> bool {
     let Ok(rest) = exe.strip_prefix(root) else {
         return false;
     };
@@ -136,29 +239,90 @@ fn has_live_components(root: &Path, exe: &Path) -> bool {
     )
 }
 
-/// Whether `exe` resolves to the real fixed path `<root>/live/bin/orbit-agent` (never a symlink).
+/// Whether `exe` has path components `<root>/live/Orbit Agent.app/Contents/MacOS/orbit-agent`.
+fn has_live_bundle_components(root: &Path, exe: &Path) -> bool {
+    let Ok(rest) = exe.strip_prefix(root) else {
+        return false;
+    };
+    let parts: Vec<_> = rest.components().collect();
+    matches!(
+        parts.as_slice(),
+        [
+            Component::Normal(live),
+            Component::Normal(app),
+            Component::Normal(contents),
+            Component::Normal(macos),
+            Component::Normal(name),
+        ] if *live == LIVE
+            && *app == APP_BUNDLE_NAME
+            && *contents == "Contents"
+            && *macos == "MacOS"
+            && *name == "orbit-agent"
+    )
+}
+
+/// Whether `exe` resolves to the active fixed path under `<root>/live` — either legacy
+/// `<root>/live/bin/orbit-agent` (real file) or `<root>/live/Orbit Agent.app/Contents/MacOS/orbit-agent`
+/// (real bundle executable, including paths reached through `current` or the `bin/orbit-agent`
+/// compatibility symlink).
 pub fn is_live_exe_path(root: &Path, exe: &Path) -> bool {
     let live = live_dir(root);
-    let live_bin = live.join("bin");
-    let live_exe = live_agent(root);
-    let real_on_disk = fs::symlink_metadata(&live)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-        && fs::symlink_metadata(&live_bin).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-        && fs::symlink_metadata(&live_exe)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
-    if !real_on_disk {
+    if !fs::symlink_metadata(&live).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
         return false;
     }
-    if has_live_components(root, exe) {
-        return true;
+
+    let live_app = live_app_bundle(root);
+    match fs::symlink_metadata(&live_app) {
+        Ok(app_meta) => {
+            if app_meta.file_type().is_symlink() || !app_meta.is_dir() {
+                return false;
+            }
+            let contents = live_app.join("Contents");
+            let macos = contents.join("MacOS");
+            let bundle_exe = live_app_bundle_agent(root);
+            let real_on_disk = fs::symlink_metadata(&contents)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                && fs::symlink_metadata(&macos)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                && fs::symlink_metadata(&bundle_exe)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+            if !real_on_disk {
+                return false;
+            }
+            if has_live_bundle_components(root, exe) {
+                return true;
+            }
+            let Ok(canon_root) = fs::canonicalize(root) else {
+                return false;
+            };
+            let Ok(canon_exe) = fs::canonicalize(exe) else {
+                return false;
+            };
+            has_live_bundle_components(&canon_root, &canon_exe)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let live_bin = live.join("bin");
+            let live_exe = live_agent(root);
+            let real_on_disk = fs::symlink_metadata(&live_bin)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                && fs::symlink_metadata(&live_exe)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+            if !real_on_disk {
+                return false;
+            }
+            if has_live_bare_components(root, exe) {
+                return true;
+            }
+            let Ok(canon_root) = fs::canonicalize(root) else {
+                return false;
+            };
+            let Ok(canon_exe) = fs::canonicalize(exe) else {
+                return false;
+            };
+            has_live_bare_components(&canon_root, &canon_exe)
+        }
+        Err(_) => false,
     }
-    let Ok(canon_root) = fs::canonicalize(root) else {
-        return false;
-    };
-    let Ok(canon_exe) = fs::canonicalize(exe) else {
-        return false;
-    };
-    has_live_components(&canon_root, &canon_exe)
 }
 
 /// The agent binary of `version`.
@@ -260,7 +424,77 @@ fn check_real_file(path: &Path, expected_uid: Option<u32>, require_exec: bool) -
     Ok(())
 }
 
-fn check_version_binary(root: &Path, version: &str) -> io::Result<PathBuf> {
+fn check_compat_bin_symlink(bin_agent: &Path, expected_uid: Option<u32>) -> io::Result<()> {
+    let meta = fs::symlink_metadata(bin_agent)?;
+    if !meta.file_type().is_symlink() {
+        return Err(io::Error::other(format!(
+            "{} must be the app bundle compatibility symlink",
+            bin_agent.display()
+        )));
+    }
+    if let Some(uid) = expected_uid
+        && meta.uid() != uid
+    {
+        return Err(io::Error::other(format!(
+            "{} has unexpected symlink owner uid {} (expected {uid})",
+            bin_agent.display(),
+            meta.uid()
+        )));
+    }
+    let target = fs::read_link(bin_agent)?;
+    if target != Path::new(COMPAT_BIN_SYMLINK_TARGET) {
+        return Err(io::Error::other(format!(
+            "{} points to {}, expected {COMPAT_BIN_SYMLINK_TARGET}",
+            bin_agent.display(),
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_app_bundle_tree(app_dir: &Path, expected_uid: Option<u32>) -> io::Result<PathBuf> {
+    let check_dir = |path: &Path| -> io::Result<()> {
+        if let Some(uid) = expected_uid {
+            check_real_dir(path, uid)
+        } else {
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::other(format!(
+                    "{} must be a real directory, not a symlink",
+                    path.display()
+                )));
+            }
+            if meta.permissions().mode() & 0o022 != 0 {
+                return Err(io::Error::other(format!(
+                    "{} must not be group- or world-writable",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+    };
+    check_dir(app_dir)?;
+    let contents = app_dir.join("Contents");
+    check_dir(&contents)?;
+    check_dir(&contents.join("MacOS"))?;
+    check_dir(&contents.join("Resources"))?;
+    let binary = contents.join("MacOS/orbit-agent");
+    check_real_file(&binary, expected_uid, true)?;
+    let info_plist = contents.join("Info.plist");
+    check_real_file(&info_plist, expected_uid, false)?;
+    let icns = contents.join("Resources/Orbit.icns");
+    check_real_file(&icns, expected_uid, false)?;
+    if fs::symlink_metadata(&icns)?.len() == 0 {
+        return Err(io::Error::other(format!(
+            "{} must not be empty",
+            icns.display()
+        )));
+    }
+    Ok(binary)
+}
+
+/// Validates `<root>/<version>` and returns its layout (`Bare` or `AppBundle`).
+pub fn check_version_layout(root: &Path, version: &str) -> io::Result<VersionLayout> {
     if !valid_version(version) {
         return Err(io::Error::other("invalid agent version"));
     }
@@ -280,15 +514,30 @@ fn check_version_binary(root: &Path, version: &str) -> io::Result<PathBuf> {
             bin_dir.display()
         )));
     }
-    let binary = agent(root, version);
-    check_real_file(&binary, None, true)?;
-    Ok(binary)
+    let app_dir = version_dir.join(APP_BUNDLE_NAME);
+    match fs::symlink_metadata(&app_dir) {
+        Ok(_) => {
+            let binary = check_app_bundle_tree(&app_dir, None)?;
+            check_compat_bin_symlink(&version_dir.join(AGENT), None)?;
+            Ok(VersionLayout::AppBundle { app_dir, binary })
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let binary = agent(root, version);
+            check_real_file(&binary, None, true)?;
+            Ok(VersionLayout::Bare { binary })
+        }
+        Err(err) => Err(err),
+    }
 }
 
-/// Validates `<root>/live` and returns its active version when `live`, `live/bin`, and
-/// `live/bin/orbit-agent` are real, properly owned, non-group/world-writable, `live/.orbit-version`
-/// names a valid immutable version folder, and `live/bin/orbit-agent`'s digest matches
-/// `<root>/<version>/bin/orbit-agent`.
+fn check_version_binary(root: &Path, version: &str) -> io::Result<PathBuf> {
+    check_version_layout(root, version).map(|layout| layout.binary().to_path_buf())
+}
+
+/// Validates `<root>/live` and returns its active version when `live` (either legacy bare
+/// `live/bin/orbit-agent` or signed `live/Orbit Agent.app` + compat symlink) is real, properly
+/// owned, non-group/world-writable, `live/.orbit-version` names a valid immutable version folder
+/// of matching layout, and the executable digest matches `<root>/<version>`.
 pub fn live_version(root: &Path) -> Option<String> {
     live_version_with_owner(root, expected_owner_uid())
 }
@@ -297,13 +546,38 @@ pub(super) fn live_version_with_owner(root: &Path, expected_uid: u32) -> Option<
     let live = live_dir(root);
     check_real_dir(&live, expected_uid).ok()?;
     check_real_dir(&live.join("bin"), expected_uid).ok()?;
-    let live_exe = live_agent(root);
-    check_real_file(&live_exe, Some(expected_uid), true).ok()?;
     let version = live_marker(root, super::VERSION_MARKER)?;
-    let version_exe = check_version_binary(root, &version).ok()?;
-    let live_sha = sha256_file_nofollow(&live_exe).ok()?;
-    let version_sha = sha256_file_nofollow(&version_exe).ok()?;
-    (live_sha == version_sha).then_some(version)
+    let live_app = live_app_bundle(root);
+    match fs::symlink_metadata(&live_app) {
+        Ok(_) => {
+            let live_exe = check_app_bundle_tree(&live_app, Some(expected_uid)).ok()?;
+            check_compat_bin_symlink(&live_agent(root), Some(expected_uid)).ok()?;
+            let VersionLayout::AppBundle {
+                binary: version_exe,
+                ..
+            } = check_version_layout(root, &version).ok()?
+            else {
+                return None;
+            };
+            let live_sha = sha256_file_nofollow(&live_exe).ok()?;
+            let version_sha = sha256_file_nofollow(&version_exe).ok()?;
+            (live_sha == version_sha).then_some(version)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let live_exe = live_agent(root);
+            check_real_file(&live_exe, Some(expected_uid), true).ok()?;
+            let VersionLayout::Bare {
+                binary: version_exe,
+            } = check_version_layout(root, &version).ok()?
+            else {
+                return None;
+            };
+            let live_sha = sha256_file_nofollow(&live_exe).ok()?;
+            let version_sha = sha256_file_nofollow(&version_exe).ok()?;
+            (live_sha == version_sha).then_some(version)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Resolves which version and layout `exe` runs from under `root`.
@@ -400,9 +674,24 @@ fn check_not_symlink_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Removes any leftover `.orbit-agent.*.stage` files in `<root>/live/bin/`.
+/// Removes any leftover `.orbit-agent.*.stage` files in `<root>/live/bin/` and leftover
+/// `.Orbit Agent.app.*.{stage,old}` directories in `<root>/live/`.
 pub fn sweep_live_stages(root: &Path) {
-    let bin_dir = live_dir(root).join("bin");
+    let live = live_dir(root);
+    if let Ok(entries) = fs::read_dir(&live) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(LIVE_APP_STAGE_PREFIX)
+                && (name.ends_with(LIVE_APP_STAGE_SUFFIX) || name.ends_with(LIVE_APP_OLD_SUFFIX))
+            {
+                let _ = remove_tree(&entry.path());
+            }
+        }
+    }
+    let bin_dir = live.join("bin");
     let Ok(entries) = fs::read_dir(&bin_dir) else {
         return;
     };
@@ -439,17 +728,46 @@ pub fn sync_live_markers(root: &Path, version: &str) -> io::Result<()> {
     fs::File::open(&live)?.sync_all()
 }
 
-/// Atomically installs `<root>/<version>/bin/orbit-agent` into the real fixed directory
-/// `<root>/live/bin/orbit-agent` (creating a brand-new staged inode and renaming it over
-/// `live/bin/orbit-agent`, never writing in place), updates `live`'s markers, and points
-/// `current -> live`. Returns the verified binary's SHA-256.
+/// Candidate target passed to a verification callback during fixed-path live activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyTarget<'a> {
+    /// Legacy bare single-file `orbit-agent` executable.
+    BareBinary(&'a Path),
+    /// Signed `Orbit Agent.app` bundle directory.
+    AppBundle(&'a Path),
+}
+
+/// Atomically installs `<root>/<version>` (either legacy bare `bin/orbit-agent` or signed
+/// `Orbit Agent.app` bundle + `bin/orbit-agent` compatibility symlink) into `<root>/live`,
+/// never writing in place, updates `live`'s markers, and points `current -> live`. Returns the
+/// verified executable's SHA-256.
 pub fn activate_live(
     root: &Path,
     version: &str,
     expected_binary_sha256: Option<&str>,
-    verify: impl FnMut(&Path) -> Result<(), ToolError>,
+    mut verify: impl FnMut(&Path) -> Result<(), ToolError>,
 ) -> Result<String, ToolError> {
-    activate_live_with_owner(
+    activate_live_with_owner_checked(
+        root,
+        version,
+        expected_binary_sha256,
+        expected_owner_uid(),
+        |target| match target {
+            VerifyTarget::BareBinary(bin) => verify(bin),
+            VerifyTarget::AppBundle(app) => verify(app),
+        },
+    )
+}
+
+/// Atomically installs `<root>/<version>` into `<root>/live`, passing a typed [`VerifyTarget`]
+/// so callers enforce bare-binary vs app-bundle verification explicitly.
+pub fn activate_live_checked(
+    root: &Path,
+    version: &str,
+    expected_binary_sha256: Option<&str>,
+    verify: impl FnMut(VerifyTarget<'_>) -> Result<(), ToolError>,
+) -> Result<String, ToolError> {
+    activate_live_with_owner_checked(
         root,
         version,
         expected_binary_sha256,
@@ -458,6 +776,7 @@ pub fn activate_live(
     )
 }
 
+#[cfg(test)]
 pub(super) fn activate_live_with_owner(
     root: &Path,
     version: &str,
@@ -465,11 +784,188 @@ pub(super) fn activate_live_with_owner(
     expected_uid: u32,
     mut verify: impl FnMut(&Path) -> Result<(), ToolError>,
 ) -> Result<String, ToolError> {
+    activate_live_with_owner_checked(
+        root,
+        version,
+        expected_binary_sha256,
+        expected_uid,
+        |target| match target {
+            VerifyTarget::BareBinary(bin) => verify(bin),
+            VerifyTarget::AppBundle(app) => verify(app),
+        },
+    )
+}
+
+fn check_existing_live_bin_slot(path: &Path, expected_uid: u32) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            check_compat_bin_symlink(path, Some(expected_uid))
+        }
+        Ok(_) => check_real_file(path, Some(expected_uid), false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn copy_file_nofollow(src: &Path, dst: &Path, mode: u32) -> io::Result<String> {
+    let mut src_file = open_nofollow(src)?;
+    let src_meta = src_file.metadata()?;
+    if !src_meta.is_file() {
+        return Err(io::Error::other("source entry is not a regular file"));
+    }
+    let mut dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 1 << 16];
+    loop {
+        let read = src_file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        dst_file.write_all(&buf[..read])?;
+        hasher.update(&buf[..read]);
+    }
+    dst_file.sync_all()?;
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn copy_bundle_tree_nofollow(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    let src_meta = fs::symlink_metadata(src_dir)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} must be a real directory",
+            src_dir.display()
+        )));
+    }
+    fs::DirBuilder::new().mode(0o755).create(dst_dir)?;
+    fs::set_permissions(dst_dir, fs::Permissions::from_mode(0o755))?;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_child = entry.path();
+        let dst_child = dst_dir.join(&name);
+        let meta = fs::symlink_metadata(&src_child)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::other(format!(
+                "app bundle entry {} must not be a symlink",
+                src_child.display()
+            )));
+        }
+        if meta.is_dir() {
+            copy_bundle_tree_nofollow(&src_child, &dst_child)?;
+        } else if meta.is_file() {
+            if meta.nlink() != 1 {
+                return Err(io::Error::other(format!(
+                    "app bundle entry {} must not be hardlinked",
+                    src_child.display()
+                )));
+            }
+            let mode = if meta.permissions().mode() & 0o111 != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            copy_file_nofollow(&src_child, &dst_child, mode)?;
+        } else {
+            return Err(io::Error::other(format!(
+                "app bundle entry {} is not a regular file or directory",
+                src_child.display()
+            )));
+        }
+    }
+    fs::File::open(dst_dir)?.sync_all()
+}
+
+/// Atomically installs `staged` at `live_app` (using APFS `renamex_np(RENAME_SWAP)` on macOS when
+/// `live_app` already exists, falling back to move-aside rename otherwise) and cleans up the
+/// displaced previous directory.
+fn install_app_bundle_dir(live: &Path, staged: &Path, live_app: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(live_app) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::rename(staged, live_app)?;
+            fs::File::open(live)?.sync_all()
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::other(format!(
+                    "{} must be a real directory",
+                    live_app.display()
+                )));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                let c_staged = std::ffi::CString::new(staged.as_os_str().as_bytes())
+                    .map_err(|_| io::Error::other("staged app path contains NUL"))?;
+                let c_live = std::ffi::CString::new(live_app.as_os_str().as_bytes())
+                    .map_err(|_| io::Error::other("live app path contains NUL"))?;
+                // SAFETY: both pointers are valid NUL-terminated paths on the same filesystem.
+                let rc = unsafe {
+                    libc::renamex_np(c_staged.as_ptr(), c_live.as_ptr(), libc::RENAME_SWAP)
+                };
+                if rc == 0 {
+                    let _ = remove_tree(staged);
+                    return fs::File::open(live)?.sync_all();
+                }
+                let err = io::Error::last_os_error();
+                let raw = err.raw_os_error();
+                if raw != Some(libc::ENOTSUP) && raw != Some(libc::EINVAL) {
+                    return Err(err);
+                }
+            }
+            let displaced = live.join(format!(
+                "{LIVE_APP_STAGE_PREFIX}{}.{}{LIVE_APP_OLD_SUFFIX}",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            fs::rename(live_app, &displaced)?;
+            if let Err(err) = fs::rename(staged, live_app) {
+                let _ = fs::rename(&displaced, live_app);
+                return Err(err);
+            }
+            let _ = remove_tree(&displaced);
+            fs::File::open(live)?.sync_all()
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn install_compat_bin_symlink(live_bin_dir: &Path, live_exe: &Path) -> io::Result<()> {
+    let staged_link = live_bin_dir.join(format!(
+        "{LIVE_STAGE_PREFIX}{}.{}{LIVE_STAGE_SUFFIX}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    symlink(COMPAT_BIN_SYMLINK_TARGET, &staged_link)?;
+    if let Err(err) = fs::rename(&staged_link, live_exe) {
+        let _ = fs::remove_file(&staged_link);
+        return Err(err);
+    }
+    fs::File::open(live_bin_dir)?.sync_all()
+}
+
+pub(super) fn activate_live_with_owner_checked(
+    root: &Path,
+    version: &str,
+    expected_binary_sha256: Option<&str>,
+    expected_uid: u32,
+    mut verify: impl FnMut(VerifyTarget<'_>) -> Result<(), ToolError>,
+) -> Result<String, ToolError> {
     let failed = |what: &str, err: io::Error| {
         ToolError::new("tool.agent_replace_failed", format!("{what}: {err}"))
     };
-    let source = check_version_binary(root, version).map_err(|e| failed("source binary", e))?;
-    let source_sha = sha256_file_nofollow(&source).map_err(|e| failed("source digest", e))?;
+    let layout = check_version_layout(root, version).map_err(|e| failed("source layout", e))?;
+    let source = layout.binary();
+    let source_sha = sha256_file_nofollow(source).map_err(|e| failed("source digest", e))?;
     if let Some(expected) = expected_binary_sha256
         && source_sha != expected
     {
@@ -478,82 +974,98 @@ pub(super) fn activate_live_with_owner(
             format!("version {version} binary digest does not match expected signed release"),
         ));
     }
-    verify(&source)?;
 
     let live = live_dir(root);
     let live_bin_dir = live.join("bin");
     let live_exe = live_agent(root);
+    let live_app = live_app_bundle(root);
     ensure_real_dir(&live, expected_uid).map_err(|e| failed("live dir", e))?;
     ensure_real_dir(&live_bin_dir, expected_uid).map_err(|e| failed("live bin dir", e))?;
-    if fs::symlink_metadata(&live_exe).is_ok() {
-        check_real_file(&live_exe, Some(expected_uid), false)
-            .map_err(|e| failed("live binary", e))?;
+    check_existing_live_bin_slot(&live_exe, expected_uid).map_err(|e| failed("live binary", e))?;
+    if fs::symlink_metadata(&live_app).is_ok() {
+        check_real_dir(&live_app, expected_uid).map_err(|e| failed("live app bundle", e))?;
     }
     sweep_live_stages(root);
 
-    let staged = live_bin_dir.join(format!(
-        "{LIVE_STAGE_PREFIX}{}.{}.{}",
-        std::process::id(),
-        Uuid::new_v4().simple(),
-        LIVE_STAGE_SUFFIX.trim_start_matches('.')
-    ));
-    let copy_result = (|| -> Result<String, ToolError> {
-        let mut src = open_nofollow(&source).map_err(|e| failed("open source", e))?;
-        let src_meta = src.metadata().map_err(|e| failed("stat source", e))?;
-        if !src_meta.is_file() {
-            return Err(ToolError::new(
-                "tool.agent_replace_failed",
-                "source binary is not a regular file",
+    match layout {
+        VersionLayout::Bare { binary } => {
+            verify(VerifyTarget::BareBinary(&binary))?;
+            let staged = live_bin_dir.join(format!(
+                "{LIVE_STAGE_PREFIX}{}.{}{LIVE_STAGE_SUFFIX}",
+                std::process::id(),
+                Uuid::new_v4().simple()
             ));
-        }
-        let mut dst = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(&staged)
-            .map_err(|e| failed("create staged live binary", e))?;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
-            .map_err(|e| failed("chmod staged live binary", e))?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0_u8; 1 << 16];
-        loop {
-            let read = src
-                .read(&mut buf)
-                .map_err(|e| failed("read source binary", e))?;
-            if read == 0 {
-                break;
+            let copy_result = (|| -> Result<String, ToolError> {
+                let staged_sha = copy_file_nofollow(&binary, &staged, 0o755)
+                    .map_err(|e| failed("copy staged live binary", e))?;
+                if staged_sha != source_sha {
+                    return Err(ToolError::new(
+                        "tool.agent_replace_failed",
+                        "staged live binary digest changed during copy",
+                    ));
+                }
+                verify(VerifyTarget::BareBinary(&staged))?;
+                fs::rename(&staged, &live_exe).map_err(|e| failed("rename live binary", e))?;
+                fs::File::open(&live_bin_dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|e| failed("sync live bin dir", e))?;
+                // When rolling back from an Orbit Agent.app bundle to a legacy bare binary,
+                // atomically move the displaced app bundle aside before removing it.
+                if fs::symlink_metadata(&live_app).is_ok() {
+                    let displaced = live.join(format!(
+                        "{LIVE_APP_STAGE_PREFIX}{}.{}{LIVE_APP_OLD_SUFFIX}",
+                        std::process::id(),
+                        Uuid::new_v4().simple()
+                    ));
+                    fs::rename(&live_app, &displaced)
+                        .map_err(|e| failed("retire live app bundle", e))?;
+                    let _ = remove_tree(&displaced);
+                }
+                sync_live_markers(root, version).map_err(|e| failed("live markers", e))?;
+                flip_live_with_owner(root, expected_uid)
+                    .map_err(|e| failed("flip current to live", e))?;
+                Ok(staged_sha)
+            })();
+            if copy_result.is_err() {
+                let _ = fs::remove_file(&staged);
             }
-            dst.write_all(&buf[..read])
-                .map_err(|e| failed("write staged live binary", e))?;
-            hasher.update(&buf[..read]);
+            copy_result
         }
-        dst.sync_all()
-            .map_err(|e| failed("sync staged live binary", e))?;
-        drop(dst);
-        let staged_sha: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if staged_sha != source_sha {
-            return Err(ToolError::new(
-                "tool.agent_replace_failed",
-                "staged live binary digest changed during copy",
+        VersionLayout::AppBundle { app_dir, .. } => {
+            verify(VerifyTarget::AppBundle(&app_dir))?;
+            let staged_app = live.join(format!(
+                "{LIVE_APP_STAGE_PREFIX}{}.{}{LIVE_APP_STAGE_SUFFIX}",
+                std::process::id(),
+                Uuid::new_v4().simple()
             ));
+            let copy_result = (|| -> Result<String, ToolError> {
+                copy_bundle_tree_nofollow(&app_dir, &staged_app)
+                    .map_err(|e| failed("stage live app bundle", e))?;
+                let staged_exe = staged_app.join("Contents/MacOS/orbit-agent");
+                let staged_sha = sha256_file_nofollow(&staged_exe)
+                    .map_err(|e| failed("staged app digest", e))?;
+                if staged_sha != source_sha {
+                    return Err(ToolError::new(
+                        "tool.agent_replace_failed",
+                        "staged live app bundle binary digest changed during copy",
+                    ));
+                }
+                verify(VerifyTarget::AppBundle(&staged_app))?;
+                install_app_bundle_dir(&live, &staged_app, &live_app)
+                    .map_err(|e| failed("install live app bundle", e))?;
+                install_compat_bin_symlink(&live_bin_dir, &live_exe)
+                    .map_err(|e| failed("install live compat symlink", e))?;
+                sync_live_markers(root, version).map_err(|e| failed("live markers", e))?;
+                flip_live_with_owner(root, expected_uid)
+                    .map_err(|e| failed("flip current to live", e))?;
+                Ok(staged_sha)
+            })();
+            if copy_result.is_err() {
+                let _ = remove_tree(&staged_app);
+            }
+            copy_result
         }
-        verify(&staged)?;
-        fs::rename(&staged, &live_exe).map_err(|e| failed("rename live binary", e))?;
-        fs::File::open(&live_bin_dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| failed("sync live bin dir", e))?;
-        sync_live_markers(root, version).map_err(|e| failed("live markers", e))?;
-        flip_live_with_owner(root, expected_uid).map_err(|e| failed("flip current to live", e))?;
-        Ok(staged_sha)
-    })();
-    if copy_result.is_err() {
-        let _ = fs::remove_file(&staged);
     }
-    copy_result
 }
 
 /// Whether `<root>/<a>` and `<root>/<b>` both exist and are the same folder (same device and inode). On a
@@ -632,6 +1144,44 @@ pub fn build(
     result
 }
 
+/// Builds `<root>/<version>` from an unpacked `Orbit Agent.app` bundle directory (moved in),
+/// creates the backward-compatibility relative symlink `<stage>/bin/orbit-agent -> ../Orbit Agent.app/Contents/MacOS/orbit-agent`,
+/// and writes `markers`. Atomic via staging rename, matching [`build`].
+pub fn build_app_bundle(
+    root: &Path,
+    version: &str,
+    app_dir: &Path,
+    markers: &[(&str, &str)],
+) -> io::Result<()> {
+    if !valid_version(version) {
+        return Err(io::Error::other("invalid agent version"));
+    }
+    let stage = root.join(format!(".{version}.stage"));
+    remove_tree(&stage)?;
+    let result = (|| {
+        fs::create_dir_all(stage.join("bin"))?;
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(stage.join("bin"), fs::Permissions::from_mode(0o755))?;
+        let staged_app = stage.join(APP_BUNDLE_NAME);
+        fs::rename(app_dir, &staged_app)?;
+        let staged_exe = check_app_bundle_tree(&staged_app, None)?;
+        fs::set_permissions(&staged_exe, fs::Permissions::from_mode(0o755))?;
+        fs::File::open(&staged_exe)?.sync_all()?;
+        symlink(COMPAT_BIN_SYMLINK_TARGET, stage.join(AGENT))?;
+        for (name, value) in markers {
+            crate::write_file(&stage.join(name), format!("{value}\n").as_bytes(), 0o644)?;
+        }
+        let target = root.join(version);
+        remove_tree(&target)?;
+        fs::rename(&stage, &target)?;
+        fs::File::open(root)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = remove_tree(&stage);
+    }
+    result
+}
+
 /// The version folder `exe` sits in, checking both `root`/`exe` directly and their canonicalized
 /// paths so symlinks (such as `current` or platform temp-dir aliases) still match.
 pub fn version_for_root(root: &Path, exe: &Path) -> Option<String> {
@@ -676,7 +1226,7 @@ pub fn prune(root: &Path, keep: &BTreeSet<String>) -> io::Result<Vec<String>> {
             continue;
         }
         let path = entry.path();
-        if !path.join(AGENT).is_file() {
+        if !path.join(AGENT).is_file() && !path.join(APP_BUNDLE_AGENT).is_file() {
             continue;
         }
         match fs::remove_dir_all(&path) {
@@ -991,6 +1541,139 @@ mod tests {
         assert!(root.join(".v5.stage").is_dir());
         assert!(root.join("notes").is_dir());
         assert!(root.join("alias").is_symlink());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn make_staged_app(root: &Path, tag: &str, body: &str) -> PathBuf {
+        let app = root.join(format!(".{tag}.app"));
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        let exe = app.join("Contents/MacOS/orbit-agent");
+        fs::write(&exe, body).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            app.join("Contents/Info.plist"),
+            "<plist version=\"1.0\"><dict/></plist>\n",
+        )
+        .unwrap();
+        fs::write(app.join("Contents/Resources/Orbit.icns"), b"icns-data").unwrap();
+        app
+    }
+
+    #[test]
+    fn app_bundle_transition_bare_to_bundle_upgrade_and_rollback_to_bare() {
+        let root = root();
+        // v1: legacy bare binary
+        let v1_src = root.join(".v1.src");
+        fs::write(&v1_src, "bare v1 binary").unwrap();
+        build(
+            &root,
+            "v1",
+            &v1_src,
+            &[(".orbit-version", "v1"), (".orbit-sha256", &"1".repeat(64))],
+        )
+        .unwrap();
+
+        // v2 & v3: Orbit Agent.app bundles
+        for (ver, body, sha_char) in [
+            ("v2", "bundle v2 binary", "2"),
+            ("v3", "bundle v3 binary", "3"),
+        ] {
+            let staged = make_staged_app(&root, ver, body);
+            build_app_bundle(
+                &root,
+                ver,
+                &staged,
+                &[
+                    (".orbit-version", ver),
+                    (".orbit-sha256", &sha_char.repeat(64)),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_link(agent(&root, ver)).unwrap(),
+                Path::new(COMPAT_BIN_SYMLINK_TARGET)
+            );
+            assert_eq!(fs::read_to_string(agent(&root, ver)).unwrap(), body);
+            assert_eq!(
+                version_of(&root, &app_bundle_agent(&root, ver)).as_deref(),
+                Some(ver)
+            );
+        }
+
+        // Start on live bare v1.
+        let v1_sha = sha256_file(&agent(&root, "v1")).unwrap();
+        activate_live(&root, "v1", Some(&v1_sha), |_| Ok(())).unwrap();
+        assert!(!live_has_app_bundle(&root));
+        assert_eq!(live_version(&root).as_deref(), Some("v1"));
+        assert!(is_live_exe_path(&root, &live_agent(&root)));
+
+        // Transition bare v1 -> app bundle v2 (keeping open fd on bare v1).
+        let mut bare_fd = fs::File::open(live_agent(&root)).unwrap();
+        let v2_sha = sha256_file(&app_bundle_agent(&root, "v2")).unwrap();
+        activate_live(&root, "v2", Some(&v2_sha), |_| Ok(())).unwrap();
+        assert!(live_has_app_bundle(&root));
+        assert_eq!(live_version(&root).as_deref(), Some("v2"));
+        assert_eq!(
+            fs::read_link(live_agent(&root)).unwrap(),
+            Path::new(COMPAT_BIN_SYMLINK_TARGET)
+        );
+        assert!(is_live_exe_path(&root, &live_app_bundle_agent(&root)));
+        assert!(is_live_exe_path(&root, &live_agent(&root)));
+        assert!(is_live_exe_path(
+            &root,
+            &root.join("current").join(APP_BUNDLE_AGENT)
+        ));
+        assert!(is_live_exe_path(&root, &root.join("current").join(AGENT)));
+        assert_eq!(
+            inspect_running(&root, &root.join("current").join(APP_BUNDLE_AGENT)),
+            Some(RunningBinary::Live {
+                version: "v2".into()
+            })
+        );
+        let mut bare_bytes = String::new();
+        bare_fd.read_to_string(&mut bare_bytes).unwrap();
+        assert_eq!(bare_bytes, "bare v1 binary");
+
+        // Upgrade app bundle v2 -> app bundle v3 (new inode, old fd stays readable).
+        let mut v2_fd = fs::File::open(live_app_bundle_agent(&root)).unwrap();
+        let v2_ino = v2_fd.metadata().unwrap().ino();
+        let v3_sha = sha256_file(&app_bundle_agent(&root, "v3")).unwrap();
+        activate_live(&root, "v3", Some(&v3_sha), |_| Ok(())).unwrap();
+        assert!(live_has_app_bundle(&root));
+        assert_eq!(live_version(&root).as_deref(), Some("v3"));
+        let v3_ino = fs::symlink_metadata(live_app_bundle_agent(&root))
+            .unwrap()
+            .ino();
+        assert_ne!(
+            v2_ino, v3_ino,
+            "bundle upgrade must replace executable inode"
+        );
+        let mut v2_bytes = String::new();
+        v2_fd.read_to_string(&mut v2_bytes).unwrap();
+        assert_eq!(v2_bytes, "bundle v2 binary");
+        assert_eq!(
+            fs::read_to_string(live_app_bundle_agent(&root)).unwrap(),
+            "bundle v3 binary"
+        );
+
+        // Rollback app bundle v3 -> legacy bare v1.
+        activate_live(&root, "v1", Some(&v1_sha), |_| Ok(())).unwrap();
+        assert!(!live_has_app_bundle(&root));
+        assert!(!live_app_bundle(&root).exists());
+        assert!(
+            !fs::symlink_metadata(live_agent(&root))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(live_version(&root).as_deref(), Some("v1"));
+        assert_eq!(
+            fs::read_to_string(live_agent(&root)).unwrap(),
+            "bare v1 binary"
+        );
+        assert!(is_live_exe_path(&root, &live_agent(&root)));
+
         fs::remove_dir_all(root).unwrap();
     }
 }

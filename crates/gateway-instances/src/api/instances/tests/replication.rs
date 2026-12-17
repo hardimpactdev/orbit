@@ -134,6 +134,29 @@ async fn done(s: &TestState, op: &Value) -> Value {
     finished(s, op["id"].as_str().unwrap()).await
 }
 
+fn assert_replica_timings(result: &Value, nested: bool) {
+    assert!(result["seconds"].is_number());
+    let phases = result["phases"].as_object().unwrap();
+    let mut expected = vec![
+        "probe",
+        "inspect_before",
+        "root_offer",
+        "root_pull",
+        "root_finish",
+        "inspect_after",
+        "verify",
+        "publish",
+    ];
+    if nested {
+        expected.extend(["inner_offer", "inner_pull", "inner_finish"]);
+    }
+    assert_eq!(phases.len(), expected.len());
+    for name in expected {
+        assert_eq!(phases[name]["state"], "done", "{name}");
+        assert!(phases[name]["seconds"].is_number(), "{name}");
+    }
+}
+
 fn feature(node: &str) -> Value {
     json!({"project":"shop","node":node,"name":"feature"})
 }
@@ -150,6 +173,7 @@ async fn replicas_gate_remote_creates_and_preserve_local_placement(app: Applicat
     let op = set(&s, id, "remote", true).await;
     let result = done(&s, &op).await;
     assert_eq!(result["status"], "succeeded", "{result}");
+    assert_replica_timings(&result["result"], false);
     assert_eq!(set(&s, id, "remote", true).await["id"], op["id"]);
     let failed = set(&s, id, "broken", true).await;
     assert_eq!(done(&s, &failed).await["status"], "failed");
@@ -473,6 +497,9 @@ async fn replica_nested_pair_requires_convergence_and_both_verifications(app: Ap
             },
             "{result}"
         );
+        if node == "remote" {
+            assert_replica_timings(&result["result"], true);
+        }
     }
     let rows = list(&s, id).await;
     assert_eq!(rows[0]["readiness"], "failed");

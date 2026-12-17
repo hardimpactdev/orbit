@@ -108,15 +108,18 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   NodeAssert.equal(R.hostedRunsOn("[orbit-mini-vm]"), false);
   NodeAssert.equal(R.hostedRunsOn("orbit-nick"), false);
   NodeAssert.equal(R.hostedRunsOn("[orbit-nick]"), false);
+  NodeAssert.equal(R.hostedRunsOn("orbit-studio"), false);
+  NodeAssert.equal(R.hostedRunsOn("[orbit-studio]"), false);
   NodeAssert.equal(R.hostedRunsOn("orbit-linux"), false);
   NodeAssert.equal(R.hostedRunsOn("[orbit-linux]"), false);
 
   const callable = (job) => `name: x\non:\n  workflow_call:\n  workflow_dispatch:\njobs:\n${job}`;
   for (const reviewed of reviewedList) {
     const isLinux = reviewed.runsOn.includes("'orbit-linux'");
+    const isStudio = reviewed.runsOn.includes("'orbit-studio'");
     const flagVar = isLinux ? "ORBIT_LINUX_CI_ENABLED" : "ORBIT_NICK_CI_ENABLED";
     const otherFlagVar = isLinux ? "ORBIT_NICK_CI_ENABLED" : "ORBIT_MINI_VM_ENABLED";
-    const runnerLabel = isLinux ? "orbit-linux" : "orbit-nick";
+    const runnerLabel = isLinux ? "orbit-linux" : (isStudio ? "orbit-studio" : "orbit-nick");
     const otherRunnerLabel = isLinux ? "orbit-nick" : "orbit-mini-vm";
     NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false, reviewed.workflow);
     const makeDoc = (jobName = reviewed.job, expr = reviewed.runsOn) =>
@@ -186,12 +189,12 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
         "github.event.pull_request.user.login == github.actor && github.triggering_actor == github.actor",
       ),
       reviewed.runsOn.replace("&& github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' ", ""),
-      reviewed.runsOn.replace("|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'", "|| (github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot'"),
-      reviewed.runsOn.replace("|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'", "|| ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'"),
-      reviewed.runsOn.replace("&& github.event.pull_request.user.type == 'Bot' ", ""),
+      reviewed.runsOn.replace("|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && ((github.event.pull_request.user.type == 'Bot'", "|| (github.event_name == 'pull_request' && ((github.event.pull_request.user.type == 'Bot'"),
+      reviewed.runsOn.replace("|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && ((github.event.pull_request.user.type == 'Bot'", "|| ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && ((github.event.pull_request.user.type == 'Bot'"),
+      reviewed.runsOn.replace("github.event.pull_request.user.type == 'Bot' && ", ""),
       reviewed.runsOn.replace("&& github.event.pull_request.user.login == 'orbit-nckrtl[bot]' ", ""),
-      reviewed.runsOn.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
-      reviewed.runsOn.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
+      reviewed.runsOn.replace(" && github.event.pull_request.user.id == 331678173", ""),
+      reviewed.runsOn.replace("github.actor == 'orbit-nckrtl[bot]' && ", ""),
       reviewed.runsOn.replace("&& github.actor_id == '331678173' ", ""),
       reviewed.runsOn.replace("&& (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') ", ""),
       reviewed.runsOn.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' ", "&& github.event.sender.login == 'orbit-nckrtl[bot]' "),
@@ -280,7 +283,8 @@ test("workflows: only the owner can rerun a verified app PR on a self-hosted run
   for (const reviewed of R.REVIEWED_PR_SELF_HOSTED_RUNS_ON) {
     const { job, runsOn } = reviewed;
     const isLinux = runsOn.includes("'orbit-linux'");
-    const trusted = isLinux ? "orbit-linux" : "orbit-nick";
+    const isStudio = runsOn.includes("'orbit-studio'");
+    const trusted = isLinux ? "orbit-linux" : (isStudio ? "orbit-studio" : "orbit-nick");
     const fallback = isLinux ? "ubuntu-24.04" : "xcode-27";
     expressions.add(runsOn);
     // All other checks pass for a verified same-repo app PR. Read its trigger alternatives
@@ -297,7 +301,7 @@ test("workflows: only the owner can rerun a verified app PR on a self-hosted run
       NodeAssert.equal(triggers.slice(1).includes(actor) ? labels[1] : labels[2], expected, `${job} ${actor}`);
     }
   }
-  NodeAssert.equal(expressions.size, 10);
+  NodeAssert.equal(expressions.size, 11);
 });
 
 /** Every workflow file above this folder, by its path from the repository that holds it. */

@@ -12,7 +12,7 @@ use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
     conn,
     jetstream::{self, Acknowledge, ConsumerPullStream, PullFailure, Verdict, with_progress_ack},
-    rpc::{self, TaskMetrics, TaskMetricsReply, TaskTurn},
+    rpc::{self, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn},
     stream,
 };
 
@@ -21,6 +21,7 @@ use crate::{AppState, api, db, extensions};
 
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
 const METRICS_TIMEOUT: Duration = Duration::from_secs(10);
+const RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often JetStream delivers an observation that an extension keeps refusing, before the
 /// relay drops it. A refused observation must not hold the consumer's pending window.
 const HOOK_DELIVERIES: i64 = 5;
@@ -85,7 +86,13 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
     let target = target(call.instance_id).await?;
     let reply = state
         .bus
-        .call(&target.node, &target.seal, call, PROMPT_TIMEOUT)
+        .call_retrying(
+            &target.node,
+            &target.seal,
+            call,
+            PROMPT_TIMEOUT,
+            crate::operations::call_retry_window(state, &target.node),
+        )
         .await
         .map_err(|message| {
             task_refusal(&message)
@@ -135,9 +142,26 @@ pub async fn metrics(
     }
     state
         .bus
-        .call(&target.node, &target.seal, call, METRICS_TIMEOUT)
+        .call_retrying(
+            &target.node,
+            &target.seal,
+            call,
+            METRICS_TIMEOUT,
+            crate::operations::call_retry_window(state, &target.node),
+        )
         .await
         .map_err(|message| Refusal::new(502, "conn.metrics_failed", message))
+}
+
+/// Reads one receipt on the node of an active restricted Instance. A node that does not answer is a refusal, never a
+/// missing receipt.
+pub async fn receipt(state: &AppState, call: &TaskReceipt) -> HostResult<conn::ReceiptFile> {
+    let target = target(call.instance_id).await?;
+    state
+        .bus
+        .call(&target.node, &target.seal, call, RECEIPT_TIMEOUT)
+        .await
+        .map_err(|message| Refusal::new(502, "conn.receipt_failed", message))
 }
 
 struct Target {

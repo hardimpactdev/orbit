@@ -114,16 +114,28 @@ jobs:
       && github.triggering_actor == github.actor)))))
       || (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && github.event.pull_request.user.type == 'Bot'
+      && ((github.event.pull_request.user.type == 'Bot'
       && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
-      && github.event.pull_request.user.id == 331678173
-      && github.actor == 'orbit-nckrtl[bot]'
+      && github.event.pull_request.user.id == 331678173)
+      || (github.event.pull_request.user.type == 'User'
+      && github.event.pull_request.user.login != ''
+      && !endsWith(github.event.pull_request.user.login, '[bot]')
+      && github.event.pull_request.user.id == 18613261))
+      && ((github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
       && (github.triggering_actor == 'orbit-nckrtl[bot]'
       || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)
+      || (github.actor != ''
+      && !endsWith(github.actor, '[bot]')
+      && github.actor_id == '18613261'
+      && github.triggering_actor != ''
+      && !endsWith(github.triggering_actor, '[bot]')
+      && github.triggering_actor == github.actor
+      && github.event.sender.type == 'User'
+      && github.event.sender.id == 18613261)))
       || (github.event_name == 'push'
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
@@ -1066,7 +1078,7 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.commander
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` (Mac Studio only) when
     # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
     # exact trust predicate from `ci.yml` `macos-agent`); hosted xcode-27 otherwise.
     runs-on: >-
@@ -1095,16 +1107,28 @@ jobs:
       && github.triggering_actor == github.actor)))))
       || (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && github.event.pull_request.user.type == 'Bot'
+      && ((github.event.pull_request.user.type == 'Bot'
       && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
-      && github.event.pull_request.user.id == 331678173
-      && github.actor == 'orbit-nckrtl[bot]'
+      && github.event.pull_request.user.id == 331678173)
+      || (github.event.pull_request.user.type == 'User'
+      && github.event.pull_request.user.login != ''
+      && !endsWith(github.event.pull_request.user.login, '[bot]')
+      && github.event.pull_request.user.id == 18613261))
+      && ((github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
       && (github.triggering_actor == 'orbit-nckrtl[bot]'
       || github.triggering_actor == 'nckrtl')
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)
+      || (github.actor != ''
+      && !endsWith(github.actor, '[bot]')
+      && github.actor_id == '18613261'
+      && github.triggering_actor != ''
+      && !endsWith(github.triggering_actor, '[bot]')
+      && github.triggering_actor == github.actor
+      && github.event.sender.type == 'User'
+      && github.event.sender.id == 18613261)))
       || (github.event_name == 'push'
       && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
@@ -1123,7 +1147,7 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173))
-      && 'orbit-nick' || 'xcode-27'
+      && 'orbit-studio' || 'xcode-27'
       }}
     timeout-minutes: 90
     permissions:

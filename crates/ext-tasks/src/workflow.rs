@@ -16,7 +16,7 @@ use orbit_extension::{
 use orbit_proto::{
     conn::{Event, LineDiff, Observation, ReceiptFile, Usage},
     instance_check::{Checked, Commit, MergeRound},
-    rpc,
+    rpc::{self, TaskReceipt},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -343,18 +343,14 @@ struct ActiveAgent {
     /// settle of one of them (a replay, a reconnect, a relay restart) decides nothing again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     settled: Vec<String>,
-    /// The runs Orbit dispatched to this agent since its latest work prompt (the role prompt,
-    /// a retry or recovery start, a correction), with the nudges after it, oldest first. A
-    /// valid receipt named after any of them hands off; an older run's does not.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    runs: Vec<String>,
-    /// The handoff IDs (Conn `clientRequestId`s) of the dispatches in [`Self::runs`], oldest first. Orbit prints a
-    /// dispatch's handoff ID in its prompt; a receipt named after one is matched before one named after a run.
+    /// The handoff IDs (Conn `clientRequestId`s) of the dispatches Orbit made to this agent since its latest work prompt
+    /// (the role prompt, a retry or recovery start, a correction), with the nudges after it, oldest first. Orbit prints
+    /// a dispatch's handoff ID in its prompt; a valid receipt named after any of them hands off, an older one does not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     handoffs: Vec<String>,
 }
 
-/// Result runs, dispatched runs and later ended runs remembered per agent turn.
+/// Result runs, handoff IDs and later ended runs remembered per agent turn.
 const SETTLED_RUNS: usize = 16;
 
 /// Keeps the newest [`SETTLED_RUNS`] entries.
@@ -372,7 +368,7 @@ const MAX_BUFFERED_OBSERVATIONS: usize = 64;
 
 /// A Conn observation buffered durably while a turn dispatch is still `Turn::Pending`, so terminal
 /// or attention events that arrive before a delayed/deduped reply are replayed atomically once
-/// Conn confirms `(thread_id, run_id)`. Carries only structured IDs and receipts, never prompts.
+/// Conn confirms `(thread_id, run_id)`. Carries only structured IDs, never prompts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BufferedObservation {
     instance_id: u64,
@@ -577,7 +573,9 @@ impl ActiveAgent {
         };
     }
 
-    fn observe(&mut self, event: &Event, mode: ObserveMode) -> Transition {
+    /// What `event` does to this agent's turn. A settle decides on `receipts`: the files [`read_receipts`] read for
+    /// this agent's handoff IDs.
+    fn observe(&mut self, event: &Event, mode: ObserveMode, receipts: &Receipts) -> Transition {
         let Turn::Accepted {
             run_id,
             requests,
@@ -648,59 +646,29 @@ impl ActiveAgent {
             // end: a background command or subagent can outlive the run, and a later run writes
             // it. Only a settle after the accepted run ended counts, once per result run, and
             // the receipt is one named after a dispatch Orbit made to this agent in this step:
-            // its handoff ID first (the accepted dispatch, then the earlier ones, newest first),
-            // then, for turns a Gateway before handoff IDs sent, its Conn run in the same order.
-            Event::WorkSettled {
-                run_id: result,
-                receipts,
-            } if *ended && !self.settled.contains(result) => {
+            // its handoff ID, the accepted dispatch first, then the earlier ones, newest first.
+            Event::WorkSettled { run_id: result } if *ended && !self.settled.contains(result) => {
                 remember(&mut self.settled, result);
-                let legacy = std::iter::once(&*run_id)
-                    .chain(self.runs.iter().rev().filter(|run| *run != run_id));
-                let files: Vec<(&String, &ReceiptFile)> = self
-                    .handoffs
-                    .iter()
-                    .rev()
-                    .chain(legacy)
-                    .filter_map(|id| {
-                        receipts
-                            .iter()
-                            .find(|receipt| receipt.run_id == *id)
-                            .map(|receipt| (id, &receipt.receipt))
-                    })
-                    .collect();
-                if mode == ObserveMode::InteractiveEditing {
-                    if *terminal {
-                        return Transition::Ignore;
-                    }
-                    *terminal = true;
-                    // An interactive turn may end without a receipt; an unusable one counts as none.
-                    return Transition::InteractiveEnded(files.iter().find_map(|(id, file)| {
-                        receipt::read::<Delivery>(file)
-                            .ok()
-                            .map(|delivery| ((*id).clone(), delivery))
-                    }));
+                let files = self.handoffs.iter().rev().filter_map(|id| {
+                    receipts
+                        .iter()
+                        .find(|(name, _)| name == id)
+                        .map(|(_, file)| (id, file))
+                });
+                if mode == ObserveMode::InteractiveEditing && *terminal {
+                    return Transition::Ignore;
                 }
                 // The first receipt that is present but unusable is the one the agent is told about.
                 let mut diagnosis = None;
-                for (id, file) in &files {
-                    let read = match &self.candidate {
-                        None => receipt::read(file).map(|d| Transition::Deliver((*id).clone(), d)),
-                        Some(expected) => receipt::read::<Review>(file).and_then(|review| {
-                            if review.commit() == expected {
-                                Ok(Transition::Review((*id).clone(), review))
-                            } else {
-                                Err(format!(
-                                    "it reviews commit {}, but the review must name commit {}",
-                                    review.commit().as_str(),
-                                    expected.as_str()
-                                ))
+                for (id, file) in files {
+                    match decide(self.candidate.as_ref(), mode, id, file) {
+                        Ok(valid) => {
+                            if mode == ObserveMode::InteractiveEditing {
+                                *terminal = true;
                             }
-                        }),
-                    };
-                    match read {
-                        Ok(valid) => return valid,
-                        Err(reason) if diagnosis.is_none() && **file != ReceiptFile::Missing => {
+                            return valid;
+                        }
+                        Err(reason) if diagnosis.is_none() && *file != ReceiptFile::Missing => {
                             diagnosis = Some(receipt::bounded(&format!("receipt {id}: {reason}")));
                         }
                         Err(_) => {}
@@ -710,6 +678,10 @@ impl ActiveAgent {
                     return Transition::Ignore;
                 }
                 *terminal = true;
+                // An interactive turn may end without a receipt; an unusable one counts as none.
+                if mode == ObserveMode::InteractiveEditing {
+                    return Transition::InteractiveEnded(None);
+                }
                 let diagnosis = diagnosis.unwrap_or_else(|| match self.handoffs.last() {
                     Some(handoff) => format!("no receipt was written under handoff ID {handoff}"),
                     None => format!("no receipt was written for run {run_id}"),
@@ -733,6 +705,67 @@ impl ActiveAgent {
             _ => Transition::Ignore,
         }
     }
+}
+
+/// The receipt files read for one settle: handoff IDs, newest first, each with its file.
+type Receipts = [(String, ReceiptFile)];
+
+/// What the receipt `file`, named after handoff `id`, decides: a delivery, or a review that names the candidate. An
+/// interactive turn takes a delivery only.
+fn decide(
+    candidate: Option<&Commit>,
+    mode: ObserveMode,
+    id: &str,
+    file: &ReceiptFile,
+) -> Result<Transition, String> {
+    let id = id.to_owned();
+    match candidate {
+        _ if mode == ObserveMode::InteractiveEditing => receipt::read::<Delivery>(file)
+            .map(|delivery| Transition::InteractiveEnded(Some((id, delivery)))),
+        None => receipt::read(file).map(|delivery| Transition::Deliver(id, delivery)),
+        Some(expected) => receipt::read::<Review>(file).and_then(|review| {
+            if review.commit() == expected {
+                Ok(Transition::Review(id, review))
+            } else {
+                Err(format!(
+                    "it reviews commit {}, but the review must name commit {}",
+                    review.commit().as_str(),
+                    expected.as_str()
+                ))
+            }
+        }),
+    }
+}
+
+/// Reads the receipts named after `handoffs` (newest first) from the task instance, one exact name per node call, and
+/// stops at the first usable one. Runs outside any transaction. A node that does not answer fails the read, so the
+/// observation comes back later instead of reading as a missing receipt.
+async fn read_receipts<'a>(
+    host: &dyn Host,
+    instance: u64,
+    candidate: Option<&Commit>,
+    mode: ObserveMode,
+    handoffs: impl Iterator<Item = &'a String>,
+) -> HostResult<Vec<(String, ReceiptFile)>> {
+    let mut receipts = Vec::new();
+    for id in handoffs {
+        // Every handoff ID Orbit dispatched is a UUID; anything else names no receipt.
+        let Ok(handoff) = Uuid::try_parse(id) else {
+            continue;
+        };
+        let file = host
+            .task_receipt(TaskReceipt {
+                instance_id: instance,
+                handoff,
+            })
+            .await?;
+        let usable = decide(candidate, mode, id, &file).is_ok();
+        receipts.push((id.clone(), file));
+        if usable {
+            break;
+        }
+    }
+    Ok(receipts)
 }
 
 /// `task:agent:list`: the task's agents with the usage and line diff stored at their last workflow checkpoint. A read
@@ -849,7 +882,6 @@ async fn queue_with(
         candidate,
         nudged: false,
         settled: Vec::new(),
-        runs: Vec::new(),
         handoffs: Vec::new(),
         turn: Turn::Pending {
             request_id: Uuid::now_v7(),
@@ -1010,8 +1042,7 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
                 )
                 .await?;
                 active.nudged = false;
-                // A new work prompt: only receipts of runs dispatched from here on count.
-                active.runs.clear();
+                // A new work prompt: only receipts of dispatches from here on count.
                 active.handoffs.clear();
                 active.turn = Turn::Pending {
                     request_id: Uuid::now_v7(),
@@ -1522,6 +1553,37 @@ fn dispatch_inner<'a>(
                     let baseline =
                         TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref())
                             .map(Box::new);
+                    // A settle that arrived while the turn was pending is replayed in the transaction below. Its receipts
+                    // are read now, outside it, for the handoff IDs the accepted turn has. A node that does not answer
+                    // fails the dispatch as a lost reply does: the turn stays pending and goes out again.
+                    let replayed_receipts = match &active.turn {
+                        Turn::Pending { buffered, .. } => match buffered.iter().find(|item| {
+                            item.thread_id == accepted.thread_id
+                                && matches!(item.event, Event::WorkSettled { .. })
+                        }) {
+                            Some(settle) => {
+                                let mode = if workflow.is_interactive_editing() {
+                                    ObserveMode::InteractiveEditing
+                                } else {
+                                    ObserveMode::Automated
+                                };
+                                let handoff = request_id.to_string();
+                                let handoffs = std::iter::once(&handoff).chain(
+                                    active.handoffs.iter().rev().filter(|id| **id != handoff),
+                                );
+                                read_receipts(
+                                    host,
+                                    settle.instance_id,
+                                    active.candidate.as_ref(),
+                                    mode,
+                                    handoffs,
+                                )
+                                .await?
+                            }
+                            None => Vec::new(),
+                        },
+                        Turn::Accepted { .. } => Vec::new(),
+                    };
                     let (replayed_finish, last_event_id, advanced, park_attention) =
                         Box::pin(tasks::transaction(async {
                             let Some(mut workflow) = store::workflow(task).await? else {
@@ -1545,7 +1607,6 @@ fn dispatch_inner<'a>(
                                             progress: baseline.clone(),
                                             ended_at: None,
                                         };
-                                        remember(&mut active.runs, &accepted.run_id);
                                         remember(&mut active.handoffs, &request_id.to_string());
                                         taken
                                     }
@@ -1582,7 +1643,10 @@ fn dispatch_inner<'a>(
                                     continue;
                                 }
                                 let obs = item.to_observation();
-                                let Some(turn) = prepare(task, &obs).await? else {
+                                let Some(turn) =
+                                    prepare(task, &obs, SettleReceipts::Read(&replayed_receipts))
+                                        .await?
+                                else {
                                     continue;
                                 };
                                 if matches!(
@@ -1732,42 +1796,43 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
     if buffer_pending_observation(task, observation).await? {
         return Ok(());
     }
-    let (advanced, park_attention) = if let Some(turn) = prepare(task, observation).await? {
-        // The accepted run ended, or the work after it settled: refresh what the agent used.
-        if matches!(
-            observation.event,
-            Event::TurnFinished { .. } | Event::WorkSettled { .. }
-        ) {
-            let work = turn.workflow.work;
-            if work != task
-                && matches!(
-                    &turn.transition,
-                    Transition::Review(_, Review::Approved { .. })
-                )
-            {
-                let agents = store::agents(task, Some(work)).await?;
-                metrics::refresh(&*host, observation.instance_id, &agents).await?;
-            } else {
-                metrics::refresh(
-                    &*host,
-                    observation.instance_id,
-                    std::slice::from_ref(&turn.agent),
-                )
-                .await?;
+    let (advanced, park_attention) =
+        if let Some(turn) = prepare(task, observation, SettleReceipts::Node(&*host)).await? {
+            // The accepted run ended, or the work after it settled: refresh what the agent used.
+            if matches!(
+                observation.event,
+                Event::TurnFinished { .. } | Event::WorkSettled { .. }
+            ) {
+                let work = turn.workflow.work;
+                if work != task
+                    && matches!(
+                        &turn.transition,
+                        Transition::Review(_, Review::Approved { .. })
+                    )
+                {
+                    let agents = store::agents(task, Some(work)).await?;
+                    metrics::refresh(&*host, observation.instance_id, &agents).await?;
+                } else {
+                    metrics::refresh(
+                        &*host,
+                        observation.instance_id,
+                        std::slice::from_ref(&turn.agent),
+                    )
+                    .await?;
+                }
             }
-        }
-        // `TurnFinished` (`Transition::Ended`) means Conn is about to send `WorkSettled`: never
-        // trigger a spurious attention park (and extra `Pull::Checkpoint`) between them.
-        let park_attention = !matches!(turn.transition, Transition::Ended);
-        tasks::transaction(async {
-            advance(task, observation, turn).await?;
-            changed(task).await
-        })
-        .await?;
-        (true, park_attention)
-    } else {
-        (false, false)
-    };
+            // `TurnFinished` (`Transition::Ended`) means Conn is about to send `WorkSettled`: never
+            // trigger a spurious attention park (and extra `Pull::Checkpoint`) between them.
+            let park_attention = !matches!(turn.transition, Transition::Ended);
+            tasks::transaction(async {
+                advance(task, observation, turn).await?;
+                changed(task).await
+            })
+            .await?;
+            (true, park_attention)
+        } else {
+            (false, false)
+        };
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(());
     };
@@ -1795,14 +1860,28 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
 
 struct ObservedTurn {
     workflow: Workflow,
+    /// The workflow as it was read, before the observation: [`advance`] commits only against it.
+    read: Value,
     agent: Agent,
     transition: Transition,
 }
 
-async fn prepare(task: i64, observation: &Observation) -> HostResult<Option<ObservedTurn>> {
+/// Where a settle's receipts come from: read now from the node (outside any transaction), or read before the
+/// transaction this observation is replayed in.
+enum SettleReceipts<'a> {
+    Node(&'a dyn Host),
+    Read(&'a Receipts),
+}
+
+async fn prepare(
+    task: i64,
+    observation: &Observation,
+    receipts: SettleReceipts<'_>,
+) -> HostResult<Option<ObservedTurn>> {
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(None);
     };
+    let read = serde_json::to_value(&workflow).map_err(store::invalid_record)?;
     let mode = if workflow.is_interactive_editing() {
         ObserveMode::InteractiveEditing
     } else {
@@ -1815,10 +1894,33 @@ async fn prepare(task: i64, observation: &Observation) -> HostResult<Option<Obse
     if agent.conversation_id.as_deref() != Some(&observation.thread_id) {
         return Ok(None);
     }
-    let transition = active.observe(&observation.event, mode);
+    let fetched;
+    let receipts = match receipts {
+        SettleReceipts::Read(receipts) => receipts,
+        SettleReceipts::Node(host) => {
+            fetched = match (&observation.event, &active.turn) {
+                (Event::WorkSettled { run_id }, Turn::Accepted { ended: true, .. })
+                    if !active.settled.contains(run_id) =>
+                {
+                    read_receipts(
+                        host,
+                        observation.instance_id,
+                        active.candidate.as_ref(),
+                        mode,
+                        active.handoffs.iter().rev(),
+                    )
+                    .await?
+                }
+                _ => Vec::new(),
+            };
+            &fetched
+        }
+    };
+    let transition = active.observe(&observation.event, mode, receipts);
     Ok(
         (!matches!(transition, Transition::Ignore)).then_some(ObservedTurn {
             workflow,
+            read,
             agent,
             transition,
         }),
@@ -1828,9 +1930,20 @@ async fn prepare(task: i64, observation: &Observation) -> HostResult<Option<Obse
 async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> HostResult<()> {
     let ObservedTurn {
         mut workflow,
+        read,
         agent,
         transition,
     } = turn;
+    // A settle's receipts were read from the node outside this transaction: a workflow that moved on since keeps its
+    // state, and this observation decides nothing.
+    let current = store::workflow(task)
+        .await?
+        .map(|current| serde_json::to_value(&current).map_err(store::invalid_record))
+        .transpose()?;
+    if current.as_ref() != Some(&read) {
+        tracing::info!(task, event = %observation.event_id, "Task workflow moved on; observation dropped");
+        return Ok(());
+    }
     let Step::Agent(active) = &mut workflow.step else {
         return Err(store::invalid_record(
             "task observation has no active agent",
@@ -2182,8 +2295,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 ));
             };
             active.nudged = false;
-            // A new work prompt: only receipts of runs dispatched from here on count.
-            active.runs.clear();
+            // A new work prompt: only receipts of dispatches from here on count.
             active.handoffs.clear();
             active.turn = Turn::Pending {
                 request_id: Uuid::now_v7(),
@@ -3873,7 +3985,6 @@ pub(crate) async fn interactive_turn(
                     candidate: None,
                     nudged: false,
                     settled: Vec::new(),
-                    runs: Vec::new(),
                     handoffs: Vec::new(),
                     turn: Turn::Pending {
                         request_id,

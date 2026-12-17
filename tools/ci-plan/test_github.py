@@ -58,7 +58,7 @@ class GitHubTests(unittest.TestCase):
                 trees.setdefault(folder, {})
                 parent = folder
             trees[parent][parts[-1]] = oid
-            if path in github.TRUSTED_EXCLUDED:
+            if path in github.TRUSTED_EXCLUDED or path in github.TRUSTED_EXCLUDED_TEST_PREFIXES:
                 trees.setdefault(oid, {"check.py": f"{oid}:check.py", "README.md": f"{oid}:README.md"})
         return trees
 
@@ -177,6 +177,66 @@ class GitHubTests(unittest.TestCase):
             trusted = {path: github.trusted_value(base_tree, path) for path in github.TRUSTED}
             self.assertTrue(github.carries(tree, trusted))
             self.assertFalse(github.carries(bad_tree, trusted))
+
+    def test_trusted_test_only_edits_preserve_proof_reuse_and_fail_closed_otherwise(self):
+        tree, base_tree = "1" * 40, "2" * 40
+        main_objects = {name: f"main:{name}" for name in github.TRUSTED}
+        trees = self.trees_for(base_tree, main_objects)
+        # Regular-file test_*.py changes under monorepo/ and tools/ci-plan/ preserve proof reuse.
+        trees.update(self.trees_for(tree, {**main_objects, "monorepo": "head:monorepo", "tools/ci-plan": "head:ci-plan"}))
+        # Symlink or executable test_* file fails closed.
+        symlink_tree = "3" * 40
+        trees.update(self.trees_for(symlink_tree, {**main_objects, "monorepo": "sym:monorepo"}))
+        # Non-test file edit in tools/ci-plan fails closed.
+        code_tree = "4" * 40
+        trees.update(self.trees_for(code_tree, {**main_objects, "tools/ci-plan": "code:ci-plan"}))
+        # Non-.py test_ file (e.g. test_helper.sh) fails closed.
+        nonpy_tree = "5" * 40
+        trees.update(self.trees_for(nonpy_tree, {**main_objects, "tools/ci-plan": "nonpy:ci-plan"}))
+        trees["main:monorepo"] = [
+            {"path": "check.py", "sha": "m-check", "mode": "100644", "type": "blob"},
+            {"path": "test_check.py", "sha": "m-test-1", "mode": "100644", "type": "blob"},
+        ]
+        trees["main:tools/ci-plan"] = [
+            {"path": "plan.py", "sha": "p-plan", "mode": "100644", "type": "blob"},
+            {"path": "test_github.py", "sha": "p-test-1", "mode": "100644", "type": "blob"},
+        ]
+        trees["head:monorepo"] = [
+            {"path": "check.py", "sha": "m-check", "mode": "100644", "type": "blob"},
+            {"path": "test_check.py", "sha": "m-test-2", "mode": "100644", "type": "blob"},
+            {"path": "test_new.py", "sha": "m-test-new", "mode": "100644", "type": "blob"},
+        ]
+        trees["head:ci-plan"] = [
+            {"path": "plan.py", "sha": "p-plan", "mode": "100644", "type": "blob"},
+            {"path": "test_github.py", "sha": "p-test-2", "mode": "100644", "type": "blob"},
+        ]
+        trees["sym:monorepo"] = [
+            {"path": "check.py", "sha": "m-check", "mode": "100644", "type": "blob"},
+            {"path": "test_check.py", "sha": "m-test-2", "mode": "120000", "type": "blob"},
+        ]
+        trees["code:ci-plan"] = [
+            {"path": "plan.py", "sha": "p-plan-2", "mode": "100644", "type": "blob"},
+            {"path": "test_github.py", "sha": "p-test-1", "mode": "100644", "type": "blob"},
+        ]
+        trees["nonpy:ci-plan"] = [
+            {"path": "plan.py", "sha": "p-plan", "mode": "100644", "type": "blob"},
+            {"path": "test_helper.sh", "sha": "p-sh", "mode": "100644", "type": "blob"},
+        ]
+
+        def fake_api(route):
+            if route.startswith("git/trees/"):
+                val = trees[route.removeprefix("git/trees/")]
+                if isinstance(val, list):
+                    return {"tree": val}
+                return {"tree": [{"path": name, "sha": sha} for name, sha in val.items()]}
+            raise AssertionError(route)
+
+        with patch.object(github, "api", side_effect=fake_api):
+            trusted = {path: github.trusted_value(base_tree, path) for path in github.TRUSTED}
+            self.assertTrue(github.carries(tree, trusted))
+            self.assertFalse(github.carries(symlink_tree, trusted))
+            self.assertFalse(github.carries(code_tree, trusted))
+            self.assertFalse(github.carries(nonpy_tree, trusted))
 
     def test_a_merged_pull_requests_run_proves_the_tree_from_its_recorded_merge(self):
         # #132: GitHub no longer lists the pull request on the run, the merge is recorded on the attempt.
@@ -1444,9 +1504,10 @@ class StationProtectedChecksTests(unittest.TestCase):
             queue.trees[wfs_t] = [{"path": "station-linux-build.yml", "sha": wf}]
 
         non_station_jobs = self.passing(station=None, reproduce=None, compare=None, graphs=None)
+        skipped_caller_jobs = [*non_station_jobs, {"name": "Linux Station archive", "conclusion": "skipped"}]
 
-        # 1. Mixed 2-PR batch (station_sha -> MAIN_SHA): MAIN_SHA passed canonical merge_group without
-        #    Station, station_sha passed all 4 STATION_CHECKS, and all STATION_INPUT_PATHS match.
+        # 1a. Mixed 2-PR batch (station_sha -> MAIN_SHA): MAIN_SHA omitted station-linux-build.yml
+        #     from referenced_workflows, station_sha passed all 4 STATION_CHECKS, inputs match.
         queue = self.queue()
         queue.commit(station_sha, station_tree)
         queue.commit(MAIN_SHA, RELEASED_TREE, parents=(station_sha,))
@@ -1457,7 +1518,36 @@ class StationProtectedChecksTests(unittest.TestCase):
         result, _ = self.check(queue)
         self.assertEqual(result["merge_group"], {"run_id": 510, "run_attempt": 1, "head_sha": station_sha})
 
-        # 2. Mixed 3-PR batch (station_sha -> mid_sha -> MAIN_SHA): succeeds when mid_sha also passed merge_group.
+        # 1b. Live GitHub shape (#375 / #378): referenced_workflows STILL lists station-linux-build.yml
+        #     while parent caller job `Linux Station archive` is `skipped` and all 4 child jobs are absent.
+        queue = self.queue()
+        queue.commit(station_sha, station_tree)
+        queue.commit(MAIN_SHA, RELEASED_TREE, parents=(station_sha,))
+        bind_inputs(queue, RELEASED_TREE)
+        bind_inputs(queue, station_tree)
+        queue.group(512, station_sha, tree=station_tree)
+        queue.group(513, MAIN_SHA, tree=RELEASED_TREE, jobs=skipped_caller_jobs)
+        result, _ = self.check(queue)
+        self.assertEqual(result["merge_group"], {"run_id": 512, "run_attempt": 1, "head_sha": station_sha})
+
+        # 1c. Fail closed when station-linux-build.yml is listed in referenced_workflows but caller
+        #     job is NOT skipped (absent or failed), or when a child job is also present.
+        for label, bad_jobs in (
+            ("caller absent with referenced_workflows", non_station_jobs),
+            ("caller failed", [*non_station_jobs, {"name": "Linux Station archive", "conclusion": "failure"}]),
+            ("caller skipped with stray child", [*skipped_caller_jobs, {"name": github.STATION_CHECKS[0], "conclusion": "skipped"}]),
+        ):
+            with self.subTest(label):
+                queue = self.queue()
+                queue.commit(station_sha, station_tree)
+                queue.commit(MAIN_SHA, RELEASED_TREE, parents=(station_sha,))
+                bind_inputs(queue, RELEASED_TREE)
+                bind_inputs(queue, station_tree)
+                queue.group(514, station_sha, tree=station_tree)
+                queue.group(515, MAIN_SHA, tree=RELEASED_TREE, jobs=bad_jobs)
+                self.refuses(queue, "not one success")
+
+        # 2. Mixed 3-PR batch (station_sha -> mid_sha -> MAIN_SHA): succeeds with both GitHub shapes.
         queue = self.queue()
         queue.commit(station_sha, station_tree)
         queue.commit(mid_sha, mid_tree, parents=(station_sha,))
@@ -1465,7 +1555,7 @@ class StationProtectedChecksTests(unittest.TestCase):
         for t in (RELEASED_TREE, mid_tree, station_tree):
             bind_inputs(queue, t)
         queue.group(520, station_sha, tree=station_tree)
-        queue.group(521, mid_sha, tree=mid_tree, calls=[], jobs=non_station_jobs)
+        queue.group(521, mid_sha, tree=mid_tree, jobs=skipped_caller_jobs)
         queue.group(522, MAIN_SHA, tree=RELEASED_TREE, calls=[], jobs=non_station_jobs)
         result, _ = self.check(queue)
         self.assertEqual(result["merge_group"], {"run_id": 520, "run_attempt": 1, "head_sha": station_sha})
@@ -1509,16 +1599,25 @@ class StationProtectedChecksTests(unittest.TestCase):
         queue = FakeQueue(self)
         queue.group(501, MAIN_SHA)
         pending = FakeQueue(self)
-        pending.main(status="in_progress", conclusion=None)
-        done = FakeQueue(self)
-        done.main()
-        result, polls = self.check(queue, wait=3600, clock=[0], answers=[[], pending.mains, pending.mains, done.mains])
+        pending.main(status="in_progress", conclusion=None, jobs=[{"name": github.VERDICT, "conclusion": None}])
+        verdict_green_while_building = FakeQueue(self)
+        verdict_green_while_building.main(
+            status="in_progress",
+            conclusion=None,
+            jobs=[{"name": github.VERDICT, "conclusion": "success"}, {"name": github.CHECK, "conclusion": None}],
+        )
+        result, polls = self.check(
+            queue,
+            wait=3600,
+            clock=[0],
+            answers=[[], pending.mains, pending.mains, verdict_green_while_building.mains],
+        )
         self.assertEqual(result["main"], {"run_id": 900, "run_attempt": 1})
         self.assertEqual(polls, [github.CHECKS_POLL_SECONDS] * 3)
-        with self.assertRaisesRegex(github.StationError, "has not completed"):
+        with self.assertRaisesRegex(github.StationError, "has not passed Checks verdict"):
             self.check(queue, wait=120, clock=[0], answers=[pending.mains])
 
-    def test_the_final_sha_run_must_be_a_complete_success(self):
+    def test_the_final_sha_run_must_pass_checks_verdict(self):
         def mains(*runs):
             fake = FakeQueue(self)
             for options in runs:
@@ -1526,15 +1625,20 @@ class StationProtectedChecksTests(unittest.TestCase):
             return fake.mains
 
         cases = {
-            "failed run": mains({"conclusion": "failure"}),
-            "cancelled run": mains({"conclusion": "cancelled"}),
-            "required checks skipped": mains({"jobs": [{"name": github.VERDICT, "conclusion": "success"},
-                                                       {"name": github.CHECK, "conclusion": "skipped"}]}),
+            "failed run without verdict": mains({"conclusion": "failure", "jobs": []}),
+            "cancelled run without verdict": mains({"conclusion": "cancelled", "jobs": []}),
+            "verdict skipped": mains({"jobs": [{"name": github.VERDICT, "conclusion": "skipped"},
+                                               {"name": github.CHECK, "conclusion": "skipped"}]}),
             "verdict failed": mains({"jobs": [{"name": github.VERDICT, "conclusion": "failure"},
-                                              {"name": github.CHECK, "conclusion": "success"}]}),
-            "newer run failed": mains({}, {"run_id": 901, "conclusion": "failure"}),
-            "latest attempt failed": mains({"attempt": 2, "jobs": [{"name": github.VERDICT, "conclusion": "success"},
-                                                                   {"name": github.CHECK, "conclusion": "failure"}]}),
+                                              {"name": github.CHECK, "conclusion": "failure"}]}),
+            "in-progress run with failed verdict fails fast": mains({
+                "status": "in_progress",
+                "conclusion": None,
+                "jobs": [{"name": github.VERDICT, "conclusion": "failure"}],
+            }),
+            "newer run failed": mains({}, {"run_id": 901, "conclusion": "failure", "jobs": []}),
+            "latest attempt failed verdict": mains({"attempt": 2, "jobs": [{"name": github.VERDICT, "conclusion": "failure"},
+                                                                           {"name": github.CHECK, "conclusion": "failure"}]}),
         }
         for label, runs in cases.items():
             with self.subTest(label):

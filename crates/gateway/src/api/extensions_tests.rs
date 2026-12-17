@@ -213,6 +213,21 @@ async fn project_documents_routes_tools_and_destroy_share_the_tree(app: Applicat
     .await;
     assert!(!error, "{body}");
     assert_eq!(body["data"]["path"], "notes/design");
+    assert!(
+        body["data"].get("link").is_none(),
+        "folders omit link: {body}"
+    );
+    // Numeric project IDs resolve to the same project and canonical slug.
+    let (status, by_id) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/projects/{project}/documents/{child}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_id}");
+    assert_eq!(by_id["data"]["id"], child);
+    assert_eq!(by_id["data"]["path"], "notes/design");
     let (status, body) = call(&s, Method::GET, &format!("{PATH}?parent_id={root}"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (mcp, error) = tool(

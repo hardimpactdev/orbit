@@ -258,9 +258,8 @@ impl ClientCaller {
     }
 
     /// Whether this caller acts for another environment's agents, so it may name its own
-    /// thread there (`T3-Sender-Thread`, a launch's `delegatedFrom`) and waits while Linked
-    /// environments is off here: a peer link, or another environment's Orbit held session.
-    /// Any other session, however broad, is a client of its own.
+    /// thread there (`T3-Sender-Thread`, a launch's `delegatedFrom`): a peer link, or another
+    /// environment's Orbit held session. Any other session, however broad, is a client of its own.
     pub fn names_remote_thread(&self) -> bool {
         self.linked || self.orbit_held
     }

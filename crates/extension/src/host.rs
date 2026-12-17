@@ -752,6 +752,12 @@ pub trait Host: Transactions {
         environment_id: &'a str,
         call: orbit_proto::rpc::TaskMetrics,
     ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>>;
+    /// Reads the receipt the agent wrote under one handoff ID in a restricted Instance's checkout, from its node.
+    /// Fails when the node does not answer, so the caller never mistakes that for a missing receipt.
+    fn task_receipt(
+        &self,
+        call: orbit_proto::rpc::TaskReceipt,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::conn::ReceiptFile>>;
     /// Inspects the live state of an accepted Conn agent turn during startup or periodic
     /// reconciliation.
     fn task_turn_status<'a>(
