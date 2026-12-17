@@ -6,6 +6,7 @@
 //! - `macos/station/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/technician/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/chromium/<cef_version>/<platform>/<filename>` (+ `.sha256`, `manifest.json`)
+//! - `linux/station/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `static/<artifact_id>/<version_or_sha>/<filename>` (+ `.sha256`, `manifest.json`)
 
 pub mod config;
@@ -49,6 +50,8 @@ pub enum ArtifactKey {
     MacosTechnician,
     /// `macos/chromium` — revision is `<cef_version>/<platform>`.
     MacosChromium,
+    /// `linux/station` — revision is `<commit_40hex>`.
+    LinuxStation,
     /// `static/<artifact_id>` — revision is `<version_or_sha>`.
     Static(String),
 }
@@ -68,13 +71,14 @@ pub struct ReleaseObjectPaths {
 
 impl ArtifactKey {
     /// Parses a canonical `artifact_key` string (`macos/commander`, `macos/station`,
-    /// `macos/technician`, `macos/chromium`, or `static/<artifact_id>`).
+    /// `macos/technician`, `macos/chromium`, `linux/station`, or `static/<artifact_id>`).
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "macos/commander" => Ok(Self::MacosCommander),
             "macos/station" => Ok(Self::MacosStation),
             "macos/technician" => Ok(Self::MacosTechnician),
             "macos/chromium" => Ok(Self::MacosChromium),
+            "linux/station" => Ok(Self::LinuxStation),
             other => {
                 if let Some(artifact_id) = other.strip_prefix("static/") {
                     validate_segment(artifact_id, "artifact_id")?;
@@ -94,6 +98,7 @@ impl ArtifactKey {
             Self::MacosStation => "macos/station".to_owned(),
             Self::MacosTechnician => "macos/technician".to_owned(),
             Self::MacosChromium => "macos/chromium".to_owned(),
+            Self::LinuxStation => "linux/station".to_owned(),
             Self::Static(id) => format!("static/{id}"),
         }
     }
@@ -104,16 +109,21 @@ impl ArtifactKey {
     pub const fn revision_depth(&self) -> usize {
         match self {
             Self::MacosChromium => 2,
-            Self::MacosCommander | Self::MacosStation | Self::MacosTechnician | Self::Static(_) => {
-                1
-            }
+            Self::MacosCommander
+            | Self::MacosStation
+            | Self::MacosTechnician
+            | Self::LinuxStation
+            | Self::Static(_) => 1,
         }
     }
 
     /// Validates `revision` according to the immutable key layout for this artifact family.
     pub fn validate_revision(&self, revision: &str) -> Result<(), String> {
         match self {
-            Self::MacosCommander | Self::MacosStation | Self::MacosTechnician => {
+            Self::MacosCommander
+            | Self::MacosStation
+            | Self::MacosTechnician
+            | Self::LinuxStation => {
                 if !is_valid_source_commit(revision) {
                     return Err(format!(
                         "revision for {} must be a 40-character lowercase hex commit SHA",

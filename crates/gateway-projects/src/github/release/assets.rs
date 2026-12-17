@@ -21,13 +21,15 @@ pub use orbit_gateway_core::release_assets::Platform;
 pub enum Binary {
     Gateway,
     Agent(Platform),
+    Station(Platform),
 }
 
 impl Binary {
-    fn asset(self, sha: &str) -> String {
+    pub fn asset(self, sha: &str) -> String {
         match self {
             Self::Gateway => format!("orbit-gateway-{sha}-{}", Platform::LinuxX86_64.as_str()),
             Self::Agent(platform) => format!("orbit-agent-{sha}-{}.tar.gz", platform.as_str()),
+            Self::Station(platform) => format!("orbit-station-{sha}-{}.tar.gz", platform.as_str()),
         }
     }
 }
@@ -334,6 +336,10 @@ mod tests {
         assert_eq!(
             Binary::Agent(Platform::DarwinArm64).asset(&sha),
             format!("orbit-agent-{sha}-darwin-arm64.tar.gz")
+        );
+        assert_eq!(
+            Binary::Station(Platform::LinuxX86_64).asset(&sha),
+            format!("orbit-station-{sha}-linux-x86_64.tar.gz")
         );
     }
 
