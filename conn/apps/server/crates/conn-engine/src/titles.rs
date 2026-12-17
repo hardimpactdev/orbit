@@ -74,10 +74,22 @@ impl Inner {
                             message: title_message(first),
                         }
                     };
-                    let cwd = thread["worktreePath"]
-                        .as_str()
-                        .or_else(|| project.as_ref().and_then(|p| p["workspaceRoot"].as_str()))
+                    let project_root = project
+                        .as_ref()
+                        .and_then(|p| p["workspaceRoot"].as_str())
                         .map(str::to_owned);
+                    // A bound folder is used only while it is still exactly that folder; a
+                    // binding that fails its check gets no title run anywhere else.
+                    let cwd = match crate::directory::resolve(&thread, project_root) {
+                        Ok(crate::directory::ThreadDirectory::Folder(folder)) => {
+                            if crate::directory::verify_folder(&folder).is_err() {
+                                return Ok(None);
+                            }
+                            Some(folder)
+                        }
+                        Ok(directory) => directory.cwd().map(str::to_owned),
+                        Err(_) => return Ok(None),
+                    };
                     Ok(Some(TitleRequest {
                         thread_id: id.clone(),
                         project_id,

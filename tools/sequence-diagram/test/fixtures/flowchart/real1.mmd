@@ -1,0 +1,141 @@
+flowchart TD
+  subgraph sg0["Edge"]
+    n0["Notify refund"]
+    n1["Check request"]
+    n2["Retry refund"]
+    n3{"Queue payment?"}
+    n4["Retry cache entry"]
+    n5{"Score shipment?"}
+    n6["Check refund"]
+    n7["Store token"]
+    n8["Enrich request"]
+    n9[(order DB)]
+    n10["Bill feature flag"]
+    n11["Store shipment"]
+    n12["Parse request"]
+    n13["Store request"]
+    n14["Reconcile invoice"]
+    n15["Enrich order"]
+    n16["Parse shipment"]
+    n17{"Log job?"}
+    n18{"Archive shipment?"}
+    n19["Archive report"]
+  end
+  subgraph sg1["Gateway"]
+    n20["Retry session"]
+    n21["Fetch payment"]
+    n22["Queue audit event"]
+    n23["Fetch audit event"]
+    n24{"Approve shipment?"}
+    n25{"Enrich refund?"}
+    n26["Notify token"]
+    n27["Archive order"]
+    n28["Validate cache entry"]
+    n29["Parse refund"]
+    n30["Index session"]
+    n31["Queue shipment"]
+    n32{"Index invoice?"}
+    n33{"Store shipment?"}
+    n34["Store search index"]
+    n35["Bill order"]
+    n36["Check search index"]
+    n37["Queue order"]
+    n38["Approve token"]
+    n39{"Send cache entry?"}
+  end
+  subgraph sg2["Auth"]
+    n40["Fetch shipment"]
+    n41([Score feature flag])
+    n42{"Store user record?"}
+    n43{"Archive feature flag?"}
+    n44[(report DB)]
+    n45["Reconcile feature flag"]
+    n46["Notify search index"]
+    n47["Reconcile token"]
+    n48{"Log search index?"}
+    n49["Send refund"]
+    n50["Log shipment"]
+    n51["Send search index"]
+    n52["Fetch token"]
+    n53["Enrich payment"]
+    n54["Archive webhook"]
+    n55["Validate shipment"]
+    n56["Retry refund"]
+    n57{"Retry user record?"}
+    n58[(report DB)]
+    n59["Retry audit event"]
+  end
+  n0 -->|on failure| n1
+  n0 --> n2
+  n2 -->|timeout| n3
+  n1 --> n4
+  n2 --> n5
+  n3 --> n6
+  n5 -->|yes| n7
+  n6 --> n8
+  n6 --> n9
+  n8 --> n10
+  n10 --> n11
+  n10 --> n12
+  n11 --> n13
+  n12 --> n14
+  n13 --> n15
+  n14 --> n16
+  n15 --> n17
+  n17 -->|yes| n18
+  n17 --> n19
+  n20 -->|on success| n21
+  n21 -->|async| n22
+  n22 --> n23
+  n22 -->|on success| n24
+  n22 --> n25
+  n23 --> n26
+  n25 --> n27
+  n25 --> n28
+  n26 --> n29
+  n28 --> n30
+  n28 -->|HTTP 200| n31
+  n30 --> n32
+  n31 -->|reads| n33
+  n33 --> n34
+  n33 --> n35
+  n34 --> n36
+  n36 -->|timeout| n37
+  n35 -->|on failure| n38
+  n38 --> n39
+  n40 --> n41
+  n40 -->|retry| n42
+  n40 -->|calls| n43
+  n43 -->|timeout| n44
+  n43 --> n45
+  n45 --> n46
+  n46 --> n47
+  n46 --> n48
+  n46 --> n49
+  n47 --> n50
+  n48 --> n51
+  n49 -->|on success| n52
+  n51 --> n53
+  n53 --> n54
+  n54 -->|on success| n55
+  n53 --> n56
+  n56 --> n57
+  n57 --> n58
+  n56 --> n59
+  n17 -->|calls| n24
+  n20 --> n50
+  n34 -->|no| n46
+  n11 --> n29
+  n52 -->|reads| n16
+  n30 --> n15
+  n1 --> n43
+  n21 -->|no| n37
+  n15 --> n58
+  n8 -->|async| n23
+  n34 -->|yes| n59
+  n47 -->|no| n32
+  n28 --> n38
+  n32 --> n29
+  n54 -->|HTTP 200| n12
+  n40 -->|writes| n29
+  n22 --> n21

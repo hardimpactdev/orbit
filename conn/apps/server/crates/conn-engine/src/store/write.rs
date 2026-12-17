@@ -76,6 +76,16 @@ fn is_queued_provider_thread_placeholder(row: &Value) -> bool {
         && row["providerSessionId"].is_null()
 }
 
+/// Whether a thread row write keeps the stored row's folder binding (or there is none).
+fn payload_keeps_binding(payload: &Value, old: Option<&Value>) -> bool {
+    match old {
+        Some(old) if crate::directory::is_bound(old) => {
+            payload.get(crate::directory::FOLDER_FIELD) == old.get(crate::directory::FOLDER_FIELD)
+        }
+        _ => true,
+    }
+}
+
 /// Events that change only a row's body: they move the shell only when they add a row.
 fn streams_only(event_type: &str, payload: &Value) -> bool {
     if event_type == "turn-item.updated"
@@ -436,6 +446,20 @@ impl Tx<'_> {
                     }
                 }
                 applied = thread;
+                &applied
+            } else if event_type != "thread.created"
+                && !payload_keeps_binding(&payload, self.thread(&thread_id)?.as_ref())
+            {
+                // A thread's folder binding outlives every later write of its row: a writer
+                // that rebuilds the row never drops or moves it.
+                let mut kept = payload.clone();
+                if let (Some(map), Some(old)) = (kept.as_object_mut(), self.thread(&thread_id)?) {
+                    map.insert(
+                        crate::directory::FOLDER_FIELD.into(),
+                        old[crate::directory::FOLDER_FIELD].clone(),
+                    );
+                }
+                applied = kept;
                 &applied
             } else {
                 &payload

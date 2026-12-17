@@ -15,7 +15,8 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
-- **Startable tasks**: A top-level task that is `todo`, `running` or `reviewing` with its Instance, or `waiting_for_review` and flagged `needs_attention` with reason `publish_failed`. Any other task is refused with `409 tasks.not_ready`.
+- **Startable tasks**: A top-level task that is `todo`, `running` or `reviewing` with its Instance, or `waiting_for_review` and flagged `needs_attention` with reason `publish_failed` or `wake_failed`. Any other task is refused with `409 tasks.not_ready`.
+- **Waking a sleeping task instance**: A start that resumes work on a task instance that sleeps (because its task parked while only waiting, or an operator put it to sleep), or that another Operation holds, does not wait for it. It records that the step waits for a wake, answers, and lets go of the task. The wake runs as its own Operation (`tasks.wake`): it waits for any Operation that holds the task instance, wakes it, and waits until its Conn Server answers. Then it resumes the step that waited: a pending Project check, a publication that has not started, or a queued agent turn. A wake that fails flags the task `wake_failed` with the wake's error and sends nothing to the task instance; start the task again to retry. See [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges).
 - **Asynchronous**: Returns `202 Accepted` with a running `tasks.provision` Operation. On success its result names `task_id` and `instance_id`.
 - **Retrying a publication**: On a `waiting_for_review` task flagged `publish_failed`, `task:start` publishes the approved commit again instead of starting the task: it exports the commit from the task's Instance, pushes it through the Gateway's GitHub App, and opens or updates the pull request (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`). Success records the pull request and clears the flag. A publication that fails again keeps the flag, and the Operation fails with `tasks.publish_failed`. See [task lifecycle](/concepts/tasks#while-the-pull-request-is-open).
 - **Resuming a stopped review loop**: On a `running` task flagged `review_limit`, `task:start` sends the held implementer turn with the reviewer's last findings for one more round; the round count stays at three, so the next rejection stops the task again. On a `running` task flagged `check_failed` because its delivery named the commit the reviewer last rejected, `task:start` sends the implementer one new turn with that refusal and the findings instead of checking the same commit again. See [review rounds](/concepts/tasks#review-rounds-have-a-limit).
@@ -23,9 +24,61 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 - **Waiting for the default**: When the Project's default is creating, deploying, failed or catching up, clone admission refuses `instance.default_seed_in_flight`. The task then waits instead of failing: `tasks.provision` succeeds with `result.waiting` (`code`, `message`), the task stays `todo`, and `task:show` shows `start_waiting` with `code`, `message` and `since`. The task holds no lock while it waits. When copy admission may have reopened, the Gateway starts `tasks.provision` again with the same reserved name and start policy. A wait also resumes after a Gateway restart. Only a requested start waits; the Gateway never starts a `todo` task on its own.
 - **No retry for other failures**: Any other clone refusal or a failed copy ends the wait. An automatic resume that fails this way flags the task `needs_attention` with reason `start_failed`. Start the task again or cancel it. When an automatic resume gets its copy but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed` instead.
 - **What reopens a wait**: After a change commits, core signals the tasks extension when a Project's default ends a create or deploy, when its automatic deployment's tick result changes (for example from `deploying` to `up_to_date`), when its automatic deployment is turned on or off or its merge check changes, or when [`instance:promote`](/api/instance/promote) makes another Instance the default (a promotion or a rollback). Each signal only rechecks clone admission, so a failed refresh or a seed behind the branch keeps the task waiting. A resumed `tasks.provision` records the same `waiting` or started result as a requested start.
+- **Model or effort refused**: When the Conn Server in the task's Instance refuses the task's model or effort, as it launches the implementer's thread or as it accepts the first prompt, the task shows its reason. See [When the Conn Server refuses the model](#when-the-conn-server-refuses-the-model).
 - **Cancellation**: `task:cancel` removes the reservation and any wait, so a cancelled task never resumes.
-- **Interactive tasks**: A task with `mode: interactive` requires a macOS runner on the task or its Project (`422 tasks.macos_runner_required`) and never falls back to a Linux Instance. After its first turn finishes, it pauses in interactive idle (`interactive.phase: idle`) until [`task:turn`](/api/task/turn) sends a follow-up edit or [`task:finish`](/api/task/finish) hands the candidate to check and review.
+- **Interactive tasks**: A task with `mode: interactive` and a macOS runner on the task or its Project always starts on that runner and never falls back to a Linux Instance. Without a macOS runner, it starts on Linux only when its Project is web-serving (any type except `laravel-package` and `node-package`); otherwise `422 tasks.macos_runner_required`. After its first turn finishes, it pauses in interactive idle (`interactive.phase: idle`) until [`task:turn`](/api/task/turn) sends a follow-up edit or [`task:finish`](/api/task/finish) hands the candidate to check and review.
+- **Linux placement**: An interactive Linux task gets a restricted, writable copy of the Project's development `default`, placed exactly like every Linux task copy. Core picks the node when it creates the copy: the default's node or a node holding a ready replica of it, among nodes opted in with [`task_instances`](/api/node/update), with free [`task_slots`](/api/node/update). The copy counts against `task_slots`. When every eligible node is full, the start waits in the Linux first-in, first-out queue (`start_waiting.code` `instance.task_capacity_reached`) like any other Linux task. The start takes no node.
+- **Private preview**: An interactive Linux task's copy serves a private HTTPS preview at `https://{reserved name}.{private suffix}` (such as `https://task-42-<uuid>.orbit`). The domain uses the task's stable reserved Instance name under the Gateway's configured private suffix, so it is the same on every retry. Core reserves it as the copy's own private `app` Route when it creates the copy, and publishes it before the copy is active. Its certificate chains to the [Fleet Root CA](/concepts/certificates), and it answers only on the private fleet network. `interactive.preview.url` and `result.preview_url` appear only once the copy is active and its Route is live. A domain that another Route already holds fails the start with `route.domain_conflict`. No copy is made and no other domain is tried. A failed copy withdraws its Route with it.
+- **No credentials**: The copy is restricted like every task copy. The task gets no GitHub credentials, and nothing is pushed, opened or merged before [`task:finish`](/api/task/finish).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-start` when `tasks` is enabled.
+
+## When the Conn Server refuses the model
+
+The Conn Server in the task's Instance decides which models and efforts it accepts, and it writes the reason it shows. It can refuse at two points: when it launches the implementer's thread, and when it accepts the first prompt on that thread. Either refusal fails the turn the same way:
+
+- The task stays where it is with its Instance, its macOS VM slot, its reservation and its pending implementer turn. The agent is marked failed, and the task needs attention with reason `turn_failed`.
+- The `tasks.provision` Operation still succeeds, and its result names `task_id` and `instance_id`. It carries no refusal code: read the refusal from the task's attention.
+- A refused launch creates no thread and sends no prompt. A refused first prompt starts no run, and the new thread can stay idle in Conn.
+- [`task:start`](/api/task/start) resends the same turn with the same request ID, as after any `turn_failed`. A prompt the Conn Server already accepted is never delivered twice, even when its acknowledgement was lost.
+
+### What the attention message shows
+
+The attention message is the refusal's short code, one space and the Conn Server's own text, unchanged. [`task:show`](/api/task/show), [`task:list`](/api/task/list) and the `task.updated` live event return the same message in the existing attention fields. The task response gains no field.
+
+| Code | Meaning |
+| --- | --- |
+| `model_refused` | The Conn Server does not accept the task's model. |
+| `effort_refused` | The Conn Server does not accept the task's reasoning effort. |
+
+The Conn Server's MCP error keeps its `code` and `message` for every client, and a typed model or effort refusal adds an optional `task_refusal` object beside them:
+
+```json
+{
+  "code": "invalid_request",
+  "message": "...",
+  "task_refusal": { "code": "model_refused", "message": "..." }
+}
+```
+
+`orbit-agent` relays it to the Gateway as the error `tasks.model_refused` or `tasks.effort_refused` with the text unchanged, and the Gateway maps that exact code back to the short code. The text is fixed wording from the Conn Server, with no part of the prompt, the user's input or the provider's answer in it.
+
+### When the task shows the generic failure
+
+`orbit-agent` and the Gateway each check the refusal before they pass it on. The code must be exactly `model_refused` or `effort_refused`, and the text must be one nonempty line of printable characters of at most 512 UTF-8 bytes, counted before the code is added. Anything else takes the generic `turn_failed` message, which names no cause:
+
+- an error without `task_refusal`, including the generic `invalid_request` code on its own
+- an unknown code, or a text that is blank, spans lines, has control characters or is 513 bytes or longer
+- a missing or malformed `task_refusal`, or any other Conn Server error
+- an acknowledgement that never arrived
+
+A refusal is never shortened to fit, never recognized from its English wording, and never replaced by the original error. Attention, live events and logs carry no prompt, credential, raw Conn Server answer or provider diagnostic.
+
+| Conn Server | `orbit-agent` | Gateway | Attention message |
+| --- | --- | --- | --- |
+| sets `task_refusal` | relays it | maps it | Short code and refusal text |
+| sets `task_refusal` | does not relay it | any | Generic |
+| no `task_refusal` | any | any | Generic |
+| sets `task_refusal` | relays it | does not map it | Generic |
 
 ## Flow
 
@@ -39,5 +92,8 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |
-| `409` | `tasks.not_ready` | The task is not startable, and is not a `waiting_for_review` task flagged `publish_failed`. |
+| `409` | `tasks.not_ready` | The task is not startable, and is not a `waiting_for_review` task flagged `publish_failed` or `wake_failed`. |
+| `422` | `tasks.macos_runner_required` | An interactive task has no macOS runner and its Project is not web-serving. |
 | `422` | `validation.failed` | Invalid request. |
+
+The Operation fails without retrying with `route.domain_conflict` when another Route holds the preview domain.

@@ -51,6 +51,14 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE INDEX IF NOT EXISTS outbox_scope ON outbox(account, env, thread, position);
 ";
 
+/// Durable record of legacy `threads.sqlite3` outbox rows already imported into a dedicated
+/// `outbox.sqlite3` database, inserted atomically with the copied rows so failed or racing legacy
+/// cleanup can never reimport a delivered or cancelled row on reopen.
+const LEGACY_IMPORTS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS legacy_outbox_imports (
+  message_id TEXT PRIMARY KEY) WITHOUT ROWID;
+";
+
 /// The first retry waits this long; each later one doubles it, up to [`RETRY_MAX_MS`].
 pub const RETRY_BASE_MS: i64 = 1_000;
 /// The longest wait between retries.
@@ -371,6 +379,7 @@ pub(crate) async fn open_dedicated_pool(
             )
             .await?;
         pool.execute(SCHEMA).await?;
+        pool.execute(LEGACY_IMPORTS_SCHEMA).await?;
         return Ok(pool);
     }
     if let Some(pool) = shared_outbox_pool(path) {
@@ -397,6 +406,7 @@ pub(crate) async fn open_dedicated_pool(
         )
         .await?;
     pool.execute(SCHEMA).await?;
+    pool.execute(LEGACY_IMPORTS_SCHEMA).await?;
     if let Some(legacy) = legacy_cache_path
         && legacy != path
         && legacy != Path::new(crate::db::IN_MEMORY)
@@ -427,8 +437,9 @@ pub(crate) async fn open_dedicated_pool(
     }
 }
 
-/// Copies any remaining unsent rows out of a legacy shared `threads.sqlite3` database into the
-/// dedicated outbox database, then removes the migrated rows from the legacy file.
+/// Copies any not-yet-imported rows out of a legacy shared `threads.sqlite3` database into the
+/// dedicated outbox database, recording each imported `message_id` atomically with its `outbox`
+/// insert before attempting to remove the migrated rows from the legacy file.
 async fn migrate_legacy_outbox(legacy: &Path, dst: &SqlitePool) -> Result<(), sqlx::Error> {
     let src = SqlitePoolOptions::new()
         .max_connections(1)
@@ -439,51 +450,63 @@ async fn migrate_legacy_outbox(legacy: &Path, dst: &SqlitePool) -> Result<(), sq
                 .busy_timeout(std::time::Duration::from_secs(2)),
         )
         .await?;
+    let result = migrate_legacy_outbox_from(&src, dst).await;
+    src.close().await;
+    result
+}
+
+async fn migrate_legacy_outbox_from(src: &SqlitePool, dst: &SqlitePool) -> Result<(), sqlx::Error> {
     let has_table: Option<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'outbox'",
     )
-    .fetch_optional(&src)
+    .fetch_optional(src)
     .await?;
     if has_table.is_none() {
-        src.close().await;
         return Ok(());
     }
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM outbox ORDER BY position"
     )))
-    .fetch_all(&src)
+    .fetch_all(src)
     .await?;
     if rows.is_empty() {
-        src.close().await;
         return Ok(());
     }
     let mut tx = dst.begin_with("BEGIN IMMEDIATE").await?;
     let mut migrated_ids = Vec::with_capacity(rows.len());
     for row in &rows {
         let message_id: String = row.get(5);
-        sqlx::query(
-            "INSERT OR IGNORE INTO outbox
-             (account, env, thread, command_id, message_id, text, files, intent,
-              state, dispatched, attempts, error, retry_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(row.get::<String, _>(1))
-        .bind(row.get::<String, _>(2))
-        .bind(row.get::<String, _>(3))
-        .bind(row.get::<String, _>(4))
-        .bind(&message_id)
-        .bind(row.get::<String, _>(6))
-        .bind(row.get::<String, _>(7))
-        .bind(row.get::<String, _>(8))
-        .bind(row.get::<String, _>(9))
-        .bind(row.get::<i64, _>(10))
-        .bind(row.get::<i64, _>(11))
-        .bind(row.get::<Option<String>, _>(12))
-        .bind(row.get::<i64, _>(13))
-        .bind(row.get::<i64, _>(14))
-        .bind(row.get::<i64, _>(15))
-        .execute(&mut *tx)
-        .await?;
+        let recorded =
+            sqlx::query("INSERT OR IGNORE INTO legacy_outbox_imports (message_id) VALUES (?)")
+                .bind(&message_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if recorded > 0 {
+            sqlx::query(
+                "INSERT OR IGNORE INTO outbox
+                 (account, env, thread, command_id, message_id, text, files, intent,
+                  state, dispatched, attempts, error, retry_at, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(row.get::<String, _>(1))
+            .bind(row.get::<String, _>(2))
+            .bind(row.get::<String, _>(3))
+            .bind(row.get::<String, _>(4))
+            .bind(&message_id)
+            .bind(row.get::<String, _>(6))
+            .bind(row.get::<String, _>(7))
+            .bind(row.get::<String, _>(8))
+            .bind(row.get::<String, _>(9))
+            .bind(row.get::<i64, _>(10))
+            .bind(row.get::<i64, _>(11))
+            .bind(row.get::<Option<String>, _>(12))
+            .bind(row.get::<i64, _>(13))
+            .bind(row.get::<i64, _>(14))
+            .bind(row.get::<i64, _>(15))
+            .execute(&mut *tx)
+            .await?;
+        }
         migrated_ids.push(message_id);
     }
     tx.commit().await?;
@@ -495,7 +518,6 @@ async fn migrate_legacy_outbox(legacy: &Path, dst: &SqlitePool) -> Result<(), sq
             .await?;
     }
     src_tx.commit().await?;
-    src.close().await;
     Ok(())
 }
 

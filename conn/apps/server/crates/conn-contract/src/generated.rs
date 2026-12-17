@@ -2403,6 +2403,14 @@ pub struct OrchestrationV2AppThread {
     pub interaction_mode: ProviderInteractionMode,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// A thread bound to its own existing folder: the canonical absolute path. Missing or
+    /// null means the legacy project or managed-worktree directory.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::support::folder_binding::deserialize"
+    )]
+    pub folder_path: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2884,6 +2892,14 @@ pub struct OrchestrationV2ThreadShell {
     pub interaction_mode: ProviderInteractionMode,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// A thread bound to its own existing folder: the canonical absolute path. Missing or
+    /// null means the legacy project or managed-worktree directory.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::support::folder_binding::deserialize"
+    )]
+    pub folder_path: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2915,6 +2931,10 @@ pub struct OrchestrationV2ThreadShell {
     pub link_origin: Option<OrchestrationV2LinkOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<OrchestrationV2LinkedSender>,
+    /// Conn only: every request the thread waits on, not only the one
+    /// `pending_runtime_request` shows. Left out when none is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_requests: Option<Vec<OrchestrationV2PendingRuntimeRequestSummary>>,
     pub latest_run_id: Option<String>,
     #[serde(
         default,
@@ -3329,6 +3349,10 @@ pub struct OrchestrationV2CommandThreadCreate {
     pub interaction_mode: ProviderInteractionMode,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// Not a creation option: the engine refuses any value, so a client that asks for a
+    /// folder binding is told, rather than getting a thread in the project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_origin: Option<OrchestrationV2LinkOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -367,6 +367,18 @@ async fn call(
                 json!({"_tag": "OrchestratorMcpFailure", "code": code, "message": message});
             json!({"content": [{"type": "text", "text": failure.to_string()}], "isError": true})
         }
+        Err(tools::ToolError::Refused {
+            code,
+            message,
+            refusal,
+        }) => {
+            let mut failure =
+                json!({"_tag": "OrchestratorMcpFailure", "code": code, "message": message});
+            if let Some(refusal) = refusal.to_json() {
+                failure["task_refusal"] = refusal;
+            }
+            json!({"content": [{"type": "text", "text": failure.to_string()}], "isError": true})
+        }
         Err(tools::ToolError::Preview { tag, message }) if name == "preview_snapshot" => {
             json!({"content":[{"type":"text","text":format!("Preview snapshot failed: {message}")}],"structuredContent":{"error":{"_tag":tag,"operation":"snapshot","failureCount":1,"message":message}},"isError":true})
         }

@@ -1,6 +1,7 @@
 sequenceDiagram
   %% command: task:complete
   %% kind: tasks.complete
+  %% not built yet: completing or cancelling a task whose Instance is parked (see `task/park-and-wake`) without waking it, except for the Project's teardown steps
   %% not built yet: the refusal of a task whose pull request has not merged (`409 tasks.not_merged`); today `task:complete` accepts any `waiting_for_review` task, first publishes the approved commit when the task has not published it yet (the default `review_before_pr` mode), then destroys the Instance and marks the task `completed` while its pull request is still open
   %% not built yet: as long as today's publication by `task:complete` (line 4) remains, it publishes only the task's current approval under the task lock, and an approval revoked by `task:request-changes` is never published (see `task/request-changes`); the target above, which refuses an unmerged task with `409 tasks.not_merged`, removes this publication together with `review_before_pr` and `task:request-changes`
   %% not built yet: the Operation kind `tasks.complete`; today `task:complete` starts an Operation recorded as `tasks.cancel`
@@ -50,10 +51,13 @@ sequenceDiagram
       %%> What it does:
       %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded
       opt the Instance exists
-        G->>G: Take a last usage reading<br/>every agent of the task
-        G->>I: Destroy the task Instance<br/>instance.destroy
+        G->>G: Take a last usage reading<br/>every agent of an awake Instance
+        %%> What it does:
+        %%> - a parked Instance is not woken for it: its reading was taken when it parked, and no agent ran since (see `task/park-and-wake`)
+        G->>I: Destroy the task Instance<br/>instance.destroy · a parked Instance is not woken
         %%> What it does:
         %%> - core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
+        %%> - core's destroy wakes a parked Instance only to run the Project's teardown steps; a wake that fails fails the destroy
       end
       alt destroy fails
         I--xG: Operation failed

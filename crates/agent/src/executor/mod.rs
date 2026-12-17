@@ -182,6 +182,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         }
         action::INSTANCE_MAILPIT_SETUP => instance::mailpit_setup(ctx, &req.params),
         action::INSTANCE_SLEEP => instance::sleep(ctx, &req.params),
+        action::INSTANCE_SLEEP_FROZEN => instance::sleep_frozen(ctx, &req.params),
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params).map_err(ActionError::from),
         action::INSTANCE_DEV_ENV => instance::dev_env(ctx, &req.params).map_err(ActionError::from),
         action::INSTANCE_LOGS => logs::instance_logs(ctx, &req.params).map_err(ActionError::from),
@@ -586,6 +587,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// `instance.sleep_frozen` is its own kind: this agent runs it, and an agent without it (any agent before this
+    /// kind, such as one at `b978f3d5`) answers the `action.unknown` refusal below and touches no container, so a
+    /// lagging node refuses a freeze-only sleep instead of running the ordinary sleep that can stop it.
+    #[test]
+    fn freeze_only_sleep_reaches_its_action() {
+        let ctx = ctx();
+        let res = dispatch(
+            &ctx,
+            &req_with(
+                action::INSTANCE_SLEEP_FROZEN,
+                json!({"instance_id": 7, "production": true}),
+            ),
+        );
+        assert!(!res.ok);
+        assert_eq!(
+            res.error_code.as_deref(),
+            Some("instance.sleep_unsupported")
+        );
+    }
+
     #[test]
     fn unknown_kind_fails() {
         let ctx = ctx();
@@ -594,6 +615,7 @@ pub(crate) mod tests {
         assert!(!res.ok);
         assert_eq!(res.id, r.id);
         assert_eq!(res.error.as_deref(), Some("unknown action kind: nope"));
+        assert_eq!(res.error_code.as_deref(), Some("action.unknown"));
     }
 
     /// Each secret shape a failed step's stderr can carry, with the secret it holds.

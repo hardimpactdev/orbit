@@ -1,6 +1,7 @@
 # Interactive task follow-up turns (`task:turn`, POST /api/v1/tasks/{task}/turns):
-# enforces opt-in interactive mode, macOS runner requirement (no Linux fallback),
-# prompt/request_id validation, and running-state admission guards.
+# enforces opt-in interactive mode, the macOS runner requirement of a package Project,
+# prompt/request_id validation, and running-state admission guards; an interactive web task edits one restricted
+# Linux copy behind one private preview, turn after turn, with nothing delivered before Finish.
 command: task:turn
 chart: task/turn
 target: gateway
@@ -8,21 +9,35 @@ sources: [gateway, app-dev, app-prod]
 baseline: [operations]
 parallel: 1
 
+batches:
+  web-task-turn:
+    summary: >-
+      Clean clone with app-dev (app-dev role) and app-prod (app-prod role) enrolled, for one interactive web task whose
+      agent edits through the scripted provider.
+    budget_seconds: 3600
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev]
+            app-prod: [app-prod]
+
 cases:
   - id: interactive-turn-admission-and-macos-runner-requirement
     batch: enrolled-nodes
     exclusive: true
     covers:
       - "POST /api/v1/tasks with mode interactive opts into interactive mode and shows durable interactive state"
-      - "POST /api/v1/tasks/{task}/start on an interactive task without a macOS runner refuses 422 tasks.macos_runner_required without Linux fallback"
+      - "POST /api/v1/tasks/{task}/start on an interactive task of a package Project without a macOS runner refuses 422 tasks.macos_runner_required: a package has no Linux preview"
       - "POST /api/v1/tasks/{task}/turns refuses an unstarted interactive task with 409 tasks.not_running"
       - "POST /api/v1/tasks/{task}/turns refuses an automated task with 409 tasks.not_interactive"
       - "POST /api/v1/tasks/{task}/turns refuses a blank prompt or non-UUID request_id with 422 validation_failed"
-    summary: Verify interactive task creation, macOS runner guard without Linux fallback, and task:turn admission and input validation.
+    summary: Verify interactive task creation, the package Project's macOS runner guard, and task:turn admission and input validation.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - project_fixture: {as: proj, slug: proof-tasks-turn-proj}
+      # A package Project serves no web pages, so its interactive task has no Linux preview to fall back to.
+      - project_fixture: {as: proj, slug: proof-tasks-turn-proj, type: laravel-package}
       - task_fixture: {as: automated, project_id: "${proj.id}", title: Proof automated task}
     stages:
       - act:
@@ -101,3 +116,350 @@ cases:
               expect: {status: 422, code: validation_failed, request: none}
         expect:
           - unchanged: {since: act, what: [operations]}
+      # The case's own interactive task holds its Project until cancelled: cancel only that task, by its captured ID,
+      # so the Project's removal and the next case can go on. The fixture's automated task cancels at cleanup.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${interactive_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.interactive.phase, equals: ended}
+
+  - id: interactive-web-task-edits-one-private-preview-until-finish
+    batch: web-task-turn
+    exclusive: true
+    timeout: 3600
+    covers:
+      - "task:start of an interactive task of a web Project without a macOS runner succeeds on a restricted Linux copy of the default on the node core's Linux task placement picks (app-dev, the only opted-in app-dev node, with a free task slot), with result.preview_url"
+      - "the preview is the copy's own private, active Route at https://{reserved name}.{private suffix}; the HTTPS preview serves the agent's edit (marker A)"
+      - "a second task:turn (marker B) edits the same copy on the same Conn thread: the same URL serves A and B, and no second copy or Route exists"
+      - "replaying the turn's request UUID with the same prompt is deduplicated: the same run, no new turn and no model call; another prompt under it is refused 409 tasks.idempotency_conflict"
+      - "between turns the task is idle and ready to finish, with no tasks.check, tasks.publish or pull request before Finish"
+      - "the idle copy sleeps and the next HTTPS request to its preview wakes it; after a Gateway restart the task is still idle with the same candidate, copy and preview"
+    summary: >-
+      Start an interactive web task whose agent edits through a scripted provider, check marker A on its private HTTPS
+      preview, add marker B in a second turn, replay that turn's request UUID, and see A and B on the same URL after
+      the copy slept and the Gateway restarted, with nothing delivered.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      # The simulated provider: the AI Router forwards the copy's Claude agent to it, and each prompt's rule edits
+      # the copy's checkout with one shell call, commits and writes the delivery receipt for the prompt's Conn run.
+      - model_stub:
+          as: model
+          rules:
+            - id: edit-b
+              when: PROOF-EDIT-B
+              run: |
+                set -eu
+                cd /srv/workspace
+                grep -q orbit-proof-marker-A public/orbit-proof.html
+                echo '<p>orbit-proof-marker-B</p>' >> public/orbit-proof.html
+                git add public/orbit-proof.html
+                git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker B'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker B","status":"passed"}],"verification_summary":"Marker B is beside marker A."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+            - id: edit-a
+              when: PROOF-EDIT-A
+              run: |
+                set -eu
+                cd /srv/workspace
+                mkdir -p public
+                echo '<p>orbit-proof-marker-A</p>' > public/orbit-proof.html
+                git add public/orbit-proof.html
+                git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker A'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker A","status":"passed"}],"verification_summary":"Marker A is on the proof page."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${model.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      # Core places the copy with the same rule as every Linux task copy: app-dev is the only opted-in node.
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 2}
+          expect: {status: 200}
+      - task_fixture:
+          as: web
+          project_id: "${proj.id}"
+          title: Proof interactive web edits
+          mode: interactive
+          brief: |
+            **Problem:**
+            - The proof page lacks PROOF-EDIT-A.
+
+            **Expected outcome:**
+            - The private preview serves the proof page with marker A.
+
+            **Guardrails:**
+            - Must hold: only public/orbit-proof.html changes; nothing is pushed or published.
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              save:
+                operation.result.preview_url: preview_url
+                operation.result.instance_id: copy_id
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${web.id}"}
+                  - {path: result.instance_id, not_null: true}
+                  - {path: result.preview_url, matches: "^https://task-${web.id}-[0-9a-f-]+\\.[a-z0-9.-]+$"}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              save:
+                data.interactive.candidate_commit: commit_a
+                data.interactive.agent.thread_id: thread
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 1}
+                  - {path: data.interactive.candidate_commit, not_null: true}
+                  - {path: data.interactive.agent.thread_id, not_null: true}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.instance_id, equals: "${copy_id}"}
+                  - {path: data.interactive.ready_to_finish, equals: true}
+                  - {path: data.interactive.last_run_id, equals: "run:${thread}:1"}
+                  - {path: data.interactive.preview.url, equals: "${preview_url}"}
+                  - {path: data.interactive.preview.node, equals: app-dev}
+          - api:
+              method: GET
+              path: "instances/${copy_id}"
+              save: {data.container: copy_container}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, contains: "task-${web.id}-"}
+                  - {path: data.node, equals: app-dev}
+                  - {path: data.status, equals: active}
+          # The copy's one Route is private, active and bound to the copy; its domain is the preview's host.
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${copy_id}"}
+              save: {data.0.domain: preview_domain}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.publication, equals: private}
+                  - {path: data.0.status, equals: active}
+                  - {path: data.0.node, equals: app-dev}
+                  - {path: data.0.instance_id, equals: "${copy_id}"}
+          - node_sh:
+              on: app-dev
+              timeout: 60
+              cmd: |
+                test 'https://${preview_domain}' = '${preview_url}' && echo preview-owned
+                curl --fail --silent --show-error --noproxy '*' --max-time 30 \
+                  --cacert /var/lib/orbit/caddy/orbit-ca/root.crt \
+                  --resolve '${preview_domain}:443:127.0.0.1' 'https://${preview_domain}/orbit-proof.html'
+              contains: [preview-owned, orbit-proof-marker-A]
+              lacks: [orbit-proof-marker-B]
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
+                request_id: 6d1f6c2e-4b7a-4c51-9a35-2f0e8b1d7c42
+              save: {operation.result.run_id: run_b}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.turn}
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.deduplicated, equals: false}
+                  - {path: result.thread_id, equals: "${thread}"}
+                  - {path: result.run_id, equals: "run:${thread}:2"}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              save: {data.interactive.candidate_commit: commit_b}
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 2}
+                  - {path: data.interactive.last_run_id, equals: "${run_b}"}
+                  - {path: data.interactive.candidate_commit, not_equals: "${commit_a}"}
+          # A lost reply is recovered by replaying the same request UUID and prompt: the recorded run comes back.
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
+                request_id: 6d1f6c2e-4b7a-4c51-9a35-2f0e8b1d7c42
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.deduplicated, equals: true}
+                  - {path: result.thread_id, equals: "${thread}"}
+                  - {path: result.run_id, equals: "${run_b}"}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B with another instruction under the same request UUID."
+                request_id: 6d1f6c2e-4b7a-4c51-9a35-2f0e8b1d7c42
+              expect: {status: 409, code: tasks.idempotency_conflict, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.instance_id, equals: "${copy_id}"}
+                  - {path: data.interactive.turns, equals: 2}
+                  - {path: data.interactive.candidate_commit, equals: "${commit_b}"}
+                  - {path: data.interactive.ready_to_finish, equals: true}
+                  - {path: data.interactive.agent.thread_id, equals: "${thread}"}
+                  - {path: data.interactive.preview.url, equals: "${preview_url}"}
+          - node_sh:
+              on: app-dev
+              timeout: 60
+              cmd: |
+                curl --fail --silent --show-error --noproxy '*' --max-time 30 \
+                  --cacert /var/lib/orbit/caddy/orbit-ca/root.crt \
+                  --resolve '${preview_domain}:443:127.0.0.1' 'https://${preview_domain}/orbit-proof.html'
+              contains: [orbit-proof-marker-A, orbit-proof-marker-B]
+          # One scripted call per turn: the replay reached no model.
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/requests'
+              contains: ['"hits": {"edit-a": 1, "edit-b": 1}']
+          # One copy and one Route: the default and the task's copy.
+          - api:
+              method: GET
+              path: instances
+              query: {project: "${proj.slug}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 2}
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${copy_id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.domain, equals: "${preview_domain}"}
+          # Nothing is checked, published or opened before Finish (this batch runs no other task).
+          - api:
+              method: GET
+              path: operations
+              query: {kind: tasks.check}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+          - api:
+              method: GET
+              path: operations
+              query: {kind: tasks.publish}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+      - act:
+          # Idle: the copy may sleep; the next request to its preview wakes it.
+          - api:
+              method: POST
+              path: "instances/${copy_id}/sleep"
+              operation_seconds: 180
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - node_sh:
+              on: app-dev
+              timeout: 240
+              cmd: |
+                for attempt in $(seq 1 40); do
+                  page=$(curl --fail --silent --noproxy '*' --max-time 30 \
+                    --cacert /var/lib/orbit/caddy/orbit-ca/root.crt \
+                    --resolve '${preview_domain}:443:127.0.0.1' 'https://${preview_domain}/orbit-proof.html') && break
+                  sleep 5
+                done
+                printf '%s\n' "$page"
+              contains: [orbit-proof-marker-A, orbit-proof-marker-B]
+          - node_sh:
+              on: gateway
+              timeout: 150
+              cmd: |
+                systemctl restart orbit-gateway.service
+                for attempt in $(seq 1 120); do
+                  for address in 127.0.0.1 $(hostname -I); do
+                    curl -s -o /dev/null --max-time 2 --noproxy '*' "http://$address:8080/" && exit 0
+                  done
+                  sleep 1
+                done
+                exit 1
+        expect:
+          - api:
+              method: GET
+              path: "instances/${copy_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: active}
+                  - {path: data.power, equals: awake}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 120
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.instance_id, equals: "${copy_id}"}
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 2}
+                  - {path: data.interactive.candidate_commit, equals: "${commit_b}"}
+                  - {path: data.interactive.preview.url, equals: "${preview_url}"}
+          - api:
+              method: GET
+              path: operations
+              query: {kind: tasks.publish}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}

@@ -1,0 +1,1612 @@
+//! Every step that needs the task instance wakes it first (`task/park-and-wake`): the steps run against a fake Host
+//! whose task instance refuses each step while it sleeps, as the Gateway's do.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use futures::future::BoxFuture;
+use laravel::Application;
+use laravel::db::Connection;
+use orbit_extension::{
+    AcceptedTaskTurn, AdmitOperation, CaddyMetricsListener, CaddyMetricsTargets,
+    ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialTarget,
+    DockerProcess, ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess,
+    GitHubRunner, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
+    PublishedPullRequest, Refusal, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
+    Secret, StartProcess, TaskPullRequest, Transactions,
+    live::PendingEvent,
+    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback, TaskMergeQueue},
+    testing::TestTransactions,
+};
+use orbit_proto::instance_check::{Checked, Commit, MergeRound};
+use uuid::Uuid;
+
+use super::*;
+use crate::{lifecycle, model::SubtaskStatus};
+
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
+const NAME: &str = "task-1-copy";
+const INSTANCE: i64 = 41;
+/// GitHub's ID for the task's repository.
+const REPOSITORY_ID: i64 = 1_486_801_149;
+
+/// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
+#[derive(Default)]
+struct Fake {
+    power: Mutex<&'static str>,
+    /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
+    sleeping: Mutex<bool>,
+    /// While set, a wake waits for it, as one the node is still carrying out.
+    gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The error the next wake fails with; `None` wakes the task instance.
+    wake_error: Mutex<Option<String>>,
+    /// The code a freeze-only sleep refuses with; `None` puts the task instance to sleep.
+    sleep_refusal: Mutex<Option<&'static str>>,
+    /// While set, a freeze-only sleep waits for it, as one the node is still carrying out.
+    sleep_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// A freeze-only sleep's Operation runs and holds the task instance.
+    parking: Mutex<bool>,
+    /// How many task locks are held now, and whether one was held while a freeze-only sleep ran on the node.
+    task_locks: Arc<std::sync::atomic::AtomicUsize>,
+    locked_during_sleep: Mutex<bool>,
+    calls: Mutex<Vec<&'static str>>,
+    /// The prompt of each agent turn sent, in order.
+    prompts: Mutex<Vec<String>>,
+    /// How the Conn Server refuses the next agent turns, while set.
+    turn_refusal: Mutex<Option<Refusal>>,
+    /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
+    wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    operations: Mutex<Vec<Run>>,
+    /// How GitHub refuses the next pull request publications, while set.
+    publish_refusal: Mutex<Option<Refusal>>,
+    /// While set, a transaction that leaves a task publication recorded rolls back, as a failed commit would.
+    rollback_publication: Mutex<bool>,
+}
+
+/// A task lock the Fake counts while it is held; it does not exclude anyone.
+struct TaskLock(Arc<std::sync::atomic::AtomicUsize>);
+
+impl TaskLock {
+    fn held(locks: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        locks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(locks)
+    }
+}
+
+impl Drop for TaskLock {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// An internal Operation and its job, which runs on its own as the Gateway's do.
+struct Run {
+    facts: OperationFacts,
+    job: Option<tokio::task::JoinHandle<HostResult<()>>>,
+}
+
+impl Fake {
+    fn power(&self) -> String {
+        (*self.power.lock().unwrap()).to_owned()
+    }
+
+    fn awake(&self, code: &'static str) -> HostResult<()> {
+        if *self.power.lock().unwrap() == "awake" && !*self.sleeping.lock().unwrap() {
+            Ok(())
+        } else {
+            Err(Refusal::conflict(code, "The task instance sleeps."))
+        }
+    }
+
+    /// Records a call; answers how often it was made.
+    fn called(&self, step: &'static str) -> usize {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(step);
+        calls.iter().filter(|call| **call == step).count()
+    }
+
+    /// The steps in the order they were called.
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn find(&self, id: Uuid) -> Option<OperationFacts> {
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|run| run.facts.id == id)
+            .map(|run| run.facts.clone())
+    }
+
+    /// Waits for Operation `id`'s job to end and records its outcome.
+    async fn settle(&self, id: Uuid) -> Option<OperationFacts> {
+        let job = self
+            .operations
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|run| run.facts.id == id)?
+            .job
+            .take();
+        if let Some(job) = job {
+            let result = job.await.unwrap();
+            let mut runs = self.operations.lock().unwrap();
+            let run = runs.iter_mut().find(|run| run.facts.id == id)?;
+            run.facts.status = if result.is_ok() {
+                OperationStatus::Succeeded
+            } else {
+                OperationStatus::Failed
+            };
+            run.facts.error = result.err().map(|error| error.message);
+        }
+        self.find(id)
+    }
+
+    fn host(self: &Arc<Self>) -> Arc<dyn Host> {
+        let fake: Arc<Self> = Arc::clone(self);
+        fake
+    }
+}
+
+impl Transactions for Fake {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests without a Gateway have no lock map to mark"
+    )]
+    fn transaction<'a>(
+        &'a self,
+        work: BoxFuture<'a, laravel::Result<()>>,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        if !*self.rollback_publication.lock().unwrap() {
+            return TestTransactions.transaction(work);
+        }
+        Box::pin(laravel::db::transaction(async move |_| {
+            work.await?;
+            let recorded = laravel::db::default_connection()?
+                .query("SELECT count(*) FROM task_publications")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+            if recorded > 0 {
+                return Err(laravel::Error::msg("the publication did not commit"));
+            }
+            Ok(())
+        }))
+    }
+}
+
+#[expect(
+    unused_variables,
+    reason = "the steps a task does not take keep the trait's parameter names"
+)]
+impl Host for Fake {
+    fn database(&self) -> HostResult<Connection> {
+        unreachable!("database")
+    }
+
+    fn nats(&self) -> HostResult<async_nats::Client> {
+        // Only the end of a task asks, to tell the node agents; it logs the refusal and carries on.
+        Err(Refusal::new(503, "nats.unavailable", "No NATS here."))
+    }
+
+    fn node_http_address(&self) -> Option<std::net::SocketAddr> {
+        unreachable!("node_http_address")
+    }
+
+    fn wireguard_caller(
+        &self,
+        address: std::net::IpAddr,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::Caller>>> {
+        unreachable!("wireguard_caller")
+    }
+
+    fn gateway_access<'a>(
+        &'a self,
+        caller: &'a orbit_extension::Caller,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        unreachable!("gateway_access")
+    }
+
+    fn private_route_tls<'a>(
+        &'a self,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<PrivateRouteTls>> {
+        unreachable!("private_route_tls")
+    }
+
+    fn refresh_routes<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("refresh_routes")
+    }
+
+    fn subject_prefix(&self) -> &str {
+        unreachable!("subject_prefix")
+    }
+
+    fn name_prefix(&self) -> &str {
+        unreachable!("name_prefix")
+    }
+
+    fn domain_suffix(&self) -> &str {
+        unreachable!("domain_suffix")
+    }
+
+    fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
+        unreachable!("node")
+    }
+
+    fn conn_environment_access<'a>(
+        &'a self,
+        environment: &'a str,
+        consumer: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<ConnEnvironmentAccess>> {
+        unreachable!("conn_environment_access")
+    }
+
+    fn database_connection<'a>(
+        &'a self,
+        slug: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<DatabaseConnection>>> {
+        unreachable!("database_connection")
+    }
+
+    fn database_credentials(&self) -> BoxFuture<'_, HostResult<Vec<DatabaseCredential>>> {
+        unreachable!("database_credentials")
+    }
+
+    fn database_credential<'a>(
+        &'a self,
+        target: &'a DatabaseCredentialTarget,
+    ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>> {
+        unreachable!("database_credential")
+    }
+
+    fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>> {
+        unreachable!("project")
+    }
+
+    fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
+        unreachable!("project_by_id")
+    }
+
+    fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
+        unreachable!("github_queue_access")
+    }
+
+    fn github_contents_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>> {
+        unreachable!("github_contents_access")
+    }
+
+    fn github_runner_registration<'a>(
+        &'a self,
+        repository: &'a str,
+    ) -> BoxFuture<'a, HostResult<Secret>> {
+        unreachable!("github_runner_registration")
+    }
+
+    fn github_runner<'a>(
+        &'a self,
+        repository: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<GitHubRunner>>> {
+        unreachable!("github_runner")
+    }
+
+    fn github_runner_remove<'a>(
+        &'a self,
+        repository: &'a str,
+        id: i64,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("github_runner_remove")
+    }
+
+    fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+        let power = self.power();
+        let busy = *self.sleeping.lock().unwrap();
+        Box::pin(async move {
+            Ok(Some(InstanceFacts {
+                id,
+                project_id: 1,
+                node: "dev".into(),
+                name: NAME.into(),
+                branch: Some(NAME.into()),
+                domain: None,
+                production: false,
+                restricted: true,
+                status: "active".into(),
+                power,
+                busy,
+            }))
+        })
+    }
+
+    fn instance_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
+        unreachable!("instance_dependencies")
+    }
+
+    fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
+        unreachable!("task_environment")
+    }
+
+    fn task_turn(
+        &self,
+        call: orbit_proto::rpc::TaskTurn,
+    ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>> {
+        Box::pin(async move {
+            self.awake("conn.instance_unavailable")?;
+            self.prompts.lock().unwrap().push(call.prompt.clone());
+            let turn = self.called("task_turn");
+            if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            Ok(AcceptedTaskTurn {
+                environment_id: "env".into(),
+                thread_id: format!("thread-{}", call.request_id),
+                run_id: format!("run-{turn}"),
+            })
+        })
+    }
+
+    fn instance_check(
+        &self,
+        _instance: i64,
+        _candidate: Commit,
+        _command: Option<String>,
+        _merge_round: Option<MergeRound>,
+    ) -> BoxFuture<'_, HostResult<Checked>> {
+        Box::pin(async move {
+            self.awake("instance.check_unavailable")?;
+            self.called("instance_check");
+            Ok(Checked {
+                exit_code: 0,
+                output: String::new(),
+            })
+        })
+    }
+
+    fn prepare_task_merge(
+        &self,
+        _instance: i64,
+        _round: MergeRound,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.awake("tasks.instance_unavailable")?;
+            self.called("prepare_task_merge");
+            Ok(())
+        })
+    }
+
+    fn task_metrics<'a>(
+        &'a self,
+        _environment_id: &'a str,
+        _call: orbit_proto::rpc::TaskMetrics,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>> {
+        Box::pin(async move {
+            Err(Refusal::conflict(
+                "conn.instance_unavailable",
+                "No metrics.",
+            ))
+        })
+    }
+
+    fn export_task_branch(
+        &self,
+        _instance: i64,
+        _commit: Commit,
+    ) -> BoxFuture<'_, HostResult<Vec<u8>>> {
+        Box::pin(async move {
+            self.awake("tasks.instance_unavailable")?;
+            self.called("export_task_branch");
+            Ok(Vec::new())
+        })
+    }
+
+    fn push_task_branch(
+        &self,
+        _instance: i64,
+        _commit: Commit,
+        _bundle: Vec<u8>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.called("push_task_branch");
+            Ok(())
+        })
+    }
+
+    fn ready_task_pull_request(
+        &self,
+        _instance: i64,
+        review: ReviewedPullRequest,
+    ) -> BoxFuture<'_, HostResult<PublishedPullRequest>> {
+        Box::pin(async move {
+            self.called("ready_task_pull_request");
+            if let Some(refusal) = self.publish_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            Ok(PublishedPullRequest {
+                pull_request: TaskPullRequest {
+                    number: 7,
+                    url: "https://github.com/acme/shop/pull/7".into(),
+                    commit: review.commit,
+                },
+                repository_id: Some(REPOSITORY_ID),
+            })
+        })
+    }
+
+    fn restricted_instance<'a>(
+        &'a self,
+        project: i64,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<i64>>> {
+        unreachable!("restricted_instance")
+    }
+
+    fn instance_clone(
+        &self,
+        clone: RestrictedClone,
+    ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
+        unreachable!("instance_clone")
+    }
+
+    fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        Box::pin(async move {
+            self.called("instance_destroy");
+            Ok(None)
+        })
+    }
+
+    fn instance_wake(&self, _id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.called("instance_wake");
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            // The wake waits for a park's sleep Operation to end, as core's waits for any Operation that holds the
+            // task instance.
+            while *self.parking.lock().unwrap() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // The wake waits for a running sleep to end: then the task instance sleeps.
+            if std::mem::take(&mut *self.sleeping.lock().unwrap()) {
+                *self.power.lock().unwrap() = "asleep";
+            }
+            if let Some(error) = self.wake_error.lock().unwrap().clone() {
+                return Err(Refusal::new(503, "instance.wake_failed", error));
+            }
+            *self.power.lock().unwrap() = "awake";
+            Ok(())
+        })
+    }
+
+    fn instance_sleep_frozen(&self, _id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        Box::pin(async move {
+            self.called("instance_sleep_frozen");
+            if self.power() != "awake" {
+                return Ok(None);
+            }
+            // The Operation holds the task instance from its record on; the power reads awake until it ends.
+            *self.sleeping.lock().unwrap() = true;
+            *self.parking.lock().unwrap() = true;
+            let gate = self.sleep_gate.lock().unwrap().clone();
+            let refusal = *self.sleep_refusal.lock().unwrap();
+            let locks = Arc::clone(&self.task_locks);
+            let job = async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                let fake = laravel::container::resolve::<Fake>().await.unwrap();
+                if locks.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    *fake.locked_during_sleep.lock().unwrap() = true;
+                }
+                if refusal.is_none() {
+                    *fake.power.lock().unwrap() = "asleep";
+                }
+                *fake.sleeping.lock().unwrap() = false;
+                *fake.parking.lock().unwrap() = false;
+                match refusal {
+                    Some(code) => Err(Refusal::conflict(code, "The task instance stays awake.")),
+                    None => Ok(()),
+                }
+            };
+            self.start_internal_operation("instance.sleep", HostLock::new(()), Box::pin(job))
+                .await
+                .map(Some)
+        })
+    }
+
+    fn process<'a>(
+        &'a self,
+        node: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<ProcessFacts>>> {
+        unreachable!("process")
+    }
+
+    fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("process_create")
+    }
+
+    fn docker_process_control(
+        &self,
+        id: i64,
+        target: StartProcess,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("docker_process_control")
+    }
+
+    fn process_update_image(
+        &self,
+        id: i64,
+        image: String,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("process_update_image")
+    }
+
+    fn process_reconcile_docker(
+        &self,
+        id: i64,
+        process: DockerProcess,
+    ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        unreachable!("process_reconcile_docker")
+    }
+
+    fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("process_destroy")
+    }
+
+    fn docker_process_state<'a>(
+        &'a self,
+        process: &'a ProcessFacts,
+    ) -> BoxFuture<'a, HostResult<Option<String>>> {
+        unreachable!("docker_process_state")
+    }
+
+    fn metrics_exporter_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: ExporterConverge,
+    ) -> BoxFuture<'a, HostResult<ExporterConverged>> {
+        unreachable!("metrics_exporter_converge")
+    }
+
+    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("metrics_exporter_remove")
+    }
+
+    fn metrics_caddy_configure<'a>(
+        &'a self,
+        node: &'a str,
+        listener: Option<CaddyMetricsListener>,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        unreachable!("metrics_caddy_configure")
+    }
+
+    fn metrics_caddy_targets<'a>(
+        &'a self,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>> {
+        unreachable!("metrics_caddy_targets")
+    }
+
+    fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
+        unreachable!("web_instances")
+    }
+
+    fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>> {
+        unreachable!("route")
+    }
+
+    fn instance_public_proxies(&self, instance: i64) -> BoxFuture<'_, HostResult<Vec<RouteFacts>>> {
+        unreachable!("instance_public_proxies")
+    }
+
+    fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
+        unreachable!("route_create")
+    }
+
+    fn route_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("route_destroy")
+    }
+
+    fn operation(&self, id: Uuid) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        Box::pin(async move { Ok(self.find(id)) })
+    }
+
+    fn start_operation_with_output(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        // `task:complete` and `task:cancel` run here; their job runs as an internal Operation's would.
+        let job: BoxFuture<'static, HostResult<()>> =
+            Box::pin(async move { job.await.map(|_| ()) });
+        Box::pin(async move {
+            self.start_internal_operation(kind, lock, job).await?;
+            Ok(axum::response::IntoResponse::into_response(
+                axum::http::StatusCode::ACCEPTED,
+            ))
+        })
+    }
+
+    fn start_admitted_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        admit: AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        unreachable!("start_admitted_operation")
+    }
+
+    fn accepted_operation(
+        &self,
+        id: Uuid,
+    ) -> BoxFuture<'_, HostResult<Option<axum::response::Response>>> {
+        unreachable!("accepted_operation")
+    }
+
+    fn start_internal_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<()>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        // The Operation holds its lock until its job ends.
+        let job = Box::pin(async move {
+            let result = job.await;
+            drop(lock);
+            result
+        });
+        Box::pin(async move {
+            let facts = OperationFacts {
+                id: Uuid::new_v4(),
+                kind: kind.into(),
+                node: "dev".into(),
+                status: OperationStatus::Running,
+                error: None,
+                error_code: None,
+            };
+            self.operations.lock().unwrap().push(Run {
+                facts: facts.clone(),
+                job: Some(laravel::task::spawn(job)),
+            });
+            Ok(facts)
+        })
+    }
+
+    fn commit_project_operation<'a>(
+        &'a self,
+        kind: &'static str,
+        project: i64,
+        commit: BoxFuture<'a, HostResult<bool>>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("commit_project_operation")
+    }
+
+    fn cancel_operation(&self, id: Uuid) {
+        unreachable!("cancel_operation")
+    }
+
+    fn wait_operation(
+        &self,
+        id: Uuid,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            self.settle(id)
+                .await
+                .ok_or_else(|| Refusal::new(404, "not_found", "No such Operation."))
+        })
+    }
+
+    fn try_lock(&self, _extension: &'static str, _key: &str) -> HostResult<HostLock> {
+        Ok(HostLock::new(()))
+    }
+
+    fn lock<'a>(
+        &'a self,
+        _extension: &'static str,
+        key: &str,
+    ) -> BoxFuture<'a, HostResult<HostLock>> {
+        // Only a task's wake lock is real here: one wake runs per task at a time.
+        let wake = key.starts_with("wake:").then(|| {
+            Arc::clone(
+                self.wake_locks
+                    .lock()
+                    .unwrap()
+                    .entry(key.to_owned())
+                    .or_default(),
+            )
+        });
+        let locks = Arc::clone(&self.task_locks);
+        Box::pin(async move {
+            Ok(match wake {
+                Some(lock) => HostLock::new(lock.lock_owned().await),
+                None => HostLock::new(TaskLock::held(locks)),
+            })
+        })
+    }
+
+    fn extension_enabled<'a>(&'a self, _slug: &'a str) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn enabled_dependents<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>> {
+        unreachable!("enabled_dependents")
+    }
+
+    fn publish_live(&self, _event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The merge queue as Factory runs it for a published task: when it looks at the task's pull request it starts the
+/// merge round it was given, if any.
+#[derive(Default)]
+struct MergeQueue {
+    round: Mutex<Option<MergeRound>>,
+    /// Each task the queue was told was published, in order.
+    published: Mutex<Vec<i64>>,
+}
+
+impl TaskMergeQueue for MergeQueue {
+    fn github_event(
+        &self,
+        _project: i64,
+        _event: orbit_extension::task_merge::MergeEvent,
+    ) -> BoxFuture<'_, HostResult<usize>> {
+        unreachable!("github_event")
+    }
+
+    fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.published.lock().unwrap().push(task);
+            let round = self.round.lock().unwrap().clone();
+            if let Some(round) = round {
+                let host = laravel::resolve::<dyn Host>().await.unwrap();
+                start_merge_round(&*host, task, round).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn start(&self, _task: i64, _pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("start")
+    }
+
+    fn start_dependency_merge(
+        &self,
+        _tasks: Vec<i64>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("start_dependency_merge")
+    }
+}
+
+/// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it, and a
+/// [`MergeQueue`] that starts no round until a test gives it one.
+fn app() -> Application {
+    crate::tests::app_with(|services| {
+        services.singleton(|_| async { Ok(Fake::default()) });
+        services.singleton_as(|app| async move {
+            let fake: Arc<Fake> = app.resolve::<Fake>().await?;
+            let host: Arc<dyn Host> = fake;
+            Ok(host)
+        });
+        services.singleton(|_| async { Ok(MergeQueue::default()) });
+        services.singleton_as(|app| async move {
+            let queue: Arc<MergeQueue> = app.resolve::<MergeQueue>().await?;
+            let queue: Arc<dyn TaskMergeQueue> = queue;
+            Ok(queue)
+        });
+    })
+}
+
+/// The test's Fake, its task instance `power`.
+async fn fake(power: &'static str) -> Arc<Fake> {
+    let fake = laravel::container::resolve::<Fake>().await.unwrap();
+    *fake.power.lock().unwrap() = power;
+    fake.into()
+}
+
+fn commit(text: &str) -> Commit {
+    Commit::parse(text).unwrap()
+}
+
+/// A top-level task with its task instance and a Project in `pr_when_done` mode.
+async fn task_with_instance() -> Row {
+    tasks_store::sql(
+        "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent: None,
+            title: "Work",
+            brief: "Fix checkout",
+            status: "running",
+            deliverables: None,
+            issue: None,
+            pr_mode: Some(publish::Mode::PrWhenDone),
+            runner: None,
+            mode: None,
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tasks_store::reserve_instance(id, NAME).await.unwrap();
+    tasks_store::provisioned(id, INSTANCE, Utc::now())
+        .await
+        .unwrap();
+    tasks::find(id).await.unwrap()
+}
+
+/// `group` approved `HEAD` and published it: it waits for review on its open pull request.
+async fn published(group: &Row) {
+    let mut workflow = queue(
+        group,
+        group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    workflow.step = Step::Approved(commit(HEAD));
+    store::save(group.id, &workflow).await.unwrap();
+    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(
+        json!({"number": 7, "url": "https://github.com/acme/shop/pull/7", "commit": HEAD})
+            .to_string(),
+    )
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+fn feedback() -> GitHubFeedback {
+    GitHubFeedback {
+        repository: "acme/shop".into(),
+        source: FeedbackSource::Review(5),
+        reviewer: 9,
+        url: "https://github.com/acme/shop/pull/7#review-5".into(),
+        body: "Handle an empty cart.".into(),
+        location: None,
+        commit: Some(commit(HEAD)),
+    }
+}
+
+/// Records trusted feedback on `group`'s pull request and dispatches its fix-up round, as Factory does.
+async fn feedback_round(host: &Arc<dyn Host>, group: &Row) {
+    assert_eq!(
+        record_feedback(group.id, feedback()).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    dispatch_feedback(&**host, group.id).await.unwrap();
+}
+
+/// Waits for the background wake a step just requested to start and end, with every Operation it started.
+async fn woken(fake: &Fake) {
+    for _ in 0..400 {
+        if fake
+            .operations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.facts.kind == wake::KIND && run.job.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    loop {
+        let running: Vec<Uuid> = fake
+            .operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.job.is_some())
+            .map(|run| run.facts.id)
+            .collect();
+        if running.is_empty() {
+            break;
+        }
+        for id in running {
+            fake.settle(id).await;
+        }
+    }
+}
+
+fn attention(task: &Row) -> Option<AttentionReason> {
+    task.attention.as_ref().map(|attention| attention.reason)
+}
+
+async fn fixup_status(task: i64) -> String {
+    tasks_store::subtasks(task)
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .status
+        .clone()
+}
+
+fn turn_accepted(workflow: &Workflow) -> bool {
+    matches!(
+        &workflow.step,
+        Step::Agent(ActiveAgent {
+            turn: Turn::Accepted { .. },
+            ..
+        })
+    )
+}
+
+fn turn_pending(workflow: &Workflow) -> bool {
+    matches!(
+        &workflow.step,
+        Step::Agent(ActiveAgent {
+            turn: Turn::Pending { .. },
+            ..
+        })
+    )
+}
+
+#[laravel::test(app = app)]
+async fn github_feedback_wakes_the_sleeping_task_instance_then_sends_the_round(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    feedback_round(&fake.host(), &group).await;
+    woken(&fake).await;
+
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), None);
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn an_awake_task_instance_gets_no_wake(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    feedback_round(&fake.host(), &group).await;
+
+    assert_eq!(fake.calls(), ["task_turn"]);
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_it(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    *fake.wake_error.lock().unwrap() = Some("instance.container_start_failed".into());
+    let host = fake.host();
+    feedback_round(&host, &group).await;
+    woken(&fake).await;
+
+    // No turn reached the sleeping task instance, and the task says why.
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::WakeFailed));
+    let message = task.attention.unwrap().message.unwrap();
+    assert!(
+        message.contains("instance.container_start_failed"),
+        "{message}"
+    );
+    assert!(message.contains("task:start"), "{message}");
+    // The round is kept for the retry: its fix-up subtask stays open and its turn is still to be sent.
+    assert_eq!(
+        fixup_status(group.id).await,
+        SubtaskStatus::Running.as_str()
+    );
+    assert!(feedback::pending(group.id).await.unwrap());
+    assert!(turn_pending(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    let task = tasks::find(group.id).await.unwrap();
+    lifecycle::check_start(&task, Some(INSTANCE)).unwrap();
+    // A Gateway restart leaves the round to task:start instead of waking on its own.
+    assert_eq!(
+        recovery(
+            group.id,
+            &store::workflow(group.id).await.unwrap().unwrap(),
+            &task
+        )
+        .await
+        .unwrap(),
+        Recovery::None
+    );
+
+    // task:start wakes the task instance and sends the kept round.
+    *fake.wake_error.lock().unwrap() = None;
+    start(&host, group.id).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(
+        fake.calls(),
+        ["instance_wake", "instance_wake", "task_turn"]
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn task_start_recovery_wakes_before_it_resends_the_turn(_app: Application) {
+    let group = task_with_instance().await;
+    let workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("asleep").await;
+    start(&fake.host(), group.id).await.unwrap();
+    woken(&fake).await;
+
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn the_project_check_wakes_first(_app: Application) {
+    let group = task_with_instance().await;
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    workflow.step = Step::Checking {
+        handoff: 1,
+        commit: commit(HEAD),
+        operation: None,
+    };
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    check::start(
+        &host,
+        group.id,
+        pending_check(group.id).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
+    woken(&fake).await;
+
+    // The wake comes first; what follows a passed check (the reviewer's turn) depends on the job's timing.
+    assert_eq!(fake.calls()[..2], ["instance_wake", "instance_check"]);
+}
+
+#[laravel::test(app = app)]
+async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    let round = MergeRound {
+        head: commit(HEAD),
+        base: commit(BASE),
+        base_branch: "main".into(),
+    };
+    // The round records nothing and asks for the wake; the merge queue looks at the pull request again after it.
+    let refused = start_merge_round(&*fake.host(), group.id, round.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.instance_waking");
+    let queue = laravel::container::resolve::<MergeQueue>().await.unwrap();
+    *queue.round.lock().unwrap() = Some(round);
+    woken(&fake).await;
+
+    // The merge queue starts the round before parking is looked at, so the woken task instance stays awake for it.
+    assert_eq!(
+        fake.calls(),
+        ["instance_wake", "prepare_task_merge", "task_turn"]
+    );
+    assert_eq!(fake.power(), "awake");
+}
+
+#[laravel::test(app = app)]
+async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Application) {
+    let group = task_with_instance().await;
+    // A fix-up round's new commit was approved; its publication's wake failed before the release started.
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the reviewer")
+    };
+    let review: Review = serde_json::from_value(json!({
+        "verdict": "approved",
+        "commit": HEAD,
+        "blocking_findings": [],
+        "title": "Fix checkout",
+        "body": "Describe what changed.",
+    }))
+    .unwrap();
+    store::handoff(
+        group.id,
+        group.id,
+        active.id,
+        "run-1",
+        Receipt::Review(&review),
+    )
+    .await
+    .unwrap();
+    workflow.feedback_base = Some(commit(BASE));
+    workflow.step = Step::Approved(commit(HEAD));
+    store::save(group.id, &workflow).await.unwrap();
+    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::WakeFailed,
+        Some("The wake failed."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(
+        tasks::status_of(&task).unwrap(),
+        TaskStatus::WaitingForReview
+    );
+    lifecycle::check_start(&task, Some(INSTANCE)).unwrap();
+
+    let fake = fake("asleep").await;
+    start(&fake.host(), group.id).await.unwrap();
+    woken(&fake).await;
+
+    assert_eq!(
+        fake.calls(),
+        [
+            "instance_wake",
+            "export_task_branch",
+            "push_task_branch",
+            "ready_task_pull_request",
+            // The republished task only waits again: it parks.
+            "instance_sleep_frozen"
+        ]
+    );
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert_eq!(fake.power(), "asleep");
+}
+
+#[laravel::test(app = app)]
+async fn a_ready_task_instance_clears_a_stale_wake_failed(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::WakeFailed,
+        Some("The wake failed."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    // An operator woke the task instance by hand; no step is left.
+    let fake = fake("awake").await;
+    start(&fake.host(), group.id).await.unwrap();
+
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn a_step_during_a_running_sleep_waits_for_it_then_wakes(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    // An operator's instance.sleep still runs: the power still reads awake.
+    let fake = fake("awake").await;
+    *fake.sleeping.lock().unwrap() = true;
+    feedback_round(&fake.host(), &group).await;
+    woken(&fake).await;
+
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn gateway_start_does_not_wait_for_a_wake_and_the_step_goes_out_after_it(_app: Application) {
+    let group = task_with_instance().await;
+    // A turn the Gateway saved and never sent before it stopped.
+    let workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("asleep").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let host = fake.host();
+
+    // The node is still carrying out the wake, and the Gateway's start goes on.
+    tokio::time::timeout(Duration::from_secs(5), reconcile(&host))
+        .await
+        .expect("the Gateway's start waited for the wake")
+        .unwrap();
+    assert!(!fake.calls().contains(&"task_turn"));
+
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases_it(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    // The reviewer requested changes three times: the implementer's next turn is held for task:start.
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Fix the findings.",
+    )
+    .await
+    .unwrap();
+    workflow.review.count = REVIEW_LIMIT;
+    workflow.review.held = true;
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::ReviewLimit,
+        Some(REVIEW_LIMIT_MESSAGE),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+
+    // Neither a dispatch nor the Gateway's start sends the held turn, and nothing wakes the task instance for it.
+    dispatch_with_host(&host, group.id).await.unwrap();
+    reconcile(&host).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    assert!(
+        store::workflow(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .review
+            .held
+    );
+
+    // task:start releases the one round: the task instance is woken first, then the turn goes out.
+    start(&host, group.id).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(!workflow.review.held);
+    assert_eq!(workflow.review.count, REVIEW_LIMIT);
+    assert!(turn_accepted(&workflow));
+}
+
+/// An interactive task on its task instance with its first turn queued, as `task:start` leaves it.
+async fn interactive_started() -> Row {
+    tasks_store::sql(
+        "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent: None,
+            title: "Edit the page",
+            brief: "Add the proof markers",
+            status: "running",
+            deliverables: None,
+            issue: None,
+            pr_mode: None,
+            runner: None,
+            mode: Some(crate::model::TaskMode::Interactive),
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tasks_store::reserve_instance(id, NAME).await.unwrap();
+    tasks_store::provisioned(id, INSTANCE, Utc::now())
+        .await
+        .unwrap();
+    assert!(prepare_start(id).await.unwrap());
+    tasks::find(id).await.unwrap()
+}
+
+/// An interactive task idle on its task instance after its first turn, as `task:turn` finds it.
+async fn interactive_idle() -> Row {
+    let id = interactive_started().await.id;
+    let mut workflow = store::workflow(id).await.unwrap().unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the first turn")
+    };
+    workflow.step = Step::InteractiveIdle {
+        agent_id: active.id,
+        candidate: None,
+    };
+    store::save(id, &workflow).await.unwrap();
+    tasks::find(id).await.unwrap()
+}
+
+fn edit(request_id: Uuid) -> InteractiveTurnInput {
+    InteractiveTurnInput {
+        prompt: "PROOF-EDIT-B: add marker B.".into(),
+        request_id: Some(request_id),
+    }
+}
+
+/// No turn was recorded: the task is still idle and no request was taken.
+async fn no_turn_recorded(task: i64) {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(workflow.step, Step::InteractiveIdle { .. }));
+    assert!(workflow.interactive.unwrap().last_request.is_none());
+}
+
+#[laravel::test(app = app)]
+async fn an_interactive_turn_to_a_sleeping_task_instance_is_refused_waking_and_its_replay_runs(
+    _app: Application,
+) {
+    let group = interactive_idle().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let request = Uuid::new_v4();
+
+    // task:turn's check refuses before its Operation: the wake is requested, nothing is recorded or sent.
+    let refused = check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code),
+        (409, "tasks.instance_waking")
+    );
+    // The caller must send the turn again: nothing says it runs by itself after the wake.
+    assert!(refused.message.contains("Send the same turn again"));
+    assert!(!refused.message.contains("runs once it is awake"));
+    no_turn_recorded(group.id).await;
+    // The turn's Operation refuses the same way, should the task instance fall asleep after the check.
+    let refused = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.instance_waking");
+    no_turn_recorded(group.id).await;
+
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    no_turn_recorded(group.id).await;
+
+    // The replay of the same turn runs and carries its text.
+    let group = tasks::find(group.id).await.unwrap();
+    check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert_eq!(outcome.request_id, request);
+    assert_eq!(outcome.run_id.as_deref(), Some("run-1"));
+    assert!(!outcome.deduplicated);
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].starts_with("PROOF-EDIT-B: add marker B."));
+}
+
+#[laravel::test(app = app)]
+async fn two_interactive_turns_during_one_wake_cause_one_wake(_app: Application) {
+    let group = interactive_idle().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let request = Uuid::new_v4();
+
+    let first = check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(first.code, "tasks.instance_waking");
+    // The node is still carrying out that wake when the caller sends the turn again.
+    for _ in 0..400 {
+        if fake.calls().contains(&"instance_wake") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    let second = check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(second.code, "tasks.instance_waking");
+    no_turn_recorded(group.id).await;
+
+    gate.notify_one();
+    woken(&fake).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    assert_eq!(
+        fake.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.facts.kind == wake::KIND)
+            .count(),
+        1
+    );
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    no_turn_recorded(group.id).await;
+}
+
+#[laravel::test(app = app)]
+async fn an_interactive_turn_to_an_awake_task_instance_is_sent_without_a_wake(_app: Application) {
+    let group = interactive_idle().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+
+    check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert_eq!(outcome.run_id.as_deref(), Some("run-1"));
+    assert_eq!(fake.calls(), ["task_turn"]);
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn a_replayed_interactive_turn_that_was_sent_needs_no_wake(_app: Application) {
+    let group = interactive_idle().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+    interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+
+    // Deduplicated: it sends nothing, so a sleeping task instance neither refuses nor wakes for it.
+    *fake.power.lock().unwrap() = "asleep";
+    let group = tasks::find(group.id).await.unwrap();
+    check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert!(outcome.deduplicated);
+    assert_eq!(fake.calls(), ["task_turn"]);
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+}
+
+/// #304 on an interactive task: the Conn Server refuses the first turn for its model. The start still ends with the
+/// task running on its task instance, the refusal is the task's `turn_failed` message, the interactive phase is
+/// `dispatch_failed` with the first turn kept, and `task:start` resends it.
+#[laravel::test(app = app)]
+async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and_start_resends_it(
+    _app: Application,
+) {
+    const TEXT: &str = "The Conn Server cannot run the task's model on its provider instance.";
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        orbit_proto::rpc::TASK_MODEL_REFUSED,
+        TEXT,
+    ));
+
+    start(&host, group.id).await.unwrap();
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert_eq!(
+        task.attention.as_ref().unwrap().message.as_deref(),
+        Some(format!("model_refused {TEXT}").as_str())
+    );
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Running);
+    assert_eq!(
+        interactive_view(&task).await.unwrap()["phase"],
+        "dispatch_failed"
+    );
+    assert!(turn_pending(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(fake.calls(), ["task_turn"]);
+
+    // The Conn Server takes it now: task:start resends the same first turn, and the task is working.
+    *fake.turn_refusal.lock().unwrap() = None;
+    start(&host, group.id).await.unwrap();
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), None);
+    assert_eq!(interactive_view(&task).await.unwrap()["phase"], "working");
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(fake.calls(), ["task_turn", "task_turn"]);
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts[0], prompts[1]);
+}
+
+#[path = "park_tests.rs"]
+mod park_tests;
+
+#[path = "publication_tests.rs"]
+mod publication_tests;

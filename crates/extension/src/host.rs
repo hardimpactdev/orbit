@@ -63,8 +63,8 @@ pub struct NodeFacts {
     /// Whether this Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
     /// disabled, `None` = unset).
     pub task_instances: Option<bool>,
-    /// Maximum number of awake or creating non-default development Instances allowed before new Linux task Instances
-    /// stop admitting onto this node (`None` = unset).
+    /// Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting
+    /// onto it (`None` = unset). Feature Instances and defaults never count.
     pub task_slots: Option<u16>,
 }
 
@@ -157,6 +157,9 @@ pub struct ProjectFacts {
     pub github_repository: Option<String>,
     /// Its configured source branch, if any.
     pub default_branch: Option<String>,
+    /// Whether its Instances serve web pages (every type but `laravel-package` and `node-package`), so a copy can
+    /// have a Route.
+    pub serves_web: bool,
 }
 
 /// Access to the GitHub merge queue for one Project's source repository.
@@ -215,6 +218,8 @@ pub struct InstanceFacts {
     pub status: String,
     /// Its power state.
     pub power: String,
+    /// Whether a lifecycle Operation (a sleep, a wake, a deploy) holds it now, so its power may be about to change.
+    pub busy: bool,
 }
 
 /// The Conn conversation and run that accepted an Orbit agent prompt.
@@ -238,8 +243,12 @@ pub struct RestrictedClone {
     /// Files to install in the agent user's home before workspace setup.
     pub files: Vec<AgentHomeFile>,
     /// The macOS node and `VMPal` template that run the Instance instead of a clone of the Project's default.
-    /// `None` clones the default onto its own node.
+    /// `None` clones the default onto the Linux node core places it on.
     pub runner: Option<MacRunner>,
+    /// Whether the copy serves a private HTTPS preview at `{name}.{domain suffix}`: core reserves it as the copy's
+    /// own private Route with the Instance and withdraws it with the Instance. Only for a Linux copy of a web-serving
+    /// Project.
+    pub preview: bool,
 }
 
 /// A macOS node and the typed `VMPal` template its Instance clones.
@@ -552,6 +561,15 @@ pub struct TaskPullRequest {
     pub commit: orbit_proto::instance_check::Commit,
 }
 
+/// A pull request the Gateway opened or updated for a task, with the repository GitHub reported it in.
+#[derive(Debug, Clone)]
+pub struct PublishedPullRequest {
+    /// The ready pull request Tasks records.
+    pub pull_request: TaskPullRequest,
+    /// GitHub's ID for the pull request's base repository, when GitHub named it.
+    pub repository_id: Option<i64>,
+}
+
 /// Opens the Gateway's SQLite transactions. The Gateway database has one connection, so the Host marks each open
 /// transaction: a [`Host`] call that waits for a lock, NATS or an Operation refuses inside it instead of holding the
 /// connection. Extensions call [`crate::transaction`], which resolves this from the container.
@@ -707,7 +725,7 @@ pub trait Host: Transactions {
         &self,
         instance: i64,
         review: ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<TaskPullRequest>>;
+    ) -> BoxFuture<'_, HostResult<PublishedPullRequest>>;
     /// Looks up a restricted clone by its Project and reserved name.
     fn restricted_instance<'a>(
         &'a self,
@@ -721,6 +739,16 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
     /// Uses core Instance admission to destroy an Instance, if it still exists.
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
+    /// Wakes sleeping restricted Instance `id` for a step that needs it, as an `instance.wake` Operation. Waits first
+    /// for any Operation that holds the Instance, then for the wake, and answers once the Instance is awake and its
+    /// Conn Server answers. An Instance that is not asleep needs no wake. Refuses with the wake's error when it fails.
+    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
+    /// Starts putting awake restricted Instance `id` to sleep for Tasks, freeze only: an `instance.sleep` Operation whose
+    /// container is frozen, or keeps running when its memory does not fit in swap (`instance.sleep_would_stop`); it is
+    /// never stopped. Answers the running Operation, which holds the Instance until it ends ([`Host::wait_operation`]),
+    /// or `None` for an Instance that is not awake. Refuses at once while another Operation holds the Instance
+    /// (`instance.lifecycle_busy`) and for a macOS VM (`node.unsupported_platform`).
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
     /// A node-owned Process by node and name.
     fn process<'a>(
         &'a self,

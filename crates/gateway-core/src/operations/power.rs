@@ -280,19 +280,29 @@ const STEP_ROLLBACK_WAKE: &str = "rollback.wake";
 /// instance.sleep. A sleep the agent could not finish leaves the container unavailable, so it is woken; the rollback
 /// start and wake step are recorded in `operation_steps` so a restart mid-rollback continues the wake.
 pub async fn sleep(state: AppState, id: i64) -> JobResult {
+    sleep_with(state, id, action::INSTANCE_SLEEP).await
+}
+
+/// instance.sleep for a task instance (`task/park-and-wake`), through the agent's `instance.sleep_frozen`: the
+/// container is frozen, or the sleep fails with `instance.sleep_would_stop` and the container runs on, never stopped.
+/// A node agent without that action refuses it (`action.unknown`). Otherwise as [`sleep`].
+pub async fn sleep_frozen(state: AppState, id: i64) -> JobResult {
+    sleep_with(state, id, action::INSTANCE_SLEEP_FROZEN).await
+}
+
+/// The input of a task instance's freeze-only `instance.sleep` ([`sleep_frozen`]): `freeze_only` tells a Gateway restart
+/// to resume it.
+pub fn frozen_input(id: i64) -> Value {
+    json!({"instance_id": id, "freeze_only": true})
+}
+
+async fn sleep_with(state: AppState, id: i64, kind: &str) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_sleep_rollback(&state, id, &rollback).await;
     }
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
-    let res = send_step(
-        &state,
-        &i.node,
-        action::INSTANCE_SLEEP,
-        "sleep",
-        sleep_params(&i),
-    )
-    .await;
+    let res = send_step(&state, &i.node, kind, "sleep", sleep_params(&i)).await;
     match res {
         Ok(out) => {
             idb::set_power(id, power::ASLEEP, Utc::now())
@@ -353,18 +363,22 @@ async fn sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResul
     Err(error)
 }
 
-/// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. The Gateway
-/// records it awake after pending Conn revocations have completed.
-pub async fn wake(state: AppState, id: i64) -> JobResult {
+/// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. With `conn`, for a
+/// task step that talks to the Instance's Conn Server next, the wake also waits until that server answers
+/// (`conn.unready` when it does not). The Gateway records it awake after pending Conn revocations have completed.
+pub async fn wake(state: AppState, id: i64, conn: bool) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
-    let params = wake_params(
+    let mut params = wake_params(
         &i,
         &state.domain_suffix,
         READY_SECONDS,
         i.address.as_deref(),
     )
     .await?;
+    if conn {
+        params["conn"] = json!(true);
+    }
     let out = send_action(&state, &i.node, action::INSTANCE_WAKE, params).await?;
     record_awake(&state, &i).await?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))
