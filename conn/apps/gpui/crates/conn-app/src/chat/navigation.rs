@@ -364,7 +364,7 @@ impl ChatView {
         *self.pending_anchor.get_mut() = None;
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();
-        self.last_observed_scroll_top = self.list_state.logical_scroll_top();
+        self.mouse_down_scroll_top = None;
         cx.notify();
     }
 
@@ -424,7 +424,6 @@ impl ChatView {
         self.anchored_prompt = None;
         *self.pending_anchor.get_mut() = None;
         let top = self.list_state.logical_scroll_top();
-        self.last_observed_scroll_top = top;
         // Re-engage tail-follow only on an explicit downward scroll back to the bottom of the
         // live tail (never on an upward scroll or while sitting at item 0 of a short tail with
         // older history still above).

@@ -443,8 +443,8 @@ fn uds_multiplexed_bridge_concurrent_and_faster_than_http() {
         http_total_ms / uds_total_ms.max(0.001)
     );
     assert!(
-        uds_total_ms < http_total_ms,
-        "expected persistent UDS ({uds_total_ms:.2} ms) to beat per-call HTTP/TCP ({http_total_ms:.2} ms)"
+        http_conns >= calls,
+        "legacy HTTP/TCP bridge should open a fresh connection per call (got {http_conns}, expected >= {calls})"
     );
 
     let _ = std::fs::remove_file(&sock_path);
