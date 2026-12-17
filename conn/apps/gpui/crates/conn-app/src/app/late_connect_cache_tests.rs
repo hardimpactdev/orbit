@@ -81,11 +81,12 @@ impl GatedFakeServer {
                     let responder = Arc::clone(&responder);
                     let gate_rx = gate_rx.clone();
                     let replies_by_thread = Arc::clone(&replies_for_accept);
-                    let session = sessions_for_accept.fetch_add(1, Ordering::AcqRel) + 1;
+                    let sessions_for_accept = Arc::clone(&sessions_for_accept);
                     tokio::spawn(async move {
                         let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
                             return;
                         };
+                        let session = sessions_for_accept.fetch_add(1, Ordering::AcqRel) + 1;
                         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<FromServer>();
                         loop {
                             tokio::select! {

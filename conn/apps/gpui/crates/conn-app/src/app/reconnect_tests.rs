@@ -165,11 +165,12 @@ fn spawn_fake_server_with(
                 let responder = Arc::clone(&responder);
                 let mut restarts = restarts.clone();
                 restarts.mark_unchanged();
-                let session = sessions.fetch_add(1, Ordering::AcqRel) + 1;
+                let sessions = Arc::clone(&sessions);
                 tokio::spawn(async move {
                     let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
                         return;
                     };
+                    let session = sessions.fetch_add(1, Ordering::AcqRel) + 1;
                     loop {
                         let text = tokio::select! {
                             _ = restarts.changed() => return,
