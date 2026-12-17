@@ -5,14 +5,14 @@ openapi: "/openapi.json POST /api/v1/tasks/{task}/complete"
 description: "Finish the cleanup of a task whose pull request merged."
 ---
 
-Finish the cleanup of a task whose pull request merged: remove its Instance and model guard, release its macOS VM slot, and mark it `completed`. A merged pull request completes its task on its own (see [task lifecycle](/concepts/tasks#the-instance-lives-until-the-pull-request-merges)), so use `task:complete` to retry a cleanup that did not finish or to confirm a completion.
+Finish the cleanup of a task whose pull request merged: remove its Instance and model guard, release its macOS VM slot, and mark it `completed`. A merged pull request completes its task on its own (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)), so use `task:complete` to retry a cleanup that did not finish or to confirm a completion.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/complete"
 ```
 
 <Note>
-The refusal of a task whose pull request has not merged, and the GitHub read that finds a merge whose webhook never arrived, are being built. Until then, `task:complete` accepts any `waiting_for_review` task: it opens the pull request if the approved commit is not published yet, then removes the Instance while the pull request is still open.
+The refusal of a task whose pull request has not merged, and the GitHub read that finds a merge whose webhook never arrived, are being built. Until then, `task:complete` accepts any `waiting_for_review` task: it opens the pull request if the approved commit is not published yet, then removes the Instance while the pull request is still open. When that publication finds the task instance asleep, it requests a wake and fails the Operation with `409 tasks.instance_waking`, and nothing is published or removed; repeat `task:complete` once the task instance is awake. A wake that fails flags the task `wake_failed`.
 </Note>
 
 ## Behavior

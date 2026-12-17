@@ -20,7 +20,7 @@ use crate::{
     model::{AttentionReason, TaskStatus},
     publish, queue, runner,
     store::{self, Admission, Row},
-    tasks, workflow,
+    tasks, wake, workflow,
 };
 
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
@@ -107,6 +107,8 @@ pub(crate) fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
     let status = tasks::status_of(task)?;
     if status == TaskStatus::Todo
         || (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
+        // A step whose task instance could not be woken: the start wakes it again and resumes the step.
+        || (status == TaskStatus::WaitingForReview && instance.is_some() && wake::flagged(task))
     {
         return Ok(());
     }
@@ -146,8 +148,16 @@ fn should_rewake_linux_capacity(trigger: Trigger, before: Option<u64>, after: u6
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 enum Outcome {
-    Started { task_id: i64, instance_id: i64 },
-    Waiting { task_id: i64, waiting: WaitingView },
+    Started {
+        task_id: i64,
+        instance_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview_url: Option<String>,
+    },
+    Waiting {
+        task_id: i64,
+        waiting: WaitingView,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -156,19 +166,57 @@ struct WaitingView {
     message: String,
 }
 
-/// An interactive task must target a macOS runner; it never falls back to a Linux Instance or host checkout.
-fn require_runner(
-    task: &Row,
-    runner: Option<runner::Runner>,
-) -> HostResult<Option<runner::Runner>> {
-    if task.mode.is_interactive() && runner.is_none() {
-        return Err(Refusal::new(
-            422,
-            "tasks.macos_runner_required",
-            "An interactive task requires a macOS runner (set runner on the task or task_runner on the Project).",
-        ));
+/// Where a task's Instance runs: on its macOS runner, or on a Linux copy of the Project's default. An interactive
+/// task with a macOS runner always starts on it; without one it starts on Linux only for a web-serving Project, with a
+/// private preview. Any other interactive task is refused and never falls back to a Linux Instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    Mac(runner::Runner),
+    Linux {
+        /// An interactive web task: its copy serves a private preview.
+        interactive: bool,
+    },
+}
+
+impl Target {
+    fn runner(&self) -> Option<&runner::Runner> {
+        match self {
+            Self::Mac(runner) => Some(runner),
+            Self::Linux { .. } => None,
+        }
     }
-    Ok(runner)
+
+    fn interactive_web(&self) -> bool {
+        matches!(self, Self::Linux { interactive: true })
+    }
+}
+
+fn macos_runner_required() -> Refusal {
+    Refusal::new(
+        422,
+        "tasks.macos_runner_required",
+        "An interactive task needs a macOS runner (set runner on the task or task_runner on the Project), or a web-serving Project for a Linux copy with a private preview.",
+    )
+}
+
+/// Whether the task's Project serves web pages, so an interactive task without a macOS runner can run on Linux.
+pub(crate) async fn serves_web(host: &dyn Host, project: i64) -> HostResult<bool> {
+    Ok(host
+        .project_by_id(project)
+        .await?
+        .is_some_and(|project| project.serves_web))
+}
+
+/// The task's target before it has an Instance.
+pub(crate) async fn target(host: &dyn Host, task: &Row) -> HostResult<Target> {
+    let interactive = task.mode.is_interactive();
+    if let Some(runner) = runner::effective(task).await? {
+        return Ok(Target::Mac(runner));
+    }
+    if interactive && !serves_web(host, task.project_id).await? {
+        return Err(macos_runner_required());
+    }
+    Ok(Target::Linux { interactive })
 }
 
 pub(crate) async fn start(
@@ -182,7 +230,7 @@ pub(crate) async fn start(
     check_start(&task, instance)?;
     // A task that already has its Instance no longer needs its runner node to take a new one.
     if instance.is_none()
-        && let Some(runner) = require_runner(&task, runner::effective(&task).await?)?
+        && let Target::Mac(runner) = target(&*host, &task).await?
     {
         runner::admit(&*host, &runner, task.project_id).await?;
     }
@@ -204,7 +252,7 @@ pub(crate) async fn turn(
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
-    workflow::check_interactive_turn(&task, &input).await?;
+    workflow::check_interactive_turn(&*host, &task, &input).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_output(
         TURN,
@@ -457,9 +505,16 @@ async fn attempt(
                 turn_failed(id, trigger, &error).await?;
                 return Err(error);
             }
+            let preview_url = match (store::get(id).await?, store::task_instance(id).await?) {
+                (Some(task), Some(binding)) => preview(&**host, &task, &binding)
+                    .await?
+                    .map(|preview| preview.url),
+                _ => None,
+            };
             Ok(Outcome::Started {
                 task_id: id,
                 instance_id: instance,
+                preview_url,
             })
         }
         Ok(Provisioned::Waiting(waiting)) => {
@@ -534,14 +589,20 @@ async fn provision(
     admitted: &mut AdmissionSignal,
 ) -> HostResult<Provisioned> {
     let requested = start.is_some();
-    let (project, binding, runner) = tasks::transaction(async {
+    let (project, binding, target) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id))?;
-        let runner = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
-            require_runner(&task, runner::effective(&task).await?)?
+        // A task that already has its Instance keeps it, whatever its runner configuration says now.
+        let target = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
+            target(&**host, &task).await?
         } else {
-            runner::effective(&task).await?
+            match runner::effective(&task).await? {
+                Some(runner) => Target::Mac(runner),
+                None => Target::Linux {
+                    interactive: task.mode.is_interactive(),
+                },
+            }
         };
         let binding = if let Some(binding) = binding {
             binding
@@ -561,9 +622,10 @@ async fn provision(
         if requested && binding.instance_id.is_none() {
             store::request_start(id, Utc::now()).await?;
         }
-        Ok((task.project_id, binding, runner))
+        Ok((task.project_id, binding, target))
     })
     .await?;
+    let runner = target.runner().cloned();
     // A start without a policy keeps the one its waiting start stored.
     let start = match (start, binding.start_policy.as_deref()) {
         (Some(start), _) if start.requested() => start,
@@ -643,6 +705,7 @@ async fn provision(
             name: name.clone(),
             files: receipt_files(),
             runner: runner.as_ref().map(runner::Runner::target),
+            preview: target.interactive_web(),
         })
         .await;
     let (instance, operation) = match cloned {
@@ -735,6 +798,50 @@ async fn provision(
     .await?;
     crate::relay::changed(&**host).await;
     Ok(Provisioned::Instance(instance))
+}
+
+/// The private preview of an interactive Linux task's copy: only once the copy is active and its own private Route
+/// under the configured suffix is live, bound to this task's Instance and the node core placed it on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Preview {
+    pub url: String,
+    pub node: String,
+}
+
+pub(crate) async fn preview(
+    host: &dyn Host,
+    task: &Row,
+    binding: &store::TaskInstance,
+) -> HostResult<Option<Preview>> {
+    let Some(id) = binding.instance_id else {
+        return Ok(None);
+    };
+    if !task.mode.is_interactive() || tasks::status_of(task)?.ended() {
+        return Ok(None);
+    }
+    let Some(facts) = host.instance(id).await? else {
+        return Ok(None);
+    };
+    let domain = format!("{}.{}", binding.name, host.domain_suffix());
+    if facts.project_id != task.project_id
+        || facts.name != binding.name
+        || !facts.restricted
+        || facts.production
+        || facts.status != "active"
+        || facts.domain.as_deref() != Some(domain.as_str())
+    {
+        return Ok(None);
+    }
+    let live = host.route(&domain).await?.is_some_and(|route| {
+        route.instance_id == Some(id)
+            && route.node == facts.node
+            && route.publication == "private"
+            && route.status == "active"
+    });
+    Ok(live.then(|| Preview {
+        url: format!("https://{domain}"),
+        node: facts.node,
+    }))
 }
 
 /// Takes a slot of the macOS host for the start, or queues it in FIFO order and answers its wait.
@@ -1019,6 +1126,22 @@ fn receipt_files() -> Vec<AgentHomeFile> {
 #[cfg(test)]
 mod tests {
     use super::{Start, Trigger, should_rewake_linux_capacity};
+
+    #[test]
+    fn a_start_names_no_node_core_places_every_linux_copy() {
+        for body in [
+            &br#"{"destination": {"node": "dev-2"}}"#[..],
+            br#"{"destination": null}"#,
+            br#"{"node": "dev"}"#,
+        ] {
+            assert_eq!(
+                Start::parse(body).unwrap_err().code,
+                "validation_failed",
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
 
     #[test]
     fn a_waiting_start_keeps_only_a_requested_policy() {

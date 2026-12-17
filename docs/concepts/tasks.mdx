@@ -3,7 +3,7 @@ title: "Tasks"
 description: "Gateway extension that drives coding tasks from backlog to a merged pull request through Conn Server events, receipt gates, pull-only usage, and zero-credential task containers."
 ---
 
-**Tasks** (`tasks`) is an Orbit [extension](/concepts/extensions) (depending on [`ai-router`](/concepts/ai-router)) that runs coding tasks in isolated development Instances, from a prepared brief to a merged pull request. Agents implement and review the work inside the task's Instance, and the Gateway publishes it, keeps the Instance alive while the pull request is open, and removes the Instance once the pull request merges or closes.
+**Tasks** (`tasks`) is an Orbit [extension](/concepts/extensions) (depending on [`ai-router`](/concepts/ai-router)) that runs coding tasks in isolated development Instances, from a prepared brief to a merged pull request. Agents implement and review the work inside the task's Instance, and the Gateway publishes it, keeps the task instance while the pull request is open, wakes it whenever work on it resumes, and removes it once the pull request merges or closes.
 
 ## Task lifecycle
 
@@ -15,7 +15,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `todo` | Ready to start. The task met the todo brief contract; its title and brief are fixed. A start that waits for the Project's default or for a macOS VM slot keeps the task in `todo` and shows `start_waiting`. |
 | `running` | The task has its Instance, and the implementer agent works on the current subtask, a fixup or a requested correction. |
 | `reviewing` | The Project check passed on the implementer's commit, and the reviewer agent reviews it. |
-| `waiting_for_review` | The reviewer approved the last subtask. The pull request is open and ready for review, and the task Instance stays alive. |
+| `waiting_for_review` | The reviewer approved the last subtask. The pull request is open and ready for review, and the task keeps its task instance, awake or asleep. |
 | `completed` | The pull request merged. The Instance and its model guard are gone. |
 | `cancelled` | [`task:cancel`](/api/task/cancel) ended the task, or its pull request closed without merging. Any open pull request is closed, and the Instance and its model guard are gone. |
 
@@ -30,6 +30,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `check_failed` | The Project check failed after three repairs in a row. A delivery that names the commit the reviewer last rejected counts as a failed check; after such a failure, `task:start` gives the implementer one new turn with the refusal and the reviewer's last findings instead of checking the same commit again. |
 | `start_failed` | An automatic resume of a waiting start failed. Start the task again with `task:start`. |
 | `publish_failed` | The approved commit could not be published. Retry with `task:start`. |
+| `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
 | `review_limit` | The reviewer requested changes three times on the same piece of work. The implementer's next turn is held with the reviewer's last findings, shown in the message. `task:start` sends it for one more round. |
 | `ci_failed` | CI stayed red after three fixup rounds in a row on the open pull request. |
 | `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`. |
@@ -46,9 +47,9 @@ The count and the rejected commit are saved with the task's workflow, so a nudge
 
 <div className="flow-at" data-chart="task/lifecycle"></div>
 
-### The Instance lives until the pull request merges
+### The task instance lives until the pull request merges
 
-Opening a pull request never completes a task or destroys its Instance. CI can still fail, a reviewer can still request changes, and the default branch can move under the pull request, and each of these needs the same Instance, branch and agents to fix. The task stays `waiting_for_review` with its Instance alive until one of these ends it:
+Opening a pull request never completes a task or destroys its task instance. CI can still fail, a reviewer can still request changes, and the default branch can move under the pull request, and each of these needs the same task instance, branch and agents to fix. The task stays `waiting_for_review` with its task instance until one of these ends it:
 
 - **The pull request merges.** The Gateway records `merged_at`, destroys the task Instance and its model guard, releases its macOS VM slot, and marks the task `completed`. A teardown that fails keeps the task `waiting_for_review` and flags it `needs_attention` with reason `cleanup_failed`.
 - **The pull request closes without merging.** The Gateway tears the task down the same way and marks it `cancelled`.
@@ -82,6 +83,16 @@ Two per-Project settings on [`project:update`](/api/project/update) add autonomy
 
 <div className="flow-at" data-chart="task/publish-and-merge"></div>
 
+### A waiting task gives its room back
+
+A task instance can sleep while its task waits: Orbit parks it (below), or an operator puts it to sleep with [`instance:sleep`](/api/instance/sleep). Before any step that needs it again (an agent turn for a fixup, merge or correction round, a turn that [`task:start`](/api/task/start) resends, the Project check, or the export that starts a publication), the Gateway records that the step waits for a wake and wakes the task instance in its own Operation, without holding the task: the step stays pending, and the task can still be started, cancelled or given more feedback meanwhile. The wake waits for any Operation that holds the task instance, then waits until it is ready: the wake succeeded and its Conn Server answers. Then the step goes on. A wake that fails flags the task `needs_attention` with reason `wake_failed` and the wake's error. Nothing is sent to the sleeping task instance, and `task:start` requests the wake again. Opening a sleeping task in Station does not wake it.
+
+Orbit puts a task instance to sleep by itself once its task only waits on its open pull request, for CI, a review or a merge. The task parks when its approved commit is the pull request's head, every agent turn has settled, and no check, publication step, fix-up round or wake is pending or running. The task must also not be flagged. Orbit looks at parking after each step that can leave a task only waiting: a publication or republication, the end of a wake, a merge round on a base it already tried, and once at Gateway start. It never parks on a timer. Parking holds the task only to check it and start the sleep: a GitHub delivery, `task:start` or `task:cancel` that comes while the node freezes the task instance goes on at once, and a step that needs the task instance wakes it once the sleep ends. A sleeping task instance does not count against its node's task slots, so parking frees a slot and a queued start is admitted at once. The task stays `waiting_for_review` and keeps its checkout, branch and receipts, and the next step that needs the task instance wakes it as described above.
+
+Parking only freezes the task instance, so its agents' Conn threads survive for the next round. A task instance parks only when its memory fits in swap; otherwise the task stays awake and keeps its slot. Any sleep that does not happen leaves the task awake and unflagged: the memory does not fit, another Operation holds the task instance, the node is offline, or its agent does not have the freeze-only sleep yet. The next step that leaves the task only waiting tries again. A macOS task VM cannot sleep and keeps its slot. An interactive task never parks, also after [`task:finish`](/api/task/finish) while its pull request is open: its copy stays awake and keeps its slot until the task ends. A task flagged `needs_attention` stays awake so the operator can answer it. An approval held before publication in `review_before_pr` mode also stays awake for now; parking it is being built.
+
+<div className="flow-at" data-chart="task/park-and-wake"></div>
+
 <Note>
 Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, conflict checks on a push to the default branch, completing the task when its pull request merges, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds also need the Factory extension on, and merge-conflict rounds need its `auto_merge` setting.
 </Note>
@@ -107,11 +118,19 @@ The Gateway orchestrates each active task through `task_orchestration`, reacting
 
 If a gate cannot proceed automatically, the task is flagged `needs_attention` so an operator can inspect it and intervene.
 
-## Interactive macOS tasks
+## Interactive tasks
 
-Opt a task into interactive mode by setting `mode: interactive` on [`task:create`](/api/task/create) (or [`task:update`](/api/task/update) while in `backlog`) with a macOS runner configured on the task or its Project. Interactive tasks always start on a macOS runner and never fall back to a Linux Instance (`422 tasks.macos_runner_required` when no macOS runner is set).
+Opt a task into interactive mode by setting `mode: interactive` on [`task:create`](/api/task/create) (or [`task:update`](/api/task/update) while in `backlog`). An interactive task with a macOS runner on the task or its Project always starts on that runner and never falls back to a Linux Instance. Without one, a web-serving Project's interactive task starts on Linux with a private preview. Any other Project is refused (`422 tasks.macos_runner_required`).
 
-After [`task:start`](/api/task/start) provisions one disposable macOS VM clone and runs the initial implementer turn in `/srv/workspace`, the task pauses in `interactive.phase: idle` instead of running checks, review, publication, or cleanup automatically. Call [`task:turn`](/api/task/turn) to send repeated user-directed follow-up edits to the same guest Instance and Conn agent thread, inspect progress and readiness via [`task:show`](/api/task/show), and call [`task:finish`](/api/task/finish) once edits are done to hand the verified delivery receipt commit to the normal guarded check, independent reviewer, and pull request flow.
+After [`task:start`](/api/task/start) provisions the task's Instance and runs the initial implementer turn in `/srv/workspace`, the task pauses in `interactive.phase: idle` instead of running checks, review, publication, or cleanup automatically. Call [`task:turn`](/api/task/turn) to send repeated user-directed follow-up edits to the same Instance and Conn agent thread, inspect progress and readiness via [`task:show`](/api/task/show), and call [`task:finish`](/api/task/finish) once edits are done to hand the latest verified delivery receipt commit to the normal guarded check, independent reviewer, and pull request flow. Finish keeps the task's `pr_mode` and the Project's merge policy: with `auto_merge` off, only a person merges.
+
+### Website preview on Linux
+
+An interactive Linux task gets one restricted, writable copy of the Project's development `default`, like an automated task, and core places it the same way: on an opted-in Linux node with a free task slot, the default's or one holding a ready replica. The copy counts against that node's `task_slots`, and when every eligible node is full the start waits in the Linux first-in, first-out queue like any other Linux task. See [`task:start`](/api/task/start).
+
+The copy serves a private HTTPS preview at `https://{reserved name}.{private suffix}`, such as `https://task-42-<uuid>.orbit`. The name is the task's stable reserved Instance name under the Gateway's configured private suffix, and its Route belongs to the task's copy alone. `interactive.preview.url` appears only once the copy is active and its Route is live. Every turn edits the same copy, so the same URL shows each change. The copy may sleep between turns and wakes on the next request. A [`task:turn`](/api/task/turn) sent while the copy is asleep wakes it and is refused `409 tasks.instance_waking`; send the same turn again once it is awake.
+
+The preview lives as long as the task's Instance: through Finish, check, review and an open pull request. [`task:cancel`](/api/task/cancel) or [`task:complete`](/api/task/complete) destroys the Instance and withdraws its Route. Packages, macOS runners, production Instances and public domains never get a task preview.
 
 ## Pull-only usage and model pricing
 

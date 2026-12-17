@@ -280,21 +280,21 @@ async fn a_parent_commit_missing_from_the_project_is_refused() {
     git(&other, &["init", "-q", "-b", "main"]);
     std::fs::write(other.join("x.txt"), "x\n").unwrap();
     commit_all(&other, "other");
-    // `conn_thread_launch` binds only project worktrees, so the client launch binds it.
-    f.service
-        .config
-        .engine
-        .launch_thread(json!({
-            "commandId": "foreign-parent", "threadId": "foreign-parent",
+    // Every launch binds only project worktrees, so the parent's foreign checkout is stored
+    // directly: a thread an older build bound before that rule.
+    dispatch(
+        &f,
+        json!({
+            "type": "thread.create", "commandId": "foreign-parent", "threadId": "foreign-parent",
             "projectId": project_id(), "title": "Parent",
             "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
             "runtimeMode": "auto", "interactionMode": "default",
-            "workspaceStrategy": {"type": "existing_worktree", "worktreePath": other, "branch": "main"},
-            "initialMessage": {"messageId": "foreign-parent", "text": "hang", "attachments": []},
+            "branch": "main", "worktreePath": other,
             "createdBy": "user", "creationSource": "web",
-        }))
-        .await
-        .unwrap();
+            "initialMessage": {"messageId": "foreign-parent", "text": "hang", "attachments": []},
+        }),
+    )
+    .await;
     let caller = agent_of(&f, "foreign-parent");
     let mut agent = Client::open(&f.service, caller).await;
     let (code, message) = agent
@@ -816,4 +816,209 @@ async fn a_launch_binds_only_a_worktree_of_its_project() {
             "A launch retry must use the original project."
         )
     );
+}
+
+/// A launch route under test, and the fixture's ids for it.
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    /// `orchestration.launchThread`, which desktop and iPhone send: the engine's launch.
+    App,
+    /// `conn_thread_launch`.
+    Mcp,
+}
+
+/// Launches `path` as an existing worktree by `route`: the thread's bound record, or the
+/// refusal's message.
+async fn launch_by(
+    f: &Fixture,
+    route: Route,
+    key: &str,
+    path: &std::path::Path,
+) -> Result<Value, String> {
+    let model = json!({"instanceId": "claudeAgent", "model": "claude-haiku-5-5"});
+    let strategy = json!({"type": "existing_worktree", "worktreePath": path, "branch": "main"});
+    let engine = &f.service.config.engine;
+    let thread_id = match route {
+        Route::App => {
+            match engine
+                .launch_thread(json!({
+                    "commandId": key, "threadId": key, "projectId": project_id(),
+                    "title": "Routed", "modelSelection": model,
+                    "runtimeMode": "full-access", "interactionMode": "default",
+                    "workspaceStrategy": strategy, "createdBy": "user", "creationSource": "web",
+                }))
+                .await
+            {
+                Ok(launched) => launched["threadId"].as_str().unwrap().to_owned(),
+                Err(conn_engine::EngineError::Rejected(e)) => {
+                    return Err(e["message"].as_str().unwrap().to_owned());
+                }
+                Err(conn_engine::EngineError::Internal(e)) => panic!("internal: {e}"),
+            }
+        }
+        Route::Mcp => {
+            let args = json!({
+                "projectId": project_id(), "title": "Routed", "clientRequestId": key,
+                "modelSelection": model, "workspaceStrategy": strategy,
+            });
+            let mut c = Client::open(&f.service, client(true)).await;
+            let reply = c
+                .request(
+                    "tools/call",
+                    json!({"name": "conn_thread_launch", "arguments": args}),
+                )
+                .await;
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{route:?}: {reply}"));
+            let body: Value = serde_json::from_str(text).unwrap();
+            if reply["result"]["isError"] == true {
+                assert_eq!(body["code"], "invalid_request", "{route:?}: {body}");
+                return Err(body["message"].as_str().unwrap().to_owned());
+            }
+            body["threadId"].as_str().unwrap().to_owned()
+        }
+    };
+    let projection = engine
+        .get_thread_projection(thread_id.into())
+        .await
+        .map(|p| conn_contract::to_json(&p))
+        .unwrap();
+    Ok(projection["thread"].clone())
+}
+
+async fn thread_count(f: &Fixture) -> usize {
+    let shell = f.service.config.engine.shell_snapshot().await.unwrap();
+    conn_contract::to_json(&shell)["threads"]
+        .as_array()
+        .map_or(0, Vec::len)
+}
+
+/// Every launch route applies one worktree rule to the same fixtures. The app dispatch the
+/// desktop and iPhone send (`orchestration.launchThread`, the engine's launch) and MCP's
+/// `conn_thread_launch` each bind the project's root and its registered worktree exactly, and
+/// refuse a missing folder, a plain folder, an unmanaged checkout and another project's
+/// checkouts without making a thread. Another environment's `delegate_task_launch` takes no
+/// workspace strategy, so it cannot name a checkout; it launches in the project's root.
+#[tokio::test(flavor = "current_thread")]
+async fn every_launch_route_applies_the_same_worktree_rule() {
+    let f = fixture_with_host("launch-routes-worktree", Some(GitHost::new("routes")));
+    let root = git_project(&f).await;
+    let linked = f.dir.join("linked");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let unmanaged = f.dir.join("unmanaged");
+    std::fs::create_dir_all(&unmanaged).unwrap();
+    git(&unmanaged, &["init", "-q", "-b", "main"]);
+    std::fs::write(unmanaged.join("x.txt"), "x\n").unwrap();
+    commit_all(&unmanaged, "unmanaged");
+    let other = f.dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    std::fs::write(other.join("x.txt"), "x\n").unwrap();
+    commit_all(&other, "other");
+    let other_linked = f.dir.join("other-linked");
+    git(
+        &other,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other-linked",
+            other_linked.to_str().unwrap(),
+        ],
+    );
+    Client::open(&f.service, client(true))
+        .await
+        .ok(
+            "conn_project_create",
+            json!({"title": "Other", "workspaceRoot": other}),
+        )
+        .await;
+    let plain = f.dir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let missing = f.dir.join("missing");
+
+    let mut n = 0;
+    for route in [Route::App, Route::Mcp] {
+        for path in [&root, &linked] {
+            n += 1;
+            let thread = launch_by(&f, route, &format!("routes-{n}"), path)
+                .await
+                .unwrap_or_else(|e| panic!("{route:?} {path:?}: {e}"));
+            assert_eq!(thread["projectId"], project_id(), "{route:?} {path:?}");
+            assert_eq!(thread["worktreePath"], json!(path), "{route:?} {path:?}");
+        }
+        for path in [&missing, &plain, &unmanaged, &other, &other_linked] {
+            n += 1;
+            let before = thread_count(&f).await;
+            let refused = launch_by(&f, route, &format!("routes-{n}"), path)
+                .await
+                .err();
+            assert!(
+                refused
+                    .as_deref()
+                    .is_some_and(|m| m
+                        .starts_with("worktreePath must be one of the project's git worktrees.")),
+                "{route:?} {path:?}: {refused:?}"
+            );
+            assert_eq!(thread_count(&f).await, before, "{route:?} {path:?}");
+        }
+    }
+    // No refusal touched a checkout.
+    assert!(!missing.exists());
+    assert_eq!(std::fs::read_dir(&plain).unwrap().count(), 0);
+    for dir in [&unmanaged, &other] {
+        assert_eq!(git(dir, &["status", "--porcelain"]), "", "{dir:?}");
+        assert_eq!(git(dir, &["branch", "--show-current"]), "main", "{dir:?}");
+    }
+    let listed = git(&root, &["worktree", "list", "--porcelain"]);
+    assert_eq!(listed.matches("worktree ").count(), 2, "{listed}");
+
+    let peer = Caller::Client(ClientCaller {
+        session_id: "routes-peer".into(),
+        max_runtime_mode: Some("full-access"),
+        scopes: Some(vec![
+            "orchestration:read".into(),
+            "orchestration:operate".into(),
+        ]),
+        ..ClientCaller::default()
+    });
+    let mut delegate = Client::open(&f.service, peer).await;
+    let delegated = |path: Option<&std::path::Path>| {
+        let mut args = json!({
+            "projectId": project_id(), "title": "Delegated",
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+            "delegatedFrom": {"environmentId": "env-peer", "threadId": "p", "title": "P"},
+        });
+        if let Some(path) = path {
+            args["workspaceStrategy"] = json!({"type": "existing_worktree", "worktreePath": path});
+        }
+        json!({"name": crate::remote_tasks::DELEGATE_LAUNCH, "arguments": args})
+    };
+    for path in [&linked, &unmanaged] {
+        let before = thread_count(&f).await;
+        let reply = delegate.request("tools/call", delegated(Some(path))).await;
+        assert_eq!(reply["error"]["code"], -32602, "{path:?}: {reply}");
+        assert_eq!(thread_count(&f).await, before, "{path:?}");
+    }
+    let launched = delegate
+        .ok(
+            crate::remote_tasks::DELEGATE_LAUNCH,
+            delegated(None)["arguments"].clone(),
+        )
+        .await;
+    let thread = child_thread(&f, launched["threadId"].as_str().unwrap()).await;
+    assert_eq!(thread["projectId"], project_id());
+    assert!(thread["worktreePath"].is_null(), "{thread}");
 }

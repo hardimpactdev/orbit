@@ -24,6 +24,7 @@ url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
+async-nats.workspace = true
 orbit-extension = { path = "../extension", features = ["testing"] }
 
 [lints]

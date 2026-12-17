@@ -17,7 +17,7 @@ use crate::github::{GitHubError, Repository};
 
 use orbit_gateway_test_support::github::{TEST_KEY, store_app_with_secret};
 
-const WEBHOOK_SECRET: &str = "whsec-test-0123456789abcdef";
+pub(super) const WEBHOOK_SECRET: &str = "whsec-test-0123456789abcdef";
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -511,7 +511,7 @@ async fn adopt_keeps_an_existing_app_s_key_once_github_accepts_it(app: Applicati
     assert_eq!(res["error"]["code"], "github.app_exists");
 }
 
-fn signature(body: &[u8]) -> String {
+pub(super) fn signature(body: &[u8]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
     mac.update(body);
     format!(
@@ -529,7 +529,7 @@ async fn deliver(
     deliver_with_guid(s, event, body, signature, None).await
 }
 
-async fn deliver_with_guid(
+pub(super) async fn deliver_with_guid(
     s: &TestState,
     event: &str,
     body: &str,

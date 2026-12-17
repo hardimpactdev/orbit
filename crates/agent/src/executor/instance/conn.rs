@@ -585,6 +585,16 @@ pub(crate) fn relay_session(
     )
 }
 
+/// Waits until the Conn Server of a container that just woke answers: starts `conn-server.service` when it is not
+/// running (a container that sleep stopped boots it, and its start waits until the server answers, see [`unit`]'s
+/// `ExecStartPost`), then reads the server's environment where the node publishes it. `conn.unready` when it does not
+/// answer.
+pub(super) fn ensure_ready(project: &str, name: &str) -> Result<(), String> {
+    exec(project, name, 75, &["systemctl", "start", "--", UNIT])
+        .map_err(|error| format!("conn.unready: conn-server.service did not start: {error}"))?;
+    conn_guest::environment(published(project, name)?).map(|_| ())
+}
+
 /// Where the container's proxy device publishes the server on the node.
 fn published(project: &str, name: &str) -> Result<SocketAddrV4, String> {
     let read = incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;

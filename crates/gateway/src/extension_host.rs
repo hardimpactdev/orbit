@@ -51,6 +51,7 @@ fn project_facts(project: projects::Project) -> ProjectFacts {
     let github_repository = crate::github::token::project_repository(&project)
         .map(|repository| format!("{}/{}", repository.owner, repository.name));
     ProjectFacts {
+        serves_web: orbit_gateway_core::validation::instance::serves_web(&project),
         github_repository,
         id: project.id,
         slug: project.slug,
@@ -241,7 +242,7 @@ impl Resources for GatewayResources {
         &self,
         id: i64,
         review: orbit_extension::ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskPullRequest>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::PublishedPullRequest>> {
         Box::pin(async move {
             outside_transaction()?;
             crate::task_publish::ready(&self.state, id, review).await
@@ -263,6 +264,22 @@ impl Resources for GatewayResources {
         Box::pin(async move {
             outside_transaction()?;
             Ok(api::instances::destroy_instance(&self.state, id)
+                .await?
+                .map(operation_facts))
+        })
+    }
+
+    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(api::instances::wake_for_task(&self.state, id).await?)
+        })
+    }
+
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(api::instances::sleep_for_task(&self.state, id)
                 .await?
                 .map(operation_facts))
         })

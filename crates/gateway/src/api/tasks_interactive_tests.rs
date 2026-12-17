@@ -5,7 +5,7 @@
 //! - busy/unanswered/failed/missing-candidate refusals, duplicate/restarted start and Finish recovery;
 //! - cancellation cleanup (VM destroy + slot release) and automated old-path regression.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -57,6 +57,10 @@ struct ConnMcpState {
     /// Number of upcoming `conn_thread_send` replies to fail (HTTP 504) AFTER Conn has already
     /// accepted and recorded the run, modelling a slow/dropped ack across relay or network.
     drop_send_replies: AtomicUsize,
+    /// Tool results with which the next `conn_thread_launch` calls refuse, before any thread exists.
+    refuse_launches: Mutex<VecDeque<Value>>,
+    /// Tool results with which the next `conn_thread_send` calls refuse, before Conn accepts a run.
+    refuse_sends: Mutex<VecDeque<Value>>,
 }
 
 struct LocalConn(String);
@@ -106,6 +110,9 @@ async fn conn_mcp_handler(
         }
         "conn_thread_launch" => {
             assert_eq!(params["arguments"]["projectId"], "proj-ws");
+            if let Some(refused) = state.refuse_launches.lock().unwrap().pop_front() {
+                return Json(json!({"jsonrpc": "2.0", "id": 1, "result": refused})).into_response();
+            }
             let req_id = params["arguments"]["clientRequestId"]
                 .as_str()
                 .unwrap()
@@ -122,6 +129,9 @@ async fn conn_mcp_handler(
             json!({"threadId": thread_id, "runId": null})
         }
         "conn_thread_send" => {
+            if let Some(refused) = state.refuse_sends.lock().unwrap().pop_front() {
+                return Json(json!({"jsonrpc": "2.0", "id": 1, "result": refused})).into_response();
+            }
             let args = &params["arguments"];
             let thread_id = args["threadId"].as_str().unwrap().to_owned();
             let message = args["message"].as_str().unwrap().to_owned();
@@ -246,6 +256,10 @@ fn approval_receipt(commit: &str) -> ReceiptFile {
 }
 
 async fn observe(instance_id: u64, event_id: &str, thread_id: &str, event: Event) {
+    observe_on(MAC, instance_id, event_id, thread_id, event).await;
+}
+
+async fn observe_on(node: &str, instance_id: u64, event_id: &str, thread_id: &str, event: Event) {
     let observation = Observation {
         instance_id,
         event_id: event_id.into(),
@@ -256,13 +270,25 @@ async fn observe(instance_id: u64, event_id: &str, thread_id: &str, event: Event
         initial: false,
         event,
     };
-    crate::conn_relay::observed(MAC, &observation)
+    crate::conn_relay::observed(node, &observation)
         .await
         .unwrap();
 }
 
 /// `run` ends on `thread_id` with `receipt`: `turn_finished`, then `work_settled`.
 async fn finish(
+    instance_id: u64,
+    event_id: &str,
+    thread_id: &str,
+    run: String,
+    receipt: ReceiptFile,
+) {
+    finish_on(MAC, instance_id, event_id, thread_id, run, receipt).await;
+}
+
+/// [`finish`] on `node`'s Instance.
+async fn finish_on(
+    node: &str,
     instance_id: u64,
     event_id: &str,
     thread_id: &str,
@@ -281,7 +307,7 @@ async fn finish(
             run_id: run.clone(),
         },
     };
-    crate::api::tests::finish_run(MAC, &envelope, &run, receipt).await;
+    crate::api::tests::finish_run(node, &envelope, &run, receipt).await;
 }
 
 async fn interactive_todo(s: &TestState, project: i64, extra: Value) -> Value {
@@ -328,19 +354,11 @@ async fn interactive_mac_task_requires_macos_runner_handles_offline_and_vm_queue
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-    // Without a macOS runner, start is neither offered nor admitted (no silent Linux fallback).
+    // A web Project's task without a macOS runner would start on a Linux copy (see the web tests below); with the
+    // Project's runner set, it always starts on that runner and never falls back to Linux.
     let no_runner = interactive_todo(&s, project, json!({})).await;
     assert_eq!(no_runner["mode"], "interactive");
     assert_eq!(no_runner["interactive"]["phase"], "pending");
-    assert_eq!(
-        show(&s, &no_runner["id"]).await["hub"]["available_actions"],
-        json!(["cancel"])
-    );
-    let (status, body) = start(&s, &no_runner).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(code(&body), "tasks.macos_runner_required");
-    assert_eq!(reserved(&no_runner["id"]).await, None);
-    assert!(creates(&s).is_empty());
 
     // Offline Mac node refuses 503 node.unavailable without reserving.
     let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
@@ -1926,4 +1944,928 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
         )
     );
     assert_refused(&check, &shown);
+}
+
+// ---- interactive web tasks on a restricted Linux copy with a private preview ----
+
+const DEV: &str = "dev";
+
+/// What an app-dev node answers for a Linux copy it made: its container, address, checkout and Conn environment.
+fn copy_made(params: &Value) -> Value {
+    json!({
+        "container": format!("instance-{}", params["instance_id"]),
+        "address": "10.253.0.32",
+        "branch": params["branch"],
+        "commit": COMMIT_1,
+        "conn": {"environment_id": format!("env-{}", params["instance_id"])},
+        "started": [],
+    })
+}
+
+/// An online `app-dev` node with a private address, and Project `slug`'s active development default on it.
+async fn web_default(s: &TestState, slug: &str, kind: &str) -> (i64, i64) {
+    let now = Utc::now();
+    if db::get_node(DEV).await.unwrap().is_none() {
+        db::insert_node(DEV, "10.44.0.5", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::set_role(DEV, "app-dev", "active", now).await.unwrap();
+        db::record_seal_key(DEV, &s.bus.agent().unwrap().seal_key(DEV))
+            .await
+            .unwrap();
+        crate::presence::test_seen(DEV, "0.1.0", now).await.unwrap();
+    }
+    let default = orbit_gateway_test_support::instance_on(DEV, slug, kind, "active").await;
+    db::instances::set_seed(default, &format!("seed-{COMMIT_1}"), COMMIT_1, now)
+        .await
+        .unwrap();
+    let project = db::instances::get(default)
+        .await
+        .unwrap()
+        .unwrap()
+        .project_id;
+    for extension in ["ai-router", "tasks"] {
+        let path = format!("/api/v1/extensions/{extension}/enable");
+        let (status, body) = call(s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    (default, project)
+}
+
+/// An interactive web task's active restricted copy on [`DEV`], its live private preview Route and its reservation,
+/// as a start that went through leaves them.
+async fn seed_web_copy(project: i64, default: i64, task_id: i64, name: &str) -> i64 {
+    let now = Utc::now();
+    let domain = format!("{name}.orbit");
+    let instance = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: DEV.into(),
+            worker_node: None,
+            name: name.into(),
+            branch: Some(name.into()),
+            root: None,
+            domain: Some(domain.clone()),
+            source_instance_id: Some(default),
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::set_status(instance.id, "active", now)
+        .await
+        .unwrap();
+    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::conn::reserve(instance.id, DEV, "10.44.0.5", (3800, 3899), now)
+        .await
+        .unwrap()
+        .unwrap();
+    db::conn::set_environment_id(instance.id, &format!("env-{}", instance.id), now)
+        .await
+        .unwrap();
+    let route = db::routes::insert(
+        &db::routes::NewRoute {
+            domain,
+            publication: "private".into(),
+            node: DEV.into(),
+            instance_id: Some(instance.id),
+            web_root: None,
+            upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::routes::set_status(route, "active", now).await.unwrap();
+    db::sql("INSERT INTO task_instances (task_id, name, instance_id) VALUES (?1, ?2, ?3)")
+        .unwrap()
+        .bind(task_id)
+        .bind(name)
+        .bind(instance.id)
+        .statement()
+        .await
+        .unwrap();
+    instance.id
+}
+
+async fn start_with(s: &TestState, task: i64, body: Option<Value>) -> (StatusCode, Value) {
+    call(s, Method::POST, &format!("{T}/{task}/start"), body).await
+}
+
+/// Full isolated Gateway HTTP + MCP + real `orbit_agent::conn_relay::Relay` run of an interactive web task with no macOS
+/// runner: a restricted Linux copy of the default with its private preview Route, edits on the same copy, thread and
+/// URL, no delivery before Finish, Finish holding the latest candidate without publication, and cancellation
+/// removing the copy, its Route and the preview.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
+    let conn_state = Arc::new(ConnMcpState::default());
+    let router = Router::new()
+        .route("/mcp", post(conn_mcp_handler))
+        .with_state(Arc::clone(&conn_state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let relay = Arc::new(Relay::new(LocalConn(origin), "/srv/workspace").unwrap());
+    let runtime = tokio::runtime::Handle::current();
+    let app = crate::app::testing_mcp_with(move |state| {
+        let relay = Arc::clone(&relay);
+        let rt = runtime.clone();
+        let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_TURN => {
+                let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
+                let relay = Arc::clone(&relay);
+                let rt = rt.clone();
+                let reply = std::thread::spawn(move || rt.block_on(relay.task_turn(call)))
+                    .join()
+                    .unwrap()
+                    .map_err(|e| orbit_proto::ActionError::coded("conn.unavailable", e))?;
+                Ok(serde_json::to_value(reply).unwrap())
+            }
+            action::INSTANCE_CREATE => Ok(copy_made(params)),
+            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "all checks green"})),
+            action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+
+    app.scope(async || {
+        let s = crate::api::tests::state(&app).await;
+        let (default, project) = web_default(&s, "site", "laravel-app").await;
+
+        // A web Project's interactive task without a macOS runner is offered Start and starts on Linux.
+        let task = interactive_todo(&s, project, json!({})).await;
+        let task_id = task["id"].as_i64().unwrap();
+        assert_eq!(task["interactive"]["preview"], Value::Null);
+        assert_eq!(
+            show(&s, &json!(task_id)).await["hub"]["available_actions"],
+            json!(["start", "cancel"])
+        );
+        // A start names no node: core alone places every Linux task copy.
+        let (status, refused) =
+            start_with(&s, task_id, Some(json!({"destination": {"node": DEV}}))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(reserved(&json!(task_id)).await, None);
+
+        // The copy core placed on [`DEV`] (provisioning itself is proven in
+        // `interactive_web_start_places_a_restricted_copy_with_its_private_route`): seeded here, because the AI Router
+        // guard needs NATS.
+        let name = format!("task-{task_id}-web");
+        let instance_id = seed_web_copy(project, default, task_id, &name).await;
+        let url = format!("https://{name}.orbit");
+        let (started, is_err) = tool(&s, "task-start", json!({"task": task_id})).await;
+        assert!(!is_err, "{started}");
+        let op = lifecycle_done(&app, &started["operation"], "tasks.provision").await;
+        assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded, "{op:?}");
+        let result = db::get_operation(op.id).await.unwrap().unwrap().result.unwrap();
+        assert_eq!(result["preview_url"], url, "{result}");
+        let shown = show(&s, &json!(task_id)).await;
+        assert_eq!(shown["status"], "running");
+        assert_eq!(shown["instance_id"], instance_id);
+        assert_eq!(shown["interactive"]["preview"], json!({"url": url, "node": DEV}));
+
+        // An early Finish while turn 1 (marker A) works is refused.
+        let (refused, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(is_err && refused["error"]["code"] == "tasks.turn_in_progress", "{refused}");
+        let run_1 = shown["interactive"]["last_run_id"].as_str().unwrap().to_owned();
+        finish_on(DEV, instance_id as u64, "web-t1", "thread-1", run_1, delivery_receipt(COMMIT_1)).await;
+        let idle = show(&s, &json!(task_id)).await;
+        assert_eq!(idle["interactive"]["phase"], "idle");
+        assert_eq!(idle["interactive"]["candidate_commit"], COMMIT_1);
+        assert_eq!(idle["interactive"]["preview"]["url"], url);
+
+        // Turn 2 (marker B) on the same copy, thread and URL; replaying its request UUID sends nothing more.
+        let request = Uuid::new_v4().to_string();
+        let turn = json!({"task": task_id, "prompt": "Add marker B next to marker A.", "request_id": request});
+        let (sent, is_err) = tool(&s, "task-turn", turn.clone()).await;
+        assert!(!is_err, "{sent}");
+        let op2 = lifecycle_done(&app, &sent["operation"], "tasks.turn").await;
+        let reply = db::get_operation(op2.id).await.unwrap().unwrap().result.unwrap();
+        assert_eq!(reply["thread_id"], "thread-1");
+        let (replayed, is_err) = tool(&s, "task-turn", turn).await;
+        assert!(!is_err, "{replayed}");
+        let op3 = lifecycle_done(&app, &replayed["operation"], "tasks.turn").await;
+        let again = db::get_operation(op3.id).await.unwrap().unwrap().result.unwrap();
+        assert_eq!(again["deduplicated"], true);
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 2, "one new turn");
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        finish_on(DEV, instance_id as u64, "web-t2", "thread-1", reply["run_id"].as_str().unwrap().into(), delivery_receipt(COMMIT_2)).await;
+
+        // A Gateway restart keeps the idle task, its copy and its preview; nothing was delivered before Finish.
+        crate::extensions::reconcile_runtime("tasks").await;
+        crate::extensions::settle_background().await;
+        let idle = show(&s, &json!(task_id)).await;
+        assert_eq!(idle["interactive"]["phase"], "idle");
+        assert_eq!(idle["interactive"]["turns"], 2);
+        assert_eq!(idle["interactive"]["candidate_commit"], COMMIT_2);
+        assert_eq!(idle["interactive"]["preview"], json!({"url": url, "node": DEV}));
+        assert_eq!(idle["instance_id"], instance_id);
+        assert_eq!(idle["pull_request"], Value::Null);
+        assert_eq!(count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.check'").await, 0);
+        let creates = s.bus.agent().unwrap().runs().into_iter()
+            .filter(|r| r.kind == action::INSTANCE_CREATE).count();
+        assert_eq!(creates, 0, "no second copy");
+
+        // Finish hands the latest candidate (A+B) to check and an independent reviewer, and publishes nothing.
+        let (finished, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(!is_err, "{finished}");
+        let fin = lifecycle_done(&app, &finished["operation"], "tasks.finish").await;
+        let fin = db::get_operation(fin.id).await.unwrap().unwrap().result.unwrap();
+        assert_eq!(fin["candidate_commit"], COMMIT_2);
+        let check = settle_check(&app, last_check().await).await;
+        assert_eq!(check.status, db::Status::Succeeded);
+        let (refused, is_err) = tool(&s, "task-turn", json!({"task": task_id, "prompt": "Too late"})).await;
+        assert!(is_err && refused["error"]["code"] == "tasks.already_finishing", "{refused}");
+        let reviewer_run = conn_state.sends.lock().unwrap().iter()
+            .rfind(|(t, _, _)| t == "thread-2").unwrap().1.clone();
+        finish_on(DEV, instance_id as u64, "web-review", "thread-2", reviewer_run, approval_receipt(COMMIT_2)).await;
+        let approved = show(&s, &json!(task_id)).await;
+        assert_eq!(approved["status"], "waiting_for_review");
+        assert_eq!(approved["pr_mode"], "review_before_pr");
+        assert_eq!(approved["pull_request"], Value::Null, "no pull request, push or merge");
+        assert_eq!(approved["interactive"]["preview"]["url"], url, "the preview stays through review");
+        let kinds: Vec<_> = s.bus.agent().unwrap().runs().into_iter().map(|r| r.kind).collect();
+        assert!(!kinds.iter().any(|k| k.contains("push") || k.contains("export")), "{kinds:?}");
+
+        // Cancel destroys the copy, withdraws only its Route and ends the preview.
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{task_id}/cancel"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        assert_eq!(done.status, orbit_extension::OperationStatus::Succeeded, "{done:?}");
+        let gone = show(&s, &json!(task_id)).await;
+        assert_eq!(gone["status"], "cancelled");
+        assert_eq!(gone["interactive"]["preview"], Value::Null);
+        assert!(db::instances::get(instance_id).await.unwrap().is_none());
+        assert!(db::routes::for_instance(instance_id).await.unwrap().is_empty());
+        assert!(db::instances::get(default).await.unwrap().is_some(), "the default stays");
+        assert_eq!(reserved(&json!(task_id)).await, None);
+    })
+    .await;
+
+    server.abort();
+}
+
+/// An interactive task of a package has no Linux preview: it still needs a macOS runner.
+#[laravel::test(app = queue_app)]
+async fn interactive_package_task_still_requires_a_macos_runner(app: Application) {
+    let s = crate::api::tests::state(&app).await;
+    let (_, project) = web_default(&s, "lib", "laravel-package").await;
+    let task = interactive_todo(&s, project, json!({})).await;
+    assert_eq!(
+        show(&s, &task["id"]).await["hub"]["available_actions"],
+        json!(["cancel"])
+    );
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "tasks.macos_runner_required");
+    assert_eq!(reserved(&task["id"]).await, None);
+    assert!(creates(&s).is_empty());
+}
+
+/// What a Linux app-dev node answers: a copy it made, and the steps of a replica refresh it carries out.
+fn linux_answers(kind: &str, p: &Value) -> Result<Value, orbit_proto::ActionError> {
+    Ok(match kind {
+        action::INSTANCE_CREATE => copy_made(p),
+        action::INSTANCE_REPLICA => {
+            let identity = json!({"container": "c".repeat(64), "inner": null});
+            match p["action"]["step"].as_str().unwrap_or_default() {
+                "cleanup" => json!({"generation": p["plan"]["generation"]}),
+                "probe" => json!("192.168.42.11"),
+                "inspect" => identity,
+                "offer" => json!({"sealed": "fixture", "operation": "fixture"}),
+                "verify" => json!({"generation": p["plan"]["generation"], "identity": identity}),
+                _ => json!({}),
+            }
+        }
+        _ => json!({}),
+    })
+}
+
+fn linux_app() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new(linux_answers);
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Sets a Linux node's task settings, as `node:update` does.
+async fn task_settings(node: &str, enabled: Option<bool>, slots: Option<u16>) {
+    let mut settings = db::get_node(node).await.unwrap().unwrap().settings;
+    settings.task_instances = enabled;
+    settings.task_slots = slots;
+    db::node_settings::set_settings(node, &settings)
+        .await
+        .unwrap();
+}
+
+/// Waits until the provision's copy is active with its Route live, as core's create leaves it.
+async fn copy_live(project: i64, name: &str) -> db::instances::Instance {
+    for _ in 0..500 {
+        if let Some(copy) = db::instances::by_name(project, name).await.unwrap()
+            && copy.status == "active"
+            && db::routes::for_instance(copy.id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.status == "active")
+        {
+            return copy;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the copy {name} did not become active");
+}
+
+/// A start of an interactive web task without a macOS runner asks core for a restricted copy of the default, placed
+/// by the one Linux task placement rule, with the copy's own private Route under the suffix. The copy takes a task
+/// slot like any Linux task copy: a second interactive web start on the full node waits in the Linux FIFO queue. The
+/// preview stays hidden until the task records its active copy. (The AI Router guard that follows needs NATS, so the
+/// start's end is proven live, not here.)
+#[laravel::test(app = linux_app)]
+async fn interactive_web_start_places_a_restricted_copy_with_its_private_route(app: Application) {
+    let s = crate::api::tests::state(&app).await;
+    let (default, project) = web_default(&s, "site", "laravel-app").await;
+    task_settings(DEV, Some(true), Some(1)).await;
+    let task = interactive_todo(&s, project, json!({})).await;
+    let task_id = task["id"].as_i64().unwrap();
+    let (status, body) = start_with(&s, task_id, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    created(&s, 1).await;
+    let orders = creates(&s);
+    assert_eq!(orders[0].node, DEV);
+    assert!(orders[0].params.get("vm_template").is_none());
+    let name = reserved(&task["id"]).await.unwrap();
+    let copy = copy_live(project, &name).await;
+    assert_eq!(copy.node, DEV);
+    assert_eq!(
+        copy.domain.as_deref(),
+        Some(format!("{name}.orbit").as_str())
+    );
+    assert_eq!(copy.source_instance_id, Some(default));
+    assert!(db::instances::restricted_guest(copy.id).await.unwrap());
+    let routes = db::routes::for_instance(copy.id).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(
+        (
+            routes[0].domain.clone(),
+            routes[0].publication.as_str(),
+            routes[0].node.as_str()
+        ),
+        (format!("{name}.orbit"), "private", DEV)
+    );
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(shown["interactive"]["preview"], Value::Null, "{shown}");
+
+    // The copy holds DEV's only task slot: the next interactive web start waits in the Linux FIFO queue.
+    let next = interactive_todo(&s, project, json!({})).await;
+    let result = super::start_task(&app, &s, &next["id"], None).await;
+    assert_eq!(
+        result["waiting"]["code"], "instance.task_capacity_reached",
+        "{result}"
+    );
+    let waiting = show(&s, &next["id"]).await;
+    assert_eq!(waiting["status"], "todo", "{waiting}");
+    assert_eq!(waiting["start_waiting"]["position"], 1, "{waiting}");
+    assert_eq!(waiting["interactive"]["preview"], Value::Null);
+    assert_eq!(creates(&s).len(), 1, "no copy while the node is full");
+}
+
+/// Where [`an_interactive_web_copy_follows_dynamic_placement_to_a_ready_replica`] numbers its Project and tasks.
+const REPLICA_IDS: i64 = 5000;
+
+/// An interactive web task's copy goes where core's Linux task placement puts it: with the default's node opted out and
+/// a node holding a ready replica opted in, the copy and its private preview Route are made on the replica's node.
+#[laravel::test(app = linux_app)]
+async fn an_interactive_web_copy_follows_dynamic_placement_to_a_ready_replica(app: Application) {
+    use super::ids_from;
+    use crate::db::clusters;
+
+    let s = crate::api::tests::state(&app).await;
+    ids_from(REPLICA_IDS, "project").await;
+    ids_from(REPLICA_IDS, "task").await;
+    let (default, project) = web_default(&s, "replicated", "laravel-app").await;
+    let now = Utc::now();
+    let cluster = clusters::insert(
+        &clusters::Fields {
+            name: "local".into(),
+            tld: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    clusters::add_member(cluster, DEV, now).await.unwrap();
+    db::node_settings::set_lan_ip(DEV, Some("192.168.42.10".parse().unwrap()))
+        .await
+        .unwrap();
+    db::insert_node("remote", "10.44.0.7", &["app-dev".into()], now)
+        .await
+        .unwrap();
+    db::set_role("remote", "app-dev", "active", now)
+        .await
+        .unwrap();
+    db::record_seal_key("remote", &s.bus.agent().unwrap().seal_key("remote"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("remote", "0.1.0", now)
+        .await
+        .unwrap();
+    clusters::add_member(cluster, "remote", now).await.unwrap();
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{default}/replicas"),
+        Some(json!({"destination": "remote", "enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let replica = body["data"]["id"].as_str().unwrap().parse().unwrap();
+    let done = host
+        .wait_operation(replica, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{done:?}"
+    );
+    task_settings(DEV, Some(false), None).await;
+    task_settings("remote", Some(true), Some(2)).await;
+
+    let task = interactive_todo(&s, project, json!({})).await;
+    let (status, body) = start_with(&s, task["id"].as_i64().unwrap(), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    created(&s, 1).await;
+    let order = &creates(&s)[0];
+    assert_eq!(order.node, "remote");
+    assert_eq!(order.params["source"]["instance_id"], default);
+    assert_eq!(
+        order.params["source"]["replica"]["generation"],
+        replica.to_string()
+    );
+    let name = reserved(&task["id"]).await.unwrap();
+    let copy = copy_live(project, &name).await;
+    assert_eq!(copy.node, "remote");
+    let routes = db::routes::for_instance(copy.id).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(
+        (
+            routes[0].domain.clone(),
+            routes[0].publication.as_str(),
+            routes[0].node.as_str()
+        ),
+        (format!("{name}.orbit"), "private", "remote")
+    );
+}
+
+// The Conn Server refuses a task's model or effort on its first turn (`docs/api/task/start.mdx`):
+// the task keeps `turn_failed`, its Instance and its pending turn, and only the exact coded
+// refusal with a safe text names its cause in the attention message.
+
+/// Fixed Conn Server text for a model refusal (`conn-mcp` `task_refusal.rs`).
+const MODEL_REFUSAL: &str = "The Conn Server cannot run the task's model on its provider instance. Choose a model the instance lists as available.";
+/// Fixed Conn Server text for an effort refusal.
+const EFFORT_REFUSAL: &str = "The Conn Server does not accept the task's reasoning effort for its model. Choose an effort the model lists as available.";
+/// A synthetic private marker in the Conn Server's legacy message and in malformed refusals. No
+/// task surface or record ever holds it.
+const PRIVATE: &str = "orbit-private-7d2a4";
+/// The attention message of any other failed first turn.
+const GENERIC: &str = "Conn did not acknowledge the agent prompt. Use task:start to retry it.";
+
+/// A refused tool result as the Conn Server serializes it: the legacy `code` and `message`, and
+/// `task_refusal` when given.
+fn conn_failure(task_refusal: Option<Value>) -> Value {
+    let mut failure = json!({
+        "_tag": "OrchestratorMcpFailure",
+        "code": "invalid_request",
+        "message": format!("Model {PRIVATE} is not available on instance codex-{PRIVATE}."),
+    });
+    if let Some(marker) = task_refusal {
+        failure["task_refusal"] = marker;
+    }
+    json!({"content": [{"type": "text", "text": failure.to_string()}], "isError": true})
+}
+
+fn conn_refused(code: &str, message: &str) -> Value {
+    conn_failure(Some(json!({"code": code, "message": message})))
+}
+
+async fn conn_server(state: &Arc<ConnMcpState>) -> (String, tokio::task::JoinHandle<()>) {
+    let router = Router::new()
+        .route("/mcp", post(conn_mcp_handler))
+        .with_state(Arc::clone(state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (origin, server)
+}
+
+/// A Gateway whose node answers `task:turn` with the real relay against `origin`, and answers the
+/// relay's error unchanged as the agent's call server does.
+fn relay_app(origin: String) -> Application {
+    let relay = Arc::new(Relay::new(LocalConn(origin), "/srv/workspace").unwrap());
+    let runtime = tokio::runtime::Handle::current();
+    crate::app::testing_mcp_with(move |state| {
+        let relay = Arc::clone(&relay);
+        let rt = runtime.clone();
+        let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_TURN => {
+                let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
+                let relay = Arc::clone(&relay);
+                let rt = rt.clone();
+                let reply = std::thread::spawn(move || rt.block_on(relay.task_turn(call)))
+                    .join()
+                    .unwrap()
+                    .map_err(orbit_proto::ActionError::from)?;
+                Ok(serde_json::to_value(reply).unwrap())
+            }
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// The `task.updated` events of `task` committed since the last call, as clients receive them.
+async fn task_updates(app: &Application, task: i64) -> Vec<Value> {
+    let state = app.resolve::<crate::AppState>().await;
+    let events = Mutex::new(Vec::new());
+    crate::realtime::drain(&state, |subject, payload| {
+        if subject.ends_with(".events.task.updated") {
+            let event: Value = serde_json::from_slice(&payload).unwrap();
+            assert!(!event.to_string().contains(PRIVATE), "{event}");
+            if event["id"] == task {
+                events.lock().unwrap().push(event);
+            }
+        }
+        async { true }
+    })
+    .await;
+    events.into_inner().unwrap()
+}
+
+/// The attention messages of `task`'s `task.updated` events since the last call.
+async fn attention_events(app: &Application, task: i64) -> Vec<Value> {
+    task_updates(app, task)
+        .await
+        .into_iter()
+        .map(|event| event["data"]["attention"]["message"].clone())
+        .collect()
+}
+
+/// Starts `task` and waits for its `tasks.provision`, which succeeds whether or not Conn takes the turn.
+async fn start_turn(app: &Application, s: &TestState, task: &Value) {
+    let (status, started) = start(s, task).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let op = lifecycle_done(app, &started["data"], "tasks.provision").await;
+    assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded);
+}
+
+/// Checks the same attention on `task:show`, `task:list` and the implementer agent, and that no
+/// response or record holds [`PRIVATE`].
+async fn assert_attention(s: &TestState, task: i64, message: Option<&str>, agent: &str) -> Value {
+    let shown = show(s, &json!(task)).await;
+    let (status, listed) = call(s, Method::GET, T, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == task)
+        .cloned()
+        .unwrap();
+    let (status, agents) = call(s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{agents}");
+    for view in [&shown, &listed] {
+        match message {
+            Some(message) => {
+                assert_eq!(view["needs_attention"], true, "{view}");
+                assert_eq!(view["attention"]["reason"], "turn_failed", "{view}");
+                assert_eq!(view["attention"]["message"], message, "{view}");
+            }
+            None => {
+                assert_eq!(view["needs_attention"], false, "{view}");
+                assert!(view["attention"].is_null(), "{view}");
+            }
+        }
+    }
+    assert_eq!(agents["data"][0]["state"], agent, "{agents}");
+    let records = db::sql(
+        "SELECT COALESCE((SELECT GROUP_CONCAT(COALESCE(params, '') || COALESCE(result, '') || COALESCE(error, ''), ' ') FROM operations), '')
+            || COALESCE((SELECT GROUP_CONCAT(state, ' ') FROM task_workflows), '')
+            || COALESCE((SELECT GROUP_CONCAT(COALESCE(attention_message, ''), ' ') FROM tasks), '')",
+    )
+    .unwrap()
+    .scalar::<String>()
+    .await
+    .unwrap()
+    .unwrap();
+    for surface in [
+        shown.to_string(),
+        listed.to_string(),
+        agents.to_string(),
+        records,
+    ] {
+        assert!(!surface.contains(PRIVATE), "{surface}");
+    }
+    shown
+}
+
+async fn task_instance_of(task: i64) -> i64 {
+    db::sql("SELECT instance_id FROM task_instances WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A launch the Conn Server refuses for the task's model makes no thread and sends no prompt. The
+/// task shows `model_refused` and the Conn Server's text on show, list and `task.updated`, keeps its
+/// Instance and pending turn, and `task:start` resends that turn once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_launch_shows_the_conn_server_model_refusal_and_start_resends_the_turn() {
+    let conn_state = Arc::new(ConnMcpState::default());
+    let (origin, server) = conn_server(&conn_state).await;
+    let app = relay_app(origin);
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let created = interactive_todo(&s, project, json!({})).await;
+        let task_id = created["id"].as_i64().unwrap();
+        let instance_id =
+            seed_mac_task_instance(project, task_id, &format!("task-{task_id}-model")).await;
+
+        conn_state
+            .refuse_launches
+            .lock()
+            .unwrap()
+            .push_back(conn_refused("model_refused", MODEL_REFUSAL));
+        task_updates(&app, task_id).await;
+        start_turn(&app, &s, &created).await;
+
+        let expected = format!("model_refused {MODEL_REFUSAL}");
+        let refused = assert_attention(&s, task_id, Some(&expected), "failed").await;
+        let messages = attention_events(&app, task_id).await;
+        assert_eq!(messages.last(), Some(&json!(expected)), "{messages:?}");
+        assert!(!messages.contains(&json!(GENERIC)), "{messages:?}");
+        assert_eq!(refused["interactive"]["phase"], "dispatch_failed");
+        assert!(refused["interactive"]["agent"]["thread_id"].is_null());
+        let pending = refused["interactive"]["pending_request_id"]
+            .as_str()
+            .expect("the refused turn stays pending")
+            .to_owned();
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 0);
+        assert!(conn_state.sends.lock().unwrap().is_empty());
+        assert_eq!(task_instance_of(task_id).await, instance_id);
+
+        // `task:start` resends the same turn on the same Instance; the acknowledgement clears it.
+        start_turn(&app, &s, &created).await;
+        let accepted = assert_attention(&s, task_id, None, "working").await;
+        let messages = attention_events(&app, task_id).await;
+        assert_eq!(messages.last(), Some(&Value::Null), "{messages:?}");
+        assert_eq!(accepted["interactive"]["agent"]["thread_id"], "thread-1");
+        assert!(accepted["interactive"]["pending_request_id"].is_null());
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert!(
+            conn_state
+                .launched_by_request
+                .lock()
+                .unwrap()
+                .contains_key(&pending)
+        );
+        assert!(conn_state.by_request.lock().unwrap().contains_key(&pending));
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+        assert_eq!(task_instance_of(task_id).await, instance_id);
+
+        // The accepted turn ends as before.
+        let run = conn_state.sends.lock().unwrap()[0].1.clone();
+        finish(
+            instance_id as u64,
+            "ev-model-done",
+            "thread-1",
+            run,
+            delivery_receipt(COMMIT_1),
+        )
+        .await;
+        let idle = assert_attention(&s, task_id, None, "idle").await;
+        assert_eq!(idle["interactive"]["phase"], "idle");
+        assert_eq!(idle["interactive"]["candidate_commit"], COMMIT_1);
+    })
+    .await;
+    server.abort();
+}
+
+/// A first queued prompt the Conn Server refuses for the task's effort starts no run and can leave
+/// the launched thread idle. The task shows `effort_refused` and the text. A resend whose
+/// acknowledgement is lost takes the generic message, and the next one reuses the same thread and
+/// run without delivering the prompt twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_first_send_shows_the_conn_server_effort_refusal_and_never_duplicates_the_prompt()
+{
+    let conn_state = Arc::new(ConnMcpState::default());
+    let (origin, server) = conn_server(&conn_state).await;
+    let app = relay_app(origin);
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let auto = todo(&s, project, json!({})).await;
+        let task_id = auto["id"].as_i64().unwrap();
+        let instance_id =
+            seed_mac_task_instance(project, task_id, &format!("task-{task_id}-effort")).await;
+
+        conn_state
+            .refuse_sends
+            .lock()
+            .unwrap()
+            .push_back(conn_refused("effort_refused", EFFORT_REFUSAL));
+        task_updates(&app, task_id).await;
+        start_turn(&app, &s, &auto).await;
+
+        let expected = format!("effort_refused {EFFORT_REFUSAL}");
+        assert_attention(&s, task_id, Some(&expected), "failed").await;
+        let messages = attention_events(&app, task_id).await;
+        assert_eq!(messages.last(), Some(&json!(expected)), "{messages:?}");
+        // The thread exists and stays idle: Conn accepted no run.
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert!(conn_state.sends.lock().unwrap().is_empty());
+        assert!(conn_state.by_request.lock().unwrap().is_empty());
+        assert_eq!(task_instance_of(task_id).await, instance_id);
+
+        // Conn takes the resent prompt but its acknowledgement is lost.
+        conn_state.drop_send_replies.store(1, Ordering::SeqCst);
+        start_turn(&app, &s, &auto).await;
+        assert_attention(&s, task_id, Some(GENERIC), "failed").await;
+        let messages = attention_events(&app, task_id).await;
+        assert_eq!(messages.last(), Some(&json!(GENERIC)), "{messages:?}");
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+
+        // The next resend reuses the thread and the run; nothing is delivered again.
+        start_turn(&app, &s, &auto).await;
+        assert_attention(&s, task_id, None, "working").await;
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+        assert_eq!(conn_state.launched_by_request.lock().unwrap().len(), 1);
+        assert_eq!(task_instance_of(task_id).await, instance_id);
+    })
+    .await;
+    server.abort();
+}
+
+/// Old Conn Servers, the generic `invalid_request` code alone and every malformed or unbounded
+/// refusal keep the generic message through the real relay; a 512-byte multibyte refusal is shown
+/// unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unmarked_or_malformed_conn_refusals_keep_the_generic_turn_failure() {
+    let conn_state = Arc::new(ConnMcpState::default());
+    let (origin, server) = conn_server(&conn_state).await;
+    let app = relay_app(origin);
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let created = interactive_todo(&s, project, json!({})).await;
+        let task_id = created["id"].as_i64().unwrap();
+        seed_mac_task_instance(project, task_id, &format!("task-{task_id}-generic")).await;
+
+        let over = format!("{}é", "a".repeat(511));
+        assert_eq!(over.len(), 513);
+        for refused in [
+            // An old Conn Server: the legacy code and message alone.
+            conn_failure(None),
+            conn_refused("invalid_request", MODEL_REFUSAL),
+            conn_refused("tasks.model_refused", MODEL_REFUSAL),
+            conn_refused("model_refused", &over),
+            conn_refused("model_refused", ""),
+            conn_refused("model_refused", &format!("{MODEL_REFUSAL}\n{PRIVATE}")),
+            conn_refused(
+                "effort_refused",
+                &format!("{EFFORT_REFUSAL}\u{1b}{PRIVATE}"),
+            ),
+            conn_failure(Some(
+                json!({"code": "model_refused", "message": MODEL_REFUSAL, "detail": PRIVATE}),
+            )),
+            conn_failure(Some(json!({"code": "model_refused"}))),
+        ] {
+            conn_state
+                .refuse_launches
+                .lock()
+                .unwrap()
+                .push_back(refused.clone());
+            start_turn(&app, &s, &created).await;
+            assert_attention(&s, task_id, Some(GENERIC), "failed").await;
+            assert_eq!(conn_state.launches.load(Ordering::SeqCst), 0, "{refused}");
+        }
+
+        let at_bound = format!("{}é", "a".repeat(510));
+        assert_eq!(at_bound.len(), 512);
+        conn_state
+            .refuse_launches
+            .lock()
+            .unwrap()
+            .push_back(conn_refused("effort_refused", &at_bound));
+        start_turn(&app, &s, &created).await;
+        assert_attention(
+            &s,
+            task_id,
+            Some(&format!("effort_refused {at_bound}")),
+            "failed",
+        )
+        .await;
+
+        start_turn(&app, &s, &created).await;
+        assert_attention(&s, task_id, None, "working").await;
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+    })
+    .await;
+    server.abort();
+}
+
+/// The Gateway checks the coded refusal again: only the exact RPC code, `: ` and a safe text of at
+/// most 512 bytes names the cause. An old agent's generic refusal, a prefixed or unspaced code and
+/// a long, blank or multiline text keep the generic message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gateway_checks_the_coded_refusal_again() {
+    let at_bound = format!("{}ü", "b".repeat(510));
+    let answers: Arc<Mutex<VecDeque<Result<Value, String>>>> = Arc::new(Mutex::new(
+        [
+            "conn.prompt_refused: Conn refused conn_thread_launch".to_owned(),
+            format!("conn.unavailable: tasks.model_refused: {PRIVATE}"),
+            format!("tasks.model_refused:{PRIVATE}"),
+            format!("tasks.model_refused {PRIVATE}"),
+            format!("model_refused {PRIVATE}"),
+            format!("tasks.model_refused: {PRIVATE}{}", "c".repeat(512)),
+            "tasks.model_refused:  \t ".to_owned(),
+            format!("tasks.effort_refused: {PRIVATE}\nmore"),
+            format!("tasks.effort_refused: {PRIVATE}\u{2028}"),
+            format!("tasks.effort_refused: {at_bound}"),
+        ]
+        .into_iter()
+        .map(Err)
+        .chain([Ok(
+            json!({"thread_id": "thread-9", "run_id": "run:thread-9:1"}),
+        )])
+        .collect(),
+    ));
+    let queued = Arc::clone(&answers);
+    let app = crate::app::testing_mcp_with(move |state| {
+        let answers = Arc::clone(&queued);
+        let agent = Agent::new(move |kind, _| match kind {
+            rpc::kind::TASK_TURN => answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("an answer")
+                .map_err(orbit_proto::ActionError::from),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let auto = todo(&s, project, json!({})).await;
+        let task_id = auto["id"].as_i64().unwrap();
+        seed_mac_task_instance(project, task_id, &format!("task-{task_id}-coded")).await;
+
+        while answers.lock().unwrap().len() > 2 {
+            start_turn(&app, &s, &auto).await;
+            assert_attention(&s, task_id, Some(GENERIC), "failed").await;
+        }
+        start_turn(&app, &s, &auto).await;
+        assert_attention(
+            &s,
+            task_id,
+            Some(&format!("effort_refused {at_bound}")),
+            "failed",
+        )
+        .await;
+        start_turn(&app, &s, &auto).await;
+        assert_attention(&s, task_id, None, "working").await;
+    })
+    .await;
 }

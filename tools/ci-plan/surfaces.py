@@ -313,6 +313,16 @@ def conn_chart(path: str) -> bool:
     return path.startswith("conn/docs/flows/") and path.endswith(".mmd")
 
 
+# The Conn site's adapter, its chart data and its generated copy of the shared renderer: the Orbit
+# docs job checks the copy against a fresh build and runs the adapter on the shared bundle.
+CONN_RENDERER_FILES = ("conn/docs/flow.js", "conn/docs/flows-data.js",
+                       "conn/docs/sequence-diagram.js", "conn/docs/flow.css")
+
+
+def conn_renderer_input(path: str) -> bool:
+    return conn_chart(path) or path in CONN_RENDERER_FILES
+
+
 def under(path: str, folder: str) -> bool:
     return folder in (".", "") or path == folder or path.startswith(folder + "/")
 
@@ -874,8 +884,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             hit = True
         if path.startswith("conn/docs/"):
             result.conn_docs = True
-            if conn_chart(path):
-                result.orbit_paths.add(path)  # shared renderer corpus in the docs job
+            if conn_renderer_input(path):
+                result.orbit_paths.add(path)  # shared renderer corpus and Conn site copy in the docs job
             hit = True
         if any(match(path, pattern) for pattern in CONN_INERT):
             hit = True

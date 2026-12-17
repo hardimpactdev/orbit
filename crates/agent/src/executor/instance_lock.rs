@@ -49,6 +49,7 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
             | action::INSTANCE_SYNC_ENVIRONMENT
             | action::INSTANCE_RELEASE_ENVIRONMENT
             | action::INSTANCE_SLEEP
+            | action::INSTANCE_SLEEP_FROZEN
             | action::INSTANCE_WAKE
             | action::INSTANCE_DEV_ENV
             | action::INSTANCE_TRANSFER_EXPORT
@@ -222,6 +223,7 @@ mod tests {
         // Power, transfer and Schedule changes hold the Instance too, so a visit's wake never runs beside an export.
         for kind in [
             action::INSTANCE_SLEEP,
+            action::INSTANCE_SLEEP_FROZEN,
             action::INSTANCE_WAKE,
             action::INSTANCE_TRANSFER_EXPORT,
             action::INSTANCE_TRANSFER_IMPORT,

@@ -9,13 +9,15 @@ use serde_json::{Value, json};
 
 use crate::store::{StoreResult, Tx};
 
-const PENDING_SECRET_SQL: &str = "SELECT i.body FROM entities i INDEXED BY entities_waiting_secrets
+/// Every waiting secret of a live run, newest first: the first row is the one the shell may
+/// show.
+const WAITING_SECRETS_SQL: &str = "SELECT i.body FROM entities i INDEXED BY entities_waiting_secrets
     JOIN entities r ON r.thread_id = i.thread_id AND r.kind = 'runs' AND r.id = json_extract(i.body, '$.runId')
     WHERE i.thread_id = ?1 AND i.kind = 'turnItems'
       AND json_extract(i.body, '$.type') = 'secret_request'
       AND json_extract(i.body, '$.status') = 'waiting'
       AND json_extract(r.body, '$.status') IN ('preparing','starting','running','waiting')
-    ORDER BY json_extract(i.body, '$.updatedAt') DESC, i.id DESC LIMIT 1";
+    ORDER BY json_extract(i.body, '$.updatedAt') DESC, i.id DESC";
 
 /// The request the shell shows (`pendingRuntimeRequest`). An approval comes before a question
 /// or an auth refresh, whatever came first: the user answers it first, and answering it moves
@@ -25,6 +27,11 @@ const PENDING_REQUEST_SQL: &str = "SELECT body FROM entities
     WHERE thread_id = ?1 AND kind = 'runtimeRequests' AND json_extract(body, '$.status') = 'pending'
     ORDER BY coalesce(json_extract(body, '$.kind') NOT IN ('user_input', 'auth_refresh'), 0) DESC,
              seq DESC LIMIT 1";
+
+/// Every pending runtime request, oldest first (`openRequests`).
+const OPEN_REQUESTS_SQL: &str = "SELECT body FROM entities
+    WHERE thread_id = ?1 AND kind = 'runtimeRequests' AND json_extract(body, '$.status') = 'pending'
+    ORDER BY seq";
 
 pub(crate) const LIVE_RUN_STATUSES: [&str; 5] =
     ["preparing", "queued", "starting", "running", "waiting"];
@@ -37,6 +44,59 @@ fn one(tx: &Tx<'_>, sql: &str, args: &[&dyn rusqlite::ToSql]) -> StoreResult<Opt
         .optional()
         .map(|body| body.and_then(|text| serde_json::from_str(&text).ok()))
         .map_err(crate::store::err)
+}
+
+fn all(tx: &Tx<'_>, sql: &str, args: &[&dyn rusqlite::ToSql]) -> StoreResult<Vec<Value>> {
+    let mut stmt = tx.conn().prepare_cached(sql).map_err(crate::store::err)?;
+    let rows = stmt
+        .query_map(args, |row| row.get::<_, String>(0))
+        .map_err(crate::store::err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Ok(value) = serde_json::from_str(&row.map_err(crate::store::err)?) {
+            out.push(value);
+        }
+    }
+    Ok(out)
+}
+
+/// When a waiting secret began: as the shell shows it.
+fn secret_created(secret: &Value) -> Option<&Value> {
+    secret
+        .get("startedAt")
+        .filter(|v| !v.is_null())
+        .or_else(|| secret.get("updatedAt"))
+}
+
+/// `openRequests`, a Conn-only shell field: every request the thread waits on, not only the
+/// one `pendingRuntimeRequest` shows. Each pending runtime request, oldest first, then each
+/// waiting secret of a live run, newest first. Only IDs, kinds and times: a reader (the sidecar
+/// event stream) tells each request's own wait and answer apart, also behind another request.
+/// Empty lists are left out, so a row with nothing pending is unchanged.
+fn open_requests(requests: &[Value], secrets: &[Value]) -> Option<Value> {
+    let summary = |id: Option<&Value>, kind: Option<&Value>, created: Option<&Value>| {
+        let (Some(id), Some(kind), Some(created)) = (
+            id.filter(|v| v.is_string()),
+            kind.filter(|v| v.is_string()),
+            created.filter(|v| v.is_string()),
+        ) else {
+            return None;
+        };
+        Some(json!({"id": id, "kind": kind, "createdAt": created}))
+    };
+    let open: Vec<Value> = requests
+        .iter()
+        .filter_map(|r| summary(r.get("id"), r.get("kind"), r.get("createdAt")))
+        .chain(
+            secrets
+                .iter()
+                .filter(|s| s.get("nodeId").is_some_and(Value::is_string))
+                .filter_map(|s| {
+                    summary(s.get("id"), Some(&json!("user_input")), secret_created(s))
+                }),
+        )
+        .collect();
+    (!open.is_empty()).then(|| Value::Array(open))
 }
 
 /// The shell's `pendingBackgroundTasks` (`derivePendingBackgroundWork`). Only background
@@ -295,17 +355,17 @@ pub(crate) fn thread_shell(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Value> {
     let activity_run = newest_in("'preparing', 'starting', 'running', 'waiting'")?;
     let (active_run, activity_run) = (active_run.as_ref(), activity_run.as_ref());
     let pending = one(tx, PENDING_REQUEST_SQL, params![thread_id])?;
-    let secret = one(tx, PENDING_SECRET_SQL, params![thread_id])?;
+    let requests = all(tx, OPEN_REQUESTS_SQL, params![thread_id])?;
+    let secrets = all(tx, WAITING_SECRETS_SQL, params![thread_id])?;
+    let open = open_requests(&requests, &secrets);
+    let secret = secrets.into_iter().next();
     let mut pending_summary = pending.as_ref().map_or(Value::Null, |request| {
         json!({
             "id":request.get("id"), "kind":request.get("kind"), "createdAt":request.get("createdAt")
         })
     });
     if let Some(secret) = secret.filter(|s| s.get("nodeId").is_some_and(Value::is_string)) {
-        let created = secret
-            .get("startedAt")
-            .filter(|v| !v.is_null())
-            .or_else(|| secret.get("updatedAt"));
+        let created = secret_created(&secret);
         let replaces = pending.as_ref().is_none_or(|p| {
             p.get("kind").and_then(Value::as_str) == Some("user_input")
                 && created.and_then(Value::as_str) >= p.get("createdAt").and_then(Value::as_str)
@@ -450,6 +510,18 @@ pub(crate) fn thread_shell(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Value> {
             map.insert(key.into(), value.clone());
         }
     }
+    // A thread bound to its own folder keeps the binding distinct from `worktreePath`. A
+    // binding of another type shows as an empty path: still bound, never usable, so no reader
+    // takes the project root instead.
+    if crate::directory::is_bound(&thread) {
+        row["folderPath"] = match &thread[crate::directory::FOLDER_FIELD] {
+            Value::String(path) => json!(path),
+            _ => json!(""),
+        };
+    }
+    if let Some(open) = open {
+        row["openRequests"] = open;
+    }
     if subagent_count > 0 {
         row["subagentCount"] = json!(subagent_count);
     }
@@ -472,7 +544,7 @@ mod tests {
             conn_support::uuid_v4()
         ));
         let store = crate::store::Store::open(&path).unwrap();
-        let plan = store.query_plan(super::PENDING_SECRET_SQL, rusqlite::params!["t"]);
+        let plan = store.query_plan(super::WAITING_SECRETS_SQL, rusqlite::params!["t"]);
         assert!(
             plan.iter()
                 .any(|step| step.contains("USING INDEX entities_waiting_secrets")),

@@ -1,0 +1,296 @@
+flowchart TD
+  subgraph sg0["Edge"]
+    n0["Retry payment"]
+    n1["Log user record"]
+    n2["Score refund"]
+    n3([Bill order])
+    n4["Parse order"]
+    n5{"Reject invoice?"}
+    n6["Bill order"]
+    n7["Score cache entry"]
+    n8[(token DB)]
+    n9["Store report"]
+    n10{"Check payment?"}
+    n11{"Store order?"}
+    n12{"Reconcile request?"}
+    n13["Store order"]
+    n14["Reject token"]
+    n15["Queue token"]
+    n16["Notify order"]
+    n17{"Approve session?"}
+    n18["Send user record"]
+    n19{"Bill shipment?"}
+    n20{"Bill job?"}
+    n21{"Store refund?"}
+    n22["Route user record"]
+    n23([Validate feature flag])
+    n24{"Log refund?"}
+    n25["Reconcile webhook"]
+    n26["Route order"]
+    n27([Parse feature flag])
+  end
+  subgraph sg1["Gateway"]
+    n28["Index invoice"]
+    n29{"Archive order?"}
+    n30["Notify refund"]
+    n31["Index invoice"]
+    n32["Validate user record"]
+    n33{"Reconcile request?"}
+    n34{"Approve cache entry?"}
+    n35["Render token"]
+    n36["Render request"]
+    n37["Bill audit event"]
+    n38["Check refund"]
+    n39{"Validate payment?"}
+    n40["Send search index"]
+    n41["Index user record"]
+    n42["Store payment"]
+    n43([Log cache entry])
+    n44["Reconcile audit event"]
+    n45["Fetch token"]
+    n46[(search index DB)]
+    n47{"Bill shipment?"}
+    n48["Check cache entry"]
+    n49["Render request"]
+    n50["Validate user record"]
+    n51{"Approve user record?"}
+    n52["Route shipment"]
+    n53{"Bill invoice?"}
+    n54["Fetch refund"]
+    n55([Reject audit event])
+  end
+  subgraph sg2["Auth"]
+    n56[(audit event DB)]
+    n57["Validate search index"]
+    n58{"Reject session?"}
+    n59([Send order])
+    n60{"Fetch job?"}
+    n61["Retry user record"]
+    n62([Notify job])
+    n63["Validate job"]
+    n64["Index user record"]
+    n65["Archive webhook"]
+    n66["Fetch feature flag"]
+    n67["Index token"]
+    n68["Check audit event"]
+    n69{"Approve user record?"}
+    n70["Log cache entry"]
+    n71["Queue session"]
+    n72["Enrich invoice"]
+    n73([Archive user record])
+    n74["Store feature flag"]
+    n75["Validate report"]
+    n76([Route payment])
+    n77[(audit event DB)]
+    n78["Retry report"]
+    n79([Route request])
+    n80["Queue user record"]
+    n81["Check cache entry"]
+    n82["Bill feature flag"]
+    n83["Reconcile user record"]
+  end
+  subgraph sg3["Orders"]
+    n84[(feature flag DB)]
+    n85["Archive report"]
+    n86["Archive shipment"]
+    n87["Log request"]
+    n88["Parse webhook"]
+    n89{"Render request?"}
+    n90[(token DB)]
+    n91["Parse order"]
+    n92["Render job"]
+    n93["Check report"]
+    n94[(job DB)]
+    n95["Score shipment"]
+    n96{"Reject audit event?"}
+    n97["Store payment"]
+    n98["Archive order"]
+    n99["Reconcile audit event"]
+    n100["Parse shipment"]
+    n101["Validate shipment"]
+    n102[(audit event DB)]
+    n103["Route payment"]
+    n104["Route cache entry"]
+    n105["Enrich session"]
+    n106([Log order])
+    n107["Queue shipment"]
+    n108[(job DB)]
+    n109[(report DB)]
+  end
+  n0 --> n1
+  n1 -->|no| n2
+  n1 -->|calls| n3
+  n1 --> n4
+  n4 --> n5
+  n5 --> n6
+  n5 --> n7
+  n6 -->|yes| n8
+  n6 -->|retry| n9
+  n9 --> n10
+  n10 -->|writes| n11
+  n11 --> n12
+  n12 -->|on failure| n13
+  n11 --> n14
+  n12 --> n15
+  n15 -->|timeout| n16
+  n15 --> n17
+  n16 --> n18
+  n17 --> n19
+  n19 --> n20
+  n18 --> n21
+  n19 -->|reads| n22
+  n22 --> n23
+  n22 -->|on success| n24
+  n23 --> n25
+  n25 --> n26
+  n24 --> n27
+  n28 -->|HTTP 200| n29
+  n28 --> n30
+  n28 --> n31
+  n30 --> n32
+  n30 --> n33
+  n33 -->|yes| n34
+  n32 -->|writes| n35
+  n35 --> n36
+  n36 --> n37
+  n37 -->|no| n38
+  n38 --> n39
+  n37 --> n40
+  n38 --> n41
+  n40 --> n42
+  n41 --> n43
+  n42 -->|reads| n44
+  n42 --> n45
+  n43 --> n46
+  n46 --> n47
+  n46 -->|writes| n48
+  n48 -->|calls| n49
+  n47 --> n50
+  n49 --> n51
+  n49 --> n52
+  n50 --> n53
+  n52 --> n54
+  n54 -->|reads| n55
+  n56 --> n57
+  n56 -->|publishes| n58
+  n57 -->|writes| n59
+  n59 --> n60
+  n58 -->|calls| n61
+  n60 -->|HTTP 200| n62
+  n62 --> n63
+  n63 -->|publishes| n64
+  n62 -->|retry| n65
+  n64 --> n66
+  n64 --> n67
+  n67 -->|yes| n68
+  n68 -->|calls| n69
+  n68 --> n70
+  n69 --> n71
+  n71 --> n72
+  n71 -->|retry| n73
+  n73 --> n74
+  n74 --> n75
+  n74 -->|HTTP 200| n76
+  n76 --> n77
+  n75 -->|yes| n78
+  n78 --> n79
+  n77 --> n80
+  n80 -->|HTTP 200| n81
+  n80 -->|on failure| n82
+  n81 --> n83
+  n84 --> n85
+  n84 --> n86
+  n85 --> n87
+  n87 --> n88
+  n86 -->|reads| n89
+  n87 -->|writes| n90
+  n90 --> n91
+  n89 -->|HTTP 200| n92
+  n91 --> n93
+  n93 --> n94
+  n92 -->|async| n95
+  n95 --> n96
+  n94 -->|writes| n97
+  n97 -->|publishes| n98
+  n98 -->|async| n99
+  n97 --> n100
+  n99 --> n101
+  n99 -->|on success| n102
+  n102 -->|on success| n103
+  n103 --> n104
+  n102 --> n105
+  n103 -->|on success| n106
+  n106 -->|writes| n107
+  n105 --> n108
+  n107 -->|retry| n109
+  n17 -->|publishes| n30
+  n24 --> n45
+  n17 -->|yes| n56
+  n55 -->|calls| n72
+  n36 -->|timeout| n101
+  n65 -->|writes| n96
+  n91 --> n67
+  n57 --> n36
+  n1 --> n6
+  n105 -->|emits event| n87
+  n21 --> n86
+  n73 --> n32
+  n93 --> n72
+  n22 -->|timeout| n69
+  n16 --> n28
+  n9 -->|timeout| n83
+  n67 --> n21
+  n62 -->|on success| n11
+  n84 -->|HTTP 200| n46
+  n14 -->|async| n61
+  n12 -->|on success| n35
+  n3 --> n16
+  n17 --> n41
+  n59 -->|publishes| n92
+  n46 --> n75
+  n79 --> n74
+  n85 --> n46
+  n68 -->|calls| n88
+  n73 --> n35
+  n85 --> n70
+  n102 -->|emits event| n39
+  n5 -->|timeout| n71
+  n22 --> n85
+  n7 -->|reads| n92
+  n14 --> n21
+  n33 -->|HTTP 200| n92
+  n59 --> n91
+  n101 -->|on failure| n5
+  n3 --> n91
+  n15 --> n74
+  n99 -->|async| n7
+  n37 -->|reads| n66
+  n15 --> n82
+  n68 --> n41
+  n76 --> n7
+  n14 --> n0
+  n17 -->|publishes| n32
+  n38 --> n90
+  n25 -->|timeout| n30
+  n78 --> n97
+  n48 -->|emits event| n56
+  n24 -->|calls| n106
+  n11 -->|retry| n67
+  n22 -->|emits event| n60
+  n60 -->|HTTP 200| n47
+  n31 --> n95
+  n35 -->|writes| n74
+  n8 --> n88
+  n15 --> n14
+  n95 --> n81
+  n35 --> n10
+  n44 --> n77
+  n20 --> n97
+  n97 --> n42
+  n15 --> n45
+  n41 --> n12
+  n81 --> n35
+  n71 --> n83
+  n42 --> n109
+  n86 --> n99
+  n75 --> n57

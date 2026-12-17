@@ -16,14 +16,14 @@ use crate::rows::{self, Row};
 
 /// Bumped when the tables change; an older file is dropped and refetched (`open`), except a
 /// version [`open_file`] upgrades in place.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS rows (
   env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
   ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
   body TEXT NOT NULL,
-  PRIMARY KEY (env, thread, kind, id)) WITHOUT ROWID;
+  UNIQUE (env, thread, kind, id));
 CREATE INDEX IF NOT EXISTS rows_timeline ON rows(env, thread, ord) WHERE ord IS NOT NULL;
 CREATE INDEX IF NOT EXISTS rows_by_run ON rows(env, thread, kind, run);
 CREATE INDEX IF NOT EXISTS rows_control_run ON rows(env, thread, run) WHERE ord IS NULL;
@@ -49,9 +49,49 @@ CREATE TABLE IF NOT EXISTS attachment_images (
   version TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(environment,thread,version));
 ";
 
-/// The tables of version 3, before the outbox, to build an old file in tests.
+/// Secondary indexes on `rows`, rebuilt atomically inside [`convert_rows_to_rowid`] after swapping
+/// a legacy `WITHOUT ROWID` table so a retry when `user_version` is already [`SCHEMA_VERSION`]
+/// never leaves `rows` without its indexes.
+const ROWS_INDEXES: [&str; 6] = [
+    "CREATE INDEX IF NOT EXISTS rows_timeline ON rows(env, thread, ord) WHERE ord IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS rows_by_run ON rows(env, thread, kind, run)",
+    "CREATE INDEX IF NOT EXISTS rows_control_run ON rows(env, thread, run) WHERE ord IS NULL",
+    "CREATE INDEX IF NOT EXISTS rows_control_live ON rows(env, thread) WHERE ord IS NULL AND live = 1",
+    "CREATE INDEX IF NOT EXISTS rows_remote_subagents ON rows(env, thread)
+      WHERE kind = 'subagents'
+        AND json_extract(body, '$.status') IN ('pending', 'running', 'waiting')
+        AND json_extract(body, '$.remoteChild.environmentId') IS NOT NULL
+        AND json_extract(body, '$.remoteChild.threadId') IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS rows_visible_id ON rows(env, thread, json_extract(body, '$.item.id')) WHERE kind = 'visible'",
+];
+
+/// The tables of version 3 (before the outbox and `ROWID` migration), to build an old file in tests.
 #[cfg(test)]
-pub(crate) const SCHEMA_V3_FOR_TEST: &str = SCHEMA;
+pub(crate) const SCHEMA_V3_FOR_TEST: &str = "
+CREATE TABLE IF NOT EXISTS rows (
+  env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+  ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+  body TEXT NOT NULL,
+  PRIMARY KEY (env, thread, kind, id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rows_timeline ON rows(env, thread, ord) WHERE ord IS NOT NULL;
+CREATE INDEX IF NOT EXISTS rows_by_run ON rows(env, thread, kind, run);
+CREATE INDEX IF NOT EXISTS rows_control_run ON rows(env, thread, run) WHERE ord IS NULL;
+CREATE INDEX IF NOT EXISTS rows_control_live ON rows(env, thread) WHERE ord IS NULL AND live = 1;
+CREATE TABLE IF NOT EXISTS history_ranges (
+  env TEXT NOT NULL, thread TEXT NOT NULL, lo REAL NOT NULL, hi REAL NOT NULL, older TEXT,
+  PRIMARY KEY (env, thread, lo)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rows_visible_id ON rows(env, thread, json_extract(body, '$.item.id')) WHERE kind = 'visible';
+CREATE TABLE IF NOT EXISTS threads (
+  env TEXT NOT NULL, thread TEXT NOT NULL,
+  cursor INTEGER, older TEXT, record TEXT,
+  opened_at INTEGER NOT NULL DEFAULT 0, active_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (env, thread)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shells (
+  env TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS attachment_images (
+  position INTEGER PRIMARY KEY, environment TEXT NOT NULL, thread TEXT NOT NULL,
+  version TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(environment,thread,version));
+";
 
 /// Window bounds: whole turns, until 5 user turns or 40 rows, never past 75 rows or 1 MiB.
 const MIN_ROWS: usize = 40;
@@ -348,26 +388,140 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
                 .busy_timeout(std::time::Duration::from_secs(5)),
         )
         .await?;
+    migrate_file(&pool).await?;
+    Ok(pool)
+}
+
+fn is_without_rowid_ddl(sql: Option<&str>) -> bool {
+    sql.is_some_and(|sql| sql.to_ascii_uppercase().contains("WITHOUT ROWID"))
+}
+
+async fn rows_is_without_rowid(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
+    let rows_sql: Option<String> =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rows'")
+            .fetch_optional(pool)
+            .await?;
+    Ok(is_without_rowid_ddl(rows_sql.as_deref()))
+}
+
+async fn convert_rows_to_rowid_tx(tx: &mut sqlx::SqliteConnection) -> Result<bool, sqlx::Error> {
+    let rows_sql: Option<String> =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rows'")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !is_without_rowid_ddl(rows_sql.as_deref()) {
+        return Ok(false);
+    }
+    sqlx::query("DROP TABLE IF EXISTS rows_v6")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "CREATE TABLE rows_v6 (
+           env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+           ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+           body TEXT NOT NULL,
+           UNIQUE (env, thread, kind, id))",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO rows_v6 (env, thread, kind, id, ord, run, live, seq, body)
+         SELECT env, thread, kind, id, ord, run, live, seq, body FROM rows",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DROP TABLE rows").execute(&mut *tx).await?;
+    sqlx::query("ALTER TABLE rows_v6 RENAME TO rows")
+        .execute(&mut *tx)
+        .await?;
+    for index in ROWS_INDEXES {
+        sqlx::query(index).execute(&mut *tx).await?;
+    }
+    Ok(true)
+}
+
+/// Converts a legacy `WITHOUT ROWID` `rows` table to a standard `ROWID` table and rebuilds its
+/// secondary indexes inside one transaction so a failure (such as `SQLITE_FULL` on low disk) rolls
+/// back cleanly and preserves the legacy table and indexes. Returns `Ok(true)` if converted.
+///
+/// Runs on an explicitly acquired pooled connection and marks it `close_on_drop()` on any error
+/// (including `BEGIN`, `ROLLBACK`, or `COMMIT` failure) after the transaction ends: SQLite may
+/// already have aborted the transaction on disk full, in which case SQLx 0.9.0 does not decrement
+/// its tracked transaction depth when `ROLLBACK` fails and would otherwise poison the writer pool
+/// with `InvalidSavePointStatement`.
+async fn convert_rows_to_rowid(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
+    convert_rows_to_rowid_with(pool, |tx| Box::pin(convert_rows_to_rowid_tx(tx))).await
+}
+
+async fn convert_rows_to_rowid_with<F>(pool: &SqlitePool, work: F) -> Result<bool, sqlx::Error>
+where
+    F: for<'c> FnOnce(
+        &'c mut sqlx::SqliteConnection,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, sqlx::Error>> + Send + 'c>,
+    >,
+{
+    use sqlx::Connection as _;
+
+    if !rows_is_without_rowid(pool).await? {
+        return Ok(false);
+    }
+    let mut conn = pool.acquire().await?;
+    let result: Result<bool, sqlx::Error> = async {
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        match work(&mut tx).await {
+            Ok(true) => {
+                tx.commit().await?;
+                Ok(true)
+            }
+            Ok(false) => {
+                tx.rollback().await?;
+                Ok(false)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+    .await;
+    if result.is_err() {
+        conn.close_on_drop();
+    }
+    result
+}
+
+async fn migrate_file(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await?;
     if version != SCHEMA_VERSION {
-        // Versions 2 through 5 only add indexes and tables. Keep existing rows; the outbox (4)
-        // holds unsent messages and is never dropped.
-        if !matches!(version, 1..=4) {
+        // Versions 1 through 5 upgrade in place. Keep existing rows and convert `rows` from
+        // `WITHOUT ROWID` to a standard `ROWID` table so the six secondary indexes store 8-byte
+        // rowids instead of duplicating the composite text key and cramming large JSON bodies
+        // into the primary key B-tree. Conversion is best-effort because copying `rows` temporarily
+        // requires extra disk space; a nearly full device or busy lock must keep legacy access
+        // working, and later opens retry based on the actual table schema.
+        if !matches!(version, 1..=5) {
             pool.execute(
                 "DROP TABLE IF EXISTS history_ranges; DROP TABLE IF EXISTS rows; DROP TABLE IF EXISTS threads;
              DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS thread_views;
              DROP TABLE IF EXISTS thread_task_links; DROP TABLE IF EXISTS thread_outlines;",
             )
             .await?;
+        } else {
+            let _ = convert_rows_to_rowid(pool).await;
         }
         pool.execute(SCHEMA).await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {SCHEMA_VERSION}"
         )))
-        .execute(&pool)
+        .execute(pool)
         .await?;
+        let _ = incremental_vacuum(pool).await;
+    } else if convert_rows_to_rowid(pool).await.unwrap_or(false) {
+        // Retry a deferred `ROWID` conversion based on the actual schema, not `user_version`.
+        let _ = incremental_vacuum(pool).await;
     }
     // Every version keeps the outbox: an older file gains it here, untouched rows and all.
     pool.execute(crate::outbox::SCHEMA).await?;
@@ -375,7 +529,7 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     // effect after a one-time `VACUUM`; brand-new files are already in mode 2 (`INCREMENTAL`).
     // Best-effort: a nearly full device or busy lock must never prevent the cache from opening.
     if let Ok(auto_vacuum) = sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         && auto_vacuum != 2
     {
@@ -383,7 +537,7 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
             .execute("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
             .await;
     }
-    Ok(pool)
+    Ok(())
 }
 
 /// One pass of `auto_vacuum = INCREMENTAL`: reclaims the free pages, at most
@@ -681,20 +835,26 @@ pub(crate) async fn commit(
             match row {
                 Some(row) => {
                     sqlx::query(
-                        "INSERT OR REPLACE INTO rows (env, thread, kind, id, ord, run, live, seq, body)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO rows (env, thread, kind, id, ord, run, live, seq, body)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT (env, thread, kind, id) DO UPDATE SET
+                           ord = excluded.ord,
+                           run = excluded.run,
+                           live = excluded.live,
+                           seq = excluded.seq,
+                           body = excluded.body",
                     )
-                        .bind(env)
-                        .bind(&thread)
-                        .bind(kind)
-                        .bind(id)
-                        .bind(row.ord)
-                        .bind(&row.run)
-                        .bind(row.live)
-                        .bind(seq)
-                        .bind(row.body.to_string())
-                        .execute(&mut *tx)
-                        .await?;
+                    .bind(env)
+                    .bind(&thread)
+                    .bind(kind)
+                    .bind(id)
+                    .bind(row.ord)
+                    .bind(&row.run)
+                    .bind(row.live)
+                    .bind(seq)
+                    .bind(row.body.to_string())
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 None => {
                     sqlx::query(
@@ -1402,5 +1562,320 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
         assert!(found.is_empty());
         tx.rollback().await.unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rowid_conversion_is_best_effort_on_low_disk_and_retries_from_schema() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("threads.sqlite3");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .auto_vacuum(SqliteAutoVacuum::Incremental),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        pool.execute(SCHEMA_V3_FOR_TEST)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        sqlx::query(
+            "INSERT INTO threads (env, thread, cursor, record) VALUES ('env', 't1', 7, '{\"id\":\"t1\"}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        let pad = "a".repeat(3500);
+        for i in 0_u32..60 {
+            let body = serde_json::json!({
+                "id": format!("i{i}"),
+                "type": "assistant_message",
+                "text": pad,
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT INTO rows (env, thread, kind, id, ord, body)
+                 VALUES ('env', 't1', 'turnItems', ?, ?, ?)",
+            )
+            .bind(format!("i{i}"))
+            .bind(f64::from(i + 1))
+            .bind(body)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+        sqlx::query("PRAGMA user_version = 3")
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        // Leave enough room for small schema additions (`rows_remote_subagents`, `outbox`) while
+        // denying the ~60 extra pages required to duplicate `rows` into `rows_v6`.
+        let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count = {}",
+            pages + 12
+        )))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+        migrate_file(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("low-disk migration must not fail open: {e}"));
+        assert!(
+            rows_is_without_rowid(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            "rows should remain WITHOUT ROWID when the copy hits SQLITE_FULL"
+        );
+        let leftover: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'rows_v6'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            leftover.is_none(),
+            "failed conversion must roll back temporary rows_v6 table"
+        );
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            version, SCHEMA_VERSION,
+            "schema version should advance to v6"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rows")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(count, 60, "legacy rows must stay intact");
+        let index = read_index(&pool, "env")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            index.get("t1").and_then(|t| t.cursor),
+            Some(7),
+            "legacy thread index must remain readable"
+        );
+        let window = read_window(&pool, "env", "t1", None, true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("expected stored window on legacy table"));
+        assert!(
+            !window.timeline.is_empty(),
+            "legacy window reads must continue working"
+        );
+        pool.close().await;
+
+        // Reopen with normal page capacity while `user_version` is already 6: conversion retries
+        // based on the actual `WITHOUT ROWID` table schema and rebuilds all secondary indexes.
+        let reopened = open(&path).await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            !rows_is_without_rowid(&reopened)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            "reopen should convert deferred WITHOUT ROWID table based on actual schema"
+        );
+        let reopened_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rows")
+            .fetch_one(&reopened)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(reopened_count, 60, "all rows preserved after retry");
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND tbl_name = 'rows' AND sql IS NOT NULL",
+        )
+        .fetch_one(&reopened)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            indexes, 6,
+            "all six secondary indexes must be rebuilt after deferred conversion"
+        );
+        let reopened_window = read_window(&reopened, "env", "t1", None, true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("expected stored window after conversion"));
+        assert!(
+            !reopened_window.timeline.is_empty(),
+            "window reads must succeed after conversion"
+        );
+        reopened.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rowid_conversion_recovers_writer_pool_after_sqlite_transaction_rollback() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("rollback-recovery.sqlite3");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .auto_vacuum(SqliteAutoVacuum::Incremental),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        pool.execute(SCHEMA_V3_FOR_TEST)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        pool.execute(
+            "INSERT INTO threads (env, thread, cursor, record) VALUES ('env', 't1', 7, '{\"id\":\"t1\"}');
+             INSERT INTO rows (env, thread, kind, id, ord, body)
+               VALUES ('env', 't1', 'turnItems', 'i1', 1.0, '{\"id\":\"i1\",\"type\":\"assistant_message\",\"text\":\"one\"}'),
+                      ('env', 't1', 'turnItems', 'i2', 2.0, '{\"id\":\"i2\",\"type\":\"assistant_message\",\"text\":\"two\"}');
+             PRAGMA user_version = 6;",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+        // Force SQLite to roll back the entire transaction mid-copy via `RAISE(ROLLBACK, ...)`,
+        // mirroring transaction loss on `SQLITE_FULL` where SQLx's explicit `ROLLBACK` fails and
+        // leaves its tracked transaction depth at 1.
+        let copy_err = convert_rows_to_rowid_with(&pool, |tx| {
+            Box::pin(async move {
+                sqlx::query("DROP TABLE IF EXISTS rows_v6")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "CREATE TABLE rows_v6 (
+                       env TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+                       ord REAL, run TEXT, live INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+                       body TEXT NOT NULL,
+                       UNIQUE (env, thread, kind, id))",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "CREATE TEMP TRIGGER fail_rows_v6_with_rollback
+                     BEFORE INSERT ON rows_v6
+                     BEGIN
+                       SELECT RAISE(ROLLBACK, 'simulated transaction rollback');
+                     END",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO rows_v6 (env, thread, kind, id, ord, run, live, seq, body)
+                     SELECT env, thread, kind, id, ord, run, live, seq, body FROM rows",
+                )
+                .execute(&mut *tx)
+                .await?;
+                Ok(true)
+            })
+        })
+        .await;
+        assert!(
+            copy_err.is_err(),
+            "RAISE(ROLLBACK) must fail the conversion attempt"
+        );
+
+        let write_row = |pool: SqlitePool, id: &'static str, ord: f64| async move {
+            let mut tx = pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("BEGIN IMMEDIATE must succeed after discarding poisoned connection: {e}")
+                });
+            sqlx::query(
+                "INSERT INTO rows (env, thread, kind, id, ord, body)
+                 VALUES ('env', 't1', 'turnItems', ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(ord)
+            .bind(format!(
+                r#"{{"id":"{id}","type":"assistant_message","text":"{id}"}}"#
+            ))
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("write after recovery must succeed: {e}"));
+            tx.commit()
+                .await
+                .unwrap_or_else(|e| panic!("commit after recovery must succeed: {e}"));
+        };
+
+        write_row(pool.clone(), "i3", 3.0).await;
+
+        // Also cover `COMMIT` and `Ok(false)` `ROLLBACK` failures after SQLite already ended the
+        // transaction underneath SQLx.
+        let commit_err = convert_rows_to_rowid_with(&pool, |tx| {
+            Box::pin(async move {
+                sqlx::query("ROLLBACK").execute(&mut *tx).await?;
+                Ok(true)
+            })
+        })
+        .await;
+        assert!(
+            commit_err.is_err(),
+            "COMMIT after raw ROLLBACK must fail the conversion attempt"
+        );
+        write_row(pool.clone(), "i4", 4.0).await;
+
+        let rollback_err = convert_rows_to_rowid_with(&pool, |tx| {
+            Box::pin(async move {
+                sqlx::query("ROLLBACK").execute(&mut *tx).await?;
+                Ok(false)
+            })
+        })
+        .await;
+        assert!(
+            rollback_err.is_err(),
+            "Ok(false) ROLLBACK after raw ROLLBACK must fail the conversion attempt"
+        );
+        write_row(pool.clone(), "i5", 5.0).await;
+
+        assert!(
+            rows_is_without_rowid(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            "rows should stay WITHOUT ROWID after failed conversions"
+        );
+        let leftover: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'rows_v6'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(leftover.is_none(), "temporary rows_v6 must not remain");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rows")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(count, 5, "legacy and newly committed rows must be retained");
+        pool.close().await;
+
+        // Reopening still retries the v6 conversion from actual schema and keeps all 5 rows.
+        let reopened = open(&path).await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            !rows_is_without_rowid(&reopened)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            "reopen should convert deferred WITHOUT ROWID table after earlier rollback loss"
+        );
+        let reopened_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rows")
+            .fetch_one(&reopened)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(reopened_count, 5, "all 5 rows preserved after reopen retry");
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND tbl_name = 'rows' AND sql IS NOT NULL",
+        )
+        .fetch_one(&reopened)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(indexes, 6, "all six secondary indexes rebuilt on retry");
+        reopened.close().await;
     }
 }
