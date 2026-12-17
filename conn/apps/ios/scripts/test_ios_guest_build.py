@@ -15,10 +15,13 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import stat
 import sys
 import tarfile
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ios_guest_build as G  # noqa: E402
@@ -696,6 +699,261 @@ class TestIosGuestBuild(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(res["error_code"], "simulator_unavailable")
         self.assertEqual(h.read_log().count("xcrun simctl runtime rescan"), 1)
+
+    def test_homebrew_0775_cellar_permissions_and_group_ownership(self) -> None:
+        h = self.make_harness()
+        brew = h.root / "homebrew"
+        cellar_dir = brew / "Cellar"
+        formula_dir = cellar_dir / "xcodegen"
+        ver_dir = formula_dir / "2.49.1"
+        cellar_bin = ver_dir / "bin"
+        brew_bin = brew / "bin"
+        cellar_bin.mkdir(mode=0o755, parents=True)
+        brew_bin.mkdir(mode=0o755, parents=True)
+        real_xg = cellar_bin / "xcodegen"
+        shutil.copyfile(h.bin_dir / "xcodegen", real_xg)
+        os.chmod(real_xg, 0o755)
+        link_xg = brew_bin / "xcodegen"
+        link_xg.symlink_to("../Cellar/xcodegen/2.49.1/bin/xcodegen")
+
+        real_lstat = os.lstat
+
+        def make_patched_lstat(overrides: dict[Path, tuple[int, int, int]]):
+            inode_overrides = {
+                (st.st_dev, st.st_ino): spec
+                for p, spec in overrides.items()
+                for st in (real_lstat(p),)
+            }
+
+            def fake_lstat(path: os.PathLike[str] | str) -> os.stat_result:
+                st = real_lstat(path)
+                key = (st.st_dev, st.st_ino)
+                if key in inode_overrides:
+                    mode_bits, uid, gid = inode_overrides[key]
+                    vals = list(st)
+                    vals[stat.ST_MODE] = stat.S_IFMT(st.st_mode) | mode_bits
+                    vals[stat.ST_UID] = uid
+                    vals[stat.ST_GID] = gid
+                    return os.stat_result(vals)
+                return st
+
+            return fake_lstat
+
+        cur_uid = os.geteuid()
+
+        # 1. Standard macOS Homebrew 0775 Cellar owned by current UID + gid 80 (admin) -> accepted
+        with mock.patch.object(G.os, "lstat", side_effect=make_patched_lstat({cellar_dir: (0o775, cur_uid, 80)})):
+            self.assertEqual(G._validate_xcodegen_candidate(link_xg), real_xg.resolve())
+
+        # 2. 0775 Cellar owned by root (uid 0) + named wheel/admin group -> accepted
+        for group_name in ("admin", "wheel"):
+            with (
+                mock.patch.object(G.os, "lstat", side_effect=make_patched_lstat({cellar_dir: (0o775, 0, 9999)})),
+                mock.patch.object(G.grp, "getgrgid", return_value=types.SimpleNamespace(gr_name=group_name)),
+            ):
+                self.assertEqual(G._validate_xcodegen_candidate(link_xg), real_xg.resolve())
+
+        # 3. 0775 Cellar with untrusted group -> refused (`tool_unsafe`)
+        with (
+            mock.patch.object(G.os, "lstat", side_effect=make_patched_lstat({cellar_dir: (0o775, cur_uid, 20)})),
+            mock.patch.object(G.grp, "getgrgid", return_value=types.SimpleNamespace(gr_name="staff")),
+        ):
+            with self.assertRaises(G.GuestBuildError) as ctx:
+                G._validate_xcodegen_candidate(link_xg)
+            self.assertEqual(ctx.exception.code, "tool_unsafe")
+
+        # 4. 0775 Cellar with unknown gid (KeyError from grp.getgrgid) -> refused (`tool_unsafe`)
+        with (
+            mock.patch.object(G.os, "lstat", side_effect=make_patched_lstat({cellar_dir: (0o775, cur_uid, 42424)})),
+            mock.patch.object(G.grp, "getgrgid", side_effect=KeyError(42424)),
+        ):
+            with self.assertRaises(G.GuestBuildError) as ctx:
+                G._validate_xcodegen_candidate(link_xg)
+            self.assertEqual(ctx.exception.code, "tool_unsafe")
+
+        # 5. 0775 Cellar owned by another non-root UID even with gid 80 -> refused (`tool_unsafe`)
+        other_uid = cur_uid + 1000
+        with mock.patch.object(G.os, "lstat", side_effect=make_patched_lstat({cellar_dir: (0o775, other_uid, 80)})):
+            with self.assertRaises(G.GuestBuildError) as ctx:
+                G._validate_xcodegen_candidate(link_xg)
+            self.assertEqual(ctx.exception.code, "tool_unsafe")
+
+        # 6. World-writable 0777 Cellar even with current UID + gid 80 -> refused (`tool_unsafe`)
+        with mock.patch.object(G.os, "lstat", side_effect=make_patched_lstat({cellar_dir: (0o777, cur_uid, 80)})):
+            with self.assertRaises(G.GuestBuildError) as ctx:
+                G._validate_xcodegen_candidate(link_xg)
+            self.assertEqual(ctx.exception.code, "tool_unsafe")
+
+        # 7. Group-writable 0775 on xcodegen/<ver>/bin leaf dir or binary itself -> still refused (`tool_unsafe`)
+        for forbidden_path in (formula_dir, ver_dir, cellar_bin, real_xg):
+            with mock.patch.object(
+                G.os,
+                "lstat",
+                side_effect=make_patched_lstat({
+                    cellar_dir: (0o775, cur_uid, 80),
+                    forbidden_path: (0o775, cur_uid, 80),
+                }),
+            ):
+                with self.assertRaises(G.GuestBuildError) as ctx:
+                    G._validate_xcodegen_candidate(link_xg)
+                self.assertEqual(ctx.exception.code, "tool_unsafe", f"must reject 0775 on {forbidden_path}")
+
+    def test_simulator_target_prefers_canonical_runtime_and_intersects_supported_device_types(self) -> None:
+        h = self.make_harness()
+        tmpdir = h.root / "sim-tmp"
+        tmpdir.mkdir(mode=0o700)
+
+        h.set_fake("devicetypes.json", json.dumps({
+            "devicetypes": [
+                {
+                    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+                    "name": "iPhone 18 Pro",
+                    "productFamily": "iPhone",
+                },
+                {
+                    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro-Max",
+                    "name": "iPhone 18 Pro Max",
+                    "productFamily": "iPhone",
+                },
+                {
+                    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo",
+                    "name": "iPhone Duo",
+                    "productFamily": "iPhone",
+                },
+                {
+                    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch",
+                    "name": "iPad Pro 13-inch",
+                    "productFamily": "iPad",
+                },
+            ]
+        }))
+
+        # 1. Dual 27.2 runtimes where specialized iOS-27-2-iPhone19-4 appears BEFORE canonical iOS-27-2
+        h.set_fake("runtimes.json", json.dumps({
+            "runtimes": [
+                {
+                    "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4",
+                    "platform": "iOS",
+                    "version": "27.2",
+                    "isAvailable": True,
+                    "supportedDeviceTypes": [
+                        {
+                            "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo",
+                            "name": "iPhone Duo",
+                            "productFamily": "iPhone",
+                        },
+                    ],
+                },
+                {
+                    "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                    "platform": "iOS",
+                    "version": "27.2",
+                    "isAvailable": True,
+                    "supportedDeviceTypes": [
+                        {
+                            "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+                            "name": "iPhone 18 Pro",
+                            "productFamily": "iPhone",
+                        },
+                        {
+                            "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro-Max",
+                            "name": "iPhone 18 Pro Max",
+                            "productFamily": "iPhone",
+                        },
+                        {
+                            "identifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch",
+                            "name": "iPad Pro 13-inch",
+                            "productFamily": "iPad",
+                        },
+                    ],
+                },
+            ]
+        }))
+        dev_type, runtime_id, rescanned = G.select_simulator_target("27.0", h.runtime(), tmpdir)
+        self.assertEqual(dev_type, "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro")
+        self.assertEqual(runtime_id, "com.apple.CoreSimulator.SimRuntime.iOS-27-2")
+        self.assertFalse(rescanned)
+
+        # 2. Only specialized runtime supporting iPhone-Duo -> pairs with iPhone-Duo, never incompatible iPhone-18-Pro
+        h.set_fake("runtimes.json", json.dumps({
+            "runtimes": [
+                {
+                    "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4",
+                    "platform": "iOS",
+                    "version": "27.2",
+                    "isAvailable": True,
+                    "supportedDeviceTypes": [
+                        {
+                            "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo",
+                            "name": "iPhone Duo",
+                            "productFamily": "iPhone",
+                        },
+                    ],
+                },
+            ]
+        }))
+        dev_type, runtime_id, rescanned = G.select_simulator_target("27.0", h.runtime(), tmpdir)
+        self.assertEqual(dev_type, "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo")
+        self.assertEqual(runtime_id, "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4")
+        self.assertFalse(rescanned)
+
+        # 3. Runtime supporting only iPads is skipped in favor of a runtime supporting iPhones
+        h.set_fake("runtimes.json", json.dumps({
+            "runtimes": [
+                {
+                    "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-3",
+                    "platform": "iOS",
+                    "version": "27.3",
+                    "isAvailable": True,
+                    "supportedDeviceTypes": [
+                        {
+                            "identifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch",
+                            "name": "iPad Pro 13-inch",
+                            "productFamily": "iPad",
+                        },
+                    ],
+                },
+                {
+                    "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                    "platform": "iOS",
+                    "version": "27.2",
+                    "isAvailable": True,
+                    "supportedDeviceTypes": [
+                        {
+                            "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+                            "name": "iPhone 18 Pro",
+                            "productFamily": "iPhone",
+                        },
+                    ],
+                },
+            ]
+        }))
+        dev_type, runtime_id, rescanned = G.select_simulator_target("27.0", h.runtime(), tmpdir)
+        self.assertEqual(dev_type, "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro")
+        self.assertEqual(runtime_id, "com.apple.CoreSimulator.SimRuntime.iOS-27-2")
+        self.assertFalse(rescanned)
+
+        # 4. Runtime with zero compatible iPhones fails closed with simulator_unavailable
+        h.set_fake("runtimes.json", json.dumps({
+            "runtimes": [
+                {
+                    "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-3",
+                    "platform": "iOS",
+                    "version": "27.3",
+                    "isAvailable": True,
+                    "supportedDeviceTypes": [
+                        {
+                            "identifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch",
+                            "name": "iPad Pro 13-inch",
+                            "productFamily": "iPad",
+                        },
+                    ],
+                },
+            ]
+        }))
+        with self.assertRaises(G.GuestBuildError) as ctx:
+            G.select_simulator_target("27.0", h.runtime(), tmpdir)
+        self.assertEqual(ctx.exception.code, "simulator_unavailable")
 
 
 if __name__ == "__main__":
