@@ -124,6 +124,31 @@ pub(crate) fn project_of(s: &Settings, id: u64) -> Result<String, String> {
     Ok(project(s))
 }
 
+/// Whether a development container in the Incus project `project` may get the shared package cache: only one in the
+/// node's shared Instance project ([`project`]), on a node that is not itself a container. The nested project's default
+/// profile has no cache volume, which lives in the shared project, so a container there never prepares the cache or
+/// gets its environment, whatever path reached it. Decided from the container's own project, as [`project_of`] resolves
+/// it, never from what an order says.
+pub(crate) fn shares_pkg_cache(s: &Settings, project: &str, node_in_container: bool) -> bool {
+    !node_in_container && project == self::project(s)
+}
+
+/// Whether development container work in `project` exports the shared package cache: [`shares_pkg_cache`], and Incus and
+/// the Instance pool can mount it ([`instances::dev_pkg_cache_supported`]). Asks Incus nothing for another project.
+pub(crate) fn dev_pkg_cache(
+    s: &Settings,
+    client: &orbit_incus::Local,
+    project: &str,
+) -> Result<bool, String> {
+    let node_in_container = instances::in_container();
+    Ok(shares_pkg_cache(s, project, node_in_container)
+        && instances::dev_pkg_cache_supported(
+            client,
+            node_in_container,
+            &instances::pool(s, FLAVOR),
+        )?)
+}
+
 /// Every Incus project a development Instance's container may be in on this node.
 pub(crate) fn dev_projects(s: &Settings) -> Vec<String> {
     let mut all = vec![project(s)];
@@ -1089,12 +1114,8 @@ pub(crate) fn record_selection(
     .map_err(incus::incus_error)?
         > 0;
     let gateway = bridge_gateway(s)?;
-    let pkg_cache = flavor == Flavor::Development
-        && instances::dev_pkg_cache_supported(
-            &orbit_incus::Local::default(),
-            instances::in_container(),
-            &instances::pool(s, flavor),
-        )?;
+    let pkg_cache =
+        flavor == Flavor::Development && dev_pkg_cache(s, &orbit_incus::Local::default(), project)?;
     let mut systemd = false;
     for (path, content) in instances::node_bound_files(
         s,
@@ -1484,6 +1505,24 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_the_shared_project_on_a_real_node_shares_the_package_cache() {
+        let s = crate::executor::tests::ctx().roles;
+        assert!(shares_pkg_cache(&s, &project(&s), false));
+        assert!(!shares_pkg_cache(&s, &project(&s), true));
+        for other in [
+            nested_project(&s),
+            instances::project(&s, Flavor::Production),
+        ] {
+            assert!(!shares_pkg_cache(&s, &other, false), "{other}");
+        }
+        // Record selection, rebind and setup steps ask Incus nothing for a nested container: an unreachable Incus
+        // still answers that it gets no cache environment.
+        let dead = tempfile::tempdir().unwrap();
+        let dead = orbit_incus::Local::at(dead.path().join("none.sock").to_str().unwrap());
+        assert_eq!(dev_pkg_cache(&s, &dead, &nested_project(&s)), Ok(false));
+    }
 
     /// A first checkout's start: the origin's own branch when it has it, else a distinct base branch's fresh head.
     #[test]

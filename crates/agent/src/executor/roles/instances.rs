@@ -499,8 +499,12 @@ const IMAGE_PACKAGES: [&str; 8] = [
 ];
 
 /// The small command-line tools a development Instance image adds for the people and agents working in it. `pkgconf`
-/// provides `pkg-config`; `fd-find` names its command `fdfind`, which [`FD_LINK`] also makes `fd`.
-const DEV_PACKAGES: [&str; 6] = ["jq", "ripgrep", "fd-find", "make", "pkgconf", "file"];
+/// provides `pkg-config`; `fd-find` names its command `fdfind`, which [`FD_LINK`] also makes `fd`. `python3` runs the
+/// task instance's `orbit-receipt`, which needs only Python 3.9's standard library: the image names it rather than
+/// relying on the stock Ubuntu image to carry it.
+const DEV_PACKAGES: [&str; 7] = [
+    "jq", "ripgrep", "fd-find", "make", "pkgconf", "file", "python3",
+];
 
 /// `fd` for `fd-find`'s `fdfind`, as upstream names it.
 const FD_LINK: (&str, &str) = ("/usr/local/bin/fd", "/usr/bin/fdfind");
@@ -3616,7 +3620,7 @@ mod tests {
         }
         let prod = recipe_text(&recipe(&s, Flavor::Production));
         assert!(
-            !prod.contains("ripgrep") && !prod.contains("/dev/null\n"),
+            !prod.contains("ripgrep") && !prod.contains("python3") && !prod.contains("/dev/null\n"),
             "{prod}"
         );
     }
