@@ -455,11 +455,10 @@ fn sandbox_guest(socket: &Path) -> Guest<'static> {
 }
 
 #[test]
-fn a_restricted_clone_refuses_gh_clearly_and_loses_only_the_dead_credential_helper() {
+fn a_restricted_clone_loses_only_the_dead_credential_helper() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("incus.sock");
-    let api = guest_api(&socket);
-    let local = Local::at(socket.to_str().unwrap());
+    let _api = guest_api(&socket);
     let system = |args: &[&str]| system_git(tmp.path(), args);
     // The seed's system configuration, as `install_clients` and the image left it.
     for (key, value) in [
@@ -473,7 +472,7 @@ fn a_restricted_clone_refuses_gh_clearly_and_loses_only_the_dead_credential_help
     let guest = sandbox_guest(&socket);
     // Twice: the second run finds nothing left to remove.
     for _ in 0..2 {
-        guest.disable_clients(&local).unwrap();
+        guest.remove_credential_helper().unwrap();
     }
 
     assert_eq!(
@@ -488,8 +487,41 @@ fn a_restricted_clone_refuses_gh_clearly_and_loses_only_the_dead_credential_help
         system(&["config", "--system", "--get", "safe.directory"]),
         (0, WORKSPACE.to_owned())
     );
+    drop(std::os::unix::net::UnixStream::connect(&socket).unwrap());
+}
 
-    let gh = String::from_utf8(api.files.lock().unwrap()[GH_SCRIPT].clone()).unwrap();
+/// The typed file URL of `path` in the test Instance.
+fn file_url(path: &str) -> String {
+    format!(
+        "/1.0/instances/{INSTANCE}/files?project={PROJECT}&path={}",
+        path.replace('/', "%2F")
+    )
+}
+
+#[test]
+fn a_restricted_clone_publishes_a_clear_gh_refusal_and_never_writes_through_a_link() {
+    let incus = Fake::new();
+    incus.insert(INSTANCE_API, json!({"name": INSTANCE, "status": "Running"}));
+    // `publish_file`'s rename; the fake moves the staged file itself.
+    incus.on_exec(|_, argv| {
+        assert_eq!(argv[..4], ["mv", "-f", "-T", "--"]);
+        orbit_incus::fake::ExecReply::default()
+    });
+    incus.put_guest_file(&file_url("/usr/local/bin"), (0, 0, 0o755), b"");
+    let local = Local::at(&incus.socket());
+    // The seed's wrapper, with an owner and mode an in-place overwrite would keep.
+    incus.put_guest_file(&file_url(GH_WRAPPER), (1000, 1000, 0o700), b"old wrapper");
+    refuse_gh(&local, PROJECT, INSTANCE).unwrap();
+
+    let (owner, body) = incus.guest_file(&file_url(GH_WRAPPER)).unwrap();
+    assert_eq!(owner, (0, 0, 0o755));
+    assert_eq!(body, gh_disabled().as_bytes());
+    assert!(
+        incus.calls().iter().any(|call| call.method == "POST"
+            && call.target.contains("%2Fusr%2Flocal%2Fbin%2Fgh.orbit-new-")),
+        "the stub is staged beside the wrapper and renamed into place"
+    );
+    let gh = String::from_utf8(body).unwrap();
     assert!(gh.starts_with("#!/bin/sh\n"));
     assert!(!gh.contains(SOCKET_NAME), "the stub asks no socket");
     let run = std::process::Command::new("/bin/sh")
@@ -502,7 +534,22 @@ fn a_restricted_clone_refuses_gh_clearly_and_loses_only_the_dead_credential_help
         String::from_utf8(run.stderr).unwrap(),
         format!("{GH_DISABLED}\n")
     );
-    drop(std::os::unix::net::UnixStream::connect(&socket).unwrap());
+
+    // A link at the wrapper's path is refused, and what it points at is not written.
+    let path = FilePath::new(PROJECT, INSTANCE, GH_WRAPPER).unwrap();
+    local.delete_file(path, Instant::now() + WAIT).unwrap();
+    local
+        .make_symlink(path, "/etc/shadow", Instant::now() + WAIT)
+        .unwrap();
+    assert!(refuse_gh(&local, PROJECT, INSTANCE).is_err());
+    assert_eq!(
+        local
+            .read_symlink(path, Instant::now() + WAIT)
+            .unwrap()
+            .as_deref(),
+        Some("/etc/shadow")
+    );
+    assert!(incus.guest_file(&file_url("/etc/shadow")).is_none());
 }
 
 #[test]

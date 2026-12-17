@@ -213,31 +213,41 @@ fn write_helpers(
     project: &str,
     name: &str,
 ) -> Result<String, String> {
-    let helper_path = format!("/usr/local/libexec/{prefix}-git-credential");
-    write_programs(
+    let deadline = Instant::now() + WAIT;
+    make_directories(
         client,
         project,
         name,
         &["/usr/local/libexec", "/usr/local/bin"],
-        &[(&helper_path, &helper()), (GH_WRAPPER, &gh_wrapper())],
     )?;
+    let helper_path = format!("/usr/local/libexec/{prefix}-git-credential");
+    for (path, body) in [(&*helper_path, helper()), (GH_WRAPPER, gh_wrapper())] {
+        let path = FilePath::new(project, name, path).map_err(incus_error)?;
+        client
+            .put_file(
+                path,
+                FileOwner {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                },
+                body.len() as u64,
+                body.as_bytes(),
+                deadline,
+            )
+            .map_err(incus_error)?;
+    }
     Ok(helper_path)
 }
 
-/// Writes each `(path, body)` as a root-owned executable, after making the missing `directories`.
-fn write_programs(
+/// Makes each missing folder of `directories`, root-owned `0755`.
+fn make_directories(
     client: &Local,
     project: &str,
     name: &str,
     directories: &[&str],
-    programs: &[(&str, &str)],
 ) -> Result<(), String> {
     let deadline = Instant::now() + WAIT;
-    let owner = FileOwner {
-        uid: 0,
-        gid: 0,
-        mode: 0o755,
-    };
     for directory in directories {
         let path = FilePath::new(project, name, directory).map_err(incus_error)?;
         if client
@@ -246,17 +256,35 @@ fn write_programs(
             .is_none()
         {
             client
-                .make_dir(path, owner, deadline)
+                .make_dir(
+                    path,
+                    FileOwner {
+                        uid: 0,
+                        gid: 0,
+                        mode: 0o755,
+                    },
+                    deadline,
+                )
                 .map_err(incus_error)?;
         }
     }
-    for (path, body) in programs {
-        let path = FilePath::new(project, name, path).map_err(incus_error)?;
-        client
-            .put_file(path, owner, body.len() as u64, body.as_bytes(), deadline)
-            .map_err(incus_error)?;
-    }
     Ok(())
+}
+
+/// Publishes [`gh_disabled`] over the seed's `gh` wrapper in a restricted clone: a fresh root-owned `0755` file renamed
+/// into place in one step, so whatever the clone left at that path (another owner or mode, a link elsewhere) is never
+/// written through. A link there is refused.
+fn refuse_gh(client: &Local, project: &str, name: &str) -> Result<(), String> {
+    make_directories(client, project, name, &["/usr/local/bin"])?;
+    let path = FilePath::new(project, name, GH_WRAPPER).map_err(incus_error)?;
+    let owner = FileOwner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
+    client
+        .publish_file(path, owner, gh_disabled().as_bytes(), Instant::now() + WAIT)
+        .map_err(incus_error)
 }
 
 /// Installs the guest entry points and updates origin for create, resumed create and deploy.
@@ -354,15 +382,15 @@ impl<'a> Guest<'a> {
     }
 
     /// A restricted clone keeps its seed's `gh` wrapper and Git helper, whose socket it no longer has: `gh` becomes a
-    /// clear refusal and the helper leaves the system Git configuration, so Git reports no failed credential request.
+    /// clear refusal ([`refuse_gh`]) and the helper leaves the system Git configuration, so Git reports no failed
+    /// credential request.
     fn disable_clients(&self, files: &Local) -> Result<(), String> {
-        write_programs(
-            files,
-            self.project,
-            self.name,
-            &["/usr/local/bin"],
-            &[(GH_WRAPPER, &gh_disabled())],
-        )?;
+        refuse_gh(files, self.project, self.name)?;
+        self.remove_credential_helper()
+    }
+
+    /// Removes the GitHub credential helper and its `useHttpPath` from the system Git configuration; nothing else.
+    fn remove_credential_helper(&self) -> Result<(), String> {
         let root = Session::default();
         for key in [GIT_HELPER, GIT_HELPER_PATHS] {
             let command = ["/usr/bin/git", "config", "--system", "--unset-all", key];
