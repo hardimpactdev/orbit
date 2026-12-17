@@ -70,7 +70,8 @@ summary="${CHECK_SUMMARY:-$scratch/summary}"
 run() {
   local check_group="$1" limit="$2" name="$3"
   shift 3
-  [ "$group" = all ] || [ "$group" = "$check_group" ] || [ "$check_group" = always ] || return 0
+  [ "$group" = all ] || [ "$group" = "$check_group" ] || [ "$check_group" = always ] \
+    || { [ "$group" = rust ] && { [ "$check_group" = lint ] || [ "$check_group" = test ]; }; } || return 0
   printf '\n==> %s\n' "$name"
   local started=$SECONDS status
   check_timeout "$limit" "$@" 2>&1 | tee -a "$canary_log"

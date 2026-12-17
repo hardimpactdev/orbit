@@ -10,6 +10,10 @@ name: Conn Server checks
 on:
   workflow_call:
     inputs:
+      packages:
+        description: Server packages to check, space-separated, or --workspace
+        type: string
+        default: --workspace
       cold:
         description: Skip Rust cache restore
         type: boolean
@@ -39,9 +43,9 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 3
       matrix:
-        group: [rust, flows]
+        group: [lint, test, flows]
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -62,7 +66,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Check app layout
-        if: matrix.group == 'rust'
+        if: matrix.group == 'lint'
         shell: bash
         run: |
           if ! diff -u <(printf '%s\n' gpui ios server) <(git ls-tree --name-only HEAD:conn/apps); then
@@ -88,21 +92,16 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
-      - name: Restore Cargo
+      - name: Rust cache
         if: ${{ !inputs.cold }}
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            conn/apps/server/target
-          key: conn-server-${{ matrix.group }}-v3-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/apps/server/Cargo.lock') }}
-          restore-keys: conn-server-${{ matrix.group }}-v3-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+          workspaces: conn/apps/server -> target
+          shared-key: conn-server-${{ matrix.group }}-v4
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-deny
-        if: matrix.group == 'rust'
+        if: matrix.group == 'lint'
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-deny@0.20.2
@@ -111,6 +110,7 @@ jobs:
         working-directory: conn/apps/server
         env:
           GROUP: ${{ matrix.group }}
+          CONN_SERVER_PACKAGES: ${{ inputs.packages || '--workspace' }}
         run: |
           if [ "$GROUP" = flows ]; then
             # The flows need release semantics, not size optimization of every example.
@@ -119,17 +119,6 @@ jobs:
               CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
           fi
           tools/check.sh --group "$GROUP"
-
-      - name: Save Cargo on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            conn/apps/server/target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # The caller sees one result for this workflow; both groups must have run and passed.
   checks:

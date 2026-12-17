@@ -41,6 +41,10 @@ on:
       docs:
         type: boolean
         default: false
+      cold:
+        description: Skip Rust cache restore
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -104,6 +108,9 @@ jobs:
     runs-on: ubuntu-24.04
     # A cold Orbit Gateway test build plus conn-gateway-api and conn-orbit.
     timeout-minutes: 60
+    env:
+      CONN_ROOT_TARGET: ${{ github.workspace }}/conn/target
+      CONN_GATEWAY_API_TARGET: ${{ github.workspace }}/conn/apps/server/crates/conn-gateway-api/target
     defaults:
       run:
         working-directory: conn/apps/server
@@ -128,6 +135,17 @@ jobs:
             rustup toolchain install "$channel" --profile minimal --no-self-update
             (cd "$dir" && rustup show active-toolchain)
           done
+      - name: Rust cache
+        if: ${{ !inputs.cold }}
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: |
+            . -> target
+            contracts -> target
+            conn -> target
+            conn/apps/server/crates/conn-gateway-api -> target
+          shared-key: conn-gateway-api-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The inventory (2b, api-drift) reads Swamp's cases with the proof runner's YAML loader.
       - name: Ensure PyYAML is available
         if: inputs.gateway_api
@@ -213,6 +231,13 @@ jobs:
             channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$dir/rust-toolchain.toml")
             rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --no-self-update
           done
+      - name: Rust cache
+        if: ${{ !inputs.cold }}
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: contracts -> target
+          shared-key: conn-contracts-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: fmt
         working-directory: contracts
         run: cargo fmt --all -- --check

@@ -2,7 +2,7 @@
 # Runs every check that needs no model and no TypeScript, in order, and prints a summary. CI
 # runs the same checks (the root .github/workflows/conn-server-checks.yml): `--group rust` and
 # `--group flows` in two jobs.
-# Usage: tools/check.sh [--group rust|flows]
+# Usage: tools/check.sh [--group rust|lint|test|flows]
 # The comparisons against the T3 server are the audit kit (tools/audit.sh), not checks.
 # No check calls a model: the flows use `examples/replay_server` (the engine's fake provider)
 # or recording stubs. Every server gets a temp state folder.
@@ -10,10 +10,10 @@ set -u
 group=all
 if [ "$#" -ne 0 ]; then
   if [ "$#" -ne 2 ] || [ "$1" != --group ]; then
-    echo "Usage: tools/check.sh [--group rust|flows]" >&2
+    echo "Usage: tools/check.sh [--group rust|lint|test|flows]" >&2
     exit 2
   fi
-  case "$2" in rust|flows) group="$2" ;; *) echo "Unknown check group: $2" >&2; exit 2 ;; esac
+  case "$2" in rust|lint|test|flows) group="$2" ;; *) echo "Unknown check group: $2" >&2; exit 2 ;; esac
 fi
 . "$(dirname "${BASH_SOURCE[0]}")/check-lib.sh"
 
@@ -37,33 +37,44 @@ decode_check() {
   CARGO_TARGET_DIR="$repo/target" cargo test --locked --manifest-path fixtures/decode-check/Cargo.toml
 }
 
-run rust 30 "timeout wrapper" bash tools/check-timeout.test.sh
-run rust 60 "toolchain pin" toolchain_pin
-run rust 120 "cargo fmt --check" cargo fmt --check
-run rust 600 "cargo clippy" cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-run rust 900 "cargo test" cargo test --locked --workspace --no-fail-fast
-run rust 300 "decode check" decode_check
+# Optional package scoping (space-separated crate names, or --workspace).
+cargo_selection=()
+if [ -z "${CONN_SERVER_PACKAGES:-}" ] || [ "${CONN_SERVER_PACKAGES}" = "--workspace" ]; then
+  cargo_selection=(--workspace)
+else
+  read -ra _pkgs <<< "${CONN_SERVER_PACKAGES}"
+  for _pkg in "${_pkgs[@]}"; do
+    cargo_selection+=(-p "$_pkg")
+  done
+fi
+
+run lint 30 "timeout wrapper" bash tools/check-timeout.test.sh
+run lint 60 "toolchain pin" toolchain_pin
+run lint 120 "cargo fmt --check" cargo fmt --check
+run lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-targets --all-features -- -D warnings
+run test 900 "cargo test" cargo test --locked "${cargo_selection[@]}" --no-fail-fast
+run lint 300 "decode check" decode_check
 gateway_api_check() {
   CARGO_TARGET_DIR="$repo/target" cargo run --locked -q --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check
 }
 
 # The Gateway client types and ops match the pinned openapi.json (crates/conn-gateway-api).
-run rust 300 "gateway-api --check" gateway_api_check
+run lint 300 "gateway-api --check" gateway_api_check
 # Advisories, licences, bans and sources (deny.toml). Advisories need network access for the
 # RustSec database; DENY_OFFLINE=1 (`cargo deny --offline`) uses the cached copy.
-if [ "$group" = all ] || [ "$group" = rust ]; then
+if [ "$group" = all ] || [ "$group" = rust ] || [ "$group" = lint ]; then
   if command -v cargo-deny >/dev/null 2>&1; then
-    run rust 300 "cargo deny" cargo deny --locked ${DENY_OFFLINE:+--offline} check
+    run lint 300 "cargo deny" cargo deny --locked ${DENY_OFFLINE:+--offline} check
   else
     skip "cargo deny" "cargo-deny is not installed (cargo install cargo-deny --locked)"
   fi
 fi
 # Hand runs are sealed: plain `cargo test` with a decoy outer environment, the way out, and
 # the runner order (tools/sealed-run-check.mjs).
-run rust 180 "sealed-run" node tools/sealed-run-check.mjs
+run lint 180 "sealed-run" node tools/sealed-run-check.mjs
 # The release tools: gate, archive and bundle checks, the signer and its handoff, and the runner
 # rules over the workflows above (tools/release/README.md, "Isolated rehearsal" step 1).
-run rust 180 "release tools" node --test tools/release/*.test.mjs
+run lint 180 "release tools" node --test tools/release/*.test.mjs
 
 # Every example compiles, so the audit kit's examples cannot rot unseen.
 run flows 1200 "release build" cargo build --locked --release --workspace --bins --examples --features fake-provider

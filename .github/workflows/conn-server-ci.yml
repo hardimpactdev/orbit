@@ -55,18 +55,13 @@ jobs:
       - name: Install musl tools
         run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
 
-      - name: Restore Cargo
+      - name: Rust cache
         if: ${{ !inputs.cold }}
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            conn/apps/server/target
-          key: conn-server-musl-v3-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/apps/server/Cargo.lock') }}
-          restore-keys: conn-server-musl-v3-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+          workspaces: conn/apps/server -> target
+          shared-key: conn-server-musl-v4
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
         run: cargo build-musl-release
@@ -89,14 +84,3 @@ jobs:
           path: conn/apps/server/target/x86_64-unknown-linux-musl/release/conn-server
           if-no-files-found: error
           retention-days: 1
-
-      - name: Save Cargo on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            conn/apps/server/target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

@@ -572,9 +572,9 @@ class SelectionTests(unittest.TestCase):
 
 
         for path, expected in (
-            ("conn/apps/ios/scripts/ios_release.py", {"conn-ios", "macos-agent", "nats", "rust", "tooling"}),
-            ("conn/apps/ios/scripts/ios_guest_build.py", {"conn-ios", "macos-agent", "nats", "rust", "tooling"}),
-            ("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py", {"conn-gpui", "macos-agent", "nats", "rust"}),
+            ("conn/apps/ios/scripts/ios_release.py", {"conn-ios", "lint", "macos-agent", "nats", "rust", "rust-clippy", "tooling"}),
+            ("conn/apps/ios/scripts/ios_guest_build.py", {"conn-ios", "lint", "macos-agent", "nats", "rust", "rust-clippy", "tooling"}),
+            ("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py", {"conn-gpui", "lint", "macos-agent", "nats", "rust", "rust-clippy"}),
         ):
             with self.subTest(embedded_agent_script=path):
                 import plan

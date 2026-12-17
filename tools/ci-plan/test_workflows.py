@@ -229,9 +229,9 @@ def runner_policy_problem(workflow_name, job_name, runner):
     """Return None when `runner` satisfies the workflow runner policy, else an error message."""
     if "self-hosted" in str(runner):
         return f"{workflow_name} {job_name}: uses self-hosted label ({runner!r})"
-    if workflow_name == "ci.yml" and job_name == "rust":
+    if workflow_name == "ci.yml" and job_name in {"rust", "rust-clippy"}:
         if runner != RUST_HOSTED_RUNS_ON:
-            return f"ci.yml rust: expected hosted visibility expression, got {runner!r}"
+            return f"ci.yml {job_name}: expected hosted visibility expression, got {runner!r}"
         return None
     if (workflow_name, job_name) in REVIEWED_SELF_HOSTED_RUNS_ON:
         expected = REVIEWED_SELF_HOSTED_RUNS_ON[(workflow_name, job_name)]
@@ -322,17 +322,23 @@ class WorkflowTests(unittest.TestCase):
                                                        "python3 -m unittest discover -s tools/static-php -p 'test_*.py'"])
         self.assertNotIn("gh ", step["run"])
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["static_php"], "${{ steps.plan.outputs.static_php }}")
-        # Core YAML nightly: its feature-enabled check in the rust job; the package step needs packages.
+        # Core YAML nightly: clippy in rust-clippy, tests in rust; package steps need packages.
+        rust_clippy = {s.get("name"): s for s in self.jobs["rust-clippy"]["steps"]}
         rust = {s.get("name"): s for s in self.jobs["rust"]["steps"]}
-        nightly = rust["Core YAML nightly updater clippy and tests"]
-        self.assertIn("cargo clippy --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly --tests -- -D warnings", nightly["run"])
-        self.assertIn("cargo test --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly", nightly["run"])
-        self.assertNotIn("cargo run", nightly["run"])
-        packages = rust["Clippy, nextest, and doctests"]
+        nightly_clippy = rust_clippy["Core YAML nightly updater clippy"]
+        nightly_tests = rust["Core YAML nightly updater tests"]
+        self.assertIn("cargo clippy --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly --tests -- -D warnings", nightly_clippy["run"])
+        self.assertIn("cargo test --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly", nightly_tests["run"])
+        self.assertNotIn("cargo run", nightly_clippy["run"])
+        self.assertNotIn("cargo run", nightly_tests["run"])
+        clippy_packages = rust_clippy["Clippy"]
+        test_packages = rust["Nextest and doctests"]
         for value, runs in (("true", True), ("false", False), ("", False)):
-            self.assertEqual(evaluate(nightly["if"], {"needs.plan.outputs.core_yaml_nightly": value}), runs)
+            self.assertEqual(evaluate(nightly_clippy["if"], {"needs.plan.outputs.core_yaml_nightly": value}), runs)
+            self.assertEqual(evaluate(nightly_tests["if"], {"needs.plan.outputs.core_yaml_nightly": value}), runs)
         for value, runs in (("orbit-agent", True), ("", False)):
-            self.assertEqual(evaluate(packages["if"], {"needs.plan.outputs.packages": value}), runs)
+            self.assertEqual(evaluate(clippy_packages["if"], {"needs.plan.outputs.packages": value}), runs)
+            self.assertEqual(evaluate(test_packages["if"], {"needs.plan.outputs.packages": value}), runs)
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["core_yaml_nightly"], "${{ steps.plan.outputs.core_yaml_nightly }}")
         # A selected macos-ipc or tooling job that is missing, skipped, cancelled or failed fails both
         # verdicts, for pull requests and merge groups alike; only success passes.
@@ -1473,6 +1479,7 @@ class WorkflowTests(unittest.TestCase):
                     bool(eval_github_expression(cond, {
                         "runner.environment": runner_env,
                         "inputs.cold": False,
+                        "inputs.rust_changed": True,
                         "github.event_name": "push",
                         "github.ref": "refs/heads/main",
                         "steps.cargo-cache.outputs.cache-hit": "false",
@@ -1483,6 +1490,7 @@ class WorkflowTests(unittest.TestCase):
                 bool(eval_github_expression(cond, {
                     "runner.environment": "github-hosted",
                     "inputs.cold": False,
+                    "inputs.rust_changed": True,
                     "github.event_name": "push",
                     "github.ref": "refs/heads/main",
                     "steps.cargo-cache.outputs.cache-hit": "false",
@@ -1492,13 +1500,34 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(
                 bool(eval_github_expression(cond, {
                     "runner.environment": "github-hosted",
+                    "inputs.cold": False,
+                    "inputs.rust_changed": False,
+                    "github.event_name": "push",
+                    "github.ref": "refs/heads/main",
+                    "steps.cargo-cache.outputs.cache-hit": "false",
+                })),
+                ("ios", step_name, "swift-only"),
+            )
+            self.assertFalse(
+                bool(eval_github_expression(cond, {
+                    "runner.environment": "github-hosted",
                     "inputs.cold": True,
+                    "inputs.rust_changed": True,
                     "github.event_name": "push",
                     "github.ref": "refs/heads/main",
                     "steps.cargo-cache.outputs.cache-hit": "false",
                 })),
                 ("ios", step_name, "cold"),
             )
+        # Swift-only iOS PRs skip the Rust XCFramework build step on apple.
+        self.assertFalse(bool(eval_github_expression(
+            ios_steps["Build conn-ffi for iOS and package ConnCore.xcframework"]["if"],
+            {"inputs.rust_changed": False},
+        )))
+        self.assertTrue(bool(eval_github_expression(
+            ios_steps["Build conn-ffi for iOS and package ConnCore.xcframework"]["if"],
+            {"inputs.rust_changed": True},
+        )))
 
         # GPUI CEF path uses runner.temp on hosted and private Mini VM dir on self-hosted.
         for step_name in (
@@ -2192,7 +2221,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_every_cache_restore_honours_cold(self):
         """A clean plan (CI definitions, the selector, an import, no base) restores no cache."""
-        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-ios-checks.yml"):
+        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml",
+                     "conn-ios-checks.yml", "conn-checks.yml"):
             for job_name, job in load(name)["jobs"].items():
                 for step in job.get("steps", []):
                     uses = step.get("uses", "")
@@ -2205,8 +2235,31 @@ class WorkflowTests(unittest.TestCase):
                     if uses.startswith("actions/cache/save@"):
                         with self.subTest(workflow=name, job=job_name, save=True):
                             self.assertIn("!inputs.cold", step["if"])
+                    if uses.startswith("Swatinem/rust-cache@"):
+                        with self.subTest(workflow=name, job=job_name, rust_cache=True):
+                            self.assertIn("!inputs.cold", step["if"])
+                    if step.get("name") == "Reuse warm self-hosted check target":
+                        with self.subTest(workflow=name, job=job_name, warm_target=True):
+                            self.assertIn("!inputs.cold", step["if"])
+                            self.assertIn("runner.environment == 'self-hosted'", step["if"])
+        # Release and Apple signing jobs must never reuse PR-writable warm target directories.
+        for name, job_name in (
+            ("ci.yml", "release-agent-darwin"),
+            ("apple-signing-inputs.yml", "build-station"),
+            ("apple-signing-inputs.yml", "build-commander"),
+            ("conn-server-release.yml", "macos"),
+            ("conn-server-release.yml", "verify-signed"),
+        ):
+            with self.subTest(release_isolated=(name, job_name)):
+                text = str(load(name)["jobs"][job_name])
+                self.assertNotIn("orbit-ci-pr-target", text)
         for job_name, job in self.jobs.items():
             for step in job.get("steps", []):
+                if step.get("name") == "Reuse warm self-hosted check target":
+                    with self.subTest(job=job_name, warm_target=True):
+                        self.assertEqual(job_name, "macos-agent")
+                        self.assertIn("needs.plan.outputs.clean != 'true'", step["if"])
+                        self.assertIn("runner.environment == 'self-hosted'", step["if"])
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
                     with self.subTest(job=job_name):
                         if job_name in {"macos-agent", "release-agent-darwin"}:
@@ -4119,8 +4172,8 @@ class StationWorkflowTests(unittest.TestCase):
         selection = surfaces.Selection(tooling=True)
         without = station.plan_outputs(orbit, selection, {"selected": False, "reasons": []})
         with_station = station.plan_outputs(orbit, selection, {"selected": True, "reasons": ["x"]})
-        self.assertEqual(json.loads(without["selected"]), ["tooling"])
-        self.assertEqual(json.loads(with_station["selected"]), ["station-linux", "tooling"])
+        self.assertEqual(json.loads(without["selected"]), ["lint", "tooling"])
+        self.assertEqual(json.loads(with_station["selected"]), ["lint", "station-linux", "tooling"])
         self.assertEqual(without["plan_digest"], with_station["plan_digest"])
         self.assertEqual(without["plan_digest"], planner.outputs(orbit, selection)["plan_digest"])
         self.assertEqual((without["station_linux"], with_station["station_linux"]), (False, True))
