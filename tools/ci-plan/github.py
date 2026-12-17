@@ -39,8 +39,9 @@ TRUSTED = (
     "monorepo",
     "conn/apps/gpui/panels/bundled-panels.txt",
 )
-# Prose-only files inside a trusted folder that no check, build, or test executes (derived from
-# surfaces.TRUSTED_PROSE so prose pin updates preserve proof reuse without duplicating paths).
+# Prose-only files and unit-test suites inside a trusted folder that no check, build, or gate
+# executes (derived from surfaces.TRUSTED_PROSE and surfaces.TRUSTED_TEST_PREFIXES so prose pin
+# updates and test-only edits preserve proof reuse without duplicating paths).
 def _trusted_excluded():
     grouped = defaultdict(set)
     for prose in surfaces.TRUSTED_PROSE:
@@ -50,7 +51,17 @@ def _trusted_excluded():
     return {folder: frozenset(leaves) for folder, leaves in grouped.items()}
 
 
+def _trusted_excluded_test_prefixes():
+    grouped = defaultdict(set)
+    for prefix in surfaces.TRUSTED_TEST_PREFIXES:
+        folder, sep, leaf_prefix = prefix.rpartition("/")
+        if sep and folder in TRUSTED and leaf_prefix:
+            grouped[folder].add(leaf_prefix)
+    return {folder: tuple(sorted(prefixes)) for folder, prefixes in grouped.items()}
+
+
 TRUSTED_EXCLUDED = _trusted_excluded()
+TRUSTED_EXCLUDED_TEST_PREFIXES = _trusted_excluded_test_prefixes()
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
 PROOF_VERSION = "v3"
 # Only Linux publishes a Gateway. The agent also builds for Apple silicon Macs, whose pre-signing
@@ -145,13 +156,15 @@ def commit_tree(sha):
 
 
 def trusted_value(tree, path, entries=None):
-    """Git identity of trusted input `path` in `tree`, excluding regular-file prose in TRUSTED_EXCLUDED."""
+    """Git identity of trusted input `path` in `tree`, excluding regular-file prose in
+    TRUSTED_EXCLUDED and regular `test_*.py` suites in TRUSTED_EXCLUDED_TEST_PREFIXES."""
     entries = {} if entries is None else entries
     sha = object_at(tree, path, entries)
     if sha is None:
         return None
     excluded = TRUSTED_EXCLUDED.get(path)
-    if not excluded:
+    test_prefixes = TRUSTED_EXCLUDED_TEST_PREFIXES.get(path)
+    if not excluded and not test_prefixes:
         return sha
     tree_key = ("full", sha)
     if tree_key not in entries:
@@ -164,7 +177,11 @@ def trusted_value(tree, path, entries=None):
     for name, entry_sha, mode, kind in entries[tree_key]:
         if not name or entry_sha is None:
             return None
-        if name in excluded:
+        is_excluded = (
+            (excluded and name in excluded)
+            or (test_prefixes and name.startswith(test_prefixes) and name.endswith(".py"))
+        )
+        if is_excluded:
             # Exempt content edits to a regular file only; mode/type changes (symlink, submodule, dir) fail closed.
             if mode != "100644" or kind != "blob":
                 return None
@@ -290,8 +307,28 @@ def proof_runs(tree, base_tree, plan_digest, *, merge_group_only=False):
             if trusted is None:
                 entries = {}
                 trusted = {path: trusted_value(base_tree, path, entries) for path in TRUSTED}
-            if (None in trusted.values() or not tested_for_main(run, tree, base_tree, repo, trusted)
-                    or not runs_mains_ci(run, trusted)):
+            if None in trusted.values():
+                missing = [path for path, val in trusted.items() if val is None]
+                print(f"proved: refused run {run_id} (missing trusted input at base_tree: {missing})", file=sys.stderr)
+                continue
+            if not tested_for_main(run, tree, base_tree, repo, trusted):
+                print(
+                    f"proved: refused run {run_id} (event={text(run, 'event')} head_branch={text(run, 'head_branch')} "
+                    f"failed tested_for_main)",
+                    file=sys.stderr,
+                )
+                continue
+            if not runs_mains_ci(run, trusted):
+                head_tree = commit_tree(text(run, "head_sha"))
+                diff_entries = {}
+                drifted = [
+                    path for path, expected in trusted.items()
+                    if trusted_value(head_tree, path, diff_entries) != expected
+                ]
+                print(
+                    f"proved: refused run {run_id} (trusted CI inputs drifted from base_tree: {drifted})",
+                    file=sys.stderr,
+                )
                 continue
             yield run_id, attempt
 
@@ -611,9 +648,11 @@ def one_success(jobs, names):
 
 
 def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
-    """ci.yml's own run for the push of `sha` to main: its latest run and attempt, once completed,
-    must be a success with Required checks and Checks verdict. Waits while it is queued or running,
-    so a result still pending when the Station is ready never loses the release."""
+    """ci.yml's own run for the push of `sha` to main: its latest run and attempt must pass
+    Checks verdict (every selected check job succeeded or was proved). Returns as soon as Checks
+    verdict succeeds without waiting on unrelated downstream release/signing builds (such as
+    Commander unsigned), and fails closed if Checks verdict fails/skips or the run concludes
+    non-success without a passing Checks verdict."""
     sleep, now = sleep or time.sleep, now or time.time
     workflow = WORKFLOW.rsplit("/", 1)[1]
     deadline = now() + wait
@@ -634,16 +673,23 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
             attempt = field(run, "run_attempt")
             if not (canonical(run) and run["id"] == listed_run["id"] and type(attempt) is int and attempt >= 1):
                 raise StationError(f"{WORKFLOW} run {listed_run['id']} is not the main push run it was listed as")
+            jobs = attempt_jobs(run["id"], attempt)
+            verdict = jobs.get(VERDICT)
+            if verdict == ["success"]:
+                return {"run_id": run["id"], "run_attempt": attempt}
+            if verdict and (any(c is not None and c != "success" for c in verdict)
+                            or (len(verdict) > 1 and all(c is not None for c in verdict))):
+                raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt}: {VERDICT} is {verdict}, not one success")
             if field(run, "status") == "completed":
                 if field(run, "conclusion") != "success":
                     raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt} for main push {sha} concluded "
                                        f"{field(run, 'conclusion')}; rerun this workflow after it succeeds")
-                problem = one_success(attempt_jobs(run["id"], attempt), (CHECK, VERDICT))
+                problem = one_success(jobs, (VERDICT,))
                 if problem:
                     raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt}: {problem}")
                 return {"run_id": run["id"], "run_attempt": attempt}
         if now() >= deadline:
-            raise StationError(f"{WORKFLOW}'s main push run for {sha} has not completed after {wait} seconds; "
+            raise StationError(f"{WORKFLOW}'s main push run for {sha} has not passed {VERDICT} after {wait} seconds; "
                                "rerun this workflow ('Re-run all jobs') once it has")
         sleep(CHECKS_POLL_SECONDS)
 
@@ -741,13 +787,19 @@ def _verify_station_merge_group(sha):
     if gate_problem:
         raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {gate_problem}")
     station_problem = one_success(jobs, STATION_CHECKS)
-    if ".github/workflows/station-linux-build.yml" in called:
+    # GitHub still lists `station-linux-build.yml` in `referenced_workflows` when the caller job
+    # `Linux Station archive` was skipped (`if:` false) and none of the four child jobs ran.
+    station_caller_skipped = (
+        jobs.get("Linux Station archive") == ["skipped"]
+        and all(name not in jobs for name in STATION_CHECKS)
+    )
+    if ".github/workflows/station-linux-build.yml" in called and not station_caller_skipped:
         if station_problem is not None:
             raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {station_problem}")
         return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head,
                 "tree": tree, "first_parent": first_parent, "station_verified": True, "station_error": None}
-    # Never walk past a Station job that ran and failed/cancelled on this commit.
-    for name in STATION_CHECKS:
+    # Never walk past a Station caller or check job that ran and failed/cancelled on this commit.
+    for name in ("Linux Station archive", *STATION_CHECKS):
         conclusions = jobs.get(name)
         if conclusions and any(c not in ("skipped", "success") for c in conclusions):
             raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: "
