@@ -21,7 +21,10 @@ use conn_mcp::ThreadCredentialRequest;
 use conn_server::{
     AppState,
     auth::{AuthStore, DesktopBootstrap},
-    environment::Environment, method_table, methods::Deps, router,
+    environment::Environment,
+    method_table,
+    methods::Deps,
+    router,
     routes::mcp,
 };
 use serde_json::json;

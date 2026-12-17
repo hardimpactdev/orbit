@@ -251,10 +251,7 @@ async fn binary_ws_v3_refuses_an_ordinary_pairing_session() {
         .expect("exchange pairing code");
 
     let url = format!("ws://{}/ws?orchestrationProtocol=3", server.addr);
-    let mut req = url
-        .as_str()
-        .into_client_request()
-        .expect("valid ws url");
+    let mut req = url.as_str().into_client_request().expect("valid ws url");
     req.headers_mut().insert(
         "authorization",
         HeaderValue::from_str(&format!("Bearer {}", paired.token)).expect("valid auth header"),

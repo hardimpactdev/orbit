@@ -420,8 +420,12 @@ async fn quic_refuses_an_ordinary_pairing_session() {
     );
     conn.close(0u32.into(), b"done");
 
-    let ok = connect_three_streams(listener.local_addr(), build_client_tls(&sha), &allowed.token)
-        .await;
+    let ok = connect_three_streams(
+        listener.local_addr(),
+        build_client_tls(&sha),
+        &allowed.token,
+    )
+    .await;
     ok.conn.close(0u32.into(), b"done");
 
     listener.stop();
