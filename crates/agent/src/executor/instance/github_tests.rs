@@ -21,8 +21,6 @@ const PROJECT: &str = "orbit-test-instances";
 const INSTANCE: &str = "instance-42";
 const INSTANCE_API: &str = "/1.0/instances/instance-42?project=orbit-test-instances";
 const STATE_API: &str = "/1.0/instances/instance-42/state?project=orbit-test-instances";
-const GIT_SCRIPT: &str = "%2Fusr%2Flocal%2Flibexec%2Forbit-test-git-credential";
-const GH_SCRIPT: &str = "%2Fusr%2Flocal%2Fbin%2Fgh";
 const OLD_TOKEN: &str = "%2Fvar%2Flib%2Forbit-test%2Fgithub%2Ftoken";
 const EXEC_API: &str = "/1.0/instances/instance-42/exec?project=orbit-test-instances";
 const EXEC_LOGS: &str = "/1.0/instances/instance-42/logs/exec-output/exec_abcd";
@@ -57,7 +55,6 @@ fn guest_api(socket: &Path) -> Arc<GuestState> {
                 break;
             }
             let mut length = 0;
-            let mut mode = String::new();
             loop {
                 let mut header = String::new();
                 reader.read_line(&mut header).unwrap();
@@ -67,9 +64,6 @@ fn guest_api(socket: &Path) -> Arc<GuestState> {
                 let header = header.to_ascii_lowercase();
                 if let Some(value) = header.strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap();
-                }
-                if let Some(value) = header.strip_prefix("x-incus-mode:") {
-                    mode = value.trim().to_owned();
                 }
             }
             let mut body = vec![0; length];
@@ -93,22 +87,8 @@ fn guest_api(socket: &Path) -> Arc<GuestState> {
                 let path = target.split_once("&path=").unwrap().1;
                 let mut files = state.files.lock().unwrap();
                 match method {
-                    "HEAD"
-                        if matches!(path, "%2Fusr%2Flocal%2Flibexec" | "%2Fusr%2Flocal%2Fbin") =>
-                    {
-                        (
-                            "200 OK",
-                            "X-Incus-type: directory\r\nX-Incus-mode: 0755\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\n",
-                            "",
-                        )
-                    }
                     "DELETE" if files.remove(path).is_some() => ("200 OK", "", ""),
                     "DELETE" => ("404 Not Found", "", ""),
-                    "POST" => {
-                        assert_eq!(mode, "0755", "the helper must be executable");
-                        files.insert(path.to_owned(), body);
-                        ("200 OK", "", "")
-                    }
                     _ => panic!("unexpected typed Incus file request: {first}"),
                 }
             };
@@ -230,7 +210,9 @@ async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
     let guest = guest_api(&incus_socket);
     let local = Local::at(incus_socket.to_str().unwrap());
     remove_pushed_credentials(&local, PREFIX, PROJECT, INSTANCE).unwrap();
-    write_helpers(&local, PREFIX, PROJECT, INSTANCE).unwrap();
+    assert!(guest.files.lock().unwrap().is_empty());
+    let installed = running_guest();
+    write_helpers(&Local::at(&installed.socket()), PREFIX, PROJECT, INSTANCE).unwrap();
 
     let network = tmp.path().join("credentials.sock");
     let listener = tokio::net::UnixListener::bind(&network).unwrap();
@@ -261,15 +243,16 @@ async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
     // Run the installed bodies with their declared interpreter. A parallel fork can
     // inherit an open writer for a newly created script and make direct exec fail.
     let script = |file: &str| {
-        let content = String::from_utf8(guest.files.lock().unwrap()[file].clone()).unwrap();
+        let (_, content) = installed.guest_file(&file_url(file)).unwrap();
+        let content = String::from_utf8(content).unwrap();
         assert!(content.starts_with("#!/bin/sh\n"));
         content.replace(
             &format!("{GUEST_DIRECTORY}/{SOCKET_NAME}"),
             network.to_str().unwrap(),
         )
     };
-    let git = script(GIT_SCRIPT);
-    let gh = script(GH_SCRIPT).replace(
+    let git = script(&git_helper());
+    let gh = script(GH_WRAPPER).replace(
         "/usr/bin/gh",
         r#"/bin/sh -c 'printf "%s\n" "$GH_TOKEN" "$@"' gh"#,
     );
@@ -311,16 +294,11 @@ async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
         4,
         "the denied path reached the agent"
     );
-    let files = guest.files.lock().unwrap();
-    assert_eq!(
-        files.keys().map(String::as_str).collect::<Vec<_>>(),
-        [GH_SCRIPT, GIT_SCRIPT]
-    );
-    assert!(
-        files
-            .values()
-            .all(|body| !body.windows(4).any(|window| window == b"ghs_"))
-    );
+    for file in [git_helper(), GH_WRAPPER.to_owned()] {
+        let (owner, body) = installed.guest_file(&file_url(&file)).unwrap();
+        assert_eq!(owner, (0, 0, 0o755), "{file} is root's and executable");
+        assert!(!body.windows(4).any(|window| window == b"ghs_"));
+    }
     task.abort();
     // Wake the fake Incus listener so the fixture thread can exit.
     drop(std::os::unix::net::UnixStream::connect(&incus_socket).unwrap());
@@ -498,8 +476,13 @@ fn file_url(path: &str) -> String {
     )
 }
 
-#[test]
-fn a_restricted_clone_publishes_a_clear_gh_refusal_and_never_writes_through_a_link() {
+/// The Git credential helper's guest path for [`PREFIX`].
+fn git_helper() -> String {
+    format!("/usr/local/libexec/{PREFIX}-git-credential")
+}
+
+/// A fake Incus whose test Instance runs, with `/usr/local/bin` in place and `publish_file`'s rename answered.
+fn running_guest() -> Fake {
     let incus = Fake::new();
     incus.insert(INSTANCE_API, json!({"name": INSTANCE, "status": "Running"}));
     // `publish_file`'s rename; the fake moves the staged file itself.
@@ -508,6 +491,85 @@ fn a_restricted_clone_publishes_a_clear_gh_refusal_and_never_writes_through_a_li
         orbit_incus::fake::ExecReply::default()
     });
     incus.put_guest_file(&file_url("/usr/local/bin"), (0, 0, 0o755), b"");
+    incus
+}
+
+#[test]
+fn the_unrestricted_helpers_are_published_root_owned_and_never_written_through_a_link() {
+    let incus = running_guest();
+    let local = Local::at(&incus.socket());
+    // The seed's helper and wrapper, with an owner and mode an in-place overwrite would keep.
+    for file in [git_helper(), GH_WRAPPER.to_owned()] {
+        incus.put_guest_file(&file_url(&file), (1000, 1000, 0o700), b"seed body");
+    }
+    assert_eq!(
+        write_helpers(&local, PREFIX, PROJECT, INSTANCE).unwrap(),
+        git_helper()
+    );
+    for (file, body) in [
+        (git_helper(), helper()),
+        (GH_WRAPPER.to_owned(), gh_wrapper()),
+    ] {
+        assert_eq!(
+            incus.guest_file(&file_url(&file)),
+            Some(((0, 0, 0o755), body.into_bytes())),
+            "{file} is replaced, root's and executable"
+        );
+        let staged = format!("{}.orbit-new-", file.replace('/', "%2F"));
+        assert!(
+            incus
+                .calls()
+                .iter()
+                .any(|call| call.method == "POST" && call.target.contains(&staged)),
+            "{file} is staged beside its path and renamed into place"
+        );
+    }
+    let (owner, _) = incus.guest_file(&file_url("/usr/local/libexec")).unwrap();
+    assert_eq!(owner, (0, 0, 0o755), "the missing folder is made root's");
+
+    // A link at either path is refused, and what it points at is not written.
+    for file in [git_helper(), GH_WRAPPER.to_owned()] {
+        let incus = running_guest();
+        let local = Local::at(&incus.socket());
+        let path = FilePath::new(PROJECT, INSTANCE, &file).unwrap();
+        local
+            .make_symlink(path, "/etc/shadow", Instant::now() + WAIT)
+            .unwrap();
+        assert!(write_helpers(&local, PREFIX, PROJECT, INSTANCE).is_err());
+        assert_eq!(
+            local
+                .read_symlink(path, Instant::now() + WAIT)
+                .unwrap()
+                .as_deref(),
+            Some("/etc/shadow")
+        );
+        assert!(incus.guest_file(&file_url("/etc/shadow")).is_none());
+    }
+}
+
+#[test]
+fn a_stopped_instance_gets_fresh_root_owned_helpers_without_exec() {
+    let incus = Fake::new();
+    incus.insert(INSTANCE_API, json!({"name": INSTANCE, "status": "Stopped"}));
+    incus.on_exec(|_, argv| panic!("a stopped Instance runs no command: {argv:?}"));
+    incus.put_guest_file(&file_url("/usr/local/bin"), (0, 0, 0o755), b"");
+    incus.put_guest_file(&file_url(GH_WRAPPER), (1000, 1000, 0o700), b"seed body");
+    let local = Local::at(&incus.socket());
+    write_helpers(&local, PREFIX, PROJECT, INSTANCE).unwrap();
+    for (file, body) in [
+        (git_helper(), helper()),
+        (GH_WRAPPER.to_owned(), gh_wrapper()),
+    ] {
+        assert_eq!(
+            incus.guest_file(&file_url(&file)),
+            Some(((0, 0, 0o755), body.into_bytes())),
+        );
+    }
+}
+
+#[test]
+fn a_restricted_clone_publishes_a_clear_gh_refusal_and_never_writes_through_a_link() {
+    let incus = running_guest();
     let local = Local::at(&incus.socket());
     // The seed's wrapper, with an owner and mode an in-place overwrite would keep.
     incus.put_guest_file(&file_url(GH_WRAPPER), (1000, 1000, 0o700), b"old wrapper");

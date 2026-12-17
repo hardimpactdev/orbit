@@ -627,6 +627,11 @@ impl<'a> Container<'a> {
         Ok(wait_active(&self.project, &self.name, units)?)
     }
 
+    /// Whether the Instance's project can hold the shared package cache ([`shares_pkg_cache`]).
+    fn shares_pkg_cache(&self) -> bool {
+        shares_pkg_cache(self.nested.is_some(), instances::in_container())
+    }
+
     /// The Instance's inner volume, for a nested-fleet Instance.
     fn inner(&self) -> Option<nested::Inner> {
         self.nested.as_ref().map(|_| nested::Inner {
@@ -1173,7 +1178,7 @@ impl Machine for Container<'_> {
             super::power::ensure_awake(self.ctx, self.id, None)?;
         }
         instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
-        if !instances::in_container() {
+        if self.shares_pkg_cache() {
             instances::prepare_pkg_cache(&self.project, &self.name);
         }
         // Seed copies may still require a vanished bridge even for CLI setup steps.
@@ -1539,12 +1544,13 @@ impl Machine for Container<'_> {
     }
 
     fn run_step(&mut self, step: &Step) -> Result<(), StepFailure> {
-        let pkg_cache = instances::dev_pkg_cache_supported(
-            &orbit_incus::Local::default(),
-            instances::in_container(),
-            &instances::pool(&self.ctx.roles, FLAVOR),
-        )
-        .map_err(StepFailure::Execution)?;
+        let pkg_cache = self.shares_pkg_cache()
+            && instances::dev_pkg_cache_supported(
+                &orbit_incus::Local::default(),
+                instances::in_container(),
+                &instances::pool(&self.ctx.roles, FLAVOR),
+            )
+            .map_err(StepFailure::Execution)?;
         StepCommand {
             id: self.id,
             instance_name: Some(&self.instance_name),
@@ -1960,6 +1966,14 @@ fi
     }
 }
 
+/// Whether an Instance's project can hold the shared package cache: only the shared Instance project on a node that is
+/// not itself a container. A nested-fleet Instance (`nested`, which selects the node's nested project) never can: that
+/// project's default profile is made without the cache volume, which lives in the shared project. A node that runs in a
+/// container never mounts the cache either ([`instances::supports_idmapped_mounts`]).
+fn shares_pkg_cache(nested: bool, node_in_container: bool) -> bool {
+    !nested && !node_in_container
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1967,6 +1981,15 @@ mod tests {
     use std::process::Command;
     use std::sync::{Arc, Barrier, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn only_a_shared_project_instance_on_a_real_node_prepares_the_package_cache() {
+        assert!(shares_pkg_cache(false, false));
+        // The nested project's profile has no cache volume, even on a real node that hosts the nested fleet.
+        assert!(!shares_pkg_cache(true, false));
+        assert!(!shares_pkg_cache(false, true));
+        assert!(!shares_pkg_cache(true, true));
+    }
 
     #[test]
     fn create_order_accepts_additive_nested_fields() {

@@ -290,6 +290,8 @@ pub fn start(
         "/etc/systemd/system/multi-user.target.wants",
         |secs, argv| exec(project, name, secs, argv),
     )?;
+    // Only now that the server runs the new release are the older ones unused; a failed restart keeps them.
+    prune_releases(&client, project, name, pins::CONN_SERVER_VERSION);
     publish(project, name, conn)?;
     let environment = conn_guest::environment(conn.address())?.id;
     if let Some(src) = source.filter(|s| *s != id) {
@@ -431,6 +433,119 @@ fn install(ctx: &Context, client: &Local, project: &str, name: &str) -> Result<S
         )?;
     }
     Ok(binary)
+}
+
+/// Whether `name` has the shape of a release folder [`install`] makes under [`ROOT`]: a version such as `0.7.3`, three
+/// dot-separated runs of ASCII digits, optionally followed by `-` and a pre-release of ASCII letters, digits and dots.
+/// `current`, `.stage`, `current.new` and any other hidden or unknown entry never match.
+fn is_release_name(name: &str) -> bool {
+    let (core, pre) = match name.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (name, None),
+    };
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = core.split('.');
+    let three = (0..3).all(|_| parts.next().is_some_and(numeric)) && parts.next().is_none();
+    three
+        && pre.is_none_or(|pre| {
+            !pre.is_empty() && pre.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+        })
+}
+
+/// What [`prune_releases_with`] did: the release folders it removed and those it could not, with why.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pruned {
+    removed: Vec<String>,
+    failed: Vec<(String, String)>,
+}
+
+/// Removes every release folder under [`ROOT`] but `active`, once `current` names `active`; `current` is its link
+/// target, relative (`0.7.3`, as [`install`] writes it) or as Incus reports it, resolved (`/opt/conn-server/0.7.3`). Only an entry [`is_release_name`] accepts and `kind` reports as a directory is removed: `current`, `.stage`,
+/// hidden entries, links, regular files and unknown names stay. A failed read or removal of one entry is recorded and
+/// the rest still run.
+fn prune_releases_with(
+    active: &str,
+    current: Option<&str>,
+    entries: &[String],
+    mut kind: impl FnMut(&str) -> Result<Option<orbit_incus::FileKind>, String>,
+    mut remove: impl FnMut(&str) -> Result<(), String>,
+) -> Pruned {
+    let mut pruned = Pruned::default();
+    // Without `current` on the release just installed, the older folder may still be what serves: keep it.
+    let current = current.map(|target| {
+        target
+            .strip_prefix(ROOT)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(target)
+    });
+    if current != Some(active) || !is_release_name(active) {
+        return pruned;
+    }
+    for entry in entries {
+        if entry == active || !is_release_name(entry) {
+            continue;
+        }
+        let outcome = match kind(entry) {
+            Ok(Some(orbit_incus::FileKind::Directory)) => remove(entry).map(|()| true),
+            Ok(_) => Ok(false),
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(true) => pruned.removed.push(entry.clone()),
+            Ok(false) => {}
+            Err(error) => pruned.failed.push((entry.clone(), error)),
+        }
+    }
+    pruned
+}
+
+/// Removes the release folders older than `active` from `/opt/conn-server` after the server runs `active`, so releases
+/// do not pile up. Never fails: an error is logged as a warning, and the next start retries.
+fn prune_releases(client: &Local, project: &str, name: &str, active: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let path = |entry: &str| format!("{ROOT}/{entry}");
+    let listed = FilePath::new(project, name, ROOT)
+        .and_then(|root| client.list_files(root, deadline))
+        .and_then(|entries| {
+            let current = FilePath::new(project, name, "/opt/conn-server/current")?;
+            Ok((client.read_symlink(current, deadline)?, entries))
+        });
+    let (current, entries) = match listed {
+        Ok(listed) => listed,
+        Err(error) => {
+            tracing::warn!(%project, container = %name, code = error.code, detail = %error.detail,
+                "failed to list old Conn Server releases; continuing");
+            return;
+        }
+    };
+    let pruned = prune_releases_with(
+        active,
+        current.as_deref(),
+        &entries,
+        |entry| {
+            let release = path(entry);
+            let file = FilePath::new(project, name, &release).map_err(|e| e.detail)?;
+            client
+                .stat_file(file, deadline)
+                .map(|info| info.map(|info| info.kind))
+                .map_err(|e| format!("{}: {}", e.code, e.detail))
+        },
+        |entry| {
+            let release = path(entry);
+            let file = FilePath::new(project, name, &release).map_err(|e| e.detail)?;
+            client
+                .delete_tree(file, deadline)
+                .map(drop)
+                .map_err(|e| format!("{}: {}", e.code, e.detail))
+        },
+    );
+    for release in &pruned.removed {
+        tracing::info!(%project, container = %name, %release, "pruned old Conn Server release");
+    }
+    for (release, error) in &pruned.failed {
+        tracing::warn!(%project, container = %name, %release, %error,
+            "failed to prune old Conn Server release; continuing");
+    }
 }
 
 /// Runs Conn as its service user without recording its output in Incus logs.
@@ -876,5 +991,143 @@ mod tests {
         }
         assert!(session_id("34b47148-e42d-4eb9-ba80-136a207be51f"));
         assert!(!session_id("--all"));
+    }
+
+    #[test]
+    fn only_a_version_names_a_release_folder() {
+        for name in ["0.7.3", "10.0.12", "1.0.0-rc.1", "0.8.0-beta2"] {
+            assert!(is_release_name(name), "{name}");
+        }
+        for name in [
+            "current",
+            "current.new",
+            ".stage",
+            ".0.7.2",
+            "",
+            "0.7",
+            "0.7.3.1",
+            "v0.7.3",
+            "0.7.3-",
+            "0.7.3-rc/1",
+            "0..3",
+            "0.7.x",
+            "0.7.3 ",
+            "../0.7.3",
+        ] {
+            assert!(!is_release_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn pruning_removes_only_older_release_folders_and_survives_a_failed_removal() {
+        use orbit_incus::FileKind::{Directory, File, Symlink};
+
+        let entries: Vec<String> = [
+            "0.7.1",
+            "0.7.3",
+            "current",
+            "current.new",
+            ".stage",
+            ".0.6.0",
+            "notes",
+            "0.6.9",
+            "0.6.8",
+            "0.7.0",
+            "0.5.0",
+            "1.0.0-rc.1",
+            "0.4.0",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        // Incus reports the link's target resolved against its folder; `install` writes it relative. Both name 0.7.3.
+        for current in ["0.7.3", "/opt/conn-server/0.7.3"] {
+            let pruned = prune_releases_with(
+                "0.7.3",
+                Some(current),
+                &["0.7.2".to_owned(), "0.7.3".to_owned()],
+                |_| Ok(Some(Directory)),
+                |_| Ok(()),
+            );
+            assert_eq!(pruned.removed, ["0.7.2"], "{current}");
+        }
+        let mut stat = Vec::new();
+        let mut removed = Vec::new();
+        let pruned = prune_releases_with(
+            "0.7.3",
+            Some("0.7.3"),
+            &entries,
+            |entry| {
+                stat.push(entry.to_owned());
+                match entry {
+                    "0.6.9" => Ok(Some(Symlink)),
+                    "0.6.8" => Ok(Some(File)),
+                    "0.5.0" => Err("incus.api_failed: stat".to_owned()),
+                    "0.4.0" => Ok(None),
+                    _ => Ok(Some(Directory)),
+                }
+            },
+            |entry| {
+                removed.push(entry.to_owned());
+                if entry == "0.7.0" {
+                    Err("incus.api_failed: busy".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(
+            pruned,
+            Pruned {
+                removed: vec!["0.7.1".into(), "1.0.0-rc.1".into()],
+                failed: vec![
+                    ("0.7.0".into(), "incus.api_failed: busy".into()),
+                    ("0.5.0".into(), "incus.api_failed: stat".into()),
+                ],
+            }
+        );
+        // The active release, `current`, `.stage`, hidden and unknown names are never even read.
+        assert_eq!(
+            stat,
+            [
+                "0.7.1",
+                "0.6.9",
+                "0.6.8",
+                "0.7.0",
+                "0.5.0",
+                "1.0.0-rc.1",
+                "0.4.0"
+            ]
+        );
+        // A link and a regular file with a version's name stay.
+        assert_eq!(removed, ["0.7.1", "0.7.0", "1.0.0-rc.1"]);
+    }
+
+    #[test]
+    fn pruning_keeps_every_release_until_current_names_the_new_one() {
+        let entries = ["0.7.2".to_owned(), "0.7.3".to_owned()];
+        for current in [
+            None,
+            Some("0.7.2"),
+            Some("/opt/conn-server/0.7.2"),
+            Some("/opt/other/0.7.3"),
+            Some("/opt/conn-server/0.7.3/"),
+        ] {
+            let pruned = prune_releases_with(
+                "0.7.3",
+                current,
+                &entries,
+                |entry| panic!("{entry} read while current is {current:?}"),
+                |entry| panic!("{entry} removed while current is {current:?}"),
+            );
+            assert_eq!(pruned, Pruned::default());
+        }
+    }
+
+    #[test]
+    fn a_pruning_failure_never_fails_the_caller() {
+        // An Incus that answers no file request: listing fails, and pruning only warns.
+        let incus = orbit_incus::fake::Fake::new();
+        let client = Local::at(&incus.socket());
+        prune_releases(&client, "orbit-instances", "instance-12", "0.7.3");
     }
 }
