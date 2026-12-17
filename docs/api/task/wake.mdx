@@ -1,0 +1,105 @@
+---
+title: "task:wake"
+sidebarTitle: "task:wake"
+description: "Wake one task's sleeping task instance on request, without starting or advancing the task."
+---
+
+Wake a task's sleeping task instance so a person or an orchestrator can look at it, for example to open its agents in Station. The Gateway wakes the task instance and changes nothing else: no turn is sent, no check runs, nothing is published, and the task keeps its status and its attention flag.
+
+Orbit already wakes a task instance by itself before any step that needs it (see [A waiting task gives its room back](/concepts/tasks#a-waiting-task-gives-its-room-back)). Use `task:wake` only when you want the task instance awake and no step asks for it. Reading a task never wakes it.
+
+Read the task first. When a wake is possible, [`task:show`](/api/task/show) and [`task:list`](/api/task/list) report `hub.instance_state: asleep`, name the task instance in `hub.instance_id`, and list `wake` in `hub.available_actions`. Both are passive reads: they never wake the task instance, whoever reads and however often. Send that `hub.instance_id` with the request, so the wake can only reach the task instance you read:
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks/1/wake" \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id": "5d0c1f7e-2b8a-4c1e-9f3d-8a6b7c2e4f10", "instance_id": 42}'
+```
+
+## Request
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `request_id` | UUID | Your identifier for this request. Repeat it to retry safely. It must not be the nil UUID. |
+| `instance_id` | integer, 1 or more | The task instance to wake, as `hub.instance_id` named it on the read. The wake is refused when the task's task instance is another one by now. |
+
+Both fields are required, and the body takes no other field. The MCP tool `task-wake` takes the same two fields with `task`: `{"task": 1, "request_id": "...", "instance_id": 42}`.
+
+## Who can wake a task
+
+The caller needs Gateway access, as for the other task lifecycle commands, and the node access that [`instance:wake`](/api/instance/wake) needs on the task instance's node (see [Authentication](/api/overview#authentication)). Read access alone never allows a wake. A caller without both is refused with `403` and never sees `wake` on a read. A caller with Gateway access but without node access still reads the task's `hub.instance_state`.
+
+## Which tasks qualify
+
+The Gateway checks every condition again under the task lock, so a state that changed after the read is never acted on:
+
+- The record is a top-level task that has not ended.
+- The task holds a task instance, and the Instance record still matches the task's binding: same Project, node and name, a restricted copy, not a production Instance.
+- The task instance is `active` and its power is known.
+- The task instance's ID is the `instance_id` of the request.
+
+Hub offers `wake` for a Linux task instance only. A macOS task VM never sleeps, so a request for it answers at once without a wake. A task whose `hub.instance_state` is `unassigned`, `creating`, `failed`, `removing`, `missing` or `unknown`, and an ended task, are refused with `409 tasks.instance_unavailable`. So is a task instance that was replaced since the read, even when the new one has the same name, node and Project: its ID differs from the `instance_id` you sent, and IDs are never reused. A refusal records nothing.
+
+A task instance that is still being created is never wakeable, including the short time before the Gateway records it on the task. During that time the task reads `hub.instance_state: creating` with `hub.instance_id: null`, and no `wake` action. Such a request is refused `409 tasks.instance_unavailable` too.
+
+## Outcomes
+
+Every accepted request returns `202 Accepted` with a `tasks.wake` Operation, the same Operation kind Orbit uses for its own wakes. A task has at most one wake at a time, so concurrent and repeated requests never start a second one.
+
+| Task instance when the request arrives | HTTP | MCP `task-wake` | What happens |
+| --- | --- | --- | --- |
+| `asleep`, nothing holds it | `202` with a new `tasks.wake` Operation | `isError: false`, `{"operation": {...}, "poll": {...}}` with the same Operation | The task instance wakes. The result's `outcome` is `woken`. |
+| `waking`: a wake is already running | `202` with that running Operation | Same Operation | No second wake. An explicit and an automatic wake share it. |
+| `waking`: a step requested a wake that has not started | `202` with the new `tasks.wake` Operation | Same Operation | This starts the wake the step waits for, so the step resumes when it ends. |
+| A macOS task VM, which never sleeps | `202` with a `tasks.wake` Operation that has already succeeded | Same Operation | Nothing is sent to the node. `outcome` is `never_sleeps`. |
+| `awake`, nothing holds it | `202` with a `tasks.wake` Operation that has already succeeded | Same Operation | Nothing is sent to the node. `outcome` is `already_awake`. |
+| Held by another Operation, such as a sleep or a deploy | `409 instance.lifecycle_busy` | `isError: true`, status `409`, same code | Nothing is recorded. Repeat once it ends. |
+| Not eligible (see above), or another task instance than `instance_id` | `409 tasks.instance_unavailable` | `isError: true`, status `409`, same code | Nothing is recorded. |
+| `request_id` already used for another task or another `instance_id` | `409 tasks.idempotency_conflict` | `isError: true`, status `409`, same code | Nothing is recorded. |
+| The Gateway cannot record the wake | `500 internal` | `isError: true`, status `500`, same code | The Operation fails, nothing is sent to the node, and the same `request_id` starts the wake once on a retry. |
+
+The Operation's result names `task_id`, `instance_id` and `outcome`. Poll [`operation:show`](/api/operation/show) with its ID until it ends. A wake is ready when the task instance is awake and its Conn Server answers.
+
+An awake task instance can still be waiting for setup or for Station. `hub.setup` and `hub.station` on [`task:show`](/api/task/show) report those separately.
+
+## What the wake never does
+
+A wake that only `task:wake` asked for never moves the task on. It sends no agent turn, runs no Project check, starts no publication or merge round, and leaves a `wake_failed` flag in place; [`task:start`](/api/task/start) stays the way to resume a step that waits. If a step asked for the same wake meanwhile, that step resumes when the wake ends, exactly as it would without `task:wake`.
+
+The explicit wake does not put the task instance back to sleep when it ends. It stays awake until the next point where Orbit parks a task that only waits, the next Gateway start, or an [`instance:sleep`](/api/instance/sleep).
+
+## Retries and failures
+
+`request_id` makes the request safe to repeat. A request is the same one when `request_id`, the task and `instance_id` all match, and the comparison of `request_id` ignores letter case. The same request returns the Operation it first returned, after a lost response or a Gateway restart, and starts nothing again. That holds when the Operation failed, or when the task changed since. The same `request_id` on another task, or with another `instance_id`, returns `409 tasks.idempotency_conflict`, records nothing and never shows the other request's result.
+
+The Gateway records the wake and your `request_id` together, before anything is sent to the node. When it cannot record them, for example because of a database failure, the Operation ends `failed`, the request answers with that error (`500 internal` for a database failure), and nothing is sent to the node. Send the same `request_id` again: it starts one new Operation, and exactly one wake. When a Gateway restart cuts off a wake Operation, the same `request_id` replays it as `failed`. Send a new `request_id` to try again while the task instance still qualifies.
+
+A wake that fails ends its Operation `failed` with the wake's error, such as `instance.wake_failed`. The task is not flagged, because no step waited for the wake. To try again, send a new `request_id` while the task still qualifies. When a step shared the failed wake, that task is flagged `wake_failed` as usual.
+
+The Gateway also checks the task instance again when the wake job runs, just before it sends the wake to the node. When the task now holds another task instance, the Operation ends `failed` with `tasks.instance_unavailable` and nothing is sent to the node.
+
+## Behavior
+
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Competing commands**: `task:wake` takes the same task lock as start, cancel, complete, finish, publication, merge steps and correction requests. While one of them holds the task, `task:wake` answers `409 extension.busy`.
+- **Live events**: The task's `task.updated` event follows the start of a wake and its end, so Hub sees `waking` and then the new state. Events never carry `hub.available_actions`, and watching them never wakes the task instance.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-wake` when `tasks` is enabled. Every row of the tables on this page returns the same status, code and Operation over HTTP and MCP.
+
+## Flow
+
+<div className="flow-at" data-chart="task/wake"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access or node access to the task instance's node. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `extension.busy` | Another task command holds the task, or another delivery of the same `request_id` is in progress. |
+| `409` | `tasks.subtask_lifecycle` | The record is a subtask; wake its top-level task. |
+| `409` | `tasks.instance_unavailable` | The task has ended, never had a task instance, or its task instance is being created (also before the task records it), failed, is being removed, is missing, cannot be verified, or is not the task instance `instance_id` names. The same code ends a wake Operation whose task instance changed before the wake reached the node. |
+| `409` | `instance.lifecycle_busy` | Another Operation, such as a sleep or a deploy, holds the task instance. |
+| `409` | `tasks.idempotency_conflict` | `request_id` was already used for another task or another `instance_id`. |
+| `422` | `validation_failed` | Invalid task ID, a missing, invalid or nil `request_id`, a missing, null, non-integer or `instance_id` below 1, or a field that `task:wake` does not take. |
+| `500` | `internal` | The Gateway could not record the wake. The Operation fails and nothing is sent to the node. |

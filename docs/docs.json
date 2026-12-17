@@ -460,6 +460,7 @@
               "api/task/complete",
               "api/task/request-changes",
               "api/task/resolve-conflicts",
+              "api/task/wake",
               "api/task/agent-list",
               "api/model-price/list",
               "api/model-price/create"

@@ -78,7 +78,8 @@ sequenceDiagram
     %%> - every step that talks to the task instance asks one helper first: each agent turn (a fix-up round from trusted feedback, a merge round, a correction from `task:request-changes`, a turn resent by `task:start`), a merge round's fetch of the base, the Project check, and the export that starts a publication or republication, also the one `task:complete` runs for a held approval today
     %%> - nothing waits for a wake while it holds the task lock or the task instance: the step only reads the task instance's facts under the task lock, and a step that needs a wake records that and returns, so its caller lets go of the task lock at once
     %%> - a turn the review round guard holds (`review_limit`) is no step yet: no dispatch, wake end or Gateway start sends it or wakes the task instance for it; `task:start` releases the one round first, then wakes the task instance if it sleeps, and the wake's end sends that turn
-    %%> - opening a parked task in Station does not wake it: `task:show` reports the power without waking
+    %%> - opening a parked task in Station does not wake it: `task:show` reports the power without waking, and `hub.instance_state` reads `waking` for as long as a wake is requested or running, whoever asked for it; a sleep or a deploy that holds the task instance never reads `waking`
+    %%> - an explicit `task:wake` (see `task/wake`) uses the same `tasks.wake` Operation and wake key: a step that comes while an explicit wake runs records its wake request and resumes when that wake ends, and an explicit request that comes while this wake runs gets this Operation back. The explicit request alone records no step, so it resumes nothing. The automatic wake takes no `instance_id`: it belongs to the step that needs the task, and only the explicit request names a task instance
     G->>D: Read the task instance's facts<br/>awake · asleep · held by an Operation · no lock taken
     alt task instance awake and no Operation holds it
       G->>D: Clear a wake_failed flag<br/>also after an operator's own wake
@@ -108,6 +109,7 @@ sequenceDiagram
         %%> - the resumed step of a conflict round fetches its pinned base first; after it lets go of the task lock, the wake asks the merge queue to look at a waiting task's pull request again
         %%> - the node's Conn relay follows the task instance again once it is recorded awake: a turn sent right after the wake is observed to its settle, because the relay's first read of the Conn Server replays the turn's end and then waits for its work to settle
         %%> - once the step ends with the task only waiting again, the park above runs again
+        %%> - a wake that only `task:wake` asked for resumes no step and does not look at parking (see `task/wake`)
       else wake fails or the task instance is not ready
         I--xG: 503 instance.wake_failed<br/>the wake's error
         G->>D: Flag needs_attention<br/>wake_failed · the wake's error · step kept

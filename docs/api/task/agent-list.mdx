@@ -15,7 +15,7 @@ curl -s "$GATEWAY/api/v1/tasks/1/agents"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
-- **Pull-only usage**: Usage is pulled from Conn Server through `orbit-agent` on demand or at turn boundaries—no periodic blind polling.
+- **Pull-only usage**: Usage and line diffs are pulled from Conn Server through `orbit-agent` at workflow checkpoints only (an agent's turn ends, a subtask is approved, the task completes), with no periodic polling. This read returns what the last checkpoint stored: it never pulls metrics, opens a Conn session or wakes the task instance, however often it runs.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-agent-list` when `tasks` is enabled.
 
 ## Error codes
