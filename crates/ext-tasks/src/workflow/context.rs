@@ -107,7 +107,7 @@ pub(super) async fn gather(
         (Some(candidate), Some(rejected)) if !pins.round && rejected != candidate => {
             let findings = match store::review(group.id, work.id, rejected).await?.verdict {
                 Verdict::ChangesRequested { blocking_findings } => blocking_findings,
-                Verdict::Approved { .. } => Vec::new(),
+                Verdict::Approved { .. } | Verdict::Blocked { .. } => Vec::new(),
             };
             Some((rejected.clone(), findings))
         }

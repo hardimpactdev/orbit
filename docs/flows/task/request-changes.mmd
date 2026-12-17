@@ -90,6 +90,12 @@ sequenceDiagram
         %%> What it does:
         %%> - no fourth implementer turn is sent; the task stays `running` in its correction, nothing is published and no approval is current
         %%> - `task:start` sends the held turn with the last findings and the correction's feedback for one more round, the count kept at three; `task:cancel` ends the task (see `task/lifecycle`)
+      else blocked: the reviewer could not verify the candidate
+        I-->>G: Review receipt<br/>blocked · capability · reason · required evidence
+        G->>D: Keep the candidate and flag needs_attention<br/>review_blocked · correction kept · no round counted
+        %%> What it does:
+        %%> - no implementer turn is sent, the round count does not change, and nothing is held or published; the task stays `reviewing` in its correction
+        %%> - `task:start` sends the same fresh reviewer of this round its held turn on the same candidate, with the correction's feedback and what blocked the last review (see `task/lifecycle`)
       else approved
         I-->>G: Review receipt<br/>approved on the checked commit
         G->>D: Hold the new candidate<br/>waiting_for_review · new review_approval_id

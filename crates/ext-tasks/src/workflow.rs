@@ -275,7 +275,18 @@ struct Workflow {
     /// The review round guard of the current piece of work.
     #[serde(default, skip_serializing_if = "ReviewRounds::is_unset")]
     review: ReviewRounds,
+    /// The reviewer could not verify the candidate. The reviewer turn queued on the same candidate waits for
+    /// `task:start`, flagged `review_blocked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked: Option<BlockedReview>,
     step: Step,
+}
+
+/// What blocked the last review of the candidate, as its `blocked` receipt named it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BlockedReview {
+    commit: Commit,
+    capability: String,
 }
 
 /// The review rounds of one piece of work: the current subtask, or the task itself when it has none. A new piece of
@@ -712,7 +723,7 @@ impl ActiveAgent {
                 for (id, file) in &files {
                     let read = match &self.candidate {
                         None => receipt::read(file).map(|d| Transition::Deliver((*id).clone(), d)),
-                        Some(expected) => receipt::read::<Review>(file).and_then(|review| {
+                        Some(expected) => receipt::read_review(file).and_then(|review| {
                             if &review.commit == expected {
                                 Ok(Transition::Review((*id).clone(), review))
                             } else {
@@ -928,6 +939,7 @@ async fn queue_with(
         review_approval_id: None,
         correction: None,
         review: ReviewRounds::default(),
+        blocked: None,
         step,
     })
 }
@@ -1075,6 +1087,17 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
 /// unchanged candidate refusal it queues one new implementer turn with the refusal and the last findings, instead of
 /// checking the same commit again. Returns whether it changed the workflow.
 async fn resume_review_guard(task: i64, group: &Row, workflow: &mut Workflow) -> HostResult<bool> {
+    if let Some(blocked) = workflow.blocked.take() {
+        // The reviewer turn queued on the blocked candidate: it reviews the same commit, and counts no round.
+        let Step::Agent(active) = &workflow.step else {
+            return Err(blocked_without_review());
+        };
+        if active.candidate.as_ref() != Some(&blocked.commit) {
+            return Err(blocked_without_review());
+        }
+        store::state(active.id, AgentState::Working).await?;
+        return Ok(true);
+    }
     if workflow.review.held {
         workflow.review.held = false;
         if let Step::Agent(active) = &mut workflow.step {
@@ -1131,6 +1154,14 @@ async fn resume_review_guard(task: i64, group: &Row, workflow: &mut Workflow) ->
     Ok(true)
 }
 
+/// A `review_blocked` workflow whose step is not the reviewer turn on the blocked candidate. Orbit never saves one.
+fn blocked_without_review() -> Refusal {
+    Refusal::conflict(
+        "tasks.review_blocked_unavailable",
+        "The blocked review has no reviewer turn on its candidate commit, so task:start cannot review that commit again. Cancel the task.",
+    )
+}
+
 /// A conflict round's follow-up implementer prompt keeps the round's two pinned commits in view.
 fn with_merge_round(prompt: String, round: Option<&MergeRound>) -> String {
     match round {
@@ -1144,7 +1175,7 @@ async fn refusal_prompt(task: i64, work: i64, rejected: &Commit) -> HostResult<S
     let review = store::review(task, work, rejected).await?;
     let findings = match &review.verdict {
         Verdict::ChangesRequested { blocking_findings } => blocking_findings.as_slice(),
-        Verdict::Approved { .. } => &[],
+        Verdict::Approved { .. } | Verdict::Blocked { .. } => &[],
     };
     Ok(format!(
         "{NOTHING_CHANGED} The reviewer requested changes on {}.\n\n{}",
@@ -1447,8 +1478,8 @@ fn dispatch_inner<'a>(
             let Step::Agent(active) = &workflow.step else {
                 return Ok(Ok(first_accepted));
             };
-            // A turn the review round limit holds waits for `task:start`.
-            if workflow.review.held {
+            // A turn the review round limit or a blocked review holds waits for `task:start`.
+            if workflow.review.held || workflow.blocked.is_some() {
                 return Ok(Ok(first_accepted));
             }
             let Turn::Pending {
@@ -2008,6 +2039,7 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             (AgentState::Failed, "The task instance could not be woken.")
         }
         AttentionReason::ReviewLimit => (AgentState::Idle, REVIEW_LIMIT_MESSAGE),
+        AttentionReason::ReviewBlocked => (AgentState::Idle, REVIEW_BLOCKED_MESSAGE),
         // Flagged by the pull request's merge, never by an agent's event.
         AttentionReason::CleanupFailed | AttentionReason::PullRequestMerged => {
             (AgentState::Idle, "The task's pull request merged.")
@@ -2043,6 +2075,40 @@ fn findings_prompt(commit: &Commit, findings: &[Finding]) -> String {
         commit.as_str(),
         findings_list(findings)
     )
+}
+
+/// The `review_blocked` message a restart flags again when the original one is gone.
+const REVIEW_BLOCKED_RESUME: &str = "The reviewer could not verify the candidate commit: a capability or environment it needs is missing. Use task:start to review the same commit again once the capability is available.";
+
+const REVIEW_BLOCKED_MESSAGE: &str = "The reviewer could not verify the candidate commit: a capability or environment it needs is missing.";
+
+/// The longest blocked capability shown, in UTF-8 bytes.
+const MAX_BLOCKED_CAPABILITY: usize = 120;
+/// The longest blocked reason shown, in UTF-8 bytes.
+const MAX_BLOCKED_REASON: usize = 600;
+/// The longest required evidence entry shown, in UTF-8 bytes.
+const MAX_BLOCKED_EVIDENCE: usize = 300;
+/// The required evidence entries shown; the rest are counted.
+const BLOCKED_EVIDENCE_SHOWN: usize = 8;
+
+/// A blocked review's capability, reason and required evidence, one bounded line each, without control characters.
+fn blocker(capability: &str, reason: &str, required_evidence: &[String]) -> String {
+    let mut out = format!(
+        "- Missing capability: {}\n- Reason: {}\n- Required evidence:\n",
+        receipt::clip(capability, MAX_BLOCKED_CAPABILITY),
+        receipt::clip(reason, MAX_BLOCKED_REASON),
+    );
+    for item in required_evidence.iter().take(BLOCKED_EVIDENCE_SHOWN) {
+        let _ = writeln!(out, "  - {}", receipt::clip(item, MAX_BLOCKED_EVIDENCE));
+    }
+    if let Some(more) = required_evidence
+        .len()
+        .checked_sub(BLOCKED_EVIDENCE_SHOWN)
+        .filter(|more| *more > 0)
+    {
+        let _ = writeln!(out, "  - ({more} more)");
+    }
+    out
 }
 
 /// Applies a verdict Tasks accepted: once per review receipt, as the reviewer's step ends.
@@ -2091,6 +2157,63 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 .await?;
             }
             next.review = review;
+            *workflow = next;
+        }
+        Verdict::Blocked {
+            capability,
+            reason,
+            required_evidence,
+        } => {
+            // Neither an approval nor a rejection: the candidate, the round count and the rejected commit stay.
+            let work = tasks::find(workflow.work).await?;
+            let blocker = blocker(&capability, &reason, &required_evidence);
+            let instruction = format!(
+                "{}\n\nAn earlier review of this commit could not verify it, and the task waited until an operator resumed it. That reviewer reported:\n{blocker}If the missing capability is still unavailable, write a blocked review receipt again.",
+                review_instruction(
+                    task,
+                    &receipt.commit,
+                    workflow.correction.as_ref(),
+                    workflow.merge_round.as_ref()
+                )
+                .await?,
+            );
+            let mut next = queue_with(
+                &group,
+                &work,
+                workflow.orchestration,
+                Role::Reviewer,
+                Some(receipt.commit.clone()),
+                &instruction,
+                None,
+                workflow.pins(),
+            )
+            .await?;
+            if let Step::Agent(active) = &next.step {
+                store::state(active.id, AgentState::Idle).await?;
+            }
+            next.checked_mode = workflow.checked_mode;
+            next.merge_round = workflow.merge_round.take();
+            next.conflict_implementer = workflow.conflict_implementer.take();
+            next.feedback_base = workflow.feedback_base.take();
+            next.interactive = workflow.interactive.take();
+            next.correction = workflow.correction.take();
+            next.review = std::mem::take(&mut workflow.review);
+            next.blocked = Some(BlockedReview {
+                commit: receipt.commit.clone(),
+                capability: receipt::clip(&capability, MAX_BLOCKED_CAPABILITY),
+            });
+            let message = format!(
+                "{} Candidate {}:\n{blocker}Use task:start to review the same commit again once the capability is available.",
+                REVIEW_BLOCKED_MESSAGE,
+                receipt.commit.as_str(),
+            );
+            tasks_store::flag(
+                task,
+                AttentionReason::ReviewBlocked,
+                Some(&message),
+                Utc::now(),
+            )
+            .await?;
             *workflow = next;
         }
         Verdict::Approved { .. } => {
@@ -2455,6 +2578,18 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
                     operation: None,
                     reason: AttentionReason::ReviewLimit,
                     message: REVIEW_LIMIT_MESSAGE,
+                }
+            });
+        }
+        // A reviewer turn a blocked review holds waits for `task:start`, also after a restart.
+        Step::Agent(_) if workflow.blocked.is_some() => {
+            return Ok(if attention == Some(AttentionReason::ReviewBlocked) {
+                Recovery::None
+            } else {
+                Recovery::Flag {
+                    operation: None,
+                    reason: AttentionReason::ReviewBlocked,
+                    message: REVIEW_BLOCKED_RESUME,
                 }
             });
         }
@@ -3232,37 +3367,26 @@ async fn checking(task: i64, handoff: i64, commit: &Commit) -> HostResult<Workfl
     Ok(workflow)
 }
 
-async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> HostResult<()> {
-    let group = tasks::find(task).await?;
-    let work = tasks::find(workflow.work).await?;
+/// The reviewer's instruction for checked commit `commit`, with its correction or conflict round.
+async fn review_instruction(
+    task: i64,
+    commit: &Commit,
+    correction: Option<&CorrectionRound>,
+    merge_round: Option<&MergeRound>,
+) -> HostResult<String> {
     let mut instruction = format!(
         "Independently review checked commit {}. Use the review receipt to record your verdict.",
         commit.as_str()
     );
-    let mut correction = workflow.correction;
-    if let Some(round) = &mut correction {
+    if let Some(round) = correction {
         let _ = write!(
             instruction,
             "\n\nThis is correction round {} of an approved task. Review the whole combined candidate on this branch, not only the latest change, against the requested correction and the prior approved candidate.\n\n{}",
             round.round,
             crate::correction::context(task, round).await?,
         );
-        if !round.reviewer_started {
-            // A fresh, independent reviewer: a new conversation, never the one that approved the prior candidate.
-            let reviewer = store::agent_for(
-                group.id,
-                work.id,
-                Role::Reviewer,
-                Role::Reviewer.scope(workflow.orchestration),
-            )
-            .await?;
-            let prior = store::agent(reviewer).await?;
-            crate::correction::record_prior_reviewer(task, round, &prior.view(group.id)).await?;
-            store::new_conversation(reviewer).await?;
-            round.reviewer_started = true;
-        }
     }
-    if let Some(round) = &workflow.merge_round {
+    if let Some(round) = merge_round {
         let _ = write!(
             instruction,
             "\n\nThis commit resolves a merge conflict: it must merge the published head {} with the base {} of {}. Review the whole merge, including how each conflict was resolved.",
@@ -3270,6 +3394,38 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
             round.base.as_str(),
             round.base_branch,
         );
+    }
+    Ok(instruction)
+}
+
+async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> HostResult<()> {
+    let group = tasks::find(task).await?;
+    let work = tasks::find(workflow.work).await?;
+    let instruction = review_instruction(
+        task,
+        &commit,
+        workflow.correction.as_ref(),
+        workflow.merge_round.as_ref(),
+    )
+    .await?;
+    let mut correction = workflow.correction;
+    if let Some(round) = &mut correction
+        && !round.reviewer_started
+    {
+        // A fresh, independent reviewer: a new conversation, never the one that approved the prior candidate.
+        let reviewer = store::agent_for(
+            group.id,
+            work.id,
+            Role::Reviewer,
+            Role::Reviewer.scope(workflow.orchestration),
+        )
+        .await?;
+        let prior = store::agent(reviewer).await?;
+        crate::correction::record_prior_reviewer(task, round, &prior.view(group.id)).await?;
+        store::new_conversation(reviewer).await?;
+        round.reviewer_started = true;
+    }
+    if let Some(round) = &workflow.merge_round {
         // A fresh, independent reviewer for the round: never the conversation that approved the conflicted head. The
         // earlier reviewer's conversation stays with the round.
         if !crate::conflict::reviewer_started(task, round).await? {
@@ -4078,6 +4234,9 @@ mod tests;
 
 #[cfg(test)]
 mod review_guard_tests;
+
+#[cfg(test)]
+mod blocked_review_tests;
 
 #[cfg(test)]
 mod wake_tests;

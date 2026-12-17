@@ -1501,6 +1501,59 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
     assert!(turn_accepted(&workflow));
 }
 
+#[laravel::test(app = app)]
+async fn a_reviewer_turn_held_by_a_blocked_review_wakes_nothing_until_task_start_releases_it(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let candidate = Commit::parse(&format!("{:040x}", 7)).unwrap();
+    // The reviewer could not verify the candidate: its next review of the same commit is held for task:start.
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review again.",
+    )
+    .await
+    .unwrap();
+    workflow.blocked = Some(BlockedReview {
+        commit: candidate.clone(),
+        capability: "gateway_api".into(),
+    });
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::ReviewBlocked,
+        Some(REVIEW_BLOCKED_RESUME),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+
+    dispatch_with_host(&host, group.id).await.unwrap();
+    reconcile(&host).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+
+    // task:start releases the review: the task instance is woken first, then the reviewer turn goes out.
+    start(&host, group.id).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert_eq!(workflow.blocked, None);
+    assert!(turn_accepted(&workflow));
+    assert!(matches!(
+        &workflow.step,
+        Step::Agent(ActiveAgent { candidate: Some(kept), .. }) if *kept == candidate
+    ));
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
+}
+
 /// An interactive task on its task instance with its first turn queued, as `task:start` leaves it.
 async fn interactive_started() -> Row {
     tasks_store::sql(

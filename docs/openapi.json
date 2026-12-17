@@ -30659,6 +30659,7 @@
               "start_failed",
               "wake_failed",
               "review_limit",
+              "review_blocked",
               "cleanup_failed",
               "pull_request_merged"
             ]
