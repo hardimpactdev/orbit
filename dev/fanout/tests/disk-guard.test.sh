@@ -137,4 +137,15 @@ out=$(run_noslot "$fake_proc/mounts" 2>/dev/null); rc=$?
 check "dev/cargo.sh without flock passes zero arguments" "$out" "0|"
 check "dev/cargo.sh without flock keeps the zero-argument exit status" "$rc" 7
 
+# --- 5. a --target-dir after `--` belongs to the program cargo runs, so dev/cargo.sh passes it through ---
+out=$(run_noslot "$fake_proc/mounts" run -- --target-dir /tmp/output --target-dir=/tmp/output "" 2>/dev/null); rc=$?
+check "dev/cargo.sh ignores --target-dir after --" "$out" "6|run|--|--target-dir|/tmp/output|--target-dir=/tmp/output||"
+check "dev/cargo.sh keeps cargo's exit status after --" "$rc" 7
+
+out=$(run_noslot "$fake_proc/mounts" run --target-dir /tmp/output -- --target-dir /tmp/output 2>&1); rc=$?
+check "dev/cargo.sh refuses --target-dir on tmpfs before --" "$rc" 2
+
+out=$(run_noslot "$fake_proc/mounts" run --target-dir=/tmp/output -- x 2>&1); rc=$?
+check "dev/cargo.sh refuses --target-dir= on tmpfs before --" "$rc" 2
+
 exit "$fail"

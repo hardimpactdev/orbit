@@ -43,8 +43,10 @@ check_not_tmpfs() {
   esac
 }
 check_not_tmpfs "${CARGO_TARGET_DIR:-}"
+# Arguments after the first `--` belong to the program cargo runs, not to cargo, so the scan stops there.
 prev=""
 for arg in "$@"; do
+  [ "$arg" = "--" ] && [ "$prev" != "--target-dir" ] && break
   if [ "$prev" = "--target-dir" ]; then
     check_not_tmpfs "$arg"
   elif [[ "$arg" == --target-dir=* ]]; then
