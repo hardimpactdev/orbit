@@ -90,6 +90,22 @@ async fn navigate(cx: &mut TestAppContext, app: &Entity<ConnApp>, action: Histor
     });
 }
 
+/// Waits, bounded, for a history page the last step requested; returns whether one was.
+fn settle_requested_page(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> bool {
+    let requested = cx.read(|cx| {
+        app.read(cx)
+            .selected_timeline()
+            .is_some_and(|t| t.loading_earlier || t.loading_newer)
+    });
+    if requested {
+        wait_until(cx, app, "the requested history page", |app, _| {
+            app.selected_timeline()
+                .is_some_and(|t| !t.loading_earlier && !t.loading_newer)
+        });
+    }
+    requested
+}
+
 #[gpui_kit::test]
 async fn offline_pages_return_after_eviction_and_new_events(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
@@ -353,12 +369,16 @@ async fn contiguous_turn_idx_pagination_via_turns_sqlite_in_gpui_history(cx: &mu
 /// Verifies that continuous upward scrolling across merged WorkGroup page boundaries retains
 /// all loaded messages (no tail eviction, `has_newer_history == false`) and scrolling back down
 /// glides smoothly to the tail with zero `HistoryAction::Newer` refetches or evictions.
-#[gpui_kit::test]
-async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
+/// Mounts the app on a 320-item thread whose dense `dynamic_tool` runs make `MAX_ROWS` (75) split
+/// a `WorkGroup` on several page boundaries, and draws its first page.
+fn mount_workgroup_thread(
     cx: &mut TestAppContext,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    Entity<ConnApp>,
+    tempfile::TempDir,
 ) {
-    use gpui_kit::{AppContext as _, ScrollDelta, point, test::TestWindowExt as _};
-    cx.executor().allow_parking();
+    use gpui_kit::{AppContext as _, test::TestWindowExt as _};
     let dir = tempfile::tempdir().expect("db");
     let db = dir.path().join("threads.sqlite3");
     let (window, app) = crate::ui_tests::mount_app(cx);
@@ -433,6 +453,16 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
     })
     .expect("initial render");
     cx.run_until_parked();
+    (window, app, dir)
+}
+
+#[gpui_kit::test]
+async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{AppContext as _, ScrollDelta, point, test::TestWindowExt as _};
+    cx.executor().allow_parking();
+    let (window, app, _dir) = mount_workgroup_thread(cx);
 
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
     let newer_requests = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -469,6 +499,16 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
         })
         .expect("render after async");
         cx.run_until_parked();
+        // A requested page arrives from the device thread: wait for it, so the steps cannot
+        // outrun paging. A step that requested nothing goes on at once.
+        let fetched = settle_requested_page(cx, &app);
+        if fetched {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+            })
+            .expect("render after the page");
+            cx.run_until_parked();
+        }
 
         let (has_more, has_newer, min_ord, max_ord, pos) = cx.read(|cx| {
             let a = app.read(cx);
@@ -508,6 +548,10 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
         assert!(
             min_ord <= prev_min_ord,
             "step {step}: upward scroll must monotonically load older items (min_ord jumped {prev_min_ord} -> {min_ord})"
+        );
+        assert!(
+            !fetched || min_ord < prev_min_ord || !has_more,
+            "step {step}: a settled page moves the older edge ({prev_min_ord} -> {min_ord})"
         );
         prev_min_ord = prev_min_ord.min(min_ord);
         if !has_more {
@@ -567,4 +611,84 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
         cx.read(|cx| chat.read(cx).reading_position().is_none()),
         "scrolling back to the bottom must re-engage tail-follow and hide the Latest pill"
     );
+}
+
+/// A held older page is requested once however often the reader keeps scrolling, and the older
+/// edge moves once it is released.
+#[gpui_kit::test]
+async fn a_held_older_page_is_requested_once_while_scrolling_continues(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, ScrollDelta, point, test::TestWindowExt as _};
+    cx.executor().allow_parking();
+    let (window, app, _dir) = mount_workgroup_thread(cx);
+    let (release, held) = futures::channel::oneshot::channel();
+    let first = cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.threads.history.hold_next_read = Some(held);
+            app.threads.history.older_reads
+        })
+    });
+    let start = cx.read(|cx| span(app.read(cx)).start);
+    let mut requested_at = None;
+    for step in 0..20 {
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "chat-timeline-scroll",
+                ScrollDelta::Pixels(point(px(0.0), px(120.0))),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("scroll up");
+        cx.run_until_parked();
+        let (requests, held_taken, loading, has_newer, edge, last) = cx.read(|cx| {
+            let app = app.read(cx);
+            let t = app.selected_timeline().expect("timeline");
+            let range = span(app);
+            (
+                app.threads.history.older_reads - first,
+                app.threads.history.hold_next_read.is_none(),
+                t.loading_earlier,
+                t.has_newer_history,
+                range.start,
+                range.end,
+            )
+        });
+        assert!(
+            requests <= 1,
+            "step {step}: {requests} older pages in flight"
+        );
+        assert_eq!(
+            held_taken,
+            requests == 1,
+            "step {step}: the older page is the held read"
+        );
+        assert!(!has_newer, "step {step}: no newer page is evicted");
+        assert_eq!(last, 320, "step {step}: the tail stays loaded");
+        if requests == 1 {
+            requested_at.get_or_insert(step);
+            assert!(loading, "step {step}: the held page is still loading");
+            assert_eq!(
+                edge, start,
+                "step {step}: no progress while the page is held"
+            );
+        }
+    }
+    let requested_at = requested_at.expect("scrolling requested an older page");
+    assert!(requested_at < 19, "scrolling continued after the request");
+    release.send(()).expect("release the held page");
+    wait_until(cx, &app, "the released page", |app, _| {
+        app.selected_timeline()
+            .is_some_and(|t| !t.loading_earlier && !t.loading_newer)
+    });
+    let (requests, range) = cx.read(|cx| {
+        let app = app.read(cx);
+        (app.threads.history.older_reads - first, span(app))
+    });
+    assert_eq!(requests, 1, "one older page for the whole held stretch");
+    assert!(
+        range.start < start,
+        "the released page moves the older edge ({start} -> {})",
+        range.start
+    );
+    assert_eq!(range.end, 320, "the tail stays loaded");
 }
