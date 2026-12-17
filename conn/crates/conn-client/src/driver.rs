@@ -51,6 +51,19 @@ const MAX_MISSED_PONGS: u8 = 2;
 /// Without it, a server that accepts the socket but never answers the upgrade (a restarting
 /// server behind a TCP forward) holds the driver forever, and every queued call with it.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Head start given to QUIC before concurrently racing a binary WS v3 handshake.
+/// Healthy LAN/WireGuard QUIC settles well within 250 ms without opening a TCP socket;
+/// blackholed UDP falls over to WS v3 at 250 ms instead of stalling for seconds.
+const QUIC_HEAD_START: Duration = Duration::from_millis(250);
+/// Maximum duration a QUIC connect attempt may spend before failing as a transport error.
+const QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long to skip QUIC after a transport-level UDP failure on the same endpoint descriptor.
+/// Cleared immediately on explicit reconnect or wake/foreground/path-change probe.
+const UDP_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Bounded liveness probe window on wake, foreground, or network-path changes.
+/// A healthy socket answers the ping well inside 1.5 s (zero teardown); a dead/blackholed
+/// socket triggers an immediate 0-backoff reconnect instead of stalling for 10-15 s.
+const PROBE_DEADLINE: Duration = Duration::from_millis(1500);
 /// How many sessions a retry-safe call may be sent on before it fails with the session's error.
 const MAX_CALL_ATTEMPTS: u8 = 3;
 
@@ -96,8 +109,41 @@ pub(crate) enum Command {
         tx: mpsc::Sender<Value>,
     },
     CancelStream(StreamId),
+    /// Bounded liveness probe (wake, iOS foreground, network path change).
+    /// When online: optionally rebinds QUIC onto a fresh ephemeral UDP socket, sends one
+    /// coalesced Ping, and forces an immediate 0-backoff reconnect only if no server frame
+    /// arrives within [`PROBE_DEADLINE`]. When in backoff: resets backoff and retries now.
+    Probe {
+        rebind_quic: bool,
+    },
     Reconnect,
     Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UdpNegativeHint {
+    url: String,
+    quic_port: u16,
+    cert_sha256: String,
+    expires_at: std::time::Instant,
+}
+
+impl UdpNegativeHint {
+    fn new(base_url: &url::Url, info: &conn_proto::QuicEndpointInfo) -> Self {
+        Self {
+            url: base_url.as_str().to_owned(),
+            quic_port: info.port,
+            cert_sha256: info.cert_sha256.clone(),
+            expires_at: std::time::Instant::now() + UDP_NEGATIVE_CACHE_TTL,
+        }
+    }
+
+    fn matches(&self, base_url: &url::Url, info: &conn_proto::QuicEndpointInfo) -> bool {
+        self.url == base_url.as_str()
+            && self.quic_port == info.port
+            && self.cert_sha256 == info.cert_sha256
+            && std::time::Instant::now() < self.expires_at
+    }
 }
 
 struct ThreadSubState {
@@ -219,6 +265,7 @@ struct DriverState {
     touch_counter: u64,
     in_flight_streams: HashMap<RequestId, ActiveStream>,
     generic_stream_ids: HashMap<StreamId, RequestId>,
+    udp_negative_hint: Option<UdpNegativeHint>,
     closed: bool,
 }
 
@@ -252,6 +299,7 @@ impl DriverState {
             touch_counter: 0,
             in_flight_streams: HashMap::new(),
             generic_stream_ids: HashMap::new(),
+            udp_negative_hint: None,
             closed: false,
         }
     }
@@ -563,7 +611,12 @@ impl DriverState {
             Command::CancelStream(stream_id) => {
                 self.pending_streams.retain(|s| s.stream_id != stream_id);
             }
+            Command::Probe { .. } => {
+                self.udp_negative_hint = None;
+                self.backoff.reset();
+            }
             Command::Reconnect => {
+                self.udp_negative_hint = None;
                 self.backoff.reset();
             }
             Command::Close => {
@@ -579,6 +632,8 @@ pub(crate) struct Guards {
     pub(crate) stop_on_auth_rejection: bool,
     /// Set on every such refusal; read through [`crate::Connection::auth_rejected`].
     pub(crate) auth_seen: Arc<AtomicBool>,
+    /// Set whenever a QUIC cert-pin check fails (never silently downgraded to WS).
+    pub(crate) trust_rejected: Arc<AtomicBool>,
     /// Before each handshake, the server's descriptor must name this environment, or the
     /// bearer is never sent. Shared, so it can be set once the environment is learned.
     pub(crate) expected_environment: Arc<std::sync::Mutex<Option<String>>>,
@@ -677,6 +732,188 @@ fn is_auth_rejection(err: &WebSocketError) -> bool {
     matches!(err, WebSocketError::InvalidStatusCode(401 | 403))
 }
 
+enum RaceOutcome {
+    Quic(QuicTransport),
+    WsV3(WsStream),
+    AuthRejected(String),
+    TrustRejected(String),
+    Fatal(String),
+    Fallback {
+        ws_v3_err: Option<WebSocketError>,
+        ws_v3_timed_out: bool,
+    },
+}
+
+fn ws_v3_options() -> yawc::Options {
+    yawc::Options::default()
+        .with_max_payload_read(MAX_JOINED_MESSAGE_BYTES)
+        .with_no_delay()
+        .with_compression_level(yawc::CompressionLevel::none())
+}
+
+async fn connect_ws_v3(
+    ws_url: url::Url,
+    ws_request: yawc::HttpRequestBuilder,
+) -> Result<Result<WsStream, WebSocketError>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        yawc::WebSocket::connect(ws_url)
+            .with_options(ws_v3_options())
+            .with_request(ws_request),
+    )
+    .await
+}
+
+fn ws_v3_result_to_race_outcome(
+    res: Result<Result<WsStream, WebSocketError>, tokio::time::error::Elapsed>,
+) -> RaceOutcome {
+    match res {
+        Ok(Ok(ws)) => RaceOutcome::WsV3(ws),
+        Ok(Err(err)) if is_protocol_upgrade_required(&err) => {
+            debug!(
+                "conn-client server does not support binary WS v3 (426); falling back to JSON WS v2"
+            );
+            RaceOutcome::Fallback {
+                ws_v3_err: None,
+                ws_v3_timed_out: false,
+            }
+        }
+        Ok(Err(err)) => RaceOutcome::Fallback {
+            ws_v3_err: Some(err),
+            ws_v3_timed_out: false,
+        },
+        Err(_) => {
+            debug!("conn-client binary WS v3 handshake timed out after {HANDSHAKE_TIMEOUT:?}");
+            RaceOutcome::Fallback {
+                ws_v3_err: None,
+                ws_v3_timed_out: true,
+            }
+        }
+    }
+}
+
+/// Races cert-pinned QUIC (with a [`QUIC_HEAD_START`] head start) against a binary WS v3
+/// handshake without sending any subscriptions or RPCs until a single winner is chosen.
+///
+/// Security invariant: [`QuicConnectError::TrustRejected`] and [`QuicConnectError::AuthRejected`]
+/// NEVER downgrade to WebSocket.
+async fn race_quic_and_ws_v3(
+    state: &mut DriverState,
+    quic_info: &conn_proto::QuicEndpointInfo,
+    token: &str,
+    quic_tls_cache: &mut Option<(String, Arc<rustls::ClientConfig>)>,
+    try_v3: bool,
+) -> RaceOutcome {
+    let base_url = state.config.http_base_url.clone();
+    let quic_fut = QuicTransport::connect(
+        &base_url,
+        quic_info,
+        token,
+        quic_tls_cache,
+        QUIC_CONNECT_TIMEOUT,
+    );
+    tokio::pin!(quic_fut);
+
+    // Phase 1: Give QUIC a short head start (or full budget when WS v3 is disabled) so healthy
+    // WireGuard/LAN QUIC connections win without opening a TCP/WS socket.
+    let phase1 = if try_v3 {
+        let head_start = tokio::time::sleep(QUIC_HEAD_START);
+        tokio::select! {
+            res = &mut quic_fut => Some(res),
+            () = head_start => None,
+        }
+    } else {
+        Some(quic_fut.as_mut().await)
+    };
+
+    if let Some(quic_res) = phase1 {
+        return match quic_res {
+            Ok(quic) => {
+                state.udp_negative_hint = None;
+                RaceOutcome::Quic(quic)
+            }
+            Err(QuicConnectError::AuthRejected(msg)) => RaceOutcome::AuthRejected(msg),
+            Err(QuicConnectError::TrustRejected(msg)) => RaceOutcome::TrustRejected(msg),
+            Err(QuicConnectError::Transport(err)) => {
+                debug!(
+                    "conn-client quic unavailable ({err}); caching negative UDP hint and falling back to WS"
+                );
+                state.udp_negative_hint = Some(UdpNegativeHint::new(&base_url, quic_info));
+                if !try_v3 {
+                    return RaceOutcome::Fallback {
+                        ws_v3_err: None,
+                        ws_v3_timed_out: false,
+                    };
+                }
+                let (ws_url, ws_request) = match build_ws_v3_request(&base_url, token) {
+                    Ok(req) => req,
+                    Err(err) => return RaceOutcome::Fatal(err.to_string()),
+                };
+                ws_v3_result_to_race_outcome(connect_ws_v3(ws_url, ws_request).await)
+            }
+        };
+    }
+
+    // Phase 2: QUIC did not settle within QUIC_HEAD_START; race binary WS v3 handshake
+    // concurrently. Dropping the loser before returning guarantees zero duplicate subscriptions.
+    let (ws_url, ws_request) = match build_ws_v3_request(&base_url, token) {
+        Ok(req) => req,
+        Err(err) => return RaceOutcome::Fatal(err.to_string()),
+    };
+    let ws_fut = connect_ws_v3(ws_url, ws_request);
+    tokio::pin!(ws_fut);
+
+    tokio::select! {
+        quic_res = &mut quic_fut => match quic_res {
+            Ok(quic) => {
+                state.udp_negative_hint = None;
+                RaceOutcome::Quic(quic)
+            }
+            Err(QuicConnectError::AuthRejected(msg)) => RaceOutcome::AuthRejected(msg),
+            Err(QuicConnectError::TrustRejected(msg)) => RaceOutcome::TrustRejected(msg),
+            Err(QuicConnectError::Transport(err)) => {
+                debug!(
+                    "conn-client quic unavailable during race ({err}); caching negative UDP hint and awaiting WS v3"
+                );
+                state.udp_negative_hint = Some(UdpNegativeHint::new(&base_url, quic_info));
+                ws_v3_result_to_race_outcome(ws_fut.await)
+            }
+        },
+        ws_res = &mut ws_fut => match ws_res {
+            Ok(Ok(ws)) => {
+                debug!(
+                    "conn-client binary WS v3 won transport race over stalled QUIC; caching negative UDP hint"
+                );
+                state.udp_negative_hint = Some(UdpNegativeHint::new(&base_url, quic_info));
+                RaceOutcome::WsV3(ws)
+            }
+            Ok(Err(err)) if is_auth_rejection(&err) => RaceOutcome::Fallback {
+                ws_v3_err: Some(err),
+                ws_v3_timed_out: false,
+            },
+            ws_other => {
+                // WS v3 failed/426/timed out before QUIC finished; let QUIC finish its short
+                // remaining timeout (<= QUIC_CONNECT_TIMEOUT) before falling back.
+                match quic_fut.await {
+                    Ok(quic) => {
+                        state.udp_negative_hint = None;
+                        RaceOutcome::Quic(quic)
+                    }
+                    Err(QuicConnectError::AuthRejected(msg)) => RaceOutcome::AuthRejected(msg),
+                    Err(QuicConnectError::TrustRejected(msg)) => RaceOutcome::TrustRejected(msg),
+                    Err(QuicConnectError::Transport(err)) => {
+                        debug!(
+                            "conn-client quic also unavailable after WS v3 failure ({err}); caching negative UDP hint"
+                        );
+                        state.udp_negative_hint = Some(UdpNegativeHint::new(&base_url, quic_info));
+                        ws_v3_result_to_race_outcome(ws_other)
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn run(
     config: ServerConfig,
     shared_bearer: Arc<RwLock<Option<String>>>,
@@ -761,126 +998,90 @@ pub(crate) async fn run(
             }
         };
 
-        if discovery.is_none() && should_try_quic(guards.protocol, None) {
-            discovery = fetch_environment_discovery(&state.config.http_base_url).await;
-        }
-
-        if should_try_quic(guards.protocol, discovery.as_ref())
-            && let Some(quic_info) = discovery.as_ref().and_then(|d| d.quic.as_ref())
-        {
-            match QuicTransport::connect(
-                &state.config.http_base_url,
-                quic_info,
-                &token,
-                &mut quic_tls_cache,
-                Duration::from_secs(5),
+        if discovery.is_none()
+            && matches!(
+                guards.protocol,
+                ProtocolPreference::Auto | ProtocolPreference::QuicThenBinaryWsV3
             )
-            .await
-            {
-                Ok(quic_transport) => {
-                    state.backoff.reset();
-                    guards
-                        .active_transport
-                        .store(transport_to_u8(TransportKind::QuicV3), Ordering::Release);
-                    if events_tx
-                        .send(ClientEvent::Status(ConnectionStatus::Connected))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let outcome = Box::pin(run_session_quic(
-                        &mut state,
-                        quic_transport,
-                        &mut cmd_rx,
-                        &events_tx,
-                    ))
-                    .await;
-                    state.requeue_or_fail_in_flight_calls("connection closed");
-                    state.clear_active_streams();
-                    match outcome {
-                        SessionOutcome::Closed => break,
-                        SessionOutcome::ReconnectNow => {
-                            state.backoff.reset();
-                            if events_tx
-                                .send(ClientEvent::Status(ConnectionStatus::Connecting))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                        SessionOutcome::Disconnected(reason) => {
-                            debug!("conn-client quic disconnected: {reason}");
-                        }
-                    }
-                    if state.closed {
-                        break;
-                    }
-                    if !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await {
-                        break;
-                    }
-                    continue;
-                }
-                Err(QuicConnectError::AuthRejected(msg)) => {
-                    debug!("conn-client quic auth rejected: {msg}");
-                    guards.auth_seen.store(true, Ordering::Release);
-                    if guards.stop_on_auth_rejection {
-                        state
-                            .fail_all_calls(|| ClientError::Auth(AUTH_REJECTED_MESSAGE.to_owned()));
-                        let _ = events_tx
-                            .send(ClientEvent::Status(ConnectionStatus::Failed(
-                                AUTH_REJECTED_MESSAGE.to_owned(),
-                            )))
-                            .await;
-                        return;
-                    }
-                    if state.closed || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await {
-                        break;
-                    }
-                    continue;
-                }
-                Err(QuicConnectError::Transport(err)) => {
-                    debug!(
-                        "conn-client quic unavailable ({err}); falling back automatically to binary WS v3"
-                    );
-                }
-            }
+        {
+            discovery = fetch_environment_discovery(&state.config.http_base_url).await;
         }
 
         let try_v3 = should_try_binary_ws_v3(guards.protocol, discovery.as_ref());
         let mut connected: Option<(TransportKind, Result<WsStream, WebSocketError>)> = None;
+        let mut quic_session: Option<QuicTransport> = None;
+        let mut ws_v3_already_tried = false;
 
-        if try_v3 {
-            match build_ws_v3_request(&state.config.http_base_url, &token) {
-                Ok((ws_url, ws_request)) => {
-                    let ws_options = yawc::Options::default()
-                        .with_max_payload_read(MAX_JOINED_MESSAGE_BYTES)
-                        .with_no_delay()
-                        .with_compression_level(yawc::CompressionLevel::none());
-                    let handshake = tokio::time::timeout(
-                        HANDSHAKE_TIMEOUT,
-                        yawc::WebSocket::connect(ws_url)
-                            .with_options(ws_options)
-                            .with_request(ws_request),
-                    );
-                    match handshake.await {
-                        Ok(Ok(ws_stream)) => {
-                            connected = Some((TransportKind::WebSocketBinaryV3, Ok(ws_stream)));
+        if should_try_quic(guards.protocol, discovery.as_ref())
+            && let Some(quic_info) = discovery.as_ref().and_then(|d| d.quic.as_ref())
+        {
+            let skip_quic = state
+                .udp_negative_hint
+                .as_ref()
+                .is_some_and(|hint| hint.matches(&state.config.http_base_url, quic_info));
+            if skip_quic {
+                debug!("conn-client skipping QUIC due to recent negative UDP hint");
+            } else {
+                ws_v3_already_tried = try_v3;
+                match race_quic_and_ws_v3(
+                    &mut state,
+                    quic_info,
+                    &token,
+                    &mut quic_tls_cache,
+                    try_v3,
+                )
+                .await
+                {
+                    RaceOutcome::Quic(quic) => {
+                        quic_session = Some(quic);
+                    }
+                    RaceOutcome::WsV3(ws) => {
+                        connected = Some((TransportKind::WebSocketBinaryV3, Ok(ws)));
+                    }
+                    RaceOutcome::AuthRejected(msg) => {
+                        debug!("conn-client quic auth rejected: {msg}");
+                        guards.auth_seen.store(true, Ordering::Release);
+                        if guards.stop_on_auth_rejection {
+                            state.fail_all_calls(|| {
+                                ClientError::Auth(AUTH_REJECTED_MESSAGE.to_owned())
+                            });
+                            let _ = events_tx
+                                .send(ClientEvent::Status(ConnectionStatus::Failed(
+                                    AUTH_REJECTED_MESSAGE.to_owned(),
+                                )))
+                                .await;
+                            return;
                         }
-                        Ok(Err(err)) if is_protocol_upgrade_required(&err) => {
-                            debug!(
-                                "conn-client server does not support binary WS v3 (426); falling back to JSON WS v2"
-                            );
+                        if state.closed || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await
+                        {
+                            break;
                         }
-                        Ok(Err(err)) => {
-                            connected = Some((TransportKind::WebSocketBinaryV3, Err(err)));
+                        continue;
+                    }
+                    RaceOutcome::TrustRejected(msg) => {
+                        warn!(
+                            "conn-client quic cert-pin rejected ({msg}); refusing to downgrade to WebSocket"
+                        );
+                        quic_tls_cache = None;
+                        guards.trust_rejected.store(true, Ordering::Release);
+                        if state.closed || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await
+                        {
+                            break;
                         }
-                        Err(_) => {
-                            debug!(
-                                "conn-client binary WS v3 handshake timed out after {HANDSHAKE_TIMEOUT:?}"
-                            );
+                        continue;
+                    }
+                    RaceOutcome::Fatal(msg) => {
+                        state.fail_all_calls(|| ClientError::Connection(msg.clone()));
+                        let _ = events_tx
+                            .send(ClientEvent::Status(ConnectionStatus::Failed(msg)))
+                            .await;
+                        return;
+                    }
+                    RaceOutcome::Fallback {
+                        ws_v3_err,
+                        ws_v3_timed_out,
+                    } => {
+                        if ws_v3_timed_out {
                             if state.closed
                                 || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await
                             {
@@ -888,8 +1089,86 @@ pub(crate) async fn run(
                             }
                             continue;
                         }
+                        if let Some(err) = ws_v3_err {
+                            connected = Some((TransportKind::WebSocketBinaryV3, Err(err)));
+                        }
                     }
                 }
+            }
+        }
+
+        if let Some(quic_transport) = quic_session {
+            state.backoff.reset();
+            guards
+                .active_transport
+                .store(transport_to_u8(TransportKind::QuicV3), Ordering::Release);
+            if events_tx
+                .send(ClientEvent::Status(ConnectionStatus::Connected))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let outcome = Box::pin(run_session_quic(
+                &mut state,
+                quic_transport,
+                &mut cmd_rx,
+                &events_tx,
+            ))
+            .await;
+            state.requeue_or_fail_in_flight_calls("connection closed");
+            state.clear_active_streams();
+            match outcome {
+                SessionOutcome::Closed => break,
+                SessionOutcome::ReconnectNow => {
+                    state.backoff.reset();
+                    if events_tx
+                        .send(ClientEvent::Status(ConnectionStatus::Connecting))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                SessionOutcome::Disconnected(reason) => {
+                    debug!("conn-client quic disconnected: {reason}");
+                }
+            }
+            if state.closed {
+                break;
+            }
+            if !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await {
+                break;
+            }
+            continue;
+        }
+
+        if try_v3 && connected.is_none() && !ws_v3_already_tried {
+            match build_ws_v3_request(&state.config.http_base_url, &token) {
+                Ok((ws_url, ws_request)) => match connect_ws_v3(ws_url, ws_request).await {
+                    Ok(Ok(ws_stream)) => {
+                        connected = Some((TransportKind::WebSocketBinaryV3, Ok(ws_stream)));
+                    }
+                    Ok(Err(err)) if is_protocol_upgrade_required(&err) => {
+                        debug!(
+                            "conn-client server does not support binary WS v3 (426); falling back to JSON WS v2"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        connected = Some((TransportKind::WebSocketBinaryV3, Err(err)));
+                    }
+                    Err(_) => {
+                        debug!(
+                            "conn-client binary WS v3 handshake timed out after {HANDSHAKE_TIMEOUT:?}"
+                        );
+                        if state.closed || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                },
                 Err(err) => {
                     let msg = err.to_string();
                     state.fail_all_calls(|| ClientError::Connection(msg.clone()));
@@ -1111,7 +1390,8 @@ async fn wait_backoff(
         tokio::select! {
             () = &mut sleep => return true,
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                Some(Command::Reconnect) => {
+                Some(Command::Reconnect | Command::Probe { .. }) => {
+                    state.udp_negative_hint = None;
                     state.backoff.reset();
                     return true;
                 }
@@ -1157,6 +1437,7 @@ async fn run_session(
     let mut ping_interval = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut missed_pongs: u8 = 0;
+    let mut probe_deadline: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -1170,6 +1451,7 @@ async fn run_session(
                         // the server connection is live; don't let keepalive drop a huge snapshot
                         // mid-transfer while the server is busy streaming frame parts.
                         missed_pongs = 0;
+                        probe_deadline = None;
                         let part_at = std::time::Instant::now();
                         let started_at = *message_started_at.get_or_insert(part_at);
                         let whole = match joiner.push(text) {
@@ -1231,6 +1513,17 @@ async fn run_session(
                     return SessionOutcome::Disconnected(err);
                 }
             }
+            () = async {
+                match probe_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                debug!("conn-client ws v2 liveness probe timed out after {PROBE_DEADLINE:?}; reconnecting");
+                state.udp_negative_hint = None;
+                let _ = ws_write.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                return SessionOutcome::ReconnectNow;
+            }
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
                     Some(Command::Close) | None => {
@@ -1239,7 +1532,17 @@ async fn run_session(
                         let _ = ws_write.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
                         return SessionOutcome::Closed;
                     }
+                    Some(Command::Probe { .. }) => {
+                        state.udp_negative_hint = None;
+                        if probe_deadline.is_none() {
+                            if send_client_frame(&mut ws_write, &FromClient::Ping).await.is_err() {
+                                return SessionOutcome::ReconnectNow;
+                            }
+                            probe_deadline = Some(Instant::now() + PROBE_DEADLINE);
+                        }
+                    }
                     Some(Command::Reconnect) => {
+                        state.udp_negative_hint = None;
                         let _ = ws_write.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
                         return SessionOutcome::ReconnectNow;
                     }
@@ -1319,6 +1622,7 @@ async fn run_session_quic(
     let mut ping_interval = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut missed_pongs: u8 = 0;
+    let mut probe_deadline: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -1326,6 +1630,7 @@ async fn run_session_quic(
                 match maybe_msg {
                     Some((_lane, payload)) => {
                         missed_pongs = 0;
+                        probe_deadline = None;
                         let started_at = std::time::Instant::now();
                         let timing = MessageTiming {
                             started_at,
@@ -1368,6 +1673,17 @@ async fn run_session_quic(
                     return SessionOutcome::Disconnected(err);
                 }
             }
+            () = async {
+                match probe_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                debug!("conn-client quic liveness probe timed out after {PROBE_DEADLINE:?}; reconnecting");
+                state.udp_negative_hint = None;
+                quic.close();
+                return SessionOutcome::ReconnectNow;
+            }
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
                     Some(Command::Close) | None => {
@@ -1376,7 +1692,25 @@ async fn run_session_quic(
                         quic.close();
                         return SessionOutcome::Closed;
                     }
+                    Some(Command::Probe { rebind_quic }) => {
+                        state.udp_negative_hint = None;
+                        if rebind_quic
+                            && let Err(err) = quic.rebind_ephemeral()
+                        {
+                            debug!("conn-client quic ephemeral rebind failed ({err}); reconnecting");
+                            quic.close();
+                            return SessionOutcome::ReconnectNow;
+                        }
+                        if probe_deadline.is_none() {
+                            if send_client_frame(&mut writer, &FromClient::Ping).await.is_err() {
+                                quic.close();
+                                return SessionOutcome::ReconnectNow;
+                            }
+                            probe_deadline = Some(Instant::now() + PROBE_DEADLINE);
+                        }
+                    }
                     Some(Command::Reconnect) => {
+                        state.udp_negative_hint = None;
                         quic.close();
                         return SessionOutcome::ReconnectNow;
                     }
@@ -1408,6 +1742,7 @@ async fn run_session_v3(
     let mut ping_interval = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut missed_pongs: u8 = 0;
+    let mut probe_deadline: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -1415,6 +1750,7 @@ async fn run_session_v3(
                 match maybe_msg {
                     Some(frame) if frame.opcode() == OpCode::Binary => {
                         missed_pongs = 0;
+                        probe_deadline = None;
                         let started_at = std::time::Instant::now();
                         let payload = frame.payload();
                         let timing = MessageTiming {
@@ -1458,6 +1794,17 @@ async fn run_session_v3(
                     return SessionOutcome::Disconnected(err);
                 }
             }
+            () = async {
+                match probe_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                debug!("conn-client ws v3 liveness probe timed out after {PROBE_DEADLINE:?}; reconnecting");
+                state.udp_negative_hint = None;
+                let _ = writer.inner.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                return SessionOutcome::ReconnectNow;
+            }
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
                     Some(Command::Close) | None => {
@@ -1466,7 +1813,17 @@ async fn run_session_v3(
                         let _ = writer.inner.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
                         return SessionOutcome::Closed;
                     }
+                    Some(Command::Probe { .. }) => {
+                        state.udp_negative_hint = None;
+                        if probe_deadline.is_none() {
+                            if send_client_frame(&mut writer, &FromClient::Ping).await.is_err() {
+                                return SessionOutcome::ReconnectNow;
+                            }
+                            probe_deadline = Some(Instant::now() + PROBE_DEADLINE);
+                        }
+                    }
                     Some(Command::Reconnect) => {
+                        state.udp_negative_hint = None;
                         let _ = writer.inner.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
                         return SessionOutcome::ReconnectNow;
                     }
@@ -1687,7 +2044,7 @@ where
                 send_client_frame(ws_write, &FromClient::Interrupt { request_id }).await?;
             }
         }
-        Command::Reconnect => {}
+        Command::Probe { .. } | Command::Reconnect => {}
         Command::Close => {
             state.closed = true;
         }

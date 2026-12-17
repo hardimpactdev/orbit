@@ -1061,7 +1061,7 @@ fn push_turn_timeline_entries(turn: &conn_proto::Turn, out: &mut Vec<TimelineEnt
                 title: tool_name.clone(),
                 detail: (!item.text.is_empty()).then(|| item.text.clone()),
                 status,
-                output_omitted: false,
+                output_omitted: item.is_output_omitted(),
             },
             conn_proto::TurnItemKind::ToolResult {
                 tool_name,
@@ -1077,7 +1077,7 @@ fn push_turn_timeline_entries(turn: &conn_proto::Turn, out: &mut Vec<TimelineEnt
                 } else {
                     ItemStatus::Completed
                 },
-                output_omitted: false,
+                output_omitted: item.is_output_omitted(),
             },
             conn_proto::TurnItemKind::Plan => TimelineEntry::ProposedPlan {
                 id: item.id.clone(),
@@ -1104,7 +1104,7 @@ fn push_turn_timeline_entries(turn: &conn_proto::Turn, out: &mut Vec<TimelineEnt
                 title: kind.clone(),
                 detail: (!item.text.is_empty()).then(|| item.text.clone()),
                 status,
-                output_omitted: false,
+                output_omitted: item.is_output_omitted(),
             },
         };
         out.push(entry);
@@ -2071,7 +2071,6 @@ impl ThreadState {
         self.history = History::default();
         self.has_newer_history = false;
         self.loading_newer = false;
-        self.note_first_page();
         self.has_more_history = false;
         self.loading_earlier = false;
         // The caller may still set `has_more_history`: keep the deletes an older page needs.

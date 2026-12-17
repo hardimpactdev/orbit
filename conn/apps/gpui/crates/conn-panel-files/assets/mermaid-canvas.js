@@ -1,6 +1,8 @@
 // The viewport fills the pane. Its center is in the chart's original SVG units.
 // The Files panel draws the title and zoom control over the viewport's top edge: fit keeps
 // `inset.top` clear, and every zoom change is reported so the native control shows it.
+// A chat preview is not `interactive`: it only shows the chart, and the chat scrolls over it.
+// With `reportHeight` the page reports the height that shows the chart whole at its width.
 const viewport = host.querySelector('.flow-inline');
 const svg = viewport.querySelector('svg');
 const {width, height} = svg.viewBox.baseVal;
@@ -9,6 +11,8 @@ let centerY = height / 2;
 let scale = 1;
 let fitted = true;
 let reported;
+let reportedHeight;
+if (!interactive) viewport.classList.add('passive');
 
 // The canvas's dot grid is flow.css's chart pattern: one dot at (1.5, 1.5) in every 18-unit
 // tile. The viewport's CSS background draws it and follows the chart. Where the dots would sit
@@ -62,6 +66,14 @@ function fit() {
   centerY = box.y + box.height / 2 - (inset.top - inset.edge) / 2 / scale;
   fitted = true;
   draw();
+  if (reportHeight) {
+    const width = Math.max(1, viewport.clientWidth - 2 * inset.edge);
+    const height = Math.ceil(box.height * Math.min(1, width / box.width) + inset.top + inset.edge);
+    if (height !== reportedHeight) {
+      reportedHeight = height;
+      send({height});
+    }
+  }
 }
 function zoom(factor, offsetX = 0, offsetY = 0) {
   // Very large charts can fit below 10%. Allow zooming back to that overview.
@@ -198,88 +210,90 @@ fit();
 window.__connCanvas = {fit, zoomIn: () => zoom(1.25), zoomOut: () => zoom(1 / 1.25),
                        setPins, setAnnotating, clearDraft};
 
-viewport.addEventListener('wheel', event => {
-  event.preventDefault();
-  const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
-             : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? viewport.clientHeight : 1;
-  if (event.ctrlKey || event.metaKey) {
-    const rect = viewport.getBoundingClientRect();
-    zoom(Math.exp(-event.deltaY * unit / 100), event.clientX - rect.x - rect.width / 2,
-         event.clientY - rect.y - rect.height / 2);
-  } else {
-    pan(event.deltaX * unit, event.deltaY * unit);
-  }
-}, {passive: false});
+if (interactive) {
+  viewport.addEventListener('wheel', event => {
+    event.preventDefault();
+    const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+               : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? viewport.clientHeight : 1;
+    if (event.ctrlKey || event.metaKey) {
+      const rect = viewport.getBoundingClientRect();
+      zoom(Math.exp(-event.deltaY * unit / 100), event.clientX - rect.x - rect.width / 2,
+           event.clientY - rect.y - rect.height / 2);
+    } else {
+      pan(event.deltaX * unit, event.deltaY * unit);
+    }
+  }, {passive: false});
 
-const empty = target => !target.closest('.step');
-let drag;
-let dragged = false;
-viewport.addEventListener('pointerdown', event => {
-  dragged = false;
-  // In annotation mode a drag pans from anywhere, a step too: a click there annotates it.
-  if (event.button !== 0 || (!annotating && !empty(event.target))) return;
-  drag = {id: event.pointerId, x: event.clientX, y: event.clientY};
-  viewport.setPointerCapture(event.pointerId);
-});
-viewport.addEventListener('pointermove', event => {
-  if (drag?.id !== event.pointerId) return;
-  const dx = drag.x - event.clientX;
-  const dy = drag.y - event.clientY;
-  if (!dragged && Math.hypot(dx, dy) < 3) return;
-  dragged = true;
-  viewport.classList.add('dragging');
-  pan(dx, dy);
-  drag.x = event.clientX;
-  drag.y = event.clientY;
-});
-viewport.addEventListener('lostpointercapture', () => {
-  drag = undefined;
-  viewport.classList.remove('dragging');
-});
-// Orbit clears the selected step on a background click. Keep it when panning. In annotation
-// mode a click annotates instead of selecting a step.
-// Outside annotation mode a pin passes its click on to the step under it.
-let forwarding = false;
-viewport.addEventListener('click', event => {
-  if (forwarding) return;
-  if (dragged) {
-    event.stopImmediatePropagation();
-    return;
-  }
-  // A pan's pointer capture makes the viewport the click's target: look under the pointer.
-  const hit = document.elementFromPoint(event.clientX, event.clientY);
-  const onPin = hit?.closest('.conn-pin');
-  if (annotating && event.button === 0) {
-    event.stopImmediatePropagation();
-    if (!onPin) annotate(event, hit);
-  } else if (onPin) {
-    event.stopImmediatePropagation();
+  const empty = target => !target.closest('.step');
+  let drag;
+  let dragged = false;
+  viewport.addEventListener('pointerdown', event => {
+    dragged = false;
+    // In annotation mode a drag pans from anywhere, a step too: a click there annotates it.
+    if (event.button !== 0 || (!annotating && !empty(event.target))) return;
+    drag = {id: event.pointerId, x: event.clientX, y: event.clientY};
+    viewport.setPointerCapture(event.pointerId);
+  });
+  viewport.addEventListener('pointermove', event => {
+    if (drag?.id !== event.pointerId) return;
+    const dx = drag.x - event.clientX;
+    const dy = drag.y - event.clientY;
+    if (!dragged && Math.hypot(dx, dy) < 3) return;
+    dragged = true;
+    viewport.classList.add('dragging');
+    pan(dx, dy);
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+  });
+  viewport.addEventListener('lostpointercapture', () => {
+    drag = undefined;
+    viewport.classList.remove('dragging');
+  });
+  // Orbit clears the selected step on a background click. Keep it when panning. In annotation
+  // mode a click annotates instead of selecting a step.
+  // Outside annotation mode a pin passes its click on to the step under it.
+  let forwarding = false;
+  viewport.addEventListener('click', event => {
+    if (forwarding) return;
+    if (dragged) {
+      event.stopImmediatePropagation();
+      return;
+    }
+    // A pan's pointer capture makes the viewport the click's target: look under the pointer.
+    const hit = document.elementFromPoint(event.clientX, event.clientY);
+    const onPin = hit?.closest('.conn-pin');
+    if (annotating && event.button === 0) {
+      event.stopImmediatePropagation();
+      if (!onPin) annotate(event, hit);
+    } else if (onPin) {
+      event.stopImmediatePropagation();
+      const under = document.elementsFromPoint(event.clientX, event.clientY)
+        .find(element => !element.closest('.conn-pins'));
+      forwarding = true;
+      try {
+        under?.dispatchEvent(new MouseEvent('click', {
+          bubbles: true, cancelable: true, button: event.button,
+          clientX: event.clientX, clientY: event.clientY,
+        }));
+      } finally {
+        forwarding = false;
+      }
+    }
+  }, true);
+  viewport.addEventListener('dblclick', event => {
+    // A pan's pointer capture makes the viewport the target: look under the pointer, past pins.
     const under = document.elementsFromPoint(event.clientX, event.clientY)
       .find(element => !element.closest('.conn-pins'));
-    forwarding = true;
-    try {
-      under?.dispatchEvent(new MouseEvent('click', {
-        bubbles: true, cancelable: true, button: event.button,
-        clientX: event.clientX, clientY: event.clientY,
-      }));
-    } finally {
-      forwarding = false;
+    if (!annotating && (!under || empty(under))) fit();
+  });
+  document.addEventListener('keydown', event => {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    switch (event.key) {
+      case '0': fit(); break;
+      case '=': case '+': zoom(1.25); break;
+      case '-': zoom(1 / 1.25); break;
+      default: return;
     }
-  }
-}, true);
-viewport.addEventListener('dblclick', event => {
-  // A pan's pointer capture makes the viewport the target: look under the pointer, past pins.
-  const under = document.elementsFromPoint(event.clientX, event.clientY)
-    .find(element => !element.closest('.conn-pins'));
-  if (!annotating && (!under || empty(under))) fit();
-});
-document.addEventListener('keydown', event => {
-  if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-  switch (event.key) {
-    case '0': fit(); break;
-    case '=': case '+': zoom(1.25); break;
-    case '-': zoom(1 / 1.25); break;
-    default: return;
-  }
-  event.preventDefault();
-});
+    event.preventDefault();
+  });
+}

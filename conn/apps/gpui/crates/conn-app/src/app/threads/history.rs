@@ -26,6 +26,12 @@ pub(super) struct History {
     /// Capture requests before dispatch when a test supplies the replies itself.
     #[cfg(test)]
     plain_requests: Option<Vec<PlainRequest>>,
+    /// Older pages requested from an engine so far.
+    #[cfg(test)]
+    pub(super) older_reads: usize,
+    /// Holds the next engine read's reply until the test sends.
+    #[cfg(test)]
+    pub(super) hold_next_read: Option<futures::channel::oneshot::Receiver<()>>,
 }
 
 struct Flight {
@@ -380,6 +386,14 @@ impl ConnApp {
                 return;
             };
             let generation = slot.generation;
+            #[cfg(test)]
+            let hold = {
+                let history = &mut self.threads.history;
+                if matches!(read, Read::Older) {
+                    history.older_reads += 1;
+                }
+                history.hold_next_read.take()
+            };
             self.threads.history.flight = Some(Flight {
                 ticket,
                 engine: Some(generation),
@@ -387,6 +401,10 @@ impl ConnApp {
             });
             cx.spawn(async move |this, cx| {
                 let window = pending.await.ok().flatten();
+                #[cfg(test)]
+                if let Some(hold) = hold {
+                    let _ = hold.await;
+                }
                 let _ = this.update(cx, |app, cx| {
                     let Some(flight) = app.take_history(&key, ticket) else {
                         return;

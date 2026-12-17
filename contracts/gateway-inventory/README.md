@@ -120,7 +120,7 @@ Conn's (the Desktop toolbar's `instance-resolve` among them); 4 are Orbit's own 
 agent's `gateway-status` and `node-show`, those two on a nested fleet's local Gateway). Every id
 that `conn-orbit`'s 18 allowlist arms permit also has a shipped call, so none counts on an arm
 alone. 2 more are declared only (`conn-environment-unregister`, `operation-cancel`: generated in
-`conn-gateway-api`, no call site). The other 273 have no in-tree client. Swamp exercises all of
+`conn-gateway-api`, no call site). The other 275 have no in-tree client. Swamp exercises all of
 them, and operators' HTTP and MCP clients and panels reach them, so their use is unknown, not
 absent. 9 calls reach no served operation:
 

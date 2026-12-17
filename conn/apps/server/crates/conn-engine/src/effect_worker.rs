@@ -69,6 +69,12 @@ pub(crate) struct TestHooks {
     /// A row of this effect type was claimed (its status is `running`) and is about to run:
     /// sends.
     pub(crate) claimed: Option<(&'static str, tokio::sync::oneshot::Sender<()>)>,
+    /// Before an effect of this type runs: sends, then waits. The effect runs once released.
+    pub(crate) run_pause: Option<(
+        &'static str,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     /// Notified each time a claimed effect finishes `settle_ran`.
     pub(crate) settled: Arc<tokio::sync::Notify>,
     /// The next rollback failure writes fail (`rollback.rs`).
@@ -254,6 +260,23 @@ impl Inner {
                 && let Some((_, claimed)) = hooks.claimed.take()
             {
                 let _ = claimed.send(());
+            }
+        }
+        #[cfg(test)]
+        {
+            let pause = {
+                let mut hooks = crate::lock(&self.worker_hooks);
+                match hooks.run_pause.take() {
+                    Some((ty, paused, release)) if ty == effect_type => Some((paused, release)),
+                    other => {
+                        hooks.run_pause = other;
+                        None
+                    }
+                }
+            };
+            if let Some((paused, release)) = pause {
+                let _ = paused.send(());
+                let _ = release.await;
             }
         }
         let settlement = self.clone().run_effect(effect).await;

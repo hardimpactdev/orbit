@@ -15,42 +15,17 @@ use super::{StoreResult, Tx, err, parse};
 /// Claude's driver: its background commands can first appear during a later run.
 const CLAUDE: &str = "claudeAgent";
 
-/// Maximum inline UTF-8 byte length kept in SQLite for a single tool/command string output.
-/// Prevents multi-megabyte stdout/tool dumps from bloating `entities` and `events` indefinitely.
+/// Inline byte cap for a tool output that has no cold copy (`tool_tiering` tiers at 8 KiB).
 pub(super) const MAX_INLINE_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
 
-/// Truncates `text` to at most `max_bytes`, keeping head and tail on valid UTF-8 boundaries.
-fn truncate_head_tail(text: &str, max_bytes: usize) -> Option<String> {
-    if text.len() <= max_bytes {
-        return None;
-    }
-    let omitted = text.len().saturating_sub(max_bytes);
-    let marker = format!("\n\n...[truncated {omitted} bytes]...\n\n");
-    if max_bytes <= marker.len() {
-        return Some(marker);
-    }
-    let budget = max_bytes - marker.len();
-    let head_budget = budget / 2;
-    let tail_budget = budget - head_budget;
-
-    let mut head_end = head_budget.min(text.len());
-    while head_end > 0 && !text.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = text.len().saturating_sub(tail_budget);
-    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let head = text.get(..head_end).unwrap_or_default();
-    let tail = text.get(tail_start..).unwrap_or_default();
-    let mut out = String::with_capacity(head.len() + marker.len() + tail.len());
-    out.push_str(head);
-    out.push_str(&marker);
-    out.push_str(tail);
-    Some(out)
+pub(crate) fn cap_inline_tool_output(
+    payload: &mut Value,
+) -> Vec<crate::tool_tiering::ColdFieldPayload> {
+    crate::tool_tiering::tier_turn_item_payload(payload)
 }
 
-pub(crate) fn cap_inline_tool_output(payload: &mut Value) {
+/// Keeps the head and tail of a string tool output, up to 128 KiB, when no cold copy holds it.
+pub(crate) fn cap_inline_tool_output_without_cold(payload: &mut Value) {
     let field = match payload.get("type").and_then(Value::as_str) {
         Some("command_execution" | "dynamic_tool") => "output",
         Some("file_change") => "diffStr",
@@ -59,7 +34,7 @@ pub(crate) fn cap_inline_tool_output(payload: &mut Value) {
     let Some(truncated) = payload
         .get(field)
         .and_then(Value::as_str)
-        .and_then(|s| truncate_head_tail(s, MAX_INLINE_TOOL_OUTPUT_BYTES))
+        .and_then(|s| crate::tool_tiering::truncate_head_tail(s, MAX_INLINE_TOOL_OUTPUT_BYTES))
     else {
         return;
     };

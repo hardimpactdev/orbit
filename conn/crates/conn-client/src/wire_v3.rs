@@ -191,7 +191,7 @@ pub(crate) fn live_frame_to_thread_item(
                 item: None,
             },
         )),
-        LiveFrame::TurnSettled { .. } => None,
+        LiveFrame::TurnSettled { .. } | LiveFrame::ThreadInvalidated { .. } => None,
     }
 }
 

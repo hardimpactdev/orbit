@@ -535,6 +535,58 @@ pub async fn serve_with_instances(
                     );
                 }
                 let hub = Arc::new(conn_engine::ThreadActorHub::new(store));
+                sqlite_engine.attach_turn_hub(hub.clone());
+                if let Some(retention_days) = conn_engine::configured_retention_days() {
+                    let retention_store = Arc::clone(hub.store());
+                    let v2_path = state_dir.join("engine.sqlite");
+                    let max_cold_bytes = conn_engine::ColdPackStore::configured_max_bytes();
+                    tokio::spawn(async move {
+                        let mut first = true;
+                        loop {
+                            let delay = if first {
+                                first = false;
+                                Duration::from_secs(30)
+                            } else {
+                                Duration::from_secs(6 * 3600)
+                            };
+                            tokio::time::sleep(delay).await;
+                            let store = Arc::clone(&retention_store);
+                            let v2 = v2_path.clone();
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                            match tokio::task::spawn_blocking(move || {
+                                conn_engine::run_retention_sweep(
+                                    &store,
+                                    Some(&v2),
+                                    now_ms,
+                                    retention_days,
+                                    max_cold_bytes,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(rep))
+                                    if rep.cold_files_removed > 0
+                                        || rep.threads_stubbed > 0
+                                        || rep.receipts_pruned > 0 =>
+                                {
+                                    eprintln!(
+                                        "conn-server: retention sweep ({retention_days}d): removed {} cold packs ({} B), stubbed {} threads, pruned {} receipts",
+                                        rep.cold_files_removed,
+                                        rep.cold_bytes_freed,
+                                        rep.threads_stubbed,
+                                        rep.receipts_pruned,
+                                    );
+                                }
+                                Ok(Err(err)) => {
+                                    eprintln!("conn-server: retention sweep error: {err}");
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
                 deps.turn_hub = Some(hub.clone());
                 Some(hub)
             }

@@ -654,13 +654,16 @@ final class CoreStore {
         if settled { persist(position, for: threadId) }
     }
 
-    func pageHistory(threadId: String, newer: Bool) {
+    @discardableResult
+    func pageHistory(threadId: String, newer: Bool) -> Bool {
         guard threadId == openThreadId, pendingSeek == nil, let openThread,
               !openThread.loadingEarlier, !openThread.loadingNewer,
-              (newer ? openThread.hasNewer : openThread.hasEarlier) else { return }
+              (newer ? openThread.hasNewer : openThread.hasEarlier),
+              let core else { return false }
         lastHistory = .page(newer: newer)
-        if newer { core?.loadNewer(threadId: threadId) }
-        else { core?.loadEarlier(threadId: threadId) }
+        if newer { core.loadNewer(threadId: threadId) }
+        else { core.loadEarlier(threadId: threadId) }
+        return true
     }
 
     func seekHistory(threadId: String, target: FeedScrollTarget) {

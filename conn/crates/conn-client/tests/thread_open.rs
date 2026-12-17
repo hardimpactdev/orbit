@@ -3,7 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use conn_client::{ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig};
+use conn_client::{
+    ClientEvent, Connection, ConnectionStatus, Credential, ProtocolPreference, ServerConfig,
+    StartOptions,
+};
 use conn_contract::OrchestrationV2ThreadStreamItem as Item;
 use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
 use conn_ws::{FromClient, frame_parts};
@@ -63,7 +66,14 @@ async fn opens_a_large_thread_with_completion_marker() -> Result<(), Box<dyn std
         http_base_url: url::Url::parse(&format!("http://{addr}"))?,
         credential: Credential::Bearer("test-bearer".to_owned()),
     };
-    let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+    let (conn, mut events) = Connection::start_with_options(
+        config,
+        &tokio::runtime::Handle::current(),
+        StartOptions {
+            protocol: ProtocolPreference::JsonWsV2,
+            ..StartOptions::default()
+        },
+    );
     loop {
         match tokio::time::timeout(Duration::from_secs(5), events.recv()).await? {
             Some(ClientEvent::Status(ConnectionStatus::Connected)) => break,

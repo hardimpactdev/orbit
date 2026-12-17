@@ -1103,7 +1103,7 @@ impl ConnApp {
                 agents
                     .children(id)
                     .iter()
-                    .map(|(agent, _)| agent.id.clone()),
+                    .map(|(agent, _)| agent.id().to_owned()),
             );
         }
         order

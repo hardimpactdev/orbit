@@ -250,6 +250,19 @@ impl Admission {
     }
 }
 
+/// The transaction that recorded `op` rolled back, its receipt with it: the keyed request this task serves has yet to
+/// record its Operation again.
+pub fn rolled_back(op: Uuid) {
+    let _ = ADMISSION.try_with(|admission| {
+        if let Some(admission) = admission {
+            let mut admitted = admission.admitted.lock().expect("admitted Operation");
+            if *admitted == Some(op) {
+                *admitted = None;
+            }
+        }
+    });
+}
+
 /// Whether this task serves a keyed request that has yet to record its Operation.
 pub(super) fn awaits_operation() -> bool {
     ADMISSION

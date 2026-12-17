@@ -45,7 +45,10 @@ pub fn quic_env_override() -> Option<bool> {
 pub enum QuicConnectError {
     /// Server rejected the paired bearer token; caller should not silently downgrade.
     AuthRejected(String),
-    /// Network, UDP, handshake, or certificate-pinning error; caller may fall back to WS v3.
+    /// Server certificate fingerprint did not match the pinned SHA-256 (or the pin itself was
+    /// invalid); caller MUST NOT silently downgrade to unpinned WebSocket.
+    TrustRejected(String),
+    /// Network, UDP, or transport-level handshake error; caller may fall back to WS v3.
     Transport(String),
 }
 
@@ -53,6 +56,7 @@ impl std::fmt::Display for QuicConnectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AuthRejected(msg) => write!(f, "quic auth rejected: {msg}"),
+            Self::TrustRejected(msg) => write!(f, "quic certificate pin rejected: {msg}"),
             Self::Transport(msg) => write!(f, "quic transport error: {msg}"),
         }
     }
@@ -124,7 +128,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
 fn decode_hex_32(hex: &str) -> Result<[u8; 32], QuicConnectError> {
     let bytes = hex.trim().as_bytes();
     if bytes.len() != 64 {
-        return Err(QuicConnectError::Transport(format!(
+        return Err(QuicConnectError::TrustRejected(format!(
             "invalid certSha256 length: expected 64 hex chars, got {}",
             bytes.len()
         )));
@@ -143,10 +147,29 @@ fn hex_nibble(b: u8) -> Result<u8, QuicConnectError> {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(QuicConnectError::Transport(
+        _ => Err(QuicConnectError::TrustRejected(
             "invalid hex character in certSha256".to_owned(),
         )),
     }
+}
+
+fn is_tls_trust_alert_code(code: u64) -> bool {
+    // RFC 9000 §20.1: CRYPTO_ERROR is 0x0100 + TLS alert description.
+    // TLS certificate & handshake-signature alerts:
+    //   42 bad_certificate (0x12a) ..= 48 unknown_ca (0x130)
+    //   51 decrypt_error (0x133, signature verification failure)
+    (0x12a..=0x130).contains(&code) || code == 0x133
+}
+
+/// Returns `true` when a Quinn handshake error indicates a TLS certificate-pin or signature
+/// verification failure (`CRYPTO_ERROR` alerts 42..=51 -> QUIC error codes `0x12a..=0x133`).
+///
+/// These MUST NEVER trigger a silent downgrade to unpinned WebSocket.
+fn is_quic_tls_trust_error(err: &quinn::ConnectionError) -> bool {
+    let quinn::ConnectionError::TransportError(transport) = err else {
+        return false;
+    };
+    is_tls_trust_alert_code(u64::from(transport.code))
 }
 
 /// Builds (or reuses from `cache`) a cert-pinned `rustls::ClientConfig` with in-memory TLS 1.3
@@ -169,7 +192,9 @@ pub fn build_pinned_tls_config(
         alpn.as_bytes().to_vec()
     }];
     tls.resumption = rustls::client::Resumption::in_memory_sessions(32);
-    tls.enable_early_data = true;
+    // Keep 0-RTT early data disabled: bearer auth and mutating RPCs must never be sent in
+    // replayable early data; 1-RTT session-ticket resumption still accelerates reconnects.
+    tls.enable_early_data = false;
     Ok(Arc::new(tls))
 }
 
@@ -334,7 +359,13 @@ impl QuicTransport {
         let conn = tokio::time::timeout(timeout, connecting)
             .await
             .map_err(|_| QuicConnectError::Transport("quic handshake timed out".to_owned()))?
-            .map_err(|err| QuicConnectError::Transport(format!("quic handshake failed: {err}")))?;
+            .map_err(|err| {
+                if is_quic_tls_trust_error(&err) {
+                    QuicConnectError::TrustRejected(format!("quic handshake failed: {err}"))
+                } else {
+                    QuicConnectError::Transport(format!("quic handshake failed: {err}"))
+                }
+            })?;
 
         // Stream 0: Urgent RPC + authentication handshake.
         let (mut urgent_send, mut urgent_recv) = conn
@@ -474,6 +505,18 @@ impl QuicTransport {
         self.endpoint.rebind(socket)
     }
 
+    /// Rebinds this live QUIC connection onto a fresh ephemeral UDP socket matching the remote
+    /// address family (used on iOS foreground or network-path changes where the OS may have
+    /// reclaimed the previous UDP socket).
+    pub fn rebind_ephemeral(&self) -> std::io::Result<()> {
+        let bind_ip: IpAddr = match self.conn.remote_address() {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        };
+        let socket = std::net::UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
+        self.endpoint.rebind(socket)
+    }
+
     /// Current local UDP address of the QUIC endpoint.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.endpoint.local_addr()
@@ -540,4 +583,39 @@ async fn resolve_quic_addr(
     addrs
         .next()
         .ok_or_else(|| QuicConnectError::Transport("quic host resolved to no addresses".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_cert_pin_is_classified_as_trust_rejected() {
+        assert!(matches!(
+            build_pinned_tls_config("short", "conn-v3"),
+            Err(QuicConnectError::TrustRejected(_))
+        ));
+        let bad_hex = "z".repeat(64);
+        assert!(matches!(
+            build_pinned_tls_config(&bad_hex, "conn-v3"),
+            Err(QuicConnectError::TrustRejected(_))
+        ));
+        let good_hex = "a".repeat(64);
+        let tls = build_pinned_tls_config(&good_hex, "conn-v3").expect("valid pin");
+        assert!(
+            !tls.enable_early_data,
+            "0-RTT early data must stay disabled so bearer auth cannot be replayed"
+        );
+    }
+
+    #[test]
+    fn quic_crypto_cert_alerts_map_to_trust_rejected_while_alpn_does_not() {
+        // TLS alert 48 (unknown_ca) -> 0x130, alert 42 (bad_certificate) -> 0x12a, alert 51 (decrypt_error) -> 0x133
+        assert!(is_tls_trust_alert_code(0x130));
+        assert!(is_tls_trust_alert_code(0x12a));
+        assert!(is_tls_trust_alert_code(0x133));
+        // TLS alert 120 (no_application_protocol / ALPN) -> 0x178 is not a cert-pin failure.
+        assert!(!is_tls_trust_alert_code(0x178));
+        assert!(!is_quic_tls_trust_error(&quinn::ConnectionError::TimedOut));
+    }
 }

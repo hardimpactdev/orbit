@@ -1,47 +1,166 @@
-//! Runs the Project check in the task Instance, using the existing checkout and dependencies.
+//! Runs the Project check in the task instance, using the existing checkout and dependencies: the stages of
+//! [`task_check::check`] over `orbit_git` reads in the container and Incus execs as `agent`.
+//!
+//! Every exec runs as `agent` through `runuser`, which gives it `agent`'s supplementary groups (`www-data`) as systemd's
+//! `User=agent` gives them to Conn Server, with a fresh environment of Conn Server's non-secret unit variables
+//! ([`conn::check_environment`]). The command also reads the runtime's login-shell file, which gives it the `PATH`, proxy
+//! and package cache variables the runtime's systemd `DefaultEnvironment` gives Conn Server. No model key or other
+//! secret reaches the check. The checkout reads run through `orbit_git` ([`WorktreeInput::verification`]), whose fixed
+//! settings and repository admission keep the workspace's own configuration from starting a program or hiding a change.
 
 use std::{
     io::{self, BufRead},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use orbit_git::HardenedGit;
+use orbit_agent::task_check::{self, Checkout, OUTPUT_BYTES, Steps};
+use orbit_git::{
+    Answer, At, HistoryInput, HistoryQuery, NodeSystem, Worktree, WorktreeInput, history_read,
+    worktree_read,
+};
 use orbit_incus::{Local, LocalCommand};
 use orbit_proto::{
     ActionError,
-    instance_check::{Check, Checked, TIMEOUT},
+    instance_check::{Check, Commit, MergeRound, TIMEOUT},
 };
 use serde_json::{Value, json};
 
-use super::{
-    AGENT_UID, Context, WORKSPACE, container_name, git_at, in_workspace, parse, project_of,
-};
+use super::{Context, WORKSPACE, conn, container_name, git_at, in_workspace, parse, project_of};
 use crate::executor::cancellation;
 
-const OUTPUT_BYTES: usize = 16 * 1024;
-const VERIFIED: u8 = 1;
+/// `runuser`'s own path.
+const RUNUSER: &str = "/usr/sbin/runuser";
+/// The `PATH` systemd starts from before the runtime folder's part (`roles::instances`' `SYSTEM_PATH`).
+const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// How long resolving the application folder may take.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
-// The command travels over stdin. The prefix byte comes from this launcher, before the Project command runs.
-// Keep the checked-out branch and refuse any mismatch so the check can reuse the Instance's prepared dependencies.
-// The launcher keeps stdout open until the command exits, even if the command closes its output.
-// Git runs through `orbit_git` ([`HardenedGit::SHELL_PREAMBLE`]): the workspace's own configuration cannot start a program
-// (`core.fsmonitor`, hooks) before the prefix byte, nor hide changes behind `core.worktree` or `core.excludesFile`.
-const LAUNCH_BODY: &str = r#"
-candidate=$(orbit_git rev-parse --verify "$1^{commit}")
-head=$(orbit_git rev-parse --verify HEAD)
-status=$(orbit_git -c core.excludesFile=/dev/null status --porcelain --untracked-files=normal --ignore-submodules=none)
-[[ "$candidate" == "$1" && "$head" == "$1" && -z "$status" ]]
-cd -- "$2"
+/// The command's launcher: `$1` is the runtime's login-shell file; the command travels over stdin and runs in a child,
+/// with its standard error in its standard output, and its status is the launcher's.
+const LAUNCH: &str = r#"
 IFS= read -r -d '' script || :
-printf '\001'
 code=0
-/bin/bash -e /dev/fd/3 3< <(printf '%s' "$script") 2>&1 || code=$?
+(
+  if [[ -r "$1" ]]; then . "$1"; fi
+  exec /bin/bash -e /dev/fd/3
+) 3< <(printf '%s' "$script") 2>&1 || code=$?
 exit "$code"
 "#;
 
-/// The launcher script: [`HardenedGit::SHELL_PREAMBLE`], then [`LAUNCH_BODY`].
-fn launch_script() -> String {
-    HardenedGit::script(LAUNCH_BODY)
+/// Runs an argv in the container: in a folder, with standard input, within a time. Answers its exit status and the end
+/// of its standard output.
+type Exec<'a> =
+    dyn Fn(&[String], &str, Option<&[u8]>, Duration) -> Result<(i64, Vec<u8>), ActionError> + 'a;
+
+/// The task instance's checkout and execs, for [`task_check::check`].
+struct Instance<'a> {
+    workspace: &'a str,
+    /// The container and user Git reads as; `None` reads on this machine (tests).
+    at: Option<At>,
+    profile: String,
+    exec: &'a Exec<'a>,
+}
+
+impl Steps for Instance<'_> {
+    fn resolve(&self, application: &str) -> Result<(String, String), ActionError> {
+        let argv = agent_argv(
+            task_check::RESOLVE,
+            &["orbit-resolve", self.workspace, application],
+        );
+        match (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT)? {
+            (0, stdout) => task_check::resolved(&stdout).ok_or_else(task_check::unavailable),
+            _ => Err(task_check::unavailable()),
+        }
+    }
+
+    fn read(&self) -> Result<Checkout, ActionError> {
+        let unreadable = |failure: orbit_git::Failure| {
+            ActionError::coded(failure.code, "Could not read the task checkout.")
+        };
+        let input =
+            WorktreeInput::verification(self.workspace, self.at.clone()).map_err(unreadable)?;
+        match worktree_read(&NodeSystem::new(), &input).map_err(unreadable)? {
+            Worktree::Present {
+                head,
+                branch,
+                modified,
+                untracked,
+                ..
+            } => Ok(Checkout {
+                head,
+                branch,
+                changed: (modified.count + untracked.count) as usize,
+                paths: modified
+                    .paths
+                    .iter()
+                    .map(|path| format!("modified: {path}"))
+                    .chain(
+                        untracked
+                            .paths
+                            .iter()
+                            .map(|path| format!("untracked: {path}")),
+                    )
+                    .collect(),
+            }),
+            _ => Err(ActionError::coded(
+                "instance.check_candidate_unavailable",
+                "The task checkout is missing.",
+            )),
+        }
+    }
+
+    fn merged(&self, round: &MergeRound, candidate: &Commit) -> Result<bool, ActionError> {
+        let queries = [&round.head, &round.base].map(|parent| {
+            HistoryQuery::IsAncestor([parent.as_str().to_owned(), candidate.as_str().to_owned()])
+        });
+        let read = HistoryInput::new(self.workspace, Vec::from(queries))
+            .and_then(|input| history_read(&NodeSystem::new(), &input.at(self.at.clone())));
+        match read {
+            Ok(history) => Ok(history.answers == [Answer::Bool(true), Answer::Bool(true)]),
+            // A parent the checkout does not hold: the task agent did not merge it.
+            Err(failure) if failure.code == "git.commit_missing" => Ok(false),
+            Err(failure) => Err(ActionError::coded(
+                failure.code,
+                "Could not read the merge round's commits in the task checkout.",
+            )),
+        }
+    }
+
+    fn run(&self, folder: &str, command: &str) -> Result<(i64, Vec<u8>), ActionError> {
+        let argv = agent_argv(LAUNCH, &["orbit-check", &self.profile]);
+        (self.exec)(&argv, folder, Some(command.as_bytes()), TIMEOUT)
+    }
+
+    fn checkpoint(&self) -> Result<(), ActionError> {
+        cancellation::checkpoint()
+    }
+}
+
+/// The runtime's login-shell file in the container, which `roles::instances` writes beside its systemd
+/// `DefaultEnvironment` drop-in.
+fn runtime_profile(prefix: &str) -> String {
+    format!("/etc/profile.d/90-{prefix}-runtime.sh")
+}
+
+/// `runuser` into `agent` with its groups and a fresh environment of Conn Server's unit variables and `agent`'s names,
+/// then `/bin/bash -ec script args`.
+fn agent_argv(script: &str, args: &[&str]) -> Vec<String> {
+    let mut argv: Vec<String> = [RUNUSER, "-u", "agent", "--", "/usr/bin/env", "-i"]
+        .map(str::to_owned)
+        .into();
+    argv.extend(
+        conn::check_environment()
+            .into_iter()
+            .chain([
+                ("USER", "agent".to_owned()),
+                ("LOGNAME", "agent".to_owned()),
+                ("PATH", SYSTEM_PATH.to_owned()),
+            ])
+            .map(|(key, value)| format!("{key}={value}")),
+    );
+    argv.extend(["/bin/bash", "-ec", script].map(str::to_owned));
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    argv
 }
 
 pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
@@ -52,92 +171,57 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             "Invalid application folder.",
         ));
     }
+    task_check::branch(&order)?;
     cancellation::checkpoint()?;
     let project = project_of(&ctx.roles, order.instance_id)?;
     let name = container_name(order.instance_id);
-    if let Some(round) = &order.merge_round {
-        use orbit_git::{Answer, HistoryInput, HistoryQuery, NodeSystem, history_read};
-
-        let candidate = order.candidate_commit.as_str();
-        let queries = [&round.head, &round.base].map(|parent| {
-            HistoryQuery::IsAncestor([parent.as_str().to_owned(), candidate.to_owned()])
-        });
-        let at = git_at(&project, &name)?;
-        let merged = HistoryInput::new(WORKSPACE, Vec::from(queries))
-            .and_then(|input| history_read(&NodeSystem::new(), &input.at(Some(at))))
-            .is_ok_and(|history| history.answers == [Answer::Bool(true), Answer::Bool(true)]);
-        if order.candidate_commit == round.head || !merged {
-            return Ok(json!(Checked {
-                exit_code: 1,
-                output: "The merge round must deliver a new commit containing the prior PR head and the pinned default-branch commit.".into(),
-            }));
-        }
-    }
-    let launch = launch_script();
-    let argv = [
-        "/usr/bin/env",
-        "HOME=/home/agent",
-        "USER=agent",
-        "/bin/bash",
-        "-ec",
-        &launch,
-        "orbit-check",
-        order.candidate_commit.as_str(),
-        &order.application,
-    ]
-    .map(str::to_owned);
-    let cmd = LocalCommand {
-        argv: &argv,
-        uid: AGENT_UID,
-        gid: AGENT_UID,
-        cwd: WORKSPACE,
-        stdin: order.command.as_deref().map(str::as_bytes),
-        max_output: OUTPUT_BYTES + 1,
-    };
     let signal = cancellation::signal().unwrap_or_default();
-    let result = Local::default().exec_read_stdout_cancellable(
-        &project,
-        &name,
-        &cmd,
-        Instant::now() + TIMEOUT,
-        &signal,
-        output_tail,
-    );
-    cancellation::checkpoint()?;
-    let result = result.map_err(|error| {
-        ActionError::coded(
-            error.code,
-            "Could not run the Project check in the Instance.",
-        )
-    })?;
-    let Some((&VERIFIED, output)) = result.stdout.split_first() else {
-        return Err(ActionError::coded(
-            "instance.check_candidate_unavailable",
-            "The delivery must name the current commit in a clean task checkout with an accessible application folder.",
-        ));
+    let exec = |argv: &[String], cwd: &str, stdin: Option<&[u8]>, timeout: Duration| {
+        let cmd = LocalCommand {
+            argv,
+            uid: 0,
+            gid: 0,
+            cwd,
+            stdin,
+            max_output: OUTPUT_BYTES,
+        };
+        let result = Local::default().exec_read_stdout_cancellable(
+            &project,
+            &name,
+            &cmd,
+            Instant::now() + timeout,
+            &signal,
+            output_tail,
+        );
+        cancellation::checkpoint()?;
+        result.map(|ran| (ran.code, ran.stdout)).map_err(|error| {
+            ActionError::coded(
+                error.code,
+                "Could not run the Project check in the Instance.",
+            )
+        })
     };
-    Ok(json!(Checked {
-        exit_code: result.code,
-        output: String::from_utf8_lossy(output).into_owned(),
-    }))
+    let instance = Instance {
+        workspace: WORKSPACE,
+        at: Some(git_at(&project, &name)?),
+        profile: runtime_profile(&ctx.roles.prefix),
+        exec: &exec,
+    };
+    task_check::check(&instance, &order).map(|checked| json!(checked))
 }
 
+/// The last [`OUTPUT_BYTES`] of the output.
 fn output_tail(reader: &mut dyn BufRead) -> io::Result<Vec<u8>> {
-    let mut prefix = [0];
-    if reader.read(&mut prefix)? == 0 {
-        return Ok(Vec::new());
-    }
-    let mut output = Vec::with_capacity(OUTPUT_BYTES + 1);
-    output.push(prefix[0]);
+    let mut output = Vec::with_capacity(OUTPUT_BYTES);
     let mut chunk = [0; 8192];
     loop {
         let count = reader.read(&mut chunk)?;
         if count == 0 {
             return Ok(output);
         }
-        let excess = (output.len() + count).saturating_sub(OUTPUT_BYTES + 1);
-        output.drain(1..1 + excess);
         output.extend_from_slice(&chunk[..count]);
+        let excess = output.len().saturating_sub(OUTPUT_BYTES);
+        output.drain(..excess);
     }
 }
 
@@ -146,13 +230,22 @@ mod tests {
     use std::{
         io::Write,
         path::Path,
-        process::{Command, Output, Stdio},
+        process::{Command, Stdio},
+        time::Duration,
     };
 
-    use super::{VERIFIED, launch_script};
+    use orbit_agent::task_check::{self, AFTER_FAIL_HEADING, AFTER_PASS_HEADING, BEFORE_HEADING};
+    use orbit_proto::{
+        ActionError,
+        instance_check::{Check, Checked},
+    };
+    use serde_json::json;
+
+    use super::{Instance, LAUNCH, agent_argv, output_tail, runtime_profile};
 
     fn git(folder: &Path, args: &[&str]) -> String {
         let done = Command::new("/usr/bin/git")
+            .args(["-c", "user.name=Orbit", "-c", "user.email=test@orbit.test"])
             .args(args)
             .current_dir(folder)
             .output()
@@ -165,92 +258,256 @@ mod tests {
         String::from_utf8(done.stdout).unwrap().trim().to_owned()
     }
 
-    fn launch(folder: &Path, commit: &str, script: &[u8]) -> Output {
-        let mut child = Command::new("/bin/bash")
-            .args(["-ec", &launch_script(), "orbit-check", commit, "app"])
-            .current_dir(folder)
+    /// A repository on branch `task` with `app/version` committed; answers the commit.
+    fn repository(folder: &Path) -> String {
+        std::fs::create_dir_all(folder.join("app")).unwrap();
+        git(folder, &["init", "-q", "-b", "task"]);
+        std::fs::write(folder.join("app/version"), "first").unwrap();
+        git(folder, &["add", "app/version"]);
+        git(folder, &["commit", "-qm", "first"]);
+        git(folder, &["rev-parse", "HEAD"])
+    }
+
+    /// Runs an argv here as the container would after `runuser`: from its `/bin/bash`, in `cwd`, through the same
+    /// output reader.
+    fn local(
+        argv: &[String],
+        cwd: &str,
+        stdin: Option<&[u8]>,
+        _: Duration,
+    ) -> Result<(i64, Vec<u8>), ActionError> {
+        let bash = argv.iter().position(|arg| arg == "/bin/bash").unwrap();
+        let mut child = Command::new(&argv[bash])
+            .args(&argv[bash + 1..])
+            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(script).unwrap();
-        child.wait_with_output().unwrap()
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or_default())
+            .unwrap();
+        let done = child.wait_with_output().unwrap();
+        let kept = output_tail(&mut std::io::Cursor::new(done.stdout)).unwrap();
+        Ok((i64::from(done.status.code().unwrap_or(-1)), kept))
+    }
+
+    fn order(workspace: &Path, commit: &str, branch: Option<&str>, command: &str) -> Check {
+        serde_json::from_value(json!({
+            "instance_id": 7,
+            "candidate_commit": commit,
+            "application": workspace.join("app"),
+            "command": command,
+            "branch": branch,
+        }))
+        .unwrap()
+    }
+
+    fn check_with(workspace: &Path, profile: &str, order: &Check) -> Result<Checked, ActionError> {
+        let workspace = workspace.to_str().unwrap();
+        let instance = Instance {
+            workspace,
+            at: None,
+            profile: profile.to_owned(),
+            exec: &local,
+        };
+        task_check::check(&instance, order)
+    }
+
+    fn check(workspace: &Path, commit: &str, branch: Option<&str>, command: &str) -> Checked {
+        try_check(workspace, commit, branch, command).expect("a verdict")
+    }
+
+    fn try_check(
+        workspace: &Path,
+        commit: &str,
+        branch: Option<&str>,
+        command: &str,
+    ) -> Result<Checked, ActionError> {
+        check_with(
+            workspace,
+            "/nonexistent/runtime.sh",
+            &order(workspace, commit, branch, command),
+        )
     }
 
     #[test]
-    fn verifies_the_exact_clean_head_before_running_the_check_in_the_app_folder() {
+    fn runs_the_command_as_given_in_the_application_folder_of_a_clean_exact_head() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path();
-        git(folder, &["init", "-q"]);
-        std::fs::create_dir(folder.join("app")).unwrap();
-        let file = folder.join("app/version");
-        std::fs::write(&file, "first").unwrap();
-        git(folder, &["add", "app/version"]);
-        git(
-            folder,
-            &[
-                "-c",
-                "user.name=Orbit",
-                "-c",
-                "user.email=test@orbit.test",
-                "commit",
-                "-qm",
-                "first",
-            ],
-        );
-        let first = git(folder, &["rev-parse", "HEAD"]);
-        let passed = launch(folder, &first, b"cat version");
-        assert!(passed.status.success());
-        assert_eq!(
-            passed.stdout.as_slice(),
-            [vec![VERIFIED], b"first".to_vec()].concat()
-        );
-        let failed = launch(folder, &first, b"echo failure >&2; exit 7");
-        assert_eq!(failed.status.code(), Some(7));
-        assert_eq!(&failed.stdout[1..], b"failure\n");
-        std::fs::write(&file, "second").unwrap();
-        let dirty = launch(folder, &first, b"echo check should not run");
-        assert!(!dirty.status.success() && dirty.stdout.is_empty());
-        git(
-            folder,
-            &[
-                "-c",
-                "user.name=Orbit",
-                "-c",
-                "user.email=test@orbit.test",
-                "commit",
-                "-qam",
-                "second",
-            ],
-        );
-        let stale = launch(folder, &first, b"echo check should not run");
-        assert!(!stale.status.success() && stale.stdout.is_empty());
+        let ws = dir.path();
+        let first = repository(ws);
+        let passed = check(ws, &first, Some("task"), "cat version");
+        assert_eq!((passed.exit_code, passed.output.as_str()), (0, "first"));
+        let failed = check(ws, &first, None, "echo failure >&2; exit 7");
+        assert_eq!((failed.exit_code, failed.output.as_str()), (7, "failure\n"));
+        assert_eq!(check(ws, &first, None, "exit 124").exit_code, 124);
+        // Standard input reaches the command whole, and its folder is the physical application folder.
+        let piped = check(ws, &first, None, "printf '%s' \"$(pwd -P)\"");
+        let physical = std::fs::canonicalize(ws.join("app")).unwrap();
+        assert_eq!(piped.output, physical.display().to_string());
     }
 
     #[test]
-    fn the_workspace_configuration_cannot_run_a_program_or_hide_changes_before_verification() {
+    fn a_differing_checkout_is_a_failed_check_that_runs_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("workspace");
-        std::fs::create_dir_all(folder.join("app")).unwrap();
-        git(&folder, &["init", "-q"]);
-        std::fs::write(folder.join("app/version"), "first").unwrap();
-        git(&folder, &["add", "app/version"]);
-        git(
-            &folder,
-            &[
-                "-c",
-                "user.name=Orbit",
-                "-c",
-                "user.email=test@orbit.test",
-                "commit",
-                "-qm",
-                "first",
-            ],
+        let ws = dir.path();
+        let first = repository(ws);
+        std::fs::write(ws.join("app/version"), "second").unwrap();
+        std::fs::write(ws.join("app/new"), "x").unwrap();
+        let dirty = check(ws, &first, Some("task"), "echo ran");
+        assert_eq!(dirty.exit_code, 1);
+        assert!(dirty.output.starts_with(BEFORE_HEADING), "{}", dirty.output);
+        assert!(
+            dirty.output.contains("modified: app/version\n"),
+            "{}",
+            dirty.output
         );
-        let first = git(&folder, &["rev-parse", "HEAD"]);
+        assert!(
+            dirty.output.contains("untracked: app/new\n"),
+            "{}",
+            dirty.output
+        );
+        assert!(!dirty.output.contains("ran"));
+        git(ws, &["add", "-A"]);
+        git(ws, &["commit", "-qm", "second"]);
+        let second = git(ws, &["rev-parse", "HEAD"]);
+        let stale = check(ws, &first, None, "echo ran");
+        assert!(
+            stale
+                .output
+                .contains(&format!("expected HEAD {first}, got {second}\n"))
+        );
+        git(ws, &["checkout", "-q", "-b", "other"]);
+        let wrong = check(ws, &second, Some("task"), "echo ran");
+        assert!(
+            wrong
+                .output
+                .contains("expected branch 'task', got 'other'\n")
+        );
+        git(ws, &["checkout", "-q", "--detach"]);
+        let detached = check(ws, &second, Some("task"), "echo ran");
+        assert!(
+            detached
+                .output
+                .contains("expected branch 'task', but HEAD is detached\n")
+        );
+        assert_eq!(check(ws, &second, None, "true").exit_code, 0);
+    }
 
-        // A filesystem monitor and hooks the guest planted would run before the prefix byte.
+    #[test]
+    fn a_passing_command_that_changes_the_checkout_fails_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let first = repository(ws);
+        let reset = || {
+            git(ws, &["checkout", "-q", "-f", "task"]);
+            git(ws, &["reset", "-q", "--hard", &first]);
+            git(ws, &["clean", "-qfd"]);
+        };
+        for (script, expected) in [
+            ("echo built; touch artifact", "untracked: app/artifact\n"),
+            ("echo changed > version", "modified: app/version\n"),
+            (
+                "git switch -q -c elsewhere",
+                "expected branch 'task', got 'elsewhere'\n",
+            ),
+            (
+                "git -c user.name=x -c user.email=x@x commit -q --allow-empty -m moved",
+                "expected HEAD ",
+            ),
+        ] {
+            let checked = check(ws, &first, Some("task"), script);
+            assert_eq!(checked.exit_code, 1, "{script}: {}", checked.output);
+            assert!(checked.output.contains(AFTER_PASS_HEADING), "{script}");
+            assert!(
+                checked.output.contains(expected),
+                "{script}: {}",
+                checked.output
+            );
+            reset();
+        }
+        let failed = check(ws, &first, None, "echo boom; touch artifact; exit 7");
+        assert_eq!(failed.exit_code, 7);
+        assert!(failed.output.starts_with("boom\n") && failed.output.contains(AFTER_FAIL_HEADING));
+        reset();
+        // Git that cannot read the checkout after the command is an error, whatever the command's status.
+        let mut commit = first.clone();
+        for status in ["0", "7"] {
+            let error = try_check(ws, &commit, None, &format!("rm -rf ../.git; exit {status}"))
+                .expect_err(status);
+            assert_eq!(error.code(), "git.read_failed", "{status}");
+            commit = repository(ws);
+        }
+    }
+
+    #[test]
+    fn the_application_folder_must_exist_and_resolve_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ws = root.join("workspace");
+        std::fs::create_dir(&ws).unwrap();
+        let first = repository(&ws);
+        std::fs::create_dir_all(root.join("workspace2/app")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        for (name, target) in [
+            ("escape", root.join("outside")),
+            ("sibling", root.join("workspace2")),
+        ] {
+            std::os::unix::fs::symlink(&target, ws.join(name)).unwrap();
+            git(&ws, &["add", name]);
+            git(&ws, &["commit", "-qm", name]);
+            let head = git(&ws, &["rev-parse", "HEAD"]);
+            let mut at = order(&ws, &head, None, "echo ran");
+            at.application = ws.join(name).display().to_string();
+            let error = check_with(&ws, "/nonexistent", &at).expect_err(name);
+            assert_eq!(
+                error.code(),
+                "instance.check_candidate_unavailable",
+                "{name}"
+            );
+        }
+        // A missing folder is an error even when the checkout is also stale.
+        let mut missing = order(&ws, &first, None, "true");
+        missing.application = ws.join("missing").display().to_string();
+        let error = check_with(&ws, "/nonexistent", &missing).expect_err("missing");
+        assert_eq!(error.code(), "instance.check_candidate_unavailable");
+    }
+
+    #[test]
+    fn the_command_gets_the_runtime_login_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir(&ws).unwrap();
+        let first = repository(&ws);
+        let profile = dir.path().join("runtime.sh");
+        std::fs::write(
+            &profile,
+            "# Managed by Orbit.\nexport PATH=/opt/runtime/bin:$PATH VP_HOME=/opt/vp\n",
+        )
+        .unwrap();
+        let checked = check_with(
+            &ws,
+            profile.to_str().unwrap(),
+            &order(&ws, &first, None, "printf '%s %s' \"$PATH\" \"$VP_HOME\""),
+        )
+        .unwrap();
+        assert!(
+            checked.output.starts_with("/opt/runtime/bin:") && checked.output.ends_with(" /opt/vp"),
+            "{}",
+            checked.output
+        );
+    }
+
+    #[test]
+    fn the_workspace_configuration_cannot_run_a_program_or_hide_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir(&ws).unwrap();
+        let first = repository(&ws);
         let marker = dir.path().join("ran");
         let program = dir.path().join("monitor");
         std::fs::write(
@@ -263,39 +520,151 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
         )
         .unwrap();
-        let program = program.display().to_string();
-        git(&folder, &["config", "core.fsmonitor", &program]);
         git(
-            &folder,
+            &ws,
+            &["config", "core.fsmonitor", program.to_str().unwrap()],
+        );
+        git(
+            &ws,
             &["config", "core.hooksPath", dir.path().to_str().unwrap()],
         );
-        let clean = launch(&folder, &first, b"cat version");
-        assert!(clean.status.success(), "{clean:?}");
+        assert_eq!(check(&ws, &first, None, "cat version").exit_code, 0);
         assert!(!marker.exists(), "the workspace's monitor ran");
-
         // An excludes file outside the repository would hide an untracked file.
         let excludes = dir.path().join("excludes");
         std::fs::write(&excludes, "*\n").unwrap();
         git(
-            &folder,
+            &ws,
             &["config", "core.excludesFile", excludes.to_str().unwrap()],
         );
-        std::fs::write(folder.join("app/planted"), "x").unwrap();
-        let hidden = launch(&folder, &first, b"echo check should not run");
-        assert!(!hidden.status.success() && hidden.stdout.is_empty());
-        std::fs::remove_file(folder.join("app/planted")).unwrap();
-
-        // A work tree elsewhere would answer clean for a changed workspace.
-        let decoy = dir.path().join("decoy");
-        std::fs::create_dir_all(decoy.join("app")).unwrap();
-        std::fs::write(decoy.join("app/version"), "first").unwrap();
-        git(
-            &folder,
-            &["config", "core.worktree", decoy.to_str().unwrap()],
+        std::fs::write(ws.join("app/planted"), "x").unwrap();
+        let hidden = check(&ws, &first, None, "echo ran");
+        assert!(
+            hidden.output.contains("untracked: app/planted\n"),
+            "{}",
+            hidden.output
         );
-        std::fs::write(folder.join("app/version"), "changed").unwrap();
-        let moved = launch(&folder, &first, b"echo check should not run");
-        assert!(!moved.status.success() && moved.stdout.is_empty());
+        std::fs::remove_file(ws.join("app/planted")).unwrap();
+        // A work tree elsewhere, or a diff program, is a repository `orbit_git` refuses (on this machine a work tree
+        // elsewhere already fails its identity check): an error, not a verdict.
+        for (key, value, codes) in [
+            (
+                "core.worktree",
+                dir.path().to_str().unwrap(),
+                &["git.repository_refused", "git.read_failed"][..],
+            ),
+            (
+                "diff.external",
+                "/bin/true",
+                &["git.repository_refused"][..],
+            ),
+        ] {
+            git(&ws, &["config", key, value]);
+            let error = try_check(&ws, &first, None, "true").expect_err(key);
+            assert!(codes.contains(&error.code()), "{key}: {}", error.code());
+            git(&ws, &["config", "--unset", key]);
+        }
         assert!(!marker.exists(), "the workspace's monitor ran");
+    }
+
+    #[test]
+    fn a_merge_round_answers_unmerged_for_the_agent_and_errors_for_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let head = repository(ws);
+        git(ws, &["checkout", "-q", "-b", "main"]);
+        std::fs::write(ws.join("base"), "pin").unwrap();
+        git(ws, &["add", "base"]);
+        git(ws, &["commit", "-qm", "base"]);
+        let base = git(ws, &["rev-parse", "HEAD"]);
+        git(ws, &["checkout", "-q", "-b", "side", "task"]);
+        git(ws, &["commit", "-q", "--allow-empty", "-m", "side"]);
+        let without_base = git(ws, &["rev-parse", "HEAD"]);
+        git(ws, &["checkout", "-q", "task"]);
+        git(ws, &["merge", "-q", "--no-ff", "-m", "merge", "main"]);
+        let merged = git(ws, &["rev-parse", "HEAD"]);
+        let round = |candidate: &str, parents: (&str, &str)| {
+            let mut value = order(ws, candidate, None, "true");
+            value.merge_round = Some(
+                serde_json::from_value(
+                    json!({"head": parents.0, "base": parents.1, "base_branch": "main"}),
+                )
+                .unwrap(),
+            );
+            value
+        };
+        let answer = |order: &Check| check_with(ws, "/nonexistent", order);
+        assert_eq!(
+            answer(&round(&merged, (&head, &base))).unwrap().exit_code,
+            0
+        );
+        git(ws, &["checkout", "-q", &without_base]);
+        let unmerged = answer(&round(&without_base, (&head, &base))).unwrap();
+        assert_eq!(unmerged.exit_code, 1);
+        assert_eq!(unmerged.output, task_check::MERGE_ROUND_REFUSED);
+        git(ws, &["checkout", "-q", "task"]);
+        // A parent the checkout does not hold: not merged.
+        for absent in ["1".repeat(40), "f".repeat(40)] {
+            assert_eq!(
+                answer(&round(&merged, (&absent, &base))).unwrap().exit_code,
+                1,
+                "{absent}"
+            );
+        }
+        // An all-zero candidate is a stale checkout, before any ancestry read.
+        let zero = answer(&round(&"0".repeat(40), (&head, &base))).unwrap();
+        assert!(zero.output.starts_with(BEFORE_HEADING));
+        // An alternate object store Git cannot reach is an error.
+        std::fs::write(
+            ws.join(".git/objects/info/alternates"),
+            "/nonexistent/objects\n",
+        )
+        .unwrap();
+        let error =
+            answer(&round(&merged, (&"1".repeat(40), &base))).expect_err("unreachable alternates");
+        assert_eq!(error.code(), "git.read_failed");
+    }
+
+    #[test]
+    fn every_exec_runs_as_agent_with_its_groups_and_conn_servers_unit_environment_only() {
+        let argv = agent_argv(LAUNCH, &["orbit-check", &runtime_profile("orbit")]);
+        // `runuser -u` opens agent's session with its supplementary groups; no group option narrows them.
+        assert_eq!(
+            argv[..6],
+            [
+                "/usr/sbin/runuser",
+                "-u",
+                "agent",
+                "--",
+                "/usr/bin/env",
+                "-i"
+            ]
+        );
+        let env: Vec<&str> = argv[6..]
+            .iter()
+            .take_while(|arg| arg.as_str() != "/bin/bash")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            env,
+            [
+                "HOME=/home/agent",
+                "XDG_RUNTIME_DIR=/run/user/2750",
+                "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+                "CARGO_BUILD_JOBS=2",
+                "USER=agent",
+                "LOGNAME=agent",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            ]
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.contains("model.env") || arg.contains("MODEL_KEY"))
+        );
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["orbit-check", "/etc/profile.d/90-orbit-runtime.sh"]
+        );
     }
 }

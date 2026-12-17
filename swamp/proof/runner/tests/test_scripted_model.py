@@ -179,6 +179,46 @@ class ServerTest(unittest.TestCase):
         self.assertIn('"hits": {"edit-a": 1, "edit-b": 0, "review": 0}', log)
         self.assertNotIn('PROOF-EDIT-A', log)
 
+    def test_models_list_the_model_and_effort_of_each_scripted_call(self):
+        state = model.State(RULES)
+        server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), model.handler(state))
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_address[1]}'
+
+        def post(body):
+            request = urllib.request.Request(base + '/v1/messages', json.dumps(body).encode(),
+                                             {'Content-Type': 'application/json'})
+            with urllib.request.urlopen(request, timeout=5) as answer:
+                answer.read()
+
+        def models():
+            with urllib.request.urlopen(base + '/__stub/models', timeout=5) as answer:
+                return answer.read().decode()
+
+        self.assertEqual(json.loads(models()), {'calls': []})
+        post({'model': 'claude-opus-5-5', 'output_config': {'effort': 'high'}, 'tools': TOOLS,
+              'messages': [user(relayed('PROOF-EDIT-A', 'thread-1'))]})
+        post({'model': 'claude-sonnet-5-5', 'tools': TOOLS, 'messages': [user(relayed('PROOF-EDIT-B', 'thread-1'))]})
+        # A request no rule answers is not a scripted call.
+        post({'model': 'claude-haiku-5-5', 'tools': TOOLS, 'messages': [user('a title request')]})
+        # A Responses request (the Codex driver) lists its model and `reasoning.effort`.
+        request = urllib.request.Request(base + '/v1/responses', json.dumps(
+            {'model': 'gpt-proof', 'reasoning': {'effort': 'medium'}}).encode(), {'Content-Type': 'application/json'})
+        with urllib.request.urlopen(request, timeout=5) as answer:
+            answer.read()
+        text = models()
+        self.assertEqual(json.loads(text)['calls'], [
+            {'effort': 'high', 'model': 'claude-opus-5-5', 'rule': 'edit-a'},
+            {'effort': None, 'model': 'claude-sonnet-5-5', 'rule': 'edit-b'},
+            {'effort': 'medium', 'model': 'gpt-proof', 'rule': 'responses'},
+        ])
+        self.assertNotIn('PROOF-EDIT', text)
+        with urllib.request.urlopen(base + '/__stub/requests', timeout=5) as answer:
+            self.assertNotIn('claude-', answer.read().decode())
+
     def test_hit_map_needles_are_exact(self):
         state = model.State(RULES)
         server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), model.handler(state))
@@ -529,6 +569,50 @@ class RuleProblemsTest(unittest.TestCase):
             self.assertTrue(found, name)
             for rules in found:
                 self.assertEqual(step.rule_problems(rules), [], name)
+
+    def test_model_set_fixture_rules_are_valid_and_edit_the_marker_the_prompt_names(self):
+        import yaml
+        data = yaml.safe_load((RUNNER_DIR.parent / 'task' / 'model-set.cases.yaml').read_text())
+        found = [item['model_stub']['rules'] for item in data['fixtures']['scripted-web-task']['steps']
+                 if 'model_stub' in item]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(step.rule_problems(found[0]), [])
+        self.assertEqual([rule['id'] for rule in found[0]], ['review', 'edit'])
+        for mark in 'ABCD':
+            body = {'tools': TOOLS, 'messages': [user(relayed(f'PROOF-EDIT-{mark}: add a marker.', 'thread-9'))]}
+            kind, tool, call = model.decide(body, found[0])
+            self.assertEqual((kind, tool, call['rule']), ('tool', 'Bash', 'edit'))
+            self.assertIn(f'orbit-proof-marker-{mark}', call['command'])
+            self.assertIn('run:thread-9:1', call['command'])
+        # A value outside A to D names no scripted call.
+        body = {'tools': TOOLS, 'messages': [user(relayed('PROOF-EDIT-Z: no rule.'))]}
+        self.assertEqual(model.decide(body, found[0])[0], 'text')
+
+    def test_every_model_set_provider_check_names_a_whole_call_list(self):
+        import yaml
+        data = yaml.safe_load((RUNNER_DIR.parent / 'task' / 'model-set.cases.yaml').read_text())
+        checks = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                check = node.get('node_sh')
+                if isinstance(check, dict) and '/__stub/models' in str(check.get('cmd')):
+                    checks.append(check)
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+
+        walk(data['cases'])
+        self.assertTrue(checks)
+        for check in checks:
+            for needle in check['contains']:
+                # The whole list, oldest call first, as the provider prints it: no needle is a part of a longer list.
+                self.assertTrue(needle.startswith('{"calls": [') or needle.startswith('"effort"'), needle)
+                if needle.startswith('{"calls"'):
+                    self.assertTrue(needle.endswith(']}'), needle)
+                    json.loads(needle)
 
     def test_every_hit_check_names_the_whole_hit_map(self):
         for name in ('turn', 'finish'):

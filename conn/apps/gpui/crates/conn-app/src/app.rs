@@ -345,6 +345,9 @@ pub(crate) struct ConnApp {
     thread_menu_returning: bool,
     /// Sees keystrokes before key bindings do (`intercept_keystroke`).
     _keystroke_interceptor: gpui_kit::Subscription,
+    /// Probes connection liveness when returning to the window after an extended idle gap.
+    _window_activation_sub: gpui_kit::Subscription,
+    last_deactivated_at: Option<std::time::Instant>,
     /// The interceptor used the keystroke being dispatched; the root's key handler skips it.
     keystroke_consumed: bool,
     /// Where drafts are kept across restarts; `None` keeps them in memory only.
@@ -418,6 +421,9 @@ pub(crate) struct ConnApp {
     /// The full-image viewer, open from a sent message's thumbnail.
     image_viewer: Option<Entity<crate::chat::image_viewer::ImageViewer>>,
     image_viewer_subscription: Option<gpui_kit::Subscription>,
+    /// The diagram viewer, open from a drawn Mermaid block in a message.
+    diagram_viewer: Option<Entity<crate::chat::diagram_viewer::DiagramViewer>>,
+    diagram_viewer_subscription: Option<gpui_kit::Subscription>,
     /// Bumped to cancel a pending `Copy` submenu hover-intent close.
     thread_menu_copy_close_gen: u64,
     /// Bumped to cancel a pending header-title menu open (double-click renames instead).
@@ -728,6 +734,12 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenImageViewer { images, index } => {
                     app.open_image_viewer(images.clone(), *index, window, cx);
                 }
+                crate::chat::ChatEvent::OpenDiagram {
+                    block,
+                    return_focus,
+                } => {
+                    app.open_diagram_viewer(block.clone(), return_focus.clone(), window, cx);
+                }
                 crate::chat::ChatEvent::OpenFile(link) => app.open_chat_file(link.clone(), cx),
                 crate::chat::ChatEvent::OpenInBrowser(url) => {
                     app.open_browser_tab(url.clone(), false, cx);
@@ -877,6 +889,17 @@ impl ConnApp {
         )
         .detach();
 
+        let window_activation_sub = cx.observe_window_activation(window, |app, window, _cx| {
+            if window.is_window_active() {
+                if let Some(away_since) = app.last_deactivated_at.take()
+                    && away_since.elapsed() >= std::time::Duration::from_secs(15)
+                {
+                    app.probe_all_connections();
+                }
+            } else {
+                app.last_deactivated_at = Some(std::time::Instant::now());
+            }
+        });
         let sidebar_search_input = cx.new(|cx| {
             gpui_kit::component::input::InputState::new(window, cx).placeholder("Search")
         });
@@ -961,6 +984,8 @@ impl ConnApp {
             thread_menu_return_focus: None,
             thread_menu_returning: false,
             _keystroke_interceptor: keystroke_interceptor,
+            _window_activation_sub: window_activation_sub,
+            last_deactivated_at: None,
             keystroke_consumed: false,
             drafts_path: crate::drafts::drafts_file_path(),
             saved_drafts_json: None,
@@ -1005,6 +1030,8 @@ impl ConnApp {
             thread_menu: None,
             image_viewer: None,
             image_viewer_subscription: None,
+            diagram_viewer: None,
+            diagram_viewer_subscription: None,
             thread_menu_copy_close_gen: 0,
             header_menu_generation: 0,
             thread_details: ThreadDetailsState::default(),
@@ -1095,16 +1122,35 @@ impl ConnApp {
             .update(cx, |chat, cx| chat.attach_paths(paths, window, cx));
     }
 
+    /// Runs a bounded liveness probe across the primary connection and all linked environments
+    /// without tearing down healthy sockets.
+    pub(super) fn probe_all_connections(&self) {
+        if let Some(conn) = &self.connection {
+            conn.probe(false);
+        }
+        for conn in self.linked_connections() {
+            conn.probe(false);
+        }
+    }
+
     /// Updates open thread details each second and relative ages each minute.
     fn start_sidebar_clock(&mut self, cx: &mut Context<'_, Self>) {
         let task = cx.spawn(async move |this, cx| {
             let mut last_minute = 0_i64;
+            let mut last_wall_secs = crate::sidebar::thread_list::current_unix_secs();
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(1))
                     .await;
                 let alive = this.update(cx, |app, cx| {
                     let now = crate::sidebar::thread_list::current_unix_secs();
+                    // A wall-clock jump >= 10 s across a 1 s timer tick indicates system sleep
+                    // or suspension: probe live connections so dead sockets recover in ~1.5 s
+                    // instead of stalling for 10-15 s.
+                    if now.saturating_sub(last_wall_secs) >= 10 {
+                        app.probe_all_connections();
+                    }
+                    last_wall_secs = now;
                     if app.drafts_path.is_some() {
                         // The open draft's text changes without telling the app.
                         app.settle_drafts(cx);

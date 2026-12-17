@@ -46,8 +46,9 @@ async fn start_fallback_server(support_v3: bool) -> Result<Url, Box<dyn std::err
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
 
-    // Pick a closed UDP port by binding then dropping a socket, and advertise a bogus certSha256
-    // so QUIC fails fast and exercises automatic fallback to WS v3.
+    // Pick a closed UDP port by binding then dropping a socket, and advertise a syntactically
+    // valid 64-hex certSha256 so UDP/QUIC fails as a transport error (not a trust/pin error)
+    // and exercises automatic fast fallback to WS v3 / WS v2.
     let bogus_udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
     let closed_port = bogus_udp.local_addr()?.port();
     drop(bogus_udp);
@@ -72,7 +73,7 @@ async fn start_fallback_server(support_v3: bool) -> Result<Url, Box<dyn std::err
                         "binaryProtocolVersion": if support_v3 { 3 } else { 2 },
                         "quic": {
                             "port": closed_port,
-                            "certSha256": "invalid-pin-triggers-immediate-fallback",
+                            "certSha256": "0".repeat(64),
                             "alpn": "conn-v3"
                         }
                     })

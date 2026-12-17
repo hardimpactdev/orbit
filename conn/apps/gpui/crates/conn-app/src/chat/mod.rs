@@ -33,6 +33,8 @@ pub(crate) use self::composer_state::{
     ThreadWorkspace, approval_arrived, approval_redirect_notice, branch_selection_target,
     local_branch_name_from_remote_ref, plan_approval_send, previous_worktree,
 };
+mod diagram;
+pub(crate) mod diagram_viewer;
 mod draft_hero;
 pub(crate) mod embedded_document;
 mod embedded_mount;
@@ -293,6 +295,12 @@ pub(crate) enum ChatEvent {
     },
     /// Open a file in the right panel's File preview tab.
     OpenFile(markdown::FileLink),
+    /// Open the diagram viewer on a drawn Mermaid block (its chart or Expand was clicked).
+    /// `return_focus` gets the keyboard back when the viewer closes.
+    OpenDiagram {
+        block: markdown::DiagramBlock,
+        return_focus: Option<gpui_kit::FocusHandle>,
+    },
     /// Open the full-image viewer on `images[index]` (a sent message's thumbnail was clicked).
     OpenImageViewer {
         images: Vec<image_viewer::ViewerItem>,
@@ -447,6 +455,8 @@ pub(crate) struct ChatView {
     expanded_ids: HashSet<String>,
     wrapped_code_keys: HashSet<String>,
     copied_code_blocks: HashMap<String, gpui_kit::Task<()>>,
+    /// Drawn Mermaid blocks: source toggles, chart heights, failures and the expanded block.
+    diagrams: diagram::ChatDiagrams,
     sender_views: HashMap<conn_state::AgentMessageSender, SenderView>,
     model_label: String,
     /// Project root; tool row paths under it show relative, as in Conn.
@@ -510,9 +520,6 @@ pub(crate) struct ChatView {
     /// Negative-offset reading position waiting for the next prepaint to measure newly spliced
     /// items above the anchored row (e.g. while paused on `LoadEarlier`).
     pending_anchor: std::cell::RefCell<Option<ReadingPosition>>,
-    /// Entry id where the newest retained page starts when prepending an older page would evict
-    /// it (`ThreadState::older_prepend_evict_start`).
-    older_evict_entry_id: Option<String>,
     /// True while a left-button drag started inside the chat timeline is in progress.
     selection_drag_active: bool,
     /// Set while the selection auto-scroll dispatches its own pointer move, so that move
@@ -654,8 +661,7 @@ impl ChatView {
                     if view.last_scroll_up
                         && view.has_thread
                         && view.draft.is_none()
-                        && (view.has_more_history
-                            || view.list_state.is_scrolled_to_end() != Some(true))
+                        && (view.has_more_history || !view.viewport_at_end())
                     {
                         view.scroll_pinned_away = true;
                         view.list_state.set_follow_mode(FollowMode::Normal);
@@ -816,12 +822,12 @@ impl ChatView {
             expanded_ids: HashSet::new(),
             wrapped_code_keys: HashSet::new(),
             copied_code_blocks: HashMap::new(),
+            diagrams: diagram::ChatDiagrams::default(),
             sender_views: HashMap::new(),
             model_label: "Default model".to_owned(),
             workspace_root: None,
             list_state,
             pending_anchor: std::cell::RefCell::new(None),
-            older_evict_entry_id: None,
             whole_outline: None,
             anchored_prompt: None,
             has_newer_history: false,
@@ -1565,6 +1571,7 @@ impl ChatView {
                                 }
                             }
                             view.timeline_scrolled(cx);
+                            cx.notify();
                         }
                         view.stop_selection_autoscroll();
                     });

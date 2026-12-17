@@ -383,14 +383,12 @@ pub(super) fn render_scroll_to_bottom_pill(
     tokens: &Tokens,
     cx: &mut Context<'_, ChatView>,
 ) -> AnyElement {
-    // Web's `Button variant="glass"` (`surface-glass`): `--background` at `--glass-opacity` (80%),
-    // `border-border/60`, and on hover only the border firms up. The fill must not change on
-    // hover, or the text behind shows through more than at rest. GPUI has no per-element backdrop
-    // blur (gpui-kit#3598), so the fill stays opaque until it lands (Nick, 2026-11-23). It shares
-    // the composer card's fill so the two floating surfaces match (Nick, #341).
-    let (bg, _) = super::composer::composer_surface_colors(tokens);
-    let border = hsla_alpha(tokens.border, 0.60);
-    let hover_border = hsla(tokens.border);
+    // Match the raised floating control chrome of the sidebar search field and header action
+    // groups (`shell_control_raised` fill with crisp `shell_divider_header` border, firming up
+    // to `shell_control_raised_border` on hover).
+    let bg = hsla(tokens.shell_control_raised);
+    let border = hsla(tokens.shell_divider_header);
+    let hover_border = hsla(tokens.shell_control_raised_border);
     let fg = hsla(tokens.foreground);
     let muted = hsla(tokens.muted_foreground);
 

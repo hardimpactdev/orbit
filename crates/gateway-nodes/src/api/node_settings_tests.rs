@@ -460,6 +460,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         role_settings: rs.digest(),
         pki: None,
         runtimes: None,
+        station: None,
         fleet_root_ca: None,
         transport_ports: None,
     };
@@ -791,6 +792,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         role_settings: stored.settings.digest(),
         pki: None,
         runtimes: None,
+        station: None,
         fleet_root_ca: None,
         transport_ports: None,
     };

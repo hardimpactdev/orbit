@@ -21,6 +21,7 @@ Conn Server is designed around running **one server per Mac host or per Orbit co
 | `conn-server` | Axum HTTP/WebSocket listener, typed `MethodTable`, pairing & auth (`auth.json`), sparse `settings.json`, `PeerLinks` (list only), Orbit held sessions (`orbit_link.rs`), `laravel-rust` app state (`app.sqlite`), attention & APNs push, and ordered shutdown (`stop_in_order`). |
 | `conn-engine` | Event-sourced thread runtime backed by bundled SQLite (`engine.sqlite`, `rusqlite 0.37`), command validation, run/queue/steer execution, checkpoints, `pulldown-cmark` in-thread search, and `thread_push_outbox`. |
 | `conn-ws` | Canonical Effect 4 RPC wire frames (`FromClient`, `FromServer`, `Exit`, `CauseReason`), `frame_parts` chunking, and terminal `ack_window` codecs. |
+| `conn-proto` | Pure-Rust binary wire protocol (`postcard` + `lz4_flex` > 4 KiB) for Binary WS v3 (`orchestrationProtocol=3`), `quinn` QUIC 3-stream multiplexing, and compact turn-blob serialization shared across Server, Desktop, and iOS. |
 | `conn-contract` | Hand-owned wire contract types (`generated.rs`, `methods.json`, `sampled.jsonl`) shared by Server, Desktop, and iOS. |
 | `conn-gateway-api` | Generated Orbit Gateway OpenAPI types and operations (`types.rs`, `ops.rs`). |
 | `conn-mcp` | Streamable HTTP `/mcp` server with caller scoping (`Client`, `Thread`, `Subagent`), 112 tools across five hand-owned catalogs, and remote delegated task followers. |
@@ -44,12 +45,16 @@ The default state directory matches `~/.t3` (override with `--state-dir <path>`)
 ```text
 <state-dir>/
 ├── engine.sqlite       # Durable event store, threads, runs, projections, thread_push_outbox
+├── turns.sqlite        # 4-table turn-blob store (threads, turns, active_draft, receipts)
+├── packs/              # Content-addressed LZ4 cold packs for tool outputs > 8 KiB (SHA-256 keyed)
 ├── app.sqlite          # Feature models owned by laravel-rust (scheduled tasks, annotations, etc.)
 ├── auth.json           # Paired client sessions, bearer tokens, WebSocket tickets
 ├── settings.json       # Sparse user/server overrides (secrets redacted on wire)
 ├── peer-links.json     # Retired manual peer links, kept and ignored for authorization (Orbit sessions stay in memory only)
 └── attachments/        # Uploaded images and files referenced by thread turns
 ```
+
+Settled threads older than 14 days are stubbed automatically (leaving raw provider JSONL transcripts on disk untouched), and `conn-server compact-storage` compacts existing databases into the tiered cold-pack format online.
 
 ## Pairing, auth, and WireGuard trust
 
