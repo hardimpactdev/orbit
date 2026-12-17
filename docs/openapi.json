@@ -21617,7 +21617,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task has ended or its task instance is unassigned, being created, failed, being removed, missing, unverifiable or no longer the `instance_id` sent (`tasks.instance_unavailable`), another Operation such as a sleep or a deploy holds the task instance (`instance.lifecycle_busy`), or `request_id` was already used for another task or `instance_id` (`tasks.idempotency_conflict`).",
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task has ended or its task instance is unassigned, being created, failed, being removed, missing, unverifiable or no longer the `instance_id` sent (`tasks.instance_unavailable`), another Operation such as a sleep or a deploy holds the task instance (`instance.lifecycle_busy`), the sleeping task instance's Linux node has no free task slot (`instance.task_capacity_reached`), or `request_id` was already used for another task or `instance_id` (`tasks.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

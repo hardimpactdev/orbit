@@ -71,6 +71,11 @@ fn dispatch(agent: &mut ActiveAgent, run: &str) {
         terminal: false,
         ended: false,
         later: Vec::new(),
+        accepted_at: None,
+        last_progress_at: None,
+        baseline_progress: None,
+        progress: None,
+        ended_at: None,
     };
     remember(&mut agent.runs, run);
 }
@@ -93,6 +98,11 @@ fn active(candidate: Option<Commit>) -> ActiveAgent {
             terminal: false,
             ended: false,
             later: Vec::new(),
+            accepted_at: None,
+            last_progress_at: None,
+            baseline_progress: None,
+            progress: None,
+            ended_at: None,
         },
     }
 }
@@ -545,6 +555,11 @@ pub(super) async fn accept(
         terminal: false,
         ended: false,
         later: Vec::new(),
+        accepted_at: None,
+        last_progress_at: None,
+        baseline_progress: None,
+        progress: None,
+        ended_at: None,
     };
     remember(&mut active.runs, run);
     store::save(task, &workflow).await.unwrap();
@@ -1444,6 +1459,8 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         work: id,
         orchestration: TaskOrchestration::default(),
         check_failures: 0,
+        last_failed_check_commit: None,
+        same_failed_commit_streak: 0,
         checked_mode: None,
         merge_round: None,
         feedback_base: None,

@@ -54,6 +54,7 @@ Every accepted request returns `202 Accepted` with a `tasks.wake` Operation, the
 | A macOS task VM, which never sleeps | `202` with a `tasks.wake` Operation that has already succeeded | Same Operation | Nothing is sent to the node. `outcome` is `never_sleeps`. |
 | `awake`, nothing holds it | `202` with a `tasks.wake` Operation that has already succeeded | Same Operation | Nothing is sent to the node. `outcome` is `already_awake`. |
 | Held by another Operation, such as a sleep or a deploy | `409 instance.lifecycle_busy` | `isError: true`, status `409`, same code | Nothing is recorded. Repeat once it ends. |
+| Sleeping Linux task instance whose node has no free task slot | `409 instance.task_capacity_reached` | `isError: true`, status `409`, same code | Nothing is woken, recorded or reserved. Orbit's own wake waits for a slot; repeat the request once one is free. |
 | Not eligible (see above), or another task instance than `instance_id` | `409 tasks.instance_unavailable` | `isError: true`, status `409`, same code | Nothing is recorded. |
 | `request_id` already used for another task or another `instance_id` | `409 tasks.idempotency_conflict` | `isError: true`, status `409`, same code | Nothing is recorded. |
 | The Gateway cannot record the wake | `500 internal` | `isError: true`, status `500`, same code | The Operation fails, nothing is sent to the node, and the same `request_id` starts the wake once on a retry. |
@@ -100,6 +101,7 @@ The Gateway also checks the task instance again when the wake job runs, just bef
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask; wake its top-level task. |
 | `409` | `tasks.instance_unavailable` | The task has ended, never had a task instance, or its task instance is being created (also before the task records it), failed, is being removed, is missing, cannot be verified, or is not the task instance `instance_id` names. The same code ends a wake Operation whose task instance changed before the wake reached the node. |
 | `409` | `instance.lifecycle_busy` | Another Operation, such as a sleep or a deploy, holds the task instance. |
+| `409` | `instance.task_capacity_reached` | The task instance sleeps on a Linux node whose task slots are all in use. A wake takes one slot until it ends, as Orbit's own wake does. |
 | `409` | `tasks.idempotency_conflict` | `request_id` was already used for another task or another `instance_id`. |
 | `422` | `validation_failed` | Invalid task ID, a missing, invalid or nil `request_id`, a missing, null, non-integer or `instance_id` below 1, or a field that `task:wake` does not take. |
 | `500` | `internal` | The Gateway could not record the wake. The Operation fails and nothing is sent to the node. |

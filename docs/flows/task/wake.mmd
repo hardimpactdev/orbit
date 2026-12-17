@@ -69,6 +69,10 @@ sequenceDiagram
     %%> - a macOS task VM cannot sleep, so this answer comes before any check of what holds it; Hub never offers `wake` for it
     %%> - this answer uses the same admitted path as the wake below: the mapping is committed before the settled Operation is dispatched
   else asleep with nothing holding it, or a step's wake requested and not started
+    G->>D: Claim one of the node's task slots for a sleeping Linux task instance<br/>awake task copies + wakes in flight < task_slots
+    %%> What it does:
+    %%> - a full node refuses the request with `409 instance.task_capacity_reached`: nothing is woken, recorded or reserved, and the caller repeats it once a slot is free; Orbit's own wake instead waits for a slot (`task/park-and-wake`)
+    %%> - the slot is held until the node wake settles, and released at once when nothing is dispatched; a replay of the same `request_id` claims none
     G->>D: Record the Operation, then in one transaction the task's running wake and the request_id mapping<br/>tasks.wake Operation · the task's wake key · request_id · task · instance_id
     %%> What it does:
     %%> - a step's wake that is requested and has not started begins here, so the step resumes when it ends; the explicit request alone records no step
