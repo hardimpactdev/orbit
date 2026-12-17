@@ -129,6 +129,7 @@ sequenceDiagram
         %%> - the task shows `running` while the implementer works and `reviewing` while the reviewer works; the pull request stays open
         %%> - a conflict round's candidate must have both pinned commits as ancestors, and its push succeeds only over the pinned head, so a racing push is never overwritten; when that push fails, `task:resolve-conflicts` retries only the publication (see `task/resolve-conflicts`)
         %%> - the fixup subtask is its own piece of work for the review round guard: it starts at zero, a delivery that names the commit its reviewer last rejected is refused as a failed check, and its third `changes_requested` stops the round with `needs_attention` `review_limit` instead of a fourth implementer turn (see `task/lifecycle`); nothing is pushed and the pull request stays open
+        %%> - a `blocked` review in the round keeps its candidate, counts no round and flags `needs_attention` `review_blocked`; nothing is pushed, and `task:start` sends the reviewer's held turn on the same commit (see `task/lifecycle`)
         I-->>G: Approved review receipt<br/>new commit
         %%> Checks:
         %%> - the round's approval of the new commit becomes the task's approved commit as the review ends; the push, `tasks.pr_ready` and the merge queue use that commit, never the head the round started from, also after a `changes_requested` inside the round

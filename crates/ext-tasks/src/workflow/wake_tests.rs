@@ -1231,7 +1231,7 @@ async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_
 
     // task:start wakes the task instance and sends the kept round.
     *fake.wake_error.lock().unwrap() = None;
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
@@ -1258,7 +1258,7 @@ async fn task_start_recovery_wakes_before_it_resends_the_turn(_app: Application)
     .unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("asleep").await;
-    start(&fake.host(), group.id).await.unwrap();
+    start(&fake.host(), group.id, None).await.unwrap();
     woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
@@ -1415,7 +1415,7 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
     lifecycle::check_start(&task, Some(INSTANCE)).unwrap();
 
     let fake = fake("asleep").await;
-    start(&fake.host(), group.id).await.unwrap();
+    start(&fake.host(), group.id, None).await.unwrap();
     woken(&fake).await;
 
     assert_eq!(
@@ -1452,7 +1452,7 @@ async fn a_ready_task_instance_clears_a_stale_wake_failed(_app: Application) {
     .unwrap();
     // An operator woke the task instance by hand; no step is left.
     let fake = fake("awake").await;
-    start(&fake.host(), group.id).await.unwrap();
+    start(&fake.host(), group.id, None).await.unwrap();
 
     assert_eq!(fake.calls(), Vec::<&str>::new());
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
@@ -1556,13 +1556,190 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
     );
 
     // task:start releases the one round: the task instance is woken first, then the turn goes out.
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
     assert!(!workflow.review.held);
     assert_eq!(workflow.review.count, REVIEW_LIMIT);
     assert!(turn_accepted(&workflow));
+}
+
+#[laravel::test(app = app)]
+async fn a_reviewer_turn_held_by_a_blocked_review_wakes_nothing_until_task_start_releases_it(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let candidate = Commit::parse(&format!("{:040x}", 7)).unwrap();
+    // The reviewer could not verify the candidate: its next review of the same commit is held for task:start.
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review again.",
+    )
+    .await
+    .unwrap();
+    workflow.review.held = true;
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::ReviewBlocked,
+        Some(REVIEW_BLOCKED_RESUME),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+
+    dispatch_with_host(&host, group.id).await.unwrap();
+    reconcile(&host).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+
+    // task:start releases the review with the operator's evidence: the task instance is woken first, then the reviewer
+    // turn goes out on the same commit.
+    start(
+        &host,
+        group.id,
+        Some("swamp proof-verify task/start passed on Beast."),
+    )
+    .await
+    .unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let sent = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(sent.contains("Review again."), "{sent}");
+    assert!(
+        sent.contains(&format!(
+            "Evidence the operator supplied for commit {}",
+            candidate.as_str()
+        )),
+        "{sent}"
+    );
+    assert!(
+        sent.contains("swamp proof-verify task/start passed on Beast."),
+        "{sent}"
+    );
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(!workflow.review.held);
+    assert!(turn_accepted(&workflow));
+    assert!(matches!(
+        &workflow.step,
+        Step::Agent(ActiveAgent { candidate: Some(kept), .. }) if *kept == candidate
+    ));
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
+}
+
+/// A start that released a blocked review clears `review_blocked` with it: while the wake it asked for is deferred, a
+/// second start's evidence is refused instead of dropped, a restart sends the released turn, and the first evidence
+/// goes out with it.
+#[laravel::test(app = app)]
+async fn a_second_start_during_a_deferred_wake_refuses_its_evidence_instead_of_dropping_it(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let candidate = Commit::parse(&format!("{:040x}", 7)).unwrap();
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review again.",
+    )
+    .await
+    .unwrap();
+    workflow.review.held = true;
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::ReviewBlocked,
+        Some(REVIEW_BLOCKED_RESUME),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+    start(&host, group.id, Some("First proof passed."))
+        .await
+        .unwrap();
+    // Released and no longer blocked, in the same transaction, while the wake waits.
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
+    assert!(
+        !store::workflow(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .review
+            .held
+    );
+    let refused = start(&host, group.id, Some("Second proof passed."))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "validation_failed", "{refused:?}");
+    let refused = lifecycle::start(
+        Arc::clone(&host),
+        group.id,
+        lifecycle::Start::parse(br#"{"evidence": "Second proof passed."}"#).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "validation_failed", "{refused:?}");
+    // A restart sends the released turn rather than flagging it blocked again.
+    let group_row = tasks::find(group.id).await.unwrap();
+    let saved = store::workflow(group.id).await.unwrap().unwrap();
+    assert_eq!(
+        recovery(group.id, &saved, &group_row).await.unwrap(),
+        Recovery::Dispatch
+    );
+
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let sent = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(sent.contains("First proof passed."), "{sent}");
+    assert!(!sent.contains("Second proof passed."), "{sent}");
+}
+
+/// `evidence` on a task no blocked review holds is refused as invalid before any not-ready answer.
+#[laravel::test(app = app)]
+async fn evidence_on_a_task_that_is_not_blocked_is_refused_before_not_ready(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    for status in ["running", "completed"] {
+        tasks_store::sql("UPDATE tasks SET status = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(group.id)
+            .bind(status)
+            .statement()
+            .await
+            .unwrap();
+        let refused = lifecycle::start(
+            fake.host(),
+            group.id,
+            lifecycle::Start::parse(br#"{"evidence": "Proof passed."}"#).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code),
+            (422, "validation_failed"),
+            "{status}: {refused:?}"
+        );
+    }
+    let refused = lifecycle::start(fake.host(), group.id, lifecycle::Start::default())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.not_ready");
 }
 
 /// An interactive task on its task instance with its first turn queued, as `task:start` leaves it.
@@ -1596,7 +1773,7 @@ async fn interactive_started() -> Row {
     tasks_store::provisioned(id, INSTANCE, Utc::now())
         .await
         .unwrap();
-    assert!(prepare_start(id).await.unwrap());
+    assert!(prepare_start(id, None).await.unwrap());
     tasks::find(id).await.unwrap()
 }
 
@@ -1785,7 +1962,7 @@ async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and
         TEXT,
     ));
 
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let task = tasks::find(group.id).await.unwrap();
     assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
     assert_eq!(
@@ -1804,7 +1981,7 @@ async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and
 
     // The Conn Server takes it now: task:start resends the same first turn, and the task is working.
     *fake.turn_refusal.lock().unwrap() = None;
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let task = tasks::find(group.id).await.unwrap();
     assert_eq!(attention(&task), None);
     assert_eq!(interactive_view(&task).await.unwrap()["phase"], "working");
@@ -1929,7 +2106,7 @@ async fn reconcile_never_fails_turn_on_unknown_status_even_past_inactivity_windo
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
 
     // Even 3 hours later, offline node / sleeping instance / transient 5xx (`Unknown`) must NEVER
@@ -1961,7 +2138,7 @@ async fn reconcile_seeds_legacy_turn_with_stale_updated_at_without_failing_on_fi
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -2024,7 +2201,7 @@ async fn reconcile_probes_conn_without_holding_task_lock_and_skips_stale_commit(
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
 
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.turn_status_gate.lock().unwrap() = Some(Arc::clone(&gate));
@@ -2075,7 +2252,7 @@ async fn reconcile_flags_turn_failed_and_parks_when_conn_reports_missing_thread(
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     fake.calls.lock().unwrap().clear();
 
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Failed {
@@ -2121,7 +2298,7 @@ async fn reconcile_watchdog_flags_stalls_without_killing_active_or_waiting_turns
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -2210,7 +2387,7 @@ async fn reconcile_watchdog_flags_zero_progress_turn_and_parks(_app: Application
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -2250,7 +2427,7 @@ async fn reconcile_watchdog_flags_ended_turn_whose_work_settled_never_arrived(_a
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let now = Utc::now();
     let mut wf = store::workflow(group.id).await.unwrap().unwrap();
     if let Step::Agent(active) = &mut wf.step
@@ -2682,7 +2859,7 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let first = handoff_in(&fake.prompts.lock().unwrap()[0]);
     // The handoff ID is the dispatch's Conn request ID, which the fake names the thread after.
     assert_eq!(thread_of(group.id).await, format!("thread-{first}"));

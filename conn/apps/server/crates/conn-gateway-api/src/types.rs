@@ -492,7 +492,7 @@ pub struct ProjectTaskInsights {
     ///Failed tasks by recorded attention reason. Missing reasons count as unknown.
     pub failure_causes: ::std::collections::HashMap<::std::string::String, i64>,
     pub project_id: i64,
-    ///Review receipts recorded before the end of the period for included tasks and their subtasks.
+    ///Review receipts recorded before the end of the period for included tasks and their subtasks, except blocked reviews, which are no verdict.
     pub review_rounds: i64,
     pub throughput: ProjectTaskInsightsThroughput,
 }
@@ -833,7 +833,7 @@ pub struct TaskInsightsDailyItem {
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_merge_wait_ms: ::std::option::Option<i64>,
-    ///Review verdicts per reviewed subtask.
+    ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
     ///Rows in the window.
@@ -872,7 +872,7 @@ pub struct TaskInsightsHourlyItem {
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_merge_wait_ms: ::std::option::Option<i64>,
-    ///Review verdicts per reviewed subtask.
+    ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
     ///Rows in the window.
@@ -973,7 +973,7 @@ pub struct TaskInsightsSummary {
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_merge_wait_ms: ::std::option::Option<i64>,
-    ///Review verdicts per reviewed subtask.
+    ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
     ///Rows in the window.

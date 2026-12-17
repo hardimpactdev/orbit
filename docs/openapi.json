@@ -22154,6 +22154,12 @@
                     ],
                     "minimum": 0,
                     "description": "Lifetime limit on admitted model calls. Discovery does not count. Null or omission means unlimited."
+                  },
+                  "evidence": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16000,
+                    "description": "Only for a task flagged needs_attention review_blocked: what the operator verified for the candidate commit the blocked review holds, for example a proof run elsewhere. The released review of that commit gets it in its prompt. Nonblank, at most 16000 characters; on any other task it is refused with 422 validation_failed."
                   }
                 }
               }
@@ -31546,7 +31552,7 @@
           "review_rounds": {
             "type": "integer",
             "minimum": 0,
-            "description": "Review receipts recorded before the end of the period for included tasks and their subtasks."
+            "description": "Review receipts recorded before the end of the period for included tasks and their subtasks, except blocked reviews, which are no verdict."
           },
           "failure_causes": {
             "type": "object",
@@ -32040,6 +32046,7 @@
               "start_failed",
               "wake_failed",
               "review_limit",
+              "review_blocked",
               "cleanup_failed",
               "pull_request_merged"
             ]
@@ -32469,7 +32476,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Review verdicts per reviewed subtask."
+            "description": "Review verdicts per reviewed subtask. A blocked review is no verdict and does not count."
           }
         },
         "description": "The numbers of the rows in one window. Medians use the nearest rank."

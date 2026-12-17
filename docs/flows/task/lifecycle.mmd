@@ -138,6 +138,17 @@ sequenceDiagram
           %%> What it does:
           %%> - the review rounds and their findings stay readable in the task's history
         end
+      else blocked: the reviewer could not verify the commit
+        G->>D: Keep the candidate and flag needs_attention<br/>review_blocked · no round counted · no implementer turn sent
+        %%> What it does:
+        %%> - the reviewer lacks a capability or environment the verification needs (for example the Gateway API, a Swamp `proof-verify` run, macOS or network access); its `blocked` receipt names the reviewed commit, `capability`, `reason` and a nonempty `required_evidence` list, and must name the checked commit like any review
+        %%> - records the receipt with the task's handoffs and keeps the checked commit as the candidate; the round count and the rejected commit do not change, and nothing is approved, published or merged on it
+        %%> - the task stays `reviewing`; its message names the candidate, the capability, the reason and the required evidence. The reviewer's next turn on the same commit is held by the review round guard with what blocked the last review, and nothing sends it, a Gateway restart included; an automated Linux task instance parks meanwhile and frees its slot (see `task/park-and-wake`)
+        C->>G: task:start<br/>optional evidence for the candidate · see task/start
+        G->>I: Send the held reviewer turn<br/>same candidate · operator's evidence · no check · no implementer turn
+        %%> What it does:
+        %%> - `evidence` is what the operator verified elsewhere for this commit, for example a proof run on another host; the released review's prompt carries it with the candidate's SHA
+        %%> - the reviewer approves, requests changes or reports `blocked` again; only a change request counts as a round
       else approved
         G->>D: Mark the subtask completed<br/>round count reset · next subtask, if any
       end
@@ -151,7 +162,8 @@ sequenceDiagram
   %%> What it does:
   %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the count and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
   %%> - `task:start` after `turn_failed` or `missing_receipt` resends the same turn on the same piece of work and keeps both; after `review_limit` it sends the held turn with the count kept at three; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the round count kept (see `task/start`)
-  %%> - both live in the task's stored workflow record, so a Gateway restart keeps them; the restart's recovery never sends a turn held by `review_limit`
+  %%> - `task:start` after `review_blocked` sends the held reviewer turn on the same candidate and keeps both
+  %%> - both live in the task's stored workflow record, so a Gateway restart keeps them; the restart's recovery never sends a turn held by `review_limit` or `review_blocked`
   %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
   %%> - a new piece of work (the next subtask, a `task:request-changes` correction, a fixup round on the open pull request) starts at zero with no rejected commit; an approval resets the count
   G->>D: Mark waiting_for_review<br/>approved commit · review_approval_id

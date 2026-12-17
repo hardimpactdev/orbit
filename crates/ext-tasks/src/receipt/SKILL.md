@@ -36,14 +36,37 @@ Implementers include `check_results` as a list of objects with `command` and
 what they verified. `candidate_commit` is the full commit SHA; leave it out
 to use the checkout's `HEAD`.
 
-Reviewers include `verdict` (`approved` or `changes_requested`) and
-`blocking_findings`. Give each finding a `category` and a `description` of the
-defect and its consequence. Categories are `regression`, `destructive`,
-`failure_state`, `race`, `contract`, `validation`, `outcome_missing`, `docs`,
-and `other`. An approved receipt has an empty findings list and includes the
-pull request `title` and `body`; a `changes_requested` receipt has at least one
-finding. `commit` is the full reviewed SHA; leave it out to use the checkout's
+Reviewers include `verdict` (`approved`, `changes_requested`, or `blocked`)
+and `commit`, the full reviewed SHA; leave `commit` out to use the checkout's
 `HEAD`, which must then be the commit you were asked to review.
+
+- `approved`: you verified the commit and it has no blocking defect. Include
+  an empty `blocking_findings` list and the pull request `title` and `body`.
+- `changes_requested`: the commit has a defect the implementer must fix.
+  Include `blocking_findings` with at least one finding. Give each finding a
+  `category` and a `description` of the defect and its consequence. Categories
+  are `regression`, `destructive`, `failure_state`, `race`, `contract`,
+  `validation`, `outcome_missing`, `docs`, and `other`.
+- `blocked`: you could not verify the commit because this task instance lacks a
+  capability or environment the verification needs, for example the Gateway API,
+  a Swamp `proof-verify` run, macOS or another runtime, or network or GitHub
+  access. Do not approve a commit you could not verify, and do not request
+  changes for something the implementer cannot fix in the code. Include
+  `capability` (a short name such as `gateway_api`, `swamp_proof_verify`,
+  `macos_runtime`, or `network_access`), `reason` (why the commit could not be
+  verified), and `required_evidence` (a nonempty list of the checks or evidence
+  that would verify it). Leave out `blocking_findings`, `title`, and `body`
+  entirely. Orbit keeps the commit as the candidate, counts no review round,
+  and pauses the task until an operator resumes the review of the same commit,
+  possibly with evidence they verified elsewhere.
+
+```sh
+~/.orbit/orbit-receipt <handoff-id> <<'EOF'
+{"verdict": "blocked", "capability": "gateway_api", "reason": "The task instance has no Gateway API token, so the task:start proof cannot run.", "required_evidence": ["swamp proof-verify task/start against a Gateway", "cargo test -p orbit-gateway --bins api::tasks"]}
+EOF
+```
+
+Only a `blocked` receipt has `capability`, `reason`, or `required_evidence`.
 
 Orbit asks Conn Server to report when your work is settled: no run active or
 queued, no question or approval pending, no subagent still working or owing

@@ -227,7 +227,7 @@ impl Receipt<'_> {
     fn encoded(&self) -> HostResult<(&str, &Commit, String)> {
         let (kind, commit, json) = match self {
             Self::Delivery(receipt) => ("delivery", &receipt.candidate_commit, encode(receipt)?),
-            Self::Review(receipt) => ("review", &receipt.commit, encode(receipt)?),
+            Self::Review(receipt) => ("review", receipt.commit(), encode(receipt)?),
         };
         Ok((kind, commit, json))
     }
@@ -260,9 +260,12 @@ pub(super) async fn handoff(
         .ok_or_else(|| invalid_record("missing handoff ID"))
 }
 
+/// The latest verdict on `commit` in this piece of work: an approval or a change request. A blocked review is no
+/// verdict on the commit, so it is skipped.
 pub(super) async fn review(task: i64, work: i64, commit: &Commit) -> HostResult<Review> {
     let text = sql("SELECT receipt FROM task_handoffs
                     WHERE task_id = ?1 AND work_id = ?2 AND kind = 'review' AND commit_sha = ?3
+                      AND coalesce(json_extract(receipt, '$.verdict'), '') <> 'blocked'
                     ORDER BY id DESC LIMIT 1")?
     .bind(task)
     .bind(work)

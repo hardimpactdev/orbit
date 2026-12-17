@@ -727,7 +727,7 @@ async fn task_orchestration_reuses_the_configured_agents_across_subtasks(_app: A
             let final_receipt: Review =
                 serde_json::from_str(&receipts[5].try_get::<String>(1).unwrap()).unwrap();
             assert!(
-                matches!(final_receipt.verdict, Verdict::Approved { title, .. } if title == "Fix checkout")
+                matches!(final_receipt, Review::Approved { title, .. } if title == "Fix checkout")
             );
         }
     }
@@ -784,7 +784,7 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
     );
 
     assert!(
-        tasks::transaction(async { prepare_start(group.id).await })
+        tasks::transaction(async { prepare_start(group.id, None).await })
             .await
             .unwrap()
     );
@@ -868,7 +868,7 @@ async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Appli
     assert_eq!(recovery_of(group.id).await, Recovery::None);
 
     assert!(
-        tasks::transaction(async { prepare_start(group.id).await })
+        tasks::transaction(async { prepare_start(group.id, None).await })
             .await
             .unwrap()
     );
@@ -1024,7 +1024,7 @@ async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application)
     assert_eq!(attention.message.as_deref(), Some(text));
     assert_eq!(store::agent(agent).await.unwrap().state, "failed");
     assert!(
-        tasks::transaction(async { prepare_start(group.id).await })
+        tasks::transaction(async { prepare_start(group.id, None).await })
             .await
             .unwrap()
     );
@@ -1062,7 +1062,7 @@ async fn after_a_retry_an_earlier_runs_receipt_does_not_hand_off(_app: Applicati
     };
     assert!(apply(group.id, &observation(&thread, "failed-delivery-1", failed)).await);
     assert!(
-        tasks::transaction(async { prepare_start(group.id).await })
+        tasks::transaction(async { prepare_start(group.id, None).await })
             .await
             .unwrap()
     );
@@ -1628,7 +1628,7 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
     )
     .await
     .unwrap();
-    assert!(prepare_start(interactive_id).await.unwrap());
+    assert!(prepare_start(interactive_id, None).await.unwrap());
     let (agent_id, thread_id) = accept(
         interactive_id,
         "turn-1",

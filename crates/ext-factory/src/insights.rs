@@ -341,9 +341,11 @@ async fn rows(
              )
              SELECT at, status = 'completed', ready, merged, published,
                     NOT EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id = groups.id),
-                    (SELECT count(*) FROM task_handoffs h WHERE h.task_id = groups.id AND h.kind = 'review'),
+                    (SELECT count(*) FROM task_handoffs h WHERE h.task_id = groups.id AND h.kind = 'review'
+                       AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'),
                     (SELECT count(DISTINCT h.work_id) FROM task_handoffs h
-                     WHERE h.task_id = groups.id AND h.kind = 'review'),
+                     WHERE h.task_id = groups.id AND h.kind = 'review'
+                       AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'),
                     (SELECT json_group_array(json_array(a.role, a.model, a.usage))
                      FROM (SELECT role, model, usage FROM task_agents WHERE task_id = groups.id ORDER BY id) a)
              FROM groups
@@ -532,6 +534,7 @@ async fn summarize(
                     attention_reason,
                     (SELECT count(*) FROM task_handoffs h
                      WHERE h.task_id = in_window.id AND h.kind = 'review'
+                       AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'
                        AND unixepoch(h.created_at, 'subsec') < ?3 / 1000.0)
              FROM in_window
              WHERE completed IS NOT NULL OR failed IS NOT NULL OR merged IS NOT NULL",
