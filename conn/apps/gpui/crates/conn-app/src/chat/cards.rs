@@ -1004,6 +1004,7 @@ impl ChatView {
             .id(SharedString::from(format!("assistant-actions-{id}")))
             .a11y_group(format!("chat.assistant.{id}.actions"), "Message actions")
             .mt(px(super::ASSISTANT_META_GAP_PX))
+            .h(px(CARD_ACTION_BOX_PX))
             .flex()
             .flex_row()
             .items_center()
