@@ -806,8 +806,8 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
         let loaded = ctx.capture_screenshot(window).unwrap();
         for left in [true, false] {
             for top in [true, false] {
-                // All four exposed corners are 24px: they cut off 2px and 6px, and at 10px
-                // every corner must show the frame.
+                // Exposed top corners are 24px (cutting off 2px and 6px) and exposed bottom
+                // corners are 14px (cutting off 2px); at 10px every corner must show the frame.
                 for inset in [2.0, 6.0, 10.0] {
                     let offset = px(inset).scale(scale);
                     let x = if left {
@@ -822,7 +822,7 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
                     };
                     let (x, y) = (x.as_f32() as u32, y.as_f32() as u32);
                     let exposed = !left || (!sidebar && maximized);
-                    let outside = exposed && (inset == 2.0 || inset == 6.0);
+                    let outside = exposed && (inset == 2.0 || (top && inset == 6.0));
                     let expected = if outside {
                         *empty.get_pixel(x, y)
                     } else {

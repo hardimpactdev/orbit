@@ -201,12 +201,10 @@ impl Tokens {
 
 /// Core geometric constants from `nckrtl-shell-design` (DesignKit / ChatGPT-desktop shell).
 ///
-/// Concentricity invariant (`conn-desktop-shell-rounding-v2`): all four exposed outer corners of
-/// the desktop inner shell match (`24.0px` in `conn_ui::chrome::SHELL_EXPOSED_CORNER_PX`,
-/// concentric with `32px` pill toolbars at `8px` padding; joined seams stay `0px`), and the outer
-/// shell follows concentrically at `outer_radius = inner_radius + shell_inset_px` (`28.0px`).
-/// `window_radius_px` (`18.0`) and `shell_corner_px` (`14.0`) remain used by Settings modals and
-/// nested cards; GPUI leaves outer window masking to macOS's native `NSWindow`.
+/// Exposed top inner-shell corners use `24.0px` (`conn_ui::chrome::SHELL_TOP_CORNER_PX`,
+/// concentric with `32px` pill toolbars at `8px` padding), while exposed bottom inner-shell
+/// corners use `shell_corner_px` (`14.0px = window_radius_px - shell_inset_px`) so they sit
+/// concentrically inside macOS's native outer `NSWindow` corner mask; joined seams stay `0px`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellGeometry {
     pub window_radius_px: f32,

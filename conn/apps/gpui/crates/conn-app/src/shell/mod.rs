@@ -2,8 +2,10 @@
 //!
 //! Follows `docs/design-spec.md` §1 and `apps/web/src/index.css`:
 //! - Outer shell inset: `4px` (`ShellGeometry::shell_inset_px`).
-//! - Inset cards have matched `24px` exposed outer corners (concentric with the `32px` pill
-//!   toolbars and their `8px` inset), while joined interior seams stay square (`0px`).
+//! - Inset cards have `24px` exposed top corners (concentric with the `32px` pill toolbars and
+//!   their `8px` inset) and `14px` exposed bottom corners (`ShellGeometry::shell_corner_px`,
+//!   matching the native macOS outer `NSWindow` corner across the `4px` inset), while joined
+//!   interior seams stay square (`0px`).
 //! - Exposed card edges carry a `0.5px` `shell_inner_border`; joined panel
 //!   edges drop their border so the single `1px` two-tone divider owns the seam.
 //! - Full-height `1px` dividers paint `shell_divider_header` through the top
@@ -23,8 +25,8 @@ pub(crate) const INNER_BORDER_PX: f32 = 0.5;
 pub(crate) const DIVIDER_WIDTH_PX: f32 = 1.0;
 
 /// Builds a `shell-inner-panel` card: painted with `tokens.shell_inner_fill`,
-/// inset `4px` from exposed window edges, matched `24px` outer corner radii on
-/// unjoined sides (`0px` on joined seams), and a `0.5px`
+/// inset `4px` from exposed window edges, `24px` top / `14px` bottom outer
+/// corner radii on unjoined sides (`0px` on joined seams), and a `0.5px`
 /// `tokens.shell_inner_border` on exposed edges only.
 #[must_use]
 pub(crate) fn inset_card(tokens: &Tokens, geometry: &ShellGeometry, join: CardJoin) -> Div {
@@ -121,27 +123,28 @@ mod tests {
     }
 
     #[test]
-    fn inner_shell_exposed_corners_match_24px_across_all_five_layouts() {
+    fn inner_shell_exposed_corners_match_top_24px_and_bottom_14px_across_all_five_layouts() {
         let geometry = ShellGeometry::default();
-        let r24 = px(conn_ui::chrome::SHELL_EXPOSED_CORNER_PX);
+        let top = px(conn_ui::chrome::SHELL_TOP_CORNER_PX);
+        let bottom = px(geometry.shell_corner_px);
         let zero = gpui_kit::Pixels::ZERO;
-        let all_24 = Corners {
-            top_left: r24,
-            top_right: r24,
-            bottom_left: r24,
-            bottom_right: r24,
+        let all_exposed = Corners {
+            top_left: top,
+            top_right: top,
+            bottom_left: bottom,
+            bottom_right: bottom,
         };
-        let left_24 = Corners {
-            top_left: r24,
-            bottom_left: r24,
+        let left_exposed = Corners {
+            top_left: top,
+            bottom_left: bottom,
             top_right: zero,
             bottom_right: zero,
         };
-        let right_24 = Corners {
+        let right_exposed = Corners {
             top_left: zero,
             bottom_left: zero,
-            top_right: r24,
-            bottom_right: r24,
+            top_right: top,
+            bottom_right: bottom,
         };
         let joined_both = Corners {
             top_left: zero,
@@ -150,14 +153,14 @@ mod tests {
             bottom_right: zero,
         };
 
-        // 1. Default (sidebar open, right panel closed): sidebar TL/BL 24, chat TR/BR 24.
+        // 1. Default (sidebar open, right panel closed): sidebar TL 24 / BL 14, chat TR 24 / BR 14.
         assert_eq!(
             CardJoin {
                 left: false,
                 right: true
             }
             .corners(&geometry),
-            left_24
+            left_exposed
         );
         assert_eq!(
             CardJoin {
@@ -165,9 +168,9 @@ mod tests {
                 right: false
             }
             .corners(&geometry),
-            right_24
+            right_exposed
         );
-        // 2. Right panel open (sidebar + chat + panel): chat 0 all around, panel TR/BR 24.
+        // 2. Right panel open (sidebar + chat + panel): chat 0 all around, panel TR 24 / BR 14.
         assert_eq!(
             CardJoin {
                 left: true,
@@ -182,25 +185,25 @@ mod tests {
                 right: false
             }
             .corners(&geometry),
-            right_24
+            right_exposed
         );
-        // 3. Collapsed sidebar (chat alone): chat all 4 corners 24.
+        // 3. Collapsed sidebar (chat alone): chat TL/TR 24, BL/BR 14.
         assert_eq!(
             CardJoin {
                 left: false,
                 right: false
             }
             .corners(&geometry),
-            all_24
+            all_exposed
         );
-        // 4. Collapsed sidebar + right panel open: chat TL/BL 24, panel TR/BR 24.
+        // 4. Collapsed sidebar + right panel open: chat TL 24 / BL 14, panel TR 24 / BR 14.
         assert_eq!(
             CardJoin {
                 left: false,
                 right: true
             }
             .corners(&geometry),
-            left_24
+            left_exposed
         );
         assert_eq!(
             CardJoin {
@@ -208,18 +211,17 @@ mod tests {
                 right: false
             }
             .corners(&geometry),
-            right_24
+            right_exposed
         );
-        // 5. Maximized right panel (owns window leading edge when sidebar collapsed): all 4 corners 24.
+        // 5. Maximized right panel (owns window leading edge when sidebar collapsed): TL/TR 24, BL/BR 14.
         assert_eq!(
             CardJoin {
                 left: false,
                 right: false
             }
             .corners(&geometry),
-            all_24
+            all_exposed
         );
-        // Unrelated shell_corner_px for dialogs/settings cards remains 14px.
         assert_eq!(geometry.shell_corner_px, 14.0);
     }
 }

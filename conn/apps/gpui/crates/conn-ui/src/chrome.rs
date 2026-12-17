@@ -871,9 +871,10 @@ pub fn focus_ring(tokens: &Tokens) -> gpui_kit::BoxShadow {
     }
 }
 
-/// Exposed outer corners of the inner shell are 24px (top corners are concentric with the 32px
-/// pill toolbars and their 8px inset; bottom corners match for a uniform 4-corner inner shell).
-pub const SHELL_EXPOSED_CORNER_PX: f32 = 24.0;
+/// Exposed top corners of the inner shell are 24px (concentric with the 32px pill toolbars and
+/// their 8px inset). Exposed bottom corners use `ShellGeometry::shell_corner_px` (14px) to match
+/// the native macOS outer `NSWindow` corner concentrically across the 4px inset.
+pub const SHELL_TOP_CORNER_PX: f32 = 24.0;
 
 /// Which horizontal edges of an inset card join an adjacent panel across a
 /// `1px` two-tone seam divider.
@@ -889,29 +890,30 @@ impl CardJoin {
     #[must_use]
     pub fn corners(
         self,
-        _geometry: &conn_theme::ShellGeometry,
+        geometry: &conn_theme::ShellGeometry,
     ) -> gpui_kit::Corners<gpui_kit::Pixels> {
-        let exposed = px(SHELL_EXPOSED_CORNER_PX);
+        let top = px(SHELL_TOP_CORNER_PX);
+        let bottom = px(geometry.shell_corner_px);
         gpui_kit::Corners {
             top_left: if self.left {
                 gpui_kit::Pixels::ZERO
             } else {
-                exposed
+                top
             },
             bottom_left: if self.left {
                 gpui_kit::Pixels::ZERO
             } else {
-                exposed
+                bottom
             },
             top_right: if self.right {
                 gpui_kit::Pixels::ZERO
             } else {
-                exposed
+                top
             },
             bottom_right: if self.right {
                 gpui_kit::Pixels::ZERO
             } else {
-                exposed
+                bottom
             },
         }
     }

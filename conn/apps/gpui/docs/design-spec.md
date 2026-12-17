@@ -8,9 +8,9 @@ Use the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) for 
 
 | Metric | Value | Notes |
 | --- | --- | --- |
-| Window outer corner radius | `28px` | Concentric outer shell (`24px` inner + `4px` inset; native macOS `NSWindow` mask) |
+| Window outer corner radius | `18px` | Native macOS `NSWindow` mask (`--window-radius`) |
 | Shell inset | `4px` | Gap between inset cards and window outer edge (`--shell-inset`, left/right/bottom) |
-| Inset card exposed corner radius | `24px` | Matched all 4 exposed outer corners (`0px` on joined interior seams), concentric with `32px` pill toolbars + `8px` inset |
+| Inset card exposed corner radius | `24px` top / `14px` bottom | Top corners `24px` (concentric with `32px` pill toolbars + `8px` inset); bottom corners `14px` (`18px - 4px` concentric with native outer `NSWindow`); joined interior seams `0px` |
 | Header height | `44px` | Transparent over frosted frame (`--shell-header-height`); all header icon/action buttons use `8px` radius matching panel tabs |
 | macOS traffic lights center Y | `22px` | Centered on `44px` header, **not** macOS's default `52px` titlebar |
 | Fixed right header controls inset | `11px` | `--workspace-controls-right`; aligns last header toggle over panel's last group button |
