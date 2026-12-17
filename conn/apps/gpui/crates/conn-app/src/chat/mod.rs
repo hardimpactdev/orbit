@@ -35,6 +35,7 @@ pub(crate) use self::composer_state::{
 };
 mod diagram;
 pub(crate) mod diagram_viewer;
+mod diff_fence;
 mod draft_hero;
 pub(crate) mod embedded_document;
 mod embedded_mount;
@@ -457,6 +458,8 @@ pub(crate) struct ChatView {
     copied_code_blocks: HashMap<String, gpui_kit::Task<()>>,
     /// Drawn Mermaid blocks: source toggles, chart heights, failures and the expanded block.
     diagrams: diagram::ChatDiagrams,
+    /// `diff` fences drawn as Diff panel rows: source toggles and each block's reading.
+    diff_fences: diff_fence::ChatDiffFences,
     sender_views: HashMap<conn_state::AgentMessageSender, SenderView>,
     model_label: String,
     /// Project root; tool row paths under it show relative, as in Conn.
@@ -823,6 +826,7 @@ impl ChatView {
             wrapped_code_keys: HashSet::new(),
             copied_code_blocks: HashMap::new(),
             diagrams: diagram::ChatDiagrams::default(),
+            diff_fences: diff_fence::ChatDiffFences::default(),
             sender_views: HashMap::new(),
             model_label: "Default model".to_owned(),
             workspace_root: None,

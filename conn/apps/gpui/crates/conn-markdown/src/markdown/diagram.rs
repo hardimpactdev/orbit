@@ -26,8 +26,8 @@ use crate::color::{hsla, hsla_alpha};
 use crate::icons;
 use conn_ui::a11y::ConnA11yExt as _;
 
-const SHOW_SOURCE_GLYPH: &str = "superhero/code.svg";
-const SHOW_PREVIEW_GLYPH: &str = "superhero/show.svg";
+pub(super) const SHOW_SOURCE_GLYPH: &str = "superhero/code.svg";
+pub(super) const SHOW_PREVIEW_GLYPH: &str = "superhero/show.svg";
 const EXPAND_GLYPH: &str = "superhero/maximize.svg";
 
 /// A closed diagram fence: its state key, its block id and its body exactly as written.
@@ -99,7 +99,7 @@ pub(super) fn diagram_fence<'o, 'a>(
     options.diagrams.as_ref()
 }
 
-fn action_button(
+pub(super) fn action_button(
     id: String,
     ax_id: SharedString,
     label: &'static str,
@@ -228,6 +228,7 @@ pub(super) fn render_diagram_block(
                 CodeCardParts {
                     leading_actions: vec![show_source, expand],
                     no_wrap_toggle: true,
+                    title: None,
                     body: Some(chart),
                     note: None,
                     frame: Some(("diagram", Role::Figure, "Mermaid diagram".to_owned())),

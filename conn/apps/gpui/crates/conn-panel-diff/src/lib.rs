@@ -21,7 +21,7 @@ use conn_contract::{
     ReviewDiffPreviewInputSourceKind, ReviewDiffPreviewResult, ReviewDiffPreviewSourceKind,
     VcsListRefsInput, VcsListRefsResult,
 };
-use conn_theme::{Appearance, Tokens, color_mix_srgb};
+use conn_theme::{Appearance, Rgba, Tokens, color_mix_srgb};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -40,6 +40,8 @@ use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _, PILL_RADIUS_
 use conn_ui::color::to_hsla;
 use conn_ui::file_icons;
 use conn_ui::icons::superhero_icon;
+
+pub mod chat_fence;
 
 const FILE_LIST_WIDTH_PX: f32 = 216.0;
 const FILE_LIST_MIN_WIDTH_PX: f32 = 140.0;
@@ -112,16 +114,45 @@ enum DiffRow {
     Tail,
 }
 
-/// Syntax spans of one file, computed when its first row is built.
-struct FileHighlight {
+/// Syntax spans of one file. The file's lines are highlighted together, so a string or comment
+/// that spans lines keeps its colour on each of them.
+#[derive(Debug)]
+pub struct FileHighlight {
     lines: Vec<Vec<HighlightSpan>>,
     /// Index of each hunk's first line in `lines`.
     hunk_base: Vec<usize>,
 }
 
+impl FileHighlight {
+    /// Highlights every hunk line of `file` as its path's language.
+    #[must_use]
+    pub fn new(file: &DiffFile, tokens: &Tokens) -> Self {
+        let mut source = String::new();
+        let mut hunk_base = Vec::with_capacity(file.hunks.len());
+        let mut count = 0usize;
+        for hunk in &file.hunks {
+            hunk_base.push(count);
+            count += hunk.lines.len();
+            for line in &hunk.lines {
+                source.push_str(&line.text);
+                source.push('\n');
+            }
+        }
+        let lines = highlight_lines(&file.display_path, &source, tokens);
+        Self { lines, hunk_base }
+    }
+
+    /// The spans of line `line` of hunk `hunk`.
+    #[must_use]
+    pub fn spans(&self, hunk: usize, line: usize) -> Option<&[HighlightSpan]> {
+        let base = self.hunk_base.get(hunk)?;
+        self.lines.get(base + line).map(Vec::as_slice)
+    }
+}
+
 /// Diff row and gutter colors derived from the theme (`lib/diffRendering.ts`).
-#[derive(Clone, Copy)]
-struct DiffPalette {
+#[derive(Clone, Copy, Debug)]
+pub struct DiffPalette {
     code_fg: Hsla,
     ui_fg: Hsla,
     muted: Hsla,
@@ -138,10 +169,23 @@ struct DiffPalette {
 }
 
 impl DiffPalette {
-    fn new(tokens: &Tokens) -> Self {
+    /// The right panel's colours.
+    #[must_use]
+    pub fn new(tokens: &Tokens) -> Self {
         // Conn derives diff row & gutter backgrounds from `--code-background`, re-rooted to
         // `--shell-card` in the right panel.
-        let code_bg = tokens.shell_card;
+        Self::on(tokens, tokens.shell_card)
+    }
+
+    /// The rule between rows, files and gutters.
+    #[must_use]
+    pub fn divider(&self) -> Hsla {
+        self.divider
+    }
+
+    /// The colours of rows drawn on `code_bg`: the row and gutter tints mix into it.
+    #[must_use]
+    pub fn on(tokens: &Tokens, code_bg: Rgba) -> Self {
         let is_dark = tokens.appearance == Appearance::Dark;
         let line_weight = if is_dark { 0.70 } else { 0.50 };
         let gutter_weight = if is_dark { 0.60 } else { 0.35 };
@@ -723,19 +767,7 @@ impl DiffPanel {
         if let Some(found) = self.highlights.get(&index) {
             return Rc::clone(found);
         }
-        let mut source = String::new();
-        let mut hunk_base = Vec::with_capacity(file.hunks.len());
-        let mut count = 0usize;
-        for hunk in &file.hunks {
-            hunk_base.push(count);
-            count += hunk.lines.len();
-            for line in &hunk.lines {
-                source.push_str(&line.text);
-                source.push('\n');
-            }
-        }
-        let lines = highlight_lines(&file.display_path, &source, &self.tokens);
-        let highlight = Rc::new(FileHighlight { lines, hunk_base });
+        let highlight = Rc::new(FileHighlight::new(file, &self.tokens));
         self.highlights.insert(index, Rc::clone(&highlight));
         highlight
     }
@@ -1838,27 +1870,7 @@ impl DiffPanel {
                             .child(file.display_path.clone()),
                     ),
             )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap(px(6.0))
-                    .text_size(px(UI_TEXT_PX))
-                    .line_height(px(UI_LINE_HEIGHT_PX))
-                    .when(file.additions > 0, |el| {
-                        el.child(
-                            div()
-                                .text_color(pal.added)
-                                .child(format!("+{}", file.additions)),
-                        )
-                    })
-                    .when(file.deletions > 0, |el| {
-                        el.child(
-                            div()
-                                .text_color(pal.removed)
-                                .child(format!("-{}", file.deletions)),
-                        )
-                    }),
-            )
+            .child(change_counts(file.additions, file.deletions, &pal))
             .child(viewed_checkbox)
             .into_any_element()
     }
@@ -1930,20 +1942,7 @@ impl DiffPanel {
                     .and_then(|f| f.hunks.get(hunk))
                     .map(|h| h.header.clone())
                     .unwrap_or_default();
-                div()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(3.0))
-                    .bg(pal.separator_bg)
-                    .when(hunk > 0, |el| el.border_t_1().border_color(pal.divider))
-                    .border_b_1()
-                    .border_color(pal.divider)
-                    .font_family(mono)
-                    .text_size(px(UI_TEXT_PX))
-                    .line_height(px(UI_LINE_HEIGHT_PX))
-                    .text_color(pal.muted)
-                    .child(header)
-                    .into_any_element()
+                hunk_header_row(header, hunk > 0, &pal, &mono)
             }
             DiffRow::Line { file, hunk, line } => {
                 let Some(diff_file) = files.get(file) else {
@@ -1954,11 +1953,7 @@ impl DiffPanel {
                     return div().into_any_element();
                 };
                 let highlight = self.highlight_for(file, diff_file);
-                let spans = highlight
-                    .hunk_base
-                    .get(hunk)
-                    .and_then(|base| highlight.lines.get(base + line))
-                    .map(Vec::as_slice);
+                let spans = highlight.spans(hunk, line);
                 unified_line_row(diff_line, spans, &pal, &mono, self.word_wrap)
             }
             DiffRow::Split {
@@ -1974,12 +1969,9 @@ impl DiffPanel {
                     return div().into_any_element();
                 };
                 let highlight = self.highlight_for(file, diff_file);
-                let base = highlight.hunk_base.get(hunk).copied().unwrap_or(0);
                 let side = |idx: Option<usize>| {
                     let line = idx.and_then(|i| diff_hunk.lines.get(i));
-                    let spans = idx
-                        .and_then(|i| highlight.lines.get(base + i))
-                        .map(Vec::as_slice);
+                    let spans = idx.and_then(|i| highlight.spans(hunk, i));
                     split_side(line, spans, &pal, &mono, self.word_wrap)
                 };
                 h_flex()
@@ -2164,8 +2156,49 @@ fn muted_text(text: &str, color: gpui_kit::Hsla) -> impl IntoElement {
         .child(text.to_owned())
 }
 
+/// A file's `+added -removed` counts; a zero count is left out.
+pub fn change_counts(additions: usize, deletions: usize, pal: &DiffPalette) -> AnyElement {
+    h_flex()
+        .flex_shrink_0()
+        .gap(px(6.0))
+        .text_size(px(UI_TEXT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .when(additions > 0, |el| {
+            el.child(div().text_color(pal.added).child(format!("+{additions}")))
+        })
+        .when(deletions > 0, |el| {
+            el.child(div().text_color(pal.removed).child(format!("-{deletions}")))
+        })
+        .into_any_element()
+}
+
+/// A hunk's `@@ -a,b +c,d @@` row as written. Every hunk after a file's first has a line above.
+pub fn hunk_header_row(
+    header: impl Into<SharedString>,
+    after_another: bool,
+    pal: &DiffPalette,
+    mono: &SharedString,
+) -> AnyElement {
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(3.0))
+        .bg(pal.separator_bg)
+        .when(after_another, |el| {
+            el.border_t_1().border_color(pal.divider)
+        })
+        .border_b_1()
+        .border_color(pal.divider)
+        .font_family(mono.clone())
+        .text_size(px(UI_TEXT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .text_color(pal.muted)
+        .child(header.into())
+        .into_any_element()
+}
+
 /// One unified diff line: old and new line numbers, change sign and syntax-colored text.
-fn unified_line_row(
+pub fn unified_line_row(
     line: &DiffLine,
     spans: Option<&[HighlightSpan]>,
     pal: &DiffPalette,
@@ -2337,7 +2370,7 @@ fn split_side(
 }
 
 /// Renders one diff line with syntect [`HighlightSpan`] runs via `StyledText`.
-fn styled_diff_line(fallback: &str, spans: Option<&[HighlightSpan]>) -> gpui_kit::StyledText {
+pub fn styled_diff_line(fallback: &str, spans: Option<&[HighlightSpan]>) -> gpui_kit::StyledText {
     let Some(spans) = spans else {
         return gpui_kit::StyledText::new(if fallback.is_empty() {
             " ".to_owned()

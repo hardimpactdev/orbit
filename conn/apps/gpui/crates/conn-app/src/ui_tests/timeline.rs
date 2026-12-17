@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use crate::live::RT;
 
 mod diagrams;
+mod diffs;
 
 use super::{
     center_by_label, click_row, kitchen_sink_shell, kitchen_sink_thread, labelled,
