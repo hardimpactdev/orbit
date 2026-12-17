@@ -20,6 +20,10 @@ curl -s -X POST "$GATEWAY/api/v1/ai-router/task-guard" \
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running `ai_router.task_guard` Operation and `poll_after_seconds`. Updating a policy preserves admitted request counts; Instance teardown removes the guard and its usage.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-task-guard` when `ai-router` is enabled.
 
+## Enforcement on the node
+
+The node forwarder applies a guard only to requests from the guarded Instance itself. On Linux nodes it identifies the sending container by its bridge source address and refuses a placeholder key that belongs to another container with `403 model_key_mismatch`, so one container cannot borrow another container's key to escape its guard. A request from a bridge address that maps to no live container is refused with `403 model_peer_unknown`. An Instance without a guard can use every model with its own key. See [Forwarder refusals](/concepts/ai-router#forwarder-refusals).
+
 ## Error codes
 
 | Status | Code | Meaning |

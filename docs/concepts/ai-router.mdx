@@ -42,9 +42,23 @@ All read endpoints read the typed snapshot from `orbit_ai_router_snapshot` witho
 Each `app-dev` node runs an isolated Rust HTTP reverse forwarder (`orbit-ai-forwarder`, managed under `<prefix>-ai-forwarder.service`) on the bridge-gateway private address (port `8319`) when `ai-router` is enabled and configured with a client key:
 
 - **Placeholder keys in containers:** Development and task containers never hold real CLIProxyAPI keys. They send a container placeholder key to the node forwarder, which authenticates upstream to CLIProxyAPI on their behalf.
+- **Container identity on Linux:** On Linux nodes, the forwarder matches each connection's bridge source address to the live container that holds it, and admits a request only when its placeholder key belongs to that same container. The address lookup follows current container state, so a container that receives the address of a destroyed one never inherits the old container's identity. See [Forwarder refusals](#forwarder-refusals).
 - **Grok CLI support:** The forwarder answers `GET /v1/models` with `200` JSON for a container's model bearer key so Grok CLI (`grok agent stdio`) can list models before running. Containers receive `GROK_MODELS_BASE_URL=http://<forwarder>:8319/v1` and `GROK_AUTH_PROVIDER_COMMAND` reading the container's router token environment variable (never `XAI_API_KEY`).
-- **Node-safe guard push:** Per-instance and task model guard rules are stored in the Gateway-owned NATS KV bucket `<prefix>_ai_router_guards`. Nodes receive live updates over `sub.allow` on `$KV.<prefix>_ai_router_guards.>` and fetch one initial snapshot over Core NATS Request/Reply on startup or reconnect—without granting `$JS.API.*` permissions to nodes.
+- **Node-safe guard push:** Per-instance and task model guard rules are stored in the Gateway-owned NATS KV bucket `<prefix>_ai_router_guards`. Nodes receive live updates over `sub.allow` on `$KV.<prefix>_ai_router_guards.>` and fetch one initial snapshot over Core NATS Request/Reply on startup or reconnect, without granting `$JS.API.*` permissions to nodes.
 - **Switch gating:** Disabling or destroying `ai-router` removes the forwarder's bridge listener and container model environment configuration (`90-orbit-model.conf`) cleanly.
+
+### Forwarder refusals
+
+The forwarder answers a refused request with a JSON body of the form `{"error":{"code":"<code>"}}` and never contacts CLIProxyAPI for it:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `invalid_model_key` | The request carries no placeholder key, or the key belongs to no current container. |
+| `403` | `model_peer_unknown` | The bridge source address belongs to no live container on the node (Linux only). |
+| `403` | `model_key_mismatch` | The placeholder key belongs to a different container than the one sending the request (Linux only). |
+| `403` | `model_not_allowed` | The container's [task model guard](/api/ai-router/task-guard) does not list the requested model. |
+
+A development or feature Instance without a task model guard can use every model with its own placeholder key. A task Instance can use the models its guard lists, again only with its own key.
 
 ## Next steps
 
