@@ -28,11 +28,14 @@
 //!
 //! The entry's text is the user's private message. Nothing here logs it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Row as _, SqlitePool};
+use sqlx::sqlite::{
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
+use sqlx::{Executor as _, Row as _, SqlitePool};
 
 /// The table, created with the rest of the schema ([`crate::db`]).
 pub(crate) const SCHEMA: &str = "
@@ -46,6 +49,14 @@ CREATE TABLE IF NOT EXISTS outbox (
   retry_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS outbox_scope ON outbox(account, env, thread, position);
+";
+
+/// Durable record of legacy `threads.sqlite3` outbox rows already imported into a dedicated
+/// `outbox.sqlite3` database, inserted atomically with the copied rows so failed or racing legacy
+/// cleanup can never reimport a delivered or cancelled row on reopen.
+const LEGACY_IMPORTS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS legacy_outbox_imports (
+  message_id TEXT PRIMARY KEY) WITHOUT ROWID;
 ";
 
 /// The first retry waits this long; each later one doubles it, up to [`RETRY_MAX_MS`].
@@ -316,12 +327,207 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> OutboxEntry {
     }
 }
 
-/// The device's outbox for one scope. Cheap to clone; every clone shares the device database's
+/// One writer pool per dedicated outbox database file so sends never queue behind thread cache
+/// commits, shell saves, or incremental vacuums.
+static OUTBOX_POOLS: std::sync::Mutex<Vec<(PathBuf, SqlitePool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The dedicated outbox database path alongside `cache_path` (e.g. `outbox.sqlite3` next to
+/// `threads.sqlite3`). Preserves `:memory:` as-is for tests.
+#[must_use]
+pub fn outbox_path(cache_path: &Path) -> PathBuf {
+    if cache_path == Path::new(crate::db::IN_MEMORY) {
+        return PathBuf::from(crate::db::IN_MEMORY);
+    }
+    if cache_path.file_name().and_then(|n| n.to_str()) == Some("outbox.sqlite3") {
+        return cache_path.to_owned();
+    }
+    match cache_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("outbox.sqlite3"),
+        _ => PathBuf::from("outbox.sqlite3"),
+    }
+}
+
+fn shared_outbox_pool(path: &Path) -> Option<SqlitePool> {
+    OUTBOX_POOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(p, pool)| p == path && !pool.is_closed())
+        .map(|(_, pool)| pool.clone())
+}
+
+/// Opens (or reuses) a dedicated SQLite pool for the outbox file with permanent `FULL` sync so
+/// sends never touch `threads.sqlite3` or toggle sync pragmas. When `legacy_cache_path` points to
+/// an existing thread database that still holds outbox rows, migrates them once into the
+/// dedicated file.
+pub(crate) async fn open_dedicated_pool(
+    path: &Path,
+    legacy_cache_path: Option<&Path>,
+) -> Result<SqlitePool, sqlx::Error> {
+    if path == Path::new(crate::db::IN_MEMORY) {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .in_memory(true)
+                    .synchronous(SqliteSynchronous::Full)
+                    .auto_vacuum(SqliteAutoVacuum::Incremental),
+            )
+            .await?;
+        pool.execute(SCHEMA).await?;
+        pool.execute(LEGACY_IMPORTS_SCHEMA).await?;
+        return Ok(pool);
+    }
+    if let Some(pool) = shared_outbox_pool(path) {
+        return Ok(pool);
+    }
+    let mut file = std::fs::OpenOptions::new();
+    file.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        file.mode(0o600);
+    }
+    file.open(path)?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Full)
+                .auto_vacuum(SqliteAutoVacuum::Incremental)
+                .pragma("journal_size_limit", "1048576")
+                .busy_timeout(std::time::Duration::from_secs(5)),
+        )
+        .await?;
+    pool.execute(SCHEMA).await?;
+    pool.execute(LEGACY_IMPORTS_SCHEMA).await?;
+    if let Some(legacy) = legacy_cache_path
+        && legacy != path
+        && legacy != Path::new(crate::db::IN_MEMORY)
+        && legacy.exists()
+    {
+        let _ = migrate_legacy_outbox(legacy, &pool).await;
+    }
+    let first = {
+        let mut pools = OUTBOX_POOLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pools.retain(|(_, pool)| !pool.is_closed());
+        let first = pools
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, pool)| pool.clone());
+        if first.is_none() {
+            pools.push((path.to_owned(), pool.clone()));
+        }
+        first
+    };
+    match first {
+        Some(first) => {
+            pool.close().await;
+            Ok(first)
+        }
+        None => Ok(pool),
+    }
+}
+
+/// Copies any not-yet-imported rows out of a legacy shared `threads.sqlite3` database into the
+/// dedicated outbox database, recording each imported `message_id` atomically with its `outbox`
+/// insert before attempting to remove the migrated rows from the legacy file.
+async fn migrate_legacy_outbox(legacy: &Path, dst: &SqlitePool) -> Result<(), sqlx::Error> {
+    let src = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(legacy)
+                .create_if_missing(false)
+                .busy_timeout(std::time::Duration::from_secs(2)),
+        )
+        .await?;
+    let result = migrate_legacy_outbox_from(&src, dst).await;
+    src.close().await;
+    result
+}
+
+async fn migrate_legacy_outbox_from(src: &SqlitePool, dst: &SqlitePool) -> Result<(), sqlx::Error> {
+    let has_table: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'outbox'",
+    )
+    .fetch_optional(src)
+    .await?;
+    if has_table.is_none() {
+        return Ok(());
+    }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM outbox ORDER BY position"
+    )))
+    .fetch_all(src)
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut tx = dst.begin_with("BEGIN IMMEDIATE").await?;
+    let mut migrated_ids = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let message_id: String = row.get(5);
+        let recorded =
+            sqlx::query("INSERT OR IGNORE INTO legacy_outbox_imports (message_id) VALUES (?)")
+                .bind(&message_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if recorded > 0 {
+            sqlx::query(
+                "INSERT OR IGNORE INTO outbox
+                 (account, env, thread, command_id, message_id, text, files, intent,
+                  state, dispatched, attempts, error, retry_at, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(row.get::<String, _>(1))
+            .bind(row.get::<String, _>(2))
+            .bind(row.get::<String, _>(3))
+            .bind(row.get::<String, _>(4))
+            .bind(&message_id)
+            .bind(row.get::<String, _>(6))
+            .bind(row.get::<String, _>(7))
+            .bind(row.get::<String, _>(8))
+            .bind(row.get::<String, _>(9))
+            .bind(row.get::<i64, _>(10))
+            .bind(row.get::<i64, _>(11))
+            .bind(row.get::<Option<String>, _>(12))
+            .bind(row.get::<i64, _>(13))
+            .bind(row.get::<i64, _>(14))
+            .bind(row.get::<i64, _>(15))
+            .execute(&mut *tx)
+            .await?;
+        }
+        migrated_ids.push(message_id);
+    }
+    tx.commit().await?;
+    let mut src_tx = src.begin_with("BEGIN IMMEDIATE").await?;
+    for id in &migrated_ids {
+        sqlx::query("DELETE FROM outbox WHERE message_id = ?")
+            .bind(id)
+            .execute(&mut *src_tx)
+            .await?;
+    }
+    src_tx.commit().await?;
+    Ok(())
+}
+
+/// The device's outbox for one scope. Cheap to clone; every clone shares the outbox database's
 /// one connection, so changes from any task apply in order.
 #[derive(Clone, Debug)]
 pub struct Outbox {
     pool: SqlitePool,
     scope: OutboxScope,
+    always_full_sync: bool,
 }
 
 impl Outbox {
@@ -333,11 +539,35 @@ impl Outbox {
         Ok(Self {
             pool: crate::db::open(path).await?,
             scope,
+            always_full_sync: false,
         })
     }
 
-    pub(crate) fn with_pool(pool: SqlitePool, scope: OutboxScope) -> Self {
-        Self { pool, scope }
+    /// Opens the outbox in its own dedicated SQLite database at `path` (typically
+    /// [`outbox_path`] alongside `threads.sqlite3`) so sends never contend with cache commits or
+    /// incremental vacuums. When `legacy_cache_path` is provided, any unsent entries still sitting
+    /// in that database's `outbox` table are migrated once into `path`.
+    ///
+    /// # Errors
+    /// Returns the filesystem or database error.
+    pub async fn open_dedicated(
+        path: &Path,
+        legacy_cache_path: Option<&Path>,
+        scope: OutboxScope,
+    ) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            pool: open_dedicated_pool(path, legacy_cache_path).await?,
+            scope,
+            always_full_sync: true,
+        })
+    }
+
+    pub(crate) fn with_dedicated_pool(pool: SqlitePool, scope: OutboxScope) -> Self {
+        Self {
+            pool,
+            scope,
+            always_full_sync: true,
+        }
     }
 
     /// The same database under another scope.
@@ -346,11 +576,12 @@ impl Outbox {
         Self {
             pool: self.pool.clone(),
             scope,
+            always_full_sync: self.always_full_sync,
         }
     }
 
     /// Closes the database connection, as the process ending would. Later calls on any clone
-    /// fail; [`Self::open`] opens it afresh.
+    /// fail; [`Self::open`] or [`Self::open_dedicated`] opens it afresh.
     pub async fn close(&self) {
         self.pool.close().await;
     }
@@ -361,7 +592,8 @@ impl Outbox {
     }
 
     /// Runs `write` in one transaction with full sync, so a returned `Ok` survives power loss as
-    /// well as process death. The cache's own writes keep the cheaper `NORMAL` sync.
+    /// well as process death. On a dedicated outbox pool `FULL` sync is already enabled, avoiding
+    /// per-write pragma round-trips; on a shared cache pool we toggle `FULL` around the commit.
     async fn durably<T, F>(&self, write: F) -> Result<T, sqlx::Error>
     where
         F: for<'c> FnOnce(
@@ -372,9 +604,11 @@ impl Outbox {
     {
         use sqlx::Connection as _;
         let mut conn = self.pool.acquire().await?;
-        sqlx::query("PRAGMA synchronous = FULL")
-            .execute(&mut *conn)
-            .await?;
+        if !self.always_full_sync {
+            sqlx::query("PRAGMA synchronous = FULL")
+                .execute(&mut *conn)
+                .await?;
+        }
         let result = async {
             let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
             let value = write(&mut tx).await?;
@@ -382,9 +616,11 @@ impl Outbox {
             Ok(value)
         }
         .await;
-        let _ = sqlx::query("PRAGMA synchronous = NORMAL")
-            .execute(&mut *conn)
-            .await;
+        if !self.always_full_sync {
+            let _ = sqlx::query("PRAGMA synchronous = NORMAL")
+                .execute(&mut *conn)
+                .await;
+        }
         result
     }
 
