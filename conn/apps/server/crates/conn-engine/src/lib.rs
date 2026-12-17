@@ -74,11 +74,13 @@ mod store;
 mod streaming;
 mod streams;
 mod t3_import;
+pub mod thread_actor;
 mod thread_find;
 mod thread_push;
 mod time;
 mod titles;
 mod transcript;
+pub mod turn_store;
 pub use conn_provider::tool_output;
 mod visibility;
 
@@ -99,7 +101,16 @@ pub use streaming::ResponseStreamingMode;
 pub use t3_import::{
     ImportProgress, ImportReport, import_t3_state, import_t3_state_with_progress, open_t3_read_only,
 };
+pub use thread_actor::{
+    DEFAULT_DRAFT_FLUSH_INTERVAL, DRAFT_FLUSH_MS_ENV, StartTurnInput, StartTurnOutcome,
+    SyncSubscription, TURN_STORE_ENV, ThreadActorHub, configured_draft_flush_interval,
+    turn_store_enabled,
+};
 pub use thread_push::ThreadPushRow;
+pub use turn_store::{
+    ActiveDraft, MigrationReport, RecoveredDraft, StoredThread, TurnPageResult, TurnReceipt,
+    TurnStore, TurnStoreWriteStats,
+};
 
 /// What a [`TitleGenerator`] titles: the first message of a new thread, or a whole thread whose
 /// title the user asked to regenerate.

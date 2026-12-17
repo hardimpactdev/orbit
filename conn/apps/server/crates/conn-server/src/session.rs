@@ -183,6 +183,8 @@ pub struct SessionOptions {
     pub gate: Option<SessionGate>,
     /// Engine handle for binary v3 native `FetchTurns` snapshot requests.
     pub engine: Option<Arc<dyn conn_engine::Engine>>,
+    /// M2.3 `ThreadActorHub` backing native `FetchTurns` and `SyncThread` (`{ thread_id, have_turn_idx }`).
+    pub turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
 }
 
 impl std::fmt::Debug for SessionOptions {
@@ -193,6 +195,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("context", &self.context)
             .field("gate", &self.gate)
             .field("has_engine", &self.engine.is_some())
+            .field("has_turn_hub", &self.turn_hub.is_some())
             .finish()
     }
 }
@@ -205,6 +208,7 @@ impl Default for SessionOptions {
             context: CallContext::default(),
             gate: None,
             engine: None,
+            turn_hub: None,
         }
     }
 }

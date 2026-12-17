@@ -76,6 +76,8 @@ pub struct Deps {
     pub laravel_app: Option<crate::laravel_app::AppHandle>,
     /// Optional QUIC listener discovery metadata advertised in `/.well-known/t3/environment`.
     pub quic: Option<conn_proto::QuicEndpointInfo>,
+    /// M2.3 serialized `ThreadActor` + 4-table turn-blob SQLite hub (`turns-v3.sqlite`).
+    pub turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
 }
 
 impl std::fmt::Debug for Deps {

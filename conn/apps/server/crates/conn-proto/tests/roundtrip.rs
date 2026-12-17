@@ -256,6 +256,25 @@ fn roundtrips_all_client_and_server_frame_variants_and_lane_routing() {
             StreamLane::Bulk,
         ),
         (
+            ServerFrame::SyncCatchup {
+                request_id: WireRequestId::Number(22),
+                thread_id: "t1".to_owned(),
+                next_turn_idx: 3,
+                settled_turns: Vec::new(),
+                live_snapshot: vec![LiveFrame::Replace {
+                    thread_id: "t1".to_owned(),
+                    item_id: "item-live".to_owned(),
+                    run_id: Some("run-3".to_owned()),
+                    kind: TurnItemKind::AssistantMessage,
+                    ordinal: Some(1),
+                    epoch: 4,
+                    text: "partial stream".to_owned(),
+                    item_shell_json: None,
+                }],
+            },
+            StreamLane::Realtime,
+        ),
+        (
             ServerFrame::Chunk {
                 request_id: WireRequestId::Number(3),
                 items: vec![StreamChunkItem::Live(LiveFrame::Clear {

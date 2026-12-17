@@ -514,14 +514,53 @@ pub async fn serve_with_instances(
             host.settlement_wake.clone(),
         )
     });
+    let turn_hub = if !inert && conn_engine::turn_store_enabled() {
+        let turns_db_path = state_dir.join("turns-v3.sqlite");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        match tokio::task::spawn_blocking(
+            move || -> Result<(Arc<conn_engine::TurnStore>, usize), String> {
+                let store = Arc::new(conn_engine::TurnStore::open(&turns_db_path)?);
+                let recovered = store.recover_active_drafts(now_ms)?;
+                Ok((store, recovered.len()))
+            },
+        )
+        .await
+        {
+            Ok(Ok((store, recovered_count))) => {
+                if recovered_count > 0 {
+                    eprintln!(
+                        "conn-server: recovered {recovered_count} mid-turn draft(s) from turns-v3.sqlite"
+                    );
+                }
+                let hub = Arc::new(conn_engine::ThreadActorHub::new(store));
+                deps.turn_hub = Some(hub.clone());
+                Some(hub)
+            }
+            Ok(Err(error)) => {
+                eprintln!(
+                    "conn-server: turns-v3.sqlite unavailable (continuing on v2 store): {error}"
+                );
+                None
+            }
+            Err(error) => {
+                eprintln!("conn-server: turns-v3.sqlite init join error: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let table = Arc::new(method_table(&deps));
     let quic_listener = if !inert && crate::quic::enabled() {
-        match crate::quic::QuicListener::start(
+        match crate::quic::QuicListener::start_with_turn_hub(
             &state_dir,
             addr,
             table.clone(),
             auth.clone(),
             Some(engine.clone()),
+            turn_hub.clone(),
             environment.environment_id().to_owned(),
         ) {
             Ok(listener) => {
@@ -673,6 +712,7 @@ pub async fn serve_with_instances(
         terminals: &terminals,
         mcp: mcp.as_deref(),
         engine: engine.as_ref(),
+        turn_hub: turn_hub.as_deref(),
         laravel_app: &laravel_app,
     })
     .await;
@@ -696,6 +736,7 @@ struct StopParts<'a> {
     terminals: &'a conn_terminal::TerminalManager,
     mcp: Option<&'a conn_mcp::McpService>,
     engine: &'a dyn Engine,
+    turn_hub: Option<&'a conn_engine::ThreadActorHub>,
     laravel_app: &'a crate::laravel_app::AppHandle,
 }
 
@@ -713,6 +754,7 @@ async fn stop_in_order(parts: StopParts<'_>) {
         terminals,
         mcp,
         engine,
+        turn_hub,
         laravel_app,
     } = parts;
     // Stop QUIC ingress before draining settlement/engine so no new QUIC RPC enters shutdown.
@@ -752,6 +794,10 @@ async fn stop_in_order(parts: StopParts<'_>) {
         scheduled.stop().await;
     }
     engine.shutdown().await;
+    // Flush dirty active_draft checkpoints and stop ThreadActor tasks after the v2 engine stops.
+    if let Some(hub) = turn_hub {
+        hub.shutdown().await;
+    }
     // The feature services with something to stop, after the engine's sessions that used them.
     if let Some(preview) = features.and_then(|f| f.preview.as_ref()) {
         preview.shutdown().await;

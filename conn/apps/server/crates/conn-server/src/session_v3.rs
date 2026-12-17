@@ -232,6 +232,7 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
     let mut ended = false;
     let gate = options.gate.clone();
     let engine = options.engine.clone();
+    let turn_hub = options.turn_hub.clone();
     let max_decode = options.max_message_bytes.min(MAX_WIRE_FRAME_BYTES);
     let gate_closed = match &gate {
         Some(gate) => gate.0.closed(),
@@ -346,6 +347,7 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
                             before_turn_idx,
                             limit,
                             engine.clone(),
+                            turn_hub.clone(),
                             &outbox,
                             &mut calls,
                             gate.as_ref(),
@@ -353,6 +355,27 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
                         None
                     }
                     ClientFrame::FetchTurns { .. } => None,
+                    ClientFrame::SyncThread {
+                        request_id,
+                        thread_id,
+                        have_turn_idx,
+                    } if !ended && !calls.0.contains_key(&request_id) => {
+                        if !pass(gate.as_ref()).await {
+                            revoke(&mut socket).await;
+                            return;
+                        }
+                        start_sync_thread(
+                            request_id,
+                            thread_id,
+                            have_turn_idx,
+                            turn_hub.clone(),
+                            &outbox,
+                            &mut calls,
+                            gate.as_ref(),
+                        );
+                        None
+                    }
+                    ClientFrame::SyncThread { .. } => None,
                     ClientFrame::Request(request) if ended || calls.0.contains_key(&request.id) => None,
                     ClientFrame::Request(request) => {
                         if !pass(gate.as_ref()).await {
@@ -380,7 +403,7 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "task spawn needs explicit request parameters, engine handle, outbox, and gate"
+    reason = "task spawn needs explicit request parameters, engine/turn_hub handles, outbox, and gate"
 )]
 fn start_fetch_turns(
     request_id: WireRequestId,
@@ -388,6 +411,7 @@ fn start_fetch_turns(
     before_turn_idx: Option<u64>,
     limit: u32,
     engine: Option<Arc<dyn conn_engine::Engine>>,
+    turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
     outbox: &mpsc::Sender<Out>,
     calls: &mut Calls,
     gate: Option<&SessionGate>,
@@ -397,6 +421,53 @@ fn start_fetch_turns(
     let task_id = request_id.clone();
     let task = tokio::spawn(async move {
         let _gate = gate;
+        // Fast path (M2.3): serve contiguous turn blobs directly from TurnStore without JSON.
+        if let Some(hub) = turn_hub.as_ref() {
+            match hub.fetch_turns(&thread_id, before_turn_idx, limit).await {
+                Ok(Some(snapshot)) => {
+                    let frame = ServerFrame::Snapshot {
+                        request_id: task_id.clone(),
+                        snapshot,
+                    };
+                    if let Ok(bytes) = encode_frame(&frame) {
+                        let _ = outbox
+                            .send(Out::Exit {
+                                id: task_id,
+                                lane: StreamLane::Bulk,
+                                bytes,
+                            })
+                            .await;
+                    }
+                    return;
+                }
+                Ok(None) => {
+                    // Thread not in v3 turn store yet; fall through to legacy v2 projection.
+                }
+                Err(error) => {
+                    let exit = ServerFrame::Exit {
+                        request_id: task_id.clone(),
+                        exit: RpcExit::Failure {
+                            cause: vec![RpcCause::Die {
+                                defect_json: to_json_bytes(&error_defect(
+                                    "ConnServerFetchTurnsError",
+                                    error,
+                                )),
+                            }],
+                        },
+                    };
+                    if let Ok(bytes) = encode_frame(&exit) {
+                        let _ = outbox
+                            .send(Out::Exit {
+                                id: task_id,
+                                lane: StreamLane::Urgent,
+                                bytes,
+                            })
+                            .await;
+                    }
+                    return;
+                }
+            }
+        }
         let Some(engine) = engine else {
             let exit = ServerFrame::Exit {
                 request_id: task_id.clone(),
@@ -463,6 +534,138 @@ fn start_fetch_turns(
                         .await;
                 }
             }
+        }
+    });
+    calls.0.insert(
+        request_id,
+        Call {
+            task: task.abort_handle(),
+            acks: None,
+            silent: false,
+        },
+    );
+}
+
+fn start_sync_thread(
+    request_id: WireRequestId,
+    thread_id: String,
+    have_turn_idx: Option<u64>,
+    turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
+    outbox: &mpsc::Sender<Out>,
+    calls: &mut Calls,
+    gate: Option<&SessionGate>,
+) {
+    let gate = gate.cloned();
+    let outbox = outbox.clone();
+    let task_id = request_id.clone();
+    let task = tokio::spawn(async move {
+        let _gate = gate;
+        let Some(hub) = turn_hub else {
+            let exit = ServerFrame::Exit {
+                request_id: task_id.clone(),
+                exit: RpcExit::Failure {
+                    cause: vec![RpcCause::Die {
+                        defect_json: to_json_bytes(&error_defect(
+                            "ConnServerNotSupported",
+                            "turn_hub unavailable for SyncThread",
+                        )),
+                    }],
+                },
+            };
+            if let Ok(bytes) = encode_frame(&exit) {
+                let _ = outbox
+                    .send(Out::Exit {
+                        id: task_id,
+                        lane: StreamLane::Urgent,
+                        bytes,
+                    })
+                    .await;
+            }
+            return;
+        };
+
+        let mut sub = match hub.subscribe_sync(&thread_id, have_turn_idx).await {
+            Ok(sub) => sub,
+            Err(error) => {
+                let exit = ServerFrame::Exit {
+                    request_id: task_id.clone(),
+                    exit: RpcExit::Failure {
+                        cause: vec![RpcCause::Die {
+                            defect_json: to_json_bytes(&error_defect(
+                                "ConnServerSyncThreadError",
+                                error,
+                            )),
+                        }],
+                    },
+                };
+                if let Ok(bytes) = encode_frame(&exit) {
+                    let _ = outbox
+                        .send(Out::Exit {
+                            id: task_id,
+                            lane: StreamLane::Urgent,
+                            bytes,
+                        })
+                        .await;
+                }
+                return;
+            }
+        };
+
+        // Send initial catch-up (`settled_turns > have_turn_idx` + in-RAM `live_snapshot`) on
+        // Stream 1 (`Realtime`) so subsequent `ServerFrame::Live` deltas stay strictly ordered.
+        let catchup = ServerFrame::SyncCatchup {
+            request_id: task_id.clone(),
+            thread_id: sub.thread_id,
+            next_turn_idx: sub.next_turn_idx,
+            settled_turns: sub.settled_turns,
+            live_snapshot: sub.live_snapshot,
+        };
+        if let Ok(bytes) = encode_frame(&catchup)
+            && outbox
+                .send(Out::Frame {
+                    id: task_id.clone(),
+                    lane: StreamLane::Realtime,
+                    bytes,
+                })
+                .await
+                .is_err()
+        {
+            return;
+        }
+
+        while let Some(live) = sub.live_rx.recv().await {
+            let frame = ServerFrame::Live {
+                request_id: task_id.clone(),
+                frame: live,
+            };
+            let Ok(bytes) = encode_frame(&frame) else {
+                break;
+            };
+            if outbox
+                .send(Out::Frame {
+                    id: task_id.clone(),
+                    lane: StreamLane::Realtime,
+                    bytes,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        let exit = ServerFrame::Exit {
+            request_id: task_id.clone(),
+            exit: RpcExit::success(b"null".to_vec()),
+        };
+        if let Ok(bytes) = encode_frame(&exit) {
+            let _ = outbox
+                .send(Out::Exit {
+                    id: task_id,
+                    lane: StreamLane::Urgent,
+                    bytes,
+                })
+                .await;
         }
     });
     calls.0.insert(
