@@ -148,4 +148,8 @@ check "dev/cargo.sh refuses --target-dir on tmpfs before --" "$rc" 2
 out=$(run_noslot "$fake_proc/mounts" run --target-dir=/tmp/output -- x 2>&1); rc=$?
 check "dev/cargo.sh refuses --target-dir= on tmpfs before --" "$rc" 2
 
+out=$(run_noslot "$fake_proc/mounts" run --target-dir -- --target-dir=/tmp/output 2>/dev/null); rc=$?
+check "dev/cargo.sh stops at -- even right after --target-dir" "$out" "4|run|--target-dir|--|--target-dir=/tmp/output|"
+check "dev/cargo.sh keeps cargo's exit status at --target-dir --" "$rc" 7
+
 exit "$fail"
