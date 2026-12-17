@@ -50,7 +50,7 @@ use orbit_proto::macos_app_install::{
     redact_download_url,
 };
 use orbit_proto::macos_signing::{
-    COMMANDER_CEF_PLIST_KEYS, SignedCefRuntimeBinding, is_valid_source_commit,
+    CefDistributionPlistKeys, SignedCefRuntimeBinding, is_valid_source_commit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -958,7 +958,13 @@ fn verify_bundle_against_order(
     }
 
     if let Some(expected_cef) = &order.expected_cef_runtime {
-        verify_cef_plist_binding(&plist, expected_cef)?;
+        let Some(cef_keys) = order.app.bundle().cef_distribution_plist_keys() else {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "expected_cef_runtime is not permitted for this approved app",
+            ));
+        };
+        verify_cef_plist_binding(&plist, cef_keys, expected_cef)?;
     }
 
     // Main executable and app icon must exist as real regular files.
@@ -967,7 +973,10 @@ fn verify_bundle_against_order(
     let icon_path = app_path.join(order.app.icon_relative_path());
     verify_regular_nonempty_file(&icon_path, order.app.icon_relative_path())?;
 
-    // 4. Bundled helper signature verification.
+    // 4. Verify Contents/MacOS contains strictly the expected main executable + approved helpers.
+    verify_macos_dir_entries(app_path, order.app)?;
+
+    // 5. Bundled helper signature verification.
     for helper in order.app.expected_helpers() {
         check_not_fenced(controls)?;
         let helper_path = app_path.join(helper.relative_path());
@@ -981,11 +990,64 @@ fn verify_bundle_against_order(
     Ok(())
 }
 
+fn verify_macos_dir_entries(app_path: &Path, app: ApprovedMacApp) -> Result<(), ActionError> {
+    let macos_dir = app_path.join("Contents").join("MacOS");
+    let mut expected: BTreeSet<&str> = BTreeSet::new();
+    expected.insert(app.executable_name());
+    for helper_path in app.expected_helper_paths() {
+        let helper_name = helper_path.strip_prefix("Contents/MacOS/").ok_or_else(|| {
+            ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "approved helper path is outside Contents/MacOS",
+            )
+        })?;
+        expected.insert(helper_name);
+    }
+
+    let mut actual: BTreeSet<String> = BTreeSet::new();
+    for entry in fs::read_dir(&macos_dir).map_err(|_| {
+        ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "failed to inspect Contents/MacOS directory",
+        )
+    })? {
+        let entry = entry.map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "failed to read Contents/MacOS entry",
+            )
+        })?;
+        let name = entry.file_name().into_string().map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "Contents/MacOS contains non-UTF-8 entry",
+            )
+        })?;
+        if !expected.contains(name.as_str()) {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                format!(
+                    "Contents/MacOS contains unexpected entry {}",
+                    bounded_label(&name, 64)
+                ),
+            ));
+        }
+        actual.insert(name);
+    }
+    if actual.len() != expected.len() {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/MacOS is missing one or more required bundle executables",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_cef_plist_binding(
     plist: &app_sign::TopLevelPlistValues,
+    keys: CefDistributionPlistKeys,
     expected: &SignedCefRuntimeBinding,
 ) -> Result<(), ActionError> {
-    let keys = COMMANDER_CEF_PLIST_KEYS;
     match plist.strings.get(keys.version).map(String::as_str) {
         Some(v) if v == expected.cef_version => {}
         _ => {
@@ -2085,8 +2147,8 @@ mod tests {
     use axum::response::IntoResponse as _;
     use axum::routing::get;
     use orbit_proto::macos_signing::{
-        ApprovedHelper, CEF_PLATFORM, CEF_VERSION, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
-        TRUSTED_TEAM_ID,
+        ApprovedHelper, CEF_PLATFORM, CEF_VERSION, COMMANDER_CEF_PLIST_KEYS,
+        MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex, TRUSTED_TEAM_ID,
     };
     use serde_json::json;
     use zip::write::SimpleFileOptions;
@@ -2327,6 +2389,7 @@ mod tests {
         live_app_path: PathBuf,
         running: AtomicBool,
         bad_team_id: AtomicBool,
+        bundle_id_override: Mutex<Option<String>>,
         verify_calls: Mutex<Vec<(PathBuf, bool)>>,
     }
 
@@ -2338,6 +2401,7 @@ mod tests {
                 live_app_path,
                 running: AtomicBool::new(false),
                 bad_team_id: AtomicBool::new(false),
+                bundle_id_override: Mutex::new(None),
                 verify_calls: Mutex::new(Vec::new()),
             }
         }
@@ -2390,14 +2454,22 @@ mod tests {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
-            let id = match name {
-                "conn-browser-panel" => ApprovedHelper::ConnBrowserPanel.identifier(),
-                "conn-database-helper" => ApprovedHelper::ConnDatabaseHelper.identifier(),
-                "conn-cef-helper" => ApprovedHelper::ConnCefHelper.identifier(),
-                "conn-cef-renderer" => ApprovedHelper::ConnCefRenderer.identifier(),
-                _ => ApprovedMacApp::Commander.bundle_id(),
+            let override_id = self.bundle_id_override.lock().unwrap().clone();
+            let id_owned: String = match name {
+                "conn-browser-panel" => ApprovedHelper::ConnBrowserPanel.identifier().to_owned(),
+                "conn-database-helper" => {
+                    ApprovedHelper::ConnDatabaseHelper.identifier().to_owned()
+                }
+                "conn-cef-helper" => ApprovedHelper::ConnCefHelper.identifier().to_owned(),
+                "conn-cef-renderer" => ApprovedHelper::ConnCefRenderer.identifier().to_owned(),
+                "Conn Server.app" => {
+                    override_id.unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned())
+                }
+                _ => {
+                    override_id.unwrap_or_else(|| ApprovedMacApp::Commander.bundle_id().to_owned())
+                }
             };
-            let mut details = valid_codesign_details(id);
+            let mut details = valid_codesign_details(&id_owned);
             if self.bad_team_id.load(Ordering::SeqCst) {
                 details = details.replace(TRUSTED_TEAM_ID, "BADTEAM999");
             }
@@ -3407,6 +3479,506 @@ mod tests {
         .unwrap();
         assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
         assert!(live_app.join("Contents/Resources/Conn.icns").is_file());
+
+        server.abort();
+    }
+
+    fn build_station_info_plist(
+        bundle_id: &str,
+        version: &str,
+        commit: &str,
+        icon_value: Option<&str>,
+    ) -> String {
+        let icon_block = match icon_value {
+            Some(v) => format!("  <key>CFBundleIconFile</key>\n  <string>{v}</string>\n"),
+            None => String::new(),
+        };
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>{bundle_id}</string>
+  <key>CFBundleExecutable</key>
+  <string>conn-server</string>
+{icon_block}  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+  <key>ConnServerCommit</key>
+  <string>{commit}</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>
+"#
+        )
+    }
+
+    fn build_station_zip(
+        bundle_id: &str,
+        version: &str,
+        commit: &str,
+        icon_plist: Option<&str>,
+        icon_bytes: Option<&[u8]>,
+        extra_macos_binary: Option<&str>,
+    ) -> (Vec<u8>, String) {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let dir_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o755);
+
+            zip.add_directory("Conn Server.app/", dir_opts).unwrap();
+            zip.add_directory("Conn Server.app/Contents/", dir_opts)
+                .unwrap();
+            zip.add_directory("Conn Server.app/Contents/MacOS/", dir_opts)
+                .unwrap();
+            zip.add_directory("Conn Server.app/Contents/Resources/", dir_opts)
+                .unwrap();
+            zip.add_directory("Conn Server.app/Contents/Resources/sdk-host/", dir_opts)
+                .unwrap();
+
+            zip.start_file("Conn Server.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(
+                build_station_info_plist(bundle_id, version, commit, icon_plist).as_bytes(),
+            )
+            .unwrap();
+
+            zip.start_file("Conn Server.app/Contents/MacOS/conn-server", exec_opts)
+                .unwrap();
+            zip.write_all(format!("#!/bin/sh\necho station-{commit}\n").as_bytes())
+                .unwrap();
+
+            if let Some(extra) = extra_macos_binary {
+                zip.start_file(format!("Conn Server.app/Contents/MacOS/{extra}"), exec_opts)
+                    .unwrap();
+                zip.write_all(b"unexpected-binary").unwrap();
+            }
+
+            if let Some(bytes) = icon_bytes {
+                zip.start_file("Conn Server.app/Contents/Resources/AppIcon.icns", file_opts)
+                    .unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+
+            zip.start_file(
+                "Conn Server.app/Contents/Resources/sdk-host/index.mjs",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"export const ok = true;\n").unwrap();
+
+            zip.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        let sha = hex_digest(&Sha256::digest(&bytes));
+        (bytes, sha)
+    }
+
+    fn make_station_order(
+        version: &str,
+        commit: &str,
+        archive_bytes: u64,
+        archive_sha: &str,
+        path_suffix: &str,
+    ) -> AppInstallOrder {
+        AppInstallOrder {
+            app: ApprovedMacApp::Station,
+            source_commit: commit.into(),
+            release_version: version.into(),
+            download_url: format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/{path_suffix}?X-Amz-Signature={PRESIGNED_SECRET}"
+            ),
+            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
+            expected_archive_sha256: archive_sha.into(),
+            expected_archive_bytes: archive_bytes,
+            expected_bundle_id: "com.nckrtl.conn-server".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn station_valid_bundle_installs_short_circuits_and_upgrades_with_rollback() {
+        let (v1_zip, v1_sha) = build_station_zip(
+            "com.nckrtl.conn-server",
+            "0.8.1",
+            COMMIT_V1,
+            Some("AppIcon"),
+            Some(b"icns-station-v1"),
+            None,
+        );
+        let (v2_zip, v2_sha) = build_station_zip(
+            "com.nckrtl.conn-server",
+            "0.8.2",
+            COMMIT_V2,
+            Some("AppIcon.icns"),
+            Some(b"icns-station-v2"),
+            None,
+        );
+        let p_v1 = Arc::new(v1_zip);
+        let p_v2 = Arc::new(v2_zip);
+
+        let router = Router::new()
+            .route(
+                "/station-v1.zip",
+                get({
+                    let p = Arc::clone(&p_v1);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/station-v2.zip",
+                get({
+                    let p = Arc::clone(&p_v2);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            );
+        let (base_url, server) = spawn_archive_server(router).await;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url,
+            requests: Arc::clone(&requests),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let live_app = env.system_applications_dir.join("Conn Server.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        verifier.running.store(true, Ordering::SeqCst);
+
+        // Initial install of Conn Server.app v1 while conn-server is running: swaps cleanly and
+        // reports running_relaunch_needed = true without killing anything.
+        let order_v1 = make_station_order(
+            "0.8.1",
+            COMMIT_V1,
+            p_v1.len() as u64,
+            &v1_sha,
+            "station-v1.zip",
+        );
+        let receipt_v1: AppInstallReceipt = serde_json::from_value(
+            run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(&order_v1).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect("station v1 install should succeed"),
+        )
+        .unwrap();
+        assert_eq!(receipt_v1.app, ApprovedMacApp::Station);
+        assert_eq!(receipt_v1.outcome, AppInstallOutcome::Installed);
+        assert_eq!(receipt_v1.install_path, live_app.display().to_string());
+        assert!(receipt_v1.previous_commit.is_none());
+        assert!(receipt_v1.running_relaunch_needed);
+        assert!(live_app.join("Contents/MacOS/conn-server").is_file());
+        assert!(live_app.join("Contents/Resources/AppIcon.icns").is_file());
+        assert!(
+            live_app
+                .join("Contents/Resources/sdk-host/index.mjs")
+                .is_file()
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // Re-running identical order short-circuits with zero extra HTTP fetches.
+        let receipt_same: AppInstallReceipt = serde_json::from_value(
+            run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(&order_v1).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect("station idempotent re-run"),
+        )
+        .unwrap();
+        assert_eq!(receipt_same.outcome, AppInstallOutcome::Unchanged);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // Upgrading to v2 (with CFBundleIconFile = AppIcon.icns) swaps atomically and retains v1 rollback copy.
+        let order_v2 = make_station_order(
+            "0.8.2",
+            COMMIT_V2,
+            p_v2.len() as u64,
+            &v2_sha,
+            "station-v2.zip",
+        );
+        let receipt_v2: AppInstallReceipt = serde_json::from_value(
+            run_with_deps(
+                &env,
+                &fetcher,
+                verifier,
+                &serde_json::to_value(&order_v2).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect("station v2 upgrade"),
+        )
+        .unwrap();
+        assert_eq!(receipt_v2.outcome, AppInstallOutcome::Installed);
+        assert_eq!(receipt_v2.previous_commit.as_deref(), Some(COMMIT_V1));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let live_exec = fs::read_to_string(live_app.join("Contents/MacOS/conn-server")).unwrap();
+        assert!(live_exec.contains(COMMIT_V2));
+
+        let rollback_root = env.rollback_app_root(ApprovedMacApp::Station);
+        let rollback_slots: Vec<PathBuf> = fs::read_dir(&rollback_root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(rollback_slots.len(), 1);
+        let prev_exec = fs::read_to_string(
+            rollback_slots[0].join("Conn Server.app/Contents/MacOS/conn-server"),
+        )
+        .unwrap();
+        assert!(prev_exec.contains(COMMIT_V1));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn station_rejects_missing_icon_wrong_bundle_id_extra_helper_and_cef_runtime() {
+        let (missing_icns, sha_missing_icns) = build_station_zip(
+            "com.nckrtl.conn-server",
+            "0.8.1",
+            COMMIT_V1,
+            Some("AppIcon"),
+            None,
+            None,
+        );
+        let (empty_icns, sha_empty_icns) = build_station_zip(
+            "com.nckrtl.conn-server",
+            "0.8.1",
+            COMMIT_V1,
+            Some("AppIcon"),
+            Some(b""),
+            None,
+        );
+        let (wrong_icon_key, sha_wrong_icon_key) = build_station_zip(
+            "com.nckrtl.conn-server",
+            "0.8.1",
+            COMMIT_V1,
+            Some("Conn"),
+            Some(b"icns-station"),
+            None,
+        );
+        let (wrong_bundle_plist, sha_wrong_bundle_plist) = build_station_zip(
+            "com.nckrtl.conn",
+            "0.8.1",
+            COMMIT_V1,
+            Some("AppIcon"),
+            Some(b"icns-station"),
+            None,
+        );
+        let (extra_helper_zip, sha_extra_helper) = build_station_zip(
+            "com.nckrtl.conn-server",
+            "0.8.1",
+            COMMIT_V1,
+            Some("AppIcon"),
+            Some(b"icns-station"),
+            Some("conn-cef-helper"),
+        );
+        let (valid_zip, sha_valid) = build_station_zip(
+            "com.nckrtl.conn-server",
+            "0.8.1",
+            COMMIT_V1,
+            Some("AppIcon"),
+            Some(b"icns-station"),
+            None,
+        );
+
+        let p_missing_icns = Arc::new(missing_icns);
+        let p_empty_icns = Arc::new(empty_icns);
+        let p_wrong_icon_key = Arc::new(wrong_icon_key);
+        let p_wrong_bundle = Arc::new(wrong_bundle_plist);
+        let p_extra_helper = Arc::new(extra_helper_zip);
+        let p_valid = Arc::new(valid_zip);
+
+        let router = Router::new()
+            .route(
+                "/missing-icns.zip",
+                get({
+                    let p = Arc::clone(&p_missing_icns);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/empty-icns.zip",
+                get({
+                    let p = Arc::clone(&p_empty_icns);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/wrong-icon-key.zip",
+                get({
+                    let p = Arc::clone(&p_wrong_icon_key);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/wrong-bundle.zip",
+                get({
+                    let p = Arc::clone(&p_wrong_bundle);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/extra-helper.zip",
+                get({
+                    let p = Arc::clone(&p_extra_helper);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/valid.zip",
+                get({
+                    let p = Arc::clone(&p_valid);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            );
+        let (base_url, server) = spawn_archive_server(router).await;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url,
+            requests: Arc::clone(&requests),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let live_app = env.system_applications_dir.join("Conn Server.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+
+        // 1. Unexpected expected_cef_runtime rejected BEFORE any network or disk access.
+        let mut cef_order = make_station_order(
+            "0.8.1",
+            COMMIT_V1,
+            p_valid.len() as u64,
+            &sha_valid,
+            "valid.zip",
+        );
+        cef_order.expected_cef_runtime = Some(sample_cef_binding());
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&cef_order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("Station order with expected_cef_runtime must fail validation");
+        assert_eq!(err.code(), error_code::VALIDATION_FAILED);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        // 2. Archive & bundle verification failures never install anything.
+        for (label, file, len, sha, expected_code) in [
+            (
+                "missing AppIcon.icns",
+                "missing-icns.zip",
+                p_missing_icns.len() as u64,
+                sha_missing_icns,
+                error_code::ARCHIVE_INVALID,
+            ),
+            (
+                "empty AppIcon.icns",
+                "empty-icns.zip",
+                p_empty_icns.len() as u64,
+                sha_empty_icns,
+                error_code::ARCHIVE_INVALID,
+            ),
+            (
+                "wrong CFBundleIconFile",
+                "wrong-icon-key.zip",
+                p_wrong_icon_key.len() as u64,
+                sha_wrong_icon_key,
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "wrong CFBundleIdentifier in Info.plist",
+                "wrong-bundle.zip",
+                p_wrong_bundle.len() as u64,
+                sha_wrong_bundle_plist,
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "unexpected binary in Contents/MacOS",
+                "extra-helper.zip",
+                p_extra_helper.len() as u64,
+                sha_extra_helper,
+                error_code::VERIFY_FAILED,
+            ),
+        ] {
+            let order = make_station_order("0.8.1", COMMIT_V1, len, &sha, file);
+            let err = run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(err.code(), expected_code, "{label}: {err}");
+            assert!(!live_app.exists(), "{label} must not install");
+        }
+
+        // 3. Wrong signed CodeDirectory Identifier rejected even when Info.plist matches.
+        *verifier.bundle_id_override.lock().unwrap() = Some("com.nckrtl.conn".to_owned());
+        let order = make_station_order(
+            "0.8.1",
+            COMMIT_V1,
+            p_valid.len() as u64,
+            &sha_valid,
+            "valid.zip",
+        );
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier,
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("wrong signed bundle ID must fail verification");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(!live_app.exists());
 
         server.abort();
     }
