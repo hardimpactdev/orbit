@@ -1,0 +1,1010 @@
+# Explicit wake of a task's sleeping task instance (`task:wake`, POST /api/v1/tasks/{task}/wake and MCP `task-wake`),
+# and the passive reads that report `hub.instance_state`: reads report `unassigned` for a task that never reserved a
+# task instance, offer no `wake` action, and start nothing however often they run. The command validates its body,
+# refuses every caller without Gateway access, a subtask, an unknown task and every task whose task instance is not
+# eligible, over HTTP and MCP with the same status and code. Refusals start no Operation, record no request_id and
+# change nothing on the task. Both fields of the body are required: `request_id` and `instance_id`, the ID of the task
+# instance the caller saw in a read's `hub.instance_id` (null for an unassigned task, an unbound copy and a task that is
+# gone, so no wake can name it).
+#
+# The admitted path runs on a task instance that an operator put to sleep, as `task:start` proves it: a flagged `running`
+# task never parks on its own, so nothing wakes the task instance before the proof asks. Reads leave it asleep and start
+# nothing; a wake that names another task instance is refused with 409 tasks.instance_unavailable and records nothing
+# (its request_id is then still free); one `task:wake` that names the right task instance wakes it with one `tasks.wake`
+# Operation (`woken`) and one `instance.wake`, sends no turn and leaves the task and its flag as they were; the same
+# request_id and instance_id over HTTP and MCP replay that Operation; the same request_id on another task or with
+# another instance_id is a 409 tasks.idempotency_conflict; a request on the now awake task instance succeeds at once
+# as `already_awake`.
+#
+# "Sends no turn" is proven from the task's own records, not from Operations: the Gateway dispatches an automated
+# agent turn straight to Conn (crates/ext-tasks/src/workflow.rs, `relay::turn`), so no `tasks.turn` Operation exists to
+# count. Before the reads, after them and after the wake, the case compares task:show (status, attention flag and its
+# reason and time, start and end time, task instance), task:agent:list (each agent's ID, role, state, creation time and
+# Conn environment, conversation and link), the task's workflow row (still waiting on the same agent), and shows that no
+# agent, no handoff, no `conn.session_hold` Operation and no Conn held session (`conn_held_sessions`,
+# `conn_node_held_sessions`) was created or touched after the sleep.
+#
+# Not proven here, because a fan-out clone cannot hold a wake open or fail it deterministically: `waking` while a wake
+# runs and one shared Operation for concurrent requests, the `never_sleeps` outcome of a macOS task VM, 409
+# instance.lifecycle_busy, a failed wake that flags nothing with a fresh retry, replay after a Gateway restart, and a
+# step that shares the wake. The Gateway's isolated tests prove them in crates/gateway/src/api/tasks_extension_tests.rs
+# (`task_wake_*`), and the shared explicit and automatic wake in crates/ext-tasks/src/workflow/wake_tests.rs. The
+# automatic wake of `task/park-and-wake` stays proven by its own cases (`task:start`).
+command: task:wake
+chart: task/wake
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: wake-reads-are-passive-and-refuse-an-unassigned-task
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "GET /api/v1/tasks/{task} reports hub.instance_state unassigned and hub.instance_id null for a todo task that never reserved a task instance, offers no wake action, and repeated reads start no Operation"
+      - "GET /api/v1/tasks reports the same hub.instance_state and hub.instance_id on the task's row, and MCP task-show reports them too"
+      - "POST /api/v1/tasks/{task}/wake refuses a missing request_id, a non-UUID request_id, a missing instance_id, an instance_id that is 0 or not an integer, a body that is not an object and unknown fields with 422 validation_failed"
+      - "MCP task-wake refuses a non-UUID request_id and a missing instance_id with isError and validation_failed"
+      - "POST /api/v1/tasks/{task}/wake refuses a task ID that is not a whole number with 422 validation_failed"
+      - "POST /api/v1/tasks/{task}/wake refuses a task without a task instance with 409 tasks.instance_unavailable"
+      - "a refused request records nothing: its request_id is refused again on another task with tasks.instance_unavailable, never 409 tasks.idempotency_conflict"
+      - "POST /api/v1/tasks/{task}/wake refuses an unknown task with 404 not_found"
+      - "MCP task-wake returns isError with the same validation_failed, tasks.instance_unavailable and not_found refusals"
+      - "POST /api/v1/tasks/{task}/wake refuses a cancelled task with 409 tasks.instance_unavailable, and its read reports hub.instance_state unknown and hub.instance_id null"
+    summary: Verify task reads report an unassigned task instance without starting anything, and task:wake refuses it over HTTP and MCP with no Operation and no change to the task.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-wake-proj}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof wake task}
+      - task_fixture: {as: other, project_id: "${proj.id}", title: Proof wake other task}
+    stages:
+      - act:
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
+                  - {path: data.hub.available_actions, not_contains: wake}
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 2}
+                  - {path: data.0.hub.instance_state, equals: unassigned}
+                  - {path: data.1.hub.instance_state, equals: unassigned}
+                  - {path: data.0.hub.instance_id, is_null: true}
+                  - {path: data.1.hub.instance_id, is_null: true}
+                  - {path: data.0.hub.available_actions, not_contains: wake}
+                  - {path: data.1.hub.available_actions, not_contains: wake}
+          - mcp:
+              tool: task-show
+              arguments: {task: "${task.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
+                  - {path: data.hub.available_actions, not_contains: wake}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              body: {}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              body: {request_id: not-a-uuid, instance_id: 1}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              raw_body: "[]"
+              headers: {Content-Type: application/json}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f10, instance_id: 1, start: true}
+              expect: {status: 422, code: validation_failed, request: none}
+          # instance_id is required, a whole number and at least 1.
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f10}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f10, instance_id: 0}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f10, instance_id: not-a-number}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f10, instance_id: 1.5}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/not-a-task/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f10, instance_id: 1}
+              expect: {status: 422, code: validation_failed, request: none}
+          # The task read hub.instance_id null, so no instance_id names a task instance of it.
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f10, instance_id: 1}
+              expect: {status: 409, code: tasks.instance_unavailable, request: none}
+          # The refusal above recorded nothing, so the same request_id on another task is no idempotency conflict.
+          - api:
+              method: POST
+              path: "tasks/${other.id}/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f10, instance_id: 1}
+              expect: {status: 409, code: tasks.instance_unavailable, request: none}
+          - api:
+              method: POST
+              path: "tasks/999999999/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f10, instance_id: 1}
+              expect: {status: 404, code: not_found, request: none}
+          - mcp:
+              tool: task-wake
+              arguments: {task: "${task.id}", request_id: not-a-uuid, instance_id: 1}
+              is_error: true
+              expect: {status: 200, code: validation_failed, request: none}
+          - mcp:
+              tool: task-wake
+              arguments: {task: "${task.id}", request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f11}
+              is_error: true
+              expect: {status: 200, code: validation_failed, request: none}
+          - mcp:
+              tool: task-wake
+              arguments: {task: "${task.id}", request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f11, instance_id: 1}
+              is_error: true
+              expect: {status: 200, code: tasks.instance_unavailable, request: none}
+          - mcp:
+              tool: task-wake
+              arguments: {task: 999999999, request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f11, instance_id: 1}
+              is_error: true
+              expect: {status: 200, code: not_found, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.needs_attention, equals: false}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
+                  - {path: data.hub.available_actions, not_contains: wake}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task.id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: POST
+              path: "tasks/${task.id}/wake"
+              body: {request_id: 3c5e8a1f-7b2d-4e6a-9c1f-0d4b8e2a6f12, instance_id: 1}
+              expect: {status: 409, code: tasks.instance_unavailable, request: none}
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.hub.instance_state, equals: unknown}
+                  - {path: data.hub.instance_id, is_null: true}
+                  - {path: data.hub.available_actions, not_contains: wake}
+
+  - id: wake-refuses-a-subtask-and-leaves-the-group-unchanged
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks/{task}/wake refuses a subtask with 409 tasks.subtask_lifecycle; a group is woken only at its top-level task"
+      - "MCP task-wake refuses a subtask with isError and tasks.subtask_lifecycle"
+      - "the refusal starts no Operation and leaves the group and its subtask unchanged"
+    summary: Verify task:wake refuses a subtask over HTTP and MCP and reports the backlog group as unassigned.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-wake-group}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof wake group
+                brief: Verify that a wake applies to a group only at its top-level task.
+              save:
+                data.id: group_id
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+          - api:
+              method: POST
+              path: tasks
+              body: {parent_id: "${group_id}", title: Proof wake slice, brief: Verify that a slice takes no wake.}
+              save:
+                data.id: slice_id
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.parent_id, equals: "${group_id}"}
+        expect: []
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${slice_id}/wake"
+              body: {request_id: 8e2b4d6f-1a3c-4e5f-9b7d-2c4e6a8b0d01, instance_id: 1}
+              expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
+          - mcp:
+              tool: task-wake
+              arguments: {task: "${slice_id}", request_id: 8e2b4d6f-1a3c-4e5f-9b7d-2c4e6a8b0d01, instance_id: 1}
+              is_error: true
+              expect: {status: 200, code: tasks.subtask_lifecycle, request: none}
+          - api:
+              method: POST
+              path: "tasks/${group_id}/wake"
+              body: {request_id: 8e2b4d6f-1a3c-4e5f-9b7d-2c4e6a8b0d02, instance_id: 1}
+              expect: {status: 409, code: tasks.instance_unavailable, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - api:
+              method: GET
+              path: "tasks/${group_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+                  - {path: data.subtasks, len: 1}
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
+                  - {path: data.hub.available_actions, not_contains: wake}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${group_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${group_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+
+  - id: wake-refuses-callers-without-gateway-access
+    batch: no-grant
+    exclusive: true
+    covers:
+      - "GET /api/v1/tasks/{task} from app-prod without Gateway access refuses 403 node_access.required, so the read never offers wake"
+      - "POST /api/v1/tasks/{task}/wake from app-prod without Gateway access refuses 403 node_access.required; read access alone never authorizes a wake"
+      - "MCP task-wake from app-prod without Gateway access refuses 403 node_access.required"
+      - "the refusals start no Operation and leave the task unchanged"
+    summary: Verify task:wake refuses a caller without Gateway access over HTTP and MCP, with no Operation and no change to the task.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-wake-auth}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof wake access}
+    act:
+      - api:
+          method: GET
+          path: "tasks/${task.id}"
+          as: app-prod
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+            json:
+              - {path: data, absent: true}
+      - api:
+          method: POST
+          path: "tasks/${task.id}/wake"
+          as: app-prod
+          body: {request_id: 5f1a3c7e-9b2d-4f6a-8c0e-1d3b5f7a9c01, instance_id: 1}
+          expect: {status: 403, code: node_access.required, request: none}
+      - api:
+          method: POST
+          path: /mcp
+          as: app-prod
+          body:
+            jsonrpc: "2.0"
+            id: 1
+            method: tools/call
+            params:
+              name: task-wake
+              arguments: {task: "${task.id}", request_id: 5f1a3c7e-9b2d-4f6a-8c0e-1d3b5f7a9c01, instance_id: 1}
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+            json:
+              - {path: result, absent: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: "tasks/${task.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: todo}
+              - {path: data.hub.instance_state, equals: unassigned}
+              - {path: data.hub.instance_id, is_null: true}
+              - {path: data.hub.available_actions, not_contains: wake}
+
+  - id: wake-wakes-a-sleeping-task-instance-once-and-reads-stay-passive
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 7200
+    covers:
+      - "a flagged running task whose task instance an operator put to sleep reports hub.instance_state asleep, hub.instance_id equal to the task's instance_id and wake in hub.available_actions, over HTTP task:show, task:list and MCP task-show"
+      - "repeated reads leave the task instance asleep and start no tasks.wake and no instance.wake"
+      - "repeated reads change nothing in the task's own records: task:show (status, attention flag, reason and time, start and end time, task instance), task:agent:list (each agent's ID, role, state, creation time, Conn environment, conversation and link) and the workflow row (still waiting on the same agent) are identical before and after, and no agent, handoff, conn.session_hold Operation or Conn held session is created or touched"
+      - "POST /api/v1/tasks/{task}/wake and MCP task-wake that name a task instance other than hub.instance_id refuse 409 tasks.instance_unavailable, wake nothing and record nothing: the same request_id with the right instance_id then starts the wake"
+      - "POST /api/v1/tasks/{task}/wake with the read's hub.instance_id wakes the sleeping task instance with one tasks.wake Operation that succeeds with outcome woken, task_id and instance_id, and one instance.wake"
+      - "after the wake the task instance is awake, the read reports hub.instance_state awake, the same hub.instance_id and no wake action, and the task, its agents and its workflow row are the records they were before: status, attention flag and its reason and time, agent state, Conn conversation and link, the workflow's agent; no agent, handoff, conn.session_hold Operation or Conn held session was created or touched, so no turn, check, publication or finish followed"
+      - "the same request_id and instance_id over HTTP and over MCP task-wake replay the first Operation and wake nothing again"
+      - "the same request_id with another instance_id refuses 409 tasks.idempotency_conflict over HTTP and MCP, and so does the same request_id on another task"
+      - "a new request_id on the now awake task instance succeeds at once with outcome already_awake and sends no second instance.wake, over HTTP and MCP"
+    summary: >-
+      With AI Router's upstream refusing model requests so the task stays running and flagged, start a task, put its task
+      instance to sleep, read it repeatedly, refuse a wake that names another task instance, wake it once with task:wake
+      and the instance_id the read reported, and see it converge to awake with one wake, a replay by request_id and
+      instance_id and no change to the task's agents, workflow or Conn sessions.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      # The implementer's only model path is the AI Router bridge; this upstream refuses every model request, so no
+      # turn writes a receipt and the task stays `running`, flagged, on its task instance until it is cancelled.
+      - http_stub:
+          as: cliproxy
+          on: gateway
+          routes:
+            "POST /v1/messages": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/responses": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "POST /v1/chat/completions": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "*": {status: 200, body: {}}
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${cliproxy.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: sleeper, project_id: "${proj.id}", title: Proof explicit wake}
+      - task_fixture: {as: other, project_id: "${proj.id}", title: Proof explicit wake other task}
+    stages:
+      # Reads in this case carry no `request: none`: a running task's workflow may start Operations of its own. The
+      # counts below name the Operations and records a read or a wake must not create.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/start"
+              operation_seconds: 5400
+              save: {data.id: first_start}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.instance_id, not_null: true}
+          - api:
+              method: GET
+              path: "operations/${first_start}"
+              save: {data.result.instance_id: copy}
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: succeeded}
+          # Deterministic sleep: wait until the refused first turn flagged the task. A flagged task gets no automatic
+          # turn, so nothing wakes the task instance before the proof asks.
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              until_seconds: 1800
+              expect:
+                status: 200
+                json:
+                  - {path: data.needs_attention, equals: true}
+          - api:
+              method: POST
+              path: "instances/${copy}/sleep"
+              operation_seconds: 600
+              save: {data.id: sleep_op}
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+        expect:
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.power, equals: asleep}
+      # The records before any read or wake. `hub.instance_id` is the identity every wake below names. The agent saved
+      # here is the one the refused first turn reached Conn with (the Gateway records its Conn environment and
+      # conversation when Conn accepts the turn); the case fails here, not later, if the task has no such agent.
+      - act:
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              save:
+                data.hub.instance_id: wake_instance
+                data.attention.reason: attention_reason
+                data.attention.since: attention_since
+                data.started_at: task_started
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, type: string, min_len: 1}
+                  - {path: data.ended_at, is_null: true}
+                  - {path: data.instance_id, equals: "${copy}"}
+                  - {path: data.hub.instance_state, equals: asleep}
+                  - {path: data.hub.instance_id, equals: "${copy}"}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}/agents"
+              save:
+                data.0.id: agent_id
+                data.0.role: agent_role
+                data.0.state: agent_state
+                data.0.created_at: agent_created
+                data.0.conn.environment_id: agent_environment
+                data.0.conn.thread_id: agent_thread
+                data.0.conn.link: agent_link
+                data.0.usage: agent_usage
+                data.0.line_diff: agent_line_diff
+              expect:
+                status: 200
+                json:
+                  - {path: data, min_len: 1}
+                  - {path: data.0.conn.environment_id, type: string, min_len: 1}
+                  - {path: data.0.conn.thread_id, type: string, min_len: 1}
+                  - {path: data.0.conn.link, type: string, min_len: 1}
+        expect:
+          # The workflow row waits on that agent, and no handoff exists: the refused turns delivered no receipt.
+          - sqlite_facts:
+              query: >-
+                SELECT json_extract(state, '$.step.Agent.id') AS agent FROM task_workflows WHERE task_id = ${sleeper.id}
+              expect: [{path: rows.0.agent, equals: "${agent_id}"}]
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM task_handoffs WHERE task_id = ${sleeper.id}
+              expect: [{path: rows.0.n, equals: 0}]
+      # Passive reads: the same sleeping task instance, however often it is read.
+      - act:
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.hub.power, equals: asleep}
+                  - {path: data.hub.instance_state, equals: asleep}
+                  - {path: data.hub.instance_id, equals: "${wake_instance}"}
+                  - {path: data.hub.available_actions, contains: wake}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.hub.instance_state, equals: asleep}
+                  - {path: data.hub.instance_id, equals: "${wake_instance}"}
+                  - {path: data.hub.available_actions, contains: wake}
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                json:
+                  - {path: data, min_len: 2}
+          - mcp:
+              tool: task-show
+              arguments: {task: "${sleeper.id}"}
+              expect:
+                status: 200
+                json:
+                  - {path: data.hub.instance_state, equals: asleep}
+                  - {path: data.hub.instance_id, equals: "${wake_instance}"}
+                  - {path: data.hub.available_actions, contains: wake}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}/agents"
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.id, equals: "${agent_id}"}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.hub.instance_state, equals: asleep}
+                  - {path: data.hub.instance_id, equals: "${wake_instance}"}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM operations WHERE kind IN ('tasks.wake', 'instance.wake')
+                AND julianday(created_at) > julianday((SELECT created_at FROM operations WHERE id = '${first_start}'))
+              expect: [{path: rows.0.n, equals: 0}]
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.power, equals: asleep}
+          # The task's own records are the ones saved before the reads.
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: "${attention_reason}"}
+                  - {path: data.attention.since, equals: "${attention_since}"}
+                  - {path: data.started_at, equals: "${task_started}"}
+                  - {path: data.ended_at, is_null: true}
+                  - {path: data.instance_id, equals: "${copy}"}
+                  - {path: data.hub.instance_state, equals: asleep}
+                  - {path: data.hub.instance_id, equals: "${wake_instance}"}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}/agents"
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.id, equals: "${agent_id}"}
+                  - {path: data.0.role, equals: "${agent_role}"}
+                  - {path: data.0.state, equals: "${agent_state}"}
+                  - {path: data.0.created_at, equals: "${agent_created}"}
+                  - {path: data.0.conn.environment_id, equals: "${agent_environment}"}
+                  - {path: data.0.conn.thread_id, equals: "${agent_thread}"}
+                  - {path: data.0.conn.link, equals: "${agent_link}"}
+                  - {path: data.0.usage, equals: "${agent_usage}"}
+                  - {path: data.0.line_diff, equals: "${agent_line_diff}"}
+          # The workflow row still waits on that agent. Automated turns go straight to Conn (`relay::turn`), never as
+          # `tasks.turn` Operations, so what proves "no turn" are the agent and handoff records above and below, and
+          # that Orbit opened no Conn session: no `conn.session_hold` Operation and no held session row was created
+          # or touched since the sleep ended.
+          - sqlite_facts:
+              query: >-
+                SELECT json_extract(state, '$.step.Agent.id') AS agent FROM task_workflows WHERE task_id = ${sleeper.id}
+              expect: [{path: rows.0.agent, equals: "${agent_id}"}]
+          - sqlite_facts:
+              query: >-
+                SELECT
+                  (SELECT COUNT(*) FROM task_agents WHERE task_id = ${sleeper.id}
+                    AND julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS agents,
+                  (SELECT COUNT(*) FROM task_handoffs WHERE task_id = ${sleeper.id}) AS handoffs,
+                  (SELECT COUNT(*) FROM operations WHERE kind = 'conn.session_hold'
+                    AND julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS hold_operations,
+                  (SELECT COUNT(*) FROM conn_held_sessions
+                    WHERE julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))
+                    OR julianday(updated_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS instance_holds,
+                  (SELECT COUNT(*) FROM conn_node_held_sessions
+                    WHERE julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))
+                    OR julianday(updated_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS node_holds
+              expect:
+                - {path: rows.0.agents, equals: 0}
+                - {path: rows.0.handoffs, equals: 0}
+                - {path: rows.0.hold_operations, equals: 0}
+                - {path: rows.0.instance_holds, equals: 0}
+                - {path: rows.0.node_holds, equals: 0}
+      # Stale identity: a wake that names another task instance than the read reported is refused over HTTP and MCP,
+      # wakes nothing and records nothing. 999999999 is no Instance of this fleet. The request_id of the refusals is
+      # used again, with the right instance_id, by the wake below: the refusals left it free.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/wake"
+              body: {request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c11, instance_id: 999999999}
+              expect: {status: 409, code: tasks.instance_unavailable}
+          - mcp:
+              tool: task-wake
+              arguments: {task: "${sleeper.id}", request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c11, instance_id: 999999999}
+              is_error: true
+              expect: {status: 200, code: tasks.instance_unavailable}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM operations WHERE kind IN ('tasks.wake', 'instance.wake')
+                AND julianday(created_at) > julianday((SELECT created_at FROM operations WHERE id = '${first_start}'))
+              expect: [{path: rows.0.n, equals: 0}]
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.power, equals: asleep}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.hub.instance_state, equals: asleep}
+                  - {path: data.hub.instance_id, equals: "${wake_instance}"}
+      # One explicit wake with the identity the read reported: one tasks.wake Operation, one instance.wake,
+      # convergence to awake, and nothing else of the task's own records touched.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/wake"
+              operation_seconds: 900
+              body: {request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c11, instance_id: "${wake_instance}"}
+              save: {data.id: wake_op}
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.wake}
+                  - {path: status, equals: succeeded}
+                  - {path: result.outcome, equals: woken}
+                  - {path: result.task_id, equals: "${sleeper.id}"}
+                  - {path: result.instance_id, equals: "${copy}"}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.power, equals: awake}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.hub.instance_state, equals: awake}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: "${attention_reason}"}
+                  - {path: data.attention.since, equals: "${attention_since}"}
+                  - {path: data.started_at, equals: "${task_started}"}
+                  - {path: data.ended_at, is_null: true}
+                  - {path: data.instance_id, equals: "${copy}"}
+                  - {path: data.hub.power, equals: awake}
+                  - {path: data.hub.instance_id, equals: "${wake_instance}"}
+                  - {path: data.hub.available_actions, not_contains: wake}
+          # Exactly one task wake and one instance wake of this task instance in the whole case, the explicit one.
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM operations WHERE kind = 'tasks.wake'
+              expect: [{path: rows.0.n, equals: 1}]
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM operations WHERE kind = 'instance.wake'
+                AND json_extract(params, '$.instance_id') = ${copy}
+              expect: [{path: rows.0.n, equals: 1}]
+      # The wake sent no turn: after it the agent is the agent it was, in the same Conn conversation and state, the
+      # workflow row waits on it, and no agent, handoff, Conn session Operation or held session appeared or changed.
+      - act:
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}/agents"
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.id, equals: "${agent_id}"}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}/agents"
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.id, equals: "${agent_id}"}
+                  - {path: data.0.role, equals: "${agent_role}"}
+                  - {path: data.0.state, equals: "${agent_state}"}
+                  - {path: data.0.created_at, equals: "${agent_created}"}
+                  - {path: data.0.conn.environment_id, equals: "${agent_environment}"}
+                  - {path: data.0.conn.thread_id, equals: "${agent_thread}"}
+                  - {path: data.0.conn.link, equals: "${agent_link}"}
+                  - {path: data.0.usage, equals: "${agent_usage}"}
+                  - {path: data.0.line_diff, equals: "${agent_line_diff}"}
+          - sqlite_facts:
+              query: >-
+                SELECT json_extract(state, '$.step.Agent.id') AS agent FROM task_workflows WHERE task_id = ${sleeper.id}
+              expect: [{path: rows.0.agent, equals: "${agent_id}"}]
+          - sqlite_facts:
+              query: >-
+                SELECT
+                  (SELECT COUNT(*) FROM task_agents WHERE task_id = ${sleeper.id}
+                    AND julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS agents,
+                  (SELECT COUNT(*) FROM task_handoffs WHERE task_id = ${sleeper.id}) AS handoffs,
+                  (SELECT COUNT(*) FROM operations WHERE kind = 'conn.session_hold'
+                    AND julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS hold_operations,
+                  (SELECT COUNT(*) FROM conn_held_sessions
+                    WHERE julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))
+                    OR julianday(updated_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS instance_holds,
+                  (SELECT COUNT(*) FROM conn_node_held_sessions
+                    WHERE julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))
+                    OR julianday(updated_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS node_holds
+              expect:
+                - {path: rows.0.agents, equals: 0}
+                - {path: rows.0.handoffs, equals: 0}
+                - {path: rows.0.hold_operations, equals: 0}
+                - {path: rows.0.instance_holds, equals: 0}
+                - {path: rows.0.node_holds, equals: 0}
+      # Replay over HTTP and MCP, a request_id that cannot name another task or another instance, and an awake task
+      # instance.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/wake"
+              body: {request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c11, instance_id: "${wake_instance}"}
+              expect:
+                status: 202
+                json:
+                  - {path: data.id, equals: "${wake_op}"}
+                  - {path: data.kind, equals: tasks.wake}
+          - mcp:
+              tool: task-wake
+              arguments: {task: "${sleeper.id}", request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c11, instance_id: "${wake_instance}"}
+              is_error: false
+              expect:
+                status: 200
+                json:
+                  - {path: operation.id, equals: "${wake_op}"}
+                  - {path: operation.kind, equals: tasks.wake}
+          - api:
+              method: POST
+              path: "tasks/${other.id}/wake"
+              body: {request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c11, instance_id: "${wake_instance}"}
+              expect: {status: 409, code: tasks.idempotency_conflict}
+          - mcp:
+              tool: task-wake
+              arguments: {task: "${other.id}", request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c11, instance_id: "${wake_instance}"}
+              is_error: true
+              expect: {status: 200, code: tasks.idempotency_conflict}
+          # Same request_id, same task, another instance_id: an idempotency conflict, not a stale-identity refusal, and
+          # nothing is recorded.
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/wake"
+              body: {request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c11, instance_id: 999999999}
+              expect: {status: 409, code: tasks.idempotency_conflict}
+          - mcp:
+              tool: task-wake
+              arguments: {task: "${sleeper.id}", request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c11, instance_id: 999999999}
+              is_error: true
+              expect: {status: 200, code: tasks.idempotency_conflict}
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/wake"
+              operation_seconds: 300
+              body: {request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c12, instance_id: "${wake_instance}"}
+              save: {data.id: awake_op}
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.wake}
+                  - {path: status, equals: succeeded}
+                  - {path: result.outcome, equals: already_awake}
+                  - {path: result.instance_id, equals: "${copy}"}
+          - mcp:
+              tool: task-wake
+              arguments: {task: "${sleeper.id}", request_id: 7a1c3e5f-9b2d-4f6a-8c0e-1d3b5f7a9c13, instance_id: "${wake_instance}"}
+              is_error: false
+              expect:
+                status: 200
+                json:
+                  - {path: operation.kind, equals: tasks.wake}
+                  - {path: operation.status, equals: succeeded}
+        expect:
+          # Two tasks.wake more (the awake answers), still the one instance.wake of the explicit wake; the refused
+          # requests for the other task and with the other instance_id recorded nothing.
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM operations WHERE kind = 'tasks.wake'
+              expect: [{path: rows.0.n, equals: 3}]
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM operations WHERE kind = 'instance.wake'
+                AND json_extract(params, '$.instance_id') = ${copy}
+              expect: [{path: rows.0.n, equals: 1}]
+          - api:
+              method: GET
+              path: "tasks/${other.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: "${attention_reason}"}
+                  - {path: data.attention.since, equals: "${attention_since}"}
+                  - {path: data.hub.instance_state, equals: awake}
+                  - {path: data.hub.instance_id, equals: "${wake_instance}"}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}/agents"
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.id, equals: "${agent_id}"}
+                  - {path: data.0.state, equals: "${agent_state}"}
+                  - {path: data.0.conn.thread_id, equals: "${agent_thread}"}
+                  - {path: data.0.usage, equals: "${agent_usage}"}
+                  - {path: data.0.line_diff, equals: "${agent_line_diff}"}
+          - sqlite_facts:
+              query: >-
+                SELECT
+                  (SELECT COUNT(*) FROM task_agents WHERE task_id = ${sleeper.id}
+                    AND julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS agents,
+                  (SELECT COUNT(*) FROM task_handoffs WHERE task_id = ${sleeper.id}) AS handoffs,
+                  (SELECT COUNT(*) FROM operations WHERE kind = 'conn.session_hold'
+                    AND julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS hold_operations,
+                  (SELECT COUNT(*) FROM conn_held_sessions
+                    WHERE julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))
+                    OR julianday(updated_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS instance_holds,
+                  (SELECT COUNT(*) FROM conn_node_held_sessions
+                    WHERE julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))
+                    OR julianday(updated_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS node_holds
+              expect:
+                - {path: rows.0.agents, equals: 0}
+                - {path: rows.0.handoffs, equals: 0}
+                - {path: rows.0.hold_operations, equals: 0}
+                - {path: rows.0.instance_holds, equals: 0}
+                - {path: rows.0.node_holds, equals: 0}
+      # Reads of the awake task, whose agent has a persisted Conn conversation, stay passive too: they answer the
+      # metrics the last workflow checkpoint stored and never pull new ones, so no Conn session (an observe session
+      # included) is opened. A pull would rewrite the agent's stored usage or line diff.
+      - act:
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}/agents"
+              expect: {status: 200}
+          - mcp:
+              tool: task-agent-list
+              arguments: {task: "${sleeper.id}"}
+              is_error: false
+              expect: {status: 200}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect: {status: 200}
+          - mcp:
+              tool: task-show
+              arguments: {task: "${sleeper.id}"}
+              is_error: false
+              expect: {status: 200}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}/agents"
+              expect: {status: 200}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}/agents"
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.id, equals: "${agent_id}"}
+                  - {path: data.0.state, equals: "${agent_state}"}
+                  - {path: data.0.usage, equals: "${agent_usage}"}
+                  - {path: data.0.line_diff, equals: "${agent_line_diff}"}
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.hub.instance_state, equals: awake}
+                  - {path: data.hub.instance_id, equals: "${wake_instance}"}
+          - sqlite_facts:
+              query: >-
+                SELECT
+                  (SELECT COUNT(*) FROM operations WHERE kind = 'conn.session_hold'
+                    AND julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS hold_operations,
+                  (SELECT COUNT(*) FROM conn_held_sessions
+                    WHERE julianday(created_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))
+                    OR julianday(updated_at) > julianday((SELECT finished_at FROM operations WHERE id = '${sleep_op}'))) AS instance_holds,
+                  (SELECT COUNT(*) FROM operations WHERE kind = 'instance.wake'
+                    AND json_extract(params, '$.instance_id') = ${copy}) AS wakes
+              expect:
+                - {path: rows.0.hold_operations, equals: 0}
+                - {path: rows.0.instance_holds, equals: 0}
+                - {path: rows.0.wakes, equals: 1}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${sleeper.id}/cancel"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+        expect:
+          - api: {method: GET, path: "instances/${copy}", expect: {status: 404}}

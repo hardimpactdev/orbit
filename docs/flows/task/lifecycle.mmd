@@ -48,7 +48,17 @@ sequenceDiagram
       Note over G: Start follows the retry or todo guard<br/>check runner admission for a new Instance even when queued
       G-->>C: Lifecycle, attention, readiness and actions<br/>independent of Station availability
     end
-    Note over G: Report power and setup separately without waking<br/>Station requires awake, ready, online, direct access and matching conversation
+    Note over G: Report power, setup and instance_state separately without waking<br/>Station requires awake, ready, online, direct access and matching conversation
+    %%> What it does:
+    %%> - `hub.instance_state` tells `unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` and `unknown` apart; `waking` is a task wake only, never another Operation that holds the task instance (see `task/wake`)
+    %%> - `hub.instance_id` names the verified task instance that state describes, and is null when none is verified, including for a restricted copy that exists under the task's reserved name before the task records it: that copy reads `creating`, grants nothing and is never wakeable
+    %%> - reads, lists and live events never wake the task instance, acquire a Conn session, or start, resume or advance the task
+    opt wake a sleeping task instance on request
+      C->>G: task:wake<br/>POST /api/v1/tasks/{task}/wake · request_id and the read's hub.instance_id · see task/wake
+      G->>I: Wake through the shared tasks.wake Operation<br/>offered only for a sleeping Linux task instance nothing else holds · rechecked under the task lock, and refused when the task instance is not the one named
+      %%> What it does:
+      %%> - the explicit wake changes only power: no turn, check or publication starts, the status and flags stay, and the task instance is not parked again when it ends. Lifecycle, power, setup and Station stay independent facts; the wake moves no workflow step
+    end
     C->>G: task:agent:list<br/>GET /api/v1/tasks/{task}/agents
     G-->>C: Persisted environment and thread links<br/>history survives teardown
   end

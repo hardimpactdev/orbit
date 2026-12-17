@@ -104,6 +104,18 @@ Parking only freezes the task instance, so its agents' Conn threads survive for 
 
 <div className="flow-at" data-chart="task/park-and-wake"></div>
 
+### Wake a task instance on request
+
+Reading a task never wakes it. [`task:show`](/api/task/show), [`task:list`](/api/task/list), [`task:agent:list`](/api/task/agent-list) and the task's live events report what the Gateway has recorded, however often a person or Hub reads them: no wake, no Conn session, and no step of the task starts, resumes or advances.
+
+`hub.instance_state` tells a task instance's situation apart from the task's status, its power, its setup and Station: `unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` or `unknown`. `waking` means a task wake is requested or running, never just any Operation that holds the task instance. An awake task instance can still wait for setup or Station, and the task's lifecycle status, the task instance's power, its setup and Station each change on their own. `creating` also covers the short time after the task's restricted copy exists and before the Gateway records it on the task. The new `instance_state` and `instance_id` fields and the `wake` action are additions: clients that ignore unknown fields and actions keep working. `hub.instance_id` names the verified task instance the state describes, and is `null` when none is verified, including for that unrecorded copy, which grants nothing and is never wakeable. See [Task instance state](/api/task/show#task-instance-state).
+
+To look at a parked task, for example to open its agents in Station, a caller with Gateway access and node access to the task instance's node sends [`task:wake`](/api/task/wake) with a `request_id` and the `hub.instance_id` from the read. Hub offers the `wake` action only for a sleeping task instance that nothing else holds. The Gateway checks the task and its task instance again under the task lock, and refuses a task instance that is not the one named, even a replacement with the same name and node. It wakes the named task instance with the same `tasks.wake` Operation as the automatic wake above, so an explicit and an automatic wake never run side by side and repeated requests share one Operation. The wake job checks the task instance once more before it reaches the node, and fails its Operation with `tasks.instance_unavailable` when the task holds another one. The explicit wake changes nothing else: no turn, check or publication starts, no workflow step advances, the task keeps its status and flags, and the task instance is not parked again when the wake ends.
+
+A request with the same `request_id`, task and `instance_id` returns the Operation the first one got, and the same `request_id` with another task or another `instance_id` is refused `409 tasks.idempotency_conflict`. The Gateway records the wake and the `request_id` together before it sends anything to the node. When it cannot, the Operation fails with nothing sent, and the same `request_id` starts the wake once on a retry. After a Gateway restart, a wake that was cut off replays as failed, and a new `request_id` tries again.
+
+<div className="flow-at" data-chart="task/wake"></div>
+
 <Note>
 Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds and conflict rounds also need the Factory extension on; conflict rounds do not need its `auto_merge` setting.
 </Note>
@@ -161,7 +173,7 @@ You can change a task's choice at any time until it ends. The change applies to 
 
 ## Pull-only usage and model pricing
 
-Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn Server through `orbit-agent` when queried or at turn boundaries rather than running a blind periodic polling loop. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
+Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn Server through `orbit-agent` at workflow checkpoints (an agent's turn ends, a subtask is approved, the task completes) and prices usage that Conn did not cost. It never runs a periodic polling loop, and a read never pulls: [`task:show`](/api/task/show), [`task:list`](/api/task/list), [`task:agent:list`](/api/task/agent-list) and live updates answer what the last checkpoint stored, without opening a Conn session or waking the task instance. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
 
 ## Endpoints
 
@@ -180,6 +192,7 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn
 | [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |
 | [`task:request-changes`](/api/task/request-changes) | `task-request-changes` | Send an approved task held before publication back for a correction round (`tasks.request_changes`). |
 | [`task:resolve-conflicts`](/api/task/resolve-conflicts) | `task-resolve-conflicts` | Ask the task's implementer to resolve a conflict GitHub confirmed on its published pull request, or retry that fix's publication (`tasks.resolve_conflicts`). |
+| [`task:wake`](/api/task/wake) | `task-wake` | Wake a task's sleeping task instance without moving the task on (`tasks.wake`). |
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
 | [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
 | [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |

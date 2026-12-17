@@ -17,7 +17,35 @@ curl -s "$GATEWAY/api/v1/tasks/1"
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Interactive state**: Interactive tasks (`mode: interactive`) include a durable `interactive` object (`phase`, `turns`, `candidate_commit`, `ready_to_finish`, `pending_request_id`, `last_run_id`, `agent` thread link, and `preview`) without exposing prompt text or conversation history. `preview` is `{ "url", "node" }` for an interactive Linux task whose copy is active with a live private Route, and `null` before then, after cancellation, or on a macOS runner. Automated tasks return `interactive: null`.
 - **Hub actions**: For a caller with Gateway access, `hub.available_actions` lists the lifecycle commands the task accepts now. An automated task held for review before publication, with its own restricted copy, lists `request_changes`, and `hub.review_approval_id` names its current approval for [`task:request-changes`](/api/task/request-changes). Each approval gets a new identifier, even for the same commit. When `request_changes` is not offered, `hub.review_approval_id` is `null`; `hub.available_actions` is always a list and still names the task's other admitted actions, such as `start`, `complete` or `cancel`.
+- **Wake action**: `hub.available_actions` lists `wake` only when the task instance is a Linux task instance that is `asleep`, no other Operation holds it, and the caller also has the node access that [`instance:wake`](/api/instance/wake) needs on its node. [`task:wake`](/api/task/wake) checks all of it again when it runs, and needs the `hub.instance_id` of this read.
+- **Passive read**: Reading a task never wakes its task instance, never acquires a Conn session, and never starts, resumes or advances the task, however often it is read. Every Hub fact comes from the Gateway's records.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-show` when `tasks` is enabled.
+
+## Task instance state
+
+A top-level task's `hub` reports four facts that change independently: the task's lifecycle `status`, the task instance's `power` (`awake`, `asleep` or `unknown`), its `setup` (`ready`, `not_ready` or `unknown`), and `station` (`usable`, `unavailable` or `unknown`). `hub.instance_state` adds one value that tells the task instance's situation apart, including a wake in progress:
+
+| `instance_state` | Meaning |
+| --- | --- |
+| `unassigned` | The task never reserved a task instance: it is in `backlog`, or in `todo` before a start or while the start waits. |
+| `creating` | The task reserved its task instance, and creation has not finished. This also covers the short time after the restricted copy exists in the Project under the task's reserved name and before the Gateway records it on the task. |
+| `asleep` | The task instance is active and asleep, and no wake is requested or running. |
+| `waking` | A wake of the task instance is requested or running, whether a step that needs it or [`task:wake`](/api/task/wake) asked for it. |
+| `awake` | The task instance is active and awake. It can still be waiting for setup or Station. |
+| `failed` | Creating the task instance failed. |
+| `removing` | The task instance is being destroyed. |
+| `missing` | The task's binding names an Instance that no longer exists. |
+| `unknown` | The record cannot be read or no longer matches the task's binding (another Project, node or name, not a restricted copy, or a production Instance), the task has ended, or the caller lacks Gateway access. |
+
+`waking` means a task wake only. A task instance that another Operation holds, such as a sleep, a deploy or a clone, keeps reporting `asleep` or `awake`, and no `wake` action is offered while it is held. An `unknown` state never offers an action that needs the task instance.
+
+### Which task instance the state describes
+
+`hub.instance_id` names the verified task instance that `hub.instance_state` describes: the Instance the task holds, checked against the task's binding (same Project, node and name, a restricted copy, not a production Instance). Send it as `instance_id` to [`task:wake`](/api/task/wake).
+
+`hub.instance_id` is `null` when no task instance is verified: for `unassigned`, `missing` and `unknown`, and when the caller lacks Gateway access. It is also `null` while a restricted copy exists under the task's reserved name but the Gateway has not recorded it on the task yet. That copy reports `creating` (or `failed` or `removing`, as its own status says) and grants nothing: `power`, `setup` and `station` stay `unknown`, no `wake` action is offered, and `task:wake` refuses it with `409 tasks.instance_unavailable`. Reading it still sends nothing to the node and opens no session.
+
+`hub.instance_state`, `hub.instance_id` and the `wake` action are additions. `power`, `setup`, `station`, `review_approval_id` and the other actions keep their values and meanings, so a client that ignores unknown fields and actions keeps working unchanged.
 
 ## Error codes
 

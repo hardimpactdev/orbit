@@ -15,6 +15,8 @@ curl -s "$GATEWAY/api/v1/tasks"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Hub facts**: Each top-level task carries the same `hub` object as [`task:show`](/api/task/show), including `hub.instance_state` (`unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` or `unknown`), `hub.instance_id` (the task instance that state describes, or `null`) and the actions the caller may take now, such as `wake` for a sleeping task instance. See [Task instance state](/api/task/show#task-instance-state).
+- **Passive read**: Listing tasks never wakes a task instance, never acquires a Conn session, and never starts, resumes or advances a task.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-list` when `tasks` is enabled.
 
 ## Error codes
