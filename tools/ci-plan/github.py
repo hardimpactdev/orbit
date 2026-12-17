@@ -600,7 +600,7 @@ STATION_CHECKS = ("Linux Station archive / Linux Station archive",
 # How long the guard waits for ci.yml's own main push run of the commit to finish. Past this the
 # Station run fails at stage selection; a full rerun after ci.yml finished publishes it.
 CHECKS_WAIT_SECONDS = 5 * 60 * 60
-CHECKS_POLL_SECONDS = 60
+CHECKS_POLL_SECONDS = 15
 
 
 def one_success(jobs, names):

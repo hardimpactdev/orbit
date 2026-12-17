@@ -113,8 +113,10 @@ class GateTests(unittest.TestCase):
         # Checks that ran anyway mean the proof and the workflow disagree.
         self.assertTrue(check(needs(selected, releases=("release-binaries", "publish")),
                               selected, proved=True, event="push", gateway=True))
-        # Only a push reuses a proof.
+        # Only a push or merge_group reuses a proof; pull_request and workflow_dispatch never do.
+        self.assertEqual(check(needs([]), selected, proved=True, event="merge_group"), [])
         self.assertTrue(check(needs([]), selected, proved=True, event="pull_request"))
+        self.assertTrue(check(needs([]), selected, proved=True, event="workflow_dispatch"))
 
     def test_publishing_off_expects_every_release_job_skipped_on_a_main_push(self):
         selected = ["rust", *CONN]

@@ -4126,13 +4126,14 @@ class StationWorkflowTests(unittest.TestCase):
         for name, job in station["jobs"].items():
             permissions = job.get("permissions")
             self.assertIsInstance(permissions, dict, name)
-            if name == "checks":  # the protected-checks lookup reads ci.yml's runs, commits and trees only
+            if name in ("checks", "build"):  # read-only: protected-checks lookup and verified merge-group artifact promotion
                 self.assertEqual(permissions, {"contents": "read", "actions": "read"})
             else:
                 self.assertLessEqual(set(permissions), {"contents"}, name)
         self.assertEqual(self.build()["permissions"], {"contents": "read"})
         for name, job in self.build()["jobs"].items():
-            self.assertEqual(job["permissions"], {"contents": "read"}, name)
+            expected = {"contents": "read", "actions": "read"} if name == "archive" else {"contents": "read"}
+            self.assertEqual(job["permissions"], expected, name)
         text = STATION_WORKFLOW.read_text() + STATION_BUILD.read_text()
         self.assertIsNone(re.search(r"\$\{\{[^}]*secrets\.", text))
         # The verifier, which runs the downloaded executable, has no token in any step.
@@ -4238,7 +4239,16 @@ class StationWorkflowTests(unittest.TestCase):
         ci = load("ci.yml")["jobs"]["station-linux"]
         self.assertEqual(ci["uses"], "./.github/workflows/station-linux-build.yml")
         self.assertEqual(ci["with"], {"reproduce": True})
-        self.assertEqual(self.station()["jobs"]["build"]["with"], {"reproduce": False, "upload": True})
+        self.assertEqual(
+            self.station()["jobs"]["build"]["with"],
+            {
+                "reproduce": False,
+                "upload": True,
+                "promote_run_id": "${{ needs.checks.outputs.merge_group_run }}",
+                "promote_run_attempt": "${{ needs.checks.outputs.merge_group_attempt }}",
+                "promote_sha": "${{ needs.checks.outputs.merge_group_sha }}",
+            },
+        )
         # The refusal helper itself: an accepted archive or another failure fails the step.
         helper = run[run.index("refuses() {"):run.index("mkdir \"$RUNNER_TEMP/corrupt\"")]
         with tempfile.TemporaryDirectory() as folder:
@@ -4429,7 +4439,7 @@ class StationWorkflowTests(unittest.TestCase):
     def test_job_graph_conditions(self):
         from test_publishing import evaluate
         jobs = self.station()["jobs"]
-        self.assertEqual(jobs["build"]["needs"], "plan")
+        self.assertEqual(jobs["build"]["needs"], ["plan", "checks"])
         self.assertEqual(jobs["checks"]["needs"], "plan")
         self.assertEqual(jobs["publish"]["needs"], ["plan", "checks", "build"])
         self.assertEqual(jobs["verify"]["needs"], ["plan", "build", "publish"])
@@ -4472,7 +4482,7 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", str(checks))
         # Only the Station waits: no ci.yml job needs this workflow (test_no_orbit_job_depends_on_a_station_job).
         self.assertIn("checks", jobs["publish"]["needs"])
-        self.assertNotIn("checks", as_list(jobs["build"]["needs"]))  # the read-only build runs meanwhile
+        self.assertIn("checks", as_list(jobs["build"]["needs"]))  # build receives verified merge-group coordinates for fast promotion
         # ci.yml runs for merge groups, and the job names the guard requires are the names GitHub gives
         # the Station check's jobs there.
         ci = load("ci.yml")

@@ -183,6 +183,16 @@ jobs:
                 GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=10 origin "$GITHUB_SHA" || true
             fi
             python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" --head "$GITHUB_SHA" --base "$base" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == merge_group && "$clean" != true ]]; then
+            # Reuse a passing canonical PR/merge_group proof when the exact tree, base tree, and
+            # plan digest match (and Linux Station is not selected, so station_merge_group still
+            # sees the Station reproducibility check run in merge_group whenever Station changed).
+            selected_json=$(sed -n 's/^selected=//p' "$RUNNER_TEMP/plan")
+            if [[ "$selected_json" != *'"station-linux"'* ]]; then
+              python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" >> "$GITHUB_OUTPUT"
+            else
+              echo "proved=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "proved=false" >> "$GITHUB_OUTPUT"
           fi
