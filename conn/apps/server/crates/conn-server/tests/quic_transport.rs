@@ -1177,6 +1177,59 @@ async fn quic_fetch_turns_enforces_orchestration_read_scope() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_sync_thread_enforces_orchestration_read_scope() {
+    let server = start_quic_and_http_server("sync-thread-scope", MethodTable::new()).await;
+    let restricted = server
+        .auth
+        .issue_session(conn_server::auth::SessionRequest {
+            scopes: vec!["filesystem:read".to_owned()],
+            label: Some("no-orchestration-read".to_owned()),
+            subject: Some("test-restricted".to_owned()),
+            ttl_ms: 60_000,
+        })
+        .expect("issue restricted session");
+
+    let quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.quic_info.port);
+    let tls = build_client_tls(&server.quic_info.cert_sha256);
+    let mut qc = connect_three_streams(quic_addr, tls, &restricted.token).await;
+
+    let req_id = WireRequestId::Number(78);
+    write_framed(
+        &mut qc.urgent_send,
+        &ClientFrame::SyncThread {
+            request_id: req_id.clone(),
+            thread_id: "t-secret".to_owned(),
+            have_turn_idx: None,
+        },
+    )
+    .await;
+
+    // SyncThread exits on StreamLane::Realtime so Exit can never overtake trailing SyncCatchup/Live frames.
+    let reply = tokio::time::timeout(Duration::from_secs(5), read_framed(&mut qc.realtime_recv))
+        .await
+        .expect("SyncThread reply timeout on realtime lane");
+    match reply {
+        ServerFrame::Exit {
+            request_id,
+            exit: RpcExit::Failure { cause },
+        } => {
+            assert_eq!(request_id, req_id);
+            let err_json: Value = match cause.first() {
+                Some(conn_proto::RpcCause::Fail { error_json }) => {
+                    serde_json::from_slice(error_json).expect("valid error json")
+                }
+                other => panic!("expected RpcCause::Fail, got {other:?}"),
+            };
+            assert_eq!(err_json["_tag"], "EnvironmentAuthorizationError");
+            assert_eq!(err_json["requiredPermission"], "orchestration:read");
+        }
+        other => panic!("expected authorization Exit::Failure on realtime lane, got {other:?}"),
+    }
+
+    qc.conn.close(0u32.into(), b"done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quic_rejects_oversized_bulk_frame_and_closes_revoked_sessions() {
     let server = start_quic_and_http_server("dos-and-revoke", MethodTable::new()).await;
     let quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.quic_info.port);

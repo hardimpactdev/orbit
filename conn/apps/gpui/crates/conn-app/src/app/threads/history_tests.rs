@@ -224,3 +224,113 @@ async fn offline_pages_return_after_eviction_and_new_events(cx: &mut TestAppCont
         })
     });
 }
+
+#[gpui_kit::test]
+async fn contiguous_turn_idx_pagination_via_turns_sqlite_in_gpui_history(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().expect("db");
+    let db = dir.path().join("threads.sqlite3");
+    let app = launch_on(cx, &db);
+
+    let turns: Vec<conn_proto::Turn> = (0..45u64)
+        .map(|idx| conn_proto::Turn {
+            turn_idx: idx,
+            turn_id: format!("turn-{idx:03}"),
+            thread_id: THREAD.to_owned(),
+            status: if idx == 19 {
+                conn_proto::TurnStatus::Interrupted
+            } else {
+                conn_proto::TurnStatus::Completed
+            },
+            created_at_ms: 1_700_000_000_000 + (idx as i64) * 1000,
+            completed_at_ms: Some(1_700_000_000_500 + (idx as i64) * 1000),
+            items: vec![
+                conn_proto::TurnItem {
+                    id: format!("u-{idx:03}"),
+                    turn_id: Some(format!("turn-{idx:03}")),
+                    run_id: Some(format!("turn-{idx:03}")),
+                    ordinal: Some((idx as i64) * 2),
+                    kind: conn_proto::TurnItemKind::UserMessage,
+                    status: conn_proto::TurnItemStatus::Completed,
+                    text: format!("GPUI user turn {idx:03}"),
+                    created_at_ms: 1_700_000_000_000 + (idx as i64) * 1000,
+                    updated_at_ms: 1_700_000_000_000 + (idx as i64) * 1000,
+                    metadata_json: None,
+                },
+                conn_proto::TurnItem {
+                    id: format!("a-{idx:03}"),
+                    turn_id: Some(format!("turn-{idx:03}")),
+                    run_id: Some(format!("turn-{idx:03}")),
+                    ordinal: Some((idx as i64) * 2 + 1),
+                    kind: conn_proto::TurnItemKind::AssistantMessage,
+                    status: if idx == 19 {
+                        conn_proto::TurnItemStatus::Cancelled
+                    } else {
+                        conn_proto::TurnItemStatus::Completed
+                    },
+                    text: format!("GPUI assistant turn {idx:03}"),
+                    created_at_ms: 1_700_000_000_100 + (idx as i64) * 1000,
+                    updated_at_ms: 1_700_000_000_500 + (idx as i64) * 1000,
+                    metadata_json: None,
+                },
+            ],
+        })
+        .collect();
+
+    let cache = cx.read(|cx| {
+        app.read(cx).threads.engines[ENV]
+            .engine
+            .turn_cache()
+            .clone()
+    });
+    crate::live::RT
+        .block_on(cache.put_settled_turns(ENV, THREAD, &turns, Some(false)))
+        .expect("seed 45 turns into turns.sqlite");
+    cache.reset_write_count();
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(crate::ui_tests::kitchen_sink_shell(), cx);
+            app.select_thread(THREAD, cx);
+            let slot = app.threads.engines.get_mut(ENV).expect("engine slot");
+            let opened = crate::live::RT
+                .block_on(slot.engine.open_thread_turns_cold(THREAD, 20))
+                .expect("cold open")
+                .expect("cold page");
+            assert_eq!(
+                opened.lowest_turn_idx,
+                Some(25),
+                "cold open starts at turn 25"
+            );
+            app.sync_chat(cx);
+        });
+    });
+
+    navigate(cx, &app, HistoryAction::Older).await;
+    cx.read(|cx| {
+        let state = app.read(cx).selected_timeline().expect("timeline");
+        assert!(state.has_more_history, "turns 0..5 still remain");
+        assert_eq!(
+            state.turn_idx_window().and_then(|w| w.lowest_turn_idx),
+            Some(5),
+            "first upward page lands at turn_idx 5"
+        );
+    });
+
+    navigate(cx, &app, HistoryAction::Older).await;
+    cx.read(|cx| {
+        let state = app.read(cx).selected_timeline().expect("timeline");
+        assert!(!state.has_more_history, "reached turn_idx 0");
+        assert_eq!(
+            state.turn_idx_window().map(|w| w.loaded_indices.clone()),
+            Some((0..45u64).collect()),
+            "GPUI history holds all 45 contiguous turns 0..45 with zero duplicates or holes"
+        );
+        assert_eq!(state.entries.len(), 90, "45 turns = 90 entries");
+    });
+    assert_eq!(
+        cache.write_count(),
+        0,
+        "GPUI cold open + upward pagination must perform 0 writes to turns.sqlite"
+    );
+}

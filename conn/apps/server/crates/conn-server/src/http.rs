@@ -273,6 +273,7 @@ async fn ws(
         },
         gate: None,
         engine: state.engine.clone(),
+        turn_hub: state.deps.turn_hub.clone(),
     };
     let table = state.table.clone();
     let auth = state.auth;

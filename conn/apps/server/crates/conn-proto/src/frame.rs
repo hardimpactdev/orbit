@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::turn::{LiveFrame, ThreadSnapshot, TurnBatch};
+use crate::turn::{LiveFrame, ThreadSnapshot, Turn, TurnBatch};
 
 /// Legacy JSON WebSocket orchestration protocol version.
 pub const PROTOCOL_VERSION_V2: u32 = 2;
@@ -118,6 +118,7 @@ impl StreamLane {
             ClientFrame::Auth { .. }
             | ClientFrame::Ack { .. }
             | ClientFrame::Interrupt { .. }
+            | ClientFrame::SyncThread { .. }
             | ClientFrame::Ping { .. }
             | ClientFrame::Eof => Self::Urgent,
         }
@@ -140,7 +141,7 @@ impl StreamLane {
     #[must_use]
     pub fn for_server_frame_in_rpc(frame: &ServerFrame, rpc_lane: Self) -> Self {
         match frame {
-            ServerFrame::Live { .. } => Self::Realtime,
+            ServerFrame::Live { .. } | ServerFrame::SyncCatchup { .. } => Self::Realtime,
             ServerFrame::Snapshot { .. }
             | ServerFrame::TurnBatch { .. }
             | ServerFrame::BulkAck { .. } => Self::Bulk,
@@ -248,6 +249,14 @@ pub enum ClientFrame {
         before_turn_idx: Option<u64>,
         limit: u32,
     },
+    /// Multi-device mid-turn sync subscription (`{ thread_id, have_turn_idx }`):
+    /// server responds with [`ServerFrame::SyncCatchup`] (settled turns `> have_turn_idx` +
+    /// in-RAM `LiveTurn` snapshot) followed by streaming [`ServerFrame::Live`] deltas.
+    SyncThread {
+        request_id: WireRequestId,
+        thread_id: String,
+        have_turn_idx: Option<u64>,
+    },
     /// Bulk binary payload transferred on Stream 2 (uploads, diffs, HoL-blocking probes).
     BulkPayload {
         request_id: WireRequestId,
@@ -283,6 +292,15 @@ pub enum ServerFrame {
     TurnBatch {
         request_id: WireRequestId,
         batch: TurnBatch,
+    },
+    /// Initial catch-up for [`ClientFrame::SyncThread`] carrying settled turns strictly after
+    /// `have_turn_idx` plus the exact in-RAM `LiveTurn` snapshot before subsequent live deltas.
+    SyncCatchup {
+        request_id: WireRequestId,
+        thread_id: String,
+        next_turn_idx: u64,
+        settled_turns: Vec<Turn>,
+        live_snapshot: Vec<LiveFrame>,
     },
     /// Stream chunk carrying one or more items.
     Chunk {

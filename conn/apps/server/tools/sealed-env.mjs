@@ -205,6 +205,8 @@ export const RUN_KNOBS = [
   "CONN_WARM_POOL", "CONN_WARM_POOL_IDLE_MS", "CONN_DIRTY_WATCH", "CONN_MCP_UDS",
   // Track 2A wire & transport toggles (binary WS v3, QUIC).
   "CONN_PROTO_V3", "CONN_QUIC", "CONN_QUIC_PORT",
+  // Track 2B storage engine toggles (ThreadActor + 4-table turn-blob SQLite sink).
+  "CONN_TURN_STORE", "CONN_DRAFT_FLUSH_MS",
 ];
 
 /** What the cargo runner sets itself, whatever the shell has. */

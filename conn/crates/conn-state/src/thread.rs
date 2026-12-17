@@ -990,6 +990,125 @@ pub struct ThreadState {
     requests: RequestLedger,
     /// Ephemeral live text previews keyed by `item_id`, strictly separate from durable `entries`.
     live_previews: HashMap<String, LivePreviewOverlay>,
+    /// Contiguous `turn_idx` pagination window when backed by `turns.sqlite` (M2.4).
+    turn_idx_window: Option<TurnIdxWindow>,
+}
+
+/// Contiguous `turn_idx` pagination window for threads backed by `turns.sqlite` (M2.4).
+///
+/// Tracks exact loaded turn indices in ascending order so upward pagination uses deterministic
+/// `FetchTurns { before_turn_idx, limit }` ranges rather than fragile opaque sequence cursors.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnIdxWindow {
+    /// Smallest `turn_idx` currently materialized in [`ThreadState::entries`].
+    pub lowest_turn_idx: Option<u64>,
+    /// Largest `turn_idx` currently materialized in [`ThreadState::entries`].
+    pub highest_turn_idx: Option<u64>,
+    /// Authoritative total settled turn count when known.
+    pub total_turns: u64,
+    /// Strictly ascending, deduplicated list of materialized `turn_idx` values.
+    pub loaded_indices: Vec<u64>,
+}
+
+/// Converts one canonical [`conn_proto::Turn`] into render-ready [`TimelineEntry`] rows without
+/// any JSON parsing.
+#[must_use]
+pub fn turn_to_timeline_entries(turn: &conn_proto::Turn) -> Vec<TimelineEntry> {
+    let mut out = Vec::with_capacity(turn.items.len());
+    push_turn_timeline_entries(turn, &mut out);
+    out
+}
+
+fn push_turn_timeline_entries(turn: &conn_proto::Turn, out: &mut Vec<TimelineEntry>) {
+    for item in &turn.items {
+        let status = match item.status {
+            conn_proto::TurnItemStatus::Streaming => ItemStatus::Running,
+            conn_proto::TurnItemStatus::Completed => ItemStatus::Completed,
+            conn_proto::TurnItemStatus::Failed | conn_proto::TurnItemStatus::Cancelled => {
+                ItemStatus::Failed
+            }
+        };
+        let streaming = item.status == conn_proto::TurnItemStatus::Streaming;
+        let run_id = item.run_id.clone().or_else(|| Some(turn.turn_id.clone()));
+        let entry = match &item.kind {
+            conn_proto::TurnItemKind::UserMessage => TimelineEntry::User {
+                id: item.id.clone(),
+                text: item.text.clone(),
+                created_by_agent: false,
+                sender: None,
+                created_at: None,
+                attachments: Vec::new(),
+                is_steer: false,
+                review_comments: Vec::new(),
+                run_id,
+            },
+            conn_proto::TurnItemKind::AssistantMessage => TimelineEntry::Assistant {
+                id: item.id.clone(),
+                markdown: item.text.clone(),
+                streaming,
+                created_at: None,
+                run_id,
+                status,
+            },
+            conn_proto::TurnItemKind::Reasoning => TimelineEntry::Thinking {
+                id: item.id.clone(),
+                text: item.text.clone(),
+                streaming,
+            },
+            conn_proto::TurnItemKind::ToolCall { tool_name, .. } => TimelineEntry::Tool {
+                id: item.id.clone(),
+                kind: tool_name.clone(),
+                title: tool_name.clone(),
+                detail: (!item.text.is_empty()).then(|| item.text.clone()),
+                status,
+                output_omitted: false,
+            },
+            conn_proto::TurnItemKind::ToolResult {
+                tool_name,
+                is_error,
+                ..
+            } => TimelineEntry::Tool {
+                id: item.id.clone(),
+                kind: tool_name.clone(),
+                title: tool_name.clone(),
+                detail: (!item.text.is_empty()).then(|| item.text.clone()),
+                status: if *is_error {
+                    ItemStatus::Failed
+                } else {
+                    ItemStatus::Completed
+                },
+                output_omitted: false,
+            },
+            conn_proto::TurnItemKind::Plan => TimelineEntry::ProposedPlan {
+                id: item.id.clone(),
+                run_id,
+                title: proposed_plan_title(&item.text)
+                    .unwrap_or_else(|| "Proposed plan".to_owned()),
+                markdown: item.text.clone(),
+                streaming,
+                status,
+                created_at: None,
+            },
+            conn_proto::TurnItemKind::SystemNotice => TimelineEntry::Notice {
+                id: item.id.clone(),
+                text: item.text.clone(),
+                level: if status == ItemStatus::Failed {
+                    NoticeLevel::Error
+                } else {
+                    NoticeLevel::Info
+                },
+            },
+            conn_proto::TurnItemKind::Other(kind) => TimelineEntry::Tool {
+                id: item.id.clone(),
+                kind: kind.clone(),
+                title: kind.clone(),
+                detail: (!item.text.is_empty()).then(|| item.text.clone()),
+                status,
+                output_omitted: false,
+            },
+        };
+        out.push(entry);
+    }
 }
 
 impl ThreadState {
@@ -1204,6 +1323,149 @@ impl ThreadState {
             revision: next_revision(),
             ..Self::default()
         }
+    }
+
+    /// Returns the active contiguous `turn_idx` pagination window when backed by `turns.sqlite`.
+    #[must_use]
+    pub fn turn_idx_window(&self) -> Option<&TurnIdxWindow> {
+        self.turn_idx_window.as_ref()
+    }
+
+    /// Exclusive `before_turn_idx` boundary for upward pagination (`FetchTurns { before_turn_idx }`),
+    /// or `None` when not backed by `turns.sqlite` or already at `turn_idx == 0`.
+    #[must_use]
+    pub fn next_before_turn_idx(&self) -> Option<u64> {
+        if !self.has_more_history {
+            return None;
+        }
+        let lowest = self.turn_idx_window.as_ref()?.lowest_turn_idx?;
+        (lowest > 0).then_some(lowest)
+    }
+
+    /// Materializes a cold-opened thread directly from decoded [`conn_proto::Turn`] blobs (zero
+    /// JSON parsing), establishing a contiguous [`TurnIdxWindow`].
+    pub fn apply_turns_cold_open(
+        &mut self,
+        turns: &[conn_proto::Turn],
+        total_turns: u64,
+        has_more_history: bool,
+    ) {
+        self.entries.clear();
+        self.live_previews.clear();
+        let approx_items: usize = turns.iter().map(|t| t.items.len()).sum();
+        self.entries.reserve(approx_items);
+        let mut loaded_indices = Vec::with_capacity(turns.len());
+        for turn in turns {
+            loaded_indices.push(turn.turn_idx);
+            push_turn_timeline_entries(turn, &mut self.entries);
+        }
+        loaded_indices.sort_unstable();
+        loaded_indices.dedup();
+        let lowest_turn_idx = loaded_indices.first().copied();
+        let highest_turn_idx = loaded_indices.last().copied();
+        let has_more = has_more_history && lowest_turn_idx.is_none_or(|lo| lo > 0);
+        self.turn_idx_window = Some(TurnIdxWindow {
+            lowest_turn_idx,
+            highest_turn_idx,
+            total_turns: total_turns.max(loaded_indices.len() as u64),
+            loaded_indices,
+        });
+        self.has_more_history = has_more;
+        self.has_newer_history = false;
+        self.loading_earlier = false;
+        self.loading_newer = false;
+        self.synchronized = true;
+        self.revision = next_revision();
+    }
+
+    /// Prepends a contiguous older page of [`conn_proto::Turn`] blobs above the current window
+    /// without duplicating any turn or entry across sparse, interrupted, or multi-device threads.
+    ///
+    /// Returns the number of newly prepended timeline entries.
+    pub fn prepend_turns_page(
+        &mut self,
+        turns: &[conn_proto::Turn],
+        has_more_history: bool,
+    ) -> usize {
+        self.loading_earlier = false;
+        let window = self
+            .turn_idx_window
+            .get_or_insert_with(TurnIdxWindow::default);
+        let existing_turn_set: HashSet<u64> = window.loaded_indices.iter().copied().collect();
+        let mut existing_entry_ids: HashSet<String> =
+            self.entries.iter().map(|e| e.id().to_owned()).collect();
+
+        // Sort incoming turns ascending by turn_idx so prepended order is strictly deterministic.
+        let mut sorted: Vec<&conn_proto::Turn> = turns
+            .iter()
+            .filter(|t| !existing_turn_set.contains(&t.turn_idx))
+            .collect();
+        sorted.sort_by_key(|t| t.turn_idx);
+
+        let mut prepended = Vec::new();
+        for turn in sorted {
+            window.loaded_indices.push(turn.turn_idx);
+            for entry in turn_to_timeline_entries(turn) {
+                if existing_entry_ids.insert(entry.id().to_owned()) {
+                    prepended.push(entry);
+                }
+            }
+        }
+        window.loaded_indices.sort_unstable();
+        window.loaded_indices.dedup();
+        window.lowest_turn_idx = window.loaded_indices.first().copied();
+        window.highest_turn_idx = window.loaded_indices.last().copied();
+        window.total_turns = window.total_turns.max(window.loaded_indices.len() as u64);
+
+        let added = prepended.len();
+        if added > 0 {
+            prepended.append(&mut self.entries);
+            self.entries = prepended;
+        }
+        let at_start = window.lowest_turn_idx == Some(0);
+        self.has_more_history = has_more_history && !at_start;
+        self.revision = next_revision();
+        added
+    }
+
+    /// Appends a newly settled [`conn_proto::Turn`] at the live tail and retires any matching
+    /// ephemeral live preview overlays. Returns `true` if entries changed.
+    pub fn append_settled_turn(&mut self, turn: &conn_proto::Turn) -> bool {
+        for item in &turn.items {
+            self.live_previews.remove(&item.id);
+        }
+        let window = self
+            .turn_idx_window
+            .get_or_insert_with(TurnIdxWindow::default);
+        if window
+            .highest_turn_idx
+            .is_some_and(|highest| turn.turn_idx <= highest)
+            || window.loaded_indices.binary_search(&turn.turn_idx).is_ok()
+        {
+            return false;
+        }
+        let mut existing_entry_ids: HashSet<String> =
+            self.entries.iter().map(|e| e.id().to_owned()).collect();
+        let mut added = false;
+        for entry in turn_to_timeline_entries(turn) {
+            if existing_entry_ids.insert(entry.id().to_owned()) {
+                self.entries.push(entry);
+                added = true;
+            }
+        }
+        window.loaded_indices.push(turn.turn_idx);
+        window.loaded_indices.sort_unstable();
+        window.loaded_indices.dedup();
+        window.lowest_turn_idx = window.loaded_indices.first().copied();
+        window.highest_turn_idx = window.loaded_indices.last().copied();
+        window.total_turns = window
+            .total_turns
+            .max(turn.turn_idx.saturating_add(1))
+            .max(window.loaded_indices.len() as u64);
+        if added {
+            self.revision = next_revision();
+        }
+        added
     }
 
     /// The timeline's approvals whose runtime request is still pending, in timeline order
