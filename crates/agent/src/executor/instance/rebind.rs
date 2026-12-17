@@ -1084,7 +1084,7 @@ pub fn files(
     pkg_cache: bool,
 ) -> Result<Vec<File>, String> {
     let mut files: Vec<File> =
-        instances::node_bound_files(s, rt, &egress::origin(gateway), pkg_cache)
+        instances::node_bound_files(s, rt, &egress::origin(gateway), pkg_cache, super::FLAVOR)
             .into_iter()
             .map(|(path, content)| File {
                 path,
@@ -1276,7 +1276,7 @@ mod tests {
             .content;
         assert!(
             shell.contains(
-                "    *) PATH=\"/opt/orbit-alt-runtime/bun/1.4/bin:/opt/orbit-alt-runtime/bin:$PATH\" ;;"
+                "PATH=/opt/orbit-alt-runtime/bun/1.4/bin:/opt/orbit-alt-runtime/bin${_orbit_path:+:$_orbit_path}\n"
             ),
             "{shell}"
         );

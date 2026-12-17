@@ -1052,6 +1052,7 @@ pub(crate) fn record_selection(
         &instances::Runtime::Selected(selection.clone()),
         &super::roles::egress::origin(&gateway),
         pkg_cache,
+        flavor,
     ) {
         if incus::push_file_changed(project, name, &path, 0, 0, "0644", content.as_bytes())? {
             changed = true;

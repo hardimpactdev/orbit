@@ -381,25 +381,48 @@ fn pkg_cache_shell_guard(pkg_cache: bool) -> String {
     format!("if [ -d {PKG_CACHE_MOUNT} ]; then\n    export {exports}\nfi\n")
 }
 
-/// Puts `dirs` in front of a login shell's `PATH` unless it already holds them in that order, as a shell started from a
-/// systemd unit with [`runtime_env_files`]'s environment or a nested login shell does, so `PATH` names them once.
+/// Puts `dirs` in front of a development login shell's `PATH`, each named once: an entry of `dirs` that `PATH` already
+/// holds, as a shell started from a systemd unit with [`runtime_env_files`]'s environment or a nested login shell does,
+/// moves to the front instead of repeating. An empty `PATH` becomes `dirs` alone. Plain POSIX `sh`, with no field
+/// splitting or globbing of `PATH`.
 fn shell_path_prepend(dirs: &str) -> String {
-    format!("case \":$PATH:\" in\n    *\":{dirs}:\"*) ;;\n    *) PATH=\"{dirs}:$PATH\" ;;\nesac\n")
+    format!(
+        "_orbit_rest=$PATH:\n_orbit_path=\nwhile [ -n \"$_orbit_rest\" ]; do\n    _orbit_dir=${{_orbit_rest%%:*}}\n    \
+         _orbit_rest=${{_orbit_rest#*:}}\n    case \":{dirs}:\" in\n        *\":$_orbit_dir:\"*) ;;\n        \
+         *) _orbit_path=${{_orbit_path:+$_orbit_path:}}$_orbit_dir ;;\n    esac\ndone\n\
+         PATH={dirs}${{_orbit_path:+:$_orbit_path}}\nunset _orbit_rest _orbit_path _orbit_dir\n"
+    )
 }
 
 /// The runtime environment files written for systemd units and login shells inside a container. `dirs` is the runtime
-/// folder's part of its `PATH` ([`runtime_dirs`]).
+/// folder's part of its `PATH` ([`runtime_dirs`]). Only a `development` container's login profile names each runtime
+/// folder once ([`shell_path_prepend`]); a production one keeps its plain prepend, so its image stays as it was.
 fn runtime_env_files(
     prefix: &str,
     dirs: &str,
     vp_home: &str,
     proxy: Option<&str>,
     pkg_cache: bool,
+    development: bool,
 ) -> [(String, String); 2] {
     let systemd_env = environment(vp_home, proxy, pkg_cache);
     let shell_env = environment(vp_home, proxy, false);
     let path = format!("{dirs}:{SYSTEM_PATH}");
     let path = path.as_str();
+    let profile = if development {
+        format!(
+            "# Managed by Orbit.\n{}export {}\n{}",
+            shell_path_prepend(dirs),
+            assignments("$PATH", &shell_env),
+            pkg_cache_shell_guard(pkg_cache)
+        )
+    } else {
+        format!(
+            "# Managed by Orbit.\nexport {}\n{}",
+            assignments(&format!("{dirs}:$PATH"), &shell_env),
+            pkg_cache_shell_guard(pkg_cache)
+        )
+    };
     [
         (
             format!("/etc/systemd/system.conf.d/90-{prefix}-runtime.conf"),
@@ -408,15 +431,7 @@ fn runtime_env_files(
                 assignments(path, &systemd_env)
             ),
         ),
-        (
-            format!("/etc/profile.d/90-{prefix}-runtime.sh"),
-            format!(
-                "# Managed by Orbit.\n{}export {}\n{}",
-                shell_path_prepend(dirs),
-                assignments("$PATH", &shell_env),
-                pkg_cache_shell_guard(pkg_cache)
-            ),
-        ),
+        (format!("/etc/profile.d/90-{prefix}-runtime.sh"), profile),
     ]
 }
 
@@ -429,6 +444,7 @@ pub fn node_bound_files(
     rt: &Runtime,
     proxy: &str,
     pkg_cache: bool,
+    flavor: Flavor,
 ) -> Vec<(String, String)> {
     proxy_bound_files(
         &s.prefix,
@@ -437,6 +453,7 @@ pub fn node_bound_files(
         &apt_egress_conf(s),
         proxy,
         pkg_cache,
+        flavor == Flavor::Development,
     )
 }
 
@@ -448,8 +465,10 @@ fn proxy_bound_files(
     apt_conf: &str,
     proxy: &str,
     pkg_cache: bool,
+    development: bool,
 ) -> Vec<(String, String)> {
-    let mut files = runtime_env_files(prefix, dirs, vp_home, Some(proxy), pkg_cache).to_vec();
+    let mut files =
+        runtime_env_files(prefix, dirs, vp_home, Some(proxy), pkg_cache, development).to_vec();
     if let Some(proxy) = container_proxy(Some(proxy)) {
         files.push((
             apt_conf.to_owned(),
@@ -684,9 +703,15 @@ fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
             "# Managed by Orbit.\nuser.max_user_namespaces = 0\n",
         ),
     ]);
-    for (path, content) in
-        proxy_bound_files(prefix, dirs, vp_home, apt_egress_conf, proxy, pkg_cache)
-    {
+    for (path, content) in proxy_bound_files(
+        prefix,
+        dirs,
+        vp_home,
+        apt_egress_conf,
+        proxy,
+        pkg_cache,
+        development,
+    ) {
         steps.push(file(path, 0o644, content));
     }
     steps.extend([
@@ -2540,6 +2565,7 @@ fn converge_container_runtime_env(
         &host.vp_home,
         Some(proxy),
         pkg_cache,
+        host.isolated,
     ) {
         if incus::push_file_changed(&host.project, name, &path, 0, 0, "0644", content.as_bytes())? {
             changed = true;
@@ -3527,20 +3553,49 @@ mod tests {
     }
 
     #[test]
-    fn a_login_shell_names_the_runtime_folders_once() {
-        let s = settings("orbit-alt");
-        let dirs = runtime_dirs(&s, &Runtime::Legacy).join(":");
-        let (_, profile) = &runtime_env_files("orbit-alt", &dirs, "/vp", None, false)[1];
-        // Once from a bare PATH, then again from a shell that already holds them, as a nested login shell does.
-        let script = format!("PATH=/usr/bin:/bin\n{profile}{profile}printf %s \"$PATH\"");
-        let out = std::process::Command::new("/bin/sh")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
+    fn a_login_shell_names_each_runtime_folder_once() {
+        let dirs = "/opt/r/php/8.5/bin:/opt/r/bin";
+        let (_, profile) = &runtime_env_files("orbit", dirs, "/vp", None, false, true)[1];
+        let login = |path: &str, times: usize| {
+            let script = format!(
+                "PATH='{path}'\n{}printf %s \"$PATH\"",
+                profile.repeat(times)
+            );
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // From a bare PATH, and again from a shell that already holds them, as a nested login shell does.
+        assert_eq!(login("/usr/bin:/bin", 2), format!("{dirs}:/usr/bin:/bin"));
+        // One runtime folder already there, behind the system's: it moves to the front, named once.
         assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
+            login("/usr/bin:/opt/r/bin:/bin", 1),
             format!("{dirs}:/usr/bin:/bin")
+        );
+        // An empty PATH leaves no trailing empty entry, which would mean the working folder.
+        assert_eq!(login("", 1), dirs);
+    }
+
+    const PRODUCTION_IDENTITY: &str =
+        "7e9ec5c1e85b51badfa9bbbc6c025c6849f3b9c4274553b334ee09c60ead45eb";
+
+    #[test]
+    fn a_production_image_recipe_is_what_it_was() {
+        // Computed from the production recipe before development images gained their tools and login PATH.
+        let prod = recipe(&settings("orbit"), Flavor::Production);
+        assert_eq!(
+            super::super::instance_image::recipe_identity("stock", &prod),
+            PRODUCTION_IDENTITY
+        );
+        let profile = recipe_text(&prod);
+        assert!(
+            profile.contains(
+                "export PATH=/opt/orbit-runtime/current/php/8.5/bin:/opt/orbit-runtime/current/bin:$PATH "
+            ),
+            "{profile}"
         );
     }
 
@@ -3579,7 +3634,7 @@ mod tests {
             "DefaultEnvironment=PATH=/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:"
         ));
         assert!(p.contains(
-            "    *) PATH=\"/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:$PATH\" ;;\nesac\nexport PATH=$PATH VP_HOME="
+            "PATH=/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin${_orbit_path:+:$_orbit_path}\nunset _orbit_rest _orbit_path _orbit_dir\nexport PATH=$PATH VP_HOME="
         ), "{p}");
         assert!(p.contains("dir /srv/workspace 2750:33 2770\nrun setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- /srv/workspace\n"), "{p}");
         assert!(p.contains(
@@ -3651,7 +3706,8 @@ mod tests {
             let written = recipe_files(
                 &ImageBuild::from_settings(&s, Flavor::Development).recipe(proxy, pkg_cache),
             );
-            let files = node_bound_files(&s, &Runtime::Legacy, proxy, pkg_cache);
+            let files =
+                node_bound_files(&s, &Runtime::Legacy, proxy, pkg_cache, Flavor::Development);
             assert_eq!(files.len(), 3);
             for (path, content) in &files {
                 assert_eq!(

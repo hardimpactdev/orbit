@@ -56,11 +56,11 @@ pub fn remove_foreign_conn_state(fs: &mut impl Stopped, id: u64) -> Result<Vec<S
     Ok(removed)
 }
 
-/// The default's personal state in its home folders: Git and GitHub credentials, SSH keys, Claude Code's account file
-/// and shell histories. A copy for another user or node starts without them. `~/.cargo`, `~/.rustup`, `~/.cache`,
-/// `~/.conn` and `~/.orbit` stay: they hold toolchains, caches, Conn state that has its own rule, and files the create
-/// installs after boot.
-pub const HOME_STATE: [&str; 12] = [
+/// The default's personal state in its home folders: Git and GitHub credentials, SSH keys, the agent CLIs' logins,
+/// sessions and logs, and shell histories. A copy for another user or node starts without them. Each goes whole, a link
+/// as the link itself, never what it points to. `~/.cargo`, `~/.rustup`, `~/.cache`, `~/.conn` and `~/.orbit` stay: they
+/// hold toolchains, caches, Conn state that has its own rule, and files the create installs after boot.
+pub const HOME_STATE: [&str; 14] = [
     "/home/agent/.ssh",
     "/root/.ssh",
     "/home/agent/.git-credentials",
@@ -69,32 +69,20 @@ pub const HOME_STATE: [&str; 12] = [
     "/root/.config/gh",
     "/home/agent/.netrc",
     "/root/.netrc",
+    "/home/agent/.claude",
     "/home/agent/.claude.json",
+    "/home/agent/.codex",
     "/home/agent/.bash_history",
     "/root/.bash_history",
     "/home/agent/.zsh_history",
 ];
 
-/// The agent CLIs' folders, emptied of the default's logins, sessions and logs except the named instruction entries
-/// (links to the Instance's agent guide and skills), which hold no secret.
-pub const AGENT_CLI_DIRS: [(&str, &[&str]); 2] = [
-    ("/home/agent/.claude", &["CLAUDE.md", "skills"]),
-    ("/home/agent/.codex", &["AGENTS.md"]),
-];
-
-/// Removes [`HOME_STATE`], everything in [`AGENT_CLI_DIRS`] but their instruction entries, the copies Claude Code leaves
-/// behind while it rewrites `~/.claude.json` (`~/.claude.json.tmp.<pid>.<time>`), and the setup step logs of `prefix`
-/// ([`super::step_command::log_path`]), whose output may hold the default's secrets. A repeat removes nothing.
+/// Removes [`HOME_STATE`], the copies Claude Code leaves behind while it rewrites `~/.claude.json`
+/// (`~/.claude.json.tmp.<pid>.<time>`), and the setup step logs of `prefix` ([`super::step_command::log_path`]), whose
+/// output may hold the default's secrets. A repeat removes nothing.
 pub fn scrub_home_state(fs: &mut impl Stopped, prefix: &str) -> Result<(), String> {
     for path in HOME_STATE {
         fs.remove(path)?;
-    }
-    for (dir, keep) in AGENT_CLI_DIRS {
-        for name in fs.list(dir)? {
-            if !keep.contains(&name.as_str()) {
-                fs.remove(&format!("{dir}/{name}"))?;
-            }
-        }
     }
     let log = super::step_command::log_prefix(prefix);
     for (dir, start, end) in [
@@ -280,6 +268,13 @@ mod tests {
                 "symlink",
                 ["Content-Length: 0"].as_slice(),
             ),
+            // A linked `~/.claude` goes as the link: no recursive delete follows it.
+            (
+                "/home/agent/.claude",
+                "%2Fhome%2Fagent%2F.claude",
+                "symlink",
+                ["Content-Length: 0"].as_slice(),
+            ),
         ] {
             let url = format!("/1.0/instances/demo/files?project=orbit-dev&path={target} HTTP/1.0");
             let head = format!(
@@ -302,10 +297,13 @@ mod tests {
     struct Fake {
         dirs: BTreeMap<String, Vec<String>>,
         files: BTreeMap<String, String>,
+        /// Folders that must never be listed.
+        unlisted: Vec<String>,
     }
 
     impl Stopped for Fake {
         fn list(&mut self, dir: &str) -> Result<Vec<String>, String> {
+            assert!(!self.unlisted.iter().any(|d| d == dir), "listed {dir}");
             Ok(self.dirs.get(dir).cloned().unwrap_or_default())
         }
         fn read(&mut self, path: &str) -> Result<Option<String>, String> {
@@ -553,25 +551,23 @@ mod tests {
         for path in HOME_STATE {
             fake.files.insert(path.into(), "secret".into());
         }
-        fake.dirs.insert(
-            "/home/agent/.claude".into(),
-            ["CLAUDE.md", "skills", ".credentials.json", "projects"]
-                .map(String::from)
-                .into(),
-        );
-        fake.dirs.insert(
-            "/home/agent/.codex".into(),
-            ["AGENTS.md", "auth.json", "sessions"]
-                .map(String::from)
-                .into(),
-        );
-
+        // Whatever the agent CLIs' folders hold, a guide link or a real `skills` folder included, they go whole: the
+        // scrub never lists them, so a linked folder is never followed.
+        for dir in ["/home/agent/.claude", "/home/agent/.codex"] {
+            fake.dirs.insert(
+                dir.into(),
+                ["CLAUDE.md", "AGENTS.md", "skills", "auth.json"]
+                    .map(String::from)
+                    .into(),
+            );
+            fake.unlisted.push(dir.into());
+        }
         scrub_home_state(&mut fake, "orbit").unwrap();
         scrub_home_state(&mut fake, "orbit").unwrap();
         assert!(fake.files.is_empty(), "{:?}", fake.files);
         assert_eq!(fake.dirs["/home/agent"], kept);
-        assert_eq!(fake.dirs["/home/agent/.claude"], ["CLAUDE.md", "skills"]);
-        assert_eq!(fake.dirs["/home/agent/.codex"], ["AGENTS.md"]);
+        assert!(!fake.dirs.contains_key("/home/agent/.claude"));
+        assert!(!fake.dirs.contains_key("/home/agent/.codex"));
         assert_eq!(
             fake.dirs["/var/log"],
             ["orbit-step-x.txt", "alt-step-a.log"]

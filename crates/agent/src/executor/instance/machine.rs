@@ -950,6 +950,32 @@ fn checkout_worktree(
     Ok(after.untracked)
 }
 
+/// Takes the container's snapshot `name` with the default's model credentials out of it, and puts them back after, also
+/// when the snapshot fails. A seed must never let a copy reuse its default Instance's model credentials.
+fn snapshot_without_secrets(project: &str, container: &str, name: &str) -> Result<(), ActionError> {
+    let client = orbit_incus::Local::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let saved =
+        super::rebind::pull_and_delete_snapshot_secrets(&client, project, container, deadline)?;
+    let taken = snapshot(project, container, name, orbit_incus::State::Present);
+    let restored = super::rebind::restore_snapshot_secrets(
+        &client,
+        project,
+        container,
+        &saved,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    match (taken, restored) {
+        (Ok(_), Ok(())) => Ok(()),
+        (Ok(_), Err(restore_err)) => Err(restore_err.into()),
+        (Err(take_err), Ok(())) => Err(take_err.into()),
+        (Err(take_err), Err(restore_err)) => Err(format!(
+            "{take_err}; restoring snapshot credentials failed too: {restore_err}"
+        )
+        .into()),
+    }
+}
+
 impl Machine for Container<'_> {
     fn container_exists(&mut self) -> Result<bool, ActionError> {
         Ok(incus::exists(&self.project, &self.name)?)
@@ -1853,32 +1879,15 @@ fi
             snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
             inner.snapshot_create(name)?;
         }
-        // A seed must never let a copy reuse its default Instance's model credentials.
-        let client = orbit_incus::Local::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let saved = super::rebind::pull_and_delete_snapshot_secrets(
-            &client,
-            &self.project,
-            &self.name,
-            deadline,
-        )?;
-        let taken = snapshot(&self.project, &self.name, name, orbit_incus::State::Present);
-        let restored = super::rebind::restore_snapshot_secrets(
-            &client,
-            &self.project,
-            &self.name,
-            &saved,
-            std::time::Instant::now() + std::time::Duration::from_secs(30),
-        );
-        match (taken, restored) {
-            (Ok(_), Ok(())) => Ok(()),
-            (Ok(_), Err(restore_err)) => Err(restore_err.into()),
-            (Err(take_err), Ok(())) => Err(take_err.into()),
-            (Err(take_err), Err(restore_err)) => Err(format!(
-                "{take_err}; restoring snapshot credentials failed too: {restore_err}"
-            )
-            .into()),
-        }
+        // A seed holds neither the default's model credentials nor what its setup steps printed.
+        super::step_command::without_logs(
+            &mut super::step_command::Logs {
+                project: &self.project,
+                name: &self.name,
+            },
+            &self.ctx.roles.prefix,
+            || snapshot_without_secrets(&self.project, &self.name, name),
+        )
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
