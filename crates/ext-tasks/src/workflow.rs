@@ -997,11 +997,16 @@ pub(crate) async fn start_merge_round(
         || !publish::pull_request(task)
             .await?
             .is_some_and(|pr| pr.commit == round.head)
-        || current
-            .merge_round
-            .as_ref()
-            .is_some_and(|prior| prior.base == round.base)
     {
+        return Err(unavailable());
+    }
+    if current
+        .merge_round
+        .as_ref()
+        .is_some_and(|prior| prior.base == round.base)
+    {
+        // The base was already tried: the task only waits again, once the caller lets go of the task lock.
+        crate::park::schedule(task);
         return Err(unavailable());
     }
     let instance = tasks_store::task_instance(task)
@@ -1840,6 +1845,23 @@ pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPull
     }
 }
 
+/// Whether task `task`'s workflow only waits on its open pull request (`task/park-and-wake`): its step is the approval
+/// of a commit that is the published pull request's head, so no agent turn is queued, sent or unsettled and no check
+/// runs; no publication step is in flight; and no fix-up round waits to start. An approval held before publication is
+/// not published, so it does not count. Called with the task lock.
+pub(crate) async fn waits_on_pull_request(task: i64) -> HostResult<bool> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    let Step::Approved(commit) = &workflow.step else {
+        return Ok(false);
+    };
+    if workflow.publish_operation.is_some() || workflow.interactive.is_some() {
+        return Ok(false);
+    }
+    Ok(publish::already_published(task, commit).await? && !feedback::pending(task).await?)
+}
+
 /// The approval a top-level task's workflow holds, as `task:request-changes` and its read see it.
 #[derive(Debug)]
 pub(crate) struct HeldApproval {
@@ -2049,6 +2071,8 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
     for task in &waking {
         wake::start(*task);
     }
+    // Each open task that only waits parks once the loop let go of its lock; the Gateway's start does not wait for it.
+    let mut settled = Vec::new();
     for task in store::active_workflows().await? {
         if waking.contains(&task) {
             continue;
@@ -2063,7 +2087,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
         };
         let group = tasks::find(task).await?;
         match recovery(task, &workflow, &group).await? {
-            Recovery::None => {}
+            Recovery::None => settled.push(task),
             Recovery::Dispatch => {
                 tracing::info!(task, "Resending an unacknowledged task agent prompt");
                 dispatch_with_host(host, task).await?;
@@ -2090,6 +2114,9 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 crate::flag_attention(task, reason, Some(message)).await?;
             }
         }
+    }
+    for task in settled {
+        crate::park::schedule(task);
     }
     Ok(())
 }

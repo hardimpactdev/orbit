@@ -72,7 +72,7 @@ sequenceDiagram
       %%> What it does:
       %%> - reserves one `task-{id}-{uuid}` name on the first start; every later start, resumed start and retry reuses it, so the task and all its subtasks share one copy
       %%> - records that a start was requested before it asks for the copy, so a signal that comes between the refusal and the recorded wait still finds the task
-      %%> - a `running` or `reviewing` task whose task instance sleeps (an operator put it to sleep, or a wake for the step failed) gets a wake request instead of a resent turn: the start answers at once, and the wake's end starts the check or resends the turn; a wake that fails flags `needs_attention` `wake_failed` (see `task/park-and-wake`)
+      %%> - a `running` or `reviewing` task whose task instance sleeps (it parked, an operator put it to sleep, or a wake for the step failed) gets a wake request instead of a resent turn: the start answers at once, and the wake's end starts the check or resends the turn; a wake that fails flags `needs_attention` `wake_failed` (see `task/park-and-wake`)
       alt macOS runner
         G->>D: Admit against the host's VM slots<br/>max_concurrent_vms · held slots · FIFO queue
         %%> What it does:

@@ -27,6 +27,7 @@ sequenceDiagram
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/sleep` and optional `Idempotency-Key` header
   %%> - the Gateway also sends automatic `instance.sleep` at the end of `instance:create` and `instance:deploy` for active authoritative development defaults (including nested and headless defaults) without `never_sleep`
+  %%> - the tasks extension starts a freeze-only `instance.sleep` (input `freeze_only: true`) for a waiting task's task instance through its Host, with no HTTP request (see `task/park-and-wake`): the order is `instance.sleep_frozen`, which never stops the container; a Gateway restart resumes this sleep under the same order, while every other sleep ends `failed`
   %%> - the agent runs the same sleep locally for an Instance idle for a whole `ORBIT_HIBERNATION_IDLE_SECONDS` window (default 3,600 s, swept every `ORBIT_HIBERNATION_SWEEP_SECONDS`, default 600 s): when `ORBIT_HIBERNATION_CONTAINER_SLEEP=true`, any eligible routed Instance; when disabled/unset, scoped strictly to active authoritative development defaults (routed via Caddy metrics and headless via local running containers) without touching feature, task, or production workloads
   %%> - on agent startup after a host reboot, any stopped non-exempt development container with `boot.autostart=false` that is not yet marked sleeping has its Caddy routes swapped to `wake.sock`, stale power state discarded, and Gateway notified `power: asleep` (retrying promptly with bounded backoff if Incus or Caddy finishes starting after boot); running defaults that become explicitly exempt (`never_sleep`, attached Node service, or `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP`) clear `boot.autostart=false` without waking manually stopped containers or treating busy/ineligible/unknown states as exempt
   %%> Not built yet:
@@ -53,6 +54,7 @@ sequenceDiagram
     %%> - sets `boot.autostart=false` for non-exempt development defaults so host reboots keep them stopped until needed
     %%> - first reserves the recorded `address` on the container's `eth0`, so a container that sleep stops boots at the same address (`instance.address_changed` when it reserves another)
     %%> - patches each Route's upstream to the agent's `wake.sock` through Caddy's admin socket (also recording headless defaults in `state.sleeping`; a freeze that fails with the container still running points them back), opens swap limits, freezes via Incus (or stops when memory does not fit in swap), records memory plan and reclaims into swap
+    %%> - a freeze-only `instance.sleep_frozen` thaws a container whose memory does not fit in swap instead of stopping it, points its Routes back and fails `instance.sleep_would_stop`; an agent without that action refuses it `action.unknown` and does nothing
     I-->>A: Report state and counters
     A-->>GW: Journal and send receipt<br/>orbit.agent.{node}.receipts
     alt slept

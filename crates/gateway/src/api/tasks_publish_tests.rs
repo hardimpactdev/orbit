@@ -217,6 +217,8 @@ impl Git {
             action::INSTANCE_DESTROY | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
                 Ok(json!({}))
             }
+            // A published task that only waits parks its task instance (`task/park-and-wake`): freeze only.
+            action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen", "plan": "ready"})),
             _ => panic!("unexpected task order {kind}"),
         }
     }
@@ -480,6 +482,26 @@ async fn publication_result(app: &Application, s: &TestState, task: &Value) -> V
     }
 }
 
+/// Waits until task instance `instance` sleeps, after its task parked.
+async fn parked(app: &Application, instance: i64) {
+    let state = app.resolve::<AppState>().await;
+    let mut releases = state.locks.releases(Some(Duration::from_secs(10)));
+    while crate::db::instances::get(instance)
+        .await
+        .unwrap()
+        .unwrap()
+        .power
+        != "asleep"
+    {
+        assert!(releases.next().await, "the published task did not park");
+    }
+    let sleep = crate::db::latest_instance_operation(instance, crate::operations::power::SLEEP)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sleep.input["freeze_only"], true);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_release_mode() {
@@ -591,6 +613,9 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_rel
         for kind in ["tasks.sync", "tasks.publish", "tasks.pr_ready"] {
             assert_eq!(last_op(kind).await.unwrap().status, db::Status::Succeeded);
         }
+        // Published and only waiting: the task parks, through the freeze-only sleep, and stays waiting for review.
+        parked(&app, i64::try_from(instance).unwrap()).await;
+        assert_eq!(show(&s, &task).await["status"], "waiting_for_review");
 
         let (manual, instance, branch) =
             checked_task(&app, &s, project, Some("review_before_pr"), &git.candidate).await;

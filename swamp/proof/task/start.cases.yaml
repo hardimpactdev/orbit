@@ -11,6 +11,18 @@
 # interactive task counting only after `task:finish`, and the count kept across a nudge, a reload and a restart are
 # proven by the Tasks workflow tests in crates/ext-tasks/src/workflow/review_guard_tests.rs.
 #
+# Parking (`task/park-and-wake`) is proven here only where no agent loop is needed: a flagged `running` task never parks,
+# so its task instance is still awake when the operator puts it to sleep. Not proven here, for the same reason as the
+# review loop: a published task parking on its own, re-parking after a round, the freeze-only sleep refusing a container
+# whose memory does not fit in swap (`instance.sleep_would_stop`), and a lagging node agent refusing it
+# (`action.unknown`). Those are proven by crates/ext-tasks/src/workflow/park_tests.rs, the gateway-instances test
+# `a_task_sleep_only_freezes_and_a_refusal_leaves_the_instance_awake`, the agent's dispatch tests and the power crate's
+# freeze-only tests; the slot a park frees is proven by the Gateway test
+# `linux_task_parked_task_instance_frees_its_slot_for_a_queued_start`. A park holds no task lock while the node freezes
+# the task instance (`feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_after_the_sleep`,
+# `task_cancel_during_a_park_is_admitted_at_once`), and a Gateway restart resumes its sleep
+# (`a_restart_during_a_task_sleep_resumes_it_and_keeps_the_instance_held`).
+#
 # The Conn Server's model or effort refusal (`model_refused`, `effort_refused`; see docs/api/task/start.mdx, "When the
 # Conn Server refuses the model") is proven here only as its published contract: `turn_failed` stays the attention
 # reason and neither the task nor its attention gains a field. Provisioning is not proof of either refusal: the cases
@@ -642,6 +654,7 @@ cases:
     timeout: 7200
     covers:
       - "once the first turn failed (the model upstream refuses) and the task is flagged, nothing automatic reaches the task instance, so the operator's sleep stays until task:start"
+      - "a flagged running task never parks: its task instance is still awake when the operator puts it to sleep"
       - "a running task whose task instance an operator put to sleep is accepted by task:start, which records a wake request and answers without waiting; the wake runs as its own Operation and resends the turn after it"
       - "the wake is an instance.wake Operation on the task instance, and the task instance is awake afterwards"
       - "the start's Operation succeeds and the task stays running: nothing failed against the sleeping task instance"
@@ -709,6 +722,14 @@ cases:
                 status: 200
                 json:
                   - {path: data.needs_attention, equals: true}
+          # Not parked: the task is flagged and not waiting for review, so Orbit left its task instance awake.
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.power, equals: awake}
           - api:
               method: POST
               path: "instances/${copy}/sleep"
