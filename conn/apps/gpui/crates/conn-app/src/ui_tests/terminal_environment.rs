@@ -215,13 +215,13 @@ impl ScriptedServer {
         self.requests().iter().filter(|(_, t, _)| t == tag).count()
     }
 
-    /// The highest socket number that sent a request, plus one: how many sockets spoke.
+    /// Number of distinct sockets that sent a `terminal.*` request (ignores silent TCP accepts).
     fn sockets_heard(&mut self) -> usize {
         self.requests()
             .iter()
-            .map(|(socket, _, _)| socket + 1)
-            .max()
-            .unwrap_or(0)
+            .map(|(socket, _, _)| *socket)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
     }
 }
 

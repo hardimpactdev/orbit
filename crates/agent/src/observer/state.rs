@@ -2,7 +2,7 @@
 //! plan digests and drift, the installed apt packages, release Tools and agent version, and a
 //! digest of the agent settings.
 //!
-//! The observer reads the node again when an action finished, when dpkg's status or the role
+//! The observer rechecks drift briefly and reads again when an action finished, when dpkg's status or the role
 //! marks changed (checked every heartbeat), and on the last heartbeat before [`STATE_INTERVAL_SECS`]
 //! pass since its last publish. It publishes when the state changed or on that last heartbeat, the
 //! rule of `FactSender` in `apps/agent/src/facts.rs` (hardimpactdev/orbit `main`). So a publish
@@ -293,6 +293,54 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
         .collect()
 }
 
+const DRIFT_RECHECK: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
+type DriftSig = Vec<(String, Vec<String>)>;
+
+// The map already orders roles by name. A plan mismatch alone needs a converge.
+fn drift_signature(roles: &BTreeMap<String, RoleState>) -> DriftSig {
+    roles
+        .iter()
+        .filter(|(_, role)| !role.drift.is_empty())
+        .map(|(name, role)| (name.clone(), role.drift.clone()))
+        .collect()
+}
+
+// Local systemd units and containers can start without changing watched ctimes
+// or sending a NATS event. Only recheck drift, remembering exhausted signatures
+// so neither healthy nodes nor persistent failures need extra steady-state reads.
+#[derive(Default)]
+struct DriftBackoff {
+    active: Option<(DriftSig, usize)>,
+}
+
+impl DriftBackoff {
+    fn record(&mut self, sig: DriftSig, now: Instant, reset: bool) -> Option<Instant> {
+        if sig.is_empty() {
+            self.active = None;
+            return None;
+        }
+        let step = match &mut self.active {
+            Some((previous, step)) if !reset && *previous == sig => {
+                *step = (*step + 1).min(DRIFT_RECHECK.len());
+                *step
+            }
+            _ => {
+                self.active = Some((sig, 0));
+                0
+            }
+        };
+        DRIFT_RECHECK.get(step).map(|&delay| now + delay)
+    }
+}
+
 /// Puts the node's state on its key subject `subject` on change and every [`STATE_INTERVAL`]. `changed`
 /// wakes it after an action.
 pub async fn run(
@@ -308,11 +356,23 @@ pub async fn run(
     let mut sender = Sender::default();
     let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     let mut last_stamp = None;
+    let mut drift_backoff = DriftBackoff::default();
+    let mut drift_next: Option<Instant> = None;
     loop {
-        let woken = tokio::select! {
-            _ = tick.tick() => false,
-            () = changed.notified() => true,
+        let (by_action, by_recheck) = tokio::select! {
+            _ = tick.tick() => (false, false),
+            () = changed.notified() => (true, false),
+            () = async {
+                match drift_next {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => (false, true),
         };
+        if by_recheck {
+            drift_next = None;
+        }
+        let woken = by_action || by_recheck;
         let read_at = Instant::now();
         let s = settings.clone();
         let now_stamp = match tokio::task::spawn_blocking(move || stamp(&s)).await {
@@ -330,6 +390,7 @@ pub async fn run(
             Ok(state) => state,
             Err(err) => {
                 tracing::warn!(%err, "read node state");
+                drift_next = None;
                 continue;
             }
         };
@@ -345,6 +406,7 @@ pub async fn run(
             }
         }
         last_stamp = Some(now_stamp);
+        drift_next = drift_backoff.record(drift_signature(&state.roles), Instant::now(), by_action);
         if !sender.due(&state, read_at) {
             continue;
         }
@@ -366,6 +428,52 @@ pub async fn run(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn drift_rechecks_stop_even_across_keepalives() {
+        let mut backoff = DriftBackoff::default();
+        let sig = || vec![("app-dev".into(), vec!["proxy".into()])];
+        let mut now = Instant::now();
+        for ms in [250, 500, 1000, 2000, 4000, 8000] {
+            let next = now + Duration::from_millis(ms);
+            assert_eq!(backoff.record(sig(), now, false), Some(next));
+            now = next;
+        }
+        for n in 0..=2 {
+            assert_eq!(backoff.record(sig(), now + KEEPALIVE * n, false), None);
+        }
+    }
+
+    #[test]
+    fn drift_rechecks_restart_on_changes_actions_and_recurrence() {
+        let mut backoff = DriftBackoff::default();
+        let now = Instant::now();
+        let first = Some(now + Duration::from_millis(250));
+        let sig = |step: &str| vec![("app-dev".into(), vec![step.into()])];
+        assert_eq!(backoff.record(sig("proxy"), now, false), first);
+        assert_eq!(backoff.record(sig("caddy"), now, false), first);
+        assert_eq!(backoff.record(sig("caddy"), now, true), first);
+        assert_eq!(backoff.record(vec![], now, false), None);
+        assert_eq!(backoff.record(sig("caddy"), now, false), first);
+    }
+
+    #[test]
+    fn plan_mismatches_alone_do_not_trigger_drift_rechecks() {
+        let mut roles = BTreeMap::from([(
+            "app-dev".into(),
+            RoleState {
+                planned: "new".into(),
+                applied: Some("old".into()),
+                drift: vec![],
+            },
+        )]);
+        assert!(drift_signature(&roles).is_empty());
+        roles.get_mut("app-dev").unwrap().drift.push("proxy".into());
+        assert_eq!(
+            drift_signature(&roles),
+            vec![("app-dev".into(), vec!["proxy".into()])]
+        );
+    }
 
     fn settings(name: &str) -> Settings {
         let mut s = roles::tests::settings("orbit");

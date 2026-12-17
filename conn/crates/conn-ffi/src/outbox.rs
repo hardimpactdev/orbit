@@ -314,7 +314,12 @@ struct LocalSource {
 /// back to uploading the durable local copy.
 #[derive(Clone, Default)]
 pub(crate) struct ReadyUploads(
-    Arc<std::sync::Mutex<HashMap<String, (conn_contract::ChatAttachment, SystemTime)>>>,
+    Arc<
+        std::sync::Mutex<(
+            u64,
+            HashMap<String, (u64, conn_contract::ChatAttachment, SystemTime)>,
+        )>,
+    >,
 );
 
 impl ReadyUploads {
@@ -324,32 +329,44 @@ impl ReadyUploads {
         attachment: conn_contract::ChatAttachment,
         uploaded_at: SystemTime,
     ) {
-        self.lock().insert(path, (attachment, uploaded_at));
+        let mut state = self.lock();
+        state.0 = state.0.wrapping_add(1);
+        let rev = state.0;
+        state.1.insert(path, (rev, attachment, uploaded_at));
     }
 
     pub(crate) fn remove_many(&self, paths: &[String]) {
         if paths.is_empty() {
             return;
         }
-        let mut map = self.lock();
+        let mut state = self.lock();
         for path in paths {
-            map.remove(path);
+            state.1.remove(path);
         }
     }
 
     fn get_fresh(&self, path: &str, now: SystemTime) -> Option<conn_contract::ChatAttachment> {
-        let mut map = self.lock();
-        let (attachment, uploaded_at) = map.get(path)?;
+        let mut state = self.lock();
+        let (_, attachment, uploaded_at) = state.1.get(path)?;
         if conn_client::uploads::is_stale(*uploaded_at, now) {
-            map.remove(path);
+            state.1.remove(path);
             return None;
         }
         Some(attachment.clone())
     }
 
+    fn snapshot(&self) -> HashMap<String, u64> {
+        self.lock()
+            .1
+            .iter()
+            .map(|(path, (rev, _, _))| (path.clone(), *rev))
+            .collect()
+    }
+
     fn prune(
         &self,
         files_dir: &Path,
+        candidates: &HashMap<String, u64>,
         saving: &HashSet<String>,
         entries: &[OutboxEntry],
         now: SystemTime,
@@ -362,17 +379,23 @@ impl ReadyUploads {
                 OutboxFile::Uploaded { .. } => None,
             })
             .collect();
-        self.lock().retain(|path, (_, uploaded_at)| {
+        self.lock().1.retain(|path, (rev, _, uploaded_at)| {
             !conn_client::uploads::is_stale(*uploaded_at, now)
-                && (live.contains(path.as_str())
+                && (candidates.get(path) != Some(rev)
+                    || live.contains(path.as_str())
                     || local_folder(files_dir, path).is_some_and(|folder| saving.contains(folder)))
         });
     }
 
     fn lock(
         &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, (conn_contract::ChatAttachment, SystemTime)>>
-    {
+    ) -> std::sync::MutexGuard<
+        '_,
+        (
+            u64,
+            HashMap<String, (u64, conn_contract::ChatAttachment, SystemTime)>,
+        ),
+    > {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -380,7 +403,7 @@ impl ReadyUploads {
 
     #[cfg(test)]
     fn shift_back(&self, by: Duration) {
-        for (_, uploaded_at) in self.lock().values_mut() {
+        for (_, _, uploaded_at) in self.lock().1.values_mut() {
             *uploaded_at = uploaded_at
                 .checked_sub(by)
                 .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -392,27 +415,45 @@ impl ReadyUploads {
 /// an upload, so retries after an interrupted dispatch whose pending upload expired can re-upload
 /// the exact local file even if `edit_outbox` dropped siblings or renamed `message_id`.
 #[derive(Clone, Default)]
-struct UploadedSources(Arc<std::sync::Mutex<HashMap<String, LocalSource>>>);
+struct UploadedSources(Arc<std::sync::Mutex<(u64, HashMap<String, (u64, LocalSource)>)>>);
 
 impl UploadedSources {
     fn record(&self, attachment: &conn_contract::ChatAttachment, source: LocalSource) {
         let (id, _, _) = attachment_meta(attachment);
-        self.lock().insert(id.to_owned(), source);
+        let mut state = self.lock();
+        state.0 = state.0.wrapping_add(1);
+        let rev = state.0;
+        state.1.insert(id.to_owned(), (rev, source));
     }
 
     fn get(&self, id: &str) -> Option<LocalSource> {
-        self.lock().get(id).cloned()
+        self.lock().1.get(id).map(|(_, source)| source.clone())
     }
 
-    fn prune(&self, files_dir: &Path, saving: &HashSet<String>, entries: &[OutboxEntry]) {
+    fn snapshot(&self) -> HashMap<String, u64> {
+        self.lock()
+            .1
+            .iter()
+            .map(|(id, (rev, _))| (id.clone(), *rev))
+            .collect()
+    }
+
+    fn prune(
+        &self,
+        files_dir: &Path,
+        candidates: &HashMap<String, u64>,
+        saving: &HashSet<String>,
+        entries: &[OutboxEntry],
+    ) {
         let live = live_folders(files_dir, entries);
-        self.lock().retain(|_, source| {
-            local_folder(files_dir, &source.path)
-                .is_some_and(|folder| live.contains(folder) || saving.contains(folder))
+        self.lock().1.retain(|id, (rev, source)| {
+            candidates.get(id) != Some(rev)
+                || local_folder(files_dir, &source.path)
+                    .is_some_and(|folder| live.contains(folder) || saving.contains(folder))
         });
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, LocalSource>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, HashMap<String, (u64, LocalSource)>)> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -460,13 +501,24 @@ async fn list_and_sweep(
     ready_uploads: &ReadyUploads,
     uploaded_sources: &UploadedSources,
 ) -> Option<Vec<OutboxEntry>> {
+    // Snapshot candidate folders and transient upload bindings BEFORE `saving` and `outbox.list()`
+    // so bindings inserted concurrently while `outbox.list().await` is in flight are never pruned
+    // against a stale `saving`/`entries` view.
     let folders = file_folders(files_dir);
+    let ready_candidates = ready_uploads.snapshot();
+    let source_candidates = uploaded_sources.snapshot();
     let held = saving.snapshot();
     match outbox.list().await {
         Ok(entries) => {
             sweep_files(files_dir, &folders, &held, &entries);
-            ready_uploads.prune(files_dir, &held, &entries, SystemTime::now());
-            uploaded_sources.prune(files_dir, &held, &entries);
+            ready_uploads.prune(
+                files_dir,
+                &ready_candidates,
+                &held,
+                &entries,
+                SystemTime::now(),
+            );
+            uploaded_sources.prune(files_dir, &source_candidates, &held, &entries);
             Some(entries)
         }
         Err(err) => {
@@ -1346,12 +1398,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// Starts the delivery task with `ready_uploads`, as a launch of the app does.
+    /// Starts the delivery task with `saving` and `ready_uploads`, as a launch of the app does.
     fn start_with_ready(
         outbox: Outbox,
         files_dir: PathBuf,
         connection: Connection,
         status: watch::Receiver<FfiConnectionStatus>,
+        saving: Saving,
         ready_uploads: ReadyUploads,
     ) -> (
         tokio::task::JoinHandle<()>,
@@ -1367,7 +1420,7 @@ pub(crate) mod tests {
                 outbox,
                 files_dir,
                 nudge: nudge.clone(),
-                saving: Saving::default(),
+                saving,
                 ready_uploads,
             },
             Live {
@@ -1400,6 +1453,7 @@ pub(crate) mod tests {
             files_dir,
             connection,
             status,
+            Saving::default(),
             ReadyUploads::default(),
         )
     }
@@ -1555,11 +1609,16 @@ pub(crate) mod tests {
         connection
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper mirrors production enqueue_reply inputs"
+    )]
     async fn stage_bound_reply(
         dir: &Path,
         files_dir: &Path,
         outbox: &Outbox,
         uploads: &conn_client::uploads::Uploads,
+        saving: &Saving,
         ready_uploads: &ReadyUploads,
         message_id: &str,
         text: &str,
@@ -1579,6 +1638,8 @@ pub(crate) mod tests {
         let (attachment, uploaded_at) = uploads
             .ready_attachment(&file.id)
             .unwrap_or_else(|| panic!("eager upload must be ready"));
+        // Hold `saving` across keep_files -> bind -> enqueue, matching production `core::enqueue_reply`.
+        let _guard = saving.hold(message_id);
         let kept = keep_files(files_dir, message_id, &[file]).unwrap_or_else(|e| panic!("{e}"));
         let local_path = match &kept[0] {
             OutboxFile::Local { path, .. } => path.clone(),
@@ -1595,6 +1656,7 @@ pub(crate) mod tests {
             })
             .await
             .unwrap_or_else(|e| panic!("{e}"));
+        drop(_guard);
         uploads.forget(&[format!("up-{message_id}")]);
         // Simulate the picker releasing its temp file right after enqueue returns.
         std::fs::remove_file(&picked).unwrap_or_else(|e| panic!("{e}"));
@@ -1631,6 +1693,7 @@ pub(crate) mod tests {
         let (url, ledger) = fake::spawn().await;
         let connection = connect_fake(url);
         let uploads = conn_client::uploads::Uploads::new(connection.clone());
+        let saving = Saving::default();
         let ready_uploads = ReadyUploads::default();
         let (_status_tx, status) = watch::channel(FfiConnectionStatus::Connected);
         let (task, nudge, mut rows, _echo) = start_with_ready(
@@ -1638,6 +1701,7 @@ pub(crate) mod tests {
             files_dir.clone(),
             connection.clone(),
             status.clone(),
+            saving.clone(),
             ready_uploads.clone(),
         );
 
@@ -1647,6 +1711,7 @@ pub(crate) mod tests {
             &files_dir,
             &outbox,
             &uploads,
+            &saving,
             &ready_uploads,
             "msg-online",
             "online",
@@ -1673,6 +1738,7 @@ pub(crate) mod tests {
             &files_dir,
             &outbox,
             &uploads,
+            &saving,
             &ready_uploads,
             "msg-delayed",
             "delayed",
@@ -1686,8 +1752,14 @@ pub(crate) mod tests {
             .expired_uploads
             .insert("att-ready-2".to_owned());
 
-        let (task, nudge, mut rows, _echo) =
-            start_with_ready(outbox, files_dir, connection.clone(), status, ready_uploads);
+        let (task, nudge, mut rows, _echo) = start_with_ready(
+            outbox,
+            files_dir,
+            connection.clone(),
+            status,
+            saving,
+            ready_uploads,
+        );
         rows_until(&mut rows, &nudge, "delayed reply queued", |r| {
             r.iter()
                 .any(|row| row.message_id == "msg-delayed" && row.state == FfiOutboxState::Queued)
@@ -1757,6 +1829,7 @@ pub(crate) mod tests {
 
         // A. Dispatch dropped before reaching the server; retry after restart + 24h expiry
         //    re-uploads from the durable local copy and lands once under the same commandId.
+        let saving = Saving::default();
         let conn1 = connect_fake(url.clone());
         let uploads1 = conn_client::uploads::Uploads::new(conn1.clone());
         let ready1 = ReadyUploads::default();
@@ -1765,6 +1838,7 @@ pub(crate) mod tests {
             &files_dir,
             &outbox,
             &uploads1,
+            &saving,
             &ready1,
             "msg-retry",
             "retry",
@@ -1815,6 +1889,7 @@ pub(crate) mod tests {
             &files_dir,
             &outbox,
             &uploads2,
+            &saving,
             &ready2,
             "msg-dup",
             "dup",
@@ -1854,5 +1929,71 @@ pub(crate) mod tests {
             );
         }
         conn3.close();
+    }
+
+    #[test]
+    fn prune_preserves_entries_bound_after_candidate_snapshot() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let files_dir = dir.path().join("outbox-files");
+        let ready = ReadyUploads::default();
+        let sources = UploadedSources::default();
+        let now = SystemTime::now();
+
+        let orphan_path = files_dir.join("msg-orphan").join("0").display().to_string();
+        let replaced_path = files_dir
+            .join("msg-replaced")
+            .join("0")
+            .display()
+            .to_string();
+        let concurrent_path = files_dir.join("msg-new").join("0").display().to_string();
+
+        let mk_att = |id: &str| {
+            conn_contract::ChatAttachment::Image(conn_contract::ChatImageAttachment {
+                r#type: conn_contract::lit::Image,
+                id: id.to_owned(),
+                name: "p.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size_bytes: 4,
+                source: None,
+            })
+        };
+
+        ready.bind(orphan_path.clone(), mk_att("att-orphan"), now);
+        ready.bind(replaced_path.clone(), mk_att("att-old"), now);
+        sources.record(
+            &mk_att("att-orphan"),
+            LocalSource {
+                path: orphan_path.clone(),
+                name: "p.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+            },
+        );
+
+        // Snapshot candidates before concurrent submit binds `msg-new` and replaces `msg-replaced`.
+        let ready_candidates = ready.snapshot();
+        let source_candidates = sources.snapshot();
+        let held = HashSet::new();
+        let entries: Vec<OutboxEntry> = Vec::new();
+
+        // Concurrent submit binds `msg-new` and re-binds `msg-replaced` while `outbox.list()` is in flight.
+        ready.bind(concurrent_path.clone(), mk_att("att-new"), now);
+        ready.bind(replaced_path.clone(), mk_att("att-replaced"), now);
+        sources.record(
+            &mk_att("att-new"),
+            LocalSource {
+                path: concurrent_path.clone(),
+                name: "p.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+            },
+        );
+
+        ready.prune(&files_dir, &ready_candidates, &held, &entries, now);
+        sources.prune(&files_dir, &source_candidates, &held, &entries);
+
+        assert!(ready.get_fresh(&orphan_path, now).is_none());
+        assert!(ready.get_fresh(&concurrent_path, now).is_some());
+        assert!(ready.get_fresh(&replaced_path, now).is_some());
+        assert!(sources.get("att-orphan").is_none());
+        assert!(sources.get("att-new").is_some());
     }
 }

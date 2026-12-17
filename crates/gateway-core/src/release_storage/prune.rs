@@ -640,7 +640,48 @@ pub(crate) async fn collect_protected_pins(
         Err(err) => errors.push(format!("prepare gateway_releases prune query: {err}")),
     }
 
-    // 6. Currently active verified Linux Station publication (`linux/station`).
+    // 6. macOS app deliveries (`desired_revision`, `installed_revision`, `previous_revision`).
+    // Protect every revision currently installed, in-flight, or rollback-eligible on any Mac node.
+    match db::sql(
+        "SELECT app_id, desired_revision, installed_revision, previous_revision
+         FROM macos_app_deliveries",
+    ) {
+        Ok(q) => match q.select().await {
+            Ok(rows) => {
+                for row in rows {
+                    let app_id = match row.try_get::<String>(0) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            errors.push(format!(
+                                "read macos_app_deliveries.app_id for prune pins: {err}"
+                            ));
+                            continue;
+                        }
+                    };
+                    let scoped_key = delivery_app_id_artifact_key(&app_id).map(|k| k.as_str());
+                    for col in 1..=3 {
+                        match row.try_get::<Option<String>>(col) {
+                            Ok(Some(rev)) if is_valid_source_commit(&rev) => {
+                                if let Some(artifact_key) = scoped_key.as_deref() {
+                                    pins.insert_scoped(artifact_key, rev);
+                                } else {
+                                    pins.global_revisions.insert(rev);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => errors.push(format!(
+                                "read macos_app_deliveries column {col} for prune pins: {err}"
+                            )),
+                        }
+                    }
+                }
+            }
+            Err(err) => errors.push(format!("read macos_app_deliveries for prune pins: {err}")),
+        },
+        Err(err) => errors.push(format!("prepare macos_app_deliveries prune query: {err}")),
+    }
+
+    // 7. Currently active verified Linux Station publication (`linux/station`).
     let linux_station_key = ArtifactKey::LinuxStation.as_str();
     match config::latest_active_publication(&linux_station_key).await {
         Ok(Some(active)) => {
@@ -657,6 +698,15 @@ pub(crate) async fn collect_protected_pins(
     }
 
     Ok(pins)
+}
+
+fn delivery_app_id_artifact_key(app_id: &str) -> Option<ArtifactKey> {
+    match app_id {
+        "commander" => Some(ArtifactKey::MacosCommander),
+        "station" => Some(ArtifactKey::MacosStation),
+        "orbit" | "technician" => Some(ArtifactKey::MacosTechnician),
+        _ => None,
+    }
 }
 
 /// Extracts protected commit SHAs (40-hex), archive SHA-256 digests (64-hex), and CEF

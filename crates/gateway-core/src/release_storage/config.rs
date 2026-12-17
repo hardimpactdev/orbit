@@ -622,7 +622,21 @@ impl PublicationRecord {
     /// Full immutable S3 object key for the published archive (`<s3_prefix><archive_filename>`).
     #[must_use]
     pub fn archive_key(&self) -> String {
-        format!("{}{}", self.s3_prefix, self.archive_filename)
+        if self.s3_prefix.ends_with('/') {
+            format!("{}{}", self.s3_prefix, self.archive_filename)
+        } else {
+            format!("{}/{}", self.s3_prefix, self.archive_filename)
+        }
+    }
+
+    /// Full immutable S3 object key for the commit-marker manifest (`<s3_prefix>manifest.json`).
+    #[must_use]
+    pub fn manifest_key(&self) -> String {
+        if self.s3_prefix.ends_with('/') {
+            format!("{}manifest.json", self.s3_prefix)
+        } else {
+            format!("{}/manifest.json", self.s3_prefix)
+        }
     }
 
     /// Builds a validated [`orbit_proto::station::StationIdentity`] from this publication row, or
