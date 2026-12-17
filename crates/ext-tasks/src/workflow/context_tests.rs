@@ -319,3 +319,105 @@ async fn a_whole_task_round_keeps_the_completed_subtasks_deliverables(_app: Appl
     assert!(!prompt.contains("git diff"), "{prompt}");
     assert!(prompt.contains("Task context:"), "{prompt}");
 }
+
+/// The platform of a provisioned task Instance, read from its context: a runner configured or removed later does not
+/// change it.
+#[laravel::test(app = app)]
+async fn a_provisioned_instance_keeps_its_platform_when_the_runner_changes(_app: Application) {
+    project().await;
+    let platform = |prompt: String| {
+        prompt
+            .lines()
+            .find(|line| line.starts_with("- Platform:"))
+            .unwrap()
+            .to_owned()
+    };
+    let context = |group: Row| async move {
+        let facts = context::gather(&group, &group, None, context::Pins::default())
+            .await
+            .unwrap();
+        context::render(&facts)
+    };
+
+    // A Linux Instance stays Linux after the Project names a macOS runner.
+    let linux = task(None, "Linux", None).await;
+    instance(linux.id).await;
+    tasks_store::sql(
+        "INSERT INTO task_project_runners (project_id, node, vm_template) VALUES (1, 'nick-vm', 'macos-dev')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    assert_eq!(
+        platform(context(linux).await),
+        "- Platform: Linux (Incus). Workspace: /srv/workspace."
+    );
+    // Before it has an Instance, a task follows the configuration.
+    let unprovisioned = task(None, "Unprovisioned", None).await;
+    assert!(platform(context(unprovisioned).await).contains("macOS (nick-vm"));
+
+    // A macOS Instance stays macOS, on the node and template it was cloned with, after the runner goes.
+    let macos = task(None, "macOS", None).await;
+    instance(macos.id).await;
+    tasks_store::sql("UPDATE instances SET node = 'mac-1' WHERE id = ?1")
+        .unwrap()
+        .bind(macos.id + 100)
+        .statement()
+        .await
+        .unwrap();
+    tasks_store::sql(
+        "INSERT INTO instance_vm_templates (instance_id, template) VALUES (?1, 'sonoma')",
+    )
+    .unwrap()
+    .bind(macos.id + 100)
+    .statement()
+    .await
+    .unwrap();
+    tasks_store::sql("DELETE FROM task_project_runners")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let prompt = context(macos).await;
+    assert!(
+        platform(prompt.clone()).starts_with("- Platform: macOS (mac-1 / VMPal template sonoma)."),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("DNS"), "{prompt}");
+}
+
+/// A candidate that is its own comparison point, such as a verification-only subtask delivering the previous
+/// approved commit, gets a note instead of an empty `git diff X X`.
+#[test]
+fn identical_endpoints_give_no_empty_diff() {
+    let rendered = context::render(&Facts {
+        base: Some(commit(FIRST)),
+        previous: Some(commit(FIRST)),
+        candidate: Some(commit(FIRST)),
+        ..Facts::default()
+    });
+    assert!(!rendered.contains("git diff"), "{rendered}");
+    assert!(
+        rendered.contains(&format!(
+            "- Subtask diff: none, the candidate is the previous approved subtask commit {FIRST} (no new commits)."
+        )),
+        "{rendered}"
+    );
+    assert!(rendered.contains("- Task diff: none"), "{rendered}");
+
+    let rendered = context::render(&Facts {
+        base: Some(commit(BASE)),
+        previous: Some(commit(FIRST)),
+        candidate: Some(commit(FIRST)),
+        ..Facts::default()
+    });
+    assert!(
+        rendered.contains(&format!("- Task diff: git diff {BASE} {FIRST}")),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains(&format!("git diff {FIRST} {FIRST}")),
+        "{rendered}"
+    );
+}

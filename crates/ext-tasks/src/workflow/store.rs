@@ -275,13 +275,15 @@ pub(super) async fn approvals(task: i64) -> HostResult<Vec<(i64, Commit)>> {
     Ok(approvals)
 }
 
-/// The task Instance's checkout as the Gateway records it: its branch, the commit it started from, and its effective
-/// root (the Instance's, else its Project's). `None` before the task has an Instance.
+/// The task Instance's checkout as the Gateway records it: its branch, the commit it started from, its effective
+/// root (the Instance's, else its Project's), and the macOS node and `VMPal` template it was cloned on, which a Linux
+/// Instance does not have. `None` before the task has an Instance.
 pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Checkout>> {
     sql(
-        "SELECT i.branch, i.starting_commit, COALESCE(i.root, p.root)
+        "SELECT i.branch, i.starting_commit, COALESCE(i.root, p.root), i.node, v.template
          FROM task_instances t JOIN instances i ON i.id = t.instance_id
          LEFT JOIN projects p ON p.id = i.project_id
+         LEFT JOIN instance_vm_templates v ON v.instance_id = i.id
          WHERE t.task_id = ?1",
     )?
     .bind(task)
@@ -294,6 +296,10 @@ pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Che
             branch: row.try_get(0).map_err(crate::database_error)?,
             base: starting.as_deref().and_then(Commit::parse),
             root: row.try_get(2).map_err(crate::database_error)?,
+            runner: crate::runner::Runner::from_columns(
+                row.try_get(3).map_err(crate::database_error)?,
+                row.try_get(4).map_err(crate::database_error)?,
+            ),
         })
     })
     .transpose()

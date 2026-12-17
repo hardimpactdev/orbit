@@ -28,6 +28,8 @@ pub(super) struct Checkout {
     pub base: Option<Commit>,
     /// The effective web root: the Instance's, else its Project's, relative to the workspace.
     pub root: Option<String>,
+    /// The macOS node and template the Instance was cloned on; `None` for a Linux Instance.
+    pub runner: Option<Runner>,
 }
 
 /// What a turn compares, beyond the task's own base.
@@ -111,12 +113,19 @@ pub(super) async fn gather(
         }
         _ => None,
     };
-    let (branch, base, root) = match checkout {
-        Some(checkout) => (checkout.branch, checkout.base, checkout.root),
-        None => (None, None, None),
+    // A provisioned Instance keeps its platform whatever the runner configuration says now
+    // (`lifecycle::provision`); only a task without one reads the configuration.
+    let (runner, branch, base, root) = match checkout {
+        Some(checkout) => (
+            checkout.runner,
+            checkout.branch,
+            checkout.base,
+            checkout.root,
+        ),
+        None => (runner::effective(group).await?, None, None, None),
     };
     Ok(Facts {
-        runner: runner::effective(group).await?,
+        runner,
         branch,
         root,
         task_check: check::command(group.project_id).await?,
@@ -212,22 +221,25 @@ fn pins(out: &mut String, facts: &Facts) {
             }
         }
         Some(candidate) => {
-            let candidate = candidate.as_str();
             if let Some(base) = &facts.base {
-                let _ = writeln!(out, "- Task diff: git diff {} {candidate}", base.as_str());
+                diff(out, "Task diff", "the task's base commit", base, candidate);
             }
             if let Some(previous) = &facts.previous {
-                let _ = writeln!(
+                diff(
                     out,
-                    "- Subtask diff: git diff {} {candidate}",
-                    previous.as_str()
+                    "Subtask diff",
+                    "the previous approved subtask commit",
+                    previous,
+                    candidate,
                 );
             }
             if let Some((rejected, findings)) = &facts.rejected {
-                let _ = writeln!(
+                diff(
                     out,
-                    "- Repair diff: git diff {} {candidate}",
-                    rejected.as_str()
+                    "Repair diff",
+                    "the rejected commit",
+                    rejected,
+                    candidate,
                 );
                 if !findings.is_empty() {
                     let _ = writeln!(out, "- Blocking findings on {}:", rejected.as_str());
@@ -242,6 +254,19 @@ fn pins(out: &mut String, facts: &Facts) {
                 }
             }
         }
+    }
+}
+
+/// A `git diff` line from `from` to `to`, or a note that `to` is `from` itself: that diff would be empty.
+fn diff(out: &mut String, label: &str, what: &str, from: &Commit, to: &Commit) {
+    if from == to {
+        let _ = writeln!(
+            out,
+            "- {label}: none, the candidate is {what} {} (no new commits).",
+            to.as_str()
+        );
+    } else {
+        let _ = writeln!(out, "- {label}: git diff {} {}", from.as_str(), to.as_str());
     }
 }
 
