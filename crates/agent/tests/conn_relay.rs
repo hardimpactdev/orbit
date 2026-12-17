@@ -28,10 +28,6 @@ impl Instances for Guest {
     async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
         panic!("submission has no receipt yet")
     }
-
-    async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
-        panic!("submission lists no receipts")
-    }
 }
 
 async fn mcp(headers: HeaderMap, Json(request): Json<Value>) -> Response {

@@ -139,6 +139,7 @@ impl Git {
         assert!(!params.to_string().contains(TOKEN));
         let id = params["instance_id"].as_i64().unwrap_or_default();
         match kind {
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_TURN => {
                 let role = if params["target"]["title"]
                     .as_str()

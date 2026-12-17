@@ -131,7 +131,7 @@ sequenceDiagram
   end
   %%> What it does:
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start`
-  %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the `orbit-receipt` command; the receipt is read under the step's handoff IDs, newest first, then under its Conn run IDs for turns sent before handoff IDs
+  %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the `orbit-receipt` command; after the work settles, the Gateway reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call
   %%> - the one nudge and the `missing_receipt` message say why the receipt was unusable, with its ID: missing, invalid JSON or a field error, too large, or a review of another commit (both SHAs)
   Note over G,D: Round count and rejected commit<br/>kept across a nudge · task:start · Gateway restart
   %%> What it does:

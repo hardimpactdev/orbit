@@ -722,13 +722,8 @@ pub trait Guest: Send + Sync + 'static {
     /// # Errors
     /// The guest could not run it or it failed.
     fn cli(&self, instance: u64, args: &[&str]) -> Result<Zeroizing<String>, String>;
-    /// Reads the turn receipt `run_id` left in the guest's checkout.
-    fn receipt(&self, instance: u64, run_id: &str) -> ReceiptFile;
-    /// The run IDs that have a receipt file in the guest checkout's receipts folder.
-    ///
-    /// # Errors
-    /// The folder could not be listed.
-    fn receipt_names(&self, instance: u64) -> Result<Vec<String>, String>;
+    /// Reads the receipt named `handoff` in the guest checkout's receipts folder.
+    fn receipt(&self, instance: u64, handoff: &str) -> ReceiptFile;
 }
 
 /// The relay's access to guests that [`Guest`] describes.
@@ -752,17 +747,10 @@ impl<G: Guest> Instances for GuestInstances<G> {
         .map_err(|_| "conn.session_failed: the session worker stopped")?
     }
 
-    async fn receipt_names(&self, id: u64) -> Result<Vec<String>, String> {
+    async fn receipt(&self, id: u64, handoff: &str) -> ReceiptFile {
         let guest = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || guest.receipt_names(id))
-            .await
-            .map_err(|_| "conn.receipts_unreadable: the listing worker stopped".to_owned())?
-    }
-
-    async fn receipt(&self, id: u64, run_id: &str) -> ReceiptFile {
-        let guest = Arc::clone(&self.0);
-        let run_id = run_id.to_owned();
-        tokio::task::spawn_blocking(move || guest.receipt(id, &run_id))
+        let handoff = handoff.to_owned();
+        tokio::task::spawn_blocking(move || guest.receipt(id, &handoff))
             .await
             .unwrap_or(ReceiptFile::Unreadable)
     }

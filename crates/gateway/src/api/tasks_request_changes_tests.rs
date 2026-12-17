@@ -137,8 +137,8 @@ impl FakeConn {
 
     /// Ends the accepted turn `turn` with `receipt`, as Conn reports it.
     async fn finish(&self, instance: u64, turn: &Value, receipt: Value) {
-        let (thread, run) =
-            self.turns.lock().unwrap()[turn["request_id"].as_str().unwrap()].clone();
+        let handoff = turn["request_id"].as_str().unwrap();
+        let (thread, run) = self.turns.lock().unwrap()[handoff].clone();
         let n = self.events.fetch_add(1, Ordering::SeqCst);
         let observation = Observation {
             instance_id: instance,
@@ -152,10 +152,11 @@ impl FakeConn {
                 run_id: run.clone(),
             },
         };
-        crate::api::tests::finish_run(
+        crate::api::tests::finish_handoff(
             NODE,
             &observation,
             &run,
+            handoff,
             ReceiptFile::Present(receipt.to_string()),
         )
         .await;
@@ -166,6 +167,7 @@ fn app(conn: Arc<FakeConn>) -> Application {
     crate::app::testing_mcp_with(move |state| {
         let conn = Arc::clone(&conn);
         let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_TURN => conn.turn(params),
             rpc::kind::TASK_METRICS => {
                 let thread = params["thread_id"].as_str().unwrap();

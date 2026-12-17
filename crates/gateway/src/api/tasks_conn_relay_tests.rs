@@ -17,7 +17,7 @@ use axum::{
 use futures::StreamExt as _;
 use orbit_agent::conn_relay::{Access, Instances, Relay, Session};
 use orbit_proto::{
-    conn::{self, Event, Observation, ReceiptFile, RunReceipt},
+    conn::{self, Event, Observation, ReceiptFile},
     rpc::{self, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget},
 };
 use serde_json::{Value, json};
@@ -31,6 +31,8 @@ const NODE: &str = "tasks-dev";
 const THREAD: &str = "mcp:launch:task";
 const RUN: &str = "run:mcp:launch:task:3";
 const RECEIPT: &str = r#"{"candidate_commit":"0123456789abcdef0123456789abcdef01234567"}"#;
+/// The handoff ID of the test's turn, its Conn request ID.
+const HANDOFF: uuid::Uuid = uuid::uuid!("019b2000-0009-7000-8000-000000000001");
 
 struct MockGuest(String);
 
@@ -46,13 +48,9 @@ impl Instances for MockGuest {
         ))
     }
 
-    async fn receipt(&self, _: u64, run: &str) -> ReceiptFile {
-        assert_eq!(run, RUN);
+    async fn receipt(&self, _: u64, handoff: &str) -> ReceiptFile {
+        assert_eq!(handoff, HANDOFF.to_string());
         ReceiptFile::Present(RECEIPT.into())
-    }
-
-    async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
-        Ok(vec![RUN.into()])
     }
 }
 
@@ -65,6 +63,10 @@ impl rpc::Handler for Calls {
 
     async fn task_metrics(&self, call: rpc::TaskMetrics) -> Result<rpc::TaskMetricsReply, String> {
         self.0.task_metrics(call).await
+    }
+
+    async fn task_receipt(&self, call: rpc::TaskReceipt) -> Result<ReceiptFile, String> {
+        self.0.task_receipt(call).await
     }
 
     fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
@@ -430,7 +432,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         frame(&first_stream, "sync-1", "synchronized", false, json!({}));
         let sent = crate::conn_relay::turn(&state, &TaskTurn {
             instance_id: first as u64,
-            request_id: uuid::Uuid::new_v4(),
+            request_id: HANDOFF,
             target: TaskTurnTarget::New {
                 title: "Implementer agent".into(),
                 model: TaskTurnModel { instance_id: "codex".into(), model: "test-model".into(), options: Default::default() },
@@ -506,14 +508,15 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         assert_eq!(finished.instance_id, first as u64);
         assert_eq!(finished.thread_id, THREAD);
         assert_eq!(finished.event, Event::TurnFinished {run_id:RUN.into()});
-        // The relay asks Conn when the work settles; the receipt is read then, for each run that
-        // ended since the last settle.
+        // The relay asks Conn when the work settles; the Gateway then reads the turn's receipt by its handoff ID, over
+        // the node's sealed call subject.
         settle.send(true).unwrap();
         let settled = observation!();
-        assert_eq!(settled.event, Event::WorkSettled {
-            run_id: RUN.into(),
-            receipts: vec![RunReceipt { run_id: RUN.into(), receipt: ReceiptFile::Present(RECEIPT.into()) }],
-        });
+        assert_eq!(settled.event, Event::WorkSettled { run_id: RUN.into() });
+        let read = crate::conn_relay::receipt(&state, &rpc::TaskReceipt { instance_id: first as u64, handoff: HANDOFF })
+            .await
+            .unwrap();
+        assert_eq!(read, ReceiptFile::Present(RECEIPT.into()));
 
         // Change the committed inventory without notifying the agent. Its NATS reconnect reads it again.
         db::instances::set_power(first, "asleep", chrono::Utc::now()).await.unwrap();

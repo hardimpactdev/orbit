@@ -472,12 +472,9 @@ async fn the_round_count_survives_a_nudge_and_a_reload(_app: Application) {
     let turn = accept(group.id, "deliver-2", Role::Implementer, "One.").await;
     let ended = observation(&turn.1, "finished-deliver-2", finished("deliver-2"));
     assert!(super::tests::apply(group.id, &ended).await);
-    let missing = observation(
-        &turn.1,
-        "settled-deliver-2",
-        settled("deliver-2", &[("deliver-2", ReceiptFile::Missing)]),
-    );
-    assert!(super::tests::apply(group.id, &missing).await);
+    let (settle, files) = settled("deliver-2", &[("deliver-2", ReceiptFile::Missing)]);
+    let missing = observation(&turn.1, "settled-deliver-2", settle);
+    assert!(super::tests::apply_with(group.id, &missing, &files).await);
     let nudged = accept(
         group.id,
         "nudge-2",
@@ -555,7 +552,6 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
                 candidate: None,
                 nudged: false,
                 settled: Vec::new(),
-                runs: Vec::new(),
                 handoffs: Vec::new(),
                 turn: Turn::Pending {
                     request_id: Uuid::new_v4(),

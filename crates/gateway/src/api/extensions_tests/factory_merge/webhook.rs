@@ -683,6 +683,7 @@ const REQUEST: &str = "Keep the checkout working when the path contains spaces."
 
 fn feedback_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
+        rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
         rpc::kind::TASK_TURN => {
             let prompt = params["prompt"].as_str().unwrap();
             let thread = if prompt.starts_with("Independently review") {

@@ -50,10 +50,6 @@ pub enum Event {
     /// background command or monitor runs. `run_id` is the run Conn names as the result.
     WorkSettled {
         run_id: String,
-        /// The receipt files in the task instance's receipts folder when the work settled, read
-        /// then: this thread's newest runs first, bounded in count and size. The Tasks
-        /// extension picks the one it can use.
-        receipts: Vec<RunReceipt>,
     },
     /// Conn Server refused, for good, to report when this thread's work settles after the run
     /// `run_id` ended (the session or the tool was refused). `message` is Conn's refusal,
@@ -80,12 +76,8 @@ pub enum Event {
     },
 }
 
-/// One run's receipt file, as the node read it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunReceipt {
-    pub run_id: String,
-    pub receipt: ReceiptFile,
-}
+/// The largest receipt file a node reads, in bytes. A larger one reads as [`ReceiptFile::Invalid`].
+pub const MAX_RECEIPT_BYTES: usize = 128 * 1024;
 
 /// The host only reads the file. The Tasks extension owns receipt schema validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

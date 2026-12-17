@@ -455,6 +455,7 @@ fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
             assert_eq!(params["merge_round"]["base"], BASE);
             Ok(json!({"exit_code": 0, "output": ""}))
         }
+        rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
         rpc::kind::TASK_TURN => {
             let prompt = params["prompt"].as_str().unwrap();
             let role = if prompt.starts_with("Independently review") {
