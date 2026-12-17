@@ -27,11 +27,11 @@ Two tools in `attach-subagent-tools.jsonl` let an orchestrator change parent/chi
 
 | Link type | How credentials are obtained | Persistence & limits |
 | --- | --- | --- |
-| **Manual peer link** | Paired via `conn-server environment link-orbit` or Settings → Connections. | Persisted in `<state-dir>/peer-links.json`. Session pool capped at **64** active peer sessions. MCP agents can list (`conn_environment_links`) or unlink (`conn_environment_unlink`), never create new link cards. |
+| **Stored peer link (retired)** | Older links only. The server no longer pairs, links, unlinks or signs in to a peer, and `conn-server environment link-orbit` is removed. | Old records stay in `<state-dir>/peer-links.json`. They do not authorize a call. MCP agents can only list links (`conn_environment_links`). `peerLinks.list` stays. |
 | **Orbit-linked environment** | Resolved on demand via Orbit Gateway `GET /api/v1/conn/environments/{id}/session` over WireGuard HTTPS (`orbit_link.rs`, `rustls-platform-verifier`, zero static bearer). | Held **in memory only** (`ConnHeldSession`), capped at **256** held sessions, refreshed **60 seconds** before expiry. Bearers never touch disk or logs. |
 
 <Note>
-  `conn_environment_links` reports cached Orbit sessions even when the Gateway directory listing is temporarily unreachable, and OAuth peer registration respects the same Linked Environments setting as `PeerLinks::enabled()`.
+  `conn_environment_links` reports cached Orbit sessions even when the Gateway directory listing is temporarily unreachable. Orbit authorizes every call.
 </Note>
 
 ## Remote delegation flow
@@ -49,6 +49,13 @@ Remote delegation is built to survive restarts, flaky Wi-Fi, and user cancellati
 - **45-second step waits:** Each follower polls `conn_thread_wait` capped at 45 seconds (`FOLLOW_WAIT_MS`) raced against local cancellation. On network failure it backs off from **2 seconds up to 5 minutes** and resumes automatically.
 - **Follow-up turns:** Sending another message to a finished remote child thread via `conn_thread_send` starts a fresh remote task and returns a new `taskId` wired into the same follower loop.
 - **Cascading Stop:** Calling `task_cancel` or pressing Stop on the parent thread cancels both local work and remote children. If a remote server is momentarily offline, the follower keeps trying until the cancellation is delivered.
+
+## Desktop sidebar visibility
+
+The desktop thread sidebar (`SidebarAgents::from_subagents` in `conn-app`) combines two sources so active delegated work is always visible directly underneath its parent thread:
+
+1. **Merged `ShellState` children:** Any live local or linked-environment child `ThreadShell` matched via `ShellState::agent_parent_id`.
+2. **Live parent `SubagentRecord` fallback:** For listed top-level parents, any still-live `SubagentRecord` whose child `ThreadShell` is not yet merged into `ShellState` (for example, a remote task running on an unlinked or still-connecting Orbit instance) renders immediately with its provider mark, working spinner, and click-to-open navigation (`open_remote_child`), and marks the parent row `Waiting`. Once a child's authoritative `ThreadShell` is evaluated and finishes, stale records never resurrect or duplicate it.
 
 ## Next steps
 

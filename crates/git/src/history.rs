@@ -117,7 +117,8 @@ pub struct History {
 ///
 /// # Errors
 ///
-/// `git.input_invalid`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`, `git.read_failed`,
+/// `git.input_invalid`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`, `git.commit_missing`
+/// (a `merge_base` or `is_ancestor` operand the readable repository does not hold), `git.read_failed`,
 /// `git.read_timeout`, `git.instance_unavailable` or `git.instance_unreachable`.
 pub fn history_read(system: &NodeSystem, input: &HistoryInput) -> Result<History, Failure> {
     let since = std::time::Instant::now();
@@ -245,11 +246,39 @@ fn merge_base(
         Some(0 | 1) if ran.stderr.trim().is_empty() => {
             Ok((ran.code, String::from_utf8_lossy(&ran.stdout).into_owned()))
         }
-        _ => Err(Failure::new(
-            CODE,
-            format!("merge-base: {}", ran.stderr.trim()),
+        _ => Err(absent(system, repository, [&x, &y])?.map_or_else(
+            || Failure::new(CODE, format!("merge-base: {}", ran.stderr.trim())),
+            |object| Failure::new("git.commit_missing", object),
         )),
     }
+}
+
+/// After a failed `merge-base`: the first of `objects` the repository does not hold, which `cat-file -e` answers with exit
+/// 1 and no message. Any other answer, such as a message about an unreachable alternate object store, is the repository
+/// failing to read.
+fn absent(
+    system: &NodeSystem,
+    repository: &Path,
+    objects: [&str; 2],
+) -> Result<Option<String>, Failure> {
+    for object in objects {
+        let ran = system.git(
+            crate::LOCAL_SECONDS,
+            repository,
+            &["cat-file", "-e", "--end-of-options", object],
+        )?;
+        match ran.code {
+            Some(0) if ran.stderr.trim().is_empty() => {}
+            Some(1) if ran.stderr.trim().is_empty() => return Ok(Some(object.to_owned())),
+            _ => {
+                return Err(Failure::new(
+                    CODE,
+                    format!("cat-file: {}", ran.stderr.trim()),
+                ));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The commits of a list the repository holds, in the list's order.
@@ -390,6 +419,46 @@ mod tests {
                 Answer::Bool(false),
             ]
         );
+    }
+
+    #[test]
+    fn an_absent_operand_is_commit_missing_and_an_unreadable_store_is_a_read_failure() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let repo = dir.path();
+        git(repo, &["init", "--quiet", "-b", "main"]);
+        git(repo, &["commit", "--quiet", "--allow-empty", "-m", "c1"]);
+        let c1 = git(repo, &["rev-parse", "HEAD"]);
+        let missing = "1111111111111111111111111111111111111111";
+        let read = |query: serde_json::Value| {
+            git_fixture!(
+                history_read,
+                &NodeSystem::new(),
+                &json!({"repository": repo, "budget_ms": 5000, "queries": [query]}),
+            )
+        };
+        for query in [
+            json!({"is_ancestor": [missing, c1]}),
+            json!({"is_ancestor": [c1, missing]}),
+            json!({"merge_base": [c1, missing]}),
+        ] {
+            let failure = read(query.clone()).expect_err("absent");
+            assert_eq!(failure.code, "git.commit_missing", "{query}");
+            assert_eq!(failure.detail, missing, "{query}");
+        }
+        assert_eq!(
+            read(json!({"is_ancestor": [c1, c1]}))
+                .expect("held")
+                .answers,
+            [Answer::Bool(true)]
+        );
+        // An alternate object store Git cannot reach writes a message: the repository fails to read, whatever it holds.
+        std::fs::write(
+            repo.join(".git/objects/info/alternates"),
+            "/nonexistent/objects\n",
+        )
+        .expect("alternates");
+        let failure = read(json!({"is_ancestor": [missing, c1]})).expect_err("unreadable");
+        assert_eq!(failure.code, CODE);
     }
 
     #[test]

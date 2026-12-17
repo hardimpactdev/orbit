@@ -230,25 +230,15 @@ async fn hub_state(
         return hub;
     }
     let instance = binding.and_then(|b| b.instance_id);
+    let observed = crate::wake::observe(host, task, status, binding).await;
+    hub.instance_state = observed.state;
+    hub.instance_id = observed.instance_id();
     if status.active() || instance.is_some() {
-        let Some((binding, id)) = binding.zip(instance) else {
+        // A missing, unreadable or mismatched task instance offers nothing.
+        let Some(facts) = observed.facts.as_ref() else {
             return hub;
         };
-        let Ok(Some(facts)) = host.instance(id).await else {
-            return hub;
-        };
-        if facts.id != id
-            || facts.project_id != task.project_id
-            || binding
-                .host
-                .as_ref()
-                .is_some_and(|node| node != &facts.node)
-            || facts.name != binding.name
-            || !facts.restricted
-            || facts.production
-        {
-            return hub;
-        }
+        let id = facts.id;
         hub.power = match facts.power.as_str() {
             "awake" => TaskPower::Awake,
             "asleep" => TaskPower::Asleep,
@@ -303,6 +293,9 @@ async fn hub_state(
     if let Some(approval) = crate::correction::offer(host, task).await {
         hub.available_actions.push(TaskAction::RequestChanges);
         hub.review_approval_id = Some(approval);
+    }
+    if crate::wake::offered(&observed, binding) {
+        hub.available_actions.push(TaskAction::Wake);
     }
     hub
 }

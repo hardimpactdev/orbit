@@ -1,6 +1,6 @@
 //! The command palette, Settings, the image viewer, and the sidebar's thread and draft menus.
 
-use gpui_kit::{App, AppContext as _, Context, Window};
+use gpui_kit::{App, AppContext as _, Context, FocusHandle, Window};
 
 use crate::sidebar::thread_menu::{
     DraftMenuState, MenuCursor, ThreadMenuAction, ThreadMenuAnchor, ThreadMenuState,
@@ -335,6 +335,80 @@ impl ConnApp {
             return false;
         };
         viewer.update(cx, |viewer, cx| viewer.handle_key(event, window, cx))
+    }
+
+    /// Opens the diagram viewer on a drawn Mermaid block. It takes the keyboard and gives it
+    /// back to `return_focus` (the block) when it closes.
+    pub(super) fn open_diagram_viewer(
+        &mut self,
+        block: crate::chat::markdown::DiagramBlock,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        use crate::chat::diagram_viewer::{DiagramOpen, DiagramViewer, DiagramViewerEvent};
+        // One viewer at a time: a second open replaces the first.
+        self.close_diagram_viewer(false, window, cx);
+        let return_focus = return_focus.or_else(|| Some(self.focus_handle.clone()));
+        let open = DiagramOpen {
+            block,
+            thread_id: self.layout.selected_thread_id.clone(),
+            return_focus,
+            reduce_transparency: self.reduce_transparency,
+        };
+        let tokens = self.tokens.clone();
+        let viewer = cx.new(|cx| DiagramViewer::new(open, tokens, window, cx));
+        let sub = cx.subscribe_in(
+            &viewer,
+            window,
+            |app, _viewer, event: &DiagramViewerEvent, window, cx| match event {
+                DiagramViewerEvent::Close => app.close_diagram_viewer(true, window, cx),
+            },
+        );
+        self.diagram_viewer_subscription = Some(sub);
+        self.diagram_viewer = Some(viewer);
+        self.sync_browser_visibility(cx);
+        cx.notify();
+    }
+
+    /// Closes the diagram viewer and draws its block inline again. `restore` gives the keyboard
+    /// back to the block; a thread switch skips that, as the block is gone.
+    pub(super) fn close_diagram_viewer(
+        &mut self,
+        restore: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(viewer) = self.diagram_viewer.take() else {
+            return;
+        };
+        self.diagram_viewer_subscription = None;
+        let focus = viewer.update(cx, |viewer, _| viewer.take_return_focus());
+        self.chat
+            .update(cx, |chat, cx| chat.diagram_viewer_closed(cx));
+        let focus = focus
+            .filter(|_| restore)
+            .unwrap_or_else(|| self.focus_handle.clone());
+        window.focus(&focus, cx);
+        self.sync_browser_visibility(cx);
+        cx.notify();
+    }
+
+    /// Routes a key to the open diagram viewer: Escape and zoom keys. Returns whether it was
+    /// used. The palette and Settings, opened on top of it, keep their own keys.
+    pub(super) fn handle_diagram_viewer_key(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        _window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.command_palette.is_some() || self.settings_modal.is_some() {
+            return false;
+        }
+        let Some(viewer) = self.diagram_viewer.clone() else {
+            return false;
+        };
+        viewer.update(cx, |viewer, cx| viewer.handle_key(event, cx))
     }
 
     /// Items of the open sidebar menu: a draft row's, or a thread's.

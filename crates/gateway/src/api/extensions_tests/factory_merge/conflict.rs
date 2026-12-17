@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::Method;
 
-use super::webhook::{conflict_node_order, conflict_task, flagged, operations};
+use super::webhook::{
+    conflict_node_order, conflict_task, flagged_publication, operations, park_refused,
+};
 use super::*;
 
 const KIND: &str = "tasks.resolve_conflicts";
@@ -351,11 +353,20 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         })).await;
         let check = operations("tasks.check").await.into_iter().find(|op| op.id != unchanged.id).unwrap();
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
+        // The approval publishes, and the failed publication parks the task under its task lock. The node holds that
+        // freeze-only sleep, so the park is known to have started before any retry.
+        let agent = s.bus.agent().unwrap();
+        let sleeps = || webhook::runs(&s, action::INSTANCE_SLEEP_FROZEN).len();
+        assert_eq!(sleeps(), 0);
+        agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "reviewer", json!({
             "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
         })).await;
-        flagged(&app, &s, task).await;
+        flagged_publication(&app, &s, task).await;
+        park_refused(&app, task, instance).await;
         let turns = webhook::runs(&s, rpc::kind::TASK_TURN).len();
+        let exports = || webhook::runs(&s, action::INSTANCE_TASK_EXPORT).len();
+        assert_eq!(exports(), 1);
 
         // An unrelated commit or a closed pull request stops the retry: nothing is pushed.
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(WRONG_CHECK);
@@ -380,6 +391,7 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(shown["data"]["attention"]["reason"], "publish_failed", "{shown}");
         assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
         assert_eq!(webhook::runs(&s, action::INSTANCE_CHECK).len(), 1);
+        assert_eq!(exports(), 2, "the retry ran the export again");
 
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
         let (status, body) = call(&s, Method::POST, &path(task), None).await;
@@ -393,6 +405,8 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
             .unwrap().scalar().await.unwrap().unwrap();
         assert_eq!(rounds, 1);
         assert!(github.lock().unwrap().queued.is_empty());
+        // Only the first failed publication parked: the retry and the completed round started no sleep.
+        assert_eq!((sleeps(), operations("instance.sleep").await.len()), (1, 1));
     })
     .await;
 }

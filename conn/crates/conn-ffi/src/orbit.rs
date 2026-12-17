@@ -57,7 +57,6 @@ async fn checked_bearer(expected: String, url: String, bearer: String) -> Bearer
     }
 }
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 const CLONE_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TASKS_LIMIT: u32 = 100;
 
@@ -1902,10 +1901,9 @@ impl ProfileChannelFeed {
     }
 }
 
-/// UniFFI handle to the Orbit Gateway client, NATS realtime follower, and Tokio runtime.
+/// UniFFI handle to the Orbit Gateway client, NATS realtime follower, and shared Tokio runtime handle.
 #[derive(uniffi::Object)]
 pub struct OrbitCore {
-    runtime: Option<tokio::runtime::Runtime>,
     runtime_handle: tokio::runtime::Handle,
     transport: Arc<dyn GatewayTransport>,
     realtime: Mutex<Option<RealtimeHandle>>,
@@ -1921,25 +1919,7 @@ impl fmt::Debug for OrbitCore {
 impl Drop for OrbitCore {
     fn drop(&mut self) {
         self.stop_realtime();
-        if let Some(runtime) = self.runtime.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                runtime.shutdown_background();
-            } else {
-                runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
-            }
-        }
     }
-}
-
-fn build_orbit_runtime() -> Result<tokio::runtime::Runtime, FfiError> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_name("conn-orbit-ffi")
-        .enable_all()
-        .build()
-        .map_err(|err| FfiError::Connection {
-            message: format!("failed to build orbit tokio runtime: {err}"),
-        })
 }
 
 fn new_idempotency_suffix() -> String {
@@ -1967,10 +1947,8 @@ impl OrbitCore {
     pub(crate) fn with_transport(
         transport: Arc<dyn GatewayTransport>,
     ) -> Result<Arc<Self>, FfiError> {
-        let runtime = build_orbit_runtime()?;
-        let runtime_handle = runtime.handle().clone();
+        let runtime_handle = crate::shared_runtime()?.handle().clone();
         Ok(Arc::new(Self {
-            runtime: Some(runtime),
             runtime_handle,
             transport,
             realtime: Mutex::new(None),
@@ -2363,10 +2341,8 @@ impl OrbitCore {
             Some(url) => OrbitGateway::with_base_url(url)?,
             None => OrbitGateway::new()?,
         };
-        let runtime = build_orbit_runtime()?;
-        let runtime_handle = runtime.handle().clone();
+        let runtime_handle = crate::shared_runtime()?.handle().clone();
         Ok(Arc::new(Self {
-            runtime: Some(runtime),
             runtime_handle,
             transport: Arc::new(gateway),
             realtime: Mutex::new(None),

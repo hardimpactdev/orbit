@@ -88,6 +88,17 @@ pub(super) fn foreign_state(name: &str, id: u64) -> bool {
         .is_some_and(|n| n != id)
 }
 
+/// The non-secret variables [`unit`] sets for the server, which `tasks.check` gives its command too. The model key reaches
+/// the server only through the drop-in's `EnvironmentFile`, never through these.
+pub(super) fn check_environment() -> [(&'static str, String); 4] {
+    [
+        ("HOME", HOME.to_owned()),
+        ("XDG_RUNTIME_DIR", format!("/run/user/{AGENT_UID}")),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", "true".to_owned()),
+        ("CARGO_BUILD_JOBS", CARGO_BUILD_JOBS.to_string()),
+    ]
+}
+
 /// What the Gateway sends for the Instance's server.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Conn {
@@ -138,6 +149,9 @@ fn label(l: &str) -> bool {
 }
 
 /// The unit that runs the server as `agent` from `<runtime_root>/conn-server/current/conn-server`.
+///
+/// The Incus proxy device (`conn`) only forwards TCP (`tcp:127.0.0.1:3773`), so `CONN_QUIC=0`
+/// stops the guest server from binding or advertising an unreachable loopback UDP listener.
 pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
     let binary = runtime_binary(s);
     format!(
@@ -145,6 +159,7 @@ pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
          Requires=user@{AGENT_UID}.service\n\n\
          [Service]\nUser={USER}\nEnvironment=HOME={HOME}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{AGENT_UID}\n\
          Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={CARGO_BUILD_JOBS}\n\
+         Environment=CONN_QUIC=0\n\
          WorkingDirectory={WORKSPACE}\nOOMPolicy=continue\n\
          ExecStart={binary} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
          ExecStartPost=/bin/sh -c 'i=0; while [ \"$i\" -lt 550 ]; do /usr/bin/curl -q --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:{PORT}{ENVIRONMENT_PATH} && exit 0; sleep 0.1; i=$((i+1)); done; exit 1'\nTimeoutStartSec=60\n\
@@ -1002,6 +1017,7 @@ mod tests {
             "Environment=XDG_RUNTIME_DIR=/run/user/2750",
             "Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true",
             "Environment=CARGO_BUILD_JOBS=2",
+            "Environment=CONN_QUIC=0",
         ] {
             assert!(
                 u.lines().any(|entry| entry == line),
@@ -1415,5 +1431,22 @@ mod tests {
             LEGACY_BINARY
         );
         fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn the_check_environment_is_the_units_own_and_holds_no_secret() {
+        let u = unit(&roles::tests::settings("orbit"), 12, &conn());
+        for (key, value) in check_environment() {
+            assert!(!key.contains("KEY") && !key.contains("TOKEN"), "{key}");
+            assert!(
+                u.lines()
+                    .any(|line| line == format!("Environment={key}={value}")),
+                "{key} in {u}"
+            );
+        }
+        assert!(
+            !u.contains("EnvironmentFile"),
+            "the model key stays in the drop-in"
+        );
     }
 }

@@ -2127,6 +2127,7 @@ impl Engine {
                 ..ThreadWrite::default()
             },
         );
+        self.forget_turns_cache(id);
         self.held.remove(id);
         self.recent.retain(|recent| recent != id);
         self.live_subagents.remove(id);
@@ -2164,9 +2165,21 @@ impl Engine {
                 ..ThreadWrite::default()
             },
         );
+        self.forget_turns_cache(id);
         if deleted && !self.open.iter().any(|open| open == id) {
             self.held.remove(id);
             self.recent.retain(|recent| recent != id);
+        }
+    }
+
+    fn forget_turns_cache(&self, id: &str) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let turns = self.turns_cache.clone();
+            let env = self.env.clone();
+            let tid = id.to_owned();
+            handle.spawn(async move {
+                let _ = turns.forget_thread(&env, &tid).await;
+            });
         }
     }
 }

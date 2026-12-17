@@ -2824,6 +2824,21 @@ fn validate_bundle_policy(
     check_plist("CFBundlePackageType", "APPL")?;
     check_plist("CFBundleShortVersionString", release_version)?;
     check_plist(bundle.source_commit_plist_key(), source_commit)?;
+    match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        Some(actual) if bundle.matches_icon_plist_value(actual) => {}
+        Some(_) => {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "Info.plist CFBundleIconFile does not match expected policy value",
+            ));
+        }
+        None => {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "Info.plist is missing required key CFBundleIconFile",
+            ));
+        }
+    }
 
     match (
         bundle.requires_signed_cef_runtime(),
@@ -2999,6 +3014,20 @@ fn validate_bundle_policy(
                     format!("{required}: required approved executable is missing from bundle"),
                 ));
             }
+        }
+    }
+
+    let required_icon = bundle.icon_relative_path();
+    match inventory.get(required_icon) {
+        Some(TreeEntry {
+            kind: EntryKind::File { size, .. },
+            ..
+        }) if *size > 0 => {}
+        _ => {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!("{required_icon}: required app icon file is missing or empty in bundle"),
+            ));
         }
     }
 
@@ -5594,6 +5623,7 @@ mod tests {
 <dict>
   <key>CFBundleIdentifier</key><string>{bundle_id}</string>
   <key>CFBundleExecutable</key><string>conn-server</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleName</key><string>Conn Server</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
@@ -5660,6 +5690,7 @@ mod tests {
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>conn-app</string>
+  <key>CFBundleIconFile</key><string>Conn</string>
   <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
   <key>CFBundleName</key><string>Conn GPUI</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -8796,5 +8827,211 @@ mod tests {
         )
         .expect_err("weak designated requirement must fail");
         assert_eq!(err.code(), error_code::VERIFY_FAILED);
+    }
+
+    #[test]
+    fn enforces_bundle_icon_plist_and_icns_file_for_station_and_commander() {
+        // 1. Station accepts `AppIcon.icns` suffix in CFBundleIconFile.
+        let station_suffix_plist = station_plist("com.nckrtl.conn-server").replace(
+            "<key>CFBundleIconFile</key><string>AppIcon</string>",
+            "<key>CFBundleIconFile</key><string>AppIcon.icns</string>",
+        );
+        let station_suffix_zip = station_zip_with_plist(&station_suffix_plist);
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &station_suffix_zip);
+        run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", station_suffix_zip),
+            &FakeRunner::new(),
+            &params,
+        )
+        .expect("Station with CFBundleIconFile=AppIcon.icns should succeed");
+
+        // 2. Station rejects missing or wrong CFBundleIconFile and missing/empty AppIcon.icns.
+        let station_missing_key =
+            station_zip_with_plist(&station_plist("com.nckrtl.conn-server").replace(
+                "\n  <key>CFBundleIconFile</key><string>AppIcon</string>",
+                "",
+            ));
+        let station_wrong_key =
+            station_zip_with_plist(&station_plist("com.nckrtl.conn-server").replace(
+                "<key>CFBundleIconFile</key><string>AppIcon</string>",
+                "<key>CFBundleIconFile</key><string>Conn</string>",
+            ));
+        let station_exe = fake_macho(b"conn-server-bin");
+        let good_station_plist = station_plist("com.nckrtl.conn-server");
+        let station_missing_icns = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_station_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &station_exe,
+            },
+        ]);
+        let station_empty_icns = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_station_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &station_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/AppIcon.icns",
+                unix_mode: 0o100_644,
+                data: &[],
+            },
+        ]);
+        for (label, zip) in [
+            ("station_missing_icon_key", station_missing_key),
+            ("station_wrong_icon_key", station_wrong_key),
+            ("station_missing_icns", station_missing_icns),
+            ("station_empty_icns", station_empty_icns),
+        ] {
+            let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+            let err = run(
+                &mini_root_host(),
+                &FakeObjects::with_input("sign-in-00000001", zip),
+                &FakeRunner::new(),
+                &params,
+            )
+            .expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+        }
+
+        // 3. Commander accepts `Conn.icns` suffix and rejects missing/wrong key or missing/empty Conn.icns.
+        let cef = fake_macho(b"conn-web-standalone-helper");
+        let good_gpui_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let gpui_suffix_zip = conn_gpui_zip_with_helpers(
+            &good_gpui_plist.replace(
+                "<key>CFBundleIconFile</key><string>Conn</string>",
+                "<key>CFBundleIconFile</key><string>Conn.icns</string>",
+            ),
+            true,
+            &cef,
+            &cef,
+        );
+        let params = order_json(
+            ApprovedBundle::ConnGpui,
+            conn_gpui_helpers(),
+            &gpui_suffix_zip,
+        );
+        run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", gpui_suffix_zip),
+            &FakeRunner::new(),
+            &params,
+        )
+        .expect("Commander with CFBundleIconFile=Conn.icns should succeed");
+
+        let gpui_missing_key = conn_gpui_zip_with_helpers(
+            &good_gpui_plist.replace("\n  <key>CFBundleIconFile</key><string>Conn</string>", ""),
+            true,
+            &cef,
+            &cef,
+        );
+        let gpui_wrong_key = conn_gpui_zip_with_helpers(
+            &good_gpui_plist.replace(
+                "<key>CFBundleIconFile</key><string>Conn</string>",
+                "<key>CFBundleIconFile</key><string>AppIcon</string>",
+            ),
+            true,
+            &cef,
+            &cef,
+        );
+        let app_exe = fake_macho(b"conn-app-bin");
+        let browser_exe = fake_macho(b"conn-browser-panel-bin");
+        let db_exe = fake_macho(b"conn-database-helper-bin");
+        let gpui_missing_icns = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_gpui_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-app",
+                unix_mode: 0o100_755,
+                data: &app_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+                unix_mode: 0o100_755,
+                data: &browser_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+                unix_mode: 0o100_755,
+                data: &db_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+                unix_mode: 0o100_755,
+                data: &cef,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                unix_mode: 0o100_755,
+                data: &cef,
+            },
+        ]);
+        let gpui_empty_icns = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_gpui_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-app",
+                unix_mode: 0o100_755,
+                data: &app_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+                unix_mode: 0o100_755,
+                data: &browser_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+                unix_mode: 0o100_755,
+                data: &db_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+                unix_mode: 0o100_755,
+                data: &cef,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                unix_mode: 0o100_755,
+                data: &cef,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Resources/Conn.icns",
+                unix_mode: 0o100_644,
+                data: &[],
+            },
+        ]);
+        for (label, zip) in [
+            ("gpui_missing_icon_key", gpui_missing_key),
+            ("gpui_wrong_icon_key", gpui_wrong_key),
+            ("gpui_missing_icns", gpui_missing_icns),
+            ("gpui_empty_icns", gpui_empty_icns),
+        ] {
+            let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+            let err = run(
+                &mini_root_host(),
+                &FakeObjects::with_input("sign-in-00000001", zip),
+                &FakeRunner::new(),
+                &params,
+            )
+            .expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+        }
     }
 }

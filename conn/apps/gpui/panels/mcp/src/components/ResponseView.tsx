@@ -9,16 +9,28 @@ import {
   prettyJsonText,
   type ResultBlock,
 } from "@/results";
-import { IconButton, Tabs } from "./Chrome";
+import { Tabs, Tool } from "./Chrome";
+import { JsonCode } from "./JsonCode";
 
 const ResultMarkdown = lazy(() => import("./ResultMarkdown"));
 
 function Block({ block, raw }: { block: ResultBlock; raw: boolean }) {
   const image = imageDataUrl(block);
   if (image) return <img src={image} alt={block.mimeType + " result"} />;
-  if (block.text === undefined) return <pre>{prettyJson(block.raw)}</pre>;
+  if (block.text === undefined)
+    return (
+      <pre>
+        <JsonCode code={prettyJson(block.raw)} />
+      </pre>
+    );
   const json = prettyJsonText(block.text);
-  if (json || raw) return <pre>{json ?? block.text}</pre>;
+  if (json)
+    return (
+      <pre>
+        <JsonCode code={json} />
+      </pre>
+    );
+  if (raw) return <pre>{block.text}</pre>;
   return (
     <Suspense fallback={<p>{block.text}</p>}>
       <ResultMarkdown text={block.text} />
@@ -56,76 +68,89 @@ export function ResponseView({
   if (result.hasStructuredContent) text.push(prettyJson(result.structuredContent));
   const copyText = tab === "JSON" || rawReply || !text.length ? json : text.join("\n\n");
   const canFormat = result.blocks.some((b) => b.text && !prettyJsonText(b.text));
+  const copied = copyStatus === "Copied";
   return (
-    <section className="result">
+    <section className="mcp-result">
       <Tabs
         label="Response"
         active={tab}
-        onSelect={setTab}
+        onSelect={(next) => {
+          setTab(next);
+          setCopyStatus("");
+        }}
         items={[{ id: "Result" }, { id: "JSON" }]}
         trailing={
-          <small>
-            {result.isError && (
-              <b role="alert" className="error-badge">
-                Error
-              </b>
-            )}
+          <span className="mcp-call-status">
+            {result.isError && <span role="alert">Error</span>}
             {formatMs(durationMs)}
-          </small>
+          </span>
         }
       />
-      <div className="response-body">
-        <div className="result-scroll">
+      <div className="mcp-result-body">
+        <div className="mcp-result-actions mcp-tools">
+          {tab === "Result" && canFormat && (
+            <Tool
+              label={raw ? "Show formatted" : "Show raw Markdown"}
+              icon={raw ? "list" : "file-code"}
+              pressed={raw}
+              onClick={() => setRaw(!raw)}
+            />
+          )}
+          <Tool
+            icon={copied ? "check" : "copy"}
+            label={copyStatus || (tab === "JSON" ? "Copy JSON" : "Copy raw text")}
+            onClick={() => {
+              void (navigator.clipboard?.writeText(copyText) ?? Promise.reject()).then(
+                () => setCopyStatus("Copied"),
+                () => setCopyStatus("Clipboard unavailable"),
+              );
+            }}
+          />
+          <span className="mcp-sr-only" role="status">
+            {copyStatus}
+          </span>
+        </div>
+        <div className="mcp-output">
           {tab === "JSON" ? (
-            <pre>{json}</pre>
+            <pre>
+              <JsonCode code={json} />
+            </pre>
           ) : (
-            <div className="blocks">
+            <>
               {rawReply && (
                 <div role="alert">
                   <p>
                     The reply contains numbers this page cannot represent exactly. Exact host reply
                   </p>
-                  <pre>{rawReply}</pre>
+                  <pre>
+                    <JsonCode code={rawReply} />
+                  </pre>
                 </div>
               )}
               {result.blocks.map((block, i) => (
-                <div key={block.id}>
-                  {roles[i] && <small>{roles[i]}</small>}
+                <div key={block.id} className="mcp-block">
+                  {roles[i] && <span className="mcp-message-role">{roles[i]}</span>}
+                  {block.uri && (
+                    <p>
+                      {block.uri}
+                      {block.mimeType && " · " + block.mimeType}
+                    </p>
+                  )}
                   <Block block={block} raw={raw} />
                 </div>
               ))}
               {result.hasStructuredContent && (
-                <div>
-                  <small>Structured content</small>
-                  <pre>{prettyJson(result.structuredContent)}</pre>
+                <div className="mcp-block">
+                  <p>Structured content</p>
+                  <pre>
+                    <JsonCode code={prettyJson(result.structuredContent)} />
+                  </pre>
                 </div>
               )}
               {!text.length && <p>The server returned no content.</p>}
-            </div>
+            </>
           )}
         </div>
-        <div className="result-controls">
-          <div className="pill">
-            {tab === "Result" && canFormat && (
-              <IconButton
-                label={raw ? "Show formatted" : "Show raw Markdown"}
-                icon="code"
-                onClick={() => setRaw(!raw)}
-              />
-            )}
-            <IconButton
-              icon={copyStatus === "Copied" ? "check" : "copy"}
-              label={tab === "JSON" ? "Copy JSON" : "Copy raw text"}
-              onClick={() => {
-                void (navigator.clipboard?.writeText(copyText) ?? Promise.reject()).then(
-                  () => setCopyStatus("Copied"),
-                  () => setCopyStatus("Clipboard unavailable"),
-                );
-              }}
-            />
-          </div>
-        </div>
-        {copyStatus && <small role="status">{copyStatus}</small>}
       </div>
     </section>
   );

@@ -235,6 +235,7 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/tasks/{}/resolve-conflicts",
         "tasks.resolve_conflicts",
     ),
+    endpoint("POST", "/api/v1/tasks/{}/wake", "tasks.wake"),
     endpoint("PUT", "/api/v1/ci/runners/{}", "ci.runners_reconcile"),
     endpoint("POST", "/api/v1/ci/scaleset/proof", "ci.scaleset_proof"),
     endpoint(

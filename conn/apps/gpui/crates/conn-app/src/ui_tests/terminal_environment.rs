@@ -160,10 +160,9 @@ impl ScriptedServer {
             let control = control.clone();
             tokio::spawn(async move {
                 while let Ok((tcp, _)) = listener.accept().await {
-                    let socket = sockets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     tokio::spawn(scripted_socket(
                         tcp,
-                        socket,
+                        sockets.clone(),
                         control.subscribe(),
                         heard_tx.clone(),
                         history.clone(),
@@ -237,7 +236,7 @@ fn terminal_event(kind: &str, extra: Value) -> Value {
 
 async fn scripted_socket(
     tcp: tokio::net::TcpStream,
-    socket: usize,
+    sockets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     mut control: tokio::sync::broadcast::Receiver<Control>,
     heard: std::sync::mpsc::Sender<(usize, String, Value)>,
     history: std::sync::Arc<std::sync::Mutex<String>>,
@@ -248,6 +247,7 @@ async fn scripted_socket(
     let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
         return;
     };
+    let socket = sockets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut attach_id = None;
     loop {
         let chunk = |request_id, event| {

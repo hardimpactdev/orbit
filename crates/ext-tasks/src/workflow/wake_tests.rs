@@ -57,6 +57,8 @@ struct Fake {
     /// While set, a usage reading waits for it, as one a slow Conn Server answers; and how many readings started.
     metrics_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     metrics_reads: std::sync::atomic::AtomicUsize,
+    /// What a usage reading answers, while set; otherwise Conn has no metrics.
+    metrics_reply: Mutex<Option<orbit_proto::rpc::TaskMetricsReply>>,
     /// Lock keys another request holds now: `try_lock` refuses them, as the Gateway does.
     busy: Mutex<Vec<String>>,
     calls: Mutex<Vec<&'static str>>,
@@ -201,7 +203,8 @@ impl Transactions for Fake {
 )]
 impl Host for Fake {
     fn database(&self) -> HostResult<Connection> {
-        unreachable!("database")
+        // Read only for the AI Router's guard marker; these task Instances carry no guard.
+        laravel::db::default_connection().map_err(|_| Refusal::new(500, "internal", "No database."))
     }
 
     fn nats(&self) -> HostResult<async_nats::Client> {
@@ -224,7 +227,9 @@ impl Host for Fake {
         &'a self,
         caller: &'a orbit_extension::Caller,
     ) -> BoxFuture<'a, HostResult<bool>> {
-        unreachable!("gateway_access")
+        // Only the operator node has Gateway access here.
+        let allowed = caller.node() == Some("operator");
+        Box::pin(async move { Ok(allowed) })
     }
 
     fn private_route_tls<'a>(
@@ -368,6 +373,14 @@ impl Host for Fake {
         })
     }
 
+    fn instance_named<'a>(
+        &'a self,
+        _project: i64,
+        _name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn instance_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,
@@ -438,6 +451,9 @@ impl Host for Fake {
             let gate = self.metrics_gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 gate.notified().await;
+            }
+            if let Some(reply) = self.metrics_reply.lock().unwrap().clone() {
+                return Ok(reply);
             }
             Err(Refusal::conflict(
                 "conn.instance_unavailable",
@@ -749,7 +765,14 @@ impl Host for Fake {
         &self,
         id: Uuid,
     ) -> BoxFuture<'_, HostResult<Option<axum::response::Response>>> {
-        unreachable!("accepted_operation")
+        Box::pin(async move {
+            Ok(self.find(id).map(|facts| {
+                axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::ACCEPTED,
+                    axum::Json(json!({"data": {"id": facts.id, "kind": facts.kind}})),
+                ))
+            }))
+        })
     }
 
     fn start_internal_operation(
@@ -773,6 +796,47 @@ impl Host for Fake {
                 error: None,
                 error_code: None,
             };
+            self.operations.lock().unwrap().push(Run {
+                facts: facts.clone(),
+                job: Some(laravel::task::spawn(job)),
+            });
+            Ok(facts)
+        })
+    }
+
+    fn start_admitted_internal_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        admit: AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            let mut facts = OperationFacts {
+                id: Uuid::new_v4(),
+                kind: kind.into(),
+                node: "dev".into(),
+                status: OperationStatus::Running,
+                error: None,
+                error_code: None,
+            };
+            // As the Gateway does, `admit` writes in one transaction that rolls back whole when it refuses.
+            if let Err(refusal) = crate::tasks::transaction(admit(facts.id)).await {
+                facts.status = OperationStatus::Failed;
+                facts.error = Some(refusal.message.clone());
+                facts.error_code = Some(refusal.code.to_owned());
+                self.operations
+                    .lock()
+                    .unwrap()
+                    .push(Run { facts, job: None });
+                return Err(refusal);
+            }
+            // The Operation holds its lock until its job ends.
+            let job = Box::pin(async move {
+                let result = job.await.map(drop);
+                drop(lock);
+                result
+            });
             self.operations.lock().unwrap().push(Run {
                 facts: facts.clone(),
                 job: Some(laravel::task::spawn(job)),
@@ -1929,6 +1993,92 @@ async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and
     assert_eq!(prompts[0], prompts[1]);
 }
 
+/// The Operation ID a `task:wake` answer names.
+async fn answered(response: axum::response::Response) -> Uuid {
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["data"]["kind"], wake::KIND, "{body}");
+    body["data"]["id"].as_str().unwrap().parse().unwrap()
+}
+
+fn operator() -> orbit_extension::Caller {
+    orbit_extension::Caller::Node("operator".into())
+}
+
+fn explicit(request: Uuid) -> wake::Input {
+    wake::Input {
+        request_id: request,
+        instance_id: INSTANCE,
+    }
+}
+
+fn wake_operations(fake: &Fake) -> usize {
+    fake.operations
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|run| run.facts.kind == wake::KIND)
+        .count()
+}
+
+/// An explicit `task:wake` and a step's automatic wake share the task's one `tasks.wake` Operation, whichever comes
+/// first: one wake reaches the node, and the step's round is sent once the shared wake ends.
+#[laravel::test(app = app)]
+async fn task_wake_and_an_automatic_wake_share_one_operation(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let host = fake.host();
+
+    // The explicit request starts the wake; the node is still carrying it out.
+    let first = answered(
+        wake::explicit(
+            Arc::clone(&host),
+            &operator(),
+            group.id,
+            explicit(Uuid::new_v4()),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    // A step that needs the task instance meanwhile records its wake request and joins the running wake.
+    feedback_round(&host, &group).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    // A second explicit request with a new request_id gets the same running Operation.
+    let second = answered(
+        wake::explicit(
+            Arc::clone(&host),
+            &operator(),
+            group.id,
+            explicit(Uuid::new_v4()),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(first, second);
+    assert_eq!(wake_operations(&fake), 1);
+
+    gate.notify_one();
+    *fake.gate.lock().unwrap() = None;
+    woken(&fake).await;
+    // One wake, then the step's round: the step resumed when the shared wake ended.
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert_eq!(wake_operations(&fake), 1);
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+}
+
 fn sample_usage(thread: &str, turns: u64, turns_without_usage: u64, output_tokens: u64) -> Usage {
     Usage {
         thread_id: thread.into(),
@@ -2348,6 +2498,71 @@ async fn wake_respects_task_slots_when_full_and_wakes_once_a_slot_opens(_app: Ap
     ));
 }
 
+/// A wake only `task:wake` asked for wakes the task instance and changes nothing else: no turn, no cleared flag, no
+/// park, and the workflow stays as it was. Its `request_id` replays it; another task cannot use that `request_id`.
+#[laravel::test(app = app)]
+async fn task_wake_alone_resumes_nothing_and_replays_by_request_id(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::WakeFailed,
+        Some("An earlier wake failed."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let before = store::workflow(group.id).await.unwrap().unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+
+    let first = answered(
+        wake::explicit(Arc::clone(&host), &operator(), group.id, explicit(request))
+            .await
+            .unwrap(),
+    )
+    .await;
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    assert_eq!(fake.power(), "awake");
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::WakeFailed));
+    assert_eq!(
+        tasks::status_of(&task).unwrap(),
+        TaskStatus::WaitingForReview
+    );
+    assert_eq!(
+        format!("{:?}", store::workflow(group.id).await.unwrap().unwrap()),
+        format!("{before:?}")
+    );
+
+    // The same request_id replays the Operation and wakes nothing again.
+    let again = answered(
+        wake::explicit(Arc::clone(&host), &operator(), group.id, explicit(request))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(again, first);
+    assert_eq!(wake_operations(&fake), 1);
+    // Read access alone never wakes: a caller without Gateway access is refused before anything is recorded.
+    let refused = wake::explicit(
+        Arc::clone(&host),
+        &orbit_extension::Caller::Node("reader".into()),
+        group.id,
+        explicit(Uuid::new_v4()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code),
+        (403, "node_access.required")
+    );
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    assert_eq!(wake_operations(&fake), 1);
+}
+
 #[laravel::test(app = app)]
 async fn deferred_wake_claims_freed_slot_ahead_of_linux_queue_without_oversubscribing(
     _app: Application,
@@ -2468,6 +2683,106 @@ mod park_tests;
 
 #[path = "publication_tests.rs"]
 mod publication_tests;
+
+/// A `task:wake` wake whose task instance was replaced after the request was accepted and before its job ran sends
+/// nothing to the node and fails with `tasks.instance_unavailable`; the task keeps no running wake.
+#[laravel::test(app = app)]
+async fn task_wake_job_refuses_a_task_instance_replaced_before_it_ran(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    tasks_store::set_wake_operation(group.id, Some(&Uuid::new_v4().to_string()))
+        .await
+        .unwrap();
+
+    let error = wake::wake_job(&host, group.id, Some(INSTANCE + 1))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "tasks.instance_unavailable");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert_eq!(tasks_store::wake_operation(group.id).await.unwrap(), None);
+
+    // The task instance the request named still is the task's: the same job wakes it.
+    wake::wake_job(&host, group.id, Some(INSTANCE))
+        .await
+        .unwrap();
+    assert_eq!(fake.calls(), ["instance_wake"]);
+}
+
+/// A workflow checkpoint (here the task's completion) still pulls each agent's metrics through Conn, stores them and
+/// prices usage that Conn did not cost from the model price in force. Reads never pull (see the Gateway's read tests).
+#[laravel::test(app = app)]
+async fn a_checkpoint_pulls_metrics_and_estimates_their_cost(_app: Application) {
+    let group = task_with_instance().await;
+    let agent = store::agent_for(
+        group.id,
+        group.id,
+        Role::Implementer,
+        AgentScope::PerTaskGroup,
+    )
+    .await
+    .unwrap();
+    store::accept(
+        agent,
+        &orbit_extension::AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "thread".into(),
+            run_id: "run".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let fake = fake("awake").await;
+    let tokens = |input, output| orbit_proto::conn::Tokens {
+        input_tokens: input,
+        cached_input_tokens: 0,
+        cache_creation_tokens: 0,
+        output_tokens: output,
+        reasoning_tokens: 0,
+        other_input_tokens: 0,
+        other_output_tokens: 0,
+        turns: 1,
+    };
+    *fake.metrics_reply.lock().unwrap() = Some(orbit_proto::rpc::TaskMetricsReply {
+        usage: Ok(Usage {
+            thread_id: "thread".into(),
+            totals: tokens(1_000_000, 100_000),
+            models: vec![orbit_proto::conn::ModelUsage {
+                provider: "codex".into(),
+                model: "gpt-6.2-sol".into(),
+                tokens: tokens(1_000_000, 100_000),
+            }],
+            turns_without_usage: 0,
+            cost_usd: None,
+            cost_source: orbit_proto::conn::CostSource::Unreported,
+        }),
+        line_diff: Ok(LineDiff {
+            thread_id: "thread".into(),
+            turns: 1,
+            files: 1,
+            additions: 3,
+            deletions: 1,
+        }),
+    });
+    let host = fake.host();
+
+    complete(&*host, group.id, u64::try_from(INSTANCE).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let agents = store::agents(group.id, None).await.unwrap();
+    let usage = agents[0]
+        .usage
+        .as_ref()
+        .expect("the checkpoint stored usage");
+    assert_eq!(usage.cost_source, orbit_proto::conn::CostSource::Estimated);
+    // 1M uncached input at 2 USD and 0.1M output at 10 USD per million tokens.
+    assert!((usage.cost_usd.unwrap() - 3.0).abs() < 1e-9, "{usage:?}");
+    assert_eq!(agents[0].line_diff.as_ref().unwrap().additions, 3);
+}
 
 /// The handoff ID a dispatched prompt names, checked against the exact command it prints.
 fn handoff_in(prompt: &str) -> String {
@@ -2594,4 +2909,143 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
         "{message}"
     );
     assert_eq!(fake.prompts.lock().unwrap().len(), 2, "one nudge only");
+}
+
+/// Reservations of node task slots for wakes that have not reached the node yet, on the Fake's node.
+async fn reserved_slots(host: &Arc<dyn Host>) -> usize {
+    wake::unrecorded_in_flight_on(&**host, "dev").await.unwrap()
+}
+
+async fn explicit_request(host: &Arc<dyn Host>, group: i64, request: Uuid) -> HostResult<Uuid> {
+    match wake::explicit(Arc::clone(host), &operator(), group, explicit(request)).await {
+        Ok(response) => Ok(answered(response).await),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// `task:wake` takes a node task slot like Orbit's own wake: on a full Linux node it is refused with
+/// `instance.task_capacity_reached` and nothing is woken, recorded or reserved, and no turn starts; a repeat changes
+/// nothing. Once a slot is free the same `request_id` wakes the task instance once, and replaying it reserves and wakes
+/// nothing more.
+#[laravel::test(app = app)]
+async fn task_wake_takes_a_node_task_slot_and_a_full_node_refuses_it(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let before = store::workflow(group.id).await.unwrap().unwrap();
+    let fake = fake("asleep").await;
+    *fake.node_task_slots.lock().unwrap() = Some(1);
+    *fake.awake_task_copies.lock().unwrap() = 1;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+
+    for _ in 0..2 {
+        let refused = explicit_request(&host, group.id, request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code),
+            (409, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+        );
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        assert_eq!(wake_operations(&fake), 0);
+        assert_eq!(reserved_slots(&host).await, 0);
+        assert!(
+            tasks_store::wake_request(&request.to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(tasks_store::wake_operation(group.id).await.unwrap(), None);
+    }
+    assert_eq!(fake.power(), "asleep");
+    assert_eq!(
+        format!("{:?}", store::workflow(group.id).await.unwrap().unwrap()),
+        format!("{before:?}")
+    );
+
+    // A slot is free now: the same request wakes the task instance once.
+    *fake.awake_task_copies.lock().unwrap() = 0;
+    let first = explicit_request(&host, group.id, request).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(reserved_slots(&host).await, 0);
+    for _ in 0..2 {
+        assert_eq!(
+            explicit_request(&host, group.id, request).await.unwrap(),
+            first
+        );
+    }
+    assert_eq!(fake.calls(), ["instance_wake"], "a replay wakes nothing");
+    assert_eq!(wake_operations(&fake), 1);
+    assert_eq!(reserved_slots(&host).await, 0, "a replay reserves nothing");
+}
+
+/// The slot a `task:wake` reserved is released when its admission rolls back (nothing was dispatched) and when the node
+/// wake fails, so the node's capacity is not lost: a later request on the one-slot node wakes the task instance once.
+#[laravel::test(app = app)]
+async fn task_wake_releases_its_node_task_slot_on_a_failed_admission_or_wake(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    *fake.node_task_slots.lock().unwrap() = Some(1);
+    *fake.awake_task_copies.lock().unwrap() = 0;
+    let host = fake.host();
+    let database = laravel::db::default_connection().unwrap();
+
+    // The request row cannot be written: the admission rolls back with nothing dispatched or reserved.
+    database
+        .query("CREATE TRIGGER t202_fail BEFORE INSERT ON task_wake_requests BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+        .statement()
+        .await
+        .unwrap();
+    let request = Uuid::new_v4();
+    explicit_request(&host, group.id, request)
+        .await
+        .unwrap_err();
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert_eq!(reserved_slots(&host).await, 0);
+    assert_eq!(tasks_store::wake_operation(group.id).await.unwrap(), None);
+    database
+        .query("DROP TRIGGER t202_fail")
+        .statement()
+        .await
+        .unwrap();
+
+    // The node wake fails: the Operation fails and the slot is free again.
+    *fake.wake_error.lock().unwrap() = Some("The node is offline.".into());
+    explicit_request(&host, group.id, request).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    assert_eq!(fake.power(), "asleep");
+    assert_eq!(reserved_slots(&host).await, 0);
+
+    // The node is back: a fresh request takes the free slot and wakes the task instance once.
+    *fake.wake_error.lock().unwrap() = None;
+    explicit_request(&host, group.id, Uuid::new_v4())
+        .await
+        .unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "instance_wake"]);
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(reserved_slots(&host).await, 0);
+}
+
+/// A task instance that is already awake needs no slot: on a full node `task:wake` still answers `already_awake` and
+/// sends nothing.
+#[laravel::test(app = app)]
+async fn task_wake_of_an_awake_task_instance_needs_no_node_task_slot(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    *fake.node_task_slots.lock().unwrap() = Some(1);
+    *fake.awake_task_copies.lock().unwrap() = 1;
+    let host = fake.host();
+
+    explicit_request(&host, group.id, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert_eq!(wake_operations(&fake), 1);
+    assert_eq!(reserved_slots(&host).await, 0);
 }

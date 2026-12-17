@@ -65,7 +65,8 @@ pub(super) async fn agent_for(
         AgentScope::PerSubtask => work,
         AgentScope::PerTaskGroup => task,
     };
-    let (provider, model, effort) = role.profile();
+    let project = crate::tasks::find(task).await?.project_id;
+    let (selection, _) = crate::roles::effective(task, project, role).await?;
     sql("INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'idle', ?8)
             ON CONFLICT (task_id, scope_id, role) DO UPDATE SET state = 'idle'
@@ -74,9 +75,9 @@ pub(super) async fn agent_for(
         .bind(scope_id)
         .bind(role.as_str())
         .bind(scope.as_str())
-        .bind(provider)
-        .bind(model)
-        .bind(effort)
+        .bind(&selection.provider)
+        .bind(&selection.model)
+        .bind(selection.effort.as_deref().unwrap_or_default())
         .bind(ts(Utc::now()))
         .scalar::<i64>()
         .await.map_err(crate::database_error)?
@@ -144,6 +145,25 @@ pub(super) async fn accept(agent: i64, accepted: &AcceptedTaskTurn) -> HostResul
         .bind(&accepted.thread_id)
         .statement()
         .await.map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Sets the selection an agent without a conversation launches with. No turn ran on its earlier selection.
+pub(crate) async fn relaunch_selection(
+    agent: i64,
+    selection: &crate::roles::Selection,
+) -> HostResult<()> {
+    sql(
+        "UPDATE task_agents SET provider = ?2, model = ?3, effort = ?4
+         WHERE id = ?1 AND conversation_id IS NULL",
+    )?
+    .bind(agent)
+    .bind(&selection.provider)
+    .bind(&selection.model)
+    .bind(selection.effort.as_deref().unwrap_or_default())
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
     Ok(())
 }
 
@@ -308,7 +328,7 @@ pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Che
     .transpose()
 }
 
-pub(super) fn invalid_record(error: impl std::fmt::Display) -> Refusal {
+pub(crate) fn invalid_record(error: impl std::fmt::Display) -> Refusal {
     crate::database_error(laravel::Error::msg(error.to_string()))
 }
 

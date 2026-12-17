@@ -261,7 +261,8 @@ fn invalid_session_ttl() -> Response {
 }
 
 /// `POST /api/auth/pairing-token`: a one-time link with the standard scopes or the ones named,
-/// each of which the caller must hold. Orbit's Gateway creates its device links here.
+/// each of which the caller must hold. Orbit's Gateway creates its device links here. A
+/// request with `access` or `purpose` (peer-link codes included) is refused.
 pub async fn pairing_token(
     Extension(principal): Extension<Principal>,
     body: Option<Json<PairingTokenRequest>>,
@@ -288,40 +289,9 @@ fn pairing_token_blocking(
             None => return invalid_session_ttl(),
         },
     };
-    // A peer-link code (`peerLinkPairingCodes`): the scopes its access needs, spent only by a link.
-    if let (Some(access), Some("peer-link")) =
-        (request.access.as_deref(), request.purpose.as_deref())
-        && auth::is_mcp_access(access)
-    {
-        if let Some(missing) = auth::mcp_client_scopes(access)
-            .iter()
-            .find(|s| !principal.has_scope(s))
-        {
-            return scope_required(missing);
-        }
-        let label = request.label.filter(|l| !l.trim().is_empty());
-        let issued = match state
-            .auth
-            .issue_peer_link_pairing(access, label, session_ttl_ms)
-        {
-            Ok(issued) => issued,
-            Err(e) => return internal("pairing_credential_issuance_failed", e),
-        };
-        let mut body = json!({
-            "id": issued.id,
-            "credential": issued.code,
-            "expiresAt": iso_from_ms(issued.expires_at_ms),
-            "access": access,
-            "purpose": "peer-link",
-        });
-        if let Some(label) = issued.label {
-            body["label"] = json!(label);
-        }
-        return no_store(Json(body).into_response());
-    }
-    // MCP approval codes (`access` alone) are not served: only peer-link codes are. A
-    // `purpose` without its `access` matches no branch of `AuthCreatePairingCredentialInput`,
-    // so it is refused too, never issued as an ordinary pairing code.
+    // No purpose-bound code is served: not an MCP approval code (`access` alone), and not a
+    // peer-link code (`purpose: "peer-link"`; Station offers no peer-link pairing). Any
+    // `access` or `purpose` is refused, never issued as an ordinary pairing code.
     if request.access.is_some() || request.purpose.is_some() {
         return error(
             StatusCode::BAD_REQUEST,

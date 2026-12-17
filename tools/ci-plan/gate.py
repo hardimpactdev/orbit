@@ -59,8 +59,8 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
         problems.append(f"plan: {result('plan') or 'absent'}")
     if event == "push" and STATION_CHECK_JOB in selected:
         problems.append(f"{STATION_CHECK_JOB}: a push never runs it in ci.yml (station-linux.yml builds main)")
-    if proved and event != "push":
-        problems.append(f"a tree proof is only reused by a push, not a {event} run")
+    if proved and event not in ("push", "merge_group"):
+        problems.append(f"a tree proof is only reused by a push or merge_group, not a {event} run")
     expected = set() if proved else set(selected)
     for job in CHECK_JOBS:
         state = result(job)

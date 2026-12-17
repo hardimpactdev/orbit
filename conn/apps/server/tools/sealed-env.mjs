@@ -207,6 +207,8 @@ export const RUN_KNOBS = [
   "CONN_PROTO_V3", "CONN_QUIC", "CONN_QUIC_PORT",
   // Track 2B storage engine toggles (ThreadActor + 4-table turn-blob SQLite sink).
   "CONN_TURN_STORE", "CONN_DRAFT_FLUSH_MS",
+  // Track 2C tiered cold pack store & 14-day retention toggles.
+  "CONN_RETENTION_DAYS", "CONN_COLD_MAX_BYTES",
 ];
 
 /** What the cargo runner sets itself, whatever the shell has. */

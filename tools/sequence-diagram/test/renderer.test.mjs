@@ -95,7 +95,12 @@ for (const site of ['docs', 'conn/docs']) {
 
 test('remote delegation draws two self-loops, a follower loop and five activations', () => {
   const { svg, steps } = api.renderSvg(read('conn/docs/flows/remote-subagent.mmd'));
-  assert.equal(steps.length, 15);
+  assert.equal(steps.length, 14);
+  // Orbit's held session is the only route; the stored peer-link branch was retired in 2B-7.
+  assert.deepEqual(Array.from(steps.slice(0, 4), (s) => s.main), [
+    'Call delegate_task', 'Resolve held session', 'Target URL & held bearer', 'Launch remote child thread',
+  ]);
+  assert.doesNotMatch(svg, /Reuse stored link token|Stored manual link|peer-links\.json|link-orbit/);
   assert.equal(count(svg, 'class="edge loop"'), 2);
   assert.equal(count(svg, '<line class="edge'), 12);
   assert.equal(count(svg, 'class="act"'), 5);

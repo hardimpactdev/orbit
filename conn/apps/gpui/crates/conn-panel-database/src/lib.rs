@@ -26,14 +26,15 @@ use conn_database::api::{
 use conn_database::{DatabaseColumn, DatabaseHelperClient};
 use conn_desktop::vault::{VaultClient, VaultErrorKind};
 use conn_theme::Tokens;
+use gpui_kit::Focusable as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Bounds, Context, Entity, FontWeight, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled, Subscription, Window,
-    canvas, div, px, relative,
+    AnyElement, Bounds, BoxShadow, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled, Subscription,
+    Window, canvas, div, point, px, relative,
 };
 
 use self::form::ConnectionFormState;
@@ -46,31 +47,37 @@ use self::store::{
 };
 use self::vault_bridge::{VaultCredentialResolver, panel_connection_from_vault};
 use self::views::{
-    ConnectionMenuView, menu_wanted_height, render_connection_alert, render_connection_menu,
-    render_rows_grid, render_structure_list,
+    ConnectionMenuView, ResultTab, hover_fill, line, menu_wanted_height, raised,
+    render_connection_alert, render_connection_menu, render_notice, render_result_tabs,
+    render_rows_grid, render_structure_list, selected_fill,
 };
 use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::chrome::{
-    self, ConnTooltipExt as _, ICON_BUTTON_GLYPH_PX, ROW_PAD_START_PX, SectionTab,
-    UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+    self, ConnTooltipExt as _, ICON_BUTTON_GLYPH_PX, ROW_PAD_START_PX, UI_LINE_HEIGHT_PX,
+    UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
-use conn_ui::icons::superhero_icon;
+use conn_ui::empty_state::{self, EmptyState};
+use conn_ui::icons::{self, superhero_icon};
 use conn_ui::theme::MONO_FONT;
 
 /// Maximum width of the responsive table sidebar.
 const TABLE_LIST_WIDTH_PX: f32 = 208.0;
-/// Height of the results section switcher.
-const RESULT_TABS_HEIGHT_PX: f32 = 44.0;
 /// Height of the SQL editor, including the result duration.
 const SQL_EDITOR_HEIGHT_PX: f32 = 96.0;
 /// Outer left padding of the SQL editor; with the editor's own inset the text sits 16px in.
 const SQL_EDITOR_PAD_START_PX: f32 = 3.0;
-/// Top padding of the SQL editor so its first line centres on the table search text.
-const SQL_EDITOR_PAD_TOP_PX: f32 = 7.0;
+/// Top padding of the SQL editor: with the editor's own inset the first line's box starts 12px
+/// down, as `.lab-db-sql`'s does.
+const SQL_EDITOR_PAD_TOP_PX: f32 = 3.5;
 /// Placeholder shown in the SQL editor (`DatabasePanel.tsx`).
 const SQL_PLACEHOLDER: &str = "select * from users limit 100";
 const PILL_RADIUS_PX: f32 = 9999.0;
+/// A disabled button (`button:disabled` in the lab's `desktop.css`).
+const DISABLED_OPACITY: f32 = 0.35;
+/// `.lab-db-results p` and `.lab-db-table-list p` (`.panel p`): 12px in, under a 13px margin.
+const HINT_PAD_X_PX: f32 = 12.0;
+const HINT_MARGIN_TOP_PX: f32 = 13.0;
 /// The remembered connection of a project the user disconnected. It is kept in `database.json`
 /// so the empty state also shows after a restart (`select("")` in the desktop lab).
 const DISCONNECTED: &str = "";
@@ -1094,7 +1101,17 @@ impl DatabasePanel {
         let entity = cx.entity();
         let fg = to_hsla(tokens.foreground);
         let muted = to_hsla(tokens.muted_foreground);
-        let hover = to_hsla(tokens.shell_highlight);
+        let hover = hover_fill(tokens);
+        // `.lab-db-picker`: Vault's mark for a Vault database, else the database glyph, both in
+        // the text colour like the name and the chevron.
+        let leading: AnyElement = match selected
+            .filter(|conn| conn.source == ConnectionSource::Vault)
+            .and_then(|_| icons::vault_mark(16.0))
+        {
+            Some(mark) => mark,
+            None => superhero_icon("superhero/database.svg", ICON_BUTTON_GLYPH_PX, fg)
+                .into_any_element(),
+        };
 
         let mut trigger = chrome::toolbar_group(tokens)
             .id("db-connection-trigger")
@@ -1112,12 +1129,13 @@ impl DatabasePanel {
             .gap(px(6.0))
             .items_center()
             .rounded(px(PILL_RADIUS_PX))
+            .bg(raised(tokens))
+            .border_color(line(tokens))
             .aria_expanded(self.menu_open)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .cursor_pointer()
             .text_size(px(UI_TEXT_PX))
             .line_height(px(UI_LINE_HEIGHT_PX))
-            .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
             .hover(move |s| s.bg(hover))
             .on_click({
@@ -1126,15 +1144,17 @@ impl DatabasePanel {
                     entity.update(cx, |panel, cx| panel.toggle_menu(window, cx));
                 }
             })
-            .child(superhero_icon(
-                "superhero/database.svg",
-                ICON_BUTTON_GLYPH_PX,
-                muted,
-            ))
-            .child(div().min_w_0().truncate().child(selected.map_or_else(
-                || "Choose a connection".to_owned(),
-                |conn| conn.name.clone(),
-            )));
+            .child(leading)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(selected.map_or_else(
+                        || "Choose a connection".to_owned(),
+                        |conn| conn.name.clone(),
+                    )),
+            );
 
         if let Some(conn) = selected
             && conn.source != ConnectionSource::Vault
@@ -1147,7 +1167,7 @@ impl DatabasePanel {
         trigger = trigger.child(superhero_icon(
             "superhero/chevron-down.svg",
             ICON_BUTTON_GLYPH_PX,
-            muted,
+            fg,
         ));
 
         // Records where the trigger is, so the menu can fit the room above or below it.
@@ -1196,19 +1216,14 @@ impl DatabasePanel {
         } else {
             "superhero/refresh.svg"
         };
-        // With nothing open there is nothing to reload: the same slot adds a connection.
+        // With nothing open there is nothing to reload: the same slot adds a connection. Refresh
+        // also reloads the `.env` and Vault's databases.
         let tool_group = if selected.is_some() {
-            chrome::icon_button("db-refresh-btn", refresh_icon, tokens, false, {
+            toolbar_tool("db-refresh-btn", refresh_icon, "Refresh", tokens, {
                 let entity = entity.clone();
                 move |_, _, cx| entity.update(cx, |panel, cx| panel.refresh(cx))
             })
-            .test_support()
             .ml_auto()
-            .size(px(chrome::CONTROL_HEIGHT_PX))
-            .bg(to_hsla(tokens.shell_control))
-            .border_1()
-            .border_color(to_hsla(tokens.shell_divider_header))
-            .conn_tooltip("Reload .env and tables", tokens)
             .into_any_element()
         } else {
             toolbar_tool(
@@ -1228,11 +1243,13 @@ impl DatabasePanel {
         };
 
         // `.lab-db-toolbar`: 8px padding and a 32px control make 49px with the border. The
-        // shared `toolbar_row` pads 7.5px and 11.5px; Tasks and the lab use 8px all round.
+        // shared `toolbar_row` pads 7.5px and 11.5px; Tasks and the lab use 8px all round. The
+        // lab draws its border in `--line`, as every other border in the panel.
         let mut toolbar = chrome::toolbar_row(tokens)
             .id("db-toolbar")
             .test_support()
             .p(px(8.0))
+            .border_color(line(tokens))
             .child(connection_anchor)
             .child(tool_group);
         if let Some(connection) = selected.filter(|_| self.editing.is_none()) {
@@ -1247,16 +1264,19 @@ impl DatabasePanel {
                 "superhero/play.svg"
             };
             let run_entity = entity.clone();
+            // `.lab-db-run`: a raised pill, a 14px glyph and a 12px label in the text colour.
             let button = chrome::toolbar_group(tokens)
                 .id("db-run-btn")
                 .test_support()
                 .a11y_button("panel.db-run-btn", "Run")
                 .px(px(8.0))
                 .gap(px(6.0))
+                .bg(raised(tokens))
+                .border_color(line(tokens))
                 .text_size(px(XS_TEXT_PX))
                 .line_height(px(XS_LINE_HEIGHT_PX))
                 .text_color(fg)
-                .when(disabled, |el| el.opacity(0.4))
+                .when(disabled, |el| el.opacity(DISABLED_OPACITY))
                 .when(!disabled, |el| {
                     el.cursor_pointer()
                         .hover(move |s| s.bg(hover))
@@ -1264,7 +1284,7 @@ impl DatabasePanel {
                             run_entity.update(cx, |panel, cx| panel.run_current_sql(cx))
                         })
                 })
-                .child(superhero_icon(icon, ICON_BUTTON_GLYPH_PX, muted))
+                .child(superhero_icon(icon, ICON_BUTTON_GLYPH_PX, fg))
                 .child("Run");
             toolbar = toolbar.child(button).child(toolbar_tool(
                 "db-disconnect-btn",
@@ -1280,6 +1300,7 @@ impl DatabasePanel {
     fn render_workspace(
         &self,
         connection: &PanelConnection,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let tokens = &self.tokens;
@@ -1316,22 +1337,48 @@ impl DatabasePanel {
         let query_error = current_query.and_then(|q| q.error.as_deref());
         let fg = to_hsla(tokens.foreground);
         let muted = to_hsla(tokens.muted_foreground);
-        let divider = to_hsla(tokens.shell_divider);
-        let highlight = to_hsla(tokens.shell_highlight);
-        let row_hover = chrome::alpha(tokens.foreground, 0.04);
+        let divider = line(tokens);
+        let selected_bg = selected_fill(tokens);
+        let row_hover = hover_fill(tokens);
 
-        // Table search and rows share the same left and right edges.
-        let filter_field = chrome::soft_input_group(tokens)
+        // `.lab-db-search`: a raised pill, a 14px glyph 9px in, and the text 6px past it. Focus
+        // draws a 1px outline in the focus colour around it. Search and rows share their edges.
+        let filter_focused = self
+            .filter_input
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let filter_field = h_flex()
             .id("db-table-filter")
             .a11y_group("panel.database.filter", "Filter tables")
+            .w_full()
+            .min_w_0()
+            .h(px(chrome::CONTROL_HEIGHT_PX))
+            .items_center()
             .px(px(9.0))
             .gap(px(6.0))
+            .rounded(px(PILL_RADIUS_PX))
+            .bg(raised(tokens))
+            .border_1()
+            .border_color(line(tokens))
+            .when(filter_focused, |el| {
+                el.shadow(vec![BoxShadow {
+                    color: to_hsla(tokens.ring),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(1.0),
+                    inset: false,
+                }])
+            })
+            .text_size(px(UI_TEXT_PX))
             .child(superhero_icon("superhero/search.svg", 14.0, muted))
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.filter_input)
                         .aria_label("Filter tables")
                         .appearance(false)
+                        // The field's own 2px inset (`.lab-db-search input`).
+                        .pl(px(2.0))
                         .text_size(px(UI_TEXT_PX)),
                 ),
             );
@@ -1361,8 +1408,10 @@ impl DatabasePanel {
             if visible.is_empty() {
                 table_rows = table_rows.child(
                     div()
-                        .px(px(10.0))
-                        .py(px(8.0))
+                        .id("db-no-tables")
+                        .a11y_group("panel.database.no-tables", "No tables")
+                        .px(px(HINT_PAD_X_PX))
+                        .mt(px(HINT_MARGIN_TOP_PX))
                         .text_size(px(UI_TEXT_PX))
                         .line_height(px(UI_LINE_HEIGHT_PX))
                         .text_color(muted)
@@ -1392,10 +1441,8 @@ impl DatabasePanel {
                             .text_size(px(UI_TEXT_PX))
                             .line_height(px(UI_LINE_HEIGHT_PX))
                             .text_color(if is_selected { fg } else { muted })
-                            .when(is_selected, |el| el.bg(highlight))
-                            .when(!is_selected, |el| {
-                                el.hover(move |s| s.bg(row_hover).text_color(fg))
-                            })
+                            .when(is_selected, |el| el.bg(selected_bg))
+                            .when(!is_selected, |el| el.hover(move |s| s.bg(row_hover)))
                             .on_click(move |_, window, cx| {
                                 let table = click_name.clone();
                                 entity.update(cx, |panel, cx| panel.open_table(table, window, cx));
@@ -1439,9 +1486,8 @@ impl DatabasePanel {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
-                    // The editor adds ~13px of its own inner padding: this puts the query text
-                    // 16px from the column edge, and its first line on the table search text's
-                    // vertical centre.
+                    // The editor adds its own inner padding: this puts the query text 16px from
+                    // the column edge and 12px from the top, as `.lab-db-sql` does.
                     .pl(px(SQL_EDITOR_PAD_START_PX))
                     .pr(px(ROW_PAD_START_PX))
                     .pt(px(SQL_EDITOR_PAD_TOP_PX))
@@ -1471,67 +1517,57 @@ impl DatabasePanel {
                 )
             });
 
+        // A query that returned nothing still counts: `0`, as `result?.rows.length` does.
         let tabs = [
-            SectionTab {
+            ResultTab {
                 id: "rows",
                 label: "Rows",
                 count: result.map(|res| res.row_count),
             },
-            SectionTab {
+            ResultTab {
                 id: "structure",
                 label: "Structure",
                 count: columns.map(<[DatabaseColumn]>::len),
             },
         ];
-        let tabs_bar = chrome::section_tabs(
-            "db-result-tabs",
-            tokens,
-            &tabs,
-            self.tab,
-            None,
-            move |next_tab, _, cx| {
-                entity.update(cx, |panel, cx| {
-                    panel.tab = next_tab;
-                    cx.notify();
-                });
-            },
-        )
-        .h(px(RESULT_TABS_HEIGHT_PX))
-        .gap(px(10.0))
-        // The first tab label starts on the SQL query's left edge too.
-        .pl(px(views::RESULT_FIRST_COLUMN_PAD_START_PX))
-        .pr(px(8.0));
+        let tabs_bar = render_result_tabs(tokens, &tabs, self.tab, move |next_tab, _, cx| {
+            entity.update(cx, |panel, cx| {
+                panel.tab = next_tab;
+                cx.notify();
+            });
+        });
 
-        let result_body: AnyElement = if self.tab == "rows" {
-            if let Some(err) = query_error {
-                chrome::warning_notice(tokens, err.to_owned()).into_any_element()
-            } else if let Some(res) = result {
-                render_rows_grid(tokens, res)
-            } else {
-                div()
-                    .px(px(ROW_PAD_START_PX))
-                    .py(px(12.0))
-                    .text_size(px(UI_TEXT_PX))
-                    .line_height(px(UI_LINE_HEIGHT_PX))
-                    .text_color(muted)
-                    .child(if running {
-                        "Running…"
-                    } else {
-                        "Pick a table, or write a query and press ⌘↵."
-                    })
-                    .into_any_element()
-            }
-        } else if selected_table.is_none() {
+        let hint = |id: &'static str, text: &'static str| {
             div()
-                .px(px(ROW_PAD_START_PX))
-                .py(px(12.0))
+                .id(id)
+                .a11y_group(format!("panel.database.{id}"), text)
+                .px(px(HINT_PAD_X_PX))
+                .mt(px(HINT_MARGIN_TOP_PX))
                 .text_size(px(UI_TEXT_PX))
                 .line_height(px(UI_LINE_HEIGHT_PX))
                 .text_color(muted)
-                .child("Pick a table to see its columns.")
+                .child(text)
                 .into_any_element()
+        };
+        let result_body: AnyElement = if self.tab == "rows" {
+            if let Some(err) = query_error {
+                render_notice(tokens, "db-query-error", err.to_owned())
+            } else if let Some(res) = result {
+                render_rows_grid(tokens, res)
+            } else {
+                hint(
+                    "db-rows-hint",
+                    if running {
+                        "Running…"
+                    } else {
+                        "Pick a table, or write a query and press ⌘↵."
+                    },
+                )
+            }
+        } else if selected_table.is_none() {
+            hint("db-structure-hint", "Pick a table to see its columns.")
         } else if let Some(err) = columns_error {
-            chrome::warning_notice(tokens, err.to_owned()).into_any_element()
+            render_notice(tokens, "db-columns-error", err.to_owned())
         } else if let Some(cols) = columns {
             render_structure_list(tokens, cols)
         } else {
@@ -1583,7 +1619,8 @@ impl DatabasePanel {
     }
 }
 
-/// A round 32px toolbar tool (`.lab-db-toolbar .tool`): a raised pill with a 14px glyph.
+/// A round 32px toolbar tool (`.lab-db-toolbar .tool`): a raised pill with a muted 14px glyph.
+/// On hover the pill takes the hover fill and the glyph the text colour (`.tool:hover`).
 fn toolbar_tool(
     id: &'static str,
     icon_path: &'static str,
@@ -1591,28 +1628,33 @@ fn toolbar_tool(
     tokens: &Tokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement + Styled {
-    let hover = to_hsla(tokens.shell_highlight);
+    let hover = hover_fill(tokens);
+    let fg = to_hsla(tokens.foreground);
     div()
         .id(id)
         .test_support()
         .a11y_button(format!("panel.{id}"), label)
+        .group(id)
         .flex()
         .flex_shrink_0()
         .size(px(chrome::CONTROL_HEIGHT_PX))
         .items_center()
         .justify_center()
         .rounded(px(PILL_RADIUS_PX))
-        .bg(to_hsla(tokens.shell_control))
+        .bg(raised(tokens))
         .border_1()
-        .border_color(to_hsla(tokens.shell_divider_header))
+        .border_color(line(tokens))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .on_click(on_click)
-        .child(superhero_icon(
-            icon_path,
-            ICON_BUTTON_GLYPH_PX,
-            to_hsla(tokens.muted_foreground),
-        ))
+        .child(
+            superhero_icon(
+                icon_path,
+                ICON_BUTTON_GLYPH_PX,
+                to_hsla(tokens.muted_foreground),
+            )
+            .group_hover(id, move |s| s.text_color(fg)),
+        )
         .conn_tooltip(label, tokens)
 }
 
@@ -1620,11 +1662,29 @@ impl Render for DatabasePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.sync_inputs(window, cx);
         if self.project_key.is_none() {
-            return chrome::empty_state(
-                &self.tokens,
-                "Database connections are only available from a project thread.",
-            )
-            .into_any_element();
+            // The shared empty state, as the panel shows with no database (`EmptyState`).
+            return v_flex()
+                .id("database-panel")
+                .a11y_group("panel.database", "Database")
+                .size_full()
+                .child(empty_state::render_empty_state(
+                    window,
+                    &self.tokens,
+                    EmptyState {
+                        id: "db-no-project",
+                        ax_id: "panel.database.no-project",
+                        label: "Database",
+                        icon: "superhero/database.svg",
+                        title: SharedString::from("No project"),
+                        description:
+                            "Database connections are only available from a project thread."
+                                .split(' ')
+                                .map(empty_state::word)
+                                .collect(),
+                        actions: Vec::new(),
+                    },
+                ))
+                .into_any_element();
         }
 
         let selected = self.selected_connection();
@@ -1639,7 +1699,7 @@ impl Render for DatabasePanel {
         let body: AnyElement = if let Some(form) = &self.editing {
             form.render(&self.tokens, window, cx)
         } else if let Some(connection) = &selected {
-            self.render_workspace(connection, cx)
+            self.render_workspace(connection, window, cx)
         } else {
             self.render_empty_no_connection(window, cx)
         };

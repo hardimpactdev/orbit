@@ -556,6 +556,70 @@ pub(crate) async fn clear_wake(task: i64) -> Result<()> {
     Ok(())
 }
 
+/// The `tasks.wake` Operation last started for the task, while it may still run. Its status decides whether it runs.
+pub(crate) async fn wake_operation(task: i64) -> Result<Option<String>> {
+    Ok(
+        sql("SELECT wake_operation_id FROM task_instances WHERE task_id = ?1")?
+            .bind(task)
+            .scalar::<Option<String>>()
+            .await?
+            .flatten(),
+    )
+}
+
+/// Records the task's running `tasks.wake` Operation; `None` once it ended.
+pub(crate) async fn set_wake_operation(task: i64, operation: Option<&str>) -> Result<()> {
+    sql("UPDATE task_instances SET wake_operation_id = ?2 WHERE task_id = ?1")?
+        .bind(task)
+        .bind(operation)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// What an explicit wake request recorded under `request`: its task, the task instance it named and the Operation it
+/// answered.
+pub(crate) struct WakeRequest {
+    pub task: i64,
+    pub instance: i64,
+    pub operation: String,
+}
+
+/// The explicit wake request recorded under `request`.
+pub(crate) async fn wake_request(request: &str) -> Result<Option<WakeRequest>> {
+    sql("SELECT task_id, instance_id, operation_id FROM task_wake_requests WHERE request_id = ?1")?
+        .bind(request)
+        .select_one()
+        .await?
+        .map(|r| {
+            Ok(WakeRequest {
+                task: r.try_get(0)?,
+                instance: r.try_get(1)?,
+                operation: r.try_get(2)?,
+            })
+        })
+        .transpose()
+}
+
+/// Records that explicit wake request `request` on `task` and its task instance `instance` answered `operation`.
+pub(crate) async fn record_wake_request(
+    request: &str,
+    task: i64,
+    instance: i64,
+    operation: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("INSERT INTO task_wake_requests (request_id, task_id, instance_id, operation_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)")?
+        .bind(request)
+        .bind(task)
+        .bind(instance)
+        .bind(operation)
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// The tasks whose steps wait for a wake, for the Gateway's start.
 pub(crate) async fn requested_wakes() -> Result<Vec<i64>> {
     sql("SELECT task_id FROM task_instances WHERE wake_requested_at IS NOT NULL ORDER BY task_id")?
@@ -665,6 +729,26 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     .iter()
     .map(|r| r.try_get(0).map_err(Error::from))
     .collect()
+}
+
+/// The requested start policy the task Instance's model guard was written from; `None` is the default policy.
+pub(crate) async fn applied_policy(task: i64) -> Result<Option<String>> {
+    Ok(sql(
+        "SELECT applied_policy FROM task_instances WHERE task_id = ?1 AND instance_id IS NOT NULL",
+    )?
+    .bind(task)
+    .scalar::<Option<String>>()
+    .await?
+    .flatten())
+}
+
+pub(crate) async fn set_applied_policy(task: i64, policy: Option<&str>) -> Result<()> {
+    sql("UPDATE task_instances SET applied_policy = ?2 WHERE task_id = ?1")?
+        .bind(task)
+        .bind(policy)
+        .statement()
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) -> Result<()> {

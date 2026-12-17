@@ -46,8 +46,6 @@ const KEPT_DEBOUNCE: Duration = Duration::from_millis(1000);
 const MAX_EVENTS_PER_DRAIN: usize = 64;
 /// The thread engine's database in a pairing's cache directory.
 pub(crate) const LOCAL_DATABASE: &str = "conn-local-v1.sqlite3";
-/// Maximum time `Drop` waits for worker threads to wind down when dropped off-runtime.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Foreign callback listener implemented in Swift to receive state updates from [`ConnCore`].
 ///
@@ -226,10 +224,9 @@ enum PumpControl {
     Shutdown,
 }
 
-/// UniFFI handle to a running `conn-server` connection, state reducer, and Tokio runtime.
+/// UniFFI handle to a running `conn-server` connection, state reducer, and Tokio runtime handle.
 #[derive(uniffi::Object)]
 pub struct ConnCore {
-    runtime: Option<tokio::runtime::Runtime>,
     runtime_handle: tokio::runtime::Handle,
     server_url: String,
     connection: Connection,
@@ -263,14 +260,6 @@ impl fmt::Debug for ConnCore {
 impl Drop for ConnCore {
     fn drop(&mut self) {
         self.disconnect();
-        if let Some(runtime) = self.runtime.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                // Dropping a Tokio Runtime inside a Tokio worker panics; shut down in background.
-                runtime.shutdown_background();
-            } else {
-                runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
-            }
-        }
     }
 }
 
@@ -581,16 +570,7 @@ impl ConnCore {
         expected_environment: Option<String>,
     ) -> Result<Arc<Self>, FfiError> {
         let http_base_url = parse_server_url(&server_url)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("conn-ffi")
-            .enable_all()
-            .build()
-            .map_err(|err| FfiError::Connection {
-                message: format!("failed to build tokio runtime: {err}"),
-            })?;
-
-        let runtime_handle = runtime.handle().clone();
+        let runtime_handle = crate::shared_runtime()?.handle().clone();
         let normalized_url = http_base_url.to_string();
         let started_with_bearer = matches!(credential, FfiCredential::Bearer { .. });
         let reused_session = match (&credential, &orbit_server_id) {
@@ -642,7 +622,6 @@ impl ConnCore {
         ));
 
         Ok(Arc::new(Self {
-            runtime: Some(runtime),
             runtime_handle,
             server_url: normalized_url,
             uploads: conn_client::uploads::Uploads::new(connection.clone()),
@@ -1784,8 +1763,17 @@ impl ConnCore {
         self.launch_thread(project_id, text).await
     }
 
+    /// Probes liveness of the active transport (e.g. when returning from iOS background)
+    /// without unconditionally tearing down a working socket.
+    pub fn probe(&self, rebind_quic: bool) {
+        if self.disconnected.load(Ordering::Acquire) {
+            return;
+        }
+        self.connection.probe(rebind_quic);
+    }
+
     /// Drops the active socket or reconnect backoff and reconnects immediately (e.g. when the
-    /// iOS app returns to the foreground).
+    /// user taps Retry).
     pub fn reconnect(&self) {
         if self.disconnected.load(Ordering::Acquire) {
             return;
@@ -3451,11 +3439,13 @@ mod tests {
             let addr = listener.local_addr()?;
             let (calls_tx, calls_rx) = mpsc::unbounded_channel::<MockRpcCall>();
             tokio::spawn(async move {
-                let Ok((tcp, _)) = listener.accept().await else {
-                    return;
-                };
-                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
-                    return;
+                let mut ws = loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        return;
+                    };
+                    if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
+                        break ws;
+                    }
                 };
                 while let Some(Ok(Message::Text(text))) = ws.next().await {
                     let Ok(frames) = conn_ws::decode_client_message(&text) else {
@@ -4099,11 +4089,13 @@ mod tests {
             let addr = listener.local_addr()?;
             let (calls_tx, calls_rx) = mpsc::unbounded_channel::<MockRpcCall>();
             tokio::spawn(async move {
-                let Ok((tcp, _)) = listener.accept().await else {
-                    return;
-                };
-                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
-                    return;
+                let mut ws = loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        return;
+                    };
+                    if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
+                        break ws;
+                    }
                 };
                 let mut config_request = None;
                 let mut link_request = None;

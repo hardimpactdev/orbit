@@ -53,7 +53,7 @@ whose derived slots are emptied it writes the same bytes on every run, and runni
 output changes nothing.
 
 The published digest of `docs/openapi.json` at this tree is
-`a9277f49c38c29d6d908b08022e387eb2760b7d8e2d35545933958d08bcaa109`. `openapi.source` and
+`10c4af858d3f6b011a5ecf31263fedbbbe4c6e2b710e5421744daec0930aa88a`. `openapi.source` and
 `typescript/gateway-bridge.export.ts` pin it, and the Gateway serves it in
 `X-Orbit-OpenAPI-SHA256`. Any later change to the document changes all four together.
 
@@ -187,8 +187,9 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    `conn/apps/ios/scripts/thread-inventory-gateway.test.mjs`, on the `node` on `PATH`). The step
    prints how many ids are generated, defined in Rust and unsupported, checks that the `contract`
    ids are the four above, and counts and lists the historical GAP ids: release 2214 ids that
-   are unsupported and that Conn code still calls (7 at this tree, counted from `operations.txt`;
-   it was 5 before `conn-thread-record` and `conn-pairing-show` were found). Release
+   are unsupported and that Conn code still calls (5 at this tree, counted from `operations.txt`;
+   it was 5 before `conn-thread-record` and `conn-pairing-show` were found, then 7 until 2B-7
+   retired `conn-pairing-create` and `conn-pairing-show`). Release
    2214's 46 ids are a frozen regression fixture (`conn-gateway-api`'s `tests/release-2214.txt`,
    checked by `every_release_2214_operation_is_generated_or_unsupported`), not the active
    coverage, which is step 2's join.

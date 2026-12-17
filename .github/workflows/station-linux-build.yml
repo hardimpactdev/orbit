@@ -28,6 +28,18 @@ on:
         description: Keep the verified pair as this run attempt's artifact
         type: boolean
         default: false
+      promote_run_id:
+        description: Canonical merge-group ci.yml run id verified by station-checks for fast promotion
+        type: string
+        default: ""
+      promote_run_attempt:
+        description: Canonical merge-group ci.yml run attempt verified by station-checks
+        type: string
+        default: ""
+      promote_sha:
+        description: Commit SHA tested by the verified merge-group ci.yml run
+        type: string
+        default: ""
     outputs:
       version:
         description: The conn-server crate version inside the archive
@@ -62,10 +74,11 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      actions: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      sha256: ${{ steps.build.outputs.sha256 }}
-      run_attempt: ${{ steps.version.outputs.run_attempt }}
+      version: ${{ steps.promoted.outputs.ok == 'true' && steps.promoted.outputs.version || steps.version.outputs.version }}
+      sha256: ${{ steps.promoted.outputs.ok == 'true' && steps.promoted.outputs.sha256 || steps.build.outputs.sha256 }}
+      run_attempt: ${{ steps.promoted.outputs.ok == 'true' && steps.promoted.outputs.run_attempt || steps.version.outputs.run_attempt }}
       epoch: ${{ steps.version.outputs.epoch }}
       target_dir: ${{ steps.build.outputs.target_dir }}
       env_fingerprint: ${{ steps.build.outputs.env_fingerprint }}
@@ -81,7 +94,59 @@ jobs:
             /contracts/target-notices/
           sparse-checkout-cone-mode: false
 
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download verified merge-group archive
+        id: promote_dl
+        if: >-
+          inputs.upload && inputs.promote_run_id != '' && inputs.promote_run_attempt != ''
+          && inputs.promote_sha == github.sha
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.promote_run_id }}
+          github-token: ${{ github.token }}
+          name: station-linux-merge-group-${{ inputs.promote_sha }}-attempt-${{ inputs.promote_run_attempt }}
+          path: ${{ runner.temp }}/promoted/
+
+      - name: Verify promoted merge-group archive
+        id: promoted
+        if: inputs.upload && steps.promote_dl.outcome == 'success'
+        continue-on-error: true
+        env:
+          PROMOTE_RUN_ID: ${{ inputs.promote_run_id }}
+          PROMOTE_RUN_ATTEMPT: ${{ inputs.promote_run_attempt }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; pkg = tomllib.load(open("crates/conn-server/Cargo.toml", "rb"))["package"]["version"]; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"] if isinstance(pkg, dict) and pkg.get("workspace") else pkg)')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::no conn-server crate version ($version)"; exit 1; }
+          archive="orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz"
+          [[ -f "$RUNNER_TEMP/promoted/$archive" && -f "$RUNNER_TEMP/promoted/$archive.sha256" ]] \
+            || { echo "Promoted archive pair missing; falling back to clean build"; exit 1; }
+          (cd "$RUNNER_TEMP/promoted" && sha256sum --check --strict "$archive.sha256")
+          digest="$(sha256sum "$RUNNER_TEMP/promoted/$archive" | cut -d ' ' -f 1)"
+          node tools/release/release.mjs check-archive "$RUNNER_TEMP/promoted/$archive" --kind linux --version "$version" \
+            --sha256-file "$RUNNER_TEMP/promoted/$archive.sha256"
+          tools/release/station-verify.sh "$RUNNER_TEMP/promoted" "$GITHUB_SHA" "$version" "$digest"
+          mkdir -p "$RUNNER_TEMP/station"
+          cp "$RUNNER_TEMP/promoted/$archive" "$RUNNER_TEMP/promoted/$archive.sha256" "$RUNNER_TEMP/station/"
+          {
+            echo "ok=true"
+            echo "version=$version"
+            echo "sha256=$digest"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+          {
+            printf 'Promoted verified merge-group archive from run %s attempt %s\n\n' "$PROMOTE_RUN_ID" "$PROMOTE_RUN_ATTEMPT"
+            printf '**%s**: %s bytes\n\n' "$archive" "$(stat -c %s "$RUNNER_TEMP/station/$archive")"
+            printf 'conn-server %s, sha256 %s\n' "$version" "$digest"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Setup Rust
+        if: steps.promoted.outputs.ok != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -89,15 +154,12 @@ jobs:
 
       # musl-gcc compiles the bundled SQLite.
       - name: Install musl tools
+        if: steps.promoted.outputs.ok != 'true'
         run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
-
-      - name: Setup Node
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
 
       - name: Version and commit epoch
         id: version
+        if: steps.promoted.outputs.ok != 'true'
         run: |
           set -euo pipefail
           version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "conn-server") | .version')"
@@ -116,6 +178,7 @@ jobs:
       # Main builds in the same absolute target folder as pull requests and merge groups.
       - name: Build and verify the archive
         id: build
+        if: steps.promoted.outputs.ok != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -196,6 +259,16 @@ jobs:
           if-no-files-found: error
           overwrite: false
           retention-days: 7
+
+      - name: Keep the verified pair for merge-group promotion
+        if: inputs.reproduce && github.event_name == 'merge_group' && github.repository == 'hardimpactdev/orbit'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: station-linux-merge-group-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/station/
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 2
 
       - name: Report the failed stage
         if: failure()

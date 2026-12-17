@@ -1,5 +1,6 @@
 //! `/oauth/mcp/register`, `/oauth/mcp/decision` and `/oauth/mcp/token`: the MCP OAuth steps
-//! another environment's peer link takes (`crate::oauth`). Shapes follow the `mcpOAuth`
+//! an outside agent takes (`crate::oauth`). A peer-link registration is refused, and a
+//! peer-link client or code completes no decision or exchange. Shapes follow the `mcpOAuth`
 //! group of `packages/contracts/src/environmentHttp.ts`.
 
 use std::{net::SocketAddr, sync::Arc};
@@ -52,19 +53,6 @@ async fn service(state: &AppState) -> Option<Arc<McpOAuth>> {
     }
 }
 
-fn links_enabled(state: &AppState) -> bool {
-    state
-        .deps
-        .peers
-        .as_ref()
-        .map(|peers| peers.enabled())
-        .unwrap_or_else(|| {
-            state.deps.environment.as_ref().is_some_and(|e| {
-                e.settings.raw().get("linkedEnvironmentsEnabled") == Some(&json!(true))
-            })
-        })
-}
-
 fn registration_error(error: &str, description: &str) -> Response {
     no_store(
         (
@@ -92,7 +80,7 @@ pub async fn register(body: Bytes) -> Response {
             );
         }
     };
-    match oauth.register(metadata, links_enabled(&state)) {
+    match oauth.register(metadata) {
         Ok(client) => no_store(
             (
                 StatusCode::CREATED,

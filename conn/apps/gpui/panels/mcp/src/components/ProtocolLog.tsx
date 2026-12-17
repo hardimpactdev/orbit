@@ -93,68 +93,48 @@ export function useProtocolLog(visible: boolean) {
   };
 }
 export function ProtocolLog({ entries, error }: { entries: LogEntry[]; error?: string }) {
-  const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
   if (!entries.length)
     return <Empty>{error || "Messages between the panel and the server appear here."}</Empty>;
   return (
-    <section className="log" aria-label="Protocol log">
+    <section className="mcp-log mcp-scroll" aria-label="Protocol log">
       {entries.map((e) => {
-        const open = expanded.has(e.id),
-          expandable = !!e.message;
         const label =
           e.kind === "closed"
             ? "Connection closed"
             : e.kind === "stderr"
               ? e.text?.trimEnd()
-              : (e.method ?? "response");
-        const content = (
+              : e.kind === "receive" && e.method && e.rpcId !== null
+                ? e.method + " result"
+                : (e.method ?? "response");
+        const row = (
           <>
-            <span className="chevron">
-              {expandable && <Icon name={open ? "chevron-down" : "chevron-right"} />}
-            </span>
-            <span className={"direction " + e.kind}>
-              <Icon
-                name={
-                  e.kind === "send"
-                    ? "arrow-up-right"
-                    : e.kind === "receive"
-                      ? "arrow-down-left"
-                      : e.kind === "stderr"
-                        ? "terminal-window"
-                        : "unplug"
-                }
-              />
-            </span>
-            <span className="log-label">
-              {label}
-              {e.kind === "receive" && e.method && e.rpcId !== null && <small> result</small>}
-            </span>
-            {e.isError && <span className="error-badge">error</span>}
-            {e.rpcId !== null && <small>#{e.rpcId}</small>}
+            <Icon
+              name={
+                e.kind === "send"
+                  ? "arrow-up"
+                  : e.kind === "receive"
+                    ? "chevron-down"
+                    : e.kind === "stderr"
+                      ? "terminal-window"
+                      : "plug"
+              }
+            />
+            <span>{label}</span>
+            {e.isError && <small>error</small>}
+            <code>{e.rpcId !== null && "#" + e.rpcId}</code>
             <time>{new Date(e.at).toISOString().slice(11, 23)}</time>
           </>
         );
-        return (
-          <article key={e.id}>
-            {expandable ? (
-              <button
-                aria-expanded={open}
-                onClick={() =>
-                  setExpanded((old) => {
-                    const next = new Set(old);
-                    if (open) next.delete(e.id);
-                    else next.add(e.id);
-                    return next;
-                  })
-                }
-              >
-                {content}
-              </button>
-            ) : (
-              <div>{content}</div>
-            )}
-            {open && expandable && <pre>{prettyJson(e.message)}</pre>}
-          </article>
+        // Stable row ids keep each row's open state across the log's refreshes.
+        return e.message ? (
+          <details key={e.id}>
+            <summary>{row}</summary>
+            <pre>{prettyJson(e.message)}</pre>
+          </details>
+        ) : (
+          <div key={e.id} className="mcp-log-row">
+            {row}
+          </div>
         );
       })}
     </section>

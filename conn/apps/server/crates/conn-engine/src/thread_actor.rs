@@ -40,10 +40,9 @@ pub const DEFAULT_DRAFT_FLUSH_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Maximum active thread actors retained in memory by one [`ThreadActorHub`].
 const MAX_ACTIVE_ACTORS: usize = 64;
-/// Maximum items tracked in RAM for a single in-progress turn.
-const MAX_LIVE_ITEMS_PER_TURN: usize = 64;
-/// Maximum UTF-8 bytes held in RAM for a single streaming item.
-const MAX_LIVE_ITEM_BYTES: usize = 512 * 1024;
+/// Safety ceiling on UTF-8 bytes held in RAM for a single streaming item (4 MiB).
+/// Oversized items are explicitly truncated (head+tail) rather than silently dropped.
+const MAX_LIVE_ITEM_BYTES: usize = crate::tool_tiering::MAX_COLD_OUTPUT_BYTES;
 /// Bounded command queue capacity per thread actor.
 const ACTOR_COMMAND_CAP: usize = 256;
 /// Bounded live-frame channel capacity per attached subscriber.
@@ -387,6 +386,24 @@ impl ThreadActor {
 
         if let Some(item) = live.items.iter_mut().find(|i| i.id == item_id) {
             if item.text.len().saturating_add(delta.len()) > MAX_LIVE_ITEM_BYTES {
+                let mut combined = String::with_capacity(item.text.len() + delta.len());
+                combined.push_str(&item.text);
+                combined.push_str(&delta);
+                item.text = crate::tool_tiering::truncate_head_tail(&combined, MAX_LIVE_ITEM_BYTES)
+                    .unwrap_or(combined);
+                item.updated_at_ms = now_ms;
+                live.dirty = true;
+                let frame = LiveFrame::Replace {
+                    thread_id,
+                    item_id,
+                    run_id: item.run_id.clone(),
+                    kind: item.kind.clone(),
+                    ordinal: item.ordinal,
+                    epoch: item.epoch,
+                    text: item.text.clone(),
+                    item_shell_json: item.metadata_json.clone(),
+                };
+                self.broadcast(frame);
                 return Ok(());
             }
             let offset = item.text.len() as u64;
@@ -412,12 +429,8 @@ impl ThreadActor {
             return Ok(());
         }
 
-        if live.items.len() >= MAX_LIVE_ITEMS_PER_TURN {
-            return Ok(());
-        }
-        if delta.len() > MAX_LIVE_ITEM_BYTES {
-            return Ok(());
-        }
+        let bounded_delta =
+            crate::tool_tiering::truncate_head_tail(&delta, MAX_LIVE_ITEM_BYTES).unwrap_or(delta);
         self.next_epoch = next_epoch;
         let epoch = next_epoch;
         let resolved_ordinal = ordinal.or(Some(live.items.len() as i64));
@@ -428,7 +441,7 @@ impl ThreadActor {
             kind: kind.clone(),
             status: TurnItemStatus::Streaming,
             epoch,
-            text: delta.clone(),
+            text: bounded_delta.clone(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             metadata_json: None,
@@ -451,7 +464,7 @@ impl ThreadActor {
             kind,
             epoch,
             offset: 0,
-            delta,
+            delta: bounded_delta,
         });
         Ok(())
     }
@@ -477,9 +490,8 @@ impl ThreadActor {
                 self.thread_id
             ));
         };
-        if text.len() > MAX_LIVE_ITEM_BYTES {
-            return Ok(());
-        }
+        let text =
+            crate::tool_tiering::truncate_head_tail(&text, MAX_LIVE_ITEM_BYTES).unwrap_or(text);
         let thread_id = self.thread_id.clone();
 
         if let Some(item) = live.items.iter_mut().find(|i| i.id == item_id) {
@@ -538,9 +550,6 @@ impl ThreadActor {
             return Ok(());
         }
 
-        if live.items.len() >= MAX_LIVE_ITEMS_PER_TURN {
-            return Ok(());
-        }
         let next_epoch = self.next_epoch.wrapping_add(1).max(1);
         self.next_epoch = next_epoch;
         let epoch = next_epoch;
@@ -595,6 +604,7 @@ impl ThreadActor {
         tokio::task::spawn_blocking(move || store.write_active_draft(&draft))
             .await
             .map_err(|e| format!("thread_actor join error: {e}"))??;
+        // Clear `dirty` ONLY after the SQLite write commits so a failed flush is retried.
         if let Some(live) = self.live_turn.as_mut() {
             live.dirty = false;
         }
@@ -1160,10 +1170,21 @@ impl ThreadActorHub {
                 .await
             }
             ProviderEvent::TurnItemUpdated { turn_item } => {
-                let value = serde_json::to_value(turn_item).unwrap_or(serde_json::Value::Null);
+                let mut value = serde_json::to_value(turn_item).unwrap_or(serde_json::Value::Null);
                 let item_id = value["id"].as_str().unwrap_or_default().to_owned();
                 if item_id.is_empty() {
                     return Ok(());
+                }
+                let cold_fields = crate::tool_tiering::tier_turn_item_payload(&mut value);
+                if !cold_fields.is_empty() {
+                    let pack_day = crate::cold_pack::ColdPackStore::utc_day_from_ms(now_ms);
+                    let store = Arc::clone(&self.store);
+                    let tid = thread_id.to_owned();
+                    let iid = item_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store.store_cold_fields(&tid, &iid, &pack_day, now_ms, &cold_fields)
+                    })
+                    .await;
                 }
                 let item_type = value["type"].as_str().unwrap_or("other");
                 let kind = TurnItemKind::from_item_type(item_type);

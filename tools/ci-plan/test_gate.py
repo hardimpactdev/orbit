@@ -113,8 +113,10 @@ class GateTests(unittest.TestCase):
         # Checks that ran anyway mean the proof and the workflow disagree.
         self.assertTrue(check(needs(selected, releases=("release-binaries", "publish")),
                               selected, proved=True, event="push", gateway=True))
-        # Only a push reuses a proof.
+        # Only a push or merge_group reuses a proof; pull_request and workflow_dispatch never do.
+        self.assertEqual(check(needs([]), selected, proved=True, event="merge_group"), [])
         self.assertTrue(check(needs([]), selected, proved=True, event="pull_request"))
+        self.assertTrue(check(needs([]), selected, proved=True, event="workflow_dispatch"))
 
     def test_publishing_off_expects_every_release_job_skipped_on_a_main_push(self):
         selected = ["rust", *CONN]
@@ -172,13 +174,22 @@ class GateTests(unittest.TestCase):
 
     def test_the_release_jobs_need_the_verdict_and_the_verdict_needs_no_release_job(self):
         import yaml
-        jobs = yaml.safe_load((HERE.parents[1] / ".github/workflows/ci.yml").read_text())["jobs"]
+        workflow = yaml.safe_load((HERE.parents[1] / ".github/workflows/ci.yml").read_text())
+        self.assertEqual(workflow.get("permissions"), {"contents": "read"})
+        jobs = workflow["jobs"]
         self.assertEqual(set(jobs[VERDICT_JOB]["needs"]), {"plan", *CHECK_JOBS})
         self.assertIn("gate.py --checks", jobs[VERDICT_JOB]["steps"][-1]["run"])
+        parallel_builds = {"release-binaries", "release-agent-darwin"}
         for job in RELEASE_JOBS:
             with self.subTest(job):
-                self.assertIn(VERDICT_JOB, jobs[job]["needs"])
-                self.assertIn("needs.verdict.result == 'success'", jobs[job]["if"])
+                if job in parallel_builds:
+                    # Speculative read-only release builds overlap with checks via `plan` and
+                    # inherit workflow-level `contents: read`; publication stays gated on `verdict`.
+                    self.assertEqual(jobs[job]["needs"], ["plan"])
+                    self.assertIsNone(jobs[job].get("permissions"))
+                else:
+                    self.assertIn(VERDICT_JOB, jobs[job]["needs"])
+                    self.assertIn("needs.verdict.result == 'success'", jobs[job]["if"])
                 self.assertIn("github.event_name == 'push'", jobs[job]["if"])
                 self.assertIn("refs/heads/main", jobs[job]["if"])
                 self.assertIn("_changed == 'true'", jobs[job]["if"])

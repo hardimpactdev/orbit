@@ -2028,7 +2028,11 @@ mod tests {
                     "projects": [{"id": "project-1", "workspaceRoot": "/srv/workspace"}],
                     "nextCursor": null
                 })),
-                (_, Some("conn_thread_launch")) => tool(json!({"threadId": "thread-new"})),
+                // A current Conn Server: it checked the selection and saved it without `exact`.
+                (_, Some("conn_thread_launch")) => tool(json!({
+                    "threadId": "thread-new",
+                    "modelSelection": {"instanceId": "codex", "model": "gpt", "options": []}
+                })),
                 _ => StatusCode::BAD_GATEWAY.into_response(),
             }
         }
@@ -2063,7 +2067,7 @@ mod tests {
                     model: orbit_proto::rpc::TaskTurnModel {
                         instance_id: "codex".into(),
                         model: "gpt".into(),
-                        options: std::collections::BTreeMap::new(),
+                        effort: None,
                     },
                 },
                 prompt: format!("Go.\n~/.orbit/orbit-receipt {request_id} <<'EOF'"),

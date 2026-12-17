@@ -1,52 +1,29 @@
-//! Pulls task agent metrics only when a caller or a workflow transition asks for them.
-
-use std::{
-    collections::HashMap,
-    sync::{LazyLock, Mutex},
-    time::Duration,
-};
+//! Pulls task agent metrics at workflow checkpoints only: an agent's turn ends, a subtask is approved or the task
+//! completes. Reads return what the last checkpoint stored and never reach Conn.
 
 use chrono::Utc;
 use futures::{TryStreamExt as _, stream::FuturesUnordered};
 use orbit_extension::{Host, HostResult};
 use orbit_proto::rpc::TaskMetrics;
-use tokio::time::Instant;
 
 use crate::{
     pricing,
     workflow::{Agent, store},
 };
 
-const FRESH_FOR: Duration = Duration::from_secs(10);
-type ThreadKey = (i64, String, String);
-static FRESH: LazyLock<Mutex<HashMap<ThreadKey, Instant>>> = LazyLock::new(Mutex::default);
-
-#[derive(Clone, Copy)]
-pub(crate) enum Pull {
-    Inspect,
-    Checkpoint,
-}
-
-/// Callers hold the task group lock so an inspection cannot overwrite a final pull.
-pub(crate) async fn refresh(
-    host: &dyn Host,
-    instance: u64,
-    agents: &[Agent],
-    reason: Pull,
-) -> HostResult<()> {
+/// Pulls and stores the metrics of `agents` at a workflow checkpoint. Callers hold the task group lock.
+pub(crate) async fn refresh(host: &dyn Host, instance: u64, agents: &[Agent]) -> HostResult<()> {
     for batch in agents.chunks(8) {
         let mut pending = FuturesUnordered::new();
         for agent in batch {
-            if matches!(reason, Pull::Checkpoint) || agent.scope_status.active() {
-                pending.push(pull(host, instance, agent, reason));
-            }
+            pending.push(pull(host, instance, agent));
         }
         while pending.try_next().await?.is_some() {}
     }
     Ok(())
 }
 
-async fn pull(host: &dyn Host, instance: u64, agent: &Agent, reason: Pull) -> HostResult<()> {
+async fn pull(host: &dyn Host, instance: u64, agent: &Agent) -> HostResult<()> {
     let Some((environment, thread)) = agent
         .environment_id
         .as_ref()
@@ -54,16 +31,6 @@ async fn pull(host: &dyn Host, instance: u64, agent: &Agent, reason: Pull) -> Ho
     else {
         return Ok(());
     };
-    let key = (agent.id, environment.clone(), thread.clone());
-    {
-        let mut freshness = FRESH.lock().expect("metrics freshness lock");
-        freshness.retain(|_, time| time.elapsed() < FRESH_FOR);
-        if matches!(reason, Pull::Inspect) && freshness.contains_key(&key) {
-            return Ok(());
-        }
-        freshness.remove(&key);
-    }
-
     let reply = host
         .task_metrics(
             environment,
@@ -100,12 +67,6 @@ async fn pull(host: &dyn Host, instance: u64, agent: &Agent, reason: Pull) -> Ho
     }
     if usage.is_some() || line_diff.is_some() {
         store::save_metrics(agent.id, usage.as_ref(), line_diff.as_ref()).await?;
-    }
-    if usage.is_some() && line_diff.is_some() {
-        FRESH
-            .lock()
-            .expect("metrics freshness lock")
-            .insert(key, Instant::now());
     }
     Ok(())
 }

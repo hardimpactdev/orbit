@@ -982,3 +982,248 @@ async fn idle_configure_leaves_threads_with_work() {
         }
     }
 }
+
+// ---- The neutral `effort` of a model selection, as Orbit's task relay sends it ----------------
+
+/// A selection with the neutral `effort`, and no driver option.
+fn neutral(instance: &str, model: &str, effort: Value) -> Value {
+    json!({"instanceId": instance, "model": model, "effort": effort})
+}
+
+impl Station {
+    /// A call the test expects to be refused: its code, message and `task_refusal` marker.
+    async fn refused_call(
+        &self,
+        c: &mut Client<'_>,
+        tool: &str,
+        args: Value,
+    ) -> (String, String, Value) {
+        let reply = c
+            .request("tools/call", json!({"name": tool, "arguments": args}))
+            .await;
+        let result = &reply["result"];
+        assert_eq!(result["isError"], true, "{reply}");
+        let failure: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap())
+            .unwrap_or_else(|_| panic!("{reply}"));
+        (
+            failure["code"].as_str().unwrap_or_default().to_owned(),
+            failure["message"].as_str().unwrap_or_default().to_owned(),
+            failure["task_refusal"].clone(),
+        )
+    }
+}
+
+fn launch_args(key: &str, selection: Value) -> Value {
+    json!({"projectId": project_id(), "title": key, "clientRequestId": key,
+        "modelSelection": selection})
+}
+
+/// The instance's driver, not its ID, picks the option: a Codex instance named `codex-research`
+/// and a Claude one named `claude-west` take `reasoningEffort` and `effort`. The saved selection
+/// holds the option and no `effort`; no selection with an effort gets a default.
+#[tokio::test(flavor = "current_thread")]
+async fn neutral_effort_launch_maps_to_the_driver_option() {
+    let s = station(
+        "neutral-effort-launch",
+        vec![codex_model(MODEL, Some(&["low", "medium", "high"]))],
+        vec![claude_model(CLAUDE_MODEL, Some(&["low", "high"]), false)],
+    );
+    let mut c = Client::open(&s.f.service, client(true)).await;
+
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            launch_args("neutral-codex", neutral(CODEX, MODEL, json!("high"))),
+        )
+        .await;
+    let want = json!({"instanceId": CODEX, "model": MODEL,
+        "options": [{"id": "reasoningEffort", "value": "high"}]});
+    assert_eq!(launched["modelSelection"], want);
+    let thread = launched["threadId"].as_str().unwrap();
+    assert_eq!(s.saved(&mut c, thread).await, want);
+
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            launch_args(
+                "neutral-claude",
+                neutral(CLAUDE, CLAUDE_MODEL, json!("low")),
+            ),
+        )
+        .await;
+    assert_eq!(
+        launched["modelSelection"],
+        json!({"instanceId": CLAUDE, "model": CLAUDE_MODEL,
+            "options": [{"id": "effort", "value": "low"}]})
+    );
+
+    // Without an effort the selection is saved as given: no option, no default.
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            launch_args("neutral-none", json!({"instanceId": CODEX, "model": MODEL})),
+        )
+        .await;
+    assert_eq!(
+        launched["modelSelection"],
+        json!({"instanceId": CODEX, "model": MODEL})
+    );
+}
+
+/// A refused effort or model leaves no thread, carries the typed `task_refusal`, and falls back
+/// to nothing: tiered IDs, case and a model with no effort choices are all compared as given.
+#[tokio::test(flavor = "current_thread")]
+async fn neutral_effort_launch_refuses_what_the_listing_does_not_offer() {
+    let s = station(
+        "neutral-effort-refused",
+        vec![
+            codex_model(MODEL, Some(&["low", "medium"])),
+            codex_model("gpt-plain", None),
+        ],
+        vec![claude_model("claude-custom-9[1m]", Some(&["low"]), false)],
+    );
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let cases = [
+        // An effort the model does not list, as typed and in another case.
+        (neutral(CODEX, MODEL, json!("high")), "effort_refused"),
+        (neutral(CODEX, MODEL, json!("Low")), "effort_refused"),
+        (neutral(CODEX, MODEL, json!("")), "effort_refused"),
+        (neutral(CODEX, MODEL, json!(7)), "effort_refused"),
+        // A model with no effort choices takes no effort.
+        (neutral(CODEX, "gpt-plain", json!("low")), "effort_refused"),
+        // A model not listed under its exact slug, or on that instance.
+        (
+            neutral(CODEX, "gpt-custom-8", json!("low")),
+            "model_refused",
+        ),
+        (
+            neutral(CLAUDE, "claude-custom-9", json!("low")),
+            "model_refused",
+        ),
+        (
+            neutral(CODEX, "claude-custom-9[1m]", json!("low")),
+            "model_refused",
+        ),
+        // An instance the Station does not offer.
+        (neutral("codex-other", MODEL, json!("low")), "model_refused"),
+    ];
+    for (n, (selection, code)) in cases.into_iter().enumerate() {
+        let key = format!("neutral-refused-{n}");
+        let (error, message, marker) = s
+            .refused_call(
+                &mut c,
+                "conn_thread_launch",
+                launch_args(&key, selection.clone()),
+            )
+            .await;
+        assert_eq!(error, "invalid_request", "{selection}: {message}");
+        assert_eq!(marker["code"], code, "{selection}: {message}");
+        // No thread was made under the key.
+        let again = s
+            .refused_call(&mut c, "conn_thread_launch", launch_args(&key, selection))
+            .await;
+        assert_eq!(again.2["code"], code);
+    }
+    // The tiered ID is listed under that slug, so it works as given.
+    c.ok(
+        "conn_thread_launch",
+        launch_args(
+            "neutral-tiered",
+            neutral(CLAUDE, "claude-custom-9[1m]", json!("low")),
+        ),
+    )
+    .await;
+    // The selection with both forms of one option is an invalid request, not a task refusal.
+    let both = json!({"instanceId": CODEX, "model": MODEL, "effort": "low",
+        "options": {"reasoningEffort": "medium"}});
+    let (code, message, marker) = s
+        .refused_call(
+            &mut c,
+            "conn_thread_launch",
+            launch_args("neutral-both", both),
+        )
+        .await;
+    assert_eq!(code, "invalid_request", "{message}");
+    assert!(marker.is_null(), "{marker}");
+    // Another option beside the effort is kept.
+    let beside = json!({"instanceId": CODEX, "model": MODEL, "effort": "low",
+        "options": {"fastMode": true}});
+    let launched = c
+        .ok("conn_thread_launch", launch_args("neutral-beside", beside))
+        .await;
+    assert_eq!(
+        launched["modelSelection"]["options"],
+        json!([{"id": "fastMode", "value": true}, {"id": "reasoningEffort", "value": "low"}])
+    );
+}
+
+/// A retry of an accepted launch replays it, though the listing changed since.
+#[tokio::test(flavor = "current_thread")]
+async fn neutral_effort_launch_retry_replays_after_the_listing_changed() {
+    let s = station(
+        "neutral-effort-replay",
+        vec![codex_model(MODEL, Some(&["low", "high"]))],
+        vec![],
+    );
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let args = launch_args("neutral-replay", neutral(CODEX, MODEL, json!("high")));
+    let first = c.ok("conn_thread_launch", args.clone()).await;
+    *s.codex.lock().unwrap() = vec![codex_model(MODEL, Some(&["low"]))];
+    let again = c.ok("conn_thread_launch", args).await;
+    assert_eq!(first["threadId"], again["threadId"]);
+    assert_eq!(first["modelSelection"], again["modelSelection"]);
+}
+
+/// `conn_thread_configure` maps the same way, and a refusal changes nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn neutral_effort_configure_maps_and_refuses_before_it_changes_the_thread() {
+    let s = station(
+        "neutral-effort-configure",
+        vec![codex_model(MODEL, Some(&["low", "medium", "high"]))],
+        vec![claude_model(CLAUDE_MODEL, Some(&["low", "high"]), false)],
+    );
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let low = codex(MODEL, effort("low"));
+    let thread = idle_launch(&mut c, "neutral-configure", low.clone()).await;
+
+    let (code, _, marker) = s
+        .refused_call(
+            &mut c,
+            "conn_thread_configure",
+            json!({"threadId": thread, "modelSelection": neutral(CODEX, MODEL, json!("ultra"))}),
+        )
+        .await;
+    assert_eq!(code, "invalid_request");
+    assert_eq!(marker["code"], "effort_refused");
+    let (_, _, marker) = s
+        .refused_call(
+            &mut c,
+            "conn_thread_configure",
+            json!({"threadId": thread, "modelSelection": neutral(CODEX, "gpt-9", json!("low"))}),
+        )
+        .await;
+    assert_eq!(marker["code"], "model_refused");
+    assert_eq!(s.saved(&mut c, &thread).await, low);
+
+    c.ok(
+        "conn_thread_configure",
+        json!({"threadId": thread, "modelSelection": neutral(CODEX, MODEL, json!("medium"))}),
+    )
+    .await;
+    assert_eq!(
+        s.saved(&mut c, &thread).await,
+        codex(MODEL, effort("medium"))
+    );
+
+    // Switching to the Claude instance takes that driver's option.
+    c.ok(
+        "conn_thread_configure",
+        json!({"threadId": thread,
+            "modelSelection": neutral(CLAUDE, CLAUDE_MODEL, json!("high"))}),
+    )
+    .await;
+    assert_eq!(
+        s.saved(&mut c, &thread).await,
+        claude(CLAUDE_MODEL, claude_effort("high"))
+    );
+}
