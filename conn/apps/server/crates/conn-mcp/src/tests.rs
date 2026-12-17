@@ -2777,6 +2777,7 @@ mod feature_ports;
 mod idle_configure;
 mod membership;
 mod peers;
+mod task_selection;
 mod thread_read;
 mod thread_send;
 mod threads_handoff;

@@ -361,9 +361,13 @@ pub(super) async fn configure(cx: &Cx<'_>, args: &Args) -> ToolResult {
     };
     cx.writes_threads(&[str_arg(args, "threadId")]).await?;
     let mut selection = threads::normalize_selection(selection.clone());
-    // A neutral `effort` becomes the driver's option, or the call is refused before it changes
-    // the thread.
-    threads::resolve_neutral_effort(cx, &mut selection)?;
+    // A task's selection (`exact`, or a neutral `effort`) is checked against the listing, and its
+    // `effort` becomes the model's effort option, or the call is refused before it changes the
+    // thread.
+    let exact = threads::take_exact(&mut selection)?;
+    if exact || selection.get("effort").is_some() {
+        threads::resolve_task_selection(cx, &mut selection)?;
+    }
     let (id, projection) = read_thread(cx, args).await?;
     if before_first_prompt(&projection) {
         check_idle_effort(threads::check_codex_effort(cx, &selection))?;

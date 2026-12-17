@@ -389,7 +389,7 @@ async fn prompt(
                 }),
             )
             .await?;
-            effort_applied(&model, launched.model_selection.as_ref())?;
+            selection_applied(&model, launched.model_selection.as_ref())?;
             launched.thread_id
         }
         TaskTurnTarget::Configure { thread_id, model } => {
@@ -400,12 +400,11 @@ async fn prompt(
                 json!({"threadId": thread_id, "modelSelection": selection}),
             )
             .await?;
-            if model.effort.is_some() {
-                let saved =
-                    tool::<Thread>(mcp, "conn_thread_configure", json!({"threadId": thread_id}))
-                        .await?;
-                effort_applied(&model, saved.model_selection.as_ref())?;
-            }
+            // Read back what the Conn Server saved: it shows whether the selection was checked.
+            let saved =
+                tool::<Thread>(mcp, "conn_thread_configure", json!({"threadId": thread_id}))
+                    .await?;
+            selection_applied(&model, saved.model_selection.as_ref())?;
             thread_id
         }
     };
@@ -456,39 +455,59 @@ fn refuse(code: &str, text: &str) -> String {
         .to_owned()
 }
 
-/// The `modelSelection` that `conn_thread_launch` and `conn_thread_configure` take. The reasoning
-/// effort goes on as the neutral `effort`: the Conn Server maps it to its driver's option and
-/// refuses a model or effort it does not list. Nothing here knows a driver's option IDs or models.
+/// The text for a selection an older Conn Server accepted and did not check.
+const SELECTION_NOT_CHECKED_TEXT: &str =
+    "The Conn Server did not check the task's model. Update the Conn Server.";
+
+/// The `modelSelection` that `conn_thread_launch` and `conn_thread_configure` take. `exact`
+/// asks the Conn Server to check the instance and the model against what it lists, with or
+/// without an effort. The reasoning effort goes on as the neutral `effort`: the Conn Server
+/// maps it to the option its model advertises and refuses a model or effort it does not list.
+/// Nothing here knows a driver's option IDs or models.
 fn model_selection(model: &TaskTurnModel) -> serde_json::Value {
-    let mut selection = json!({"instanceId": model.instance_id, "model": model.model});
+    let mut selection = json!({
+        "instanceId": model.instance_id,
+        "model": model.model,
+        "exact": true
+    });
     if let Some(effort) = &model.effort {
         selection["effort"] = json!(effort);
     }
     selection
 }
 
-/// Refuses a thread whose saved selection shows that the Conn Server did not apply the task's
-/// effort. A Conn Server that takes the neutral `effort` turns it into its driver's option and
-/// leaves no `effort` behind. An older one stores the unknown key and ignores it, so the thread
-/// would run on the model's default effort without a word.
-fn effort_applied(model: &TaskTurnModel, saved: Option<&serde_json::Value>) -> Result<(), String> {
-    if model.effort.is_none() {
-        return Ok(());
+/// Refuses a thread whose saved selection shows that the Conn Server did not check or apply the
+/// task's selection. A Conn Server that takes `exact` and the neutral `effort` checks the
+/// selection, turns the effort into the model's option and leaves neither key behind. An older
+/// one stores the unknown keys and ignores them, so the thread would run on any model and on the
+/// model's default effort without a word.
+fn selection_applied(
+    model: &TaskTurnModel,
+    saved: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    if model.effort.is_some() {
+        let applied = saved.is_some_and(|saved| {
+            saved.get("effort").is_none()
+                && match saved.get("options") {
+                    Some(serde_json::Value::Array(options)) => !options.is_empty(),
+                    Some(serde_json::Value::Object(options)) => !options.is_empty(),
+                    _ => false,
+                }
+        });
+        if !applied {
+            return Err(refuse(
+                orbit_proto::rpc::TASK_EFFORT_REFUSED,
+                EFFORT_NOT_APPLIED_TEXT,
+            ));
+        }
     }
-    let applied = saved.is_some_and(|saved| {
-        saved.get("effort").is_none()
-            && match saved.get("options") {
-                Some(serde_json::Value::Array(options)) => !options.is_empty(),
-                Some(serde_json::Value::Object(options)) => !options.is_empty(),
-                _ => false,
-            }
-    });
-    applied.then_some(()).ok_or_else(|| {
-        refuse(
-            orbit_proto::rpc::TASK_EFFORT_REFUSED,
-            EFFORT_NOT_APPLIED_TEXT,
-        )
-    })
+    match saved {
+        Some(saved) if saved.get("exact").is_none() => Ok(()),
+        _ => Err(refuse(
+            orbit_proto::rpc::TASK_MODEL_REFUSED,
+            SELECTION_NOT_CHECKED_TEXT,
+        )),
+    }
 }
 
 async fn workspace_project(mcp: &RequestBuilder, workspace: &str) -> Result<String, String> {

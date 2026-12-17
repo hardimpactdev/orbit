@@ -41,6 +41,7 @@ The Conn Server in the task's Instance decides which models and efforts it accep
 - The `tasks.provision` Operation still succeeds, and its result names `task_id` and `instance_id`. It carries no refusal code: read the refusal from the task's attention.
 - A refused launch creates no thread and sends no prompt. A refused first prompt starts no run, and the new thread can stay idle in Conn.
 - [`task:start`](/api/task/start) resends the same turn with the same request ID, as after any `turn_failed`. A prompt the Conn Server already accepted is never delivered twice, even when its acknowledgement was lost.
+- The Conn Server checks the provider instance and the model of every task selection, with or without an effort, and an effort against the option it advertises for that model (see [Unavailable models and efforts](/api/task/model-set#unavailable-models-and-efforts)). To use another model, set it with [`task:model-set`](/api/task/model-set) and send the same turn again: a refused request is resolved to the selection that is effective then.
 
 ### What the attention message shows
 

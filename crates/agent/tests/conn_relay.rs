@@ -153,14 +153,17 @@ impl Station {
         })
     }
 
-    /// Saves a selection as the Conn Server does: a neutral `effort` becomes an option of the
-    /// driver and `effort` is gone. An older one keeps the selection as it came.
+    /// Saves a selection as the Conn Server does: the `exact` marker is consumed and a neutral
+    /// `effort` becomes an option of the driver. An older one keeps the selection as it came.
     fn save(&self, selection: &Value) -> Value {
         let mut saved = selection.clone();
-        if !self.old.load(std::sync::atomic::Ordering::SeqCst)
-            && let Some(effort) = saved.as_object_mut().and_then(|map| map.remove("effort"))
-        {
-            saved["options"] = json!([{"id": "driverEffort", "value": effort}]);
+        if !self.old.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(map) = saved.as_object_mut() {
+                map.remove("exact");
+            }
+            if let Some(effort) = saved.as_object_mut().and_then(|map| map.remove("effort")) {
+                saved["options"] = json!([{"id": "driverEffort", "value": effort}]);
+            }
         }
         *self.saved.lock().unwrap() = saved.clone();
         saved
@@ -758,25 +761,27 @@ async fn model_selection_sends_the_effort_neutral_for_any_instance_and_model() {
         result.unwrap();
         assert_eq!(
             arguments(&calls, "conn_thread_launch")["modelSelection"],
-            json!({"instanceId": instance, "model": name, "effort": effort})
+            json!({"instanceId": instance, "model": name, "effort": effort, "exact": true})
         );
     }
 }
 
+/// Without an effort the selection still carries `exact`, so the Conn Server checks the model.
 #[tokio::test]
-async fn model_selection_an_omitted_effort_sends_no_effort() {
+async fn model_selection_an_omitted_effort_sends_no_effort_but_asks_for_the_model_check() {
     let (result, calls) = one_turn(new_turn_on(model("codex-work", "gpt-5.5", None))).await;
     result.unwrap();
     assert_eq!(
         arguments(&calls, "conn_thread_launch")["modelSelection"],
-        json!({"instanceId": "codex-work", "model": "gpt-5.5"})
+        json!({"instanceId": "codex-work", "model": "gpt-5.5", "exact": true})
     );
 }
 
-/// An older Conn Server takes the unknown `effort` key and runs the model's default effort. The
-/// Technician sees the saved selection still holds `effort` and refuses the turn.
+/// An older Conn Server takes the unknown `effort` and `exact` keys and runs any model on its
+/// default effort. The Technician sees the saved selection still holds them and refuses the turn:
+/// the effort as an effort refusal, a selection without effort as a model refusal.
 #[tokio::test]
-async fn model_selection_an_older_station_that_ignores_the_effort_is_refused() {
+async fn model_selection_an_older_station_that_ignores_the_selection_is_refused() {
     let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
     station.old.store(true, std::sync::atomic::Ordering::SeqCst);
     let (result, calls) = one_turn_on(
@@ -790,11 +795,43 @@ async fn model_selection_an_older_station_that_ignores_the_effort_is_refused() {
     );
     assert!(calls.iter().all(|(name, _)| name != "conn_thread_send"));
 
-    // Without an effort there is nothing to ignore.
+    // Without an effort the model is still unchecked: refused as a model refusal.
     let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
     station.old.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (result, _) = one_turn_on(station, new_turn_on(model("codex-work", "gpt-5.5", None))).await;
-    result.unwrap();
+    let (result, calls) =
+        one_turn_on(station, new_turn_on(model("codex-work", "gpt-5.5", None))).await;
+    assert_eq!(
+        result.unwrap_err(),
+        "tasks.model_refused: The Conn Server did not check the task's model. Update the Conn Server."
+    );
+    assert!(calls.iter().all(|(name, _)| name != "conn_thread_send"));
+}
+
+/// The same for `Configure`: an older Conn Server leaves `exact` in the saved selection.
+#[tokio::test]
+async fn model_selection_an_older_station_that_ignores_a_configure_is_refused() {
+    for effort in [None, Some("low")] {
+        let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
+        station.old.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (result, calls) = one_turn_on(
+            station,
+            turn_to(
+                uuid::Uuid::new_v4(),
+                TaskTurnTarget::Configure {
+                    thread_id: "task-thread".into(),
+                    model: model("codex-work", "gpt-5.5", effort),
+                },
+            ),
+        )
+        .await;
+        let expected = if effort.is_some() {
+            "tasks.effort_refused: The Conn Server did not apply the task's reasoning effort. Update the Conn Server."
+        } else {
+            "tasks.model_refused: The Conn Server did not check the task's model. Update the Conn Server."
+        };
+        assert_eq!(result.unwrap_err(), expected);
+        assert!(calls.iter().all(|(name, _)| name != "conn_thread_send"));
+    }
 }
 
 #[tokio::test]
@@ -827,7 +864,9 @@ async fn model_selection_configure_selects_the_model_then_sends_the_prompt() {
         calls[0].1,
         json!({
             "threadId": "task-thread",
-            "modelSelection": {"instanceId": "codex-work", "model": "gpt-5.5", "effort": "low"}
+            "modelSelection": {
+                "instanceId": "codex-work", "model": "gpt-5.5", "effort": "low", "exact": true
+            }
         })
     );
     assert_eq!(calls[1].1, json!({"threadId": "task-thread"}));
@@ -837,7 +876,7 @@ async fn model_selection_configure_selects_the_model_then_sends_the_prompt() {
 }
 
 #[tokio::test]
-async fn model_selection_configure_without_effort_sends_none_and_reads_nothing_back() {
+async fn model_selection_configure_without_effort_sends_none_and_reads_back_the_check() {
     let (result, calls) = one_turn(turn_to(
         uuid::Uuid::new_v4(),
         TaskTurnTarget::Configure {
@@ -848,10 +887,18 @@ async fn model_selection_configure_without_effort_sends_none_and_reads_nothing_b
     .await;
     result.unwrap();
     let names: Vec<&str> = calls.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["conn_thread_configure", "conn_thread_send"]);
+    assert_eq!(
+        names,
+        [
+            "conn_thread_configure",
+            // The read back that shows the Conn Server checked the selection.
+            "conn_thread_configure",
+            "conn_thread_send"
+        ]
+    );
     assert_eq!(
         calls[0].1["modelSelection"],
-        json!({"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
+        json!({"instanceId": "claudeAgent", "model": "claude-opus-5-5", "exact": true})
     );
 }
 

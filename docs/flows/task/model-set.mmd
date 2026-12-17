@@ -22,14 +22,14 @@ sequenceDiagram
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`), because a subtask has no agents of its own
   %%> - the task has not ended (`409 tasks.ended`); a task in any other status takes the change, including one past its first turn
   %%> - no other start, turn, finish, cancel, complete or model change holds the task (`409 extension.busy`), so two calls at the same moment never both run
-  %%> - a task whose Instance runs under a start with its own `allowed_models` takes only a model from that list (`422 tasks.model_not_allowed`); the list is never widened. Without such a list, or before the task has an Instance, every well-formed model passes
+  %%> - a task whose Instance runs under a requested `allowed_models` list, or under a model guard of unknown origin (a task that started before the Gateway recorded its policy), takes only a model from the guard's live list (`422 tasks.model_not_allowed`, checked unless the call repeats the saved selection); the list is never widened. Under the default guard, or before the task has an Instance, every well-formed model passes
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422
   else accepted
     G->>D: Compare with the task's selection for the role<br/>same values · else expected_revision against revision
     %%> Checks:
     %%> - when the submitted provider instance, model and effort equal the saved selection exactly, the call is a duplicate submission and succeeds whatever `expected_revision` says; nothing changes
-    %%> - otherwise `expected_revision` must equal the saved `revision`, or `0` when the task has no selection for the role (`409 tasks.model_revision_conflict` with `details.current_revision`); a stale edit never overwrites a newer selection, and nothing changes
+    %%> - otherwise the guard check above applies, then `expected_revision` must equal the saved `revision`, or `0` when the task has no selection for the role (`409 tasks.model_revision_conflict` with `details.current_revision`); a stale edit never overwrites a newer selection, and nothing changes
     alt same selection already saved (duplicate submission)
       G-->>C: 200 OK<br/>same record · revision and updated_at unchanged
       %%> Result:
@@ -44,14 +44,15 @@ sequenceDiagram
       %%> - inserts the task's selection for the role at revision `1`; when the task already has one, updates the provider instance, the model and the effort together, adds `1` to the revision and sets `updated_at`
       %%> - an omitted or `null` `effort` saves no effort, so the Conn Server uses the model's own default and no effort option is sent
       %%> - the Gateway does not check the choice against the models a Conn Server offers, because it cannot see them; the Conn Server decides when the turn reaches it
-      G->>D: Rewrite the task Instance's model guard<br/>requested allowed_models · else the role models
-      %%> What it does:
-      %%> - when the task has an Instance, the AI router's model guard for it is written again from the start's own policy: its `allowed_models`, or the effective models of both roles when the start named none, with the same `max_requests`
+      %%> - the call never writes the task Instance's model guard: a default guard takes the model when the turn is dispatched (see `task/turn`), and a requested or unknown-origin guard is never widened
       G-->>C: 200 OK<br/>task_id · role · provider_instance_id · model · effort · source task · revision · updated_at
     end
     %%> Effect on turns:
     %%> - the effective selection for a role is, in order: this task's selection, the Project's `task_models` default for the role, then the built-in default (`claudeAgent` `claude-opus-5-5`, effort `medium` for the implementer and `high` for the reviewer)
     %%> - the choice freezes when the Gateway builds the next relay request for that role (see `task/turn`); it never rewrites an earlier turn, and each turn keeps the selection it was sent with
+    %%> - a turn record has a `state`: `pending` (sent, outcome unknown), `accepted` (the Conn Server took it) or `refused` (the Conn Server refused its model or effort); only an `accepted` turn counts as the selection the thread runs, and `task:agent:list` returns the state of each turn
+    %%> - sending the same `request_id` again replays a `pending` or `accepted` turn with its frozen selection, whatever you set in between; only a `refused` turn is resolved again, to the selection that is effective at the retry, on the same record
     %%> - a task that is not started yet uses its effective selection when it starts (see `task/start`); a running or waiting task uses it for its next turn
-    %%> - the Conn Server decides which models and efforts it offers: when it refuses the chosen model or effort, the refusal reaches the task as `model_refused` or `effort_refused` in a `turn_failed` attention (the shipped refusal path in `task/start`), with no fallback and no substitute; setting a new selection with this operation and retrying uses the new one
+    %%> - the Conn Server decides which models and efforts it offers, for every task selection and whether or not an effort is set: it refuses an unknown or disabled provider instance and a model that the instance does not list under that exact ID, and it translates an effort by the exact option it advertises for that model (`effort`, `reasoningEffort`, `thought_level` or another ID), with that option's exact choices; a model that advertises none refuses an effort
+    %%> - when the Conn Server refuses the chosen model or effort, the refusal reaches the task as `model_refused` or `effort_refused` in a `turn_failed` attention (the shipped refusal path in `task/start`), with no fallback and no substitute; setting a new selection with this operation and sending the same turn again with its `request_id` and prompt uses the new one
   end

@@ -6,9 +6,17 @@
 //! - a change after turn one is a `Configure` of the same thread; an unchanged selection keeps sending `Existing`;
 //!   earlier turns and the launch selection stay as they were;
 //! - `expected_revision` refuses a stale edit and never overwrites a newer selection; a duplicate body is a no-op;
-//! - a refused `Configure` stays unaccepted and is sent again with the new selection; a replay adds no turn row;
+//! - a turn row is frozen once written: an unacknowledged request (lost reply or transport error) replays its recorded
+//!   selection even after the choice changed, and only a request the Station positively refused is re-resolved, on
+//!   the same request ID, to `pending` and then `accepted`;
+//! - two tasks that reuse one request UUID keep their own rows, selections and acceptance;
 //! - a Station's model or effort refusal stays a visible `turn_failed` with no fallback;
-//! - refusals change nothing, and `task:start` with `allowed_models` must cover the effective models.
+//! - refusals change nothing, and `task:start` with `allowed_models` must cover the effective models;
+//! - the model guard: an edit never writes it; an unknown-origin or requested allowlist refuses a model outside it; an
+//!   inherited Project change reaches a default-origin guard only at the next dispatch, as allowlist ∪ {frozen model};
+//!   a requested or unknown-origin allowlist without the frozen model fails the turn visibly. The tests that need the
+//!   live JetStream guard store are `#[ignore]`d `live_nats_*`; run them with `ORBIT_TEST_NATS_SERVER` set to a
+//!   `nats-server` binary and `--ignored`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
@@ -41,7 +49,8 @@ const C2: &str = "c222222222222222222222222222222222222222";
 const MODEL_TEXT: &str = "The Conn Server does not offer gpt-x.";
 const EFFORT_TEXT: &str = "The Conn Server does not offer ultra for gpt-5.5.";
 
-/// Conn on the task's copy: one thread per agent conversation, one run per client request ID.
+/// Conn on the task's copy: one thread per agent conversation, one run per client request ID on its own Instance (two
+/// Instances may reuse a request ID).
 #[derive(Default)]
 struct FakeConn {
     turns: Mutex<HashMap<String, (String, String)>>,
@@ -58,12 +67,21 @@ struct FakeConn {
 }
 
 impl FakeConn {
+    /// What Conn deduplicates a turn by: its Instance and client request ID.
+    fn key(turn: &Value) -> String {
+        format!(
+            "{}:{}",
+            turn["instance_id"],
+            turn["request_id"].as_str().unwrap()
+        )
+    }
+
     fn turn(&self, params: &Value) -> Result<Value, ActionError> {
         self.received.lock().unwrap().push(params.clone());
         if let Some((refusal, text)) = self.refuse.lock().unwrap().pop_front() {
             return Err(ActionError::coded(refusal, text));
         }
-        let request = params["request_id"].as_str().unwrap().to_owned();
+        let request = Self::key(params);
         let (thread, run) = {
             let mut turns = self.turns.lock().unwrap();
             if let Some(known) = turns.get(&request) {
@@ -131,15 +149,12 @@ impl FakeConn {
 
     /// The Conn thread that took `turn`.
     fn thread(&self, turn: &Value) -> String {
-        self.turns.lock().unwrap()[turn["request_id"].as_str().unwrap()]
-            .0
-            .clone()
+        self.turns.lock().unwrap()[&Self::key(turn)].0.clone()
     }
 
     /// Ends the accepted turn `turn` with `receipt`, as Conn reports it.
     async fn finish(&self, instance: u64, turn: &Value, receipt: Value) {
-        let (thread, run) =
-            self.turns.lock().unwrap()[turn["request_id"].as_str().unwrap()].clone();
+        let (thread, run) = self.turns.lock().unwrap()[&Self::key(turn)].clone();
         let n = self.events.fetch_add(1, Ordering::SeqCst);
         let observation = Observation {
             instance_id: instance,
@@ -164,7 +179,15 @@ impl FakeConn {
 }
 
 fn app(conn: Arc<FakeConn>) -> Application {
+    app_on(conn, None)
+}
+
+/// The same Gateway on a live NATS server (and so its real JetStream guard store) when `nats` is given.
+fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application {
     crate::app::testing_mcp_with(move |state| {
+        if let Some(nats) = &nats {
+            state.nats = nats.clone();
+        }
         let conn = Arc::clone(&conn);
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_TURN => conn.turn(params),
@@ -289,10 +312,10 @@ async fn rows() -> i64 {
         .unwrap()
 }
 
-/// The stored turn row of `request`: `provider/model/effort/accepted`.
+/// The stored turn row of `request` when one agent has it: `provider/model/effort/state`.
 async fn row(request: &str) -> Option<String> {
     db::sql(
-        "SELECT provider || '/' || model || '/' || COALESCE(effort, '-') || '/' || accepted
+        "SELECT provider || '/' || model || '/' || COALESCE(effort, '-') || '/' || state
          FROM task_agent_turns WHERE request_id = ?1",
     )
     .unwrap()
@@ -300,6 +323,107 @@ async fn row(request: &str) -> Option<String> {
     .scalar::<String>()
     .await
     .unwrap()
+}
+
+/// The stored turn row of `request` on the `role` agent of `task`: `provider/model/effort/state`.
+async fn row_of(task: &Value, role: &str, request: &str) -> Option<String> {
+    db::sql(
+        "SELECT t.provider || '/' || t.model || '/' || COALESCE(t.effort, '-') || '/' || t.state
+         FROM task_agent_turns t JOIN task_agents a ON a.id = t.agent_id
+         WHERE a.task_id = ?1 AND a.role = ?2 AND t.request_id = ?3",
+    )
+    .unwrap()
+    .bind(task.as_i64().unwrap())
+    .bind(role.to_owned())
+    .bind(request.to_owned())
+    .scalar::<String>()
+    .await
+    .unwrap()
+}
+
+/// The states of an agent's turns, oldest first.
+fn states(agent: &Value) -> Vec<String> {
+    agent["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|turn| turn["state"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// How many role selections the task holds of its own.
+async fn overrides(task: &Value) -> i64 {
+    db::sql("SELECT COUNT(*) FROM task_role_models WHERE task_id = ?1")
+        .unwrap()
+        .bind(task.as_i64().unwrap())
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Marks the task's Instance as guarded, as `ai_router.task_guard` leaves it, and records where its guard came from:
+/// `Some("default")`, the requested start's JSON, or `None` for a task started before the origin was recorded.
+async fn guarded(task: &Value, instance: u64, origin: Option<&str>) {
+    db::sql("INSERT OR IGNORE INTO ai_router_guarded_instances (instance_id) VALUES (?1)")
+        .unwrap()
+        .bind(i64::try_from(instance).unwrap())
+        .statement()
+        .await
+        .unwrap();
+    db::sql("UPDATE task_instances SET applied_policy = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(task.as_i64().unwrap())
+        .bind(origin.map(str::to_owned))
+        .statement()
+        .await
+        .unwrap();
+}
+
+type Kv = async_nats::jetstream::kv::Store;
+
+/// The Gateway's live JetStream guard store.
+async fn guard_store(s: &TestState) -> Kv {
+    orbit_ai_forwarder::GuardStore::open(s.nats.clone(), &s.subject_prefix)
+        .await
+        .unwrap();
+    async_nats::jetstream::new(s.nats.clone())
+        .get_key_value(orbit_ai_forwarder::bucket(&s.subject_prefix))
+        .await
+        .unwrap()
+}
+
+fn guard_key(instance: u64) -> String {
+    format!("task.instance-{instance}")
+}
+
+/// A guard entry: its sorted allowlist, quota and admitted request count.
+fn guard_entry(models: &[&str], max_requests: Option<u64>, requests: u64) -> Value {
+    let mut models = models.to_vec();
+    models.sort_unstable();
+    json!({"guard": {"allowed_models": models, "max_requests": max_requests}, "requests": requests})
+}
+
+async fn put_guard(kv: &Kv, instance: u64, entry: &Value) {
+    kv.put(
+        guard_key(instance),
+        serde_json::to_vec(entry).unwrap().into(),
+    )
+    .await
+    .unwrap();
+}
+
+/// The guard entry of `instance` and its KV revision (any write, even of the same bytes, raises it).
+async fn read_guard(kv: &Kv, instance: u64) -> (Value, u64) {
+    let entry = kv
+        .entry(guard_key(instance))
+        .await
+        .unwrap()
+        .expect("a guard entry");
+    (
+        serde_json::from_slice(&entry.value).unwrap(),
+        entry.revision,
+    )
 }
 
 /// The task's own active restricted copy on [`NODE`], as provisioning leaves it.
@@ -764,7 +888,8 @@ async fn a_refused_configure_is_sent_again_with_the_new_selection_never_as_exist
             row(refused["request_id"].as_str().unwrap())
                 .await
                 .as_deref(),
-            Some("codex-work/gpt-x/high/0")
+            Some("codex-work/gpt-x/high/refused"),
+            "the Station positively refused it"
         );
 
         // The user chooses again and retries: the thread is configured again, with the new selection.
@@ -787,12 +912,20 @@ async fn a_refused_configure_is_sent_again_with_the_new_selection_never_as_exist
             "{retry}"
         );
         assert_eq!(conn.last()["request_id"], retry["request_id"]);
+        assert_eq!(
+            retry["request_id"], refused["request_id"],
+            "the corrected retry keeps the request ID"
+        );
         assert_eq!(show(&s, &task).await["needs_attention"], false);
         let accepted = row(retry["request_id"].as_str().unwrap()).await;
         assert_eq!(
             accepted.as_deref(),
-            Some("codex-work/gpt-5.5/low/1"),
-            "the row holds what was sent"
+            Some("codex-work/gpt-5.5/low/accepted"),
+            "the refused row was re-resolved to the new choice and is accepted"
+        );
+        assert_eq!(
+            states(&agent(&s, &task, "implementer").await),
+            ["accepted", "accepted"]
         );
         assert_eq!(
             rows().await,
@@ -843,7 +976,8 @@ async fn a_replayed_relay_request_adds_no_turn_row() {
         );
         assert_eq!(
             row(lost["request_id"].as_str().unwrap()).await.as_deref(),
-            Some("codex-work/gpt-x/high/0")
+            Some("codex-work/gpt-x/high/pending"),
+            "sent, outcome unknown"
         );
 
         restart(&app).await;
@@ -864,7 +998,7 @@ async fn a_replayed_relay_request_adds_no_turn_row() {
         assert_eq!(rows().await, 2, "a replay adds no row");
         assert_eq!(
             row(lost["request_id"].as_str().unwrap()).await.as_deref(),
-            Some("codex-work/gpt-x/high/1")
+            Some("codex-work/gpt-x/high/accepted")
         );
         assert_eq!(
             history(&agent(&s, &task, "reviewer").await),
@@ -915,6 +1049,14 @@ async fn a_station_refusal_stays_visible_with_no_fallback_and_a_new_choice_is_us
             "no turn was accepted and none was substituted"
         );
         assert_eq!(conn.models(), std::slice::from_ref(&x1));
+        let request = conn.received()[0]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            row_of(&task, "implementer", &request).await.as_deref(),
+            Some("codex-work/gpt-x/high/refused")
+        );
 
         set(
             &s,
@@ -938,6 +1080,11 @@ async fn a_station_refusal_stays_visible_with_no_fallback_and_a_new_choice_is_us
             "{shown}"
         );
         assert!(conn.deliveries().is_empty());
+        assert_eq!(
+            row_of(&task, "implementer", &request).await.as_deref(),
+            Some("codex-work/gpt-5.5/ultra/refused"),
+            "the refused row follows the new choice, on the same request ID"
+        );
 
         set(
             &s,
@@ -963,8 +1110,17 @@ async fn a_station_refusal_stays_visible_with_no_fallback_and_a_new_choice_is_us
             x3,
             "no conversation existed, so the launch selection follows the choice"
         );
-        let accepted = row(conn.last()["request_id"].as_str().unwrap()).await;
-        assert_eq!(accepted.as_deref(), Some("codex-work/gpt-5.5/low/1"));
+        assert_eq!(
+            conn.request_ids(),
+            HashSet::from([request.clone()]),
+            "every attempt kept the one request ID"
+        );
+        assert_eq!(conn.last()["request_id"], json!(request));
+        assert_eq!(rows().await, 1, "and the one turn row");
+        assert_eq!(
+            row_of(&task, "implementer", &request).await.as_deref(),
+            Some("codex-work/gpt-5.5/low/accepted")
+        );
     })
     .await;
 }
@@ -1152,4 +1308,683 @@ async fn start_allowed_models_must_include_the_models_set_for_the_task() {
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
     })
     .await;
+}
+
+/// How a relay request ends without Conn's answer reaching the Gateway.
+#[derive(Clone, Copy, Debug)]
+enum Unacknowledged {
+    /// Conn took the turn and the reply was lost.
+    LostReply,
+    /// Conn was unreachable and recorded nothing.
+    TransportError,
+}
+
+/// An unacknowledged request replays its recorded selection exactly, even when the choice changed meanwhile: its row
+/// stays the one that was sent, the new choice reaches the next turn only, as a `Configure` of the same thread.
+async fn unacknowledged_request_replays_its_recorded_selection(how: Unacknowledged) {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = todo(&s, project, "Fix").await;
+        let a = sel("codex-work", "gpt-x", Some("high"));
+        let b = sel("codex-alt", "gpt-5.5", Some("low"));
+        set(
+            &s,
+            &task,
+            "reviewer",
+            body("codex-work", "gpt-x", Some("high"), 0),
+        )
+        .await;
+        let instance = started(&app, &s, project, &task).await;
+
+        match how {
+            Unacknowledged::LostReply => conn.lose.store(1, Ordering::SeqCst),
+            Unacknowledged::TransportError => conn
+                .refuse
+                .lock()
+                .unwrap()
+                .push_back(("conn.unavailable", "Conn is unreachable.")),
+        }
+        deliver(&app, &conn, instance, C1).await;
+        assert_eq!(show(&s, &task).await["attention"]["reason"], "turn_failed");
+        let sent = conn.received().pop().unwrap();
+        assert_eq!(sent["target"]["model"], a, "{how:?}: {sent}");
+        let request = sent["request_id"].as_str().unwrap().to_owned();
+        let accepted = conn.deliveries().len();
+        assert_eq!(
+            row_of(&task, "reviewer", &request).await.as_deref(),
+            Some("codex-work/gpt-x/high/pending"),
+            "{how:?}: sent, outcome unknown"
+        );
+
+        // The user changes the choice before the replay: the unacknowledged request is not re-resolved.
+        let changed = set(
+            &s,
+            &task,
+            "reviewer",
+            body("codex-alt", "gpt-5.5", Some("low"), 1),
+        )
+        .await;
+        assert_eq!(changed["revision"], 2);
+        assert_eq!(
+            row_of(&task, "reviewer", &request).await.as_deref(),
+            Some("codex-work/gpt-x/high/pending"),
+            "{how:?}: a change never rewrites a sent row"
+        );
+
+        restart(&app).await;
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let replays: Vec<_> = conn
+            .received()
+            .into_iter()
+            .filter(|turn| turn["request_id"] == json!(request))
+            .collect();
+        assert_eq!(replays.len(), 2, "{how:?}: the request was sent again");
+        assert_eq!(
+            replays[1]["target"], sent["target"],
+            "{how:?}: the replay is exactly what was sent, choice A"
+        );
+        let expected = accepted + usize::from(matches!(how, Unacknowledged::TransportError));
+        assert_eq!(conn.deliveries().len(), expected, "{how:?}");
+        assert_eq!(
+            row_of(&task, "reviewer", &request).await.as_deref(),
+            Some("codex-work/gpt-x/high/accepted"),
+            "{how:?}: the row stays A and is accepted"
+        );
+        assert_eq!(rows().await, 2, "{how:?}: a replay adds no row");
+        let reviewer = agent(&s, &task, "reviewer").await;
+        assert_eq!(history(&reviewer), [a.clone()]);
+        assert_eq!(states(&reviewer), ["accepted"]);
+
+        // The new choice reaches the next reviewer turn only, as a configuration of the same thread.
+        let first = conn.last();
+        assert_eq!(first["request_id"], json!(request));
+        let thread = conn.thread(&first);
+        conn.finish(instance, &first, rejection(C1)).await;
+        assert_eq!(conn.last()["target"]["type"], "existing");
+        assert_eq!(
+            deliver(&app, &conn, instance, C2).await.status,
+            db::Status::Succeeded
+        );
+        let next = conn.last();
+        assert_eq!(next["target"]["type"], "configure", "{how:?}: {next}");
+        assert_eq!(next["target"]["thread_id"], json!(thread));
+        assert_eq!(next["target"]["model"], b, "{how:?}: {next}");
+        let reviewer = agent(&s, &task, "reviewer").await;
+        assert_eq!(history(&reviewer), [a, b]);
+        assert_eq!(states(&reviewer), ["accepted", "accepted"]);
+    })
+    .await;
+}
+
+/// A reply lost after Conn took the turn: the choice changed from A to B before the replay, which still sends A and
+/// keeps its row A; B applies from the next turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_reply_replays_the_selection_that_was_sent_not_the_new_choice() {
+    unacknowledged_request_replays_its_recorded_selection(Unacknowledged::LostReply).await;
+}
+
+/// A transport error with no word from Conn: the outcome is unknown, so the replay still sends A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transport_error_replays_the_selection_that_was_sent_not_the_new_choice() {
+    unacknowledged_request_replays_its_recorded_selection(Unacknowledged::TransportError).await;
+}
+
+/// Two tasks reuse one request UUID (a client may send the same ID to any task): each agent keeps its own row,
+/// selection and acceptance, the second task's turn is not suppressed, and the first task's model does not leak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_tasks_reusing_one_request_id_keep_their_own_rows_selections_and_acceptance() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let a_choice = sel("codex-work", "gpt-x", Some("high"));
+        let b_choice = sel("codex-alt", "gpt-5.5", Some("low"));
+
+        let first = todo(&s, project, "First").await;
+        set(
+            &s,
+            &first,
+            "implementer",
+            body("codex-work", "gpt-x", Some("high"), 0),
+        )
+        .await;
+        started(&app, &s, project, &first).await;
+        let shared = conn.last()["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(conn.last()["target"]["model"], a_choice);
+        assert_eq!(
+            row_of(&first, "implementer", &shared).await.as_deref(),
+            Some("codex-work/gpt-x/high/accepted")
+        );
+
+        // The second task's first request goes unanswered (pending); the client then reuses the first task's ID.
+        let second = todo(&s, project, "Second").await;
+        set(
+            &s,
+            &second,
+            "implementer",
+            body("codex-alt", "gpt-5.5", Some("low"), 0),
+        )
+        .await;
+        let instance = copy(project, second.as_i64().unwrap()).await;
+        conn.refuse
+            .lock()
+            .unwrap()
+            .push_back(("conn.unavailable", "Conn is unreachable."));
+        let (status, reply) = begin(&app, &s, &second, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let own = conn.received().pop().unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(own, shared);
+        assert_eq!(
+            row_of(&second, "implementer", &own).await.as_deref(),
+            Some("codex-alt/gpt-5.5/low/pending")
+        );
+        db::sql("UPDATE task_agent_turns SET request_id = ?2 WHERE request_id = ?1")
+            .unwrap()
+            .bind(own.clone())
+            .bind(shared.clone())
+            .statement()
+            .await
+            .unwrap();
+        db::sql("UPDATE task_workflows SET state = REPLACE(state, ?2, ?3) WHERE task_id = ?1")
+            .unwrap()
+            .bind(second.as_i64().unwrap())
+            .bind(own.clone())
+            .bind(shared.clone())
+            .statement()
+            .await
+            .unwrap();
+
+        restart(&app).await;
+        let (status, reply) = begin(&app, &s, &second, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let delivered = conn.last();
+        assert_eq!(
+            conn.deliveries().len(),
+            2,
+            "the second task's turn is not suppressed by the first task's request"
+        );
+        assert_eq!(delivered["request_id"], json!(shared));
+        assert_eq!(delivered["instance_id"], json!(instance));
+        assert_eq!(
+            delivered["target"]["model"], b_choice,
+            "the first task's model does not leak"
+        );
+
+        assert_eq!(
+            row_of(&first, "implementer", &shared).await.as_deref(),
+            Some("codex-work/gpt-x/high/accepted")
+        );
+        assert_eq!(
+            row_of(&second, "implementer", &shared).await.as_deref(),
+            Some("codex-alt/gpt-5.5/low/accepted")
+        );
+        assert_eq!(rows().await, 2);
+        let first = agent(&s, &first, "implementer").await;
+        let second = agent(&s, &second, "implementer").await;
+        assert_eq!(history(&first), [a_choice]);
+        assert_eq!(history(&second), [b_choice]);
+        assert_eq!(states(&first), ["accepted"]);
+        assert_eq!(states(&second), ["accepted"]);
+    })
+    .await;
+}
+
+/// A task edit never writes the model guard at edit time. A guarded Instance of default origin with no guard store
+/// reachable in-process would fail every guard write with 503, so each edit here proves none was tried: a task's own
+/// choice, a changed choice, a Project default and the other role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_edit_never_writes_the_model_guard_at_edit_time() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = todo(&s, project, "Fix").await;
+        let instance = started(&app, &s, project, &task).await;
+        // The running task's Instance carries a default-origin guard (a dispatch would need the live store).
+        guarded(&task, instance, Some("default")).await;
+
+        let first = set(&s, &task, "implementer", body("codex-work", "gpt-x", Some("high"), 0)).await;
+        assert_eq!(first["revision"], 1);
+        let second = set(&s, &task, "implementer", body("codex-alt", "gemini-3-pro-high", None, 1)).await;
+        assert_eq!(second["revision"], 2);
+        set(&s, &task, "reviewer", body("codex-work", "gpt-5.5", Some("low"), 0)).await;
+        let (status, reply) = call(&s, Method::PATCH, "/api/v1/projects/shop", Some(json!({"task_models": {
+            "implementer": {"provider_instance_id": "codex-work", "model": "gpt-5.5", "effort": "low"},
+        }}))).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(overrides(&task).await, 2);
+    })
+    .await;
+}
+
+/// A guard whose origin is unknown (a task started before the origin was recorded) that cannot be read is never
+/// widened: the edit is not accepted and nothing is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_origin_guard_that_cannot_be_read_refuses_the_edit_and_saves_nothing() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = todo(&s, project, "Fix").await;
+        let instance = started(&app, &s, project, &task).await;
+        guarded(&task, instance, None).await;
+
+        let (status, reply) = put(
+            &s,
+            &task,
+            "implementer",
+            body("codex-work", "gpt-x", Some("high"), 0),
+        )
+        .await;
+        assert!(
+            !status.is_success(),
+            "the live allowlist is unreadable, so the edit fails closed: {status} {reply}"
+        );
+        assert_eq!(overrides(&task).await, 0, "nothing was saved");
+    })
+    .await;
+}
+
+/// Boots the live NATS server and the Gateway on it, with the guard store ready.
+async fn live(conn: &Arc<FakeConn>) -> (crate::nats_auth::tests::Live, Application) {
+    let live = crate::nats_auth::tests::Live::start(&[]).await;
+    let app = app_on(Arc::clone(conn), Some(live.gateway.clone()));
+    (live, app)
+}
+
+async fn live_gateway(app: &Application) -> (TestState, i64) {
+    let (s, project) = gateway(app).await;
+    s.bus.setup().await.unwrap();
+    (s, project)
+}
+
+const PROJECT: &str = "/api/v1/projects/shop";
+
+/// A Project `task_models` update that must succeed.
+async fn project_models(s: &TestState, models: Value) {
+    let (status, reply) = call(
+        s,
+        Method::PATCH,
+        PROJECT,
+        Some(json!({"task_models": models})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+fn chosen(instance: &str, model: &str, effort: &str) -> Value {
+    json!({"provider_instance_id": instance, "model": model, "effort": effort})
+}
+
+/// A task that started with a requested allowlist refuses a model outside it (`tasks.model_not_allowed`), and neither
+/// a refusal nor an accepted edit writes the guard: its allowlist, quota, request count and KV revision stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_requested_allowlist_refuses_a_model_outside_it_and_an_edit_never_writes_the_guard()
+ {
+    let conn = Arc::new(FakeConn::default());
+    let (_live, app) = live(&conn).await;
+    app.scope(async || {
+        let (s, project) = live_gateway(&app).await;
+        let task = todo(&s, project, "Fix").await;
+        let instance = copy(project, task.as_i64().unwrap()).await;
+        let models = ["claude-opus-5-5", "gpt-5.5"];
+        let (status, reply) = begin(
+            &app,
+            &s,
+            &task,
+            Some(json!({"allowed_models": models, "max_requests": 6})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let kv = guard_store(&s).await;
+        assert_eq!(
+            read_guard(&kv, instance).await.0,
+            guard_entry(&models, Some(6), 0)
+        );
+        // Two requests were admitted so far.
+        put_guard(&kv, instance, &guard_entry(&models, Some(6), 2)).await;
+        let before = read_guard(&kv, instance).await;
+
+        let (status, reply) = put(
+            &s,
+            &task,
+            "implementer",
+            body("codex-work", "gpt-x", Some("high"), 0),
+        )
+        .await;
+        assert_eq!(
+            (status, code(&reply)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "tasks.model_not_allowed"),
+            "{reply}"
+        );
+        assert_eq!(overrides(&task).await, 0, "the refused edit saved nothing");
+        assert_eq!(
+            read_guard(&kv, instance).await,
+            before,
+            "the refusal left the guard alone"
+        );
+
+        // A model inside the allowlist is accepted, and the edit still does not touch the guard.
+        set(
+            &s,
+            &task,
+            "implementer",
+            body("codex-work", "gpt-5.5", Some("low"), 0),
+        )
+        .await;
+        set(
+            &s,
+            &task,
+            "reviewer",
+            body("codex-work", "gpt-5.5", Some("high"), 0),
+        )
+        .await;
+        assert_eq!(
+            read_guard(&kv, instance).await,
+            before,
+            "an edit writes nothing"
+        );
+
+        // Its dispatch needs no change either: the frozen model is inside the allowlist.
+        assert_eq!(
+            deliver(&app, &conn, instance, C1).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(
+            conn.last()["target"]["model"],
+            sel("codex-work", "gpt-5.5", Some("high"))
+        );
+        assert_eq!(read_guard(&kv, instance).await, before);
+    })
+    .await;
+}
+
+/// A task started before the guard's origin was recorded (`applied_policy` NULL) holds an explicit allowlist and a
+/// quota. A model outside the live allowlist is refused, nothing about the guard changes, and a model inside is
+/// accepted without a write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_an_unknown_origin_guard_refuses_a_model_outside_its_live_allowlist() {
+    let conn = Arc::new(FakeConn::default());
+    let (_live, app) = live(&conn).await;
+    app.scope(async || {
+        let (s, project) = live_gateway(&app).await;
+        let task = todo(&s, project, "Fix").await;
+        let instance = copy(project, task.as_i64().unwrap()).await;
+        let kv = guard_store(&s).await;
+        let entry = guard_entry(&["claude-opus-5-5"], Some(7), 3);
+        put_guard(&kv, instance, &entry).await;
+        guarded(&task, instance, None).await;
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let before = read_guard(&kv, instance).await;
+        assert_eq!(before.0, entry);
+
+        let (status, reply) = put(
+            &s,
+            &task,
+            "implementer",
+            body("codex-work", "gpt-x", Some("high"), 0),
+        )
+        .await;
+        assert_eq!(
+            (status, code(&reply)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "tasks.model_not_allowed"),
+            "{reply}"
+        );
+        assert_eq!(overrides(&task).await, 0);
+        assert_eq!(
+            read_guard(&kv, instance).await,
+            before,
+            "its allowlist, max_requests, count and revision stay"
+        );
+
+        let inside = set(
+            &s,
+            &task,
+            "implementer",
+            body("claudeAgent", "claude-opus-5-5", Some("low"), 0),
+        )
+        .await;
+        assert_eq!(inside["model"], "claude-opus-5-5");
+        assert_eq!(
+            read_guard(&kv, instance).await,
+            before,
+            "an accepted edit writes nothing either"
+        );
+        let applied = db::sql("SELECT applied_policy FROM task_instances WHERE task_id = ?1")
+            .unwrap()
+            .bind(task.as_i64().unwrap())
+            .scalar::<Option<String>>()
+            .await
+            .unwrap()
+            .flatten();
+        assert_eq!(applied, None, "the unknown origin stays unknown");
+    })
+    .await;
+}
+
+/// An inherited Project `task_models` change (and a task edit) reaches a default-origin guard only at the next
+/// dispatch of that role, as live allowlist ∪ {frozen model}: the ongoing turn's model stays allowed and the quota and
+/// the request count are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_project_change_reaches_a_default_guard_only_at_the_next_dispatch_as_a_union() {
+    let conn = Arc::new(FakeConn::default());
+    let (_live, app) = live(&conn).await;
+    app.scope(async || {
+        let (s, project) = live_gateway(&app).await;
+        let task = todo(&s, project, "Fix").await;
+        let instance = copy(project, task.as_i64().unwrap()).await;
+        let kv = guard_store(&s).await;
+        put_guard(
+            &kv,
+            instance,
+            &guard_entry(&["claude-opus-5-5"], Some(4), 2),
+        )
+        .await;
+        guarded(&task, instance, Some("default")).await;
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let before = read_guard(&kv, instance).await;
+        assert_eq!(before.0, guard_entry(&["claude-opus-5-5"], Some(4), 2));
+        assert_eq!(conn.last()["target"]["model"], builtin("implementer"));
+
+        // The Project default changes: the guard is untouched until the implementer's next dispatch.
+        project_models(
+            &s,
+            json!({"implementer": chosen("codex-work", "gpt-5.5", "low")}),
+        )
+        .await;
+        assert_eq!(
+            read_guard(&kv, instance).await,
+            before,
+            "a Project change writes nothing"
+        );
+        assert_eq!(
+            deliver(&app, &conn, instance, C1).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(conn.last()["target"]["model"], builtin("reviewer"));
+        assert_eq!(
+            read_guard(&kv, instance).await,
+            before,
+            "the reviewer's frozen model is allowed already"
+        );
+        conn.finish(instance, &conn.last(), rejection(C1)).await;
+        let next = conn.last();
+        assert_eq!(next["target"]["type"], "configure", "{next}");
+        assert_eq!(
+            next["target"]["model"],
+            sel("codex-work", "gpt-5.5", Some("low"))
+        );
+        let after = read_guard(&kv, instance).await;
+        assert_eq!(
+            after.0,
+            guard_entry(&["claude-opus-5-5", "gpt-5.5"], Some(4), 2),
+            "live allowlist ∪ the frozen model; max_requests and the request count are kept"
+        );
+        assert!(after.1 > before.1);
+
+        // A task's own edit reaches the guard the same way: at its next dispatch only.
+        set(
+            &s,
+            &task,
+            "implementer",
+            body("codex-alt", "gpt-6.2-sol", None, 0),
+        )
+        .await;
+        assert_eq!(
+            read_guard(&kv, instance).await,
+            after,
+            "an edit writes nothing"
+        );
+        assert_eq!(
+            deliver(&app, &conn, instance, C2).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(read_guard(&kv, instance).await, after);
+        conn.finish(instance, &conn.last(), rejection(C2)).await;
+        assert_eq!(
+            conn.last()["target"]["model"],
+            sel("codex-alt", "gpt-6.2-sol", None)
+        );
+        assert_eq!(
+            read_guard(&kv, instance).await.0,
+            guard_entry(&["claude-opus-5-5", "gpt-5.5", "gpt-6.2-sol"], Some(4), 2),
+            "earlier models stay allowed for their ongoing turns"
+        );
+    })
+    .await;
+}
+
+/// How the guard of the task Instance came about, for a guard that lacks the frozen model.
+#[derive(Clone, Copy, Debug)]
+enum Origin {
+    /// `task:start` with a requested `allowed_models`.
+    Requested,
+    /// A task started before the origin was recorded.
+    Unknown,
+}
+
+/// A guard that does not hold the frozen model and may not be widened (requested or unknown origin) fails the turn
+/// visibly at dispatch: `turn_failed` with `model_not_allowed`, nothing is sent, no fallback model, and the guard stays.
+/// The user's own choice of an allowed model then recovers the turn.
+async fn a_guard_without_the_frozen_model_fails_the_turn_visibly(origin: Origin) {
+    let conn = Arc::new(FakeConn::default());
+    let (_live, app) = live(&conn).await;
+    app.scope(async || {
+        let (s, project) = live_gateway(&app).await;
+        let task = todo(&s, project, "Fix").await;
+        let instance = copy(project, task.as_i64().unwrap()).await;
+        let kv = guard_store(&s).await;
+        let start = match origin {
+            Origin::Requested => {
+                Some(json!({"allowed_models": ["claude-opus-5-5"], "max_requests": 6}))
+            }
+            Origin::Unknown => {
+                put_guard(
+                    &kv,
+                    instance,
+                    &guard_entry(&["claude-opus-5-5"], Some(6), 0),
+                )
+                .await;
+                guarded(&task, instance, None).await;
+                None
+            }
+        };
+        let (status, reply) = begin(&app, &s, &task, start).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{origin:?}: {reply}");
+        put_guard(
+            &kv,
+            instance,
+            &guard_entry(&["claude-opus-5-5"], Some(6), 2),
+        )
+        .await;
+        let before = read_guard(&kv, instance).await;
+
+        // The Project default moves the implementer to a model the guard does not hold.
+        project_models(
+            &s,
+            json!({"implementer": chosen("codex-work", "gpt-5.5", "low")}),
+        )
+        .await;
+        assert_eq!(
+            deliver(&app, &conn, instance, C1).await.status,
+            db::Status::Succeeded
+        );
+        let sent = conn.received().len();
+        let accepted = conn.deliveries().len();
+        conn.finish(instance, &conn.last(), rejection(C1)).await;
+
+        let shown = show(&s, &task).await;
+        assert_eq!(shown["needs_attention"], true, "{origin:?}: {shown}");
+        assert_eq!(
+            shown["attention"]["reason"], "turn_failed",
+            "{origin:?}: {shown}"
+        );
+        assert!(
+            shown["attention"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("model_not_allowed"),
+            "{origin:?}: {shown}"
+        );
+        assert_eq!(
+            conn.received().len(),
+            sent,
+            "{origin:?}: no request was sent"
+        );
+        assert_eq!(
+            conn.deliveries().len(),
+            accepted,
+            "{origin:?}: no fallback turn ran"
+        );
+        assert_eq!(
+            read_guard(&kv, instance).await,
+            before,
+            "{origin:?}: the guard was not widened"
+        );
+
+        // The user picks an allowed model for the task; the retried turn runs it.
+        set(
+            &s,
+            &task,
+            "implementer",
+            body("claudeAgent", "claude-opus-5-5", Some("medium"), 0),
+        )
+        .await;
+        crate::extensions::settle_background().await;
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{origin:?}: {reply}");
+        assert_eq!(
+            show(&s, &task).await["needs_attention"],
+            false,
+            "{origin:?}"
+        );
+        assert_eq!(conn.deliveries().len(), accepted + 1, "{origin:?}");
+        assert_eq!(read_guard(&kv, instance).await, before, "{origin:?}");
+    })
+    .await;
+}
+
+/// A requested allowlist lacking the frozen model fails that turn visibly, with no fallback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_requested_allowlist_without_the_frozen_model_fails_the_turn_visibly() {
+    a_guard_without_the_frozen_model_fails_the_turn_visibly(Origin::Requested).await;
+}
+
+/// An unknown-origin allowlist lacking the frozen model fails that turn visibly, with no fallback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_an_unknown_origin_allowlist_without_the_frozen_model_fails_the_turn_visibly() {
+    a_guard_without_the_frozen_model_fails_the_turn_visibly(Origin::Unknown).await;
 }
