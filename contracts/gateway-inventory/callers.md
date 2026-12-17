@@ -101,11 +101,11 @@ The release 2214 list of 46 ids is history, not coverage. This file uses it to n
 
 Commander is Conn Desktop, the iPhone app and the shared core they use (`conn-orbit`, `conn-ffi`). Station is Conn Server. The `commander` block in `callers.json` decides each request that Commander makes or made and that `docs/openapi.json` does not serve (Orbit plan 227, Phase 2D-5). It adds no route and changes no client.
 
-A request is either a live gap call (a status in `GAP_STATUSES`) from a client in `commander.clients`, or a release 2214 id that `operations.txt` marks `unsupported`. Each one ends in exactly one state:
+A request is either a live gap call (a status in `GAP_STATUSES`) from a client in `commander.clients`, or a release 2214 id that `operations.txt` marks `unsupported`. A live call is matched by client, method, path shape, file and status. A decision or an exclusion for one live call names `file`, `status` and the number of `sites`. A new file, a new status or an extra site is therefore a new, unclassified call. Each request ends in exactly one state:
 
 | State | Meaning | What the check requires |
 | --- | --- | --- |
-| `replaced` | Served operations now do the work | Each `with` operation is served under that operationId, method and path. Each one is a shipped `supported` call inside the `call_site` `fn`, or inside a helper in the same file that `fn` calls and that `via` names. `equivalence` says what the derivation does. The request itself is not served. |
+| `replaced` | Served operations now do the work | Each `with` operation is served under that operationId, method and path. Each one is a shipped `supported` call inside the `call_site` `fn`, or inside a helper in the same file that `fn` calls and that `via` names. The function and the helper call are looked up in shipped code with comments removed, never in tests. `equivalence` says what the derivation does. The request itself is not served. |
 | `replaced` with `lost` | As above, but fields or behavior are gone | `lost` names `what`, `owner` and `impact`. It stays `adopted: false` with `decide: "Nick"`, because the lost part is a removal. |
 | `removal` | No served operation does the work | `owner` and `impact`, `adopted: false`, `decide: "Nick"`. `partial` may name served operations that keep part of it. |
 | `excluded` | Another slice owns it | Only the iPhone push-device pair, owner `2D-4`. |
@@ -123,15 +123,15 @@ At this tree, `commander` lists 33 requests and exits 0: 0 unresolved, 7 replace
 
 | Request | Served replacement | Call site | Lost (Nick decides) |
 | --- | --- | --- | --- |
-| `GET /conn/tasks` (`conn-task-list`) | `task-list` `GET /api/v1/tasks` | `conn-orbit/src/client.rs` `list_page` | `last_activity_at`: the iPhone row's elapsed time falls back to `updated_at` |
-| `GET /conn/tasks/{task}` (`conn-task-show`) | `task-show` `GET /api/v1/tasks/{task}` | `client.rs` `get_task` | `metrics` and linked agents: the iPhone task detail and running timers lose them. `task-agent-list` is served, but no client calls it. |
+| `GET /conn/tasks` (`conn-task-list`) | `task-list` `GET /api/v1/tasks` | `conn-orbit/src/client.rs` `list_page` | `last_activity_at`: the iPhone row's elapsed time falls back to `updated_at`. `pull_request.state`: a merged or closed pull request shows as open on the iPhone and in the Desktop tasks panel. |
+| `GET /conn/tasks/{task}` (`conn-task-show`) | `task-show` `GET /api/v1/tasks/{task}` | `client.rs` `get_task` | `metrics` and linked agents: the iPhone task detail and running timers lose them. `task-agent-list` is served, but no client calls it. `pull_request.state`: a merged or closed pull request shows as open. |
 | `GET /conn/projects` (`conn-project-list`) | `project-list` and `instance-list` | `thread_start.rs` `conn_projects_including_unavailable`, via `instances` | Readiness checks, `node_id`, domain suffix and the reason a Project cannot start |
 | `POST /conn/projects/{project}/instances` (`conn-instance-create`) | `instance-create` `POST /api/v1/instances` | `thread_start.rs` `create_thread_instance` | A new branch from another base (refused with `instance.branch_base_unsupported`) and the result's pairing |
-| `GET /conn/environments` (`conn-environment-list`) | `node-list`, `instance-list` and `project-list` | `fleet.rs` `list_fleet` | `registered_at`, and registrations that are neither a Node nor an Instance |
+| `GET /conn/environments` (`conn-environment-list`) | `node-list`, `instance-list` and `project-list` | `fleet.rs` `list_fleet` | `registered_at`, `server_version` and the registered versus `session_expired` status: every target reads as registered. Also registrations that are neither a Node nor an Instance. The one shipped caller, the Desktop toolbar, uses only the Instance link. |
 | `GET /conn/realtime` (`conn-realtime-show`) | `realtime-show` `GET /api/v1/realtime` | `realtime.rs` `get_config` | none |
 | `PUT /conn/profiles/{profile}/settings` (`conn-profile-settings-update`) | `conn-profile-settings-patch` `PATCH`, with a version per section | `profile.rs` `send_section_patches` | none: no client sends `PUT` |
 
-The tasks extension also sends `pull_request` on each task (`crates/ext-tasks/src/tasks.rs`), and the iPhone shows it. `docs/openapi.json` does not document the field. That is a documentation gap, not a lost field.
+The tasks extension also sends `pull_request` on each task (`crates/ext-tasks/src/tasks.rs`), and the iPhone shows it. `docs/openapi.json` does not document the field. That is a documentation gap, not a lost field. Its `TaskPullRequest` (`crates/extension/src/host.rs`) carries only `number`, `url` and `commit`, so the state is lost.
 
 No shipped Desktop or iPhone screen calls the thread-start exports (`projects`, `project_branches`, `check_instance_name`, `start_project_thread`, the reservations) at this tree. They exist in `conn-orbit` and as UniFFI exports only. Their losses would show only if a thread-start screen returns.
 

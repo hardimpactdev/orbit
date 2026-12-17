@@ -872,13 +872,19 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
         if text is None:
             problems.append(f"commander decision {label}: call_site file {site['file']} not found")
             return
+        # Only shipped code counts: test items and comments are blanked, line numbers kept.
+        shipped = [""] * (text.count("\n") + 1)
+        for number, code, in_test in code_lines(text, site["file"]):
+            if not in_test:
+                shipped[number - 1] = code
+        text = "\n".join(shipped)
         spans: list[tuple[int, int]] = []
         used: list[str] = []
         for name in [site["fn"]] + via:
             found = function_body(text, name) if site["file"].endswith(".rs") else None
             if not found:
-                problems.append(f"commander decision {label}: fn {name} not found in "
-                                f"{site['file']}")
+                problems.append(f"commander decision {label}: fn {name} not found in shipped "
+                                f"code of {site['file']}")
                 continue
             body, first = found
             if name != site["fn"]:
@@ -902,6 +908,13 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
                 problems.append(f"commander decision {label}: fn {names} in {site['file']} makes "
                                 f"no shipped supported call {op.get('method')} {op.get('path')}")
 
+    def live_key(r: dict) -> tuple:
+        """A live gap call: client, method, path shape, file and status. A decision covers only
+        calls that match all five, so a new file or a new status is a new, unclassified call."""
+        return (r["client"], r["method"], shape(r["path"]), r["source"].rsplit(":", 1)[0],
+                r["status"])
+
+    site_limits: dict[tuple, int] = {}  # live key -> call sites its decision or exclusion names
     entries: dict[str, dict] = {}      # label -> request row
     seen_ids: set[str] = set()
     call_keys: dict[tuple, str] = {}   # (client, method, shape) -> label, for live-call entries
@@ -930,11 +943,14 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
                 problems.append(f"commander decision {request}: {method} {path} differs from "
                                 f"release 2214's {old['method']} {old['path']}")
         else:
-            key = (call, method, shape(path))
+            for field in text_missing(d, "file", "status"):
+                problems.append(f"commander decision {label}: a live call decision needs {field}")
+            key = (call, method, shape(path), d.get("file"), d.get("status"))
             if key in call_keys:
                 problems.append(f"commander decision {label}: decided more than once")
             call_keys[key] = label
-            if not any((r["client"], r["method"], shape(r["path"])) == key for r in live):
+            site_limits[key] = d.get("sites", 1)
+            if not any(live_key(r) == key for r in live):
                 problems.append(f"stale commander decision: {label} is not an unsupported call "
                                 f"any Commander client makes")
         entries[label] = {"request": request, "call": call, "method": method, "path": path,
@@ -1024,27 +1040,34 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
 
     excluded: dict[tuple, dict] = {}
     for e in block.get("excluded", []):
-        key = (e.get("caller"), e.get("method"), shape(str(e.get("path"))))
+        key = (e.get("caller"), e.get("method"), shape(str(e.get("path"))), e.get("file"),
+               e.get("status"))
         label = f"{e.get('caller')} {e.get('method')} {e.get('path')}"
-        for field in text_missing(e, "caller", "method", "path", "owner", "reason"):
+        for field in text_missing(e, "caller", "method", "path", "file", "status", "owner",
+                                  "reason"):
             problems.append(f"Commander exclusion {label}: needs {field}")
-        if e.get("owner") != EXCLUDE_OWNER or key not in EXCLUDABLE:
+        site_limits[key] = e.get("sites", 1)
+        if e.get("owner") != EXCLUDE_OWNER or key[:3] not in EXCLUDABLE:
             problems.append(f"Commander exclusion not allowed: {label}; only the iPhone push-device "
                             f"calls owned by {EXCLUDE_OWNER} may be excluded")
         if key in excluded:
             problems.append(f"Commander exclusion {label}: listed more than once")
         excluded[key] = e
-        if not any((r["client"], r["method"], shape(r["path"])) == key for r in live):
+        if not any(live_key(r) == key for r in live):
             problems.append(f"stale Commander exclusion: {label} is not called any more; remove "
                             f"the entry")
 
-    done: set[tuple] = set()
+    groups: dict[tuple, list[dict]] = {}
     for r in live:
-        key = (r["client"], r["method"], shape(r["path"]))
-        if key in done:
-            continue
-        done.add(key)
+        groups.setdefault(live_key(r), []).append(r)
+    for key, group in groups.items():
+        r = group[0]
         label = call_keys.get(key)
+        if (label or key in excluded) and len(group) > site_limits.get(key, 1):
+            problems.append(f"Commander call {r['method']} {r['path']} ({r['client']}) has "
+                            f"{len(group)} sites in {key[3]}; its entry names "
+                            f"{site_limits.get(key, 1)}: "
+                            + ", ".join(x["source"] for x in group))
         row = {"request": None, "call": r["client"], "method": r["method"], "path": r["path"],
                "source": r["source"], "status": "UNRESOLVED", "detail": {}}
         if label and key in excluded:
@@ -1056,8 +1079,9 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
             row.update(status="excluded", detail={"owner": excluded[key].get("owner"),
                                                   "reason": excluded[key].get("reason")})
         else:
-            problems.append(f"unclassified Commander call: {r['method']} {r['path']} "
-                            f"({r['client']}) at {r['source']}")
+            for x in group:
+                problems.append(f"unclassified Commander call: {x['method']} {x['path']} "
+                                f"({x['client']}) at {x['source']}")
         rows.append(row)
 
     count = {s: sum(r["status"] == s for r in rows)
@@ -1200,9 +1224,10 @@ def print_commander(view: dict, json_out: str | None) -> int:
             name = r["request"] or f"{r['call']} (live call at {r.get('source')})"
             detail = r["detail"]
             if r["status"] == "replaced":
-                text = "with " + "; ".join(detail["with"]) + f" ({detail['call_site']['file']} " \
-                       f"fn {detail['call_site']['fn']})" if detail.get("with") else ""
-                if detail.get("lost"):
+                site = detail.get("call_site") if isinstance(detail.get("call_site"), dict) else {}
+                text = "with " + "; ".join(detail.get("with") or []) + \
+                       f" ({site.get('file', 'no call_site')} fn {site.get('fn', '?')})"
+                if isinstance(detail.get("lost"), dict) and detail["lost"]:
                     text += f"; loses {detail['lost'].get('what')} (not adopted; Nick decides)"
             elif r["status"] == "removal":
                 text = f"owner {detail.get('owner')}; not adopted; Nick decides"

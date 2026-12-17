@@ -702,6 +702,76 @@ class Commander(Mutations):
             f"commander decision conn-task-show: fn list_page in {CLIENT} makes no shipped "
             "supported call GET /api/v1/tasks/{task}"])
 
+    def test_a_call_site_in_test_code_fails(self):
+        # The test calls get_task, which makes the call; only shipped code may be the call site.
+        def change(block):
+            self.decision(block, "conn-task-show")["call_site"] = {
+                "file": CLIENT, "fn": "reads_omega_board_and_detail_with_attention_deliverables_and_pr",
+                "via": ["get_task"]}
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-task-show: fn "
+            "reads_omega_board_and_detail_with_attention_deliverables_and_pr not found in shipped "
+            f"code of {CLIENT}"])
+
+    def test_a_commented_out_via_call_fails(self):
+        path = self.tmp / THREAD_START
+        text = path.read_text()
+        old = "            self.instances(None),\n"
+        self.assertEqual(text.count(old), 1)
+        path.write_text(text.replace(old, "            // self.instances(None),\n"
+                                          "            async { Ok(Vec::new()) },\n"))
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-project-list: fn conn_projects_including_unavailable does "
+            "not call its via helper instances",
+            "commander decision conn-project-list: fn conn_projects_including_unavailable in "
+            f"{THREAD_START} makes no shipped supported call GET /api/v1/instances"])
+
+    def test_a_missing_call_site_is_reported_not_raised(self):
+        def change(block):
+            del self.decision(block, "conn-task-show")["call_site"]
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-task-show: call_site needs file and fn"])
+        code, out = run("commander", "--root", str(self.tmp))
+        self.assertEqual(code, 1, out)
+        self.assertIn("conn-task-show: GET /api/v1/conn/tasks/{task}  with task-show GET "
+                      "/api/v1/tasks/{task} (no call_site fn ?)", out)
+        self.assertIn("FAIL commander decision conn-task-show: call_site needs file and fn", out)
+
+    def test_a_new_production_caller_of_a_test_only_gap_is_unclassified(self):
+        # Its own row and baseline entry admit it elsewhere; the test-only decision must not.
+        path = self.tmp / CLIENT
+        text = path.read_text()
+        anchor = "    pub async fn list_tasks("
+        self.assertEqual(text.count(anchor), 1)
+        before = text[:text.index(anchor)]
+        line = before.count("\n") + 2
+        path.write_text(before + '    pub async fn panels(&self) -> TasksResult<Value> {\n'
+                        '        self.call(GatewayRequest::get("/panels")).await\n    }\n\n'
+                        + text[text.index(anchor):])
+        data = json.loads((self.tmp / callers.DATA).read_text())
+        data["rows"].append({
+            "consumer": "conn-orbit", "file": CLIENT, "owner": "none: not served",
+            "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/conn/panels"},
+            "status": "retirement-candidate",
+            "retirement": {"owner": "Conn shared core", "decision": "a reviewer's note",
+                           "reason": "a production panels read the Gateway does not serve"}})
+        data["unsupported"].append({
+            "caller": "conn-orbit", "file": CLIENT, "method": "GET", "path": "/api/v1/conn/panels",
+            "status": "retirement-candidate", "sites": 1, "why": "an invented call for the test"})
+        (self.tmp / callers.DATA).write_text(json.dumps(data))
+        self.assertEqual(problems(self.tmp), [
+            f"unclassified Commander call: GET /api/v1/conn/panels (conn-orbit) at {CLIENT}:{line}"])
+
+    def test_a_second_site_of_a_decided_call_needs_its_count(self):
+        def change(block):
+            next(d for d in block["decisions"] if d.get("call") == "conn-orbit")["sites"] = 0
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "Commander call GET /api/v1/conn/panels (conn-orbit) has 1 sites in "
+            f"{PANELS}; its entry names 0: {PANELS}:201"])
+
     def test_a_via_helper_must_be_named_and_called(self):
         def drop(block):
             del self.decision(block, "conn-project-list")["call_site"]["via"]
@@ -731,7 +801,8 @@ class Commander(Mutations):
             "shipped supported call GET /api/v1/projects",
             f"commander decision conn-project-list: fn is_startable in {THREAD_START} makes no "
             "shipped supported call GET /api/v1/instances",
-            f"commander decision conn-task-show: fn no_such_fn not found in {CLIENT}"])
+            f"commander decision conn-task-show: fn no_such_fn not found in shipped code of "
+            f"{CLIENT}"])
 
     def test_a_replacement_needs_an_equivalence(self):
         def change(block):
@@ -801,7 +872,7 @@ class Commander(Mutations):
         def change(block):
             block["decisions"].append({
                 "call": "conn-orbit", "method": "GET", "path": "/api/v1/conn/gone",
-                "decision": "removal", "owner": "Conn shared core (conn-orbit)", "adopted": False,
+                "decision": "removal", "file": PANELS, "status": "test-only", "owner": "Conn shared core (conn-orbit)", "adopted": False,
                 "decide": "Nick", "impact": "a call that no client makes any more"})
         self.block(change)
         self.assertEqual(problems(self.tmp), [
@@ -861,7 +932,8 @@ class Commander(Mutations):
     def test_excluding_a_call_that_is_not_the_push_pair_fails(self):
         def change(block):
             block["excluded"].append({"caller": "conn-orbit", "method": "GET",
-                                      "path": "/api/v1/conn/panels", "owner": "2D-4",
+                                      "path": "/api/v1/conn/panels", "file": PANELS,
+                                      "status": "test-only", "owner": "2D-4",
                                       "reason": "an exclusion that nobody owns"})
         self.block(change)
         self.assertEqual(problems(self.tmp), [
