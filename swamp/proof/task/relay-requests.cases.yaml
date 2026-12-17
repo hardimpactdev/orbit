@@ -41,7 +41,7 @@ cases:
     exclusive: true
     timeout: 5400
     covers:
-      - "filing and renaming a task store no Conn observation"
+      - "filing a task in backlog, renaming it there and moving it to todo store no Conn observation, and only the one task:start starts it"
       - "task:start of an interactive web task: the Station holds one question and one approval on the run; the stream stores exactly their two waits and the Hub holds both requests"
       - "while the Technician's link to the Station is cut, the hidden question is answered at the Station: nothing is stored and the Hub still holds both requests"
       - "after the link is restored the stream stores exactly {thread}:input_resolved:{question}, once; the Hub holds only the approval"
@@ -122,11 +122,13 @@ cases:
           body: {task_instances: true, task_slots: 2}
           expect: {status: 200}
       # Filing: the task is filed in the Project.
+      # Filed in backlog: only there may its title change (task:update refuses 409 tasks.not_in_backlog after it).
       - task_fixture:
           as: task
           project_id: "${proj.id}"
           title: Proof relay requests
           mode: interactive
+          status: backlog
           brief: |
             **Problem:**
             - PROOF-RELAY-REQUESTS: the agent must ask which proof marker to keep and read the approval marker.
@@ -146,11 +148,11 @@ cases:
                 status: 200
                 request: none
                 json:
-                  - {path: data.status, equals: todo}
+                  - {path: data.status, equals: backlog}
                   - {path: data.instance_id, is_null: true}
         expect:
           - relay_transition: {relay: relay, transition: filing, expect_new: [], expect_open: []}
-      # Rename.
+      # Rename, in backlog.
       - act:
           - api:
               method: PATCH
@@ -161,6 +163,8 @@ cases:
                 request: none
                 json:
                   - {path: data.title, equals: Proof relay requests renamed}
+                  - {path: data.status, equals: backlog}
+                  - {path: data.instance_id, is_null: true}
         expect:
           - relay_transition: {relay: relay, transition: rename, expect_new: [], expect_open: []}
           - api:
@@ -171,6 +175,35 @@ cases:
                 request: none
                 json:
                   - {path: data.title, equals: Proof relay requests renamed}
+                  - {path: data.status, equals: backlog}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.needs_attention, equals: false}
+      # Ready: the task leaves backlog for todo under its brief and deliverables. Nothing starts it but the one
+      # task:start below: a todo task has no start request, so no resumed or queued start can take it.
+      - act:
+          - api:
+              method: PATCH
+              path: "tasks/${task.id}"
+              body: {status: todo}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.title, equals: Proof relay requests renamed}
+                  - {path: data.instance_id, is_null: true}
+        expect:
+          - relay_transition: {relay: relay, transition: ready, expect_new: [], expect_open: []}
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.title, equals: Proof relay requests renamed}
+                  - {path: data.instance_id, is_null: true}
                   - {path: data.needs_attention, equals: false}
       # Start: the Station holds a question and an approval together on the first run.
       - act:

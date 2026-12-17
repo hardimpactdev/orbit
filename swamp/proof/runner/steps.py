@@ -733,20 +733,30 @@ TASK_BRIEF = ('**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It work
               '**Guardrails:**\n- Must hold: nothing else changes.')
 
 
+TASK_FIXTURE_STATUSES = ('todo', 'backlog')
+
+
 @registry.step(
     'task_fixture',
     ('setup',),
     {'as', 'project_id'},
-    {'title', 'mode', 'brief'},
+    {'title', 'mode', 'brief', 'status'},
     lock='global',
     binds=lambda args: (f"{args['as']}.id",),
 )
 def task_fixture(run, args):
-    """Create a `todo` task through POST /api/v1/tasks and cancel it at cleanup, before its Project goes."""
+    """Create a task through POST /api/v1/tasks and cancel it at cleanup, before its Project goes.
+
+    It is filed in `todo` unless `status: backlog` asks for backlog, where its title and brief may still change; the case
+    then moves it to `todo` itself (PATCH status) before it starts it.
+    """
+    status = str(args.get('status', 'todo'))
+    if status not in TASK_FIXTURE_STATUSES:
+        raise Infra(f"task_fixture {args['as']}: status must be one of {TASK_FIXTURE_STATUSES}")
     body = {
         'project_id': args['project_id'],
         'title': str(args.get('title') or f"Proof {args['as']}"),
-        'status': 'todo',
+        'status': status,
         'brief': str(args.get('brief') or TASK_BRIEF),
         'deliverables': [{'id': 'tests', 'type': 'command', 'description': 'Tests pass.', 'command': 'true'}],
     }
