@@ -34,6 +34,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 The Conn Server in the task's Instance decides which models and efforts it accepts, and it writes the reason it shows. It can refuse at two points: when it launches the implementer's thread, and when it accepts the first prompt on that thread. Either refusal fails the turn the same way:
 
 - The task stays where it is with its Instance, its macOS VM slot, its reservation and its pending implementer turn. The agent is marked failed, and the task needs attention with reason `turn_failed`.
+- The `tasks.provision` Operation still succeeds, and its result names `task_id` and `instance_id`. It carries no refusal code: read the refusal from the task's attention.
 - A refused launch creates no thread and sends no prompt. A refused first prompt starts no run, and the new thread can stay idle in Conn.
 - [`task:start`](/api/task/start) resends the same turn with the same request ID, as after any `turn_failed`. A prompt the Conn Server already accepted is never delivered twice, even when its acknowledgement was lost.
 

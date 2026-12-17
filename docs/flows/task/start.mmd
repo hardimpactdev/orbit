@@ -155,7 +155,9 @@ sequenceDiagram
                 %%> - the attention reason stays `turn_failed`; its message is the short code, one space and the refusal text unchanged, such as `model_refused ` followed by the text; the 512-byte bound applies to the text before the code is added
                 %%> - `task:show`, `task:list` and the `task.updated` live event return that same message in the existing attention fields; the task response gains no field
                 %%> - the task keeps its Instance, its VM slot, its reservation and its pending turn; `task:start` resends the same turn with the same `request_id`, as after any `turn_failed`
-                G--xC: Operation failed<br/>refusal code and message
+                G-->>C: Operation succeeded<br/>result.instance_id · task needs attention
+                %%> Result:
+                %%> - `tasks.provision` still succeeds with the task's `instance_id`; the Operation carries no refusal code, and a caller reads the refusal from the task's `turn_failed` attention (`task:show`, `task:list` or the `task.updated` live event)
               else any other failure, or a refusal that fails a check
                 S--xG: Refused, unreadable or unanswered
                 %%> Errors:
@@ -164,7 +166,9 @@ sequenceDiagram
                 G->>D: Mark the agent failed and flag turn_failed<br/>generic message · Instance and pending turn kept
                 %%> What it does:
                 %%> - `task:start` resends the same turn with the same `request_id`; when the Conn Server had already accepted a prompt whose acknowledgement was lost, it answers with the recorded run and never delivers the prompt twice
-                G--xC: Operation failed<br/>refusal code and message
+                G-->>C: Operation succeeded<br/>result.instance_id · task needs attention
+                %%> Result:
+                %%> - `tasks.provision` still succeeds with the task's `instance_id`: the failed hand-off is reported only through the task's `turn_failed` attention, never as a failed Operation
               else Conn Server accepts the first prompt
                 S-->>G: Accepted<br/>thread_id · run_id
                 G-->>C: Operation succeeded<br/>result.instance_id
@@ -237,12 +241,13 @@ sequenceDiagram
               S--xG: Launch or first send refused<br/>task_refusal · model_refused or effort_refused
               %%> What it does:
               %%> - the same checks and relay as on a macOS runner above
+              %%> - as on a macOS runner, `tasks.provision` still succeeds with the task's `instance_id`, and the refusal is read from the task's `turn_failed` attention
               G->>D: Mark the agent failed and flag turn_failed<br/>message: short code · space · refusal text · Instance and pending turn kept
-              G--xC: Operation failed<br/>refusal code and message
+              G-->>C: Operation succeeded<br/>result.instance_id · task needs attention
             else any other failure, or a refusal that fails a check
               S--xG: Refused, unreadable or unanswered
               G->>D: Mark the agent failed and flag turn_failed<br/>generic message · Instance and pending turn kept
-              G--xC: Operation failed<br/>refusal code and message
+              G-->>C: Operation succeeded<br/>result.instance_id · task needs attention
             else Conn Server accepts the first prompt
               S-->>G: Accepted<br/>thread_id · run_id
               G-->>C: Operation succeeded<br/>result.instance_id
