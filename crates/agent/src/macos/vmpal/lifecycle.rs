@@ -17,7 +17,7 @@
 //! name, so the template and the clone are names here, never bundle paths.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::{self, ENVIRONMENT_PATH};
 use orbit_proto::ActionError;
@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::cli::{GUEST_CONN_PORT, VmpalCommand};
+use super::done;
 use super::git::{FirstCheckout, Origin, first_checkout};
 use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GUEST_WORKSPACE, conn_cli};
 use super::names::{clone_name, orbit_clone_instance, validate_template_name};
@@ -248,6 +249,8 @@ pub(crate) fn create(
     services: &Services<'_>,
     params: &Value,
 ) -> Result<Value, ActionError> {
+    let mut phases = json!({});
+    let started = Instant::now();
     // The order carries a token: a malformed one is named, never echoed.
     let params: CreateParams = super::git::parse("instance.create", params)?;
     let template = match (&params.vm_template, &params.source) {
@@ -306,6 +309,8 @@ pub(crate) fn create(
         }
     };
 
+    phases["prepare"] = done(started.elapsed());
+    let started = Instant::now();
     let clone = VmpalCommand::Clone {
         template: template.name.clone(),
         clone: name.clone(),
@@ -313,6 +318,8 @@ pub(crate) fn create(
     if let Err(e) = checked(host, &clone) {
         return Err(fail("clone", e));
     }
+    phases["clone"] = done(started.elapsed());
+    let started = Instant::now();
     let configure = VmpalCommand::Configure {
         name: name.clone(),
         host_port,
@@ -320,6 +327,8 @@ pub(crate) fn create(
     if let Err(e) = checked(host, &configure) {
         return Err(fail("network", e));
     }
+    phases["network"] = done(started.elapsed());
+    let started = Instant::now();
     let start = VmpalCommand::Start { name: name.clone() };
     match host.run(&start) {
         Ok(output) if output.success => {}
@@ -365,20 +374,30 @@ pub(crate) fn create(
         }
     };
 
+    phases["start"] = done(started.elapsed());
+    let started = Instant::now();
     if let Err(e) = install_home_files(host, &name, &params.agent_home_files) {
         return Err(fail("home", e));
     }
+    if !params.agent_home_files.is_empty() {
+        phases["home"] = done(started.elapsed());
+    }
+    let started = Instant::now();
     if let Err(e) =
         (services.model)(params.instance_id).and_then(|files| deliver_model(host, &name, &files))
     {
         return Err(fail("model", e));
     }
+    phases["model"] = done(started.elapsed());
+    let started = Instant::now();
     let environment = match start_conn(host, &name, host_port, services) {
         Ok(environment) => environment,
         Err(e) => return Err(fail("conn", e)),
     };
+    phases["conn"] = done(started.elapsed());
     let (branch, commit) = match &checkout {
         Some(checkout) => {
+            let started = Instant::now();
             let source = FirstCheckout {
                 repository_url: checkout.repository_url,
                 token: checkout.token,
@@ -392,13 +411,17 @@ pub(crate) fn create(
                 params.instance_id,
                 &source,
             ) {
-                Ok(commit) => (Some(checkout.branch), Some(commit)),
+                Ok(commit) => {
+                    phases["checkout"] = done(started.elapsed());
+                    (Some(checkout.branch), Some(commit))
+                }
                 Err(e) => return Err(fail("checkout", e)),
             }
         }
         None => (None, None),
     };
     if checkout.is_some() {
+        let started = Instant::now();
         let add = conn_cli(
             host,
             params.instance_id,
@@ -413,6 +436,7 @@ pub(crate) fn create(
         if let Err(e) = add {
             return Err(fail("project", format!("conn.project_failed: {e}")));
         }
+        phases["project"] = done(started.elapsed());
     }
 
     let mut conn = json!({"environment_id": environment.id});
@@ -429,6 +453,7 @@ pub(crate) fn create(
         "branch": branch,
         "commit": commit,
         "conn": conn,
+        "phases": phases,
     }))
 }
 
@@ -581,9 +606,16 @@ pub(crate) fn destroy(
     let params: DestroyParams = serde_json::from_value(params.clone())
         .map_err(|e| invalid(format!("invalid instance.destroy params: {e}")))?;
     let name = clone_name(params.instance_id);
+    let started = Instant::now();
     remove_clone(host, &name).map_err(|e| failed("cleanup", e))?;
+    let delete = done(started.elapsed());
+    let started = Instant::now();
     origin.remove(params.instance_id);
-    Ok(json!({"platform": "macos", "clone": name, "removed": true}))
+    let mirror = done(started.elapsed());
+    Ok(json!({
+        "platform": "macos", "clone": name, "removed": true,
+        "phases": {"delete": delete, "mirror": mirror},
+    }))
 }
 
 /// Deletes the Orbit clones missing from `inventory` (the Instance IDs the Gateway knows).
@@ -1004,6 +1036,9 @@ mod tests {
         assert_eq!(out["network"], "shared");
         assert_eq!(out["host_port"], 41000);
         assert_eq!(out["conn"], json!({"environment_id": "env-1"}));
+        for phase in ["home", "checkout", "project"] {
+            assert!(out["phases"].get(phase).is_none());
+        }
         assert_eq!(out["branch"], Value::Null);
         assert_eq!(out["commit"], Value::Null);
         // One list finds the template and no earlier clone, so nothing is deleted first.
@@ -1019,6 +1054,13 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         let origin = FakeOrigin::default();
         let out = create(&host, &services(&origin), &task_order()).unwrap();
+        for phase in [
+            "prepare", "clone", "network", "start", "home", "model", "conn", "checkout", "project",
+        ] {
+            let entry = &out["phases"][phase];
+            assert_eq!(entry["state"], "done");
+            assert!(entry["seconds"].is_number());
+        }
         assert_eq!(out["platform"], "macos");
         assert_eq!(out["container"], "orbit-task-7");
         assert_eq!(out["branch"], "orbit/task-7");
