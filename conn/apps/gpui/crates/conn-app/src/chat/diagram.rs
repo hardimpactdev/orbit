@@ -426,4 +426,73 @@ mod tests {
         assert_eq!(block_id(&key), "msg-1-b2-i0-b1");
         assert_eq!(block_id("plain"), "plain");
     }
+
+    /// The native card lays out offscreen at a wide window and at narrow split widths: the
+    /// chart fills the text column at its inline height, under one header row whose buttons
+    /// stay inside the card.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_drawn_diagram_lays_out_natively_offscreen_at_every_width() {
+        use gpui_kit::HeadlessAppContext;
+        use gpui_kit::test::TestQueryExt as _;
+
+        let mut ctx = HeadlessAppContext::with_platform(
+            std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
+            std::sync::Arc::new(crate::superhero::AppAssets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        let mut thread = conn_state::ThreadState::new("thread-selected");
+        thread.synchronized = true;
+        thread.entries.push(conn_state::TimelineEntry::Assistant {
+            id: "m1".to_owned(),
+            markdown: "Flow:\n\n```mermaid\nsequenceDiagram\n    A->>B: hi\n```".to_owned(),
+            streaming: false,
+            created_at: None,
+            run_id: None,
+            status: conn_state::ItemStatus::Completed,
+        });
+        for width in [1100.0_f32, 800.0, 640.0] {
+            let (window, _) = super::super::card_shots::open_thread_scene(
+                &mut ctx,
+                "dark-ocean",
+                width,
+                900.0,
+                thread.clone(),
+            );
+            ctx.update_window(window, |_, window, _| {
+                let card = window.find_by_label("Mermaid diagram").bounds();
+                let chart = window.find_by_label("Open diagram viewer").bounds();
+                let page = window.find_by_label("Mermaid diagram preview").bounds();
+                assert_eq!(page, chart, "at {width}: the page fills the chart");
+                assert!(
+                    (f32::from(chart.size.height) - INLINE_DEFAULT_HEIGHT_PX).abs() < 0.5,
+                    "at {width}: chart height {:?}",
+                    chart.size.height
+                );
+                assert!(card.contains(&chart.origin) && chart.right() <= card.right());
+                assert!(chart.bottom() <= card.bottom());
+                assert!(
+                    card.right() <= gpui_kit::px(width),
+                    "at {width}: inside the window"
+                );
+                let header: Vec<_> = ["Show source", "Expand diagram", "Copy code"]
+                    .into_iter()
+                    .map(|label| window.find_by_label(label).bounds())
+                    .collect();
+                for button in &header {
+                    assert!(
+                        card.contains(&button.origin) && button.right() <= card.right(),
+                        "at {width}: {button:?} outside {card:?}"
+                    );
+                    assert_eq!(button.origin.y, header[0].origin.y, "one header row");
+                    assert!(button.bottom() <= chart.top(), "above the chart");
+                }
+                assert!(
+                    header[0].right() <= header[1].left() && header[1].right() <= header[2].left()
+                );
+                assert!(window.try_find_by_label("Toggle word wrap").is_none());
+            })
+            .unwrap_or_else(|error| panic!("no window: {error}"));
+        }
+    }
 }

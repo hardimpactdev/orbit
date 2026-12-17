@@ -1688,25 +1688,28 @@ fn render_code_card(
         })
         .collect();
 
-    let code_text = SharedString::from(code.to_owned());
-    let styled_code = StyledText::new(code_text.clone()).with_highlights(runs);
-    let code_body = match &options.selection {
-        Some(scope) => SelectableFlow::new(
-            SharedString::from(format!("sel-{block_id}-code")),
-            scope.next_order(),
-            FlowProbe::with(FlowInfo {
-                text: code_text,
-                layout: styled_code.layout().clone(),
-                chips: Vec::new(),
-            }),
-            PressSlot::default(),
-            false,
-            styled_code.into_any_element(),
-        )
-        .in_scope(scope)
-        .into_any_element(),
-        None => styled_code.into_any_element(),
-    };
+    // A drawn chart takes the code's place: its text then takes no part in selection.
+    let code_body = parts.body.is_none().then(|| {
+        let code_text = SharedString::from(code.to_owned());
+        let styled_code = StyledText::new(code_text.clone()).with_highlights(runs);
+        match &options.selection {
+            Some(scope) => SelectableFlow::new(
+                SharedString::from(format!("sel-{block_id}-code")),
+                scope.next_order(),
+                FlowProbe::with(FlowInfo {
+                    text: code_text,
+                    layout: styled_code.layout().clone(),
+                    chips: Vec::new(),
+                }),
+                PressSlot::default(),
+                false,
+                styled_code.into_any_element(),
+            )
+            .in_scope(scope)
+            .into_any_element(),
+            None => styled_code.into_any_element(),
+        }
+    });
 
     // Lab `.m-code`: the 24px icon buttons of the card header, 14px glyphs; the wrap toggle's
     // glyph is drawn larger (16px) in the lab and stays so.
@@ -1819,9 +1822,10 @@ fn render_code_card(
         } else {
             hsla(tokens.code_background)
         })
-        .child(match parts.body {
-            Some(body) => body,
-            None => div()
+        .child(match (parts.body, code_body) {
+            (Some(body), _) => body,
+            (None, None) => div().into_any_element(),
+            (None, Some(code_body)) => div()
                 .id(SharedString::from(format!("code-scroll-{block_id}")))
                 .w_full()
                 .min_w_0()
