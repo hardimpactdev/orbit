@@ -2203,6 +2203,26 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
     })
 }
 
+/// Looks at parking each open task whose task instance runs on `node`, once, after the node's agent came back.
+pub(crate) async fn park_on_node(host: &dyn Host, node: &str) -> HostResult<()> {
+    for task in store::active_workflows().await? {
+        let Some(instance) = tasks_store::task_instance(task)
+            .await?
+            .and_then(|binding| binding.instance_id)
+        else {
+            continue;
+        };
+        if host
+            .instance(instance)
+            .await?
+            .is_some_and(|facts| facts.node == node)
+        {
+            crate::park::schedule(task);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
     // A wake a restart interrupted starts again in the background; its end resumes the steps that waited for it.
     let waking = tasks_store::requested_wakes().await?;
@@ -2217,7 +2237,12 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
         }
         let _lock = match host.try_lock(SLUG, &task.to_string()) {
             Ok(lock) => lock,
-            Err(error) if error.code == "extension.busy" => continue,
+            // Whoever holds the task recovers it; parking still looks at it once that step lets go (a GitHub delivery
+            // the Gateway's start catches up on can hold it now, and its end is no point that parks).
+            Err(error) if error.code == "extension.busy" => {
+                settled.push(task);
+                continue;
+            }
             Err(error) => return Err(error),
         };
         let Some(workflow) = store::workflow(task).await? else {

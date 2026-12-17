@@ -186,6 +186,21 @@ impl Extension for Tasks {
         })
     }
 
+    /// A node's agent is back, online or updated: each waiting task whose task instance runs there looks at parking
+    /// again (`task/park-and-wake`). A sleep the agent refused while it was old or away may succeed now.
+    fn node_agent_returned<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            if host.extension_enabled(SLUG).await? {
+                workflow::park_on_node(&*host, node).await?;
+            }
+            Ok(())
+        })
+    }
+
     /// A destroyed task Instance frees its host's VM slot and wakes the host's queue (`task/slot-release`). This covers a
     /// standalone `instance:destroy` of a clone whose rollback destroy failed and left its slot held.
     fn teardown_instance(&self, instance: i64) -> BoxFuture<'_, HostResult<()>> {
@@ -280,7 +295,10 @@ impl Extension for Tasks {
 
     /// Waits until every wake of a macOS host's task VM queue sent so far has been drained.
     fn background_settled(&self) -> BoxFuture<'_, ()> {
-        Box::pin(queue::settled())
+        Box::pin(async {
+            queue::settled().await;
+            park::settled().await;
+        })
     }
 
     fn destroying_project(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {

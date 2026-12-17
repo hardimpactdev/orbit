@@ -22,10 +22,11 @@ sequenceDiagram
   %%> - a macOS task VM cannot sleep (core refuses `instance.sleep` with `node.unsupported_platform`), so it keeps running and holds its host's VM slot from admission until the VM is destroyed (see `task/slot-release`); an interactive task always runs on a macOS VM
   %%> - a task flagged `needs_attention` before its pull request is published (`agent_question`, `approval`, `turn_failed`, `missing_receipt`, `check_failed`, `publish_failed`) stays awake, so the operator can answer the agent in Conn or retry
   opt park: the task reached a point where it only waits
-    C->>G: The task may be only waiting<br/>pull request ready · round pushed · ci_failed · approval held
+    C->>G: The task may be only waiting<br/>pull request ready · round pushed · ci_failed · approval held · node agent back
     %%> What it does:
     %%> - the extension looks at parking after each step that can leave a task only waiting: a publication or republication recorded (see `task/publish-and-merge`), an approval held before publication in today's `review_before_pr` mode (see `task/request-changes`), a third red CI round flagged `ci_failed`, a merge round refused because its base was already tried, and a wake whose step turned out to have nothing left to do
-    %%> - at Gateway start it looks once at every open Linux task; it never parks on a timer and never polls
+    %%> - at Gateway start it looks once at every open Linux task, also one another step holds then (it looks once that step lets go); it never parks on a timer and never polls
+    %%> - when a Linux node's agent comes back, it looks once at each open task whose task instance runs there: the node came online, or its agent restarted while the node stayed online (a heartbeat from a new agent process, after an update, a crash or a manual restart; every agent reports the same `version`, so the process start time tells it); on every deploy the Gateway restarts before the node agents, so its startup pass meets agents that refuse `instance.sleep_frozen`, are away or restart, and this is the point that parks those tasks
     G->>D: Take the task lock and read the task<br/>status · approval · turns · checks · Operations
     Note over G: Check that the task is only waiting<br/>approved · agents settled · nothing running
     %%> Checks:
@@ -35,7 +36,7 @@ sequenceDiagram
     %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight or ended without a known outcome
     %%> - no round waits to start: no open fix-up subtask, no red CI round recorded and not yet run, no merge base fetched and not yet worked
     %%> - the task is not flagged for a reason raised before publication; after publication, a `ci_failed` hold still parks
-    %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this and to record the sleep Operation, which holds the task instance from then on
+    %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this again and to record the sleep Operation, which holds the task instance from then on; a first look and the last usage reading run before, without the task lock, so a `task:start` or `task:complete` meanwhile is never refused `extension.busy`
     alt work is pending or something runs
       G->>D: Leave the task instance awake<br/>nothing recorded
       %%> What it does:
@@ -43,7 +44,7 @@ sequenceDiagram
     else only waiting
       G->>T: Take a last usage reading<br/>every agent of the task
       %%> What it does:
-      %%> - usage is read while the task instance is still awake, so completing or cancelling a parked task needs no wake to read it
+      %%> - usage is read while the task instance is still awake, so completing or cancelling a parked task needs no wake to read it; it is read before the task lock is taken, and a round that started since fails the check under the lock, so a parked task's agents did no work after the reading
       G->>I: Put the task instance to sleep<br/>instance.sleep · freeze only · asked for by tasks
       %%> What it does:
       %%> - parking lets go of the task lock once the sleep Operation is recorded and waits for the sleep without it: nothing holds the task lock while it waits on a node, so GitHub deliveries, `task:start`, `task:cancel`, `task:complete` and `task:request-changes` go on meanwhile
