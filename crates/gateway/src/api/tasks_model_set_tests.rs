@@ -1395,7 +1395,7 @@ async fn unacknowledged_request_replays_its_recorded_selection(how: Unacknowledg
         );
         assert_eq!(rows().await, 2, "{how:?}: a replay adds no row");
         let reviewer = agent(&s, &task, "reviewer").await;
-        assert_eq!(history(&reviewer), [a.clone()]);
+        assert_eq!(history(&reviewer), std::slice::from_ref(&a));
         assert_eq!(states(&reviewer), ["accepted"]);
 
         // The new choice reaches the next reviewer turn only, as a configuration of the same thread.

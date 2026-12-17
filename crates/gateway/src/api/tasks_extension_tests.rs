@@ -2289,10 +2289,10 @@ mod interactive;
 #[path = "tasks_request_changes_tests.rs"]
 mod request_changes;
 
-#[path = "tasks_model_set_tests.rs"]
-mod model_set;
 #[path = "tasks_merged_tests.rs"]
 mod merged;
+#[path = "tasks_model_set_tests.rs"]
+mod model_set;
 
 /// A promotion or a rollback replaces the default whose seed gate holds requested starts: once the swap commits, the
 /// copy-admission signal resumes them through normal admission against the new default. Here the promoted nested
