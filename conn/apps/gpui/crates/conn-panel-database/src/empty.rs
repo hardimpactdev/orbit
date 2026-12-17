@@ -116,7 +116,8 @@ impl DatabasePanel {
                 .px(px(10.0))
                 .mb(px(6.0))
                 .text_size(px(XS_TEXT_PX))
-                .line_height(px(XS_LINE_HEIGHT_PX))
+                // `.lab-empty-list h4` keeps the panel's 20px line height.
+                .line_height(px(UI_LINE_HEIGHT_PX))
                 .text_color(muted)
                 .child(label)
         };

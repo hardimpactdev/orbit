@@ -1542,6 +1542,7 @@ dependencies = [
 name = "conn-panel-database"
 version = "0.1.0"
 dependencies = [
+ "conn-assets",
  "conn-contract",
  "conn-database",
  "conn-desktop",
