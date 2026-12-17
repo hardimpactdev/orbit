@@ -343,6 +343,10 @@ impl Provider for ClaudeProvider {
         })
     }
 
+    fn set_client_presence(&self, present: bool) {
+        self.helper.set_client_presence(present);
+    }
+
     fn open_session(
         &self,
         input: OpenSessionInput,

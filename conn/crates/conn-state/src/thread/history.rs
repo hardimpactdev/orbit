@@ -242,6 +242,7 @@ impl ThreadState {
             self.prune_entries();
         }
         if self.has_newer_history
+            || self.loading_earlier
             || self.entries.len() <= before
             || self.entries.len() <= PAGES * LIVE_PAGE
         {
@@ -338,5 +339,37 @@ impl ThreadState {
             .drain(..self.provider_turns.len().saturating_sub(LIVE_PAGE));
         self.compactions
             .drain(..self.compactions.len().saturating_sub(LIVE_PAGE));
+    }
+}
+
+#[cfg(test)]
+mod bound_live_tests {
+    use super::*;
+
+    #[test]
+    fn bound_live_preserves_older_edge_while_loading_earlier() {
+        let mut state = ThreadState::new("t-1".to_owned());
+        for i in 0..(PAGES * LIVE_PAGE + 10) {
+            state.entries.push(TimelineEntry::User {
+                id: format!("item-{i}"),
+                text: format!("msg {i}"),
+                created_by_agent: false,
+                sender: None,
+                created_at: None,
+                attachments: Vec::new(),
+                is_steer: false,
+                review_comments: Vec::new(),
+                run_id: None,
+            });
+        }
+        let before_edge = state.older_item_id().map(str::to_owned);
+        state.loading_earlier = true;
+        let before_len = state.entries.len() - 1;
+        state.bound_live(before_len);
+        assert_eq!(
+            state.older_item_id(),
+            before_edge.as_deref(),
+            "bound_live must not drain oldest entries while Read::Older is in flight"
+        );
     }
 }

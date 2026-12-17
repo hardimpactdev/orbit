@@ -117,9 +117,22 @@ impl ConnApp {
         let draft_view = self.draft.as_ref().map(|draft| crate::chat::DraftViewInfo {
             draft_id: draft.draft_id.clone(),
             launching: draft.launching,
+            has_optimistic_timeline: draft.launching_timeline.is_some(),
         });
-        let title = if self.draft.is_some() {
-            Some("New thread".to_owned())
+        let title = if let Some(draft) = &self.draft {
+            let optimistic_title = draft.launching_timeline.as_ref().and_then(|tl| {
+                tl.entries.iter().find_map(|entry| match entry {
+                    conn_state::TimelineEntry::User { text, .. } => {
+                        let line = text.lines().find(|l| !l.trim().is_empty())?.trim();
+                        Some(match line.char_indices().nth(60) {
+                            Some((cut, _)) => format!("{}…", &line[..cut]),
+                            None => line.to_owned(),
+                        })
+                    }
+                    _ => None,
+                })
+            });
+            Some(optimistic_title.unwrap_or_else(|| "New thread".to_owned()))
         } else {
             shell_thread.map(|t| t.title.clone())
         };
@@ -155,8 +168,12 @@ impl ConnApp {
             .and_then(|id| self.thread_source(id));
         let outline = selected.and_then(|id| self.cached_outline(id));
         let timeline = selected.and_then(|id| self.thread(id));
+        let draft_launching = self
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.launching_timeline.as_ref());
         let fallback = selected.map(conn_state::ThreadState::new);
-        let thread = timeline.or(fallback.as_ref());
+        let thread = timeline.or(draft_launching).or(fallback.as_ref());
         let subagent_children = thread
             .map(|thread| self.subagent_children(thread, selected))
             .unwrap_or_default();

@@ -59,6 +59,10 @@ impl ChatView {
             self.toc_pinned_slot = None;
             self.editing_queued_run_id = None;
             self.optimistic_sends.clear();
+            self.seen_optimistic_ids.clear();
+            self.scroll_pinned_away = false;
+            self.last_scroll_up = false;
+            self.mouse_down_scroll_top = None;
             self.reset_card_state();
             self.list_state.reset(0);
             self.list_state.set_follow_mode(FollowMode::Tail);
@@ -87,6 +91,10 @@ impl ChatView {
             self.toc_pinned_slot = None;
             self.editing_queued_run_id = None;
             self.optimistic_sends.clear();
+            self.seen_optimistic_ids.clear();
+            self.scroll_pinned_away = false;
+            self.last_scroll_up = false;
+            self.mouse_down_scroll_top = None;
             self.queue.forget_pointer();
             self.working_started_at_ms = None;
             self.reset_card_state();
@@ -274,7 +282,16 @@ impl ChatView {
         if self.optimistic_sends == entries {
             return;
         }
-        let grew = entries.len() > self.optimistic_sends.len();
+        let mut newly_added = false;
+        for entry in &entries {
+            if self.seen_optimistic_ids.insert(entry.id().to_owned()) {
+                newly_added = true;
+            }
+        }
+        if newly_added {
+            self.scroll_pinned_away = false;
+            self.last_scroll_up = false;
+        }
         self.optimistic_sends = entries;
         if let Some(thread) = thread
             && self.has_thread
@@ -284,18 +301,19 @@ impl ChatView {
             let prev_scroll = self.list_state.logical_scroll_top();
             let displayed = thread.displayed_entries();
             let stats = self.sync_cache_entries(&displayed);
-            self.apply_list_sync(false, grew, position, prev_scroll, &stats);
+            self.apply_list_sync(false, newly_added, position, prev_scroll, &stats);
             cx.notify();
         }
     }
 
     fn sync_cache_entries(&mut self, base: &[TimelineEntry]) -> super::cache::SyncStats {
+        let show_working = self.working && !self.has_newer_history;
         if self.optimistic_sends.is_empty() {
             return self.cache.sync(
                 base,
                 &self.entry_timings,
                 &self.turn_checkpoints,
-                self.working && !self.has_newer_history,
+                show_working,
                 self.has_more_history,
                 self.loading_earlier,
             );
@@ -312,7 +330,7 @@ impl ChatView {
             &combined,
             &self.entry_timings,
             &self.turn_checkpoints,
-            self.working && !self.has_newer_history,
+            show_working,
             self.has_more_history,
             self.loading_earlier,
         )
@@ -327,17 +345,26 @@ impl ChatView {
         stats: &super::cache::SyncStats,
     ) {
         if switched_thread || stats.old_item_count == 0 {
+            self.scroll_pinned_away = false;
             self.list_state.reset(stats.new_item_count);
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.list_state.scroll_to_end();
         } else if stats.splice_start < stats.splice_old_end
             || stats.splice_start < stats.splice_new_end
         {
-            self.list_state.splice(
-                stats.splice_start..stats.splice_old_end,
-                stats.splice_new_end - stats.splice_start,
-            );
+            let old_span = stats.splice_old_end - stats.splice_start;
+            let new_span = stats.splice_new_end - stats.splice_start;
+            if old_span == new_span {
+                // In-place streaming edits preserve `size_hint` and `scroll_anchor` via
+                // `remeasure_items` instead of resetting measured heights to 0px via `splice`.
+                self.list_state
+                    .remeasure_items(stats.splice_start..stats.splice_old_end);
+            } else {
+                self.list_state
+                    .splice(stats.splice_start..stats.splice_old_end, new_span);
+            }
             if scroll_to_end {
+                self.scroll_pinned_away = false;
                 self.list_state.set_follow_mode(FollowMode::Tail);
                 self.list_state.scroll_to_end();
             } else if let Some(position) = position
@@ -355,6 +382,7 @@ impl ChatView {
                 });
             }
         }
+        self.mouse_down_scroll_top = None;
     }
 
     /// Starts timing the open of `thread_id` for `CONN_GPUI_PERF_LOG` (logs its first paint).

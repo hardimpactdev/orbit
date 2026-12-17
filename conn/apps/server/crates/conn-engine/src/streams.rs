@@ -71,6 +71,34 @@ async fn send<T: DeserializeOwned, E>(
     }
 }
 
+struct ClientPresenceGuard {
+    inner: Arc<Inner>,
+}
+
+impl ClientPresenceGuard {
+    fn acquire(inner: Arc<Inner>) -> Self {
+        let prev = inner
+            .connected_clients
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 0 {
+            inner.on_client_presence_changed(true);
+        }
+        Self { inner }
+    }
+}
+
+impl Drop for ClientPresenceGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .inner
+            .connected_clients
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            self.inner.on_client_presence_changed(false);
+        }
+    }
+}
+
 pub(crate) async fn subscribe_shell(
     inner: Arc<Inner>,
     input: Value,
@@ -105,7 +133,9 @@ pub(crate) async fn subscribe_shell(
         .map_err(EngineError::Internal)?;
 
     let (tx, rx) = mpsc::channel(16);
+    let presence_guard = ClientPresenceGuard::acquire(Arc::clone(&inner));
     tokio::spawn(async move {
+        let _presence = presence_guard;
         for item in first {
             if !send(&tx, item, shell_error).await {
                 return;
@@ -308,6 +338,7 @@ pub(crate) async fn subscribe_thread(
         // Sample any currently active live previews right after synchronization so a client
         // opening or reconnecting mid-turn immediately sees in-flight text.
         if let Some(rx) = preview_rx.as_mut() {
+            inner.maybe_prewarm_thread(thread_id.clone());
             let _ = rx.borrow_and_update();
             for frame in inner
                 .live_preview

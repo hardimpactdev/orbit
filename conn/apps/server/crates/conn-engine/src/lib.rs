@@ -28,6 +28,7 @@ mod clock;
 mod commands;
 mod composer_context;
 pub mod directory;
+mod dirty_watch;
 mod effect_worker;
 mod usage;
 pub use commands::{completed_without_result, provider_stop_reason_id};

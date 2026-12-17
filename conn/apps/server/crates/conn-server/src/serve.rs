@@ -476,6 +476,13 @@ pub async fn serve_with_instances(
         ..Deps::default()
     };
     deps.mcp = crate::routes::mcp::service(&deps, addr);
+    #[cfg(unix)]
+    let mcp_uds_path = (deps.mcp.is_some() && crate::acp_mcp_bridge::uds_enabled())
+        .then(|| crate::acp_mcp_bridge::mcp_uds_socket_path(&state_dir));
+    #[cfg(unix)]
+    if let Some(path) = &mcp_uds_path {
+        deps.mcp_uds_path = Some(Arc::from(path.to_string_lossy().as_ref()));
+    }
     // An inert rehearsal copy compacts and removes nothing: its threads belong to the original.
     let idle_compaction = (!inert).then(|| {
         crate::idle_compaction::IdleCompaction::new(sqlite_engine.clone(), environment.clone())
@@ -601,8 +608,12 @@ pub async fn serve_with_instances(
     }
 
     let mcp = state.deps.mcp.clone();
-    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    #[cfg(unix)]
+    let mcp_uds = mcp_uds_path.and_then(|path| {
+        crate::routes::mcp::start_uds_server(state.clone(), path, stop_rx.clone())
+    });
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
         let _ = stream.set_nodelay(true);
         crate::session::keep_alive(stream);
@@ -642,6 +653,10 @@ pub async fn serve_with_instances(
         laravel_app: &laravel_app,
     })
     .await;
+    #[cfg(unix)]
+    if let Some(handle) = mcp_uds {
+        handle.abort();
+    }
     let _ = tokio::task::spawn_blocking(move || runtime.clear(&state_dir)).await;
     if restart.requested() {
         // A failure exit also restarts units with Restart=on-failure.

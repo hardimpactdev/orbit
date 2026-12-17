@@ -32,6 +32,7 @@ know.
 | ------- | --------- | --------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `host`  | `ready`   | `protocol`, `node`                                        | Started. `protocol` is 1; the server stops a host that speaks another and ends its sessions with the reason. |
 | `sdk`   | `msg`     | `driver`, `instanceId`, `sessionId`, `m`                  | One SDK message, as the SDK yields it.                                     |
+| `sdk`   | `d`       | `s`, `i`, `k`, `d`                                        | Compact root-level streaming delta fast-path (`s` = `sessionId`, `i` = block index, `k` = `"t"` text or `"r"` thinking, `d` = UTF-8 delta chunk). |
 | `sdk`   | `request` | `driver`, `instanceId`, `sessionId`, `id`, `kind`, `args` | The SDK asks the server. `claude` kinds: `canUseTool` (`args` = `{toolName, input, options}`, the SDK's options without `signal`), `elicitation`, `userDialog` (the SDK's request object). `id` is the CLI's request id. |
 | `sdk`   | `cancel`  | `driver`, `instanceId`, `sessionId`, `id`                 | The SDK withdrew a request. No response is needed.                         |
 | `sdk`   | `end`     | `driver`, `instanceId`, `sessionId`, `error?`, `exit?`, `stderr?`, `spawnError?` | The session ended. `claude`: after the CLI exited (or 10 s); `error` holds the SDK's `message`, `errorClass`, `telemetryMessage`; `stderr` the last 2 KiB of a CLI that failed before its first message. |

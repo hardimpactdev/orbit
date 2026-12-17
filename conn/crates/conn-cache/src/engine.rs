@@ -1359,7 +1359,10 @@ impl Engine {
             let window =
                 match load_page(&connection, &pool, &env, &thread, &read, device, cursor).await {
                     Ok(window) => window,
-                    Err(error) if conn_client::is_invalid_history_cursor(&error) => {
+                    Err(error)
+                        if conn_client::is_invalid_history_cursor(&error)
+                            && !matches!(read, Read::Older(_) | Read::Before(_)) =>
+                    {
                         let (reply, rx) = oneshot::channel();
                         let _ = jobs.send(Job::Read {
                             thread,

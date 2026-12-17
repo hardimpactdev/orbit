@@ -201,6 +201,8 @@ export const RUN_KNOBS = [
   "T3CODE_CONTEXT_HANDOFF_TOKEN_CAP",
   // agent_scope_live's lower MemoryMax for the agents slice (`AGENT_SLICE_MAX=400M`).
   "AGENT_SLICE_MAX",
+  // Track 1 performance A/B benchmark toggles (WarmPool, DirtyWatch, UDS MCP bridge).
+  "CONN_WARM_POOL", "CONN_WARM_POOL_IDLE_MS", "CONN_DIRTY_WATCH", "CONN_MCP_UDS",
 ];
 
 /** What the cargo runner sets itself, whatever the shell has. */
@@ -221,7 +223,7 @@ export const RUN_DROPPED = [
   // Proxy test helpers set these only in their own child process.
   "CONN_PROXY_ENV_CHILD", "CONN_PROXY_TEST_TARGET",
   "CONN_SERVER_BROWSER_PATH", "T3CODE_SERVER_BROWSER_SANDBOX", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_BIN", "CAFE_TOKEN", "T3_ACP_MCP_ENDPOINT",
-  "T3_ACP_MCP_AUTHORIZATION", "CONN_ACP_MCP_AUTHORIZATION", "PROGRAMDATA", "HOSTNAME", "GIT_CONFIG_COUNT",
+  "T3_ACP_MCP_AUTHORIZATION", "CONN_ACP_MCP_AUTHORIZATION", "CONN_ACP_MCP_UDS", "PROGRAMDATA", "HOSTNAME", "GIT_CONFIG_COUNT",
   // The Android SDK and emulator options of this machine (conn-devices, the local host).
   "ANDROID_HOME", "ANDROID_SDK_ROOT", "LOCALAPPDATA", "EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS",
   // The machine's switch for the local server scan (`T3CODE_PORT_DISCOVERY=0`).
