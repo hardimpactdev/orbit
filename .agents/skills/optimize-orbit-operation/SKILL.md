@@ -33,6 +33,20 @@ Use the [fan-out guide](../../../dev/fanout/README.md) on an authorized host. Ve
 - Overlay each branch's trace on the Mermaid sequence diagram. Mark dispatch, queue waits, locks, durable writes, receipts, readbacks and joins. Check which outputs each successor consumes. Compare observed order and overlap with arrows and `par` branches using causal IDs and local durations across hosts. Investigate unexpected serialization and missing barriers. Count overlapping time once on the longest dependent path. `docs/flows/check.py` checks structure and generated data only. It cannot establish runtime ordering.
 - Change one measured bottleneck at a time. Before changing ordering, correct the chart, run `python3 docs/flows/build.py && python3 docs/flows/check.py` and agree the dependencies. Parallelize only independent effects with explicit failure handling and a join before dependent work. Preserve admission, per-target exclusion, atomicity, error codes, durable recovery and deduplication after lost replies or redelivery. Check same-key replay and changed-input conflict against `crates/gateway/src/api/idempotency.rs`.
 
+## Check the diff
+
+Always scope checks with `python3 monorepo/check.py plan --worktree`. For changes to `docs/flows/*.mmd`, run:
+
+```sh
+python3 docs/flows/build.py
+python3 docs/flows/check.py
+python3 -m unittest discover -s docs/flows
+node --test docs/flows/render_test.mjs tools/sequence-diagram/test/conn-site.test.mjs
+python3 swamp/proof/runner/runner.py validate
+```
+
+Use `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0` on 12 GiB feature instances. Run multi-test `orbit-gateway` suites with `RUST_TEST_THREADS=2`. Four unrelated `linux_placement::*` tests stalled at default concurrency. If `schedules/tests.rs` fails in the full `orbit-agent` binary suite on a feature instance, reproduce in a clean login shell first. Profiles can prepend Cargo or Orbit paths to `PATH`.
+
 ## Decide and hand back
 
 Set the primary metric, minimum useful gain, tail and error limits, sample and time budget, and consecutive inconclusive trials that end the search before testing. Estimate noise with interleaved control/control runs. Alternate matched control/candidate pairs in balanced AB/BA order. Keep raw durations, order, errors and timeouts. Report counts, p50, p95 and paired differences with uncertainty per case. Treat sparse tails or gains within noise as inconclusive. Confirm a winner with a fresh run against the original control.
@@ -41,7 +55,17 @@ Reject correctness failures and regressions. A better median cannot override a b
 
 Ship winning code with focused tests, permanent proofs, accurate chart and generated data, corresponding docs and sanitized reproducible evidence. Coordinate Mintlify edits with the docs owner. Run targeted `dev/cargo.sh` checks per Orbit instructions and repeat full `proof-verify`. Record revisions, fixture, commands, trace comparison, distributions, proof results and rollback. Keep secrets out of arguments and artifacts.
 
-For wins and rejected trials, link evidence to the mechanism, affected path, conditions, counterexample or cost, and what would justify retesting. Distill transferable findings into the relevant operation notes or this skill. Treat a result on one fleet or branch as a scoped hypothesis elsewhere.
+For wins and rejected trials, link evidence to the mechanism, affected path, conditions, counterexample or cost, and what would justify retesting. Treat a result on one fleet or branch as a scoped hypothesis elsewhere.
+
+After each merged optimization PR or completed measurement cycle, update the matching Orbit report under `reports/` before starting the next cycle. Update this skill at the same time only if a durable lesson or rule changed.
+
+## Operation baseline · Orbit reports 03–05
+
+Compare a fresh post-change sample with the 200 operations from 2026-12-17 10:22–15:33 UTC. Of 10,591 s spent on successful operations, `instance.deploy` accounted for 57.6%, `instance.replica` 23.0%, `node.converge` 8.0%, `instance.create` 2.9% and `instance.destroy` 2.0%. Separately, 32.4% of `instance.replica` operations failed.
+
+- **03 (doc 337)** — Nested fleet readiness and drift recovery.
+- **04 (doc 338)** — Deploy gate, converge canary and NATS startup retry.
+- **05 (doc 339)** — `instance.replica` coalescing and macOS VMPal `phases`.
 
 ## Firewall allow pilot · Orbit report 257
 
@@ -70,3 +94,17 @@ Inspect the wait trigger with timestamped journals before tuning pollers. In nes
 Pair capped source-side re-observation (`DriftBackoff`: 250 ms, 500 ms, 1 s, 2 s, 4 s, 8 s; 6 probes over 15.75 s) with consumer backoff (`ProbeBackoff`: 250 ms to 5 s, keeping exact 60 s Gateway and 175 s node-health cumulative sleep budgets and the 1 s `create.mmd` settling loop). Together they cut pooled `fleet::converge` median from 27.77 s to 4.01 s (−85.55%, p95 35.66 s to 5.08 s, 12/12 paired wins); an `observer/state.rs`-only arm was not benchmarked separately. Stop re-observing once the 6 probes finish so healthy and permanently drifted nodes keep steady-state 5 s stamp checks and 25 s keepalive unless the drift signature changes or a new order notifies `changed`. Keeping the sleep budget fixed increases read counts (17 vs 7 Gateway reads, 40 vs 36 node reads) if the inner Gateway hangs rather than refuses connections; `Budget` still bounds the phase.
 
 On Shark offline CoW copies (`opt-fleet-ctrl` and `opt-fleet-cand`, matched 1-boot snapshots, strictly one active at a time), use separate ZFS clones instead of rolling back past a newer snapshot. Enforce `cpu_psi10` strictly pre-trial; do not fail post-trial on `cpu_psi10`, because fast finishes sit inside their own container boot's 10 s `avg10` window (check post-trial only for external contention such as active build processes or `load5`). Capture negative-check journals with `journalctl -b -o short-precise` instead of `-o cat` so pre-existing pre-NATS initial boot exits can be separated from new failures.
+
+## Deploy gate, converge canary and NATS startup retry · Orbit report 338
+
+Before investigating assets or pagination, check which runs `checks.rs` matches. Earlier `pull_request` or `merge_group` runs can share the push SHA. Give the push to `main` a distinct check name (`Main deploy ready` versus `Deployment gate inactive`) so skipped checks cannot match.
+
+In `roles/instances.rs`, `hold_preserving_activity` waits on `instance_lock::hold` across `instance.deploy`. Remeasure overlapping `node.converge` stalls after deploy gate changes before narrowing the lock scope.
+
+Walk `Error::source()` before adding retries. `async-nats 0.53.0` wraps TLS handshake errors other than hostname errors as `ConnectErrorKind::Io`. Retry only transient causes such as `TimedOut` and `ConnectionRefused`.
+
+## Replica coalescing and macOS VMPal phases · Orbit report 339
+
+Check `phases` on Linux and macOS before changing code. Separate lock contention from container or VM work. Once PR #387 lands, VMPal emits `{state, seconds}` entries including `lock_wait` and omits skipped `home`, `checkout` and `project` phases.
+
+Look for existing Gateway desired state such as `instances.seed_revision` before adding columns, queues or RPCs. In `db.rs` post-commit hooks, `locks.release(id)` releases `Holder::Operation` holds before follow-ups spawn. A `Holder::Claim` drops with the runner guard. Test both commit orders for the revision update and transfer completion. Check for lost wakeups and retry loops at equal revisions.
