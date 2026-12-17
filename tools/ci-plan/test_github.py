@@ -1443,14 +1443,18 @@ class BatchProofChainingTests(unittest.TestCase):
                 seen_calls.append((tree, base_tree, plan_digest, merge_group_only))
                 return merge_group_only
 
+            final_digest = hashlib.sha256(b"f3.txt").hexdigest()[:16]
+            other_digest = hashlib.sha256(b"f1.txt,f2.txt,f3.txt").hexdigest()[:16]
+
             with (
                 patch.object(github, "object_at", side_effect=fake_object_at),
                 patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
                 patch.object(ci_plan, "outputs", side_effect=fake_outputs),
                 patch.object(github, "proved", side_effect=fake_proved),
             ):
-                # 3-commit batch succeeds and demands merge_group_only=True at every step.
-                self.assertTrue(github.proved_batch(root, shas[3], shas[0]))
+                # 3-commit batch succeeds when the final step's proven digest equals push_digest
+                # and every step has a canonical merge_group_only=True proof.
+                self.assertTrue(github.proved_batch(root, shas[3], shas[0], final_digest))
                 self.assertEqual(len(seen_calls), 3)
                 self.assertTrue(all(call[3] is True for call in seen_calls))
                 self.assertEqual(
@@ -1458,11 +1462,15 @@ class BatchProofChainingTests(unittest.TestCase):
                     [(trees[shas[0]], trees[shas[1]]), (trees[shas[1]], trees[shas[2]]), (trees[shas[2]], trees[shas[3]])],
                 )
 
+                # Combined push selecting checks not run by the final commit fails closed
+                # (prevents cross-surface regressions like Gateway tests + docs edit in one batch).
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], other_digest))
+
                 # Single-commit push is NOT handled by proved_batch (must have >= 2 steps).
-                self.assertFalse(github.proved_batch(root, shas[1], shas[0]))
+                self.assertFalse(github.proved_batch(root, shas[1], shas[0], final_digest))
 
                 # Exceeding max_steps fails closed.
-                self.assertFalse(github.proved_batch(root, shas[3], shas[0], max_steps=2))
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest, max_steps=2))
 
             # Missing proof on step 2 fails closed.
             def fail_step2(tree, base_tree, plan_digest, *, merge_group_only=False):
@@ -1474,7 +1482,7 @@ class BatchProofChainingTests(unittest.TestCase):
                 patch.object(ci_plan, "outputs", side_effect=fake_outputs),
                 patch.object(github, "proved", side_effect=fail_step2),
             ):
-                self.assertFalse(github.proved_batch(root, shas[3], shas[0]))
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest))
 
             # Intermediate step requiring clean=True fails closed.
             def clean_on_step2(orbit, _sel):
@@ -1489,7 +1497,7 @@ class BatchProofChainingTests(unittest.TestCase):
                 patch.object(ci_plan, "outputs", side_effect=clean_on_step2),
                 patch.object(github, "proved", return_value=True),
             ):
-                self.assertFalse(github.proved_batch(root, shas[3], shas[0]))
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest))
 
             # Intermediate step drifting a TRUSTED input fails closed.
             def drifted_trusted(tree, path, entries=None):
@@ -1503,7 +1511,7 @@ class BatchProofChainingTests(unittest.TestCase):
                 patch.object(ci_plan, "outputs", side_effect=fake_outputs),
                 patch.object(github, "proved", return_value=True),
             ):
-                self.assertFalse(github.proved_batch(root, shas[3], shas[0]))
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest))
 
 
 if __name__ == "__main__":

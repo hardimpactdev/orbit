@@ -277,11 +277,14 @@ def _git_out(root, *args):
     return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True).stdout
 
 
-def proved_batch(root, head_sha, base_sha, *, max_steps=MAX_BATCH_STEPS):
+def proved_batch(root, head_sha, base_sha, push_digest, *, max_steps=MAX_BATCH_STEPS):
     """Whether a batched main push `base_sha..head_sha` (2..=max_steps first-parent commits) is
     proved step-by-step by canonical merge-group runs, with every intermediate commit carrying the
-    same trusted CI definition and never requiring a clean run."""
+    same trusted CI definition, never requiring a clean run, AND the final commit's proven plan
+    matching `push_digest` so every check in the combined push plan actually ran on `head_sha`."""
     if not (COMMIT.fullmatch(head_sha or "") and COMMIT.fullmatch(base_sha or "")):
+        return False
+    if not re.fullmatch(r"[0-9a-f]{16}", push_digest or ""):
         return False
     if head_sha == base_sha:
         return False
@@ -305,7 +308,7 @@ def proved_batch(root, head_sha, base_sha, *, max_steps=MAX_BATCH_STEPS):
 
     parent = base_sha
     parent_tree = base_tree
-    for commit in commits:
+    for idx, commit in enumerate(commits):
         try:
             step_tree = _git_out(root, "rev-parse", f"{commit}^{{tree}}").decode().strip()
             raw_changed = _git_out(root, "diff", "--no-renames", "--name-only", "-z", parent, commit, "--")
@@ -317,6 +320,8 @@ def proved_batch(root, head_sha, base_sha, *, max_steps=MAX_BATCH_STEPS):
         orbit, selection = ci_plan.plan_paths(root, changed, base=parent)
         step_outputs = ci_plan.outputs(orbit, selection)
         if step_outputs["clean"]:
+            return False
+        if idx == len(commits) - 1 and step_outputs["plan_digest"] != push_digest:
             return False
         if not proved(step_tree, parent_tree, step_outputs["plan_digest"], merge_group_only=True):
             return False
@@ -917,11 +922,15 @@ def main():
     if args.command == "proof":
         try:
             result = proved(args.tree, args.base_tree, args.plan_digest)
-            if not result and args.head and args.base:
-                result = proved_batch(args.root.resolve(), args.head, args.base)
         except (subprocess.CalledProcessError, KeyError, ValueError) as error:
             print(f"Could not verify an earlier Required checks result: {error}", file=sys.stderr)
             result = False
+        if not result and args.head and args.base:
+            try:
+                result = proved_batch(args.root.resolve(), args.head, args.base, args.plan_digest)
+            except Exception as error:  # noqa: BLE001 — batch fallback must never fail main Plan
+                print(f"Could not verify batched merge-group proofs: {error}", file=sys.stderr)
+                result = False
         print(f"proved={json.dumps(result)}")
     else:
         try:
