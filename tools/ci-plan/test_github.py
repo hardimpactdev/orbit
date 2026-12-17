@@ -1203,12 +1203,16 @@ class FakeQueue:
     def __init__(self, test):
         self.test = test
         self.commits = {MAIN_SHA: {"tree": {"sha": RELEASED_TREE}, "committer": {"date": "2026-12-16T20:00:00Z"}}}
+        self.trees = {}
         self.groups = []  # (run, recorded attempt, jobs)
         self.mains = []
         self.listed = []
 
-    def commit(self, sha, tree):
-        self.commits[sha] = {"tree": {"sha": tree}, "committer": {"date": "2026-12-16T19:00:00Z"}}
+    def commit(self, sha, tree, *, parents=()):
+        entry = {"tree": {"sha": tree}, "committer": {"date": "2026-12-16T19:00:00Z"}}
+        if parents:
+            entry["parents"] = [{"sha": p} for p in parents]
+        self.commits[sha] = entry
 
     def group(self, run_id, head, *, tree=RELEASED_TREE, jobs=None, calls=None, attempt=1, recorded=None, **change):
         if head not in self.commits:
@@ -1236,6 +1240,8 @@ class FakeQueue:
     def api(self, route, *args):
         if route.startswith("git/commits/"):
             return self.commits[route.removeprefix("git/commits/")]
+        if route.startswith("git/trees/"):
+            return {"tree": self.trees[route.removeprefix("git/trees/")]}
         for run, record, _ in self.groups:
             if route == f"actions/runs/{run['id']}":
                 return run
@@ -1248,8 +1254,9 @@ class FakeQueue:
 
     def pages(self, route):
         self.listed.append(route)
-        if route == f"actions/workflows/ci.yml/runs?head_sha={MAIN_SHA}&event=merge_group&per_page=100":
-            return [{"workflow_runs": [run for run, _, _ in self.groups if run["head_sha"] == MAIN_SHA]}]
+        if route.startswith("actions/workflows/ci.yml/runs?head_sha=") and route.endswith("&event=merge_group&per_page=100"):
+            wanted = route.removeprefix("actions/workflows/ci.yml/runs?head_sha=").removesuffix("&event=merge_group&per_page=100")
+            return [{"workflow_runs": [run for run, _, _ in self.groups if run["head_sha"] == wanted]}]
         if route == "actions/workflows/ci.yml/runs?event=merge_group&created=%3E%3D2026-12-09&per_page=100":
             return [{"workflow_runs": [run for run, _, _ in self.groups]}]
         if route == f"actions/workflows/ci.yml/runs?head_sha={MAIN_SHA}&event=push&per_page=100":
@@ -1408,6 +1415,92 @@ class StationProtectedChecksTests(unittest.TestCase):
         queue = self.queue()
         queue.group(800, MAIN_SHA, recorded={"head_sha": "9" * 40})
         self.refuses(queue, "is not the merge group")
+
+    def test_mixed_batch_merge_group_walks_identical_station_inputs_and_fails_closed(self):
+        station_sha = "5" * 40
+        mid_sha = "4" * 40
+        station_tree = "c1" * 20
+        mid_tree = "c2" * 20
+
+        def bind_inputs(queue, tree_sha, *, server="s1", gw_ops="g1", notices="n1", wf="w1"):
+            conn_t = f"conn-{server}"
+            apps_t = f"apps-{server}"
+            contracts_t = f"contracts-{gw_ops}-{notices}"
+            gh_t = f"gh-{wf}"
+            wfs_t = f"wfs-{wf}"
+            queue.trees[tree_sha] = [
+                {"path": "conn", "sha": conn_t},
+                {"path": "contracts", "sha": contracts_t},
+                {"path": ".github", "sha": gh_t},
+            ]
+            queue.trees[conn_t] = [{"path": "apps", "sha": apps_t}]
+            queue.trees[apps_t] = [{"path": "server", "sha": server}]
+            queue.trees[contracts_t] = [
+                {"path": "gateway-operations", "sha": gw_ops},
+                {"path": "target-notices", "sha": notices},
+            ]
+            queue.trees[gh_t] = [{"path": "workflows", "sha": wfs_t}]
+            queue.trees[wfs_t] = [{"path": "station-linux-build.yml", "sha": wf}]
+
+        non_station_jobs = self.passing(station=None, reproduce=None, compare=None, graphs=None)
+
+        # 1. Mixed 2-PR batch (station_sha -> MAIN_SHA): MAIN_SHA passed canonical merge_group without
+        #    Station, station_sha passed all 4 STATION_CHECKS, and all STATION_INPUT_PATHS match.
+        queue = self.queue()
+        queue.commit(station_sha, station_tree)
+        queue.commit(MAIN_SHA, RELEASED_TREE, parents=(station_sha,))
+        bind_inputs(queue, RELEASED_TREE)
+        bind_inputs(queue, station_tree)
+        queue.group(510, station_sha, tree=station_tree)
+        queue.group(511, MAIN_SHA, tree=RELEASED_TREE, calls=[], jobs=non_station_jobs)
+        result, _ = self.check(queue)
+        self.assertEqual(result["merge_group"], {"run_id": 510, "run_attempt": 1, "head_sha": station_sha})
+
+        # 2. Mixed 3-PR batch (station_sha -> mid_sha -> MAIN_SHA): succeeds when mid_sha also passed merge_group.
+        queue = self.queue()
+        queue.commit(station_sha, station_tree)
+        queue.commit(mid_sha, mid_tree, parents=(station_sha,))
+        queue.commit(MAIN_SHA, RELEASED_TREE, parents=(mid_sha,))
+        for t in (RELEASED_TREE, mid_tree, station_tree):
+            bind_inputs(queue, t)
+        queue.group(520, station_sha, tree=station_tree)
+        queue.group(521, mid_sha, tree=mid_tree, calls=[], jobs=non_station_jobs)
+        queue.group(522, MAIN_SHA, tree=RELEASED_TREE, calls=[], jobs=non_station_jobs)
+        result, _ = self.check(queue)
+        self.assertEqual(result["merge_group"], {"run_id": 520, "run_attempt": 1, "head_sha": station_sha})
+
+        # 3. Any drifted Station input between station_sha and MAIN_SHA fails closed.
+        for drift in ({"server": "s2"}, {"gw_ops": "g2"}, {"notices": "n2"}, {"wf": "w2"}):
+            with self.subTest(drift=drift):
+                queue = self.queue()
+                queue.commit(station_sha, station_tree)
+                queue.commit(MAIN_SHA, RELEASED_TREE, parents=(station_sha,))
+                bind_inputs(queue, RELEASED_TREE, **drift)
+                bind_inputs(queue, station_tree)
+                queue.group(530, station_sha, tree=station_tree)
+                queue.group(531, MAIN_SHA, tree=RELEASED_TREE, calls=[], jobs=non_station_jobs)
+                self.refuses(queue, "Station inputs changed")
+
+        # 4. Missing merge_group on an intermediate commit (bypass) fails closed.
+        queue = self.queue()
+        queue.commit(station_sha, station_tree)
+        queue.commit(mid_sha, mid_tree, parents=(station_sha,))
+        queue.commit(MAIN_SHA, RELEASED_TREE, parents=(mid_sha,))
+        for t in (RELEASED_TREE, mid_tree, station_tree):
+            bind_inputs(queue, t)
+        queue.group(540, station_sha, tree=station_tree)
+        queue.group(542, MAIN_SHA, tree=RELEASED_TREE, calls=[], jobs=non_station_jobs)
+        self.refuses(queue, "bypassed the merge queue")
+
+        # 5. A failed Station check on MAIN_SHA never falls back to an older passing ancestor.
+        queue = self.queue()
+        queue.commit(station_sha, station_tree)
+        queue.commit(MAIN_SHA, RELEASED_TREE, parents=(station_sha,))
+        bind_inputs(queue, RELEASED_TREE)
+        bind_inputs(queue, station_tree)
+        queue.group(550, station_sha, tree=station_tree)
+        queue.group(551, MAIN_SHA, tree=RELEASED_TREE, jobs=self.passing(station="failure"))
+        self.refuses(queue, "not one success")
 
     # ---- the exact main SHA -----------------------------------------------------------------------
 
