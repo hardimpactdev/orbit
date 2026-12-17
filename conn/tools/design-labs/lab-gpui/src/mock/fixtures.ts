@@ -1,4 +1,10 @@
 import { FEED_THREAD } from "../../../lab-ios/src/data/fixtures";
+import type {
+  EnvironmentMachineKind,
+  HoverErrorKind,
+  HoverIssue,
+  ThreadPullRequestInput,
+} from "./threadHoverCardState";
 
 export interface Thread {
   id: string;
@@ -23,6 +29,22 @@ export interface Thread {
   status?: RowStatus;
   /** Its server is disconnected: the row shows only the red bolt. */
   disconnected?: boolean;
+  /** Optional environment display name shown in the hover card. */
+  environment?: string | undefined;
+  /** Machine icon kind for `environment` (matches GPUI `machine_icon_path`). */
+  environmentIcon?: EnvironmentMachineKind | undefined;
+  /** Model trigger label shown in the hover card (e.g. `Opus 5.5`). */
+  model?: string | undefined;
+  /** Linked issues shown in the hover card (not on the sidebar row). */
+  issues?: readonly HoverIssue[] | undefined;
+  /** Optional override when direct subagents exist outside `subagents`. */
+  subagentCount?: number | undefined;
+  /** Previous provider instance ids before a handoff. */
+  handedOffFrom?: readonly string[] | undefined;
+  /** Hover-card error state (`usage_limit` warning or `failed` destructive). */
+  error?: HoverErrorKind | undefined;
+  /** Linked pull requests shown in the hover-card footer. */
+  prs?: readonly ThreadPullRequestInput[] | undefined;
 }
 
 /** GPUI `RowStatus` (`sidebar/thread_list.rs`). `done` (an unseen completion) draws no badge. */
@@ -98,6 +120,9 @@ export const threads: Thread[] = [
     project: "No project",
     branch: "",
     age: "3h",
+    environment: "mini",
+    environmentIcon: "mac-mini",
+    model: "Opus 5.5",
     prompt:
       "Run the shell command `hostname`. Then call conn_thread_send with environmentId 19d47977-2bb3-4… and the result.",
     reply: "CHILD DONE mini",
@@ -108,6 +133,17 @@ export const threads: Thread[] = [
     project: "conn",
     branch: "main",
     age: "5h",
+    environment: "beast",
+    environmentIcon: "server",
+    model: "Opus 5.5",
+    prs: [
+      {
+        number: 1931,
+        title: "Attach images in the composer",
+        state: "open",
+        updatedAt: "2026-12-17T11:39:00Z",
+      },
+    ],
     prompt: "How should paste and drop work in the composer?",
     reply:
       "Keep the attachment visible until the message is sent. Show a preview, the filename, and a remove action on each chip.",
@@ -119,6 +155,35 @@ export const threads: Thread[] = [
     branch: "fix/sync-tests",
     age: "10h",
     waiting: true,
+    environment: "beast",
+    environmentIcon: "server",
+    model: "Sonnet 5.5",
+    prs: [
+      {
+        number: 1950,
+        title: "Flush WAL checkpoint before reopening thread cache",
+        state: "draft",
+        updatedAt: "2026-12-17T08:10:00Z",
+      },
+      {
+        number: 1952,
+        title: "Wait for cache ack in deterministic sync harness",
+        state: "open",
+        updatedAt: "2026-12-17T10:25:00Z",
+      },
+      {
+        number: 1924,
+        title: "Replace sleep-based sync polling with barrier",
+        state: "closed",
+        updatedAt: "2026-12-15T19:00:00Z",
+      },
+      {
+        number: 1936,
+        title: "Serialize concurrent snapshot writes in tests",
+        state: "merged",
+        updatedAt: "2026-12-16T16:40:00Z",
+      },
+    ],
     prompt: "Can we make the cache test deterministic?",
     reply:
       "Wait for the cache write to finish before reopening the thread. The test can then assert the restored messages directly.",
@@ -246,6 +311,103 @@ const rowStatusById: Record<string, RowStatus> = {
   "free-space": "failed",
   "link-mini": "done",
 };
+// Optional hover-card metadata showcasing GPUI's fields (PRs, issues, handoff, errors, long branch).
+const hoverMetaById: Record<
+  string,
+  Pick<
+    Thread,
+    | "branch"
+    | "environment"
+    | "environmentIcon"
+    | "model"
+    | "issues"
+    | "handedOffFrom"
+    | "error"
+    | "prs"
+  >
+> = {
+  "server-cache": {
+    branch: "feature/restore-branch",
+    environment: "nick-studio",
+    environmentIcon: "mac-studio",
+    model: "GPT-6.2 Astra",
+    issues: [{ key: "CON-418", title: "Persist sidebar thread cache across reconnects" }],
+    // Deliberately unsorted, with one StackDismissed link newer than the rest to exercise sorting/filtering.
+    prs: [
+      {
+        number: 1939,
+        title: "Add cache schema version and migration guard",
+        state: "merged",
+        updatedAt: "2026-12-16T21:15:00Z",
+      },
+      {
+        number: 1919,
+        title: "Superseded snapshot format experiment",
+        state: "open",
+        source: "StackDismissed",
+        updatedAt: "2026-12-17T11:20:00Z",
+      },
+      {
+        number: 1948,
+        title: "Persist latest thread snapshots in SQLite cache",
+        state: "open",
+        updatedAt: "2026-12-17T10:55:00Z",
+      },
+      {
+        number: 1928,
+        title: "Defer draft persistence when pasting into long threads",
+        state: "closed",
+        updatedAt: "2026-12-16T14:00:00Z",
+      },
+      {
+        number: 1944,
+        title: "Hydrate unread counts before initial sync completes",
+        state: "open",
+        isDraft: true,
+        updatedAt: "2026-12-17T09:40:00Z",
+      },
+    ],
+  },
+  "ios-cache": {
+    branch: "feature/offline-model",
+    environment: "nick-macbook",
+    environmentIcon: "laptop",
+    model: "GPT-6.2 Sol",
+    handedOffFrom: ["claudeAgent"],
+  },
+  "gpui-cache": {
+    // 45 chars: exercises `middleTruncate` at `BRANCH_CHAR_BUDGET = 38`.
+    branch: "feature/offline-cache-production-pass-v2-sync",
+    environment: "beast",
+    environmentIcon: "server",
+    model: "GPT-6.2 Astra",
+  },
+  "free-space": {
+    branch: "",
+    environment: "mini",
+    environmentIcon: "mac-mini",
+    model: "GPT-6.1 Sol",
+    error: "failed",
+  },
+  performance: {
+    branch: "",
+    environment: "nick-studio",
+    environmentIcon: "mac-studio",
+    model: "GPT-6.2 Astra",
+    error: "usage_limit",
+  },
+  node: {
+    branch: "t3/9-dev",
+    environment: "mini",
+    environmentIcon: "mac-mini",
+    model: "Opus 5.5",
+    issues: [
+      { key: "ORB-91", title: "Route subagent runs to linked mac-mini" },
+      { key: "ORB-94", title: "Show environment icon on hover card" },
+    ],
+    handedOffFrom: ["codex"],
+  },
+};
 const capturedThreads: Thread[] = referenceSidebar.map(
   ([id, title, project, branch, age, prompt, reply]) => ({
     id,
@@ -272,6 +434,7 @@ const capturedThreads: Thread[] = referenceSidebar.map(
     ...(rowStatusById[id] ? { status: rowStatusById[id] } : {}),
     ...(id === "cached-threads" ? { disconnected: true } : {}),
     ...(id === "server-cache" || id === "ios-cache" ? { pinned: true } : {}),
+    ...hoverMetaById[id],
   }),
 );
 export const delegationThread = threads.find((t) => t.id === "delegation-smoke")!;
@@ -317,6 +480,21 @@ export const backgroundThread: Thread = {
   prompt: "Rebuild the dev app and tell me when it is up.",
   reply: "The rebuild runs in the background. I will report when it ends.",
 };
+/** Long scrollable thread reproducing GPUI's live turn transition and layout shift. */
+export const layoutShiftDraft = "Does the layout jump when the working row finishes?";
+export const layoutShiftThread: Thread = {
+  id: "chat-layout-shift",
+  title: "Chat turn layout shift",
+  project: "conn",
+  branch: "conn-chat-lab",
+  age: "now",
+  provider: "claude",
+  environment: "conn-chat-lab",
+  environmentIcon: "cloud",
+  model: "Opus 5.5",
+  prompt: "",
+  reply: "",
+};
 export const comparisonThreads = [
   ...capturedThreads.slice(0, 4),
   delegationThread,
@@ -325,6 +503,7 @@ export const comparisonThreads = [
   filesThread,
   queueThread,
   backgroundThread,
+  layoutShiftThread,
   imageGallery,
   {
     ...imageGallery,
@@ -344,6 +523,14 @@ export const subagentThreads: Thread[] = comparisonThreads.flatMap((parent) =>
     branch: parent.branch,
     age: parent.age,
     provider: a.provider === "claude" ? "claude" : "openai",
+    environment: parent.environment,
+    environmentIcon: parent.environmentIcon,
+    model:
+      a.provider === "claude"
+        ? "Sonnet 5.5"
+        : a.provider === "antigravity"
+          ? "Gemini 3.6 Flash"
+          : "GPT-6.2 Sol",
     prompt: a.title + ".",
     reply: a.status === "waiting" ? "Waiting on another subagent." : "Working on it.",
   })),

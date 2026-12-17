@@ -9,7 +9,7 @@
   height: 28px;
   max-width: 160px;
   padding: 0 8px;
-  border-radius: 8px;
+  border-radius: var(--header-control-radius, 8px);
   font-size: 14px;
   line-height: 20px;
   color: var(--muted);

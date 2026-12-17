@@ -1,19 +1,6 @@
 .pr-list {
   --pr-added: light-dark(oklch(50.8% 0.118 165.612), oklch(84.5% 0.143 164.978));
   --pr-removed: var(--native-error);
-  --m-mono: "SF Mono", ui-monospace, Menlo, monospace;
-  --color-adaptive-emerald-600-400: light-dark(
-    oklch(59.6% 0.145 163.225),
-    oklch(76.5% 0.177 163.223)
-  );
-  --color-adaptive-violet-600-400: light-dark(
-    oklch(54.1% 0.281 293.009),
-    oklch(70.2% 0.183 293.541)
-  );
-  --color-adaptive-sky-600-400: light-dark(oklch(58.8% 0.158 241.966), oklch(74.6% 0.16 232.661));
-  --color-foreground-tertiary: var(--muted);
-  --color-danger-foreground: var(--native-errorForeground);
-  --color-warning-foreground: var(--native-warningForeground);
   display: flex;
   flex-direction: column;
   min-height: 100%;
@@ -62,6 +49,7 @@
   padding: 8px;
 }
 .pr-list-row {
+  --pr-row-bg: var(--bg);
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -69,10 +57,13 @@
   gap: 6px 12px;
   padding: 12px;
   margin-bottom: 4px;
-  border-radius: 8px;
+  border-radius: calc(var(--shell-radius, 24px) - 8px);
 }
 .pr-list-row:hover,
-.pr-list-row:focus-within,
+.pr-list-row:focus-within {
+  --pr-row-bg: var(--hover);
+  background: var(--hover);
+}
 .pr-list-stat[aria-expanded="true"] {
   background: var(--hover);
 }
@@ -88,11 +79,114 @@
   line-height: 20px;
   text-align: left;
 }
+.pr-list-mark-wrap {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.pr-list-mark-wrap > .mark {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  line-height: 16px;
+}
+.pr-list-mark-monogram {
+  font-weight: 700;
+  font-size: 9px;
+  line-height: 16px;
+  letter-spacing: -0.04em;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+.pr-list-mark-monogram[data-tone="0"] {
+  color: light-dark(oklch(50% 0.16 25), oklch(76% 0.15 25));
+}
+.pr-list-mark-monogram[data-tone="1"] {
+  color: light-dark(oklch(52% 0.16 55), oklch(78% 0.14 55));
+}
+.pr-list-mark-monogram[data-tone="2"] {
+  color: light-dark(oklch(52% 0.14 85), oklch(82% 0.14 85));
+}
+.pr-list-mark-monogram[data-tone="3"] {
+  color: light-dark(oklch(50% 0.15 130), oklch(80% 0.15 130));
+}
+.pr-list-mark-monogram[data-tone="4"] {
+  color: light-dark(oklch(48% 0.14 160), oklch(78% 0.14 160));
+}
+.pr-list-mark-monogram[data-tone="5"] {
+  color: light-dark(oklch(48% 0.12 190), oklch(78% 0.12 190));
+}
+.pr-list-mark-monogram[data-tone="6"] {
+  color: light-dark(oklch(49% 0.14 225), oklch(78% 0.13 225));
+}
+.pr-list-mark-monogram[data-tone="7"] {
+  color: light-dark(oklch(50% 0.17 260), oklch(76% 0.14 260));
+}
+.pr-list-mark-monogram[data-tone="8"] {
+  color: light-dark(oklch(49% 0.18 290), oklch(76% 0.15 290));
+}
+.pr-list-mark-monogram[data-tone="9"] {
+  color: light-dark(oklch(50% 0.18 320), oklch(78% 0.15 320));
+}
+.pr-list-mark-monogram[data-tone="10"] {
+  color: light-dark(oklch(51% 0.17 350), oklch(78% 0.14 350));
+}
+.pr-list-mark-monogram[data-tone="11"] {
+  color: light-dark(oklch(46% 0.02 255), oklch(74% 0.02 255));
+}
+/* 13px disc (10px glyph + 1.5px cutout ring) composited over var(--bg) so translucent hover stays opaque. */
+.pr-list-badge {
+  position: absolute;
+  top: -5.5px;
+  right: -5.5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background:
+    linear-gradient(var(--pr-row-bg), var(--pr-row-bg)) border-box,
+    var(--bg) border-box;
+  pointer-events: none;
+}
+.pr-list-badge .icon {
+  width: 10px;
+  height: 10px;
+  opacity: 1;
+}
+.pr-list-badge .icon svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.pr-list-badge[data-tone="success"] .icon {
+  color: var(--status-success);
+}
+.pr-list-badge[data-tone="info"] .icon {
+  color: var(--status-info);
+}
+.pr-list-badge[data-tone="error"] .icon {
+  color: var(--native-error);
+}
+.pr-list-badge[data-tone="muted"] .icon {
+  color: var(--native-mutedForeground, var(--muted));
+}
+.pr-list-badge[data-turns="true"] .icon svg {
+  animation: working-turn 8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pr-list-badge[data-turns="true"] .icon svg {
+    animation: none;
+  }
+}
 .pr-list-open::after {
   position: absolute;
   inset: 0;
   content: "";
-  border-radius: 8px;
+  border-radius: inherit;
 }
 .pr-list-open:focus-visible::after {
   outline: 1px solid var(--native-focus);
@@ -113,7 +207,7 @@
   display: flex;
   gap: 4px;
   padding: 0;
-  font-size: 14px;
+  font-size: 13px;
   line-height: 20px;
   font-variant-numeric: tabular-nums;
   border-radius: 4px;
@@ -132,7 +226,7 @@
 .pr-list-metadata {
   grid-column: 1 / -1;
   gap: 4px;
-  padding-left: 32px;
+  padding-left: 28px;
   color: var(--muted);
   font-size: 13px;
   line-height: 17px;
