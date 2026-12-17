@@ -245,6 +245,10 @@ struct Workflow {
     merge_round: Option<MergeRound>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feedback_base: Option<Commit>,
+    /// The implementer of a conflict round: the agent that delivered the published commit, in its own conversation.
+    /// Every implementer turn of the round goes to it, never to a new agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflict_implementer: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publish_operation: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,7 +712,35 @@ async fn queue(
     candidate: Option<Commit>,
     instruction: &str,
 ) -> HostResult<Workflow> {
-    let id = store::agent_for(group.id, work.id, role, role.scope(orchestration)).await?;
+    queue_with(
+        group,
+        work,
+        orchestration,
+        role,
+        candidate,
+        instruction,
+        None,
+    )
+    .await
+}
+
+/// [`queue`], with the implementer a conflict round keeps instead of the work's own.
+async fn queue_with(
+    group: &Row,
+    work: &Row,
+    orchestration: TaskOrchestration,
+    role: Role,
+    candidate: Option<Commit>,
+    instruction: &str,
+    implementer: Option<i64>,
+) -> HostResult<Workflow> {
+    let id = match implementer.filter(|_| role == Role::Implementer) {
+        Some(agent) => {
+            store::state(agent, AgentState::Idle).await?;
+            agent
+        }
+        None => store::agent_for(group.id, work.id, role, role.scope(orchestration)).await?,
+    };
     let project = tasks_store::project(group.project_id).await?;
     let prompt = prompt(
         group,
@@ -741,6 +773,7 @@ async fn queue(
         checked_mode: None,
         merge_round: None,
         feedback_base: None,
+        conflict_implementer: None,
         publish_operation: None,
         interactive: None,
         review_approval_id: None,
@@ -917,16 +950,21 @@ async fn resume_review_guard(task: i64, group: &Row, workflow: &mut Workflow) ->
         return Ok(false);
     }
     let work = tasks::find(workflow.work).await?;
-    let prompt = refusal_prompt(task, workflow.work, commit).await?;
-    let mut next = queue(
+    let prompt = with_merge_round(
+        refusal_prompt(task, workflow.work, commit).await?,
+        workflow.merge_round.as_ref(),
+    );
+    let mut next = queue_with(
         group,
         &work,
         workflow.orchestration,
         Role::Implementer,
         None,
         &prompt,
+        workflow.conflict_implementer,
     )
     .await?;
+    next.conflict_implementer = workflow.conflict_implementer.take();
     next.merge_round = workflow.merge_round.take();
     next.feedback_base = workflow.feedback_base.take();
     next.interactive = workflow.interactive.take();
@@ -934,6 +972,14 @@ async fn resume_review_guard(task: i64, group: &Row, workflow: &mut Workflow) ->
     next.review = std::mem::take(&mut workflow.review);
     *workflow = next;
     Ok(true)
+}
+
+/// A conflict round's follow-up implementer prompt keeps the round's two pinned commits in view.
+fn with_merge_round(prompt: String, round: Option<&MergeRound>) -> String {
+    match round {
+        Some(round) => format!("{prompt}\n\n{}", crate::conflict::instruction(round)),
+        None => prompt,
+    }
 }
 
 /// The implementer prompt after the unchanged candidate refusal: the refusal and the reviewer's last findings.
@@ -966,64 +1012,139 @@ pub(crate) async fn start(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     }
 }
 
-pub(crate) async fn start_merge_round(
-    host: &dyn Host,
+/// Queues a conflict round's implementer turn and revokes the published head's approval for merging, in the caller's
+/// transaction and under the task lock. The turn goes to `implementer`, the agent that delivered the published commit,
+/// with the client request ID the round recorded, before Conn sees it.
+pub(crate) async fn begin_merge_round(
     task: i64,
+    implementer: i64,
     round: MergeRound,
+    request_id: Uuid,
+    instruction: &str,
 ) -> HostResult<()> {
     let group = tasks::find(task).await?;
-    let unavailable = || {
-        Refusal::conflict(
-            "tasks.merge_round_unavailable",
-            "A merge round needs the current approved publication in an active task Instance.",
-        )
-    };
-    let current = store::workflow(task).await?.ok_or_else(unavailable)?;
-    if tasks::status_of(&group)? != TaskStatus::WaitingForReview
-        || !matches!(&current.step, Step::Approved(commit) if *commit == round.head)
-        || !publish::pull_request(task)
-            .await?
-            .is_some_and(|pr| pr.commit == round.head)
-        || current
-            .merge_round
-            .as_ref()
-            .is_some_and(|prior| prior.base == round.base)
-    {
-        return Err(unavailable());
-    }
-    let instance = tasks_store::task_instance(task)
+    let current = store::workflow(task)
         .await?
-        .and_then(|binding| binding.instance_id)
-        .ok_or_else(unavailable)?;
-    host.prepare_task_merge(instance, round.clone()).await?;
-    let instruction = format!(
-        concat!(
-            "GitHub found a conflict with the default branch. The node fetched {} at {}. ",
-            "Merge that exact commit into the current task branch, preserving the published head {}. ",
-            "Resolve the conflicts, commit the merge, and write a delivery receipt for the new commit."
-        ),
-        round.base_branch,
-        round.base.as_str(),
-        round.head.as_str(),
-    );
-    tasks::transaction(async {
-        let mut next = queue(
-            &group,
-            &group,
-            current.orchestration,
-            Role::Implementer,
-            None,
-            &instruction,
-        )
-        .await?;
-        next.merge_round = Some(round);
-        next.feedback_base = current.feedback_base;
-        next.interactive = current.interactive;
-        store::save(task, &next).await?;
-        changed(task).await
-    })
+        .ok_or_else(|| store::invalid_record("missing approved task workflow"))?;
+    let mut next = queue_with(
+        &group,
+        &group,
+        current.orchestration,
+        Role::Implementer,
+        None,
+        instruction,
+        Some(implementer),
+    )
     .await?;
-    dispatch(host, task).await
+    if let Step::Agent(ActiveAgent {
+        turn: Turn::Pending { request_id: id, .. },
+        ..
+    }) = &mut next.step
+    {
+        *id = request_id;
+    }
+    next.merge_round = Some(round);
+    next.conflict_implementer = Some(implementer);
+    next.interactive = current.interactive;
+    store::save(task, &next).await?;
+    changed(task).await
+}
+
+/// Fetches a conflict round's pinned base into the task Instance, once, then sends its pending implementer turn. Called
+/// with the task lock. Returns Conn's answer as [`dispatch_inner`] does; a failed fetch flags `turn_failed`.
+pub(crate) async fn start_merge_round(
+    host: &Arc<dyn Host>,
+    task: i64,
+    round: MergeRound,
+) -> HostResult<Result<Option<AcceptedTaskTurn>, Refusal>> {
+    if !crate::conflict::prepared(task, &round).await? {
+        let instance = tasks_store::task_instance(task)
+            .await?
+            .and_then(|binding| binding.instance_id)
+            .ok_or_else(|| {
+                Refusal::conflict(
+                    "tasks.instance_unavailable",
+                    "The task has no active Instance.",
+                )
+            })?;
+        if let Err(error) = host.prepare_task_merge(instance, round.clone()).await {
+            let message = format!(
+                "{} Use task:resolve-conflicts to resume the conflict round.",
+                error.message
+            );
+            tasks::transaction(async {
+                tasks_store::flag(
+                    task,
+                    AttentionReason::TurnFailed,
+                    Some(&message),
+                    Utc::now(),
+                )
+                .await?;
+                changed(task).await
+            })
+            .await?;
+            return Ok(Err(error));
+        }
+        crate::conflict::mark_prepared(task, &round).await?;
+    }
+    dispatch_inner(&**host, Some(host), task, None).await
+}
+
+/// After a conflict round's approved commit is published: the round is complete and no longer holds the task.
+pub(crate) async fn finish_merge_round(task: i64, published: &Commit) -> HostResult<()> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(());
+    };
+    let Some(round) = workflow.merge_round.take() else {
+        return Ok(());
+    };
+    if !matches!(&workflow.step, Step::Approved(commit) if commit == published) {
+        return Ok(());
+    }
+    crate::conflict::complete(task, &round, published).await?;
+    workflow.conflict_implementer = None;
+    store::save(task, &workflow).await
+}
+
+/// What a conflict round reads of the task's workflow.
+#[derive(Debug)]
+pub(crate) struct ConflictView {
+    pub round: Option<MergeRound>,
+    /// The approved commit, when the step is `Approved`.
+    pub approved: Option<Commit>,
+    /// The client request ID of an implementer turn Conn never acknowledged.
+    pub unacknowledged: Option<Uuid>,
+    /// A publication of the approval is running or was asked for.
+    pub publishing: bool,
+    pub interactive: bool,
+}
+
+pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(None);
+    };
+    let unacknowledged = match &workflow.step {
+        Step::Agent(ActiveAgent {
+            turn:
+                Turn::Pending {
+                    request_id,
+                    prompt: Some(_),
+                    ..
+                },
+            ..
+        }) => Some(*request_id),
+        _ => None,
+    };
+    Ok(Some(ConflictView {
+        approved: match &workflow.step {
+            Step::Approved(commit) => Some(commit.clone()),
+            _ => None,
+        },
+        unacknowledged,
+        publishing: workflow.publish_operation.is_some(),
+        interactive: workflow.interactive.is_some(),
+        round: workflow.merge_round,
+    }))
 }
 
 pub(crate) async fn repair_allows_merge(task: i64, commit: &Commit) -> HostResult<bool> {
@@ -1152,6 +1273,7 @@ fn dispatch_inner<'a>(
             let request_id = *request_id;
             let agent_id = active.id;
             let has_saved_prompt = prompt.is_some();
+            let conflict_round = workflow.merge_round.is_some();
             let Some(text) = prompt_override.take().or_else(|| prompt.clone()) else {
                 return Ok(Err(Refusal::conflict(
                     "tasks.dispatch_unacknowledged",
@@ -1166,7 +1288,9 @@ fn dispatch_inner<'a>(
                 relay::turn(host, task, request_id, agent.target(&work.title), text).await;
             match accepted {
                 Err(error) => {
-                    let message = if has_saved_prompt {
+                    let message = if conflict_round {
+                        "Conn did not acknowledge the conflict round's implementer prompt. Use task:resolve-conflicts to resume it."
+                    } else if has_saved_prompt {
                         "Conn did not acknowledge the agent prompt. Use task:start to retry it."
                     } else {
                         "Conn did not acknowledge the interactive follow-up prompt. Replay task:turn with the same request_id and prompt to reconcile it."
@@ -1654,16 +1778,21 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
     match receipt.verdict {
         Verdict::ChangesRequested { blocking_findings } => {
             let work = tasks::find(workflow.work).await?;
-            let prompt = findings_prompt(&receipt.commit, &blocking_findings);
-            let mut next = queue(
+            let prompt = with_merge_round(
+                findings_prompt(&receipt.commit, &blocking_findings),
+                workflow.merge_round.as_ref(),
+            );
+            let mut next = queue_with(
                 &group,
                 &work,
                 workflow.orchestration,
                 Role::Implementer,
                 None,
                 &prompt,
+                workflow.conflict_implementer,
             )
             .await?;
+            next.conflict_implementer = workflow.conflict_implementer.take();
             next.merge_round = workflow.merge_round.take();
             next.feedback_base = workflow.feedback_base.take();
             next.interactive = workflow.interactive.take();
@@ -1904,6 +2033,9 @@ pub(crate) async fn record_publish(task: i64, operation: Option<Uuid>) -> HostRe
     store::save(task, &workflow).await
 }
 
+/// The `publish_failed` message of a conflict round: only `task:resolve-conflicts` retries its publication.
+pub(crate) const PUBLISH_CONFLICT_RETRY: &str = "The conflict round's approved commit was not published. Use task:resolve-conflicts to retry the publication.";
+
 /// What [`reconcile`] does for one active workflow.
 #[derive(Debug, PartialEq, Eq)]
 enum Recovery {
@@ -1974,7 +2106,11 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
             (
                 workflow.publish_operation,
                 AttentionReason::PublishFailed,
-                "Task publication did not finish. Use task:complete to retry it.",
+                if workflow.merge_round.is_some() {
+                    PUBLISH_CONFLICT_RETRY
+                } else {
+                    "Task publication did not finish. Use task:complete to retry it."
+                },
             )
         }
         _ => return Ok(Recovery::None),
@@ -2005,7 +2141,13 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             Recovery::None => {}
             Recovery::Dispatch => {
                 tracing::info!(task, "Resending an unacknowledged task agent prompt");
-                dispatch_with_host(host, task).await?;
+                // A conflict round's first turn needs its pinned base in the checkout before it goes out.
+                match workflow.merge_round {
+                    Some(round) => {
+                        let _ = start_merge_round(host, task, round).await?;
+                    }
+                    None => dispatch_with_host(host, task).await?,
+                }
             }
             Recovery::Check => {
                 if let Some(pending) = pending_check(task).await? {
@@ -2104,16 +2246,19 @@ async fn settle_check(
                         checked.output
                     )
                 };
-                let mut next = queue(
+                let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
+                let mut next = queue_with(
                     &group,
                     &work,
                     workflow.orchestration,
                     Role::Implementer,
                     None,
                     &prompt,
+                    workflow.conflict_implementer,
                 )
                 .await?;
                 next.check_failures = workflow.check_failures + 1;
+                next.conflict_implementer = workflow.conflict_implementer;
                 next.merge_round = workflow.merge_round;
                 next.feedback_base = workflow.feedback_base;
                 next.interactive = workflow.interactive;
@@ -2188,6 +2333,29 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
             round.reviewer_started = true;
         }
     }
+    if let Some(round) = &workflow.merge_round {
+        let _ = write!(
+            instruction,
+            "\n\nThis commit resolves a merge conflict: it must merge the published head {} with the base {} of {}. Review the whole merge, including how each conflict was resolved.",
+            round.head.as_str(),
+            round.base.as_str(),
+            round.base_branch,
+        );
+        // A fresh, independent reviewer for the round: never the conversation that approved the conflicted head. The
+        // earlier reviewer's conversation stays with the round.
+        if !crate::conflict::reviewer_started(task, round).await? {
+            let reviewer = store::agent_for(
+                group.id,
+                work.id,
+                Role::Reviewer,
+                Role::Reviewer.scope(workflow.orchestration),
+            )
+            .await?;
+            let prior = store::agent(reviewer).await?;
+            crate::conflict::record_prior_reviewer(task, round, &prior.view(group.id)).await?;
+            store::new_conversation(reviewer).await?;
+        }
+    }
     let mut next = queue(
         &group,
         &work,
@@ -2204,6 +2372,7 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
         Some(publish::mode(&group).await?)
     };
     next.merge_round = workflow.merge_round;
+    next.conflict_implementer = workflow.conflict_implementer;
     next.feedback_base = workflow.feedback_base;
     next.interactive = workflow.interactive;
     next.correction = correction;

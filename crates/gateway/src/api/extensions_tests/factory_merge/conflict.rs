@@ -1,0 +1,301 @@
+//! `task:resolve-conflicts` and the signed-event trigger on disposable GitHub, node and Conn fixtures: every refusal
+//! starts nothing, MCP matches HTTP, an undelivered turn resumes with its own client request ID, and a failed
+//! publication is retried only as a publication.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::http::Method;
+
+use super::webhook::{conflict_node_order, conflict_task, flagged, operations};
+use super::*;
+
+const KIND: &str = "tasks.resolve_conflicts";
+
+fn path(task: i64) -> String {
+    format!("/api/v1/tasks/{task}/resolve-conflicts")
+}
+
+async fn refused(s: &TestState, task: i64, expected: &str) {
+    let (status, body) = call(s, Method::POST, &path(task), None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, expected),
+        "{body}"
+    );
+}
+
+/// A signed `pull_request` event for the fixture's current head, which every refusal leaves without effect.
+async fn signed_sync(s: &TestState, github: &MockGitHub) -> Value {
+    let head = github.lock().unwrap().pulls[&61]["head"]["sha"].clone();
+    let payload = json!({
+        "action": "synchronize", "repository": {"full_name": "acme/probe-project"},
+        "pull_request": {"number": 61, "head": {"sha": head}, "merged": false}
+    });
+    webhook::deliver_signed(s, "pull_request", &payload).await
+}
+
+async fn attention(task: i64, reason: Option<&str>) {
+    db::sql(
+        "UPDATE tasks SET attention_reason = ?2, attention_message = ?2,
+             attention_since = CASE WHEN ?2 IS NULL THEN NULL ELSE ?3 END WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(reason)
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_starting_work() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(patch_project(&s, json!({"auto_merge": "off"})).await.0, StatusCode::OK);
+        let conflicted = {
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["mergeable"] = json!(false);
+            pull.clone()
+        };
+
+        // GitHub's answer and the pull request's identity: each refusal is the same for a request and an event.
+        type Change = fn(&mut GitHub);
+        let cases: [(Change, &str); 10] = [
+            (|g| g.pulls.get_mut(&61).unwrap()["mergeable"] = Value::Null, "tasks.mergeability_unknown"),
+            (|g| g.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true), "tasks.no_conflict"),
+            // An answer computed for an older base, or a target that moved since, is no answer.
+            (|g| g.pulls.get_mut(&61).unwrap()["base"]["sha"] = json!(WRONG_CHECK), "tasks.mergeability_unknown"),
+            (|g| g.tip = Some(MOVED), "tasks.mergeability_unknown"),
+            (|g| g.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED), "tasks.publication_moved"),
+            (|g| g.pulls.get_mut(&61).unwrap()["base"]["ref"] = json!("release"), "tasks.publication_moved"),
+            (|g| g.pulls.get_mut(&61).unwrap()["draft"] = json!(true), "tasks.not_published"),
+            (|g| g.pulls.get_mut(&61).unwrap()["state"] = json!("closed"), "tasks.not_published"),
+            (|g| g.pulls.get_mut(&61).unwrap()["user"] = json!({"id": 19, "login": "alice", "type": "User"}), "tasks.not_published"),
+            (|g| g.pulls.get_mut(&61).unwrap()["head"]["ref"] = json!("other-branch"), "tasks.not_published"),
+        ];
+        for (change, expected) in cases {
+            change(&mut github.lock().unwrap());
+            refused(&s, task, expected).await;
+            assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored", "{expected}");
+            let mut github = github.lock().unwrap();
+            github.pulls.insert(61, conflicted.clone());
+            github.tip = None;
+        }
+
+        // The task's own state: holds, its Instance and its room to run.
+        attention(task, Some("agent_question")).await;
+        refused(&s, task, "tasks.repair_held").await;
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        attention(task, None).await;
+        instances::set_power(instance, instances::power::ASLEEP, Utc::now()).await.unwrap();
+        refused(&s, task, "tasks.capacity_unavailable").await;
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        instances::set_power(instance, instances::power::AWAKE, Utc::now()).await.unwrap();
+        db::sql("UPDATE tasks SET status = 'running' WHERE id = ?1").unwrap().bind(task).statement().await.unwrap();
+        refused(&s, task, "tasks.merge_round_unavailable").await;
+        db::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1").unwrap().bind(task).statement().await.unwrap();
+        // After the review_before_pr completion the task Instance is gone: nothing is provisioned.
+        db::sql("UPDATE task_instances SET instance_id = NULL WHERE task_id = ?1").unwrap().bind(task).statement().await.unwrap();
+        refused(&s, task, "tasks.instance_unavailable").await;
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+
+        // The request's own checks, and the same refusals over MCP.
+        let subtask: i64 = db::sql(
+            "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, created_at, updated_at)
+             SELECT project_id, id, 1, 's', 's', 'todo', created_at, updated_at FROM tasks WHERE id = ?1 RETURNING id",
+        ).unwrap().bind(task).scalar().await.unwrap().unwrap();
+        refused(&s, subtask, "tasks.subtask_lifecycle").await;
+        let (status, _) = call(&s, Method::POST, &path(999_999), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = call(&s, Method::POST, "/api/v1/tasks/nope/resolve-conflicts", None).await;
+        assert_eq!((status, code(&body)), (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"), "{body}");
+        let (result, error) = tool(&s, "task-resolve-conflicts", json!({"task": task})).await;
+        assert!(error, "{result}");
+        assert_eq!(code(&result), "tasks.instance_unavailable", "{result}");
+
+        assert!(operations(KIND).await.is_empty());
+        assert!(s.bus.agent().unwrap().runs().is_empty());
+        assert!(github.lock().unwrap().queued.is_empty());
+    })
+    .await;
+}
+
+/// Implementer turns Conn refuses before it accepts one.
+static REFUSED_TURNS: AtomicUsize = AtomicUsize::new(0);
+
+fn refusing_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    if kind == rpc::kind::TASK_TURN
+        && REFUSED_TURNS
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    {
+        return Err(ActionError::coded("conn.unready", "Conn did not answer."));
+    }
+    conflict_node_order(kind, params)
+}
+
+#[tokio::test]
+async fn resolve_conflicts_resumes_an_undelivered_turn_with_its_own_request_id() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), refusing_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        REFUSED_TURNS.store(1, Ordering::SeqCst);
+
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let round = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        settled(&app, round, task).await;
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(
+            shown["data"]["attention"]["reason"], "turn_failed",
+            "{shown}"
+        );
+        assert!(
+            shown["data"]["attention"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("task:resolve-conflicts")
+        );
+        // An event never recovers a round.
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        let turns = || webhook::runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(turns().len(), 1);
+
+        // A moved head stops the resume before anything is sent.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+        refused(&s, task, "tasks.publication_moved").await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
+        assert_eq!(turns().len(), 1);
+
+        // Conn still does not answer: delivery stays uncertain and the task stays flagged.
+        REFUSED_TURNS.store(1, Ordering::SeqCst);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "tasks.dispatch_unacknowledged"),
+            "{body}"
+        );
+        let request = turns()[0]["request_id"].as_str().unwrap().to_owned();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&request),
+            "{body}"
+        );
+
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            settled(&app, id, task).await.result.unwrap()["outcome"],
+            "resumed"
+        );
+        // Every attempt is the same saved turn; the pinned base was fetched once.
+        assert!(
+            turns()
+                .iter()
+                .all(|turn| turn["request_id"] == request.as_str())
+        );
+        assert_eq!(turns().len(), 3);
+        assert_eq!(webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["needs_attention"], false);
+
+        // Now the round is active: a repeat returns its Operation and sends nothing.
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(
+            (status, &body["data"]["id"]),
+            (StatusCode::ACCEPTED, &json!(round)),
+            "{body}"
+        );
+        assert_eq!(turns().len(), 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_changes() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(patch_project(&s, json!({"auto_merge": "off"})).await.0, StatusCode::OK);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+
+        // A delivery that names the pinned head again is not a merge: refused without running the check.
+        observe(&s, instance, "implementer", json!({
+            "candidate_commit": HEAD, "check_results": [], "verification_summary": "Nothing merged"
+        })).await;
+        let unchanged = operations("tasks.check").await.remove(0);
+        assert_eq!(settled(&app, unchanged.id, task).await.status, db::Status::Failed);
+        assert!(webhook::runs(&s, action::INSTANCE_CHECK).is_empty());
+
+        observe(&s, instance, "implementer", json!({
+            "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged main"
+        })).await;
+        let check = operations("tasks.check").await.into_iter().find(|op| op.id != unchanged.id).unwrap();
+        assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
+        observe(&s, instance, "reviewer", json!({
+            "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
+        })).await;
+        flagged(&app, &s, task).await;
+        let turns = webhook::runs(&s, rpc::kind::TASK_TURN).len();
+
+        // An unrelated commit or a closed pull request stops the retry: nothing is pushed.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(WRONG_CHECK);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.publication_moved"), "{body}");
+        assert!(body["error"]["message"].as_str().unwrap().contains(WRONG_CHECK));
+        {
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(HEAD);
+            pull["state"] = json!("closed");
+        }
+        refused(&s, task, "tasks.publication_moved").await;
+
+        // The branch still has the pinned head: only the publication runs again, never the implementer or reviewer.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("open");
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let retry = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(retry.status, db::Status::Failed, "the fixture's export fails again");
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["attention"]["reason"], "publish_failed", "{shown}");
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
+        assert_eq!(webhook::runs(&s, action::INSTANCE_CHECK).len(), 1);
+
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(done.result.unwrap()["outcome"], "already_published");
+        // The round is complete: the next request asks GitHub about the new head.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+        refused(&s, task, "tasks.no_conflict").await;
+        let rounds: i64 = db::sql("SELECT COUNT(*) FROM task_conflict_rounds WHERE completed_at IS NOT NULL")
+            .unwrap().scalar().await.unwrap().unwrap();
+        assert_eq!(rounds, 1);
+        assert!(github.lock().unwrap().queued.is_empty());
+    })
+    .await;
+}

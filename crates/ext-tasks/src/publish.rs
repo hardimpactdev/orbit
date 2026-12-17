@@ -148,19 +148,24 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     }
     // Recorded before the first step, so a release that fails or ends without a known outcome still counts as started.
     tasks::transaction(async { mark_release_started(task, Utc::now()).await }).await?;
+    let conflict_round = workflow::conflict_view(task)
+        .await?
+        .is_some_and(|view| view.round.is_some());
     let result = publish(host, task, review).await;
     tasks::transaction(async {
         workflow::record_publish(task, None).await?;
         match &result {
-            Ok(pull) => {
-                record(task, pull, Utc::now()).await?;
-                store::clear(task, Utc::now()).await?;
-            }
+            Ok(pull) => published(task, pull).await?,
             Err(error) => {
+                let message = if conflict_round {
+                    format!("{} {}", error.message, workflow::PUBLISH_CONFLICT_RETRY)
+                } else {
+                    error.message.clone()
+                };
                 store::flag(
                     task,
                     AttentionReason::PublishFailed,
-                    Some(&error.message),
+                    Some(&message),
                     Utc::now(),
                 )
                 .await?;
@@ -170,6 +175,14 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     })
     .await?;
     result.map(|_| ())
+}
+
+/// Records a pull request that now has the approved commit, in the caller's transaction: the publication, a cleared
+/// flag and, for a conflict round, the round's end.
+pub(crate) async fn published(task: i64, pull: &TaskPullRequest) -> HostResult<()> {
+    record(task, pull, Utc::now()).await?;
+    store::clear(task, Utc::now()).await?;
+    workflow::finish_merge_round(task, &pull.commit).await
 }
 
 async fn mark_release_started(task: i64, now: DateTime<Utc>) -> HostResult<()> {

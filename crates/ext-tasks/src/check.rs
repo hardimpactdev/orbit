@@ -130,6 +130,14 @@ pub(crate) async fn refusal(task: i64, pending: &PendingCheck) -> HostResult<Opt
                 .await?
                 .is_some_and(|pr| pr.commit == *commit))
         .then_some("The fix-up must deliver a new commit. The submitted commit was already reviewed or published.")
+    } else if pending
+        .merge_round
+        .as_ref()
+        .is_some_and(|round| round.head == *commit || round.base == *commit)
+    {
+        Some(
+            "The conflict round must deliver a new merge commit of the published head and the base.",
+        )
     } else if pending.correction_base.as_ref() == Some(commit) {
         Some(
             "The correction must deliver a new commit. The submitted commit is the prior approved candidate.",

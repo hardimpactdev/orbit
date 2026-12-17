@@ -1,8 +1,7 @@
 sequenceDiagram
   %% command: task:resolve-conflicts
   %% kind: tasks.resolve_conflicts
-  %% not built yet: the whole command; `POST /api/v1/tasks/{task}/resolve-conflicts`, the MCP tool `task-resolve-conflicts`, the refusals below and the conflict round record come with the Gateway change, together with `docs/openapi.json` and the matching client pins
-  %% not built yet: the automatic trigger without `auto_merge`; today only Factory's merge queue (`TaskMergeQueue`) reads `mergeable: false`, and only while the Project has `auto_merge` on, and it calls `start_merge_round` (crates/ext-tasks/src/workflow.rs) without the identity, hold and capacity checks below
+  %% internal: the signed events reach Tasks through Factory's webhook routing (`TaskMergeQueue::github_event`, `TaskReviews::conflict_event`) before queue admission and with or without `auto_merge`; Factory reads the pull request (`TaskMergeQueue::conflict_pull`) but never starts a round itself, and its merge queue refuses a conflicted pull request (`tasks.pr_merge.conflict`)
   %% internal: a conflict round is the existing merge round (`merge_round` on the task's workflow, `prepare_task_merge` on the node, one implementer turn, `tasks.check`, a fresh reviewer, `tasks.sync` · `tasks.publish` · `tasks.pr_ready`); this chart adds its admission, its identity and its recovery. It never sets `feedback_base` and is not a `task:request-changes` correction, which stays the path for an approved task held before publication
   %% internal: a round is keyed by task, pull request number, pinned head and pinned base; the key, the Operation that started it, the implementer turn's client request ID and the round's step are saved with the workflow, so a restart, a replay and a racing caller all find the same round
   %% not built yet: parking a waiting task instance (see `task/park-and-wake` once it lands); a sleeping task instance is woken with that chart's wake handling before the turn, the saved round resumes when the wake ends, and a wake refused for lack of room is the capacity refusal below
@@ -42,10 +41,10 @@ sequenceDiagram
     %%> - a request matches on the full key with the locally recorded publication as the head and does not read GitHub: while a round is active the publication has not moved, so its base is the round's pinned base, and one pull request runs at most one round at a time
     %%> - an event matches when its pull request and head are the round's
     %%> - a completed round never matches: its approved commit replaced the pinned head as the publication, so a later conflict on the new head, after the default branch moves again, falls through to the new-round checks and starts its own round
-    G-->>C: 202 Accepted<br/>the round's Operation · outcome existing · replayed true
+    G-->>C: 202 Accepted<br/>the round's Operation, as first returned
     %%> Result:
     %%> - nothing is sent, read from GitHub or recorded again: no second implementer turn, no second fetch, no new round, whichever path started the saved one
-    %%> - this is how the loser of a race between a signed event and a request, or a repeated request, ends; an event gets no reply of its own, and the webhook answers GitHub as `github/webhook` describes
+    %%> - this is how a repeated request, or a request after it lost a race with a signed event, ends; a request that arrives while the event still holds the task gets `409 extension.busy` above. An event gets no reply of its own, and the webhook answers GitHub as `github/webhook` describes
     %%> - it comes before the new-round checks below, which a running round would fail with `409 tasks.merge_round_unavailable`
     %%> - a repeat after the round completed goes through the new-round checks and gets GitHub's answer for the new head, usually `409 tasks.no_conflict`; an `Idempotency-Key` repeat still replays its original Operation (see `operation/show`)
   else a saved round needs recovery
@@ -54,34 +53,33 @@ sequenceDiagram
     %%> - only an explicit Resolve conflicts recovers a round; an event that finds a round needing recovery changes nothing
     %%> - the task's own flag for this round, `turn_failed` or `publish_failed`, is what recovery clears; it is not an operator hold for this path
     alt its implementer turn was never delivered
-      G->>I: Ask Conn about the saved client request ID<br/>no new turn yet
+      G->>GH: Check the task and pull request again<br/>Instance · capacity · holds · state · head · base
       %%> Checks:
-      %%> - the dispatch record shows the turn refused, timed out or lost, and Conn confirms that no run with that client request ID is active or accepted
-      alt Conn confirms no turn
-        G->>GH: Check the task and pull request again<br/>Instance · capacity · holds · state · head · base
-        %%> Checks:
-        %%> - the task's own Instance is still active in the task's Project (`409 tasks.instance_unavailable`) and has room to run the turn now (`409 tasks.capacity_unavailable`)
-        %%> - no other hold arrived since: no other `needs_attention` flag, no trusted feedback waiting, no other round running (`409 tasks.repair_held`)
-        %%> - the pull request is still the task's own, open and not a draft, on the task's branch (`409 tasks.not_published`)
-        %%> - its live head is still the round's pinned head and its base is still the expected target branch (`409 tasks.publication_moved`); a base branch that moved past the pinned base is not a refusal, because the round merges the pinned base and a later event or request checks the new one after this round ends
-        %%> - GitHub could not be read: `503 github.unavailable`, and nothing is sent
-        alt a check fails
-          G--xC: Error reply<br/>409 · 503 · round kept · turn_failed kept
-          %%> Errors:
-          %%> - nothing is sent; the saved round, its pins and its flag stay, and the message names what changed
-        else still eligible
-          G->>I: Send the saved turn again<br/>same prompt · same client request ID
+      %%> - the dispatch record shows the saved turn refused, timed out or lost: the task is flagged `turn_failed` and the turn is still pending with its client request ID
+      %%> - the task's own Instance is still active in the task's Project (`409 tasks.instance_unavailable`) and has room to run the turn now (`409 tasks.capacity_unavailable`)
+      %%> - no trusted feedback arrived since (`409 tasks.repair_held`)
+      %%> - the pull request is still the task's own, open and not a draft, on the task's branch (`409 tasks.not_published`)
+      %%> - its live head is still the round's pinned head and its base is still the expected target branch (`409 tasks.publication_moved`); a base branch that moved past the pinned base is not a refusal, because the round merges the pinned base and a later event or request checks the new one after this round ends
+      %%> - GitHub could not be read: `503 github.unavailable`, and nothing is sent
+      alt a check fails
+        G--xC: Error reply<br/>409 · 503 · round kept · turn_failed kept
+        %%> Errors:
+        %%> - nothing is sent; the saved round, its pins and its flag stay, and the message names what changed
+      else still eligible
+        G->>I: Send the saved turn again<br/>same prompt · same client request ID
+        %%> What it does:
+        %%> - the node fetches the pinned base first if its earlier fetch failed
+        %%> - Conn answers a client request ID it already accepted with that run, so the same ID asks Conn about the turn and never starts a second one
+        alt Conn accepts the turn or already had it
+          G->>D: Record the accepted turn<br/>turn_failed cleared · round continues
           G-->>C: 202 Accepted<br/>tasks.resolve_conflicts · outcome resumed
           %%> Result:
           %%> - the round keeps its key, its pinned commits and its review count
+        else delivery stays uncertain
+          G--xC: 409 tasks.dispatch_unacknowledged<br/>task stays flagged turn_failed
+          %%> Errors:
+          %%> - Conn did not answer; the message names the client request ID to reconcile in Conn before calling Resolve conflicts again
         end
-      else Conn has the turn
-        G->>D: Adopt the accepted turn<br/>round continues
-        G-->>C: 202 Accepted<br/>the round's Operation · outcome existing
-      else delivery stays uncertain
-        G--xC: 409 tasks.dispatch_unacknowledged<br/>task stays flagged turn_failed
-        %%> Errors:
-        %%> - Conn cannot confirm either way; nothing is sent, and the message names the client request ID to reconcile in Conn before calling Resolve conflicts again
       end
     else its approved commit failed to publish
       G->>GH: Read the task's branch and pull request<br/>live head · state · author
@@ -130,7 +128,7 @@ sequenceDiagram
       G-->>C: 202 Accepted<br/>tasks.resolve_conflicts · outcome started
       %%> Result:
       %%> - the Operation result names `task_id`, `pull_request`, `head`, `base`, `base_branch`, `outcome` and `replayed`
-      %%> - a repeat for the same task, pull request, head and base returns this Operation with `replayed: true`, whichever path started the round, and starts nothing
+      %%> - a repeat for the same task, pull request, head and base returns this Operation as first returned, whichever path started the round, and starts nothing
     end
   end
   Note over G,C: An event that is refused changes nothing<br/>every refusal above is silent for a webhook
