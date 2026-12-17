@@ -103,8 +103,14 @@ async fn run(task: i64) -> HostResult<()> {
 }
 
 /// The `tasks.wake` Operation: wakes the task instance without the task lock, then takes the lock and resumes the
-/// steps that waited, or flags `wake_failed`.
+/// steps that waited, or flags `wake_failed`. An end of a merged task that the wake held off runs once it is over.
 async fn wake(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+    let woken = wake_and_resume(host, task).await;
+    crate::merged::after_hold(task).await?;
+    woken
+}
+
+async fn wake_and_resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     let instance = store::task_instance(task)
         .await?
         .and_then(|binding| binding.instance_id);
@@ -115,6 +121,12 @@ async fn wake(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     let lock = host.lock(SLUG, &task.to_string()).await?;
     // A cancel or completion that ran meanwhile ended the request with the task.
     if !store::wake_requested(task).await? {
+        return Ok(());
+    }
+    // A merged task that only waits resumes nothing: its end follows the wake.
+    let row = tasks::find(task).await?;
+    if row.merged_at.is_some() && tasks::status_of(&row)? == TaskStatus::WaitingForReview {
+        tasks::transaction(async { Ok(store::clear_wake(task).await?) }).await?;
         return Ok(());
     }
     tasks::transaction(async {

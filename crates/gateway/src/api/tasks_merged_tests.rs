@@ -1,0 +1,681 @@
+//! A merged pull request ends its task (`task/publish-and-merge`), over the signed GitHub webhook with a fake node:
+//! - whoever merged it, at a head other than the recorded publication, with Factory off, and only once when GitHub
+//!   delivers the event twice; nothing is published, and a `publish_failed` flag is cleared by the end;
+//! - a parked task instance is destroyed without a wake; a park or a wake in flight holds the end off, flags
+//!   `cleanup_failed`, and the end runs once the hold is over;
+//! - a teardown that fails flags `cleanup_failed`, and `task:complete` retries only the cleanup;
+//! - Gateway start ends a task whose merge was recorded and whose end never ran;
+//! - a task still at work when its pull request merges is not stopped: the merge is held, flagged, and ends with
+//!   `task:complete`;
+//! - a macOS task frees its VM slot, and the host's oldest queued start asks for its copy.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use laravel::Application;
+use laravel::testing::MakesHttpRequests as _;
+use orbit_gateway_test_support::github::{TEST_KEY, store_app_with_secret};
+use orbit_proto::{ActionError, action, rpc};
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+use super::runner::{
+    MAC, branch_from_main, creates, node, runner, set_project_runner, start, todo, vm_made,
+};
+use super::{T, lifecycle_done, ready, show};
+use crate::api::tests::{TestState, call};
+use crate::bus::{Bus, fake::Agent};
+use crate::db::{self, instances};
+
+const NODE: &str = "merge-node";
+const SECRET: &str = "whsec-tasks-merged-0123456789abcdef";
+/// The task's recorded publication.
+const RECORDED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/// The head the pull request merged at: a branch repaired by hand.
+const MERGED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+/// A later approval whose publication never got recorded (live task #114).
+const APPROVED: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const PR: u64 = 304;
+
+fn order(destroy_fails: &AtomicBool, kind: &str) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_DESTROY if destroy_fails.load(Ordering::SeqCst) => Err(
+            ActionError::from_parts("the container is still there".into(), None, None),
+        ),
+        action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
+        action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen", "plan": "ready"})),
+        action::INSTANCE_WAKE => {
+            Ok(json!({"wake": "resumed", "restore": "complete", "automatic_sleep": true}))
+        }
+        rpc::kind::TASK_METRICS => Ok(json!({"usage": {"Err": ""}, "line_diff": {"Err": ""}})),
+        rpc::kind::TASK_TURN => panic!("a merged task sent an agent turn"),
+        _ => Ok(json!({})),
+    }
+}
+
+/// A test Gateway whose node removes containers unless `destroy_fails` is set.
+fn app_with(destroy_fails: Arc<AtomicBool>) -> Application {
+    crate::app::testing_mcp_with(move |state| {
+        let fails = Arc::clone(&destroy_fails);
+        let agent = Agent::new(move |kind, _| order(&fails, kind));
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+fn app() -> Application {
+    app_with(Arc::default())
+}
+
+/// Delivers a signed `pull_request` `closed` event for [`PR`], merged at `head`.
+async fn merged(s: &TestState, head: &str) -> Value {
+    merged_into(s, head, None).await
+}
+
+/// [`merged`] into the base branch `base`, when the delivery names one.
+async fn merged_into(s: &TestState, head: &str, base: Option<&str>) -> Value {
+    let mut pull =
+        json!({"number": PR, "head": {"sha": head}, "merged": true, "merged_at": Utc::now()});
+    if let Some(base) = base {
+        pull["base"] = json!({"ref": base, "sha": RECORDED});
+    }
+    let body = json!({
+        "action": "closed",
+        "repository": {"full_name": "acme/shop"},
+        "pull_request": pull,
+    })
+    .to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    let signature = format!(
+        "sha256={}",
+        data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
+    );
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        s.app
+            .request(Method::POST, "/api/v1/github/webhook")
+            .header("x-github-event", "pull_request")
+            .header("x-hub-signature-256", signature)
+            .header("content-type", "application/json")
+            .body(body),
+    )
+    .await
+    .expect("the webhook was answered at once");
+    assert_eq!(
+        response.status(),
+        StatusCode::ACCEPTED,
+        "{}",
+        response.text()
+    );
+    serde_json::from_str(&response.text()).unwrap()
+}
+
+/// A Gateway with Tasks (and Factory when `factory`), the Project `shop` on GitHub through the App, and an online node.
+async fn gateway(app: &Application, factory: bool) -> (TestState, i64) {
+    let (s, project) = ready(app).await;
+    if factory {
+        let (status, body) =
+            call(&s, Method::POST, "/api/v1/extensions/factory/enable", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+    node(&s, NODE, "linux", true).await;
+    (s, project)
+}
+
+/// A top-level task in `status` with its awake task instance on [`NODE`], published as [`PR`] at [`RECORDED`], whose
+/// workflow holds the approval of `approved`.
+async fn published(project: i64, status: &str, approved: &str) -> (i64, i64) {
+    let now = Utc::now();
+    let task: i64 = db::sql(
+        "INSERT INTO tasks (project_id, title, brief, status, started_at, created_at, updated_at)
+         VALUES (?1, 'Fix checkout', 'Fix it.', ?2, ?3, ?3, ?3) RETURNING id",
+    )
+    .unwrap()
+    .bind(project)
+    .bind(status)
+    .bind(db::ts(now))
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    let name = format!("task-{task}-merged");
+    let instance = instances::insert(
+        &instances::NewInstance {
+            project_id: project,
+            node: NODE.into(),
+            worker_node: None,
+            name: name.clone(),
+            branch: Some(name.clone()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    instances::restrict_guest(instance.id).await.unwrap();
+    instances::set_status(instance.id, "active", now)
+        .await
+        .unwrap();
+    instances::set_container(
+        instance.id,
+        "instance-fixture",
+        "10.44.0.30",
+        &name,
+        RECORDED,
+        now,
+    )
+    .await
+    .unwrap();
+    db::sql("INSERT INTO task_instances (task_id, name, instance_id) VALUES (?1, ?2, ?3)")
+        .unwrap()
+        .bind(task)
+        .bind(&name)
+        .bind(instance.id)
+        .statement()
+        .await
+        .unwrap();
+    db::sql("INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)")
+        .unwrap()
+        .bind(task)
+        .bind(json!({"number": PR, "url": format!("https://github.com/acme/shop/pull/{PR}"), "commit": RECORDED}).to_string())
+        .bind(db::ts(now))
+        .statement()
+        .await
+        .unwrap();
+    db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
+        .unwrap()
+        .bind(task)
+        .bind(
+            json!({
+                "work": task,
+                "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
+                "checked_mode": "pr_when_done",
+                "step": {"Approved": approved}
+            })
+            .to_string(),
+        )
+        .statement()
+        .await
+        .unwrap();
+    (task, instance.id)
+}
+
+async fn flag(task: i64, reason: &str, message: &str) {
+    db::sql(
+        "UPDATE tasks SET attention_reason = ?2, attention_message = ?3, attention_since = ?4 WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(reason)
+    .bind(message)
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// Waits until `check` holds for the task as `task:show` shows it, and answers it.
+async fn shown_until(s: &TestState, task: i64, check: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let shown = show(s, &json!(task)).await;
+        if check(&shown) {
+            return shown;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the task never reached the expected state: {shown}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn completed(s: &TestState, task: i64) -> Value {
+    let shown = shown_until(s, task, |shown| shown["status"] == "completed").await;
+    assert_eq!(shown["attention"], Value::Null, "{shown}");
+    assert_eq!(shown["needs_attention"], false, "{shown}");
+    assert_eq!(shown["instance_id"], Value::Null, "{shown}");
+    shown
+}
+
+async fn attention(s: &TestState, task: i64, reason: &str) -> Value {
+    shown_until(s, task, |shown| shown["attention"]["reason"] == reason).await
+}
+
+async fn operations(kind: &str) -> Vec<db::Status> {
+    let mut statuses = Vec::new();
+    for id in db::sql("SELECT id FROM operations WHERE kind = ?1 ORDER BY rowid")
+        .unwrap()
+        .bind(kind)
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get::<String>(0).unwrap())
+    {
+        statuses.push(
+            db::get_operation(id.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+        );
+    }
+    statuses
+}
+
+async fn merged_at(task: i64) -> Option<String> {
+    db::sql("SELECT merged_at FROM tasks WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<Option<String>>()
+        .await
+        .unwrap()
+        .flatten()
+}
+
+fn node_runs(s: &TestState, kind: &str) -> usize {
+    s.bus
+        .agent()
+        .unwrap()
+        .runs()
+        .iter()
+        .filter(|run| run.kind == kind)
+        .count()
+}
+
+/// Parks the waiting task through Gateway start, letting the node finish the sleep at once.
+async fn parked(s: &TestState, instance: i64) {
+    crate::extensions::reconcile_runtime("tasks").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while instances::get(instance).await.unwrap().unwrap().power != instances::power::ASLEEP {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the task never parked"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(node_runs(s, action::INSTANCE_SLEEP_FROZEN), 1);
+}
+
+/// Live task #114: a merge round's approval never became the recorded publication, so the task is flagged
+/// `publish_failed`, and a person merged the pull request at a newer head. With Factory off, the signed webhook ends the
+/// task without publishing anything, and GitHub's second delivery of the event changes nothing.
+#[laravel::test(app = app)]
+async fn a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, instance) = published(project, "waiting_for_review", APPROVED).await;
+    flag(
+        task,
+        "publish_failed",
+        "The pull request does not point to the reviewed commit.",
+    )
+    .await;
+
+    let answer = merged(&s, MERGED).await;
+    assert_eq!(answer["data"]["event"], "pull_request", "{answer}");
+    let shown = completed(&s, task).await;
+    assert!(merged_at(task).await.is_some());
+    assert!(shown["ended_at"].is_string(), "{shown}");
+    assert!(instances::get(instance).await.unwrap().is_none());
+    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
+    for step in ["tasks.sync", "tasks.publish", "tasks.pr_ready"] {
+        assert!(operations(step).await.is_empty(), "{step}");
+    }
+
+    merged(&s, MERGED).await;
+    crate::extensions::settle_background().await;
+    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
+    assert_eq!(show(&s, &json!(task)).await["status"], "completed");
+}
+
+/// The same with Factory on: its merge queue records the merge too, and the task still ends once.
+#[laravel::test(app = app)]
+async fn a_merged_pull_request_ends_its_task_with_factory_on(app: Application) {
+    let (s, project) = gateway(&app, true).await;
+    let (task, _) = published(project, "waiting_for_review", RECORDED).await;
+    merged(&s, RECORDED).await;
+    completed(&s, task).await;
+    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
+}
+
+/// A parked task instance is destroyed asleep: nothing wakes it for the end.
+#[laravel::test(app = app)]
+async fn a_merge_ends_a_parked_task_without_waking_its_task_instance(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+    parked(&s, instance).await;
+
+    merged(&s, MERGED).await;
+    completed(&s, task).await;
+    assert!(instances::get(instance).await.unwrap().is_none());
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
+}
+
+/// A merge that comes while the node freezes the task instance is answered at once; the sleep holds the Instance, so
+/// the end is flagged `cleanup_failed`, and it runs again when the sleep ends.
+#[laravel::test(app = app)]
+async fn a_merge_during_a_park_ends_the_task_once_the_sleep_ends(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
+    crate::extensions::reconcile_runtime("tasks").await;
+    agent.wait_for_held_receipt().await;
+
+    merged(&s, MERGED).await;
+    let shown = attention(&s, task, "cleanup_failed").await;
+    assert_eq!(shown["status"], "waiting_for_review", "{shown}");
+    assert!(
+        shown["attention"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Use task:complete to retry."),
+        "{shown}"
+    );
+
+    s.bus.release_held();
+    completed(&s, task).await;
+    assert!(instances::get(instance).await.unwrap().is_none());
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
+}
+
+/// A merge that comes while a wake holds the task instance: the wake resumes nothing for the merged task, and the end
+/// runs once the wake is over.
+#[laravel::test(app = app)]
+async fn a_merge_during_a_wake_ends_the_task_once_the_wake_ends(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+    parked(&s, instance).await;
+    // A step asked for the wake before a restart; Gateway start runs it again.
+    db::sql("UPDATE task_instances SET wake_requested_at = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::INSTANCE_WAKE);
+    crate::extensions::reconcile_runtime("tasks").await;
+    agent.wait_for_held_receipt().await;
+
+    merged(&s, MERGED).await;
+    attention(&s, task, "cleanup_failed").await;
+
+    s.bus.release_held();
+    completed(&s, task).await;
+    assert!(instances::get(instance).await.unwrap().is_none());
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
+}
+
+/// A teardown that fails keeps the task with its merge and flags `cleanup_failed`; `task:complete` retries only the
+/// cleanup.
+#[tokio::test]
+async fn a_teardown_that_fails_flags_cleanup_failed_and_task_complete_retries_it() {
+    let destroy_fails = Arc::new(AtomicBool::new(true));
+    let app = app_with(Arc::clone(&destroy_fails));
+    app.scope(async || {
+        let (s, project) = gateway(&app, false).await;
+        let (task, _) = published(project, "waiting_for_review", APPROVED).await;
+        merged(&s, MERGED).await;
+        let shown = attention(&s, task, "cleanup_failed").await;
+        assert_eq!(shown["status"], "waiting_for_review", "{shown}");
+        assert_eq!(
+            shown["hub"]["available_actions"],
+            json!(["complete", "cancel"]),
+            "{shown}"
+        );
+        assert!(merged_at(task).await.is_some());
+        assert_eq!(operations("tasks.complete").await, [db::Status::Failed]);
+
+        destroy_fails.store(false, Ordering::SeqCst);
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        assert_eq!(
+            done.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{done:?}"
+        );
+        completed(&s, task).await;
+        assert!(operations("tasks.sync").await.is_empty());
+    })
+    .await;
+}
+
+/// `task:complete` on a task whose pull request merged only cleans up: the #114 sequence of a stale record, a merged
+/// pull request and a newer approval succeeds without a publication.
+#[laravel::test(app = app)]
+async fn task_complete_on_a_merged_task_never_publishes(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, instance) = published(project, "waiting_for_review", APPROVED).await;
+    flag(task, "publish_failed", "tasks.pr_ready failed.").await;
+    db::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+
+    let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{done:?}"
+    );
+    completed(&s, task).await;
+    assert!(instances::get(instance).await.unwrap().is_none());
+    for step in ["tasks.sync", "tasks.publish", "tasks.pr_ready"] {
+        assert!(operations(step).await.is_empty(), "{step}");
+    }
+}
+
+/// Gateway start ends a task whose merge was recorded but whose end never ran (the Gateway stopped in between).
+#[laravel::test(app = app)]
+async fn gateway_start_ends_a_task_whose_merge_was_recorded(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+    db::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+
+    crate::extensions::reconcile_runtime("tasks").await;
+    completed(&s, task).await;
+    assert!(instances::get(instance).await.unwrap().is_none());
+    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
+    assert_eq!(node_runs(&s, action::INSTANCE_SLEEP_FROZEN), 0);
+}
+
+/// A pull request merged while its task is still at work: the agents are not stopped, the merge is held and flagged,
+/// Gateway start leaves it held, and `task:complete` ends it.
+#[laravel::test(app = app)]
+async fn a_merge_while_the_task_runs_is_held_for_the_operator(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, instance) = published(project, "running", RECORDED).await;
+
+    merged(&s, MERGED).await;
+    let shown = attention(&s, task, "pull_request_merged").await;
+    assert_eq!(shown["status"], "running", "{shown}");
+    assert!(
+        shown["hub"]["available_actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("complete")),
+        "{shown}"
+    );
+    crate::extensions::reconcile_runtime("tasks").await;
+    crate::extensions::settle_background().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(show(&s, &json!(task)).await["status"], "running");
+    assert!(instances::get(instance).await.unwrap().is_some());
+    assert!(operations("tasks.complete").await.is_empty());
+    assert_eq!(node_runs(&s, action::INSTANCE_DESTROY), 0);
+
+    let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{done:?}"
+    );
+    completed(&s, task).await;
+}
+
+/// A Gateway restart after a held task's agents finished (its approval recorded, the end not run yet) ends it at start,
+/// whether or not the hold's flag is still shown.
+#[laravel::test(app = app)]
+async fn gateway_start_ends_a_held_task_whose_agents_finished(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let mut tasks = Vec::new();
+    for flagged in [false, true] {
+        let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+        db::sql("UPDATE tasks SET merged_at = ?2, merge_held_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(db::ts(Utc::now()))
+            .statement()
+            .await
+            .unwrap();
+        if flagged {
+            flag(
+                task,
+                "pull_request_merged",
+                "The pull request merged while the task was still at work.",
+            )
+            .await;
+        }
+        tasks.push((task, instance));
+    }
+
+    crate::extensions::reconcile_runtime("tasks").await;
+    for (task, instance) in tasks {
+        completed(&s, task).await;
+        assert!(instances::get(instance).await.unwrap().is_none());
+    }
+    assert_eq!(
+        operations("tasks.complete").await,
+        [db::Status::Succeeded, db::Status::Succeeded]
+    );
+}
+
+/// A pull request merged into another branch than the Project's default (its base was retargeted) leaves the task as it
+/// is; the same pull request merged into the default branch ends it.
+#[laravel::test(app = app)]
+async fn a_pull_request_merged_into_another_branch_leaves_the_task_open(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    branch_from_main().await;
+    let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+
+    merged_into(&s, MERGED, Some("release")).await;
+    crate::extensions::settle_background().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let shown = show(&s, &json!(task)).await;
+    assert_eq!(shown["status"], "waiting_for_review", "{shown}");
+    assert_eq!(shown["attention"], Value::Null, "{shown}");
+    assert_eq!(shown["pull_request"]["number"], PR, "{shown}");
+    assert!(merged_at(task).await.is_none());
+    assert!(instances::get(instance).await.unwrap().is_some());
+
+    merged_into(&s, MERGED, Some("main")).await;
+    completed(&s, task).await;
+}
+
+/// The macOS node answers every clone; a merged task's end frees its VM slot.
+fn mac_app() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::INSTANCE_CREATE => Ok(vm_made(params)),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// A macOS task's merge frees its host's only VM slot, and the oldest queued start is admitted.
+#[laravel::test(app = mac_app)]
+async fn a_merged_macos_task_frees_its_vm_slot_for_the_queued_start(app: Application) {
+    let (s, project) = ready(&app).await;
+    store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+    branch_from_main().await;
+    node(&s, MAC, "macos", true).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/nodes/{MAC}/settings"),
+        Some(json!({"max_concurrent_vms": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The merging task's VM holds the host's only slot; its record is all the end needs.
+    let first = todo(&s, project, json!({})).await;
+    let id = first["id"].as_i64().unwrap();
+    db::sql(
+        "INSERT INTO task_instances (task_id, name, instance_id, host, queued_at, slot_taken_at)
+         VALUES (?1, 'task-seeded-' || ?1, 9001, ?2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .unwrap()
+    .bind(id)
+    .bind(MAC)
+    .statement()
+    .await
+    .unwrap();
+    db::sql("UPDATE tasks SET status = 'waiting_for_review', started_at = '2026-01-01T00:00:00Z' WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)")
+        .unwrap()
+        .bind(id)
+        .bind(json!({"number": PR, "url": "https://github.com/acme/shop/pull/304", "commit": RECORDED}).to_string())
+        .statement()
+        .await
+        .unwrap();
+
+    let second = todo(&s, project, json!({})).await;
+    let (status, body) = start(&s, &second).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    assert_eq!(
+        show(&s, &second["id"]).await["start_waiting"]["position"],
+        1
+    );
+    assert!(creates(&s).is_empty());
+
+    merged(&s, MERGED).await;
+    completed(&s, id).await;
+    // The end released the slot and woke the host's queue: the queued start was admitted and asked for its VM. The
+    // fixture's GitHub App has no token endpoint, so that clone itself fails.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while operations("instance.create").await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the queued start was never admitted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(operations("tasks.provision").await.len(), 2);
+}

@@ -5,8 +5,9 @@ sequenceDiagram
   %% internal: trusted GitHub feedback and merge rounds act only on a published pull request; a correction of a held approval before publication is `task:request-changes` (see `task/request-changes`), which never sets `feedback_base` or `merge_round` and leaves with `review_before_pr` when every approval publishes at once
   %% not built yet: folding the `factory` extension into `tasks`: one `tasks` extension owns every reaction to its own open pull requests (merged, closed without merging, red CI, trusted feedback and merge conflicts), and `auto_merge` and `maintenance` stay separate per-Project settings of that extension; today these GitHub events reach the task through Factory's merge queue (`TaskMergeQueue`), so trusted feedback, merge rounds and `merged_at` need the `factory` extension on, and merge rounds also need `auto_merge`
   %% not built yet: red CI reactions, at most three red CI fixup rounds in a row before `needs_attention` with the new reason `ci_failed`; today the webhook passes only green check conclusions (`success`, `neutral`, `skipped`) and `status` `success`, and a red head simply never merges
-  %% not built yet: completion on merge and cancellation on close; today `pull_request` `closed` is passed on only when merged, and then only records `merged_at`
-  %% not built yet: the new `needs_attention` reason `cleanup_failed` when the teardown after a merge fails; today a merge only records `merged_at` and nothing is torn down
+  %% not built yet: cancellation on close; today `pull_request` `closed` is passed on only when merged
+  %% not built yet: finding a merge whose webhook never arrived by reading GitHub when `tasks.pr_merge` or `tasks.dependency_merge` ends and at Gateway start, and matching a merged pull request by the task's branch when no publication was recorded; built: the merged webhook ends the task whoever merged it and whatever its merged head, with or without Factory (`crates/ext-tasks/src/merged.rs`), and Gateway start ends every open task whose merge is already recorded
+  %% not built yet: the pushed commit becomes the publication's commit as soon as `tasks.publish` succeeds, and `tasks.pr_ready` waits for GitHub's pull request head to show it before it refuses `tasks.pull_request_head_mismatch`; today the publication is recorded only after all three steps succeed (`crates/ext-tasks/src/publish.rs:158`), so a round whose push landed but whose `tasks.pr_ready` read an older head keeps the earlier commit as the record and flags `publish_failed`
   %% not built yet: `task:start` on a `waiting_for_review` task flagged `publish_failed` retries the publication (see `task/start`); today the flag's message says "Use task:complete to retry it", and `task:complete` publishes the approved commit before it destroys the Instance
   autonumber
   %% lane I icon=server pill=instance tone=amber
@@ -21,26 +22,45 @@ sequenceDiagram
   G->>D: Mark waiting_for_review<br/>approved commit
   %%> What it does:
   %%> - the reviewer approved the checked commit and no subtask is left in `todo`; the task Instance and its agents stay
-  G->>GH: Publish the approved commit<br/>tasks.sync · tasks.publish · tasks.pr_ready
+  G->>GH: Push the approved commit<br/>tasks.sync · tasks.publish
   %%> What it does:
   %%> - holds the task lock across three internal Operations, ten minutes each at most: `tasks.sync` exports the commit from the Instance, `tasks.publish` pushes it to the task's branch through the Gateway's GitHub App, and `tasks.pr_ready` opens the pull request, or updates the open one, and marks it ready for review with the reviewer's title and body
   %%> - the task container holds no GitHub credential: the Gateway pushes, never the agents
-  alt publication fails
-    GH--xG: Push or pull request refused
+  alt push fails
+    GH--xG: Export or push refused
     G->>D: Flag needs_attention<br/>publish_failed · Instance kept
     %%> What it does:
     %%> - the task stays `waiting_for_review` with its approved commit; `task:start` on the task retries the publication (see `task/start`)
-  else pull request ready
-    GH-->>G: Pull request<br/>number · url · head commit
-    G->>D: Record the publication<br/>pull_request · published_at · attention cleared
+    %%> - `task:show` shows the flag with the step and GitHub's answer, for example "tasks.publish failed: GitHub refused the push. Use task:start to retry."; it offers `start` and `cancel`, and `complete` only once the pull request has merged
+  else pushed
+    %% not built yet: the record of the pushed commit before `tasks.pr_ready`, and the wait for GitHub's head below
+    G->>D: Record the pushed commit<br/>publication commit · before the pull request step
     %%> What it does:
-    %%> - a new commit on the same pull request keeps the time it was first published; `task:show` shows `pull_request`
-    %%> Actions observation:
-    %%> - after this record commits, for automatic scheduling and `task:complete` alike, Tasks hints the repository GitHub reported and the published head to Actions observation, which reads that head's jobs now; a rolled-back publication hints nothing, and the hint never delays, fails or retries the publication (see `ci/actions-observe`)
-    opt Project has auto_merge on
-      G->>GH: Queue the merge when CI is green<br/>tasks.pr_merge · approved head
-      %%> Checks:
-      %%> - the merge queue touches only pull requests the Orbit GitHub App opened (`tasks.pr_merge.outside_author`) on the task's branch (`tasks.pr_merge.outside_task`), open and ready (`tasks.pr_merge.not_ready`), whose head has an approved review receipt (`tasks.pr_merge.review_required`) and green CI (`tasks.pr_merge.ci_not_green`); a pending fixup round blocks it
+    %%> - from here the approved commit is the task's published commit, also when the pull request step fails: the record never stays on an earlier head that the branch no longer has
+    %%> - a first publication records the commit before it has a pull request number; the number follows below
+    G->>GH: Open or update the ready pull request<br/>tasks.pr_ready
+    %%> Checks:
+    %%> - GitHub can show a pull request's previous head for a short time after a push: `tasks.pr_ready` reads the pull request again until its head is the pushed commit, for 30 seconds at most, before it refuses `tasks.pull_request_head_mismatch`
+    alt pull request step fails
+      GH--xG: Pull request refused<br/>or head never showed the pushed commit
+      G->>D: Flag needs_attention<br/>publish_failed · pushed commit kept
+      %%> What it does:
+      %%> - the flag's message names what GitHub showed, for example "Pushed f105c3cf, but the pull request still points to 9e42d829. Use task:start to retry."; `task:start` then runs only the pull request step, since the branch already has the commit (see `task/start`)
+      %%> - a merge of the pull request meanwhile still ends the task (below): the merge, not the flag, decides
+    else pull request ready
+      GH-->>G: Pull request<br/>number · url · head commit
+      G->>D: Record the publication<br/>pull_request · published_at · attention cleared
+      %%> What it does:
+      %%> - a new commit on the same pull request keeps the time it was first published; `task:show` shows `pull_request`
+      %%> Actions observation:
+      %%> - after this record commits, for automatic scheduling and `task:complete` alike, Tasks hints the repository GitHub reported and the published head to Actions observation, which reads that head's jobs now; a rolled-back publication hints nothing, and the hint never delays, fails or retries the publication (see `ci/actions-observe`)
+      opt Project has auto_merge on
+        G->>GH: Queue the merge when CI is green<br/>tasks.pr_merge · approved head
+        %%> Checks:
+        %%> - the merge queue touches only pull requests the Orbit GitHub App opened (`tasks.pr_merge.outside_author`) on the task's branch (`tasks.pr_merge.outside_task`), open and ready (`tasks.pr_merge.not_ready`), whose head has an approved review receipt (`tasks.pr_merge.review_required`) and green CI (`tasks.pr_merge.ci_not_green`); a pending fixup round blocks it
+        %%> What it does:
+        %%> - `tasks.pr_merge` succeeds once GitHub accepts the merge into its queue or auto-merge; GitHub merges later, and that merge ends the task below
+      end
     end
   end
   Note over G,GH: Pull request open · Instance kept<br/>task waiting_for_review until merge or close
@@ -110,18 +130,53 @@ sequenceDiagram
         %%> - a conflict round's candidate must have both pinned commits as ancestors, and its push succeeds only over the pinned head, so a racing push is never overwritten; when that push fails, `task:resolve-conflicts` retries only the publication (see `task/resolve-conflicts`)
         %%> - the fixup subtask is its own piece of work for the review round guard: it starts at zero, a delivery that names the commit its reviewer last rejected is refused as a failed check, and its third `changes_requested` stops the round with `needs_attention` `review_limit` instead of a fourth implementer turn (see `task/lifecycle`); nothing is pushed and the pull request stays open
         I-->>G: Approved review receipt<br/>new commit
+        %%> Checks:
+        %%> - the round's approval of the new commit becomes the task's approved commit as the review ends; the push, `tasks.pr_ready` and the merge queue use that commit, never the head the round started from, also after a `changes_requested` inside the round
         G->>GH: Push the new commit to the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
+        %%> What it does:
+        %%> - the same three steps as the first publication above: the pushed commit is recorded before `tasks.pr_ready`, so a failed pull request step leaves the record on the new commit and flags `publish_failed`, and auto-merge never sees the earlier head as the reviewed one
         G->>D: Mark waiting_for_review<br/>publication updated · fixup subtask completed
         G->>I: Park the task Instance again<br/>when only waiting · see task/park-and-wake
       end
     end
   end
   alt pull request merged
-    GH-)G: pull_request closed · merged<br/>merged_at
+    %% not built yet: the GitHub reads at the end of the merge step and at Gateway start, and matching by branch; built: the merged webhook, and Gateway start for a merge already recorded
+    alt merged webhook
+      GH-)G: pull_request closed · merged<br/>merged_at · merged head
+      %%> What it does:
+      %%> - read by the tasks extension whether or not Factory is on
+    else the merge step ends
+      G->>GH: Read the pull request<br/>end of tasks.pr_merge · tasks.dependency_merge
+      GH-->>G: state · merged · merged_at · head
+      %%> What it does:
+      %%> - the merge step usually ends with the pull request queued, not merged: then nothing changes, and the webhook or the next Gateway start finds the merge; nothing polls
+    else Gateway start
+      G->>GH: Read each open task's pull request<br/>recorded publication · or merged_at without an end
+      GH-->>G: state · merged · merged_at · head
+      %%> What it does:
+      %%> - once per start, after recovery and before parking looks at a task, so a webhook missed while the Gateway was down still ends the task; GitHub unreachable leaves the task as it is until the next start, the next merge step or `task:complete`
+      %%> - built today: every open task whose `merged_at` is already recorded ends here, also one whose end a restart cut off; the GitHub read is not built yet
+    end
     %%> Checks:
-    %%> - the merged pull request is the one this task published; the Gateway waits for the task lock, so a running publication or fixup step ends first
-    %%> - a merge is final even while a fixup round runs: the round's work dies with the Instance
-    G->>D: Record merged_at
+    %%> - the merged pull request is this task's: its recorded number, or, when no publication was recorded, the one pull request the Orbit GitHub App opened on the task's branch
+    %%> - it merged into the Project's default branch: a pull request whose base was retargeted to another branch records nothing, and the task stays as it was, with its pull request shown; a Project with no recorded default branch is not checked
+    %%> - who merged it does not matter: Orbit's merge step, GitHub's merge queue or a person
+    %%> - its merged head does not have to be the recorded publication: a branch repaired by hand, or a round whose record lagged, still ends the task; nothing is published, and a `publish_failed` flag does not stop the end
+    %%> - the end runs as the internal Operation `tasks.complete` and waits for the task lock, so a running publication or fixup step ends first; it holds no lock while a park or a wake runs on the node, and a destroy that park or wake refuses flags `cleanup_failed` and runs again once it ends
+    %%> - a second delivery, or a second source, finds the task completed and changes nothing
+    G->>D: Record merged_at<br/>nothing more is published to the branch
+    %%> What it does:
+    %%> - the task ends at once when it only waits (`waiting_for_review`)
+    alt the task is still at work: running or reviewing
+      G->>D: Hold the merge and flag it<br/>needs_attention pull_request_merged
+      %%> What it does:
+      %%> - a merge that comes while a fixup, merge or correction round runs does not stop its agents: the task keeps its status, Instance and agents, nothing more is published, and the flag says "The pull request merged while the task was still at work. … the task ends once they finish. Use task:complete to end it now and remove its Instance, or task:cancel."
+      %%> - the flag stays shown while the agents work: a finished turn never clears it, and when another flag (an agent's question) is cleared, it shows again
+      %%> - the hold lasts until the task only waits: when the round's approval returns it to `waiting_for_review`, the task ends as above, and so does Gateway start for a held task that already waits; `task:show` offers `complete` and `cancel` meanwhile
+      %%> - open point for the owner: this chart earlier ended the task at once, the round's work dying with the Instance
+    end
+    %% not built yet: `merged_at` and a `completing` phase on `task:show`; today the flag carries the state
     G->>I: Destroy the task Instance and model guard<br/>instance.destroy · a parked Instance is not woken
     %%> What it does:
     %%> - takes a last usage reading for every agent, then destroys the Instance; core's destroy removes the task's AI Router key, so the model guard goes with it
@@ -134,7 +189,8 @@ sequenceDiagram
       I--xG: Operation failed
       G->>D: Keep merged_at and the status<br/>needs_attention cleanup_failed · slot held
       %%> What it does:
-      %%> - `task:complete` retries the cleanup (see `task/complete`)
+      %%> - `task:complete` retries the cleanup (see `task/complete`), and so does the next Gateway start
+      %%> - `task:show` shows the flag with the message "The pull request merged, but the task Instance could not be removed: …. Use task:complete to retry." and offers only `complete`
     end
   else pull request closed without merging
     GH-)G: pull_request closed · not merged
