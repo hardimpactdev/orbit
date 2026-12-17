@@ -1,6 +1,7 @@
-//! Stateless UI renderers for the Database surface: the `dropdown-glass` connection menu,
-//! the scrollable result rows grid (`RowsGrid`), the table column structure list
-//! (`StructureList`), and the connection error alert.
+//! Stateless UI renderers for the Database surface: the connection menu, the result section
+//! tabs, the scrollable result rows grid (`RowsGrid`), the table column structure list
+//! (`StructureList`), the query notice and the connection error alert, plus the desktop lab's
+//! control colours (`--raised`, `--line`, `--hover`, `--selected` in `desktop.css`).
 
 use conn_database::DatabaseColumn;
 use conn_database::api::{
@@ -14,24 +15,25 @@ use gpui_kit::component::input::{Enter, Input, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, BoxShadow, Context, Entity, FontWeight, IntoElement, MouseButton,
-    ParentElement, Role, ScrollHandle, SharedString, Styled, anchored, deferred, div, point, px,
-    relative,
+    Anchor, AnyElement, App, BoxShadow, Context, Div, Entity, FontFeatures, FontWeight, Hsla,
+    IntoElement, MouseButton, ParentElement, Role, ScrollHandle, SharedString, Styled, Window,
+    anchored, deferred, div, point, px,
 };
 
 use super::DatabasePanel;
 use super::picker::{MENU_SIDE_OFFSET_PX, MENU_WINDOW_MARGIN_PX, MenuPlacement, PickerRows};
 use super::store::{CellDisplay, format_cell_value, format_column_details, measure_column_widths};
 use conn_ui::chrome::{
-    self, ConnTooltipExt as _, FloatingSurfaceExt as _, ROW_PAD_START_PX, UI_LINE_HEIGHT_PX,
-    UI_TEXT_PX, XS_TEXT_PX,
+    self, ConnTooltipExt as _, FloatingSurfaceExt as _, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
-use conn_ui::icons::superhero_icon;
+use conn_ui::icons::{self, superhero_icon};
 use conn_ui::theme::MONO_FONT;
 
 /// The menu's width. It is fixed, so filtering does not make it jump.
 const MENU_WIDTH_PX: f32 = 340.0;
+/// A menu row's muted target (`<small>` in a 14px row: CSS `font-size: smaller`, 14 / 1.2).
+const MENU_SMALL_TEXT_PX: f32 = 14.0 / 1.2;
 /// The search row's height: a 20px line with 10px above and 10px below, and its border.
 const SEARCH_ROW_HEIGHT_PX: f32 = 41.0;
 
@@ -83,15 +85,12 @@ pub(crate) fn render_connection_menu(
     let highlight = to_hsla(tokens.shell_highlight);
     let checked_bg = chrome::alpha(tokens.foreground, 0.08);
     let divider = chrome::alpha(tokens.foreground, 0.08);
-    let (offset_y, blur, alpha) = match tokens.appearance {
-        Appearance::Dark => (18.0, 44.0, 0.80),
-        Appearance::Light => (16.0, 40.0, 0.55),
-    };
+    // `.lab-db-menu`: `box-shadow: 0 8px 22px rgb(0 0 0 / 0.22)`.
     let shadow = BoxShadow {
-        color: gpui_kit::hsla(0.0, 0.0, 0.0, alpha),
-        offset: point(px(0.0), px(offset_y)),
-        blur_radius: px(blur),
-        spread_radius: px(-18.0),
+        color: gpui_kit::hsla(0.0, 0.0, 0.0, 0.22),
+        offset: point(px(0.0), px(8.0)),
+        blur_radius: px(22.0),
+        spread_radius: px(0.0),
         inset: false,
     };
 
@@ -161,6 +160,7 @@ pub(crate) fn render_connection_menu(
             .px(px(8.0))
             .py(px(4.0))
             .text_size(px(12.0))
+            .line_height(px(20.0))
             .text_color(muted)
             .child(label)
     };
@@ -194,6 +194,8 @@ pub(crate) fn render_connection_menu(
             let is_highlighted = row_index == view.highlight;
             row_index += 1;
             let target = connection_target(&connection.connection, connection.ssh_host.as_deref());
+            let is_vault = connection.source == ConnectionSource::Vault;
+            let check_id = SharedString::from(format!("db-conn-check-{}", connection.id));
             let id = connection.id.clone();
             let entity = entity.clone();
             list = list.child(
@@ -226,16 +228,31 @@ pub(crate) fn render_connection_menu(
                         let id = id.clone();
                         entity.update(cx, |panel, cx| panel.select_connection(&id, cx));
                     })
+                    // `connectionOption`: Vault's mark before a Vault database, its name, the
+                    // muted target (not for Vault), and a check on the open connection.
+                    .when(is_vault, |row| row.children(icons::vault_mark(16.0)))
                     .child(div().min_w_0().truncate().child(connection.name.clone()))
-                    .child(
-                        div()
-                            .ml_auto()
-                            .min_w_0()
-                            .truncate()
-                            .pl(px(12.0))
-                            .text_color(muted)
-                            .child(target),
-                    ),
+                    .when(!is_vault, |row| {
+                        row.child(
+                            div()
+                                .ml_auto()
+                                .min_w_0()
+                                .truncate()
+                                // `<small>`: one CSS `smaller` step under the row's 14px.
+                                .text_size(px(MENU_SMALL_TEXT_PX))
+                                .text_color(muted)
+                                .child(target),
+                        )
+                    })
+                    .when(is_selected, |row| {
+                        row.child(
+                            div()
+                                .id(check_id)
+                                .test_support()
+                                .flex_none()
+                                .child(superhero_icon("superhero/check.svg", 16.0, fg)),
+                        )
+                    }),
             );
         }
     }
@@ -245,8 +262,8 @@ pub(crate) fn render_connection_menu(
                 .id("db-connection-no-matches")
                 .test_support()
                 .a11y_group("panel.database.connection-no-matches", "No matches")
-                .px(px(8.0))
-                .py(px(8.0))
+                // `.panel p` overrides `.lab-db-menu-empty`'s padding: 12px either side, none above.
+                .px(px(12.0))
                 .text_size(px(14.0))
                 .line_height(px(20.0))
                 .text_color(muted)
@@ -389,7 +406,7 @@ pub(crate) fn render_connection_alert(tokens: &Tokens, error: &str) -> AnyElemen
         .w_full()
         .flex_shrink_0()
         .border_b_1()
-        .border_color(to_hsla(tokens.shell_divider))
+        .border_color(line(tokens))
         .p(px(8.0))
         .child(
             h_flex()
@@ -415,9 +432,10 @@ pub(crate) fn render_connection_alert(tokens: &Tokens, error: &str) -> AnyElemen
 /// The header and rows share a horizontal viewport. Only the rows scroll vertically.
 pub(crate) fn render_rows_grid(tokens: &Tokens, result: &DatabaseQueryResult) -> AnyElement {
     if result.columns.is_empty() {
+        // The same muted hint as the panel's others (`.panel p`).
         return div()
-            .px(px(ROW_PAD_START_PX))
-            .py(px(12.0))
+            .px(px(RESULT_CELL_PAD_X_PX))
+            .mt(px(13.0))
             .text_size(px(UI_TEXT_PX))
             .line_height(px(UI_LINE_HEIGHT_PX))
             .text_color(to_hsla(tokens.muted_foreground))
@@ -428,10 +446,9 @@ pub(crate) fn render_rows_grid(tokens: &Tokens, result: &DatabaseQueryResult) ->
     let mono: SharedString = MONO_FONT.into();
     let fg = to_hsla(tokens.foreground);
     let muted = to_hsla(tokens.muted_foreground);
-    let null_color = chrome::alpha(tokens.muted_foreground, 0.7);
-    let divider = to_hsla(tokens.shell_divider);
+    let divider = line(tokens);
     let header_bg = to_hsla(tokens.shell_card);
-    let row_hover = chrome::alpha(tokens.foreground, 0.04);
+    let row_hover = hover_fill(tokens);
 
     let widths = measure_column_widths(result);
     let total_width: f32 = widths.iter().sum();
@@ -439,6 +456,7 @@ pub(crate) fn render_rows_grid(tokens: &Tokens, result: &DatabaseQueryResult) ->
 
     let mut header_row = h_flex()
         .id("db-results-header")
+        .test_support()
         .a11y_group("panel.database.results.header", "Result columns")
         .flex_shrink_0()
         .w_full()
@@ -456,9 +474,7 @@ pub(crate) fn render_rows_grid(tokens: &Tokens, result: &DatabaseQueryResult) ->
     for (index, column) in result.columns.iter().enumerate() {
         let width = widths.get(index).copied().unwrap_or(120.0);
         let mut cell = div()
-            .px(px(12.0))
-            // The first column starts on the SQL query's left edge.
-            .when(index == 0, |cell| cell.pl(px(RESULT_FIRST_COLUMN_PAD_START_PX)))
+            .px(px(RESULT_CELL_PAD_X_PX))
             .py(px(10.0))
             .overflow_hidden()
             .whitespace_nowrap()
@@ -501,10 +517,7 @@ pub(crate) fn render_rows_grid(tokens: &Tokens, result: &DatabaseQueryResult) ->
         for (col_index, column) in result.columns.iter().enumerate() {
             let width = widths.get(col_index).copied().unwrap_or(120.0);
             let mut cell = div()
-                .px(px(12.0))
-                .when(col_index == 0, |cell| {
-                    cell.pl(px(RESULT_FIRST_COLUMN_PAD_START_PX))
-                })
+                .px(px(RESULT_CELL_PAD_X_PX))
                 .py(px(10.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -516,7 +529,7 @@ pub(crate) fn render_rows_grid(tokens: &Tokens, result: &DatabaseQueryResult) ->
             }
             match format_cell_value(row.get(column)) {
                 CellDisplay::Null => {
-                    cell = cell.italic().text_color(null_color).child("NULL");
+                    cell = cell.italic().text_color(muted).child("NULL");
                 }
                 CellDisplay::Text(text) => {
                     cell = cell.child(text);
@@ -540,14 +553,13 @@ pub(crate) fn render_structure_list(tokens: &Tokens, columns: &[DatabaseColumn])
     let mono: SharedString = MONO_FONT.into();
     let fg = to_hsla(tokens.foreground);
     let muted = to_hsla(tokens.muted_foreground);
-    let warning = to_hsla(tokens.warning);
-    let divider = to_hsla(tokens.shell_divider);
+    let warning = to_hsla(tokens.warning_foreground);
+    let divider = line(tokens);
 
     let mut list = v_flex().w_full().pb(px(8.0));
     for column in columns {
-        let mut name_col = h_flex()
-            .w(relative(0.4))
-            .flex_shrink_0()
+        // `grid-template-columns: minmax(0, 2fr) minmax(0, 3fr)` with a 12px gap.
+        let mut name_col = grow(h_flex().flex_basis(px(0.0)), 2.0)
             .min_w_0()
             .items_center()
             .gap(px(6.0))
@@ -558,7 +570,20 @@ pub(crate) fn render_structure_list(tokens: &Tokens, columns: &[DatabaseColumn])
             .child(div().min_w_0().child(column.name.clone()));
 
         if column.primary {
-            name_col = name_col.child(superhero_icon("superhero/key.svg", 12.0, warning));
+            name_col = name_col.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "db-structure-pk-{}",
+                        column.name
+                    )))
+                    .a11y(
+                        Role::Image,
+                        format!("panel.database.structure.{}.primary", column.name),
+                        "Primary key",
+                    )
+                    .flex_none()
+                    .child(superhero_icon("superhero/lock.svg", 12.0, warning)),
+            );
         }
 
         list = list.child(
@@ -572,8 +597,7 @@ pub(crate) fn render_structure_list(tokens: &Tokens, columns: &[DatabaseColumn])
                 .border_color(divider)
                 .child(name_col)
                 .child(
-                    div()
-                        .flex_1()
+                    grow(div().flex_basis(px(0.0)), 3.0)
                         .min_w_0()
                         .font_family(mono.clone())
                         .text_size(px(XS_TEXT_PX))
@@ -586,6 +610,161 @@ pub(crate) fn render_structure_list(tokens: &Tokens, columns: &[DatabaseColumn])
     list.into_any_element()
 }
 
-/// Left padding of a result table's first column (header and rows), so its text starts where the
-/// SQL query above does (16px in from the column edge).
-pub(super) const RESULT_FIRST_COLUMN_PAD_START_PX: f32 = 16.0;
+/// `.lab-db-results th, td`: `padding: 10px 12px`. The first column's text starts 12px in, under
+/// the first result tab's label (`.lab-db-resultbar`: `padding-left: 12px`).
+pub(super) const RESULT_CELL_PAD_X_PX: f32 = 12.0;
+/// `.lab-db-resultbar`: at least 44px tall with its divider.
+const RESULT_TABS_HEIGHT_PX: f32 = 44.0;
+/// A result tab's count (`<small>` in a 13px tab: CSS `font-size: smaller`, 13 / 1.2).
+const RESULT_COUNT_TEXT_PX: f32 = UI_TEXT_PX / 1.2;
+/// The underline under the open result tab (`box-shadow: inset 0 -2px var(--ink)`).
+const RESULT_TAB_UNDERLINE_PX: f32 = 2.0;
+
+/// Sets a flex item's grow factor (`flex-grow`), for `fr` columns that share one row.
+fn grow<E: Styled>(mut element: E, factor: f32) -> E {
+    element.style().flex_grow = Some(factor);
+    element
+}
+
+/// The lab's `--raised` (`desktop.css`): the sidebar mixed 8% toward the text in dark, which is
+/// `shell_field`, and the theme's surface in light, which is `card`.
+pub(crate) fn raised(tokens: &Tokens) -> Hsla {
+    to_hsla(raised_rgba(tokens))
+}
+
+/// [`raised`] before conversion, for colour mixes.
+pub(crate) fn raised_rgba(tokens: &Tokens) -> conn_theme::Rgba {
+    match tokens.appearance {
+        Appearance::Dark => tokens.shell_field,
+        Appearance::Light => tokens.card,
+    }
+}
+
+/// The lab's neutral overlays (`desktop.css`): white at `dark` in a dark theme, black at `light`
+/// in a light one, whatever the theme's tint.
+fn overlay(tokens: &Tokens, dark: f32, light: f32) -> Hsla {
+    match tokens.appearance {
+        Appearance::Dark => gpui_kit::hsla(0.0, 0.0, 1.0, dark),
+        Appearance::Light => gpui_kit::hsla(0.0, 0.0, 0.0, light),
+    }
+}
+
+/// The lab's `--line`: a raised control's 1px border.
+pub(crate) fn line(tokens: &Tokens) -> Hsla {
+    overlay(tokens, 0.08, 0.08)
+}
+
+/// The lab's `--hover`. Like `background: var(--hover)`, it replaces a raised control's fill
+/// rather than tinting it.
+pub(crate) fn hover_fill(tokens: &Tokens) -> Hsla {
+    overlay(tokens, 0.05, 0.03)
+}
+
+/// The lab's `--selected`.
+pub(crate) fn selected_fill(tokens: &Tokens) -> Hsla {
+    overlay(tokens, 0.075, 0.05)
+}
+
+/// `.lab-db-notice`: a query or table error, 8px from the edges with 6px corners, the warning
+/// text colour on 10% of itself, and no glyph.
+pub(crate) fn render_notice(
+    tokens: &Tokens,
+    id: &'static str,
+    text: impl Into<SharedString>,
+) -> AnyElement {
+    let text: SharedString = text.into();
+    div()
+        .id(id)
+        .test_support()
+        .a11y(Role::Alert, format!("panel.database.{id}"), text.clone())
+        .m(px(8.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(6.0))
+        .bg(chrome::alpha(tokens.warning_foreground, 0.10))
+        .text_size(px(UI_TEXT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .text_color(to_hsla(tokens.warning_foreground))
+        .child(text)
+        .into_any_element()
+}
+
+/// One result section tab and its count. `None` shows no count; `Some(0)` shows `0`.
+pub(crate) struct ResultTab {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) count: Option<usize>,
+}
+
+/// `.lab-db-resultbar`: the Rows and Structure tabs, 44px with the divider under them, the first
+/// label 12px in and 10px between tabs. Each count is a smaller tabular number 3px after its
+/// label. The open tab is marked by a square 2px underline in the text colour along its bottom,
+/// just above the divider.
+pub(crate) fn render_result_tabs(
+    tokens: &Tokens,
+    tabs: &[ResultTab],
+    active: &str,
+    on_select: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let fg = to_hsla(tokens.foreground);
+    let muted = to_hsla(tokens.muted_foreground);
+    let tabular = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+    let mut row = h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .h(px(RESULT_TABS_HEIGHT_PX))
+        .items_stretch()
+        .gap(px(10.0))
+        .pl(px(RESULT_CELL_PAD_X_PX))
+        .pr(px(8.0))
+        .border_b_1()
+        .border_color(line(tokens));
+    for tab in tabs {
+        let is_active = tab.id == active;
+        let on_select = on_select.clone();
+        let tab_id = tab.id;
+        let mut button = h_flex()
+            .id(SharedString::from(format!("db-result-tabs-{tab_id}")))
+            .test_support()
+            .a11y_tab(
+                format!("panel.db-result-tabs.{tab_id}"),
+                tab.label,
+                is_active,
+            )
+            .relative()
+            .flex_none()
+            .items_center()
+            .gap(px(3.0))
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_size(px(UI_TEXT_PX))
+            .line_height(px(UI_LINE_HEIGHT_PX))
+            .text_color(if is_active { fg } else { muted })
+            .on_click(move |_, window, cx| on_select(tab_id, window, cx))
+            .child(tab.label);
+        if let Some(count) = tab.count {
+            button = button.child(
+                div()
+                    .id(SharedString::from(format!("db-result-tabs-{tab_id}-count")))
+                    .test_support()
+                    .text_size(px(RESULT_COUNT_TEXT_PX))
+                    .text_color(muted)
+                    .font_features(tabular.clone())
+                    .child(count.to_string()),
+            );
+        }
+        if is_active {
+            button = button.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(RESULT_TAB_UNDERLINE_PX))
+                    .bg(fg),
+            );
+        }
+        row = row.child(button);
+    }
+    row
+}

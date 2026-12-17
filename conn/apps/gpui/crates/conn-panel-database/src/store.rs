@@ -14,13 +14,13 @@ use conn_database::{DatabaseColumn, DatabaseDriver};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Maximum pixel width of a result grid column (`max-w-72` = 288px).
+/// Maximum pixel width of a result grid column (`.lab-db-results td`: `max-width: 288px`).
 pub(crate) const MAX_COLUMN_WIDTH_PX: f32 = 288.0;
-/// Minimum pixel width of a result grid column.
-pub(crate) const MIN_COLUMN_WIDTH_PX: f32 = 72.0;
-/// Approximate width of one monospace character at `12px` (`text-xs`).
-const MONO_CHAR_WIDTH_PX: f32 = 7.3;
-/// Combined horizontal padding of a result cell.
+/// Minimum pixel width of a result grid column: one character and the cell's padding.
+pub(crate) const MIN_COLUMN_WIDTH_PX: f32 = MONO_CHAR_WIDTH_PX + CELL_PAD_X_PX;
+/// Advance of one JetBrains Mono character at `12px` (600 of 1000 units per em).
+const MONO_CHAR_WIDTH_PX: f32 = 7.2;
+/// Combined horizontal padding of a result cell (`padding: 10px 12px`).
 const CELL_PAD_X_PX: f32 = 24.0;
 /// Number of rows scanned when estimating column widths.
 const WIDTH_SAMPLE_ROWS: usize = 64;
@@ -273,6 +273,8 @@ pub(crate) fn format_result_summary(result: &DatabaseQueryResult) -> String {
 }
 
 /// Computes fixed pixel widths for every column in `result` so header and data rows align cleanly.
+/// Like the lab's auto-sized table, a column is as wide as its longest value and its padding, up
+/// to 288px.
 pub(crate) fn measure_column_widths(result: &DatabaseQueryResult) -> Vec<f32> {
     result
         .columns
@@ -288,7 +290,7 @@ pub(crate) fn measure_column_widths(result: &DatabaseQueryResult) -> Vec<f32> {
                     max_chars = len;
                 }
             }
-            let estimated = (max_chars as f32) * MONO_CHAR_WIDTH_PX + CELL_PAD_X_PX + 6.0;
+            let estimated = (max_chars as f32) * MONO_CHAR_WIDTH_PX + CELL_PAD_X_PX;
             estimated.clamp(MIN_COLUMN_WIDTH_PX, MAX_COLUMN_WIDTH_PX)
         })
         .collect()
