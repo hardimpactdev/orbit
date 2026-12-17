@@ -43,6 +43,9 @@ mod request_order;
 #[path = "engine_tests/restart_background.rs"]
 mod restart_background;
 
+#[path = "engine_tests/directory_binding.rs"]
+mod directory_binding;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);

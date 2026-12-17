@@ -376,7 +376,7 @@ fn keep_scratch_threads_in(tx: &mut Tx<'_>, project_id: &str, old_root: &str) ->
         let Some(mut thread) = tx.thread(&thread_id)? else {
             continue;
         };
-        if !thread["worktreePath"].is_null() {
+        if !thread["worktreePath"].is_null() || crate::directory::is_bound(&thread) {
             continue;
         }
         thread["worktreePath"] = json!(old_root);
@@ -728,7 +728,10 @@ impl Inner {
                         "Only a No project thread with its own folder can become a project.",
                     )
                 };
-                let thread = tx.thread(&thread_id)?.ok_or_else(refuse)?;
+                let thread = tx
+                    .thread(&thread_id)?
+                    .filter(|t| !crate::directory::is_bound(t))
+                    .ok_or_else(refuse)?;
                 let project = tx.project(thread["projectId"].as_str().unwrap_or_default())?;
                 let folder = thread["worktreePath"]
                     .as_str()

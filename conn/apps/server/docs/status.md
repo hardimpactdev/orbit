@@ -380,6 +380,23 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Saved thread folders (Phase 2G-2, 2026-12-17)
+
+A thread can carry an optional `folderPath`: the canonical absolute path of its own existing
+folder, kept apart from `worktreePath` in the stored thread and the shell. A missing or null
+value is the legacy record. One resolver (`conn-engine/src/directory.rs`) decides where a thread
+works. Before each turn it checks the folder again: the folder must still resolve to exactly the
+stored path, be a directory, and be readable. A warm session must still run in it. A missing,
+inaccessible, malformed or retargeted folder fails the turn before any provider session starts.
+So does a binding of another type, a binding beside a managed worktree, or a policy override
+that names another folder. Nothing is created, restored or owned, and nothing falls back to
+the project root. A bound folder takes no checkpoints yet. Terminals, Files (live and
+archived), definitions and the panel path tools refuse bound threads. No client can create a
+binding yet: `thread.create` with `folderPath` is refused. Proof:
+`engine_tests::directory_binding` (fails on the base with the provider in the project root and
+the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Left: creation
+and launch (2G-3), terminals and Files (2G-6/7), checkpoints and cleanup (2G-10).
+
 ## Automatic settlement and idle compaction (2026-11-23)
 
 - **Automatic settlement** (`settlement.rs`, T3's `ThreadSettlementService`): a sweep at start,
