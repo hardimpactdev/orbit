@@ -120,6 +120,40 @@ pub async fn wake_for_task(state: &AppState, id: i64) -> ApiResult<()> {
     run_wake(state, op, true).await?.map_err(wake_failed)
 }
 
+/// Starts putting awake task Instance `id` to sleep for Tasks (`task/park-and-wake`), freeze only: an `instance.sleep`
+/// Operation that runs the agent's `instance.sleep_frozen`, so the container is frozen or keeps running, never stopped.
+/// Answers the running Operation at once; it holds the Instance until it ends, and fails with
+/// `instance.sleep_would_stop` when the memory does not fit in swap and `action.unknown` from a node agent without the
+/// freeze-only sleep. Refuses at once with `409 instance.lifecycle_busy` while another Operation holds the Instance and
+/// `node.unsupported_platform` for a macOS VM. An Instance that is not awake needs no sleep (`None`). A Gateway restart
+/// resumes the Operation ([`crate::operations::resumable`]), so the Instance stays held until the node's answer is
+/// recorded.
+pub async fn sleep_for_task(state: &AppState, id: i64) -> ApiResult<Option<db::Operation>> {
+    let op = crate::api::transaction(async || {
+        let i = idb::get(id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("No Instance matches this identifier."))?;
+        active_unbusy(&i, "instance.lifecycle_conflict").await?;
+        if idb::vm_template(id).await?.is_some() {
+            return Err(ApiError::conflict(
+                "node.unsupported_platform",
+                "A macOS task VM cannot sleep.",
+            ));
+        }
+        if i.is_production() || i.power != idb::power::AWAKE {
+            return Ok(None);
+        }
+        Ok(Some(
+            operations::record(&i.node, power::SLEEP, power::frozen_input(i.id)).await?,
+        ))
+    })
+    .await?;
+    if let Some(op) = &op {
+        operations::run(state, op.clone(), move |s| power::sleep_frozen(s, id));
+    }
+    Ok(op)
+}
+
 fn busy() -> ApiError {
     ApiError::conflict(
         "instance.lifecycle_busy",

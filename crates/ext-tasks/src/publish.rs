@@ -129,6 +129,8 @@ pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
                 if let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await {
                     queue.task_published(task).await?;
                 }
+                // After the merge queue looked, so a merge round it starts holds the task lock first and nothing parks.
+                crate::park::consider(&host, task).await?;
             }
             Ok::<(), Refusal>(())
         };

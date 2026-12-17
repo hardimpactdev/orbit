@@ -16,6 +16,12 @@ a compact SQLite index for existing histories. The store tests cover inherited v
 rollback, concurrent appends and reads outside the selected window. Run the larger synthetic
 Linux check with `cargo test -p conn-engine --lib large_history_reads -- --ignored --nocapture`.
 
+Every `existing_worktree` launch binds only the project's root or one of its git worktrees.
+The engine's launch applies the rule MCP used (`assertProjectWorktree`), so the desktop and
+iPhone `orchestration.launchThread` path refuses a missing, unmanaged or other project's
+folder before it makes, claims or rebinds a thread. `engine_tests::existing_worktree` and
+`conn-mcp`'s `every_launch_route_applies_the_same_worktree_rule` prove it.
+
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
@@ -83,6 +89,12 @@ events, derived from the shell stream with the attention rules. `GET
 lines a thread changed from its checkpoints; `GET /api/orbit/work` lists unpushed commits,
 uncommitted changes and stashes per checkout. All need `orchestration:read`. Contract:
 [`orbit-sidecar.md`](orbit-sidecar.md). Not yet proven against a running orbit-agent.
+
+**Simultaneous requests in sidecar events (2026-12-17):** each open question, approval and
+waiting secret has its own `waiting_for_input` and one `input_resolved`, also when another
+request is shown over it. Shell rows carry every open request's ID, kind and time in a
+Conn-only `openRequests` field; `pendingRuntimeRequest` and its order are unchanged. Proven by
+the stream tests in `routes/open_requests.rs`; Technician and Hub recovery is not proven here.
 
 **Annotations are claimed, not queued (2026-12-11):** an annotation no longer queues a run in
 a thread. Any thread claims any `todo` annotation (`annotations_claim`), and the claim records

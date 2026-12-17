@@ -468,6 +468,11 @@ pub mod action {
     /// the agent's `wake.sock` first, then an Incus freeze with memory pushed to swap; a container whose memory does
     /// not fit in swap is stopped instead. The same sleep the agent's idle path runs.
     pub const INSTANCE_SLEEP: &str = "instance.sleep";
+    /// Params `{"instance_id", "address"?}`. The sleep of [`INSTANCE_SLEEP`] that only ever freezes, for a task
+    /// instance whose agents' Conn threads must survive: a container whose memory does not fit in swap is thawed again
+    /// and keeps serving, and the action refuses with `instance.sleep_would_stop` instead of stopping it. A separate
+    /// kind, so an agent that does not know it refuses it (`action.unknown`) instead of running the ordinary sleep.
+    pub const INSTANCE_SLEEP_FROZEN: &str = "instance.sleep_frozen";
     /// Params `{"instance_id", "web"?, "ready_seconds"?, "address"?, "dev_env"?}`. Wakes a sleeping Instance through
     /// the same local path a visit to `wake.sock` takes: prefetches its swapped memory, unfreezes it (or boots a
     /// container that sleep stopped), writes the container's `instance.env` from `dev_env` (`{"domain"?,
@@ -666,6 +671,7 @@ pub mod action {
         PROCESS_CREATE,
         PROCESS_UPDATE,
         INSTANCE_SLEEP,
+        INSTANCE_SLEEP_FROZEN,
         INSTANCE_WAKE,
         INSTANCE_DEV_ENV,
         INSTANCE_LOGS,

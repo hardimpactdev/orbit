@@ -2930,6 +2930,10 @@ pub struct OrchestrationV2ThreadShell {
     pub link_origin: Option<OrchestrationV2LinkOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<OrchestrationV2LinkedSender>,
+    /// Conn only: every request the thread waits on, not only the one
+    /// `pending_runtime_request` shows. Left out when none is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_requests: Option<Vec<OrchestrationV2PendingRuntimeRequestSummary>>,
     pub latest_run_id: Option<String>,
     #[serde(
         default,

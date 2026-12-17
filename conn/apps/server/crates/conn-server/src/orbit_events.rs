@@ -24,8 +24,8 @@ pub const EVENTS_VERSION: u32 = 1;
 struct Seen {
     /// The run a `turn_started` was sent for.
     started: Option<String>,
-    /// The request a `waiting_for_input` is open for.
-    waiting: Option<String>,
+    /// The requests a `waiting_for_input` is open for, in the order they were announced.
+    waiting: Vec<String>,
     /// The ID of the last end event (`turn_finished`, `turn_failed`, `turn_interrupted`).
     ended: Option<String>,
 }
@@ -38,6 +38,47 @@ pub struct Tracker {
 
 fn text<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
     row.get(field).and_then(Value::as_str)
+}
+
+/// A request the thread waits on, as a `waiting_for_input` names it.
+struct OpenRequest {
+    id: String,
+    kind: ConnAttentionKind,
+    at: Option<String>,
+}
+
+/// Every request a shell row waits on, by the attention rules' kinds: a `user_input` request
+/// (a waiting secret shows as one) is `input`, an `auth_refresh` is left out, any other kind
+/// is an `approval`. The engine lists them all in `openRequests`, the hidden ones too. A row
+/// stored before that field existed names only the request it shows.
+fn open_requests(row: &Value) -> Vec<OpenRequest> {
+    if let Some(open) = row.get("openRequests").and_then(Value::as_array) {
+        return open
+            .iter()
+            .filter_map(|request| {
+                let kind = match text(request, "kind")? {
+                    "user_input" => ConnAttentionKind::Input,
+                    "auth_refresh" => return None,
+                    _ => ConnAttentionKind::Approval,
+                };
+                Some(OpenRequest {
+                    id: text(request, "id")?.to_owned(),
+                    kind,
+                    at: text(request, "createdAt").map(str::to_owned),
+                })
+            })
+            .collect();
+    }
+    match conn_engine::shell_need(row) {
+        Some((kind @ (ConnAttentionKind::Approval | ConnAttentionKind::Input), Some(id), _)) => {
+            vec![OpenRequest {
+                id,
+                kind,
+                at: text(&row["pendingRuntimeRequest"], "createdAt").map(str::to_owned),
+            }]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// A thread a task's agent runs in: not a provider subagent or a side chat, not archived or
@@ -112,55 +153,48 @@ impl Tracker {
             seen.started = Some(run.to_owned());
         }
 
-        let need = conn_engine::shell_need(row);
-        let open_request = match &need {
-            Some((ConnAttentionKind::Approval | ConnAttentionKind::Input, Some(id), _)) => {
-                Some(id.as_str())
+        // Every open request on its own: one wait when it opens, one resolution when it is
+        // answered or dropped. Which request the shell shows does not matter.
+        let open = open_requests(row);
+        for previous in std::mem::take(&mut seen.waiting) {
+            if open.iter().any(|request| request.id == previous) {
+                seen.waiting.push(previous);
+                continue;
             }
-            _ => None,
-        };
-        if let Some(previous) = seen.waiting.clone()
-            && open_request != Some(previous.as_str())
-        {
             let mut event = base("input_resolved", &previous, None);
             event.insert("requestId".into(), json!(previous));
             events.push(Value::Object(event));
-            seen.waiting = None;
+        }
+        for request in open {
+            if seen.waiting.contains(&request.id) {
+                continue;
+            }
+            let mut event = base("waiting_for_input", &request.id, request.at.as_deref());
+            event.insert("kind".into(), json!(request.kind.as_str()));
+            event.insert("requestId".into(), json!(request.id));
+            event.insert("runId".into(), json!(run));
+            events.push(Value::Object(event));
+            seen.waiting.push(request.id);
         }
 
-        match need {
-            Some((
-                kind @ (ConnAttentionKind::Approval | ConnAttentionKind::Input),
-                Some(id),
-                _,
-            )) if seen.waiting.as_deref() != Some(id.as_str()) => {
-                let at = row["pendingRuntimeRequest"]["createdAt"].as_str();
-                let mut event = base("waiting_for_input", &id, at);
-                event.insert("kind".into(), json!(kind.as_str()));
-                event.insert("requestId".into(), json!(id));
+        if let Some((
+            kind @ (ConnAttentionKind::TurnFinished | ConnAttentionKind::TurnFailed),
+            _,
+            run,
+        )) = conn_engine::shell_need(row)
+        {
+            let name = kind.as_str();
+            let id = format!("{thread_id}:{name}:{run}");
+            if seen.ended.as_deref() != Some(id.as_str()) {
+                let mut event = base(name, &run, text(row, "latestRunCompletedAt"));
                 event.insert("runId".into(), json!(run));
-                events.push(Value::Object(event));
-                seen.waiting = Some(id);
-            }
-            Some((
-                kind @ (ConnAttentionKind::TurnFinished | ConnAttentionKind::TurnFailed),
-                _,
-                run,
-            )) => {
-                let name = kind.as_str();
-                let id = format!("{thread_id}:{name}:{run}");
-                if seen.ended.as_deref() != Some(id.as_str()) {
-                    let mut event = base(name, &run, text(row, "latestRunCompletedAt"));
-                    event.insert("runId".into(), json!(run));
-                    if kind == ConnAttentionKind::TurnFailed {
-                        event.insert("errorClass".into(), row["lastErrorClass"].clone());
-                        event.insert("errorCode".into(), row["lastErrorCode"].clone());
-                    }
-                    events.push(Value::Object(event));
-                    seen.ended = Some(id);
+                if kind == ConnAttentionKind::TurnFailed {
+                    event.insert("errorClass".into(), row["lastErrorClass"].clone());
+                    event.insert("errorCode".into(), row["lastErrorCode"].clone());
                 }
+                events.push(Value::Object(event));
+                seen.ended = Some(id);
             }
-            _ => {}
         }
 
         // A stopped run that had started: the attention rules raise nothing for it, but a
@@ -224,24 +258,36 @@ mod tests {
             "no repeat"
         );
 
+        let q1 = json!({"id": "q1", "kind": "user_input", "createdAt": "2026-12-07T09:01:00.000Z"});
+        let a1 = json!({"id": "a1", "kind": "command_approval",
+            "createdAt": "2026-12-07T09:02:00.000Z"});
         let mut asking = running.clone();
-        asking["pendingRuntimeRequest"] =
-            json!({"id": "q1", "kind": "user_input", "createdAt": "2026-12-07T09:01:00.000Z"});
+        asking["pendingRuntimeRequest"] = q1.clone();
+        asking["openRequests"] = json!([q1]);
         let events = tracker.observe(&asking, false, NOW);
         assert_eq!(types(&events), ["waiting_for_input"]);
         assert_eq!(events[0]["kind"], "input");
         assert_eq!(events[0]["requestId"], "q1");
         assert_eq!(events[0]["runId"], "r1");
+        assert_eq!(events[0]["occurredAt"], "2026-12-07T09:01:00.000Z");
 
+        // The approval shows over the question; the question is still open.
         let mut approval = running.clone();
-        approval["pendingRuntimeRequest"] = json!({"id": "a1", "kind": "command_approval"});
+        approval["pendingRuntimeRequest"] = a1.clone();
+        approval["openRequests"] = json!([q1, a1]);
         let events = tracker.observe(&approval, false, NOW);
-        assert_eq!(types(&events), ["input_resolved", "waiting_for_input"]);
-        assert_eq!(events[0]["requestId"], "q1");
-        assert_eq!(events[1]["kind"], "approval");
+        assert_eq!(types(&events), ["waiting_for_input"]);
+        assert_eq!(events[0]["requestId"], "a1");
+        assert_eq!(events[0]["kind"], "approval");
+
+        // The approval is answered: the question shows again and stays open.
+        let events = tracker.observe(&asking, false, NOW);
+        assert_eq!(types(&events), ["input_resolved"]);
+        assert_eq!(events[0]["requestId"], "a1");
 
         let events = tracker.observe(&running, false, NOW);
         assert_eq!(types(&events), ["input_resolved"]);
+        assert_eq!(events[0]["requestId"], "q1");
 
         let mut done = row("completed", Some("r1"));
         done["latestRunCompletedAt"] = json!("2026-12-07T09:05:00.000Z");
@@ -259,6 +305,45 @@ mod tests {
         assert_eq!(types(&events), ["turn_failed"]);
         assert_eq!(events[0]["errorClass"], "provider_error");
         assert_eq!(events[0]["errorCode"], "overloaded");
+    }
+
+    #[test]
+    fn each_open_request_waits_and_resolves_on_its_own() {
+        let mut tracker = Tracker::new();
+        let running = row("running", Some("r1"));
+        tracker.observe(&running, false, NOW);
+        let p1 = json!({"id": "p1", "kind": "command", "createdAt": "2026-12-07T09:01:00.000Z"});
+        let q1 = json!({"id": "q1", "kind": "user_input", "createdAt": "2026-12-07T09:02:00.000Z"});
+        let auth = json!({"id": "x1", "kind": "auth_refresh", "createdAt": NOW});
+        let mut both = running.clone();
+        both["pendingRuntimeRequest"] = p1.clone();
+        both["openRequests"] = json!([p1, q1, auth]);
+        let events = tracker.observe(&both, false, NOW);
+        assert_eq!(types(&events), ["waiting_for_input", "waiting_for_input"]);
+        assert_eq!(events[0]["requestId"], "p1");
+        assert_eq!(events[1]["requestId"], "q1");
+        assert_eq!(events[1]["occurredAt"], "2026-12-07T09:02:00.000Z");
+        assert!(tracker.observe(&both, false, NOW).is_empty(), "no repeat");
+
+        // The hidden question is answered; the row still shows the approval.
+        let mut hidden_answered = both.clone();
+        hidden_answered["openRequests"] = json!([p1]);
+        let events = tracker.observe(&hidden_answered, false, NOW);
+        assert_eq!(types(&events), ["input_resolved"]);
+        assert_eq!(events[0]["requestId"], "q1");
+        assert!(tracker.observe(&hidden_answered, false, NOW).is_empty());
+    }
+
+    #[test]
+    fn a_row_without_open_requests_falls_back_to_the_shown_request() {
+        let mut tracker = Tracker::new();
+        let mut asking = row("running", Some("r1"));
+        asking["pendingRuntimeRequest"] = json!({"id": "q1", "kind": "user_input"});
+        let events = tracker.observe(&asking, true, NOW);
+        assert_eq!(types(&events), ["turn_started", "waiting_for_input"]);
+        assert_eq!(events[1]["requestId"], "q1");
+        let events = tracker.observe(&row("running", Some("r1")), false, NOW);
+        assert_eq!(types(&events), ["input_resolved"]);
     }
 
     #[test]
