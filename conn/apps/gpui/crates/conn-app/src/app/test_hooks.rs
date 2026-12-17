@@ -190,6 +190,11 @@ impl ConnApp {
         self.layout.set_right_panel_width(width);
     }
 
+    pub(crate) fn set_sidebar_width_for_test(&mut self, width: f32, cx: &mut Context<'_, Self>) {
+        self.layout.drag_sidebar_width(width, 1440.0, 0.0);
+        cx.notify();
+    }
+
     pub(crate) fn browser_weak_for_test(
         &self,
         id: conn_state::BrowserTabId,

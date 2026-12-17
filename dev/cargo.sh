@@ -25,17 +25,9 @@ if command -v getent >/dev/null 2>&1; then
 fi
 export MIG_REAL_HOME="${MIG_REAL_HOME:-$real_home}"
 
-# The build slots need Linux, flock and bash 4.1 or later (`exec {fd}>>`). Elsewhere, such as macOS with bash 3.2,
-# run plain cargo before sourcing them.
-if [ "$(uname -s)" != Linux ] || ! command -v flock >/dev/null 2>&1 ||
-  [ "$((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))" -lt 401 ]; then
-  echo "dev/cargo.sh: no build slots here (needs Linux, flock and bash 4.1+); running plain cargo" >&2
-  exec cargo "$@"
-fi
-# shellcheck source=dev/fanout/fanout-slots.sh
-. "$here/fanout/fanout-slots.sh"
-
-# Refuse putting Rust target dirs on a RAM-backed tmpfs /tmp.
+# Refuse putting Rust target dirs on a RAM-backed tmpfs /tmp. This runs before the plain-cargo fallback below, so a
+# Linux host without build slots keeps the guard; it uses only Bash 3.2 syntax, and where no /proc/mounts exists,
+# such as macOS, it finds no tmpfs and lets the build run.
 is_tmp_tmpfs() {
   local mounts="${MIG_PROC_MOUNTS:-/proc/mounts}"
   [ -r "$mounts" ] && awk '$2 == "/tmp" && $3 == "tmpfs" {found=1} END {exit !found}' "$mounts"
@@ -51,8 +43,10 @@ check_not_tmpfs() {
   esac
 }
 check_not_tmpfs "${CARGO_TARGET_DIR:-}"
+# Arguments after the first `--` belong to the program cargo runs, not to cargo, so the scan stops there.
 prev=""
 for arg in "$@"; do
+  [ "$arg" = "--" ] && break
   if [ "$prev" = "--target-dir" ]; then
     check_not_tmpfs "$arg"
   elif [[ "$arg" == --target-dir=* ]]; then
@@ -60,6 +54,16 @@ for arg in "$@"; do
   fi
   prev=$arg
 done
+
+# The build slots need Linux, flock and bash 4.1 or later (`exec {fd}>>`). Elsewhere, such as macOS with bash 3.2,
+# run plain cargo before sourcing them.
+if [ "$(uname -s)" != Linux ] || ! command -v flock >/dev/null 2>&1 ||
+  [ "$((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))" -lt 401 ]; then
+  echo "dev/cargo.sh: no build slots here (needs Linux, flock and bash 4.1+); running plain cargo" >&2
+  exec cargo "$@"
+fi
+# shellcheck source=dev/fanout/fanout-slots.sh
+. "$here/fanout/fanout-slots.sh"
 
 if [ -n "$real_home" ]; then
   [ -d "$real_home/.cargo" ] && export CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}"

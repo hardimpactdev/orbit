@@ -415,22 +415,12 @@ pub(crate) struct ConnApp {
     rename_in_header: bool,
     /// Open Thread Actions menu (sidebar right-click or header title).
     thread_menu: Option<ThreadMenuAnchor>,
-    /// Open workspace menu (right-click on a rail tile).
-    rail_menu: Option<crate::sidebar::rail::RailMenuAnchor>,
-    /// The workspace editor (`WorkspaceDialog`), open from the rail's `+` or a tile's `Edit…`.
-    workspace_editor: Option<Entity<crate::workspace_editor::WorkspaceEditor>>,
     /// The full-image viewer, open from a sent message's thumbnail.
     image_viewer: Option<Entity<crate::chat::image_viewer::ImageViewer>>,
     image_viewer_subscription: Option<gpui_kit::Subscription>,
     /// The diagram viewer, open from a drawn Mermaid block in a message.
     diagram_viewer: Option<Entity<crate::chat::diagram_viewer::DiagramViewer>>,
     diagram_viewer_subscription: Option<gpui_kit::Subscription>,
-    /// The workspace the editor edits; none while it creates one.
-    workspace_editor_target: Option<String>,
-    /// Each workspace's badge image, decoded once from its data URL.
-    workspace_images: HashMap<String, (String, Option<std::sync::Arc<gpui_kit::Image>>)>,
-    /// A workspace tile held in the rail, and where the tiles were painted.
-    rail_gesture: crate::sidebar::rail::RailGesture,
     /// Bumped to cancel a pending `Copy` submenu hover-intent close.
     thread_menu_copy_close_gen: u64,
     /// Bumped to cancel a pending header-title menu open (double-click renames instead).
@@ -1022,15 +1012,10 @@ impl ConnApp {
             _rename_sub: rename_sub,
             rename_in_header: false,
             thread_menu: None,
-            rail_menu: None,
-            workspace_editor: None,
             image_viewer: None,
             image_viewer_subscription: None,
             diagram_viewer: None,
             diagram_viewer_subscription: None,
-            workspace_editor_target: None,
-            workspace_images: HashMap::new(),
-            rail_gesture: crate::sidebar::rail::RailGesture::default(),
             thread_menu_copy_close_gen: 0,
             header_menu_generation: 0,
             thread_details: ThreadDetailsState::default(),

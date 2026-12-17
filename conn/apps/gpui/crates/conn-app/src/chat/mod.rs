@@ -133,6 +133,9 @@ const TIMELINE_INSET_PX: f32 = 0.0;
 /// its top margin and its button row.
 const ASSISTANT_META_GAP_PX: f32 = 4.0;
 const ASSISTANT_META_HEIGHT_PX: f32 = ASSISTANT_META_GAP_PX + card_face::CARD_ACTION_BOX_PX;
+/// Per-turn reserved tail runway (user content bottom to composer card top, `END_GAP_PX` included)
+/// so a newly sent turn never shifts downward when `Working`/reasoning collapses or completes.
+pub(super) const TURN_TAIL_MIN_PX: f32 = 180.0;
 /// The `pt-0.5` above the actions row under a user bubble, and that row's height.
 const USER_ACTIONS_PAD_TOP_PX: f32 = 2.0;
 const USER_ACTIONS_HEIGHT_PX: f32 = USER_ACTIONS_PAD_TOP_PX + card_face::CARD_ACTION_BOX_PX;
@@ -353,6 +356,43 @@ pub(crate) enum ChatEvent {
     },
 }
 
+/// Per-turn tail runway reservation state for the active (or just-completed) turn on this thread.
+#[derive(Clone, Debug)]
+pub(super) struct TurnTailReserve {
+    /// Entry ID of the `TimelineEntry::User` owning this reserve (`None` while pending echo).
+    pub(super) user_entry_id: Option<String>,
+    /// True while `user_entry_id` points to a local optimistic user bubble awaiting server echo.
+    pub(super) was_optimistic: bool,
+    /// Monotonic high-water mark (starting at [`TURN_TAIL_MIN_PX`]) while the turn is working.
+    pub(super) high_water_mark_px: f32,
+    /// Extra bottom padding currently applied to the final visible list item (`>= 0.0`).
+    pub(super) applied_extra_pad_px: f32,
+    /// Next extra bottom padding computed during prepaint and queued for the next render pass.
+    pub(super) pending_extra_pad_px: Option<f32>,
+}
+
+impl TurnTailReserve {
+    pub(super) fn pending() -> Self {
+        Self {
+            user_entry_id: None,
+            was_optimistic: false,
+            high_water_mark_px: TURN_TAIL_MIN_PX,
+            applied_extra_pad_px: 0.0,
+            pending_extra_pad_px: None,
+        }
+    }
+
+    pub(super) fn for_user(user_entry_id: String, was_optimistic: bool) -> Self {
+        Self {
+            user_entry_id: Some(user_entry_id),
+            was_optimistic,
+            high_water_mark_px: TURN_TAIL_MIN_PX,
+            applied_extra_pad_px: 0.0,
+            pending_extra_pad_px: None,
+        }
+    }
+}
+
 /// GPUI entity rendering the Conn chat card (timeline + composer).
 pub(crate) struct ChatView {
     tokens: Tokens,
@@ -473,6 +513,8 @@ pub(crate) struct ChatView {
     composer_height: Rc<std::cell::Cell<f32>>,
     /// The `composer_height` the last row was measured with.
     composer_height_applied: f32,
+    /// Per-turn `180px` tail runway & high-water mark so active turns never jump down on finish.
+    turn_tail: Rc<std::cell::RefCell<Option<TurnTailReserve>>>,
     /// Last measured bounds of the chat timeline container, used for drag-selection edge auto-scroll.
     timeline_bounds: Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     /// Negative-offset reading position waiting for the next prepaint to measure newly spliced
@@ -661,6 +703,9 @@ impl ChatView {
                     uploaded,
                 } => {
                     this.stage_uploaded(uploaded);
+                    if *dispatch != SendDispatch::Queue && this.has_thread && this.draft.is_none() {
+                        this.begin_pending_turn_tail();
+                    }
                     this.scroll_to_latest(cx);
                     cx.emit(ChatEvent::Send {
                         text: text.clone(),
@@ -816,6 +861,7 @@ impl ChatView {
             link_preview: link_preview::LinkPreview::default(),
             composer_height: Rc::new(std::cell::Cell::new(0.0)),
             composer_height_applied: 0.0,
+            turn_tail: Rc::new(std::cell::RefCell::new(None)),
             timeline_bounds: Rc::new(std::cell::Cell::new(None)),
             selection_drag_active: false,
             synthetic_autoscroll_move: Rc::new(Cell::new(false)),
@@ -1134,6 +1180,147 @@ impl ChatView {
         if let Some(idx) = self.cache.find_item_index_for_id(target_id) {
             self.list_state.remeasure_items(idx..idx + 1);
         }
+    }
+
+    pub(super) fn last_visible_item_index(&self) -> Option<usize> {
+        let items = self.cache.items();
+        let rows = self.cache.rows();
+        let light = self.is_light();
+        items
+            .iter()
+            .rposition(|item| timeline_spacing::lead(item, rows, light).is_some())
+    }
+
+    pub(super) fn find_user_item_index(&self, user_entry_id: &str) -> Option<usize> {
+        let rows = self.cache.rows();
+        let row_idx = rows.iter().rposition(|r| r.entry.id() == user_entry_id)?;
+        self.cache.items().iter().position(
+            |item| matches!(item, cache::VirtualItem::User { row_idx: i, .. } if *i == row_idx),
+        )
+    }
+
+    pub(super) fn last_user_entry_id(&self) -> Option<String> {
+        self.cache
+            .rows()
+            .iter()
+            .rev()
+            .find_map(|row| match &row.entry {
+                conn_state::TimelineEntry::User { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+    }
+
+    pub(super) fn active_turn_has_manual_expansion(&self, user_item_ix: usize) -> bool {
+        let items = self.cache.items();
+        let rows = self.cache.rows();
+        items.get(user_item_ix + 1..).is_some_and(|tail| {
+            tail.iter().any(|item| match item {
+                cache::VirtualItem::WorkGroup {
+                    id,
+                    row_start,
+                    row_end,
+                    ..
+                } => {
+                    self.expanded_ids.contains(id.as_str())
+                        || rows[*row_start..*row_end]
+                            .iter()
+                            .any(|r| self.expanded_ids.contains(r.entry.id()))
+                }
+                _ => false,
+            })
+        })
+    }
+
+    pub(super) fn applied_turn_tail_pad(&self) -> f32 {
+        self.turn_tail
+            .borrow()
+            .as_ref()
+            .map_or(0.0, |tail| tail.applied_extra_pad_px)
+    }
+
+    pub(super) fn clear_turn_tail(&mut self) {
+        *self.turn_tail.borrow_mut() = None;
+    }
+
+    pub(super) fn begin_pending_turn_tail(&mut self) {
+        let had_pad = self.applied_turn_tail_pad() > 0.0;
+        *self.turn_tail.borrow_mut() = Some(TurnTailReserve::pending());
+        if had_pad && let Some(last_ix) = self.last_visible_item_index() {
+            self.list_state.remeasure_items(last_ix..last_ix + 1);
+        }
+    }
+
+    /// Reconciles `turn_tail` against the freshly synced `RowCache`. Returns `true` when
+    /// `applied_extra_pad_px` changed synchronously so the caller can remeasure the final item.
+    pub(super) fn sync_turn_tail_after_cache(
+        &mut self,
+        prev_last_user_id: Option<&str>,
+        switched_thread: bool,
+        newly_added_optimistic: Option<&str>,
+    ) -> bool {
+        let prev_pad = self.applied_turn_tail_pad();
+        if switched_thread {
+            self.clear_turn_tail();
+            return prev_pad > 0.0;
+        }
+
+        let new_last_user_id = self.last_user_entry_id();
+        {
+            let mut slot = self.turn_tail.borrow_mut();
+            if let Some(opt_id) = newly_added_optimistic {
+                *slot = Some(TurnTailReserve::for_user(opt_id.to_owned(), true));
+            } else if new_last_user_id.as_deref() != prev_last_user_id {
+                match new_last_user_id {
+                    Some(new_id) => match slot.as_mut() {
+                        Some(tail) if tail.user_entry_id.is_none() => {
+                            tail.user_entry_id = Some(new_id);
+                            tail.was_optimistic = false;
+                        }
+                        Some(tail) if tail.was_optimistic => {
+                            // Server echo replaced the local optimistic bubble for the same turn:
+                            // keep the accumulated high-water mark intact.
+                            tail.user_entry_id = Some(new_id);
+                            tail.was_optimistic = false;
+                        }
+                        _ if self.working => {
+                            *slot = Some(TurnTailReserve::for_user(new_id, false));
+                        }
+                        _ => {
+                            *slot = None;
+                        }
+                    },
+                    None => {
+                        *slot = None;
+                    }
+                }
+            } else if let Some(uid) = slot.as_ref().and_then(|t| t.user_entry_id.as_deref())
+                && !self.cache.rows().iter().any(|r| r.entry.id() == uid)
+            {
+                *slot = None;
+            }
+        }
+
+        // If the reserved turn's User bubble is currently the last visible item, we already know
+        // `actual_tail_px == END_GAP_PX` synchronously before the first paint.
+        let maybe_uid = self
+            .turn_tail
+            .borrow()
+            .as_ref()
+            .and_then(|t| t.user_entry_id.clone());
+        if let Some(uid) = maybe_uid
+            && let (Some(u_ix), Some(last_ix)) = (
+                self.find_user_item_index(&uid),
+                self.last_visible_item_index(),
+            )
+            && u_ix >= last_ix
+            && let Some(tail) = self.turn_tail.borrow_mut().as_mut()
+        {
+            tail.applied_extra_pad_px =
+                (tail.high_water_mark_px - timeline_spacing::END_GAP_PX).max(0.0);
+            tail.pending_extra_pad_px = None;
+        }
+
+        (self.applied_turn_tail_pad() - prev_pad).abs() > 0.25
     }
 
     pub(super) fn mark_code_copied(&mut self, key: String, cx: &mut Context<'_, Self>) {

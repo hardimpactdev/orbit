@@ -566,7 +566,10 @@ mod tests {
             serde_json::from_str(include_str!("../fixtures/ts-tools-list.json")).unwrap();
         let live = dump["result"]["tools"].as_array().unwrap();
         for line in lines() {
-            let ours: Value = serde_json::from_str(line).unwrap();
+            let mut ours: Value = serde_json::from_str(line).unwrap();
+            if ours["name"] == "conn_thread_launch" {
+                without_existing_folder(&mut ours);
+            }
             // The dump is an outside client's list with links off: the tools that act as a
             // thread, and those that only serve links, are missing.
             if !offered_with_links(line_name(line), true, false) {
@@ -579,6 +582,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} is not in the TS dump", ours["name"]));
             assert_eq!(&ours, theirs, "{}", ours["name"]);
         }
+    }
+
+    /// The TypeScript server has no `existing_folder` launch (Conn Phase 2G-3): `ours` without
+    /// it, so the rest of `conn_thread_launch` stays byte for byte upstream's.
+    fn without_existing_folder(tool: &mut Value) {
+        let strategy = &mut tool["inputSchema"]["properties"]["workspaceStrategy"];
+        if let Some(kinds) = strategy["properties"]["type"]["enum"].as_array_mut() {
+            kinds.retain(|kind| kind != "existing_folder");
+        }
+        if let Some(properties) = strategy["properties"].as_object_mut() {
+            assert!(properties.remove("folderPath").is_some());
+        }
+        let description = strategy["description"].as_str().unwrap().to_owned();
+        let added = " 'existing_folder': the thread works in `folderPath`, the absolute path of an existing folder. No folder is created; give no `worktreePath`, `baseRef` or `branch`. Refused when this server's existing-folder launch switch is off.";
+        assert!(description.contains(added));
+        strategy["description"] = json!(description.replace(added, ""));
     }
 
     /// Upstream 999b9ad3ac: Cursor's CallDynamicTool strips or corrupts a nested

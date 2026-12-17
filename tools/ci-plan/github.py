@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote, urlencode
 
@@ -770,8 +771,13 @@ def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sl
         lock = next((a for a in assets(release_id) if a.get("name") == STATION_LOCK), None)
         if lock is None:
             try:
-                gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
-                   upload_url(release_id, STATION_LOCK, holder), "--input", "-", input_text=f"{holder}\n")
+                with tempfile.TemporaryDirectory() as tmp:
+                    payload = Path(tmp) / STATION_LOCK
+                    payload.write_text(f"{holder}\n", encoding="utf-8")
+                    # uploads.github.com rejects chunked stdin (--input -) with HTTP 400 Bad Content-Length;
+                    # passing a real file path makes `gh api` send an exact Content-Length header.
+                    gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
+                       upload_url(release_id, STATION_LOCK, holder), "--input", str(payload))
                 return
             except subprocess.CalledProcessError as error:
                 if "(HTTP 422)" not in error.stderr:

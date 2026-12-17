@@ -107,6 +107,7 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         use crate::settings::{SettingsConnectionInfo, SettingsEvent, SettingsModal};
+        self.dismiss_thread_hover(cx);
         if let Some(existing) = &self.settings_modal {
             if let Some(target_page) = page {
                 existing.update(cx, |m, cx| m.select_page(target_page, cx));
@@ -608,12 +609,11 @@ impl ConnApp {
         .detach();
     }
 
-    /// Closes transient shell popovers (Thread Actions menu, rail menu, and details card sub-menus)
+    /// Closes transient shell popovers (Thread Actions menu and details card sub-menus)
     /// while preserving the Thread Details panel's open/closed state.
     /// Returns whether anything closed.
     pub(super) fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
         let mut changed = self.thread_menu.take().is_some();
-        changed |= self.rail_menu.take().is_some();
         if changed {
             self.thread_menu_copy_close_gen = self.thread_menu_copy_close_gen.wrapping_add(1);
         }
