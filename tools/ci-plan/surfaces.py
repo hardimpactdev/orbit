@@ -61,16 +61,33 @@ CONN_ALL = {"conn/.gitattributes"}
 SERVER_WIDE_PREFIXES = ("conn/apps/server/rust-toolchain.toml", "conn/apps/server/.cargo/",
                         "conn/apps/server/clippy.toml", "conn/apps/server/lints/")
 
-# The CI definitions and the selector. A change here runs every check, cold.
+# The CI definitions and the selector.
+# Core orchestrator and selector changes run every check, cold. Individual called workflows run
+# their own check job cold plus tooling; main-only apple-signing-inputs.yml and test_*.py suites
+# under tools/ci-plan/ or monorepo/ run tooling (and always-on lint) without forcing a full cold run.
+# Note: github.py keeps the full TRUSTED list unchanged so proof reuse stays strictly fail-closed.
+FULL_TRUSTED_PREFIXES = (
+    ".github/workflows/ci.yml",
+    ".github/workflows/station-linux-build.yml",
+    "tools/ci-plan/",
+    "monorepo/",
+)
+TRUSTED_TEST_PREFIXES = (
+    "tools/ci-plan/test_",
+    "monorepo/test_",
+)
+SCOPED_WORKFLOWS = {
+    ".github/workflows/apple-signing-inputs.yml": "tooling-only",
+    ".github/workflows/conn-server-checks.yml": "conn-server-checks",
+    ".github/workflows/conn-server-ci.yml": "conn-server-ci",
+    ".github/workflows/conn-gpui-checks.yml": "conn-gpui",
+    ".github/workflows/conn-checks.yml": "conn-checks",
+    ".github/workflows/conn-ios-checks.yml": "conn-ios",
+    ".github/workflows/macos-ipc.yml": "macos-ipc",
+}
 TRUSTED_PREFIXES = (
     ".github/workflows/ci.yml",
-    ".github/workflows/apple-signing-inputs.yml",
-    ".github/workflows/conn-server-checks.yml",
-    ".github/workflows/conn-server-ci.yml",
-    ".github/workflows/conn-gpui-checks.yml",
-    ".github/workflows/conn-checks.yml",
-    ".github/workflows/conn-ios-checks.yml",
-    ".github/workflows/macos-ipc.yml",
+    *SCOPED_WORKFLOWS,
     ".github/workflows/station-linux-build.yml",
     "tools/ci-plan/",
     "monorepo/",
@@ -118,12 +135,28 @@ DOCUMENT_SOURCES = ("contracts/gateway-operations/", "contracts/gateway-openapi/
 # checks the export is current) and the shared fixture its runtime tests decode.
 TYPESCRIPT_INPUTS = ("docs/openapi.json", "contracts/conn-session.json")
 # conn-gateway-api is standalone, and conn-orbit and conn-server use its library by path (no
-# `gen`). Every file in it, the generator and its inputs included, is in that path package, so the
-# Cargo graphs carry it to the core, Desktop, iPhone and Server checks. The generator writes the
-# library's checked-in src/types.rs and src/ops.rs, so no file of the crate is narrowed. Its third
-# input is the Gateway document that `openapi.source` names: that also seeds the crate.
+# `gen`). Pin-only updates (docs/openapi.json, openapi.source, tests/openapi.sha256) never change
+# library source (`src/types.rs`, `src/ops.rs`) unless generated code also changes, so they select
+# conn-gateway-api's own contract checks (`conn-checks / api`) without fanning out to GPUI, iOS,
+# or Conn Server. Any change to `src/`, `operations.txt`, `Cargo.toml`, etc. still seeds dependents.
 GATEWAY_API = "conn/apps/server/crates/conn-gateway-api"
 GATEWAY_API_DOCUMENT = "docs/openapi.json"
+GATEWAY_API_PIN_FILES = (
+    f"{GATEWAY_API}/openapi.source",
+    f"{GATEWAY_API}/tests/openapi.sha256",
+)
+# Swift-only and Python-script-only paths under conn/apps/ios/ that never require rebuilding
+# conn-ffi Rust bindings or the iOS XCFramework (swiftc typechecks against ConnCore/Generated).
+IOS_SWIFT_ONLY_PREFIXES = (
+    "conn/apps/ios/Conn/",
+    "conn/apps/ios/ConnTests/",
+    "conn/apps/ios/ConnUITests/",
+)
+IOS_SCRIPT_ONLY_FILES = (
+    "conn/apps/ios/scripts/check_project.py",
+    "conn/apps/ios/scripts/designkit_free.py",
+    "conn/apps/ios/scripts/thread-inventory-gateway.test.mjs",
+)
 
 # The static Gateway inventory: cheap Python, no build, so it runs on every change that can move a
 # documented operation, a registered route or a Gateway call (tooling's "Gateway inventory" step).
@@ -296,8 +329,8 @@ def is_prose(path: str) -> bool:
 
 # `station-linux` (the Linux Station archive) is added by station.py for pull requests, merge groups
 # and manual runs only; a main push builds and publishes it in station-linux.yml instead.
-CHECK_JOBS = ("rust", "nats", "macos-agent", "macos-ipc", "docs", "swamp", "tooling",
-              "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios",
+CHECK_JOBS = ("lint", "rust", "rust-clippy", "nats", "macos-agent", "macos-ipc", "docs", "swamp",
+              "tooling", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios",
               "station-linux")
 
 
@@ -596,7 +629,8 @@ class Selection:
     core: set[str] = field(default_factory=set)  # conn/ workspace members; "" = whole workspace
     gpui: bool = False  # Desktop workspace on macOS (whole workspace)
     gpui_scripts: bool = False  # GPUI packaging & Chromium Python suites (offline on Linux)
-    server: bool = False  # tools/check.sh groups rust and flows
+    server: bool = False  # tools/check.sh groups lint, test and flows
+    server_packages: set[str] = field(default_factory=set)  # conn/apps/server members; "" = whole workspace
     server_release: bool = False  # the production musl build
     gateway_api: bool = False  # contracts/check-gateway-api.sh: served document to generated client
     contracts: bool = False  # contracts/ workspace fmt/clippy/test and the Cargo boundary check
@@ -607,7 +641,8 @@ class Selection:
     panel_starter: bool = False
     overlay: bool = False  # the annotation overlay browser tests (node + Chrome)
     conn_docs: bool = False
-    ios: bool = False  # bindings on Linux, core and DesignKit-free Swift on hosted macOS
+    ios: bool = False  # bindings on Linux, core and DesignKit-free Swift on hosted/self-hosted macOS
+    ios_rust: bool = False  # rebuild conn-ffi Rust bindings & XCFramework (false for Swift-only edits)
     tooling: bool = False  # ci-plan and monorepo tests, verify-import, actionlint
     # The static Gateway inventory, caller scan and gate test names (Python, no build), in tooling.
     gateway_inventory: bool = False
@@ -620,12 +655,18 @@ class Selection:
 
     def conn_jobs(self) -> dict:
         core = "--workspace" if "" in self.core else " ".join(sorted(self.core))
+        server_pkgs = (
+            "--workspace"
+            if "" in self.server_packages or (self.server and not self.server_packages)
+            else " ".join(sorted(self.server_packages))
+        )
         return {
             "conn_core": bool(self.core),
             "conn_core_packages": core,
             "conn_gpui_macos": self.gpui,
             "conn_gpui_scripts": self.gpui_scripts or self.gpui,
             "conn_server": self.server,
+            "conn_server_packages": server_pkgs,
             "conn_server_release": self.server_release,
             "conn_gateway_api": self.gateway_api,
             "conn_contracts": self.contracts,
@@ -637,6 +678,7 @@ class Selection:
             "conn_overlay": self.overlay,
             "conn_docs": self.conn_docs,
             "conn_ios": self.ios,
+            "conn_ios_rust": self.ios_rust,
             "conn_release_tools": self.release_tools and not self.server,
             "static_php": self.static_php,
             "gateway_inventory": self.gateway_inventory,
@@ -677,10 +719,11 @@ def panel_folders(root: Path) -> list[str]:
 def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
     """Every check: the reference that a selection is compared with."""
     return Selection(
-        orbit_paths=set(), core={""}, gpui=True, gpui_scripts=True, server=True, server_release=True,
-        gateway_api=True, contracts=True, typescript=True, decode_check=False, panels=set(panel_folders(root)), bundle=True,
-        panel_starter=True, overlay=True, conn_docs=True, ios=True, tooling=True,
-        macos_ipc=True, static_php=True, gateway_inventory=True, full=[reason], clean=clean,
+        orbit_paths=set(), core={""}, gpui=True, gpui_scripts=True, server=True, server_packages={""},
+        server_release=True, gateway_api=True, contracts=True, typescript=True, decode_check=False,
+        panels=set(panel_folders(root)), bundle=True, panel_starter=True, overlay=True, conn_docs=True,
+        ios=True, ios_rust=True, tooling=True, macos_ipc=True, static_php=True, gateway_inventory=True,
+        full=[reason], clean=clean,
     )
 
 
@@ -713,8 +756,36 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             # Read by the static inventory, the caller scan or the gate name check: those run too,
             # whatever else the path selects (no other rule sees a renamed test or a new call).
             result.gateway_inventory = True
-        if path not in TRUSTED_PROSE and any(
-                path == p or (p.endswith("/") and path.startswith(p)) for p in TRUSTED_PREFIXES):
+        if path in SCOPED_WORKFLOWS:
+            scope = SCOPED_WORKFLOWS[path]
+            result.tooling = True
+            if scope != "tooling-only":
+                result.clean = True
+            if scope == "conn-server-checks":
+                result.server = True
+                result.server_packages.add("")
+            elif scope == "conn-server-ci":
+                result.server_release = True
+            elif scope == "conn-gpui":
+                result.core.add("")
+                result.gpui = True
+                result.gpui_scripts = True
+            elif scope == "conn-checks":
+                result.gateway_api = result.contracts = result.typescript = result.decode_check = True
+                result.bundle = result.panel_starter = result.overlay = result.conn_docs = True
+                result.panels.update(panel_folders(root))
+            elif scope == "conn-ios":
+                result.ios = True
+                result.ios_rust = True
+            elif scope == "macos-ipc":
+                result.macos_ipc = True
+        elif path.startswith(TRUSTED_TEST_PREFIXES) and path.endswith(".py"):
+            # Test-only edits in tools/ci-plan/ or monorepo/ verify in tooling + always-on lint
+            # without forcing a 31-job cold run. github.py still blocks proof reuse for them.
+            result.tooling = True
+            continue
+        elif path not in TRUSTED_PROSE and any(
+                path == p or (p.endswith("/") and path.startswith(p)) for p in FULL_TRUSTED_PREFIXES):
             result.full.append(f"CI definition or selector changed: {path}")
             result.clean = True
         if path.startswith(".github/"):
@@ -732,6 +803,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if path in SERVER_RELEASE_WORKFLOWS:
             # tools/check.sh compares its toolchain pin; the release itself is not CI's.
             result.server = True
+            result.server_packages.add("")
             if not under(path, "conn"):
                 result.orbit_paths.add(path)
                 continue
@@ -752,8 +824,9 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             if api_input:
                 result.gateway_api = True
                 if path == GATEWAY_API_DOCUMENT:
-                    # The generator's input: what conn-gateway-api's users build from.
-                    seeds.add(GATEWAY_API)
+                    # Pin-only doc edits check conn-gateway-api's own generation & contract tests
+                    # without fanning out to GPUI/iOS/Server unless generated src/ also changes.
+                    own.add(GATEWAY_API)
                     surfaced.append(path)
             if path.startswith(DOCUMENT_SOURCES) and not inert:
                 result.contracts = result.gateway_api = result.typescript = True
@@ -807,21 +880,24 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         # embedded signing/release scripts in orbit-agent) must see it in plan.py too.
         if path in orbit_included_by(root):
             result.orbit_paths.add(path)
-        # A Rust crate that includes this path at compile time builds and tests again, whatever
-        # other rule (a panel's, an inert one) the path also matches.
+        # A Rust crate that reads this path at compile time builds and tests again, whatever
+        # other rule (a panel's, an inert one) the path also matches. Reads from tests only run
+        # that package's own check without fanning out to dependents.
+        tests_only = test_readers(root).get(path, set())
         for source in sorted(included_by(root).get(path, ())):
             ws = next((w for w in CONN_WORKSPACES if under(source, w.dir)), None)
             package = graph().package_of(ws.key, source) if ws is not None else None
             if package is None:
                 result.full.append(f"included by {source}, outside every Conn package: {path}")
                 continue
-            seeds.add(package)
+            (own if source in tests_only else seeds).add(package)
             surfaced.append(path)
         if path in CONN_ALL:
             whole.update(ws.key for ws in CONN_WORKSPACES)
             result.panels.update(panel_folders(root))
             result.bundle = result.panel_starter = result.overlay = result.conn_docs = True
-            result.ios = result.server = True
+            result.ios = result.ios_rust = result.server = True
+            result.server_packages.add("")
             hit = True
         if path in CONN_WIDE:
             whole.update(ws.key for ws in CONN_WORKSPACES)
@@ -831,11 +907,19 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             hit = True
         if path.startswith("conn/apps/server/helpers/sdk-host/"):
             result.server = result.server_release = True
+            result.server_packages.add("")
             hit = True
         if path.startswith("conn/apps/server/fixtures/sessions/"):
             result.decode_check = True
             hit = True
-        if path.startswith(GATEWAY_API + "/"):
+        if path in GATEWAY_API_PIN_FILES:
+            # Pin files (openapi.source, tests/openapi.sha256) are checked by the API contract job;
+            # they do not change library code unless src/types.rs or src/ops.rs also changes.
+            own.add(GATEWAY_API)
+            result.gateway_api = True
+            surfaced.append(path)
+            hit = True
+        elif path.startswith(GATEWAY_API + "/"):
             result.gateway_api = True
         if negative_proof_reader(path):
             # conn-orbit's readers that the negative proofs build and run: their own check runs too.
@@ -884,6 +968,14 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             result.overlay = True
         if path.startswith("conn/apps/ios/") and not is_prose(path):
             result.ios = True
+            swift_or_script_only = (
+                (path.startswith(IOS_SWIFT_ONLY_PREFIXES) and path.endswith(".swift"))
+                or path in IOS_SCRIPT_ONLY_FILES
+                or path.startswith("conn/apps/ios/scripts/thread-qa/")
+                or (path.startswith("conn/apps/ios/scripts/test_") and path.endswith(".py"))
+            )
+            if not swift_or_script_only:
+                result.ios_rust = True
             surfaced.append(path)
             hit = True
         if path.startswith("conn/docs/"):
@@ -925,9 +1017,13 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
     if own:
         g = graph()
         core = g.members["conn-core"]
+        srv = g.members["conn-server"]
         result.core |= {core[f] for f in own if f in core}
         result.gpui |= bool(own & set(g.members["conn-desktop"]))
-        result.server |= bool(own & set(g.members["conn-server"]))
+        srv_own = {srv[f] for f in own if f in srv}
+        if srv_own:
+            result.server = True
+            result.server_packages |= srv_own
         result.gateway_api |= bool(own & set(g.members["conn-gateway-api"]))
         result.decode_check |= bool(own & set(g.members["conn-decode-check"]))
     if seeds or whole:
@@ -943,12 +1039,22 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         else:
             result.core |= {core[f] for f in affected if f in core}
         result.gpui |= bool(affected & set(g.members["conn-desktop"]))
-        result.server |= bool(affected & set(g.members["conn-server"]))
+        srv = g.members["conn-server"]
+        if "conn-server" in whole:
+            result.server = True
+            result.server_packages.add("")
+        else:
+            srv_affected = {srv[f] for f in affected if f in srv}
+            if srv_affected:
+                result.server = True
+                result.server_packages |= srv_affected
         result.gateway_api |= bool(affected & set(g.members["conn-gateway-api"]))
         result.decode_check |= bool(affected & set(g.members["conn-decode-check"]))
         # The committed Swift bindings are generated from conn-ffi's build, not its tests.
         built = g.built(seeds | {f for key in whole for f in g.members[key]})
-        result.ios |= CONN_FFI in built or "conn-core" in whole
+        if CONN_FFI in built or "conn-core" in whole:
+            result.ios = True
+            result.ios_rust = True
     result.server_release |= result.server
     # tools/check.sh --group rust runs decode-check itself; the standalone job is for the rest.
     result.decode_check &= not result.server

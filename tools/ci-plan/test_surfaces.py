@@ -126,11 +126,11 @@ class SelectorTests(unittest.TestCase):
 
     def test_every_gateway_api_file_reaches_its_users(self):
         # conn-orbit and conn-server use the library by path, and the generator writes that
-        # library's checked-in src/. So the shared runtime sources, the generator, its inputs, its
-        # tests, prose, manifest and lockfile all reach both clients and the server.
+        # library's checked-in src/. Runtime sources, generator, operations.txt, tests, prose,
+        # manifest and lockfile reach both clients and the server.
         for path in (f"{API}/src/ops.rs", f"{API}/src/held_session.rs", f"{API}/src/lib.rs",
                      f"{API}/Cargo.toml", f"{API}/src/bin/gen.rs", f"{API}/operations.txt",
-                     f"{API}/openapi.source", f"{API}/tests/held_session.rs", f"{API}/tests/pin.rs",
+                     f"{API}/tests/held_session.rs", f"{API}/tests/pin.rs",
                      f"{API}/README.md", f"{API}/CONTRACT.md", f"{API}/Cargo.lock"):
             with self.subTest(path):
                 result = self.select(path)
@@ -144,13 +144,25 @@ class SelectorTests(unittest.TestCase):
                                                  "conn-server-ci", "conn-ios"} | ({"tooling"} if light else set()))
                 self.assertFalse(result.full or result.unknown)
                 self.assertEqual(result.orbit_paths, set())
+        # Pin-only files (openapi.source, tests/openapi.sha256) never change compiled library code;
+        # they run the Gateway API contract check without fanning out to GPUI, iOS, or Server.
+        for pin_path in (f"{API}/openapi.source", f"{API}/tests/openapi.sha256"):
+            with self.subTest(pin_path):
+                result = self.select(pin_path)
+                self.assertTrue(result.gateway_api)
+                self.assertEqual(result.core, set())
+                self.assertFalse(result.server or result.gpui or result.ios or result.full or result.unknown)
+                self.assertEqual(result.jobs(), {"conn-checks"})
+                self.assertEqual(result.orbit_paths, set())
 
-    def test_the_generators_document_reaches_the_gateway_api_users(self):
-        # openapi.source names docs/openapi.json: the generator's third input.
+    def test_the_generators_document_checks_gateway_api_without_client_fanout(self):
+        # docs/openapi.json pins the API contract (verified by conn-checks / api); when a real
+        # generated wire type changes, src/types.rs or src/ops.rs changes too and fans out to users.
         result = self.select("docs/openapi.json")
-        self.assertEqual(result.core, {"conn-orbit", "conn-ffi"})
-        self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
-        self.assertFalse(result.contracts or result.full)
+        self.assertTrue(result.gateway_api)
+        self.assertEqual(result.core, set())
+        self.assertFalse(result.server or result.gpui or result.ios or result.contracts or result.full)
+        self.assertEqual(result.jobs(), {"conn-checks", "tooling"})
         self.assertEqual(result.orbit_paths, {"docs/openapi.json"})
 
     def test_docs_beside_a_gateway_api_change_neither_narrow_nor_widen(self):
@@ -527,16 +539,19 @@ class SelectorTests(unittest.TestCase):
                 self.assertIn("tooling", result.jobs())
                 self.assertTrue(result.conn_jobs()["static_php"])
                 self.assertFalse(result.full)
-        # The called workflow is a CI definition: every check, cold.
+        # The called workflow is trusted (proof reuse disabled via github.TRUSTED), and scoped to
+        # its own check job (cold) plus tooling (workflow invariant tests).
         self.assertIn(".github/workflows/macos-ipc.yml", surfaces.TRUSTED_PREFIXES)
         result = self.select(".github/workflows/macos-ipc.yml")
-        self.assertTrue(result.full and result.macos_ipc and result.static_php)
+        self.assertTrue(result.macos_ipc and result.clean and result.tooling and result.release_tools)
+        self.assertFalse(result.full)
+        self.assertEqual(result.jobs(), {"macos-ipc", "tooling"})
         mixed = self.select("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift", "tools/static-php/build.py",
                             "conn/apps/server/tools/release/workflows.test.mjs")
         self.assertEqual(mixed.jobs(), {"macos-ipc", "tooling"})
         everything = surfaces.everything(self.root, "all")
         self.assertTrue(everything.macos_ipc and everything.static_php)
-        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"rust", "nats", "macos-agent", "docs", "swamp", "station-linux"})
+        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "swamp", "station-linux"})
         self.assertFalse(self.select("apps/other/x.txt").macos_ipc)
 
     def test_every_workflow_file_runs_the_release_tool_suite(self):
@@ -579,12 +594,34 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(self.select("conn/tools/design-labs/x.html").jobs(), set())
 
     def test_ci_definitions_selector_and_import_record_verify_everything_clean(self):
-        for path in (".github/workflows/ci.yml", ".github/workflows/conn-checks.yml",
+        for path in (".github/workflows/ci.yml",
                      "tools/ci-plan/gate.py", "monorepo/import.json", "monorepo/check.py"):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertTrue(result.full and result.clean and result.tooling)
                 self.assertEqual(result.jobs(), everything(self.root, "").jobs())
+        # Called workflows run their own check job clean + tooling (not unrelated products).
+        for path, expected_jobs in (
+            (".github/workflows/conn-checks.yml", {"conn-checks", "tooling"}),
+            (".github/workflows/conn-gpui-checks.yml", {"conn-gpui", "tooling"}),
+            (".github/workflows/conn-server-checks.yml", {"conn-server-checks", "conn-server-ci", "tooling"}),
+            (".github/workflows/conn-server-ci.yml", {"conn-server-ci", "tooling"}),
+            (".github/workflows/conn-ios-checks.yml", {"conn-ios", "tooling"}),
+            (".github/workflows/macos-ipc.yml", {"macos-ipc", "tooling"}),
+            (".github/workflows/apple-signing-inputs.yml", {"tooling"}),
+        ):
+            with self.subTest(scoped=path):
+                result = self.select(path)
+                self.assertFalse(result.full)
+                self.assertEqual(result.clean, path != ".github/workflows/apple-signing-inputs.yml")
+                self.assertTrue(result.tooling and result.release_tools)
+                self.assertEqual(result.jobs(), expected_jobs)
+        # Trusted test files run tooling only (never fan out to full cold product builds).
+        for path in ("tools/ci-plan/test_plan.py", "tools/ci-plan/test_workflows.py", "monorepo/test_check.py"):
+            with self.subTest(test_file=path):
+                result = self.select(path)
+                self.assertFalse(result.full or result.clean)
+                self.assertEqual(result.jobs(), {"tooling"})
         result = self.select(".github/workflows/static-php.yml")
         self.assertEqual((result.jobs(), result.clean), ({"tooling"}, False))
 
@@ -669,13 +706,15 @@ class SelectorTests(unittest.TestCase):
                 result = self.select(path)
                 self.assertTrue(result.full and result.clean, path)
                 self.assertEqual(result.jobs(), everything(self.root, "").jobs())
-        # Beside a trusted input (a mixed diff), every check still runs cold.
+        # Beside a full-trusted input (a mixed diff), every check still runs cold.
         for paths in (("monorepo/README.md", "monorepo/check.py"),
-                      ("monorepo/README.md", ".github/workflows/conn-ios-checks.yml"),
                       ("monorepo/README.md", "tools/ci-plan/surfaces.py")):
             with self.subTest(paths=paths):
                 result = self.select(*paths)
                 self.assertTrue(result.full and result.clean)
+        # Beside a scoped workflow, its own check runs cold plus tooling.
+        scoped = self.select("monorepo/README.md", ".github/workflows/conn-ios-checks.yml")
+        self.assertEqual((scoped.jobs(), scoped.clean, bool(scoped.full)), ({"conn-ios", "tooling"}, True, False))
 
     def test_the_prose_patterns_catch_only_the_named_files(self):
         for path in ("conn/apps/ios/README.md", "conn/apps/ios/CHANGES.md", "conn/apps/ios/docs/features.md",
@@ -716,7 +755,38 @@ class SelectorTests(unittest.TestCase):
 
     def test_everything_selects_every_conn_job(self):
         jobs = everything(self.root, "").jobs()
-        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"rust", "nats", "macos-agent", "docs", "swamp", "station-linux"})
+        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "swamp", "station-linux"})
+
+    def test_ios_swift_only_skips_rust_bindings_while_rust_or_project_edits_run_them(self):
+        for path in ("conn/apps/ios/Conn/ThreadView.swift",
+                     "conn/apps/ios/ConnTests/PrettyJSONTests.swift",
+                     "conn/apps/ios/ConnUITests/AppTests.swift",
+                     "conn/apps/ios/scripts/thread-qa/check.py"):
+            with self.subTest(swift_only=path):
+                result = self.select(path)
+                self.assertTrue(result.ios)
+                self.assertFalse(result.ios_rust)
+                self.assertFalse(result.conn_jobs()["conn_ios_rust"])
+        for path in ("conn/crates/conn-ffi/src/lib.rs",
+                     "conn/apps/ios/project.yml",
+                     "conn/apps/ios/ConnCore/Generated/conn_ffi.swift",
+                     "conn/apps/ios/scripts/build-core.sh",
+                     "conn/apps/ios/scripts/ios-bindings.sh"):
+            with self.subTest(needs_rust=path):
+                result = self.select(path)
+                self.assertTrue(result.ios and result.ios_rust)
+                self.assertTrue(result.conn_jobs()["conn_ios_rust"])
+
+    def test_conn_server_package_scoping_narrows_crate_edits_and_keeps_workspace_wide_full(self):
+        # A change to conn-server (leaf binary crate) scopes server_packages to conn-server alone.
+        leaf = self.select("conn/apps/server/crates/conn-server/src/main.rs")
+        self.assertTrue(leaf.server)
+        self.assertEqual(leaf.server_packages, {"conn-server"})
+        self.assertEqual(leaf.conn_jobs()["conn_server_packages"], "conn-server")
+        # Workspace-wide files run the entire server workspace (--workspace).
+        wide = self.select("conn/apps/server/Cargo.lock")
+        self.assertTrue(wide.server)
+        self.assertEqual(wide.conn_jobs()["conn_server_packages"], "--workspace")
 
     def test_orbit_embedded_conn_scripts_reach_orbit_paths_and_gpui_scripts_stay_known(self):
         agent_dir = self.root / "crates/agent/src/macos"

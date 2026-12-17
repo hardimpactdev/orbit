@@ -40,6 +40,62 @@ INCLUDE = re.compile(
     r'\binclude_(?:str|bytes)!\s*\(\s*'
     r'(?:(concat!\s*\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*))?"([^"\\]+)"'
 )
+DOC_LINE = re.compile(r'^\s*//[!/](.*)$')
+DOC_INCLUDE = re.compile(r'#\[doc\s*=\s*(?:include_str!|[^\]]*```)')
+BLOCK_DOC = re.compile(r'/\*[*!][\s\S]*?\*/')
+NON_RUST_DOC_TAGS = frozenset({
+    "text", "txt", "plain", "sh", "bash", "shell", "zsh", "console",
+    "json", "yaml", "yml", "toml", "sql", "html", "css", "js", "ts",
+    "md", "markdown", "diff", "xml", "http", "ini", "csv", "mermaid",
+    "ignore",
+})
+
+
+def has_rust_doctests(root, folder):
+    """True if `folder` has a doc comment with an executable/compiled Rust code block.
+
+    Falls back to True when `folder` has no `.rs` files on disk (synthetic unit-test metadata)."""
+    base = Path(root) / folder
+    if not base.is_dir():
+        return True
+    sources = list(base.rglob("*.rs"))
+    if not sources:
+        return True
+    for source in sources:
+        try:
+            text = source.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if DOC_INCLUDE.search(text):
+            return True
+        for block in BLOCK_DOC.finditer(text):
+            if "```" in block.group(0):
+                return True
+        in_fence = False
+        prev_blank_doc = False
+        for line in text.splitlines():
+            m = DOC_LINE.match(line)
+            if not m:
+                in_fence = False
+                prev_blank_doc = False
+                continue
+            body = m.group(1)
+            stripped = body.strip()
+            if stripped.startswith("```"):
+                if in_fence:
+                    in_fence = False
+                else:
+                    in_fence = True
+                    tags = {t.strip().lower() for t in re.split(r"[,\s]+", stripped[3:]) if t.strip()}
+                    if not (tags & NON_RUST_DOC_TAGS):
+                        return True
+                prev_blank_doc = False
+                continue
+            if not in_fence:
+                if prev_blank_doc and body.startswith("     ") and stripped:
+                    return True
+                prev_blank_doc = stripped == ""
+    return False
 
 
 def run(*args, cwd=None):
@@ -100,8 +156,9 @@ class Workspace:
         }
         self.paths = dict(self.members.values())
         self.doctests = {
-            name for pk, (name, _) in self.members.items()
+            name for pk, (name, folder) in self.members.items()
             if any(target["doctest"] for target in packages[pk].get("targets", []))
+            and has_rust_doctests(root, folder)
         }
         self.normal = defaultdict(set)
         self.dev = defaultdict(set)
@@ -243,7 +300,10 @@ def plan(current, base, changed, full=False):
         sources.add("orbit-gateway")
         release.add("orbit-gateway")
     all_tests = bool(changed & (CONFIG | TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}))
-    all_tests |= full or any(p.startswith("tools/ci-plan/") for p in changed)
+    all_tests |= full or any(
+        p.startswith("tools/ci-plan/") and not PurePosixPath(p).name.startswith("test_")
+        for p in changed
+    )
     if any(p.startswith(NODE_FILES) and not p.endswith(".md") for p in changed):
         sources.add(AGENT)
     if all_tests:
@@ -319,15 +379,16 @@ def changed_paths(root, base):
 
 def orbit_jobs(result):
     outputs = result.outputs()
+    rust = outputs["rust"] or outputs["core_yaml_nightly"]
     return {job for job, run in (
-        ("rust", outputs["rust"] or outputs["core_yaml_nightly"]), ("nats", bool(outputs["nats_packages"])),
+        ("rust", rust), ("rust-clippy", rust), ("nats", bool(outputs["nats_packages"])),
         ("macos-agent", outputs["macos_agent"]), ("docs", outputs["docs"]), ("swamp", outputs["swamp"]),
     ) if run}
 
 
 def outputs(orbit, selection):
     """Everything the CI workflow reads. `selected` is the only list of check jobs that run."""
-    selected = sorted(orbit_jobs(orbit) | selection.jobs())
+    selected = sorted(orbit_jobs(orbit) | selection.jobs() | {"lint"})
     assert set(selected) <= set(surfaces.CHECK_JOBS), selected
     result = {
         **orbit.outputs(),

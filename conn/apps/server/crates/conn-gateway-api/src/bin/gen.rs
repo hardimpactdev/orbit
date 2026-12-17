@@ -110,11 +110,13 @@ fn run() -> Result<()> {
 
     let model = Model::build(&document, &listed, ADDED_FIELDS)?;
     let types = model.types_rs()?;
-    let ops = model.ops_rs(&digest, &listed)?;
+    let ops = model.ops_rs(&listed)?;
+    let pin = format!("{digest}\n");
 
     let outputs = [
         (root.join("src/types.rs"), types),
         (root.join("src/ops.rs"), ops),
+        (root.join("tests/openapi.sha256"), pin),
     ];
     if check {
         let stale: Vec<String> = outputs
@@ -137,7 +139,9 @@ fn run() -> Result<()> {
         for (path, text) in &outputs {
             std::fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))?;
         }
-        println!("conn-gateway-api: wrote src/types.rs and src/ops.rs ({digest})");
+        println!(
+            "conn-gateway-api: wrote src/types.rs, src/ops.rs and tests/openapi.sha256 ({digest})"
+        );
     }
     Ok(())
 }
@@ -543,13 +547,8 @@ impl Model {
         ))
     }
 
-    fn ops_rs(&self, digest: &str, listed: &Listed) -> Result<String> {
+    fn ops_rs(&self, listed: &Listed) -> Result<String> {
         let mut code = String::new();
-        let _ = writeln!(
-            code,
-            "/// sha256 of the Gateway document this code comes from (`openapi.source`)."
-        );
-        let _ = writeln!(code, "pub const OPENAPI_SHA256: &str = {digest:?};");
         let _ = writeln!(code, "/// The `operationId` of every generated operation.");
         let ids: Vec<String> = self
             .operations

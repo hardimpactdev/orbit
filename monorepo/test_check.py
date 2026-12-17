@@ -553,7 +553,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 orbit, conn = check.selection([path])
                 # Checks: the contracts lane, the API lane, the panels lane's TypeScript step, Swamp.
                 out = check.ci_plan.outputs(orbit, conn)
-                self.assertEqual(json.loads(out["selected"]), ["conn-checks", "swamp"])
+                self.assertEqual(json.loads(out["selected"]), ["conn-checks", "lint", "swamp"])
                 self.assertEqual((out["conn_contracts"], out["conn_gateway_api"], out["conn_typescript"]),
                                  (True, True, True))
                 # Releases: none, whatever the publishing switch says.
@@ -709,17 +709,18 @@ class SelectorOnRealGraphs(unittest.TestCase):
         generator = (ROOT / api / "src/bin/gen.rs").read_text()
         inputs = set(re.findall(r'read_text\(&root\.join\("([^"]+)"\)\)', generator))
         self.assertEqual(inputs, {"openapi.source", "operations.txt"})
-        # What it writes is the library its users build.
+        # What it writes is the library its users build plus the test-only OpenAPI digest pin.
         outputs = set(re.findall(r'root\.join\("([^"]+)"\)', generator)) - inputs
-        self.assertEqual(outputs, {"src/ops.rs", "src/types.rs"})
+        self.assertEqual(outputs, {"src/ops.rs", "src/types.rs", "tests/openapi.sha256"})
         named = re.search(r'^document = "([^"]+)"', (ROOT / api / "openapi.source").read_text(), re.M)[1]
         self.assertEqual(os.path.normpath(f"{api}/{named}"), surfaces.GATEWAY_API_DOCUMENT)
         # Every file on disk in the crate (new, untracked sources included), the generator and its inputs.
         files = {str(path.relative_to(ROOT)) for path in (ROOT / api).rglob("*")
                  if path.is_file() and "target" not in path.relative_to(ROOT / api).parts}
         self.assertTrue({f"{api}/src/bin/gen.rs", f"{api}/src/held_session.rs", f"{api}/tests/held_session.rs",
-                         *(f"{api}/{name}" for name in inputs)} <= files)
-        for path in sorted(files):
+                         f"{api}/tests/openapi.sha256", *(f"{api}/{name}" for name in inputs)} <= files)
+        pin_files = set(surfaces.GATEWAY_API_PIN_FILES)
+        for path in sorted(files - pin_files):
             with self.subTest(path):
                 result = select(path)
                 self.assertEqual(heavy(result), users)
@@ -727,12 +728,24 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
                 self.assertFalse(result.full or result.unknown)
                 self.assertEqual(result.orbit_paths, set())
+        # Pin-only files (openapi.source, tests/openapi.sha256) never alter compiled library code,
+        # so they select conn-checks (gateway_api) without fanning out to GPUI, iOS, or Server.
+        for path in sorted(pin_files):
+            with self.subTest(pin=path):
+                result = select(path)
+                self.assertEqual(heavy(result), {"conn-checks"})
+                self.assertTrue(result.gateway_api)
+                self.assertEqual(result.core, set())
+                self.assertFalse(result.server or result.gpui or result.ios or result.full or result.unknown)
+                self.assertEqual(result.orbit_paths, set())
         # So Orbit plans nothing and releases nothing for them (one planner run for all).
         orbit, _ = check.selection(sorted(files))
         self.assertEqual((orbit.packages, orbit.releases), ([], []))
         result = select(surfaces.GATEWAY_API_DOCUMENT)
-        self.assertEqual(heavy(result), users)
-        self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
+        self.assertEqual(heavy(result), {"conn-checks"})
+        self.assertTrue(result.gateway_api)
+        self.assertEqual(result.core, set())
+        self.assertFalse(result.server or result.gpui or result.ios)
         # Orbit's API document releases the Gateway alone, as before: the agent deploys independently.
         orbit, _ = check.selection([surfaces.GATEWAY_API_DOCUMENT])
         self.assertEqual(orbit.releases, ["orbit-gateway"])
@@ -1096,7 +1109,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         out = check.ci_plan.outputs(orbit, selection)
         self.assertEqual((json.loads(out["selected"]), out["releases"], out["nats_packages"], out["macos_agent"],
                           out["tooling_checks"], out["gateway_inventory"]),
-                         (["rust", "tooling"], "[]", "", False, False, True))
+                         (["lint", "rust", "rust-clippy", "tooling"], "[]", "", False, False, True))
         # The library stays conservative (its dependents and both binaries) and runs the updater's check.
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/lib.rs"})
         out = check.ci_plan.outputs(orbit, selection)

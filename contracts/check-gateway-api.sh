@@ -447,21 +447,25 @@ negative_targets
 negative_target="$negative_root/conn-gateway-api"
 
 # only_digest_changed <step> <copy>: nothing is generated for a `contract` id, so the copy's
-# regenerated src/ differs from the checkout's only in the pinned digest.
+# regenerated src/ is byte-identical to the checkout's and only tests/openapi.sha256 changes.
 only_digest_changed() {
-  python3 -I - "$crate/src" "$2/src" "$(sha "$repo/docs/openapi.json")" "$(sha "$2/../../../../../docs/openapi.json")" <<'EOF2' ||
+  python3 -I - "$crate" "$2" "$(sha "$repo/docs/openapi.json")" "$(sha "$2/../../../../../docs/openapi.json")" <<'EOF2' ||
 import os, sys
 before, after, old, new = sys.argv[1:5]
+before_src, after_src = os.path.join(before, "src"), os.path.join(after, "src")
 def files(root):
     return sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs)
-assert files(before) == files(after), "the regenerated src/ has other files"
-for name in files(before):
-    a = open(os.path.join(before, name), encoding="utf-8").read()
-    b = open(os.path.join(after, name), encoding="utf-8").read()
-    assert a.replace(old, new) == b, f"src/{name} changed beyond the digest"
+assert files(before_src) == files(after_src), "the regenerated src/ has other files"
+for name in files(before_src):
+    a = open(os.path.join(before_src, name), encoding="utf-8").read()
+    b = open(os.path.join(after_src, name), encoding="utf-8").read()
+    assert a == b, f"src/{name} changed when only the digest should have"
+pin_before = open(os.path.join(before, "tests", "openapi.sha256"), encoding="utf-8").read().strip()
+pin_after = open(os.path.join(after, "tests", "openapi.sha256"), encoding="utf-8").read().strip()
+assert pin_before == old and pin_after == new, f"tests/openapi.sha256 did not move from {old} to {new}"
 EOF2
     fail "$1: regeneration changed generated code, not only the digest"
-  echo "   regenerated: only the pinned digest changed"
+  echo "   regenerated: only tests/openapi.sha256 changed"
 }
 
 say "5a. retyping PUT /conn/me/profile's profile (a generated operation) fails the drift gate"
