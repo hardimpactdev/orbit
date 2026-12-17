@@ -67,13 +67,30 @@ fn span(app: &ConnApp) -> std::ops::Range<usize> {
     range
 }
 
+fn wait_until(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    what: &str,
+    mut ready: impl FnMut(&ConnApp, &gpui_kit::App) -> bool,
+) {
+    // Under allow_parking(), cx.condition enforces a 3 s real-time deadline that flakes under
+    // parallel SQLite load. Pump the parked scheduler up to 15 s and name the timed-out wait.
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        if cx.read(|cx| ready(app.read(cx), cx)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
 async fn navigate(cx: &mut TestAppContext, app: &Entity<ConnApp>, action: HistoryAction) {
     cx.update(|cx| app.update(cx, |app, cx| app.navigate_history(THREAD, &action, cx)));
-    cx.condition(app, |app, _| {
+    wait_until(cx, app, "history navigation to settle", |app, _| {
         app.selected_timeline()
             .is_some_and(|t| !t.loading_earlier && !t.loading_newer)
-    })
-    .await;
+    });
 }
 
 #[gpui_kit::test]
@@ -89,8 +106,9 @@ async fn offline_pages_return_after_eviction_and_new_events(cx: &mut TestAppCont
             app.select_thread(THREAD, cx);
         })
     });
-    cx.condition(&app, |app, _| !entry_ids(app, THREAD).is_empty())
-        .await;
+    wait_until(cx, &app, "initial thread entries to load", |app, _| {
+        !entry_ids(app, THREAD).is_empty()
+    });
     cx.read(|cx| {
         let first = span(app.read(cx));
         assert_eq!(first.end, 640);
@@ -106,10 +124,9 @@ async fn offline_pages_return_after_eviction_and_new_events(cx: &mut TestAppCont
             app.navigate_history(THREAD, &HistoryAction::Prompt("item-320".into()), cx);
         })
     });
-    cx.condition(&app, |app, _| {
+    wait_until(cx, &app, "prompt jump to item-320", |app, _| {
         entry_ids(app, THREAD).iter().any(|id| id == "item-320")
-    })
-    .await;
+    });
     let saved = ReadingPosition {
         item: "item-320".into(),
         offset: px(11.),
@@ -141,10 +158,9 @@ async fn offline_pages_return_after_eviction_and_new_events(cx: &mut TestAppCont
             app.select_thread(THREAD, cx);
         })
     });
-    cx.condition(&app, |app, cx| {
+    wait_until(cx, &app, "saved reading position to restore", |app, cx| {
         app.chat.read(cx).reading_position().as_ref() == Some(&saved)
-    })
-    .await;
+    });
     let mut current = cx.read(|cx| span(app.read(cx)));
     assert!(
         current.contains(&320) && current.end < 640,

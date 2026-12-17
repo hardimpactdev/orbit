@@ -200,6 +200,11 @@ impl Tokens {
 }
 
 /// Core geometric constants from `nckrtl-shell-design` (DesignKit / ChatGPT-desktop shell).
+///
+/// Exposed top inner-shell corners use `24.0px` (`conn_ui::chrome::SHELL_TOP_CORNER_PX`,
+/// concentric with `32px` pill toolbars at `8px` padding), while exposed bottom inner-shell
+/// corners use `shell_corner_px` (`14.0px = window_radius_px - shell_inset_px`) so they sit
+/// concentrically inside macOS's native outer `NSWindow` corner mask; joined seams stay `0px`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellGeometry {
     pub window_radius_px: f32,

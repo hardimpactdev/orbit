@@ -99,6 +99,9 @@ pub struct NodeState {
     /// The [`crate::runtimes::NodeRuntimes::digest`] of the PHP and Bun minors the node's app roles install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtimes: Option<String>,
+    /// The [`crate::station::StationIdentity::digest`] of the active Station installed on this node, when pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<String>,
     /// The IPv4 address of the node's Instance bridge (no prefix length), when the node has one. The Gateway compares
     /// it with the bridge address the websocket listener and each database server last bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +240,7 @@ mod tests {
             role_settings: None,
             pki: None,
             runtimes: None,
+            station: None,
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
@@ -381,5 +385,23 @@ mod tests {
         assert_eq!(back, s);
         assert!(back.tool_updates.contains_key("brew"));
         assert!(back.tool_updates["brew"].is_empty());
+    }
+
+    #[test]
+    fn station_digest_is_optional_in_node_state() {
+        let mut s = state();
+        let older = serde_json::to_value(&s).unwrap();
+        assert!(older.get("station").is_none());
+        assert_eq!(serde_json::from_value::<NodeState>(older).unwrap(), s);
+
+        let id = crate::station::StationIdentity {
+            commit: "a".repeat(40),
+            sha256: "b".repeat(64),
+            bytes: 1024,
+        };
+        s.station = Some(id.digest());
+        let report = serde_json::to_value(&s).unwrap();
+        assert_eq!(report["station"], id.digest());
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
     }
 }

@@ -79,6 +79,9 @@ pub(crate) struct PendingSends {
     store: Option<Outbox>,
     /// The outbox's entries for the current account, in send order, as last read.
     entries: Vec<OutboxEntry>,
+    /// Monotonic counter bumped on every local outbox mutation or reload so an off-thread
+    /// delivery reload never clobbers a message enqueued/edited/cancelled in the meantime.
+    revision: u64,
     /// The entries this process is dispatching now.
     delivering: HashSet<String>,
     /// When the scheduled retry wake fires (Unix ms), if one is scheduled.
@@ -134,6 +137,7 @@ impl PendingSends {
             self.path = path;
             self.store = None;
             self.entries.clear();
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -159,6 +163,7 @@ impl PendingSends {
         // Another account's messages are not this one's to show or send.
         self.store = None;
         self.entries.clear();
+        self.revision = self.revision.wrapping_add(1);
         let opened = (|| {
             if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
                 std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
@@ -202,6 +207,7 @@ impl PendingSends {
         } else if !open {
             self.store = None;
             self.entries.clear();
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -209,7 +215,10 @@ impl PendingSends {
     fn reload(&mut self) {
         if let Some(store) = &self.store {
             match crate::live::RT.block_on(store.list_account()) {
-                Ok(entries) => self.entries = entries,
+                Ok(entries) => {
+                    self.entries = entries;
+                    self.revision = self.revision.wrapping_add(1);
+                }
                 Err(err) => eprintln!("outbox: read failed: {err}"),
             }
         }
@@ -425,6 +434,7 @@ impl ConnApp {
             .block_on(scoped.enqueue(message))
             .map_err(|err| format!("Could not save the message on this device: {err}"))?;
         self.sends.entries.push(entry.clone());
+        self.sends.revision = self.sends.revision.wrapping_add(1);
         // A row for it shows once the send is slow; wake then to draw it.
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SLOW_SEND_AFTER).await;
@@ -569,6 +579,7 @@ impl ConnApp {
             let scoped = store.for_scope(head.scope.clone());
             let reload_store = store.clone();
             let reload_account = store.scope().account.clone();
+            let start_rev = self.sends.revision;
             let message_id = head.message_id.clone();
             let thread_id = head.thread_id.clone();
             let task = crate::live::RT.spawn(async move {
@@ -606,6 +617,7 @@ impl ConnApp {
                         Err(err) => eprintln!("outbox: delivery failed: {err}"),
                     }
                     if let Some(entries) = reloaded_entries
+                        && app.sends.revision == start_rev
                         && app
                             .sends
                             .store
@@ -613,6 +625,7 @@ impl ConnApp {
                             .is_some_and(|s| s.scope().account == reload_account)
                     {
                         app.sends.entries = entries;
+                        app.sends.revision = app.sends.revision.wrapping_add(1);
                     } else {
                         app.sends.reload();
                     }

@@ -902,6 +902,7 @@ mod tests {
             "DROP TABLE database_user_reservations".to_owned(),
             "DROP TABLE conn_port_reservations".to_owned(),
             "DROP TABLE route_edge_caches".to_owned(),
+            "DROP TABLE IF EXISTS macos_app_deliveries".to_owned(),
             "DROP TABLE release_publications".to_owned(),
             "DROP TABLE release_artifact_storage".to_owned(),
             "DROP TABLE project_previous_defaults".to_owned(),

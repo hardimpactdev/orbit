@@ -1,0 +1,1283 @@
+//! Hub-internal automatic macOS `.app` bundle delivery over UpCloud S3 + `macos.app_install`.
+//!
+//! Strictly error-isolated from Gateway releases, fleet rollouts, signing, and Polar automation:
+//! - Runs only when UpCloud S3 `release_artifact_storage` is configured and an active
+//!   `release_publications` row exists for `ArtifactKey::MacosCommander` (`macos/commander`).
+//! - Discovers eligible online enrolled macOS nodes running a managed post-baseline Technician.
+//! - Reuses `fleet::macos_node_busy` so an active signing run, Polar release, CI Scale Set job,
+//!   or agent update is never interrupted (records `deferred_busy` without burning attempts).
+//! - Skips already-converged nodes (`installed_revision == latest.revision`), backs off after 3
+//!   consecutive failures for 15 minutes (resetting immediately when a newer revision publishes),
+//!   and enforces single-flight concurrency safety via per-`(node, app)` locks, atomic DB `running`
+//!   claims, and deterministic `Idempotency-Key` receipts.
+//! - Mints a short-lived 15-minute (900s) SigV4 presigned GET URL strictly in memory right before
+//!   sealing `AppInstallOrder` to the target node's X25519 key (never persisted to SQLite or
+//!   logged unredacted), and redacts all URL query strings/credentials before storing `last_error`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use orbit_gateway_core::{
+    db::{
+        self, Status,
+        activities::{self, NewActivity},
+        idempotency::{self as idb, NewRecord},
+        macos_app_deliveries::{self, DeliveryStatus},
+        tools,
+    },
+    locks::{Key, ResourceKind},
+    operations::{self, JobError},
+    release_storage::{
+        ArtifactKey, DEFAULT_PRESIGN_TTL_SECS, PruneOptions, PublicationRecord, ReleaseManifest,
+        ReleaseStorageConfig, config as storage_config, http_client, run_prune_with_config,
+    },
+};
+use orbit_proto::{
+    action,
+    macos_app_install::{
+        AppInstallOrder, AppInstallReceipt, ApprovedMacApp, MacAppInstallScope,
+        is_valid_public_download_host, is_valid_release_version, redact_download_url,
+    },
+    macos_signing::{SignedCefRuntimeBinding, is_valid_source_commit},
+};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use crate::AppState;
+
+use super::{
+    automation::fleet::{self, NodeLockCheck},
+    macos_signing::auto::TRUSTED_BASELINE_SIGNER_COMMIT,
+};
+
+/// Short-lived SigV4 presigned GET URL TTL (15 minutes).
+pub(crate) const PRESIGN_TTL_SECS: u64 = DEFAULT_PRESIGN_TTL_SECS;
+
+/// Consecutive failed attempts for the same `desired_revision` before backoff kicks in.
+pub(crate) const MAX_IMMEDIATE_ATTEMPTS: u32 = 3;
+
+/// Backoff window after [`MAX_IMMEDIATE_ATTEMPTS`] failures for the same `desired_revision` (15m).
+pub(crate) const FAILURE_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum byte length stored in `macos_app_deliveries.last_error`.
+const MAX_STORED_ERROR_BYTES: usize = 1024;
+
+/// Maximum byte length read when falling back to S3 `manifest.json` metadata.
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+
+/// Internal Hub caller identity for `operation_idempotency_keys` (matching `fleet.rs`).
+const IDEMPOTENCY_CALLER: &str = "gateway";
+
+/// Audit command recorded in `activities` for automatic macOS app deliveries.
+const AUDIT_COMMAND: &str = "gateway:auto-app-delivery:reconcile";
+
+/// Audit path recorded alongside [`AUDIT_COMMAND`].
+const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+
+/// Error code settled when an agent returns a malformed or mismatched `AppInstallReceipt`.
+const ERROR_BAD_RECEIPT: &str = "macos_app_install.bad_receipt";
+
+/// Single-flight coalescer ensuring at most one background reconcile loop runs at a time,
+/// concurrent wakes never get dropped at loop exit, and `deferred_busy` waits wake immediately
+/// when a fresh trigger arrives.
+struct SingleFlightCoalescer {
+    in_flight: AtomicBool,
+    rerun: AtomicBool,
+    notify: Notify,
+}
+
+impl SingleFlightCoalescer {
+    const fn new() -> Self {
+        Self {
+            in_flight: AtomicBool::new(false),
+            rerun: AtomicBool::new(false),
+            notify: Notify::const_new(),
+        }
+    }
+
+    /// Tries to claim the sole in-flight worker slot.
+    ///
+    /// If another worker is already running, marks `rerun`, wakes any `deferred_busy` wait
+    /// immediately, and re-checks the slot to close the exit race without losing a wake.
+    fn try_enter(&self) -> bool {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        self.rerun.store(true, Ordering::Release);
+        self.notify.notify_one();
+        self.in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn begin_pass(&self) {
+        self.rerun.store(false, Ordering::Release);
+    }
+
+    fn rerun_requested(&self) -> bool {
+        self.rerun.load(Ordering::Acquire)
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    /// Either claims another loop iteration (keeping `in_flight == true`) or atomically releases
+    /// `in_flight` without dropping a concurrent `try_enter` wake.
+    fn should_continue_or_release(&self) -> bool {
+        if self.rerun.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        self.in_flight.store(false, Ordering::Release);
+        self.rerun.load(Ordering::Acquire)
+            && self
+                .in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+}
+
+/// Process-wide single-flight coalescing state for [`spawn_reconcile`].
+static RECONCILE_COALESCER: SingleFlightCoalescer = SingleFlightCoalescer::new();
+
+/// Deterministic Hub idempotency key for one `(app, node, commit)` delivery.
+#[must_use]
+pub(crate) fn idempotency_key(app: ApprovedMacApp, node_name: &str, commit: &str) -> String {
+    format!("auto:app-install:{}:{node_name}:{commit}", app.slug())
+}
+
+/// Exclusive in-process lock key for one `(node, app)` delivery pass.
+#[must_use]
+fn delivery_lock_key(node_name: &str, app_id: &str) -> Key {
+    Key::new(
+        ResourceKind::Extension("macos-app-delivery"),
+        format!("{node_name}:{app_id}"),
+    )
+}
+
+/// Summary of one `app_delivery::reconcile` pass (used for diagnostics and tests).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReconcileReport {
+    pub s3_configured: bool,
+    pub target_revision: Option<String>,
+    pub installed: Vec<String>,
+    pub deferred_busy: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub skipped_up_to_date: Vec<String>,
+    pub skipped_backoff: Vec<String>,
+    pub skipped_in_flight: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Internal tuning options for deterministic testing.
+#[derive(Debug, Clone)]
+pub(crate) struct ReconcileOptions<'a> {
+    /// Fixed UTC clock for deterministic tests; `None` samples `Utc::now()` fresh at every step.
+    pub now: Option<DateTime<Utc>>,
+    pub local_storage_root: Option<&'a Path>,
+    /// When `true`, runs best-effort `release_storage::run_prune_with_config` after any delivery
+    /// shifts `installed_revision` / `previous_revision` pins.
+    pub prune_on_shift: bool,
+    /// When `true`, allows fetching S3 `manifest.json` if `release_version` is absent from local
+    /// SQLite signing operations.
+    pub fetch_manifest_fallback: bool,
+}
+
+impl ReconcileOptions<'_> {
+    /// Returns the injected test clock if set, otherwise samples `Utc::now()` fresh.
+    #[must_use]
+    pub(crate) fn current_time(&self) -> DateTime<Utc> {
+        self.now.unwrap_or_else(Utc::now)
+    }
+}
+
+impl Default for ReconcileOptions<'_> {
+    fn default() -> Self {
+        Self {
+            now: None,
+            local_storage_root: None,
+            prune_on_shift: true,
+            fetch_manifest_fallback: true,
+        }
+    }
+}
+
+/// Spawns an error-isolated, single-flight background macOS app delivery reconcile pass so
+/// `automation.rs` is never blocked by long downloads or agent installs.
+///
+/// Concurrent wakes coalesce into at most one follow-up pass without losing wakes at exit. If any
+/// node was deferred due to `macos_node_busy`, waits (with no locks held) for either a lock
+/// release, an immediate fresh-trigger rerun notification, or a bounded 60s delay.
+pub(crate) fn spawn_reconcile(gateway: AppState, local_storage_root: Option<PathBuf>) {
+    if !RECONCILE_COALESCER.try_enter() {
+        return;
+    }
+
+    laravel::task::spawn(async move {
+        struct PanicGuard {
+            armed: bool,
+        }
+        impl Drop for PanicGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    RECONCILE_COALESCER
+                        .in_flight
+                        .store(false, Ordering::Release);
+                }
+            }
+        }
+        let mut guard = PanicGuard { armed: true };
+
+        loop {
+            RECONCILE_COALESCER.begin_pass();
+            let report = reconcile(&gateway, local_storage_root.as_deref()).await;
+
+            if !report.deferred_busy.is_empty() {
+                let rerun_notified = RECONCILE_COALESCER.notified();
+                tokio::pin!(rerun_notified);
+                rerun_notified.as_mut().enable();
+                if !RECONCILE_COALESCER.rerun_requested() {
+                    let mut releases = gateway.locks.releases(Some(Duration::from_secs(60)));
+                    tokio::select! {
+                        _ = releases.next() => {
+                            super::automation::wake().await;
+                        }
+                        () = &mut rerun_notified => {}
+                    }
+                }
+            }
+
+            if !RECONCILE_COALESCER.should_continue_or_release() {
+                guard.armed = false;
+                break;
+            }
+        }
+    });
+}
+
+/// Runs one complete, strictly error-isolated macOS app auto-delivery reconciliation pass.
+///
+/// Never returns an error or pauses Gateway, Fleet, Signing, or Polar automation.
+pub(crate) async fn reconcile(
+    gateway: &AppState,
+    local_storage_root: Option<&Path>,
+) -> ReconcileReport {
+    reconcile_with_options(
+        gateway,
+        &ReconcileOptions {
+            local_storage_root,
+            ..ReconcileOptions::default()
+        },
+    )
+    .await
+}
+
+/// Runs one error-isolated reconciliation pass with explicit clock/storage/prune options.
+pub(crate) async fn reconcile_with_options(
+    gateway: &AppState,
+    options: &ReconcileOptions<'_>,
+) -> ReconcileReport {
+    let mut report = ReconcileReport::default();
+
+    // 1. Only run when UpCloud S3 `release_artifact_storage` is configured.
+    let storage_cfg = match storage_config::load_config().await {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return report,
+        Err(err) => {
+            let msg = format!("load release_artifact_storage config: {err}");
+            tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
+            report.errors.push(msg);
+            return report;
+        }
+    };
+    report.s3_configured = true;
+
+    let Some(allowed_host) = storage_cfg
+        .destination
+        .endpoint
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .filter(|host| is_valid_public_download_host(host))
+    else {
+        let msg =
+            "release storage endpoint host is not a valid public download hostname".to_owned();
+        tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
+        report.errors.push(msg);
+        return report;
+    };
+
+    // 2. Find latest active unpruned Commander publication (`macos/commander`).
+    let artifact_key = ArtifactKey::MacosCommander;
+    let latest = match storage_config::list_active_publications(&artifact_key.as_str()).await {
+        Ok(mut rows) => rows.drain(..).next(),
+        Err(err) => {
+            let msg = format!("list active Commander publications: {err}");
+            tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
+            report.errors.push(msg);
+            return report;
+        }
+    };
+    let Some(latest) = latest else {
+        return report;
+    };
+
+    if !is_valid_source_commit(&latest.revision) {
+        let msg = format!(
+            "latest Commander publication revision {:?} is not a 40-hex commit SHA",
+            latest.revision
+        );
+        tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
+        report.errors.push(msg);
+        return report;
+    }
+
+    let paths = match artifact_key.object_paths(&latest.revision, &latest.archive_filename) {
+        Ok(paths) if paths.archive_key == latest.archive_key() => paths,
+        Ok(_) => {
+            let msg = format!(
+                "Commander publication s3_prefix {:?} disagrees with canonical layout",
+                latest.s3_prefix
+            );
+            tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
+            report.errors.push(msg);
+            return report;
+        }
+        Err(err) => {
+            let msg = format!("invalid Commander publication object paths: {err}");
+            tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
+            report.errors.push(msg);
+            return report;
+        }
+    };
+
+    report.target_revision = Some(latest.revision.clone());
+
+    let http = match http_client() {
+        Ok(client) => client,
+        Err(err) => {
+            let msg = format!("build hardened S3 HTTP client: {err}");
+            tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
+            report.errors.push(msg);
+            return report;
+        }
+    };
+
+    // Resolve signed bundle release_version and optional CEF binding from local signing operation
+    // (or S3 manifest.json fallback on a fresh Hub).
+    let Some(meta) = resolve_commander_metadata(
+        &storage_cfg,
+        &http,
+        &latest,
+        &paths.manifest_key,
+        options.fetch_manifest_fallback,
+    )
+    .await
+    else {
+        let msg = format!(
+            "could not resolve verified release_version for Commander commit {}",
+            latest.revision
+        );
+        tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
+        report.errors.push(msg);
+        return report;
+    };
+
+    // 3. Discover eligible enrolled macOS nodes (online, Darwin/macOS, managed post-baseline agent).
+    let nodes = match discover_eligible_macos_nodes(gateway).await {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            let msg = format!("list enrolled nodes for macOS app auto-delivery: {err}");
+            tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
+            report.errors.push(msg);
+            return report;
+        }
+    };
+
+    let mut pins_shifted = false;
+    for node_name in nodes {
+        let shifted = reconcile_node(
+            gateway,
+            &storage_cfg,
+            &http,
+            &allowed_host,
+            ApprovedMacApp::Commander,
+            &node_name,
+            &latest,
+            &paths.archive_key,
+            &meta,
+            options,
+            &mut report,
+        )
+        .await;
+        pins_shifted |= shifted;
+    }
+
+    // 4. Best-effort retention prune if any node's installed/previous pins shifted.
+    if pins_shifted && options.prune_on_shift {
+        let prune_report = run_prune_with_config(
+            Some(&storage_cfg),
+            Some(&http),
+            &PruneOptions {
+                local_storage_root: options.local_storage_root,
+                artifact_keys: Some(vec![artifact_key]),
+                now: options.current_time(),
+                ..PruneOptions::default()
+            },
+        )
+        .await;
+        if !prune_report.errors.is_empty() {
+            tracing::warn!(
+                errors = ?prune_report.errors,
+                "post-delivery release retention prune completed with non-fatal warnings"
+            );
+        }
+    }
+
+    report
+}
+
+#[derive(Debug, Clone)]
+struct CommanderReleaseMeta {
+    release_version: String,
+    expected_cef_runtime: Option<SignedCefRuntimeBinding>,
+}
+
+async fn resolve_commander_metadata(
+    storage_cfg: &ReleaseStorageConfig,
+    http: &reqwest::Client,
+    publication: &PublicationRecord,
+    manifest_key: &str,
+    fetch_manifest_fallback: bool,
+) -> Option<CommanderReleaseMeta> {
+    // 1. Primary: signing_operation_id recorded on `release_publications`.
+    if let Some(op_id_str) = publication.signing_operation_id.as_deref()
+        && let Ok(op_id) = Uuid::parse_str(op_id_str)
+        && let Ok(Some(op)) = db::get_operation(op_id).await
+        && let Some(meta) = extract_meta_from_json(&op.input)
+    {
+        return Some(meta);
+    }
+
+    // 2. Fallback: latest succeeded `macos.app_sign` operation for ConnGpui at this commit.
+    if let Ok(q) = db::sql(
+        "SELECT params
+         FROM operations
+         WHERE kind = ?1
+           AND status = 'succeeded'
+           AND json_extract(params, '$.bundle') = 'conn_gpui'
+           AND json_extract(params, '$.source_commit') = ?2
+         ORDER BY rowid DESC
+         LIMIT 1",
+    ) && let Ok(Some(row)) = q
+        .bind(action::MACOS_APP_SIGN)
+        .bind(&publication.revision)
+        .select_one()
+        .await
+        && let Ok(params_raw) = row.try_get::<String>(0)
+        && let Ok(params) = serde_json::from_str::<Value>(&params_raw)
+        && let Some(meta) = extract_meta_from_json(&params)
+    {
+        return Some(meta);
+    }
+
+    // 3. Fallback: read S3 commit-marker `manifest.json` metadata when running on a fresh Hub.
+    if fetch_manifest_fallback {
+        let s3 = storage_cfg.s3(http);
+        if let Ok(Some(raw)) = s3.get_object_bytes(manifest_key, MAX_MANIFEST_BYTES).await
+            && let Ok(manifest) = serde_json::from_slice::<ReleaseManifest>(&raw)
+            && manifest.revision == publication.revision
+            && manifest.archive_sha256 == publication.archive_sha256
+            && let Some(meta) = extract_meta_from_json(&manifest.metadata)
+        {
+            return Some(meta);
+        }
+    }
+
+    None
+}
+
+fn extract_meta_from_json(value: &Value) -> Option<CommanderReleaseMeta> {
+    let release_version = value
+        .get("release_version")
+        .and_then(Value::as_str)
+        .filter(|v| is_valid_release_version(v))?
+        .to_owned();
+    let expected_cef_runtime = match value.get("signed_cef_runtime") {
+        Some(v) if !v.is_null() => {
+            let parsed: SignedCefRuntimeBinding = serde_json::from_value(v.clone()).ok()?;
+            parsed.validate().ok()?;
+            Some(parsed)
+        }
+        _ => None,
+    };
+    Some(CommanderReleaseMeta {
+        release_version,
+        expected_cef_runtime,
+    })
+}
+
+async fn discover_eligible_macos_nodes(gateway: &AppState) -> db::Result<Vec<String>> {
+    let nodes = db::list_nodes(None, i64::MAX as usize).await?;
+    let mut eligible: Vec<String> = nodes
+        .into_iter()
+        .filter(|node| is_eligible_macos_node(gateway, node))
+        .map(|node| node.name)
+        .collect();
+    eligible.sort_by(|a, b| fleet::macos_node_priority(a).cmp(&fleet::macos_node_priority(b)));
+    Ok(eligible)
+}
+
+fn is_eligible_macos_node(gateway: &AppState, node: &db::Node) -> bool {
+    if node.platform != "macos" || !node.agent || node.seal_key.is_none() {
+        return false;
+    }
+    let Some(hb) = gateway.presence.online_heartbeat(&node.name) else {
+        return false;
+    };
+    // Require a deployed post-baseline Technician build (baseline 13e0444d predates macos.app_install).
+    hb.runtime_version
+        .as_deref()
+        .is_some_and(|sha| is_valid_source_commit(sha) && sha != TRUSTED_BASELINE_SIGNER_COMMIT)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-node reconciliation threads storage config, HTTP client, publication, metadata, clock, and report accumulator"
+)]
+async fn reconcile_node(
+    gateway: &AppState,
+    storage_cfg: &ReleaseStorageConfig,
+    http: &reqwest::Client,
+    allowed_host: &str,
+    app: ApprovedMacApp,
+    node_name: &str,
+    latest: &PublicationRecord,
+    archive_key: &str,
+    meta: &CommanderReleaseMeta,
+    options: &ReconcileOptions<'_>,
+    report: &mut ReconcileReport,
+) -> bool {
+    let app_id = app.slug();
+    let commit = latest.revision.as_str();
+    let idemp_key = idempotency_key(app, node_name, commit);
+    let delivery_lock = delivery_lock_key(node_name, app_id);
+
+    // Load existing ledger row.
+    let existing = match macos_app_deliveries::get(node_name, app_id).await {
+        Ok(row) => row,
+        Err(err) => {
+            report.errors.push(format!(
+                "read delivery ledger for {node_name}/{app_id}: {err}"
+            ));
+            return false;
+        }
+    };
+
+    // 1. Skip already-converged nodes.
+    if existing.as_ref().is_some_and(|row| {
+        row.status == DeliveryStatus::Installed && row.installed_revision.as_deref() == Some(commit)
+    }) {
+        report.skipped_up_to_date.push(node_name.to_owned());
+        return false;
+    }
+
+    // 2. Single-flight: if another task holds the delivery lock for `(node, app)`, skip cleanly
+    //    without marking `deferred_busy`.
+    if gateway.locks.held(&delivery_lock) {
+        report.skipped_in_flight.push(node_name.to_owned());
+        return false;
+    }
+
+    // Check stale vs active `running` ledger state.
+    let mut allow_reclaim_stale_running = false;
+    if let Some(row) = existing.as_ref()
+        && row.status == DeliveryStatus::Running
+    {
+        match inspect_operation(row.last_operation_id.as_deref()).await {
+            Ok(OpInspect::Open) => {
+                report.skipped_in_flight.push(node_name.to_owned());
+                return false;
+            }
+            Ok(OpInspect::SucceededForCommit {
+                op_id,
+                previous_commit,
+            }) if row.desired_revision == commit => {
+                match macos_app_deliveries::mark_installed(
+                    node_name,
+                    app_id,
+                    commit,
+                    previous_commit.as_deref(),
+                    Some(&op_id.to_string()),
+                    options.current_time(),
+                )
+                .await
+                {
+                    Ok(shifted) => {
+                        report.installed.push(node_name.to_owned());
+                        return shifted;
+                    }
+                    Err(err) => {
+                        report.errors.push(format!(
+                            "settle succeeded delivery for {node_name}/{app_id}: {err}"
+                        ));
+                        return false;
+                    }
+                }
+            }
+            Ok(_) => {
+                // Previous operation already terminated or is missing (e.g. crash before release).
+                allow_reclaim_stale_running = true;
+            }
+            Err(err) => {
+                report.errors.push(format!(
+                    "inspect running operation for {node_name}/{app_id}: {err}"
+                ));
+                return false;
+            }
+        }
+    }
+
+    // Check deterministic idempotency receipt for `(gateway, macos.app_install, idemp_key)`.
+    match idb::find(IDEMPOTENCY_CALLER, action::MACOS_APP_INSTALL, &idemp_key).await {
+        Ok(Some(rec)) => match inspect_operation_id(rec.operation_id).await {
+            Ok(OpInspect::Open) => {
+                report.skipped_in_flight.push(node_name.to_owned());
+                return false;
+            }
+            Ok(OpInspect::SucceededForCommit {
+                op_id,
+                previous_commit,
+            }) => {
+                match macos_app_deliveries::mark_installed(
+                    node_name,
+                    app_id,
+                    commit,
+                    previous_commit.as_deref(),
+                    Some(&op_id.to_string()),
+                    options.current_time(),
+                )
+                .await
+                {
+                    Ok(shifted) => {
+                        report.installed.push(node_name.to_owned());
+                        return shifted;
+                    }
+                    Err(err) => {
+                        report.errors.push(format!(
+                            "settle idempotent succeeded delivery for {node_name}/{app_id}: {err}"
+                        ));
+                        return false;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                report.errors.push(format!(
+                    "inspect idempotent operation for {node_name}/{app_id}: {err}"
+                ));
+                return false;
+            }
+        },
+        Ok(None) => {}
+        Err(err) => {
+            report.errors.push(format!(
+                "read idempotency key for {node_name}/{app_id}: {err}"
+            ));
+            return false;
+        }
+    }
+
+    // 3. Backoff on repeated failure for the SAME `desired_revision` (resets immediately on newer commit).
+    if let Some(row) = existing.as_ref()
+        && is_in_failure_backoff(row, commit, options.current_time())
+    {
+        report.skipped_backoff.push(node_name.to_owned());
+        return false;
+    }
+
+    // 4. Respect node busy guards (`macos_node_busy` / Polar / signing / agent update / Node lock).
+    match node_is_busy_for_app_delivery(gateway, node_name, NodeLockCheck::Include).await {
+        Ok(true) => {
+            if let Err(err) = macos_app_deliveries::record_deferred_busy(
+                node_name,
+                app_id,
+                commit,
+                options.current_time(),
+            )
+            .await
+            {
+                report.errors.push(format!(
+                    "record deferred_busy for {node_name}/{app_id}: {err}"
+                ));
+            }
+            report.deferred_busy.push(node_name.to_owned());
+            return false;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            report
+                .errors
+                .push(format!("check busy state for {node_name}/{app_id}: {err}"));
+            return false;
+        }
+    }
+
+    // Claim both `Node:<node_name>` and the per-`(node, app)` delivery lock atomically.
+    let node_lock = Key::new(ResourceKind::Node, node_name);
+    let Ok(claim) = gateway.locks.try_claim([node_lock, delivery_lock.clone()]) else {
+        if gateway.locks.held(&delivery_lock) {
+            report.skipped_in_flight.push(node_name.to_owned());
+        } else {
+            if let Err(err) = macos_app_deliveries::record_deferred_busy(
+                node_name,
+                app_id,
+                commit,
+                options.current_time(),
+            )
+            .await
+            {
+                report.errors.push(format!(
+                    "record deferred_busy for {node_name}/{app_id}: {err}"
+                ));
+            }
+            report.deferred_busy.push(node_name.to_owned());
+        }
+        return false;
+    };
+
+    // Close the TOCTOU window after acquiring `Node:<node_name>`.
+    match node_is_busy_for_app_delivery(gateway, node_name, NodeLockCheck::AlreadyHeld).await {
+        Ok(true) => {
+            drop(claim);
+            if let Err(err) = macos_app_deliveries::record_deferred_busy(
+                node_name,
+                app_id,
+                commit,
+                options.current_time(),
+            )
+            .await
+            {
+                report.errors.push(format!(
+                    "record deferred_busy for {node_name}/{app_id}: {err}"
+                ));
+            }
+            report.deferred_busy.push(node_name.to_owned());
+            return false;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            drop(claim);
+            report.errors.push(format!(
+                "recheck busy state for {node_name}/{app_id}: {err}"
+            ));
+            return false;
+        }
+    }
+
+    // 5. Mint short-lived 15-minute presigned GET URL with a freshly sampled timestamp right
+    //    before sealing `AppInstallOrder`, BEFORE recording any Operation or claiming `running`.
+    let presigned_url = match storage_cfg.s3(http).presign_get_at(
+        archive_key,
+        PRESIGN_TTL_SECS,
+        options.current_time(),
+    ) {
+        Ok(url) => url,
+        Err(err) => {
+            drop(claim);
+            let redacted = redact_delivery_error(&format!("presign archive download URL: {err}"));
+            let _ = macos_app_deliveries::mark_failed(
+                node_name,
+                app_id,
+                commit,
+                None,
+                &redacted,
+                options.current_time(),
+            )
+            .await;
+            report.failed.push((node_name.to_owned(), redacted));
+            return false;
+        }
+    };
+
+    let order = AppInstallOrder {
+        app,
+        source_commit: commit.to_owned(),
+        release_version: meta.release_version.clone(),
+        download_url: presigned_url.to_string(),
+        allowed_download_hosts: vec![allowed_host.to_owned()],
+        expected_archive_sha256: latest.archive_sha256.clone(),
+        expected_archive_bytes: latest.archive_bytes,
+        expected_bundle_id: app.bundle_id().to_owned(),
+        expected_team_id: app.team_id().to_owned(),
+        expected_cef_runtime: meta.expected_cef_runtime.clone(),
+        install_scope: MacAppInstallScope::Applications,
+        restart_if_running: false,
+    };
+    if let Err(err) = order.validate() {
+        drop(claim);
+        let redacted = redact_delivery_error(&format!("validate AppInstallOrder: {err}"));
+        let _ = macos_app_deliveries::mark_failed(
+            node_name,
+            app_id,
+            commit,
+            None,
+            &redacted,
+            options.current_time(),
+        )
+        .await;
+        report.failed.push((node_name.to_owned(), redacted));
+        return false;
+    }
+
+    // 6. Atomically record Operation (strictly secret-free params: NEVER stores `download_url`),
+    //    bind deterministic idempotency key, and claim `macos_app_deliveries.status = 'running'`.
+    let op_input = json!({
+        "app": app_id,
+        "source_commit": commit,
+        "release_version": meta.release_version,
+        "expected_archive_sha256": latest.archive_sha256,
+        "expected_archive_bytes": latest.archive_bytes,
+        "install_scope": MacAppInstallScope::Applications.as_str(),
+        "idempotency_key": idemp_key,
+    });
+    let fingerprint = format!("{app_id}:{node_name}:{commit}:{}", latest.archive_sha256);
+
+    let admitted = db::transaction(async |_| {
+        if let Some(existing_rec) =
+            idb::find(IDEMPOTENCY_CALLER, action::MACOS_APP_INSTALL, &idemp_key).await?
+            && db::get_operation(existing_rec.operation_id)
+                .await?
+                .is_some_and(|op| op.status.is_open())
+        {
+            return Ok(None);
+        }
+        if let Some(current) = macos_app_deliveries::get(node_name, app_id).await? {
+            if current.status == DeliveryStatus::Installed
+                && current.installed_revision.as_deref() == Some(commit)
+            {
+                return Ok(None);
+            }
+            if current.status == DeliveryStatus::Running && !allow_reclaim_stale_running {
+                return Ok(None);
+            }
+        }
+
+        let claim_now = options.current_time();
+        let op = idb::unkeyed(operations::record(
+            node_name,
+            action::MACOS_APP_INSTALL,
+            op_input,
+        ))
+        .await?;
+        idb::store(
+            &NewRecord {
+                caller: IDEMPOTENCY_CALLER,
+                scope: action::MACOS_APP_INSTALL,
+                key: &idemp_key,
+                fingerprint: &fingerprint,
+                secret_verifier: None,
+                operation_id: op.id,
+            },
+            claim_now,
+        )
+        .await?;
+        let claimed = macos_app_deliveries::claim_running(
+            node_name,
+            app_id,
+            commit,
+            &op.id.to_string(),
+            allow_reclaim_stale_running,
+            claim_now,
+        )
+        .await?;
+        if !claimed {
+            return Err(laravel::Error::msg(
+                "concurrent delivery claimed macos_app_deliveries row",
+            ));
+        }
+        Ok(Some(op))
+    })
+    .await;
+
+    let op = match admitted {
+        Ok(Some(op)) => op,
+        Ok(None) => {
+            drop(claim);
+            report.skipped_in_flight.push(node_name.to_owned());
+            return false;
+        }
+        Err(err) => {
+            drop(claim);
+            report.errors.push(format!(
+                "admit delivery operation for {node_name}/{app_id}: {err}"
+            ));
+            return false;
+        }
+    };
+
+    let op_id = op.id;
+    let op_id_str = op_id.to_string();
+    let target_node = node_name.to_owned();
+
+    // 7. Dispatch sealed `macos.app_install` order to the agent while holding `claim`.
+    let settled = operations::run_held_and_wait(gateway, op, claim, move |state| async move {
+        let params = serde_json::to_value(&order).map_err(|err| {
+            JobError::coded(
+                orbit_proto::macos_app_install::error_code::VALIDATION_FAILED,
+                format!("serialize AppInstallOrder: {err}"),
+            )
+        })?;
+        let order_id = operations::step_order_id(action::MACOS_APP_INSTALL, "install");
+        let reply = operations::send_order_receipt(
+            &state,
+            &target_node,
+            action::MACOS_APP_INSTALL,
+            params,
+            order_id,
+        )
+        .await;
+        match reply {
+            Ok(action_result) if action_result.ok => {
+                let receipt: AppInstallReceipt = serde_json::from_value(action_result.output)
+                    .map_err(|err| {
+                        JobError::coded(
+                            ERROR_BAD_RECEIPT,
+                            redact_delivery_error(&format!("malformed AppInstallReceipt: {err}")),
+                        )
+                    })?;
+                if let Err(msg) = receipt.validate_against(&order) {
+                    return Err(JobError::coded(
+                        ERROR_BAD_RECEIPT,
+                        redact_delivery_error(&msg),
+                    ));
+                }
+                serde_json::to_value(&receipt)
+                    .map_err(|err| JobError::coded(ERROR_BAD_RECEIPT, err.to_string()))
+            }
+            Ok(action_result) => {
+                let code = action_result
+                    .error_code
+                    .as_deref()
+                    .unwrap_or(orbit_proto::ACTION_FAILED);
+                let raw_msg = action_result
+                    .error
+                    .as_deref()
+                    .unwrap_or("macos.app_install failed");
+                Err(JobError::coded(code, redact_delivery_error(raw_msg)))
+            }
+            Err(err) => Err(JobError::coded(
+                err.code(),
+                redact_delivery_error(err.message()),
+            )),
+        }
+    })
+    .await;
+
+    // 8. Update `macos_app_deliveries` ledger based on settled Operation outcome using a freshly
+    //    sampled settlement timestamp so long downloads never shrink backoff windows.
+    let settled_now = options.current_time();
+    match settled {
+        Ok(finished_op) if finished_op.status == Status::Succeeded => {
+            let receipt = finished_op
+                .result
+                .as_ref()
+                .and_then(|val| serde_json::from_value::<AppInstallReceipt>(val.clone()).ok());
+            let receipt_prev = receipt.as_ref().and_then(|r| r.previous_commit.as_deref());
+            let relaunch_needed = receipt.as_ref().is_some_and(|r| r.running_relaunch_needed);
+            let outcome_str = receipt.as_ref().map_or("installed", |r| r.outcome.as_str());
+
+            match macos_app_deliveries::mark_installed(
+                node_name,
+                app_id,
+                commit,
+                receipt_prev,
+                Some(&op_id_str),
+                settled_now,
+            )
+            .await
+            {
+                Ok(shifted) => {
+                    tracing::info!(
+                        node = %node_name,
+                        app = %app_id,
+                        commit = %commit,
+                        operation_id = %op_id_str,
+                        outcome = %outcome_str,
+                        running_relaunch_needed = relaunch_needed,
+                        "delivered signed macOS app bundle"
+                    );
+                    record_delivery_audit(
+                        node_name,
+                        app_id,
+                        commit,
+                        op_id,
+                        "succeeded",
+                        None,
+                        None,
+                        json!({
+                            "app": app_id,
+                            "commit": commit,
+                            "release_version": meta.release_version,
+                            "outcome": outcome_str,
+                            "running_relaunch_needed": relaunch_needed,
+                        }),
+                    )
+                    .await;
+                    report.installed.push(node_name.to_owned());
+                    shifted
+                }
+                Err(err) => {
+                    report
+                        .errors
+                        .push(format!("mark_installed for {node_name}/{app_id}: {err}"));
+                    false
+                }
+            }
+        }
+        Ok(finished_op) => {
+            let raw_err = finished_op
+                .error
+                .as_deref()
+                .unwrap_or("macos.app_install failed");
+            let redacted = redact_delivery_error(raw_err);
+            let error_code = finished_op
+                .error_code
+                .as_deref()
+                .unwrap_or(orbit_proto::ACTION_FAILED);
+            tracing::warn!(
+                node = %node_name,
+                app = %app_id,
+                commit = %commit,
+                operation_id = %op_id_str,
+                error_code = %error_code,
+                error = %redacted,
+                "macOS app delivery failed"
+            );
+            if let Err(err) = macos_app_deliveries::mark_failed(
+                node_name,
+                app_id,
+                commit,
+                Some(&op_id_str),
+                &redacted,
+                settled_now,
+            )
+            .await
+            {
+                report
+                    .errors
+                    .push(format!("mark_failed for {node_name}/{app_id}: {err}"));
+            }
+            record_delivery_audit(
+                node_name,
+                app_id,
+                commit,
+                op_id,
+                "failed",
+                Some(error_code),
+                Some(&redacted),
+                json!({
+                    "app": app_id,
+                    "commit": commit,
+                    "release_version": meta.release_version,
+                }),
+            )
+            .await;
+            report.failed.push((node_name.to_owned(), redacted));
+            false
+        }
+        Err(join_err) => {
+            let redacted = redact_delivery_error(&format!(
+                "macOS app delivery task terminated unexpectedly: {join_err}"
+            ));
+            let _ = macos_app_deliveries::mark_failed(
+                node_name,
+                app_id,
+                commit,
+                Some(&op_id_str),
+                &redacted,
+                settled_now,
+            )
+            .await;
+            report.failed.push((node_name.to_owned(), redacted));
+            false
+        }
+    }
+}
+
+fn is_in_failure_backoff(
+    row: &macos_app_deliveries::MacosAppDelivery,
+    target_commit: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    if row.status != DeliveryStatus::Failed
+        || row.desired_revision != target_commit
+        || row.attempts < MAX_IMMEDIATE_ATTEMPTS
+    {
+        return false;
+    }
+    let backoff_delta =
+        TimeDelta::from_std(FAILURE_BACKOFF).unwrap_or_else(|_| TimeDelta::minutes(15));
+    now - row.updated_at < backoff_delta
+}
+
+async fn node_is_busy_for_app_delivery(
+    gateway: &AppState,
+    node_name: &str,
+    lock_check: NodeLockCheck,
+) -> db::Result<bool> {
+    if fleet::macos_node_busy(gateway, node_name, lock_check).await? {
+        return Ok(true);
+    }
+    if let Some(agent_tool) =
+        tools::find(node_name, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+        && matches!(agent_tool.status.as_str(), "installing" | "updating")
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+enum OpInspect {
+    Missing,
+    Open,
+    SucceededForCommit {
+        op_id: Uuid,
+        previous_commit: Option<String>,
+    },
+    EndedOther,
+}
+
+async fn inspect_operation(op_id_str: Option<&str>) -> db::Result<OpInspect> {
+    let Some(raw) = op_id_str else {
+        return Ok(OpInspect::Missing);
+    };
+    let Ok(id) = Uuid::parse_str(raw) else {
+        return Ok(OpInspect::Missing);
+    };
+    inspect_operation_id(id).await
+}
+
+async fn inspect_operation_id(id: Uuid) -> db::Result<OpInspect> {
+    let Some(op) = db::get_operation(id).await? else {
+        return Ok(OpInspect::Missing);
+    };
+    if op.status.is_open() {
+        return Ok(OpInspect::Open);
+    }
+    if op.status == Status::Succeeded {
+        let prev = op
+            .result
+            .as_ref()
+            .and_then(|v| v.get("previous_commit"))
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_source_commit(s))
+            .map(str::to_owned);
+        return Ok(OpInspect::SucceededForCommit {
+            op_id: op.id,
+            previous_commit: prev,
+        });
+    }
+    Ok(OpInspect::EndedOther)
+}
+
+/// Strips query parameters, fragments, and embedded credentials from every HTTP(S) URL in `raw`,
+/// then applies `orbit_redact::redact_credentials` so presigned S3 URLs and tokens can NEVER reach
+/// `macos_app_deliveries.last_error`, `operations.error`, `activities`, or logs.
+#[must_use]
+pub(crate) fn redact_delivery_error(raw: &str) -> String {
+    let urls_scrubbed = scrub_urls_in_text(raw);
+    let redacted = orbit_redact::redact_credentials(&urls_scrubbed);
+    truncate_utf8(&redacted, MAX_STORED_ERROR_BYTES)
+}
+
+fn scrub_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(idx) = find_next_url_scheme(rest) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')
+            })
+            .unwrap_or(after.len());
+        let token = &after[..end];
+        out.push_str(&redact_download_url(token));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_next_url_scheme(text: &str) -> Option<usize> {
+    let https = text.find("https://");
+    let http = text.find("http://");
+    match (https, http) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text[..cut].to_owned()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "audit helper mirrors NewActivity columns directly"
+)]
+async fn record_delivery_audit(
+    node_name: &str,
+    app_id: &str,
+    commit: &str,
+    operation_id: Uuid,
+    status: &'static str,
+    error_code: Option<&str>,
+    message: Option<&str>,
+    properties: Value,
+) {
+    let target_id = format!("{node_name}:{app_id}:{commit}");
+    if let Err(err) = activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status,
+        http_status: None,
+        error_code: error_code.map(str::to_owned),
+        message: message.map(str::to_owned),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(node_name.to_owned()),
+        target_type: Some("macos_app_delivery".into()),
+        target_id: Some(target_id),
+        operation_id: Some(operation_id.to_string()),
+        duration_ms: 0,
+        properties,
+        created_at: Utc::now(),
+    })
+    .await
+    {
+        tracing::debug!(%err, "failed to record macOS app delivery audit activity");
+    }
+}
+
+#[cfg(test)]
+mod tests;

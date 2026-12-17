@@ -1018,7 +1018,7 @@ pub(super) fn sync_running_model_env(
         let available = super::super::roles::runtime::installed_agent_drivers(&s);
         if !available.is_empty()
             && let Err(error) =
-                super::conn::refresh_providers_if_needed(project, name, id, &available, false)
+                super::conn::refresh_providers_if_needed(&s, project, name, id, &available, false)
         {
             tracing::warn!(
                 instance = id,
