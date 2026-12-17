@@ -124,6 +124,31 @@ pub(crate) fn project_of(s: &Settings, id: u64) -> Result<String, String> {
     Ok(project(s))
 }
 
+/// Whether a development container in the Incus project `project` may get the shared package cache: only one in the
+/// node's shared Instance project ([`project`]), on a node that is not itself a container. The nested project's default
+/// profile has no cache volume, which lives in the shared project, so a container there never prepares the cache or
+/// gets its environment, whatever path reached it. Decided from the container's own project, as [`project_of`] resolves
+/// it, never from what an order says.
+pub(crate) fn shares_pkg_cache(s: &Settings, project: &str, node_in_container: bool) -> bool {
+    !node_in_container && project == self::project(s)
+}
+
+/// Whether development container work in `project` exports the shared package cache: [`shares_pkg_cache`], and Incus and
+/// the Instance pool can mount it ([`instances::dev_pkg_cache_supported`]). Asks Incus nothing for another project.
+pub(crate) fn dev_pkg_cache(
+    s: &Settings,
+    client: &orbit_incus::Local,
+    project: &str,
+) -> Result<bool, String> {
+    let node_in_container = instances::in_container();
+    Ok(shares_pkg_cache(s, project, node_in_container)
+        && instances::dev_pkg_cache_supported(
+            client,
+            node_in_container,
+            &instances::pool(s, FLAVOR),
+        )?)
+}
+
 /// Every Incus project a development Instance's container may be in on this node.
 pub(crate) fn dev_projects(s: &Settings) -> Vec<String> {
     let mut all = vec![project(s)];
@@ -202,37 +227,67 @@ fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Reconciles existing development Instances after `app-dev` converges its shared runtime: syncs any pending model
-/// forwarding files and triggers a non-disruptive targeted `server.refreshProviders` pass on running Conn Servers that
-/// were not just restarted when either agent CLI links changed or an enabled host-installed provider still reports
-/// `installed != true`. Best-effort per Instance so a single unreachable guest never fails node convergence.
-pub(crate) fn reconcile_conn_after_runtime(ctx: &Context, s: &Settings, runtime_cli_changed: bool) {
+/// Reconciles existing development Instances after `app-dev` converges its shared runtime:
+/// - Stopped containers: syncs pending model forwarding files and migrates legacy
+///   `/opt/conn-server/current/conn-server` `ExecStart` lines to `<runtime_root>/conn-server/current/conn-server`
+///   without starting the container.
+/// - Frozen containers: left untouched.
+/// - Running containers: migrates unit files (non-disruptive `daemon-reload`), syncs model
+///   forwarding files, restarts idle (`active_turns == 0`) Conn Servers running an older binary
+///   while deferring busy or probe-failed instances (fail-closed), and triggers targeted
+///   `server.refreshProviders` when not restarted.
+/// - Runs a best-effort `runtime::prune` pass afterwards if any container restarted or the Station
+///   changed so unreferenced older Station folders are reclaimed promptly.
+pub(crate) fn reconcile_conn_after_runtime(
+    ctx: &Context,
+    s: &Settings,
+    runtime_cli_changed: bool,
+    station_changed: bool,
+) {
     let available = super::roles::runtime::installed_agent_drivers(s);
+    let mut any_station_restarted = false;
     for project in dev_projects(s) {
-        if let Err(error) =
-            reconcile_project_after_runtime(ctx, &project, &available, runtime_cli_changed)
-        {
-            tracing::warn!(%project, %error, "post-runtime Conn provider reconciliation failed");
+        match reconcile_project_after_runtime(ctx, s, &project, &available, runtime_cli_changed) {
+            Ok(restarted) => any_station_restarted |= restarted,
+            Err(error) => {
+                tracing::warn!(%project, %error, "post-runtime Conn reconciliation failed");
+            }
         }
+    }
+    if any_station_restarted || station_changed {
+        super::roles::runtime::prune_after_reconcile(s);
     }
 }
 
 fn reconcile_project_after_runtime(
     ctx: &Context,
+    s: &Settings,
     project: &str,
     available: &[&str],
     runtime_cli_changed: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let names = dev_container_names(project)?;
+    let mut any_station_restarted = false;
     reconcile_dev_containers_with(
         &names,
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |id, name, state| match state {
             "Running" => {
-                let restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
+                let unit_migrated = conn::migrate_stopped_unit(s, project, name)?;
+                let model_restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
+                let station_restarted = conn::reconcile_running_station(
+                    s,
+                    project,
+                    name,
+                    id,
+                    unit_migrated && !model_restarted,
+                )?;
+                any_station_restarted |= station_restarted;
+                let restarted = model_restarted || station_restarted;
                 if !restarted
                     && !available.is_empty()
                     && let Err(error) = conn::refresh_providers_if_needed(
+                        s,
                         project,
                         name,
                         id,
@@ -248,12 +303,16 @@ fn reconcile_project_after_runtime(
                 }
                 Ok(())
             }
-            "Stopped" => rebind::sync_model_env(ctx, project, name).map(|_| ()),
+            "Stopped" => {
+                rebind::sync_model_env(ctx, project, name)?;
+                let _ = conn::migrate_stopped_unit(s, project, name)?;
+                Ok(())
+            }
             _ => Ok(()),
         },
         "Instance Conn reconciliation after runtime failed",
     );
-    Ok(())
+    Ok(any_station_restarted)
 }
 
 /// The node's bare mirror of an Instance's repository: Git fetches there, never in the container.
@@ -1089,12 +1148,8 @@ pub(crate) fn record_selection(
     .map_err(incus::incus_error)?
         > 0;
     let gateway = bridge_gateway(s)?;
-    let pkg_cache = flavor == Flavor::Development
-        && instances::dev_pkg_cache_supported(
-            &orbit_incus::Local::default(),
-            instances::in_container(),
-            &instances::pool(s, flavor),
-        )?;
+    let pkg_cache =
+        flavor == Flavor::Development && dev_pkg_cache(s, &orbit_incus::Local::default(), project)?;
     let mut systemd = false;
     for (path, content) in instances::node_bound_files(
         s,
@@ -1484,6 +1539,24 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_the_shared_project_on_a_real_node_shares_the_package_cache() {
+        let s = crate::executor::tests::ctx().roles;
+        assert!(shares_pkg_cache(&s, &project(&s), false));
+        assert!(!shares_pkg_cache(&s, &project(&s), true));
+        for other in [
+            nested_project(&s),
+            instances::project(&s, Flavor::Production),
+        ] {
+            assert!(!shares_pkg_cache(&s, &other, false), "{other}");
+        }
+        // Record selection, rebind and setup steps ask Incus nothing for a nested container: an unreachable Incus
+        // still answers that it gets no cache environment.
+        let dead = tempfile::tempdir().unwrap();
+        let dead = orbit_incus::Local::at(dead.path().join("none.sock").to_str().unwrap());
+        assert_eq!(dev_pkg_cache(&s, &dead, &nested_project(&s)), Ok(false));
+    }
 
     /// A first checkout's start: the origin's own branch when it has it, else a distinct base branch's fresh head.
     #[test]

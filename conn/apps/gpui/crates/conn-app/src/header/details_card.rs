@@ -41,8 +41,8 @@ use crate::theme::{hsla, hsla_alpha};
 pub(crate) const DETAILS_CARD_WIDTH_PX: f32 = 280.0;
 /// `THREAD_DETAILS_CARD_GAP`: the card's gap to the chat card's top and right edges.
 pub(crate) const THREAD_DETAILS_CARD_GAP_PX: f32 = 12.0;
-/// `rounded-bubble` (`--radius + 6px` = `14px`).
-const CARD_RADIUS_PX: f32 = 14.0;
+/// `rounded-bubble` (`--radius + 6px` = `14px`), shared by `ThreadDetailsCard` and `ThreadHoverCard`.
+pub(crate) const CARD_RADIUS_PX: f32 = 14.0;
 /// `h-8` rows, `rounded-lg`, `gap-2.5 px-2.5`.
 const ROW_HEIGHT_PX: f32 = 32.0;
 const ROW_RADIUS_PX: f32 = 8.0;

@@ -12,93 +12,19 @@ permissions:
 jobs:
   swift:
     name: Swift IPC and onboarding state
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
-    # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted human same-repo PRs,
-    # same-repo PRs from `orbit-nckrtl[bot]` (user ID 331678173, type Bot) including reruns
-    # by owner `nckrtl`, human pushes to main, or verified `github-merge-queue[bot]`
-    # (user ID 118344674, type Bot) pushes to main (including reruns by owner `nckrtl`); hosted xcode-27 otherwise.
-    runs-on: >-
-      ${{
-      vars.ORBIT_NICK_CI_ENABLED == 'true'
-      && github.repository == 'hardimpactdev/orbit'
-      && ((github.actor != ''
-      && !endsWith(github.actor, '[bot]')
-      && github.triggering_actor != ''
-      && !endsWith(github.triggering_actor, '[bot]')
-      && github.event.sender.type == 'User'
-      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && github.event.pull_request.user.type == 'User'
-      && github.event.pull_request.user.login != ''
-      && !endsWith(github.event.pull_request.user.login, '[bot]')
-      && (github.event.pull_request.author_association == 'OWNER'
-      || github.event.pull_request.author_association == 'MEMBER'
-      || github.event.pull_request.author_association == 'COLLABORATOR'
-      || (github.event.pull_request.user.id == 18613261
-      && github.actor_id == '18613261'
-      && github.triggering_actor == github.actor)))))
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && github.event.pull_request.user.type == 'Bot'
-      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
-      && github.event.pull_request.user.id == 331678173
-      && github.actor == 'orbit-nckrtl[bot]'
-      && github.actor_id == '331678173'
-      && (github.triggering_actor == 'orbit-nckrtl[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'orbit-nckrtl[bot]'
-      && github.event.sender.id == 331678173)
-      || (github.event_name == 'push'
-      && github.ref == 'refs/heads/main'
-      && github.actor == 'github-merge-queue[bot]'
-      && github.actor_id == '118344674'
-      && (github.triggering_actor == 'github-merge-queue[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'github-merge-queue[bot]'
-      && github.event.sender.id == 118344674))
-      && 'orbit-nick' || 'xcode-27'
-      }}
+    # Short (~1-1.5m) Swift check stays on GitHub-hosted xcode-27 so the 5 self-hosted
+    # orbit-nick Mac slots remain available for heavy GPUI desktop and iOS builds.
+    runs-on: xcode-27
     timeout-minutes: 10
     steps:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
-        env:
-          ROUTE_NICK_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
         run: |
           set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          echo "orbit-nick routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
           [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::macos-ipc requires macOS 27 with the macOS 27 SDK"; exit 1; }
-      - name: Reset self-hosted workspace
-        if: runner.environment != 'github-hosted'
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          ws="${GITHUB_WORKSPACE:-}"
-          ws="${ws%/}"
-          [[ -n "$ws" && "$ws" == /* && "/$ws/" != *"/../"* && ! -L "$ws" && -d "$ws" && -O "$ws" ]] \
-            || { echo "::error::Refusing unsafe self-hosted workspace: ${GITHUB_WORKSPACE:-unset}" >&2; exit 1; }
-          ws_real="$(cd -P -- "$ws" && pwd -P)"
-          [[ "$ws_real" == */_work/*/* && "$ws_real" != */_work/_temp && "$ws_real" != */_work/_temp/* ]] \
-            || { echo "::error::Refusing self-hosted workspace outside runner _work: $ws_real" >&2; exit 1; }
-          if [[ -n "${RUNNER_WORKSPACE:-}" ]]; then
-            rw="${RUNNER_WORKSPACE%/}"
-            [[ -n "$rw" && "$rw" == /* && "/$rw/" != *"/../"* && ! -L "$rw" && -d "$rw" && -O "$rw" ]] \
-              || { echo "::error::Refusing unsafe RUNNER_WORKSPACE: $RUNNER_WORKSPACE" >&2; exit 1; }
-            rw_real="$(cd -P -- "$rw" && pwd -P)"
-            [[ "$ws_real" == "$rw_real"/* ]] \
-              || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
-          fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
-          find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          [[ -z "$(ls -A "$ws_real")" ]] \
-            || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: true

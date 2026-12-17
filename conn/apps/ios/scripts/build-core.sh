@@ -50,10 +50,12 @@ for target in "${IOS_TARGETS[@]}"; do
   fi
 done
 
+echo "==> Building conn-ffi (release) for ${IOS_TARGETS[*]}"
+target_args=()
 for target in "${IOS_TARGETS[@]}"; do
-  echo "==> Building conn-ffi (release) for $target"
-  CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p conn-ffi --lib --target "$target"
+  target_args+=(--target "$target")
 done
+CARGO_TARGET_DIR="$TARGET_DIR" cargo build --locked --release -p conn-ffi --lib "${target_args[@]}"
 
 DEVICE_LIB="$TARGET_DIR/aarch64-apple-ios/release/libconn_ffi.a"
 SIM_LIB="$TARGET_DIR/aarch64-apple-ios-sim/release/libconn_ffi.a"

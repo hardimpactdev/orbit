@@ -1,0 +1,738 @@
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use laravel::Application;
+use orbit_gateway_core::{
+    db::{
+        self, Status, idempotency as idb,
+        macos_app_deliveries::{self, DeliveryStatus},
+    },
+    locks::{Key, ResourceKind},
+    operations,
+    release_storage::{ArtifactKey, NewPublication, config as storage_config},
+};
+use orbit_proto::{
+    ActionError, action,
+    macos_app_install::{
+        AppInstallOrder, AppInstallOutcome, AppInstallReceipt, ApprovedMacApp, MacAppInstallScope,
+    },
+    macos_signing::{
+        CEF_PLATFORM, CEF_VERSION, MIN_CEF_SIGNED_ZIP_BYTES, SIGNING_HOST, Sha256Hex,
+        SignedCefRuntimeBinding,
+    },
+    polar_release::POLAR_HOST,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::*;
+use crate::api::tests::state;
+use crate::bus::{Bus, fake::Agent};
+use crate::gateway_release::polar::polar_lock_key;
+
+const COMMIT_V1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const COMMIT_V2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const AGENT_COMMIT: &str = "2222222222222222222222222222222222222222";
+const ARCHIVE_SHA_V1: &str = "11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff";
+const ARCHIVE_SHA_V2: &str = "223344556677889900aabbccddeeff00112233445566778899aabbccddeeff11";
+const CEF_SHA: &str = "3344556677889900aabbccddeeff00112233445566778899aabbccddeeff1122";
+const S3_HOST: &str = "nl-ams1.upcloudobjects.com";
+const S3_ENDPOINT: &str = "https://nl-ams1.upcloudobjects.com";
+const S3_ACCESS_KEY: &str = "UPCLOUD_TEST_ACCESS_KEY_999";
+const S3_SECRET_KEY: &str = "UPCLOUD_TEST_SECRET_KEY_SUPER_SENSITIVE";
+
+fn test_opts(now: DateTime<Utc>) -> ReconcileOptions<'static> {
+    ReconcileOptions {
+        now: Some(now),
+        local_storage_root: None,
+        prune_on_shift: false,
+        fetch_manifest_fallback: false,
+    }
+}
+
+async fn gateway_with_agent(app: &Application, agent: Arc<Agent>) -> AppState {
+    let mut gateway = (*state(app).await).clone();
+    gateway.bus =
+        Arc::new(Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(agent));
+    gateway
+}
+
+async fn configure_s3_storage() {
+    let access_enc = db::encrypt(S3_ACCESS_KEY.to_owned())
+        .await
+        .expect("encrypt access");
+    let secret_enc = db::encrypt(S3_SECRET_KEY.to_owned())
+        .await
+        .expect("encrypt secret");
+    db::sql(
+        "INSERT INTO release_artifact_storage
+            (id, endpoint, region, bucket, access_key_id, secret_access_key_ciphertext,
+             max_releases_per_artifact, updated_at, updated_by_node)
+         VALUES (1, ?1, 'nl-ams1', 'orbit-releases', ?2, ?3, 5, ?4, NULL)
+         ON CONFLICT (id) DO UPDATE SET
+            endpoint = excluded.endpoint,
+            access_key_id = excluded.access_key_id,
+            secret_access_key_ciphertext = excluded.secret_access_key_ciphertext,
+            updated_at = excluded.updated_at",
+    )
+    .expect("sql")
+    .bind(S3_ENDPOINT)
+    .bind(access_enc)
+    .bind(secret_enc)
+    .bind(db::ts(Utc::now()))
+    .update()
+    .await
+    .expect("insert release_artifact_storage");
+}
+
+async fn publish_commander_release(
+    commit: &str,
+    release_version: &str,
+    archive_sha256: &str,
+    archive_bytes: u64,
+    published_at: DateTime<Utc>,
+) -> Uuid {
+    let cef = SignedCefRuntimeBinding::new(
+        CEF_VERSION,
+        CEF_PLATFORM,
+        Sha256Hex::parse(CEF_SHA).expect("cef sha"),
+        MIN_CEF_SIGNED_ZIP_BYTES,
+    )
+    .expect("cef binding");
+
+    // Record the succeeded signing operation so app_delivery resolves release_version + CEF binding.
+    let sign_op = operations::record(
+        SIGNING_HOST,
+        action::MACOS_APP_SIGN,
+        json!({
+            "bundle": "conn_gpui",
+            "release_version": release_version,
+            "source_commit": commit,
+            "signed_cef_runtime": cef,
+        }),
+    )
+    .await
+    .expect("record signing op");
+    let mut finished_sign = sign_op.clone();
+    finished_sign.status = Status::Succeeded;
+    finished_sign.finished_at = Some(published_at);
+    db::finish_operation(&finished_sign)
+        .await
+        .expect("finish signing op");
+
+    let paths = ArtifactKey::MacosCommander
+        .object_paths(commit, "conn-commander-macos-arm64.zip")
+        .expect("paths");
+    let sign_op_id_str = sign_op.id.to_string();
+    storage_config::record_publication(&NewPublication {
+        artifact_key: &ArtifactKey::MacosCommander.as_str(),
+        revision: commit,
+        s3_prefix: &paths.prefix,
+        archive_filename: "conn-commander-macos-arm64.zip",
+        archive_sha256,
+        archive_bytes,
+        signing_operation_id: Some(&sign_op_id_str),
+        published_at,
+    })
+    .await
+    .expect("record publication");
+
+    sign_op.id
+}
+
+async fn setup_macos_node(
+    gateway: &AppState,
+    agent: &Arc<Agent>,
+    name: &str,
+    ip: &str,
+    online: bool,
+    runtime_version: Option<&str>,
+) {
+    let now = Utc::now();
+    let seal_key = agent.seal_key(name);
+    db::insert_node(name, ip, &[], now)
+        .await
+        .expect("insert node");
+    db::sql("UPDATE nodes SET platform = 'macos', agent = 1, seal_key = ?1 WHERE name = ?2")
+        .expect("sql")
+        .bind(&seal_key)
+        .bind(name)
+        .update()
+        .await
+        .expect("update macos node");
+
+    if online {
+        let mut hb = orbit_gateway_core::presence::test_beat(name);
+        hb.seal_key = seal_key;
+        hb.runtime_version = runtime_version.map(str::to_owned);
+        gateway.presence.test_put(hb, now);
+    }
+}
+
+fn ok_install_receipt(order: &AppInstallOrder, previous_commit: Option<&str>) -> Value {
+    serde_json::to_value(AppInstallReceipt {
+        app: order.app,
+        outcome: AppInstallOutcome::Installed,
+        source_commit: order.source_commit.clone(),
+        release_version: order.release_version.clone(),
+        archive_sha256: order.expected_archive_sha256.clone(),
+        install_path: format!("/Applications/{}", order.app.app_name()),
+        previous_commit: previous_commit.map(str::to_owned),
+        running_relaunch_needed: false,
+    })
+    .expect("receipt json")
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn noop_when_s3_release_storage_is_unconfigured(app: Application) {
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let dispatches_c = Arc::clone(&dispatches);
+    let agent = Agent::new(move |kind, _params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        dispatches_c.fetch_add(1, Ordering::SeqCst);
+        Err(ActionError::from("should not be called"))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    let report = reconcile(&gateway, None).await;
+    assert!(!report.s3_configured);
+    assert!(report.target_revision.is_none());
+    assert!(report.errors.is_empty());
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+    assert!(
+        macos_app_deliveries::get(POLAR_HOST, "commander")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: Application) {
+    let seen_orders: Arc<Mutex<Vec<AppInstallOrder>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_orders);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder =
+            serde_json::from_value(params.clone()).expect("valid AppInstallOrder");
+        order.validate().expect("order passes strict validation");
+        let prev = if order.source_commit == COMMIT_V2 {
+            Some(COMMIT_V1)
+        } else {
+            None
+        };
+        let receipt = ok_install_receipt(&order, prev);
+        seen_c.lock().expect("lock").push(order);
+        Ok(receipt)
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    // Also add an offline Mac, a baseline Mac, and a Linux node — all MUST be ignored.
+    setup_macos_node(
+        &gateway,
+        &agent,
+        "offline-mac",
+        "10.44.0.13",
+        false,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        "legacy-mac",
+        "10.44.0.14",
+        true,
+        Some(TRUSTED_BASELINE_SIGNER_COMMIT),
+    )
+    .await;
+    db::insert_node("linux-box", "10.44.0.20", &[], t0)
+        .await
+        .expect("linux node");
+    gateway
+        .presence
+        .test_heartbeat("linux-box", t0)
+        .await
+        .expect("linux hb");
+
+    // Pass 1: Initial install of V1 on nick.
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert!(r1.s3_configured);
+    assert_eq!(r1.target_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(r1.installed, vec![POLAR_HOST]);
+    assert!(r1.errors.is_empty(), "errors: {:?}", r1.errors);
+
+    // Verify order details & zero secret persistence in SQLite.
+    {
+        let orders = seen_orders.lock().expect("lock");
+        assert_eq!(orders.len(), 1);
+        let ord = &orders[0];
+        assert_eq!(ord.app, ApprovedMacApp::Commander);
+        assert_eq!(ord.source_commit, COMMIT_V1);
+        assert_eq!(ord.release_version, "0.9.1");
+        assert_eq!(ord.install_scope, MacAppInstallScope::Applications);
+        assert!(!ord.restart_if_running);
+        assert_eq!(ord.allowed_download_hosts, vec![S3_HOST]);
+        assert!(
+            ord.download_url
+                .contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
+        );
+        assert!(ord.download_url.contains("X-Amz-Expires=900"));
+        assert!(ord.expected_cef_runtime.is_some());
+    }
+
+    let ledger_v1 = macos_app_deliveries::get(POLAR_HOST, "commander")
+        .await
+        .unwrap()
+        .expect("ledger row");
+    assert_eq!(ledger_v1.status, DeliveryStatus::Installed);
+    assert_eq!(ledger_v1.desired_revision, COMMIT_V1);
+    assert_eq!(ledger_v1.installed_revision.as_deref(), Some(COMMIT_V1));
+    assert!(ledger_v1.previous_revision.is_none());
+    assert!(ledger_v1.last_error.is_none());
+    assert_eq!(ledger_v1.attempts, 0);
+    assert!(ledger_v1.installed_at.is_some());
+
+    // Verify operation params NEVER store presigned URL or credentials and deterministic idempotency key exists.
+    let op_id = Uuid::parse_str(ledger_v1.last_operation_id.as_deref().unwrap()).unwrap();
+    let op = db::get_operation(op_id).await.unwrap().unwrap();
+    let params_str = op.input.to_string();
+    assert!(!params_str.contains("X-Amz-Signature"));
+    assert!(!params_str.contains("download_url"));
+    assert!(!params_str.contains(S3_SECRET_KEY));
+    let idemp = idb::find(
+        IDEMPOTENCY_CALLER,
+        action::MACOS_APP_INSTALL,
+        &idempotency_key(ApprovedMacApp::Commander, POLAR_HOST, COMMIT_V1),
+    )
+    .await
+    .unwrap()
+    .expect("idempotency key recorded");
+    assert_eq!(idemp.operation_id, op_id);
+
+    // Pass 2: Already-converged node is skipped cleanly with zero extra dispatches.
+    let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(1))).await;
+    assert_eq!(r2.skipped_up_to_date, vec![POLAR_HOST]);
+    assert!(r2.installed.is_empty());
+    assert_eq!(seen_orders.lock().expect("lock").len(), 1);
+
+    // Pass 3: Publish V2 and reconcile -> upgrades nick and shifts V1 into `previous_revision`!
+    let t2 = t0 + TimeDelta::minutes(5);
+    publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t2).await;
+
+    let r3 = reconcile_with_options(&gateway, &test_opts(t2)).await;
+    assert_eq!(r3.installed, vec![POLAR_HOST]);
+    assert_eq!(seen_orders.lock().expect("lock").len(), 2);
+
+    let ledger_v2 = macos_app_deliveries::get(POLAR_HOST, "commander")
+        .await
+        .unwrap()
+        .expect("ledger row");
+    assert_eq!(ledger_v2.status, DeliveryStatus::Installed);
+    assert_eq!(ledger_v2.desired_revision, COMMIT_V2);
+    assert_eq!(ledger_v2.installed_revision.as_deref(), Some(COMMIT_V2));
+    assert_eq!(
+        ledger_v2.previous_revision.as_deref(),
+        Some(COMMIT_V1),
+        "upgrade must shift prior installed_revision into previous_revision"
+    );
+    assert_eq!(ledger_v2.attempts, 0);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn defers_busy_nodes_without_burning_attempts_and_recovers_when_idle(app: Application) {
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let dispatches_c = Arc::clone(&dispatches);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        dispatches_c.fetch_add(1, Ordering::SeqCst);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        SIGNING_HOST,
+        "10.44.0.11",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // Hold Polar lock on `nick` and MacosSigning lock on `mini`.
+    let polar_claim = gateway
+        .locks
+        .try_claim([polar_lock_key()])
+        .expect("claim polar lock");
+    let signing_claim = gateway
+        .locks
+        .try_claim([Key::new(ResourceKind::MacosSigning, SIGNING_HOST)])
+        .expect("claim signing lock");
+
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(r1.deferred_busy, vec![POLAR_HOST, SIGNING_HOST]);
+    assert!(r1.installed.is_empty());
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+
+    // Repeat busy deferral must NOT burn attempts.
+    let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(30))).await;
+    assert_eq!(r2.deferred_busy, vec![POLAR_HOST, SIGNING_HOST]);
+    for node in [POLAR_HOST, SIGNING_HOST] {
+        let row = macos_app_deliveries::get(node, "commander")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, DeliveryStatus::DeferredBusy);
+        assert_eq!(row.attempts, 0, "busy deferrals must never burn attempts");
+    }
+
+    // Release locks -> both nodes immediately converge!
+    drop(polar_claim);
+    drop(signing_claim);
+
+    let r3 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(1))).await;
+    assert_eq!(r3.installed, vec![POLAR_HOST, SIGNING_HOST]);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 2);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn backs_off_after_three_failures_redacts_presigned_url_and_resets_on_new_revision(
+    app: Application,
+) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = Arc::clone(&attempts);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        if order.source_commit == COMMIT_V1 && n < 3 {
+            // Deliberately echo the raw presigned download_url in the failure message!
+            Err(ActionError::coded(
+                orbit_proto::macos_app_install::error_code::DOWNLOAD_FAILED,
+                format!(
+                    "HTTP 403 fetching {} with Bearer supersecret_token_value",
+                    order.download_url
+                ),
+            ))
+        } else {
+            Ok(ok_install_receipt(&order, None))
+        }
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // Fail 3 times on V1.
+    for i in 1..=3u32 {
+        let r = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(i64::from(i))))
+            .await;
+        assert_eq!(r.failed.len(), 1);
+        let row = macos_app_deliveries::get(POLAR_HOST, "commander")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, DeliveryStatus::Failed);
+        assert_eq!(row.attempts, i);
+        let err = row.last_error.as_deref().unwrap();
+        assert!(
+            !err.contains("X-Amz-Signature"),
+            "presigned signature leaked into last_error: {err}"
+        );
+        assert!(
+            !err.contains("X-Amz-Credential"),
+            "presigned credential leaked into last_error: {err}"
+        );
+        assert!(
+            !err.contains(S3_ACCESS_KEY),
+            "access key leaked into last_error: {err}"
+        );
+        assert!(
+            !err.contains("supersecret_token_value"),
+            "bearer token leaked into last_error: {err}"
+        );
+        assert!(
+            err.contains("?<redacted>"),
+            "expected redacted URL placeholder in last_error: {err}"
+        );
+    }
+
+    // 4th attempt 5 minutes later (inside 15m backoff window) MUST be skipped!
+    let r_backoff = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(5))).await;
+    assert_eq!(r_backoff.skipped_backoff, vec![POLAR_HOST]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    // Publishing a newer V2 revision MUST immediately bypass backoff and reset attempts!
+    let t_new = t0 + TimeDelta::minutes(6);
+    publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t_new).await;
+    let r_v2 = reconcile_with_options(&gateway, &test_opts(t_new)).await;
+    assert_eq!(r_v2.installed, vec![POLAR_HOST]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+
+    let row = macos_app_deliveries::get(POLAR_HOST, "commander")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, DeliveryStatus::Installed);
+    assert_eq!(row.installed_revision.as_deref(), Some(COMMIT_V2));
+    assert_eq!(row.attempts, 0);
+    assert!(row.last_error.is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn backoff_expires_after_15_minutes_and_retries_same_revision(app: Application) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = Arc::clone(&attempts);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        if n < 3 {
+            Err(ActionError::from("transient download timeout"))
+        } else {
+            Ok(ok_install_receipt(&order, None))
+        }
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    for i in 0..3 {
+        let _ = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(i))).await;
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    // After 16 minutes (> 15m backoff), same revision retries and succeeds!
+    let r_retry = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(16))).await;
+    assert_eq!(r_retry.installed, vec![POLAR_HOST]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn single_flight_prevents_concurrent_double_dispatch_to_same_node(app: Application) {
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let dispatches_c = Arc::clone(&dispatches);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        dispatches_c.fetch_add(1, Ordering::SeqCst);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        Ok(ok_install_receipt(&order, None))
+    });
+    agent.hold_kind(action::MACOS_APP_INSTALL);
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    let g1 = gateway.clone();
+    let g2 = gateway.clone();
+    let task1 =
+        laravel::task::spawn(async move { reconcile_with_options(&g1, &test_opts(t0)).await });
+
+    // Wait until task1 has dispatched the order and the fake agent is holding its receipt.
+    agent.wait_for_held_receipt().await;
+
+    // Concurrent reconcile while task1 is in flight MUST skip cleanly without double-dispatching!
+    let r2 = reconcile_with_options(&g2, &test_opts(t0)).await;
+    assert_eq!(r2.skipped_in_flight, vec![POLAR_HOST]);
+    assert!(r2.deferred_busy.is_empty());
+    assert!(r2.installed.is_empty());
+
+    // Release task1's receipt and verify exactly 1 dispatch happened total.
+    gateway.bus.release_held();
+    let r1 = task1.await.expect("task1");
+    assert_eq!(r1.installed, vec![POLAR_HOST]);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn interrupt_release_unblocks_running_delivery_after_restart(app: Application) {
+    let agent = Agent::new(|_kind, _params| Ok(json!({})));
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    let op = operations::record(
+        POLAR_HOST,
+        action::MACOS_APP_INSTALL,
+        json!({
+            "app": "commander",
+            "source_commit": COMMIT_V1,
+        }),
+    )
+    .await
+    .expect("record op");
+    assert!(
+        macos_app_deliveries::claim_running(
+            POLAR_HOST,
+            "commander",
+            COMMIT_V1,
+            &op.id.to_string(),
+            false,
+            t0,
+        )
+        .await
+        .unwrap()
+    );
+
+    // Simulate Gateway restart interrupting the running operation.
+    operations::interrupt::release(&op).await.unwrap();
+
+    let row = macos_app_deliveries::get(POLAR_HOST, "commander")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, DeliveryStatus::Pending);
+    assert_eq!(row.attempts, 0);
+}
+
+#[test]
+fn redact_delivery_error_scrubs_presigned_urls_and_credentials() {
+    let raw = "download failed for https://nl-ams1.upcloudobjects.com/orbit-releases/macos/commander/aaa/conn.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIASECRET/20261217/nl-ams1/s3/aws4_request&X-Amz-Signature=deadbeefcafebabe0123456789 (status 403)";
+    let redacted = redact_delivery_error(raw);
+    assert!(!redacted.contains("AKIASECRET"));
+    assert!(!redacted.contains("deadbeefcafebabe"));
+    assert!(!redacted.contains("X-Amz-Signature"));
+    assert!(redacted.contains(
+        "https://nl-ams1.upcloudobjects.com/orbit-releases/macos/commander/aaa/conn.zip?<redacted>"
+    ));
+}
+
+#[tokio::test]
+async fn single_flight_coalescer_wakes_deferred_wait_immediately_and_never_drops_exit_wake() {
+    let coalescer = SingleFlightCoalescer::new();
+
+    // Worker enters; concurrent caller sets rerun and notifies immediately.
+    assert!(coalescer.try_enter());
+    coalescer.begin_pass();
+
+    // Register notified BEFORE checking rerun_requested (matching spawn_reconcile).
+    let notified = coalescer.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    assert!(!coalescer.rerun_requested());
+
+    // A fresh trigger arrives while the worker is parked on deferred_busy wait.
+    assert!(!coalescer.try_enter());
+    assert!(coalescer.rerun_requested());
+
+    // Waiting on `notified` resolves immediately without waiting 60s.
+    tokio::time::timeout(Duration::from_millis(50), &mut notified)
+        .await
+        .expect("fresh trigger must wake deferred_busy wait immediately");
+
+    // Loop consumes the rerun and continues.
+    assert!(coalescer.should_continue_or_release());
+    coalescer.begin_pass();
+
+    // No further rerun -> cleanly releases `in_flight`.
+    assert!(!coalescer.should_continue_or_release());
+
+    // Exit-race simulation: worker sees `rerun == false` and releases `in_flight`, then a caller
+    // sets `rerun = true` just before `should_continue_or_release` re-checks `rerun` -> worker
+    // re-acquires `in_flight` instead of losing the wake!
+    assert!(coalescer.try_enter());
+    coalescer.begin_pass();
+    coalescer.rerun.store(true, Ordering::Release);
+    assert!(coalescer.should_continue_or_release());
+    coalescer.begin_pass();
+    assert!(!coalescer.should_continue_or_release());
+
+    // After clean exit, a subsequent caller enters normally.
+    assert!(coalescer.try_enter());
+    assert!(!coalescer.should_continue_or_release());
+}
+
+#[tokio::test]
+async fn reconcile_options_default_samples_fresh_clock_across_elapsed_time() {
+    let opts = ReconcileOptions::default();
+    assert!(opts.now.is_none());
+    let t1 = opts.current_time();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let t2 = opts.current_time();
+    assert!(
+        t2 > t1,
+        "default ReconcileOptions must sample fresh Utc::now() (t1={t1}, t2={t2})"
+    );
+}

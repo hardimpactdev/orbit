@@ -502,3 +502,64 @@ pub async fn mark_quarantined(
     .await?;
     Ok(())
 }
+
+/// One non-cleaned Scale Set proof as `ci:inventory` lists it: ownership, phase and quarantine
+/// only. It never reads the session, order, request or container columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofSummary {
+    pub operation_id: Uuid,
+    pub node: String,
+    pub organization: String,
+    pub repository: String,
+    pub repository_id: i64,
+    pub scale_set_name: String,
+    pub runner_name: Option<String>,
+    /// The job name the proof was admitted for, from its Operation's parameters.
+    pub job_name: Option<String>,
+    pub phase: Phase,
+    pub quarantine_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Every Scale Set proof that is not `cleaned` (in progress or quarantined), most recently
+/// updated first.
+pub async fn list_uncleaned() -> Result<Vec<ProofSummary>> {
+    sql(
+        "SELECT p.operation_id, p.node, p.organization, p.repository, p.repository_id,
+            p.scale_set_name, p.runner_name,
+            CASE WHEN json_valid(o.params) AND json_type(o.params, '$.job_name') = 'text'
+                 THEN json_extract(o.params, '$.job_name') END,
+            p.phase, p.quarantine_reason, p.created_at, p.updated_at
+         FROM ci_scaleset_proofs p
+         LEFT JOIN operations o ON o.id = p.operation_id
+         WHERE p.phase != 'cleaned'
+         ORDER BY p.updated_at DESC, p.operation_id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        let op_raw: String = r.try_get(0)?;
+        let phase_raw: String = r.try_get(8)?;
+        Ok(ProofSummary {
+            operation_id: op_raw.parse().map_err(|err| {
+                laravel::Error::msg(format!("invalid operation_id {op_raw:?}: {err}"))
+            })?,
+            node: r.try_get(1)?,
+            organization: r.try_get(2)?,
+            repository: r.try_get(3)?,
+            repository_id: r.try_get(4)?,
+            scale_set_name: r.try_get(5)?,
+            runner_name: r.try_get(6)?,
+            job_name: r.try_get(7)?,
+            phase: Phase::parse(&phase_raw).ok_or_else(|| {
+                laravel::Error::msg(format!("unknown scaleset phase {phase_raw:?}"))
+            })?,
+            quarantine_reason: r.try_get(9)?,
+            created_at: time(r, 10)?,
+            updated_at: time(r, 11)?,
+        })
+    })
+    .collect()
+}

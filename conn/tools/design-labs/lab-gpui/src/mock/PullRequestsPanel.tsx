@@ -1,12 +1,10 @@
 import { EmptyState } from "./EmptyState";
 import { useLabChoice } from "./labState";
 import { useState } from "react";
-import { ProjectFavicon } from "../../../lab-ios/src/components/ProjectFavicon";
-import { StatusDot } from "../../../lab-ios/src/components/StatusDot";
-import { dotStates, prKey, prStatus } from "../../../lab-ios/src/data/pullRequests";
+import { prKey, prStatus } from "../../../lab-ios/src/data/pullRequests";
 import { requests, reviewSample, type LabPullRequest } from "./desktopPullRequests";
 import { Icon } from "./Icon";
-import { currentTheme } from "./themes";
+import { prProjectMark, prStatusBadge } from "./pullRequestBadge";
 import "./PullRequestsPanel.css";
 
 const filters = [
@@ -31,7 +29,6 @@ export function PullRequestsPanel({ onOpen }: { onOpen: (id: string) => void }) 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("Open");
   const [expanded, setExpanded] = useState<string | null>(null);
-  const light = currentTheme().appearance === "light";
   const search = query.trim().toLowerCase();
   const candidates = requests.filter((pr) =>
     [prKey(pr), pr.title, pr.author, pr.branch, pr.project, pr.environment, pr.label]
@@ -109,6 +106,8 @@ export function PullRequestsPanel({ onOpen }: { onOpen: (id: string) => void }) 
           const id = prKey(pr);
           const open = expanded === id;
           const sample = reviewSample(pr);
+          const mark = prProjectMark(pr.project);
+          const badge = prStatusBadge(pr);
           const checkSummary =
             pr.totalChecks === null ? pr.checks : `${pr.passedChecks} of ${pr.totalChecks} passed`;
           return (
@@ -120,13 +119,24 @@ export function PullRequestsPanel({ onOpen }: { onOpen: (id: string) => void }) 
                   aria-label={`Open ${id}: ${pr.title}`}
                   onClick={() => onOpen(id)}
                 >
-                  <ProjectFavicon project={pr.project} light={light}>
-                    <StatusDot
-                      state={dotStates[prStatus(pr)]}
-                      label={pr.state + ", " + pr.checks}
-                      ring="var(--bg)"
-                    />
-                  </ProjectFavicon>
+                  <span className="pr-list-mark-wrap">
+                    <span
+                      className={mark.className}
+                      data-tone={mark.tone}
+                      aria-hidden="true"
+                    >
+                      {mark.monogram}
+                    </span>
+                    <span
+                      className="pr-list-badge"
+                      data-tone={badge.tone}
+                      data-turns={badge.turns || undefined}
+                      role="img"
+                      aria-label={badge.label}
+                    >
+                      <Icon name={badge.icon} />
+                    </span>
+                  </span>
                   <span className="pr-list-title">{pr.title}</span>
                 </button>
                 <button

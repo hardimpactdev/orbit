@@ -1,0 +1,28 @@
+# OIDC-authenticated atomic CI runner lease endpoint (`POST /api/v1/ci/runner-lease`).
+command: ci:runner-lease
+chart: ci/runner-lease
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refuses-missing-and-malformed-oidc-tokens
+    batch: fresh-fleet
+    covers:
+      - "POST /api/v1/ci/runner-lease rejects requests without a Bearer OIDC token with 401 ci.oidc_missing"
+    summary: Unauthenticated lease requests fail closed with 401 ci.oidc_missing and start no Operations.
+    act:
+      - api:
+          method: POST
+          path: ci/runner-lease
+          body:
+            pool: orbit-linux
+            jobs:
+              - id: rust
+                priority: 90
+          expect:
+            status: 401
+            code: ci.oidc_missing
+            request: none
+    expect: []

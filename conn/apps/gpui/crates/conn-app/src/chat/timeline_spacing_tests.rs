@@ -309,7 +309,11 @@ fn block_name(items: &[VirtualItem], index: usize, chat: &super::ChatView) -> St
             } => "agent message card".to_owned(),
             _ => "user message".to_owned(),
         },
-        VirtualItem::Assistant { show_meta, .. } => if *show_meta {
+        VirtualItem::Assistant {
+            show_meta,
+            reserve_meta,
+            ..
+        } => if *show_meta || *reserve_meta {
             "paragraph + actions row"
         } else {
             "paragraph"

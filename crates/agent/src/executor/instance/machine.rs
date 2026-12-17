@@ -627,6 +627,17 @@ impl<'a> Container<'a> {
         Ok(wait_active(&self.project, &self.name, units)?)
     }
 
+    /// Whether the Instance's resolved project can hold the shared package cache ([`super::shares_pkg_cache`]). A
+    /// standalone setup or source read names no fleet (`nested` stays empty), so the project decides, not `nested`.
+    fn shares_pkg_cache(&self) -> bool {
+        self.shares_pkg_cache_on(instances::in_container())
+    }
+
+    /// [`Self::shares_pkg_cache`] on a node that is (`node_in_container`) or is not a container.
+    fn shares_pkg_cache_on(&self, node_in_container: bool) -> bool {
+        super::shares_pkg_cache(&self.ctx.roles, &self.project, node_in_container)
+    }
+
     /// The Instance's inner volume, for a nested-fleet Instance.
     fn inner(&self) -> Option<nested::Inner> {
         self.nested.as_ref().map(|_| nested::Inner {
@@ -1114,13 +1125,10 @@ impl Machine for Container<'_> {
                     super::github::restrict(&self.project, &self.name)?;
                     // A restricted clone serves another user: it keeps none of the default's personal state, as a
                     // replica from another node does not.
-                    copy::scrub_home_state(
-                        &mut copy::Container {
-                            project: &self.project,
-                            name: &self.name,
-                        },
-                        &self.ctx.roles.prefix,
-                    )?;
+                    copy::scrub_home_state(&mut copy::Container {
+                        project: &self.project,
+                        name: &self.name,
+                    })?;
                 }
                 copy::remove_foreign_conn_state(
                     &mut copy::Container {
@@ -1146,7 +1154,13 @@ impl Machine for Container<'_> {
                 own_machine_id(&self.project, &self.name)?;
                 // The seed holds its default's unit and proxy port; the copy starts with its own.
                 if let Some(conn) = &self.conn {
-                    super::conn::prepare_copy(&self.project, &self.name, self.id, conn)?;
+                    super::conn::prepare_copy(
+                        &self.ctx.roles,
+                        &self.project,
+                        &self.name,
+                        self.id,
+                        conn,
+                    )?;
                 }
             }
             // A seed archive may come from another node. Each local copy gets its own model key.
@@ -1173,7 +1187,7 @@ impl Machine for Container<'_> {
             super::power::ensure_awake(self.ctx, self.id, None)?;
         }
         instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
-        if !instances::in_container() {
+        if self.shares_pkg_cache() {
             instances::prepare_pkg_cache(&self.project, &self.name);
         }
         // Seed copies may still require a vanished bridge even for CLI setup steps.
@@ -1539,10 +1553,10 @@ impl Machine for Container<'_> {
     }
 
     fn run_step(&mut self, step: &Step) -> Result<(), StepFailure> {
-        let pkg_cache = instances::dev_pkg_cache_supported(
+        let pkg_cache = super::dev_pkg_cache(
+            &self.ctx.roles,
             &orbit_incus::Local::default(),
-            instances::in_container(),
-            &instances::pool(&self.ctx.roles, FLAVOR),
+            &self.project,
         )
         .map_err(StepFailure::Execution)?;
         StepCommand {
@@ -1894,15 +1908,9 @@ fi
             snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
             inner.snapshot_create(name)?;
         }
-        // A seed holds neither the default's model credentials nor what its setup steps printed.
-        super::step_command::without_logs(
-            &mut super::step_command::Logs {
-                project: &self.project,
-                name: &self.name,
-            },
-            &self.ctx.roles.prefix,
-            || snapshot_without_secrets(&self.project, &self.name, name),
-        )
+        // A seed holds none of the default's model credentials. Setup step logs live on `/run`, a tmpfs no snapshot
+        // holds.
+        snapshot_without_secrets(&self.project, &self.name, name)
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
@@ -1967,6 +1975,28 @@ mod tests {
     use std::process::Command;
     use std::sync::{Arc, Barrier, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn only_a_shared_project_instance_on_a_real_node_prepares_the_package_cache() {
+        let ctx = crate::executor::tests::ctx();
+        // As a standalone `instance.setup` or `instance.source_read` builds it: no fleet named, so `nested` stays empty.
+        let mut m = Container::new(&ctx, 42, "default".into(), String::new()).unwrap();
+        assert!(m.nested.is_none());
+        assert_eq!(m.project, super::super::project(&ctx.roles));
+        assert!(m.shares_pkg_cache_on(false));
+        assert!(!m.shares_pkg_cache_on(true), "a node in a container");
+        // `project_of` found the container in the nested project, whose profile has no cache volume.
+        m.project = super::super::nested_project(&ctx.roles);
+        assert!(m.nested.is_none());
+        assert!(!m.shares_pkg_cache_on(false));
+        assert!(!m.shares_pkg_cache_on(true));
+        // Nor does any other project, such as the production one.
+        m.project = instances::project(
+            &ctx.roles,
+            crate::executor::roles::runtime::Flavor::Production,
+        );
+        assert!(!m.shares_pkg_cache_on(false));
+    }
 
     #[test]
     fn create_order_accepts_additive_nested_fields() {

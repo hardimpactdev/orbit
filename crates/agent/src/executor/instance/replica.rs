@@ -735,7 +735,7 @@ fn scrub(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
     copy::prepare_boot_units(fs, prefix)?;
     fs.remove(&format!("/etc/{prefix}/instance"))?;
     fs.remove(&super::dev_env::path(prefix))?;
-    copy::scrub_home_state(fs, prefix)?;
+    copy::scrub_home_state(fs)?;
     for path in [
         super::conn::STATE_PARENT,
         super::conn::UNIT_PATH,

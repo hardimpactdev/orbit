@@ -52,10 +52,16 @@ const NAMED: [(&str, &str, &str); 10] = [
 ];
 
 /// Answers the Hub's secret rule flags that carry no credential, with the reason.
-const NOT_A_CREDENTIAL: [(&str, &str); 1] = [(
-    "metrics-task-insights",
-    "a Prometheus scrape sent with Cache-Control: no-store; it has no credential field",
-)];
+const NOT_A_CREDENTIAL: [(&str, &str); 2] = [
+    (
+        "metrics-task-insights",
+        "a Prometheus scrape sent with Cache-Control: no-store; it has no credential field",
+    ),
+    (
+        "gateway-release-storage-show",
+        "returns only a credentials_configured boolean; credential values are never returned",
+    ),
+];
 
 const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 

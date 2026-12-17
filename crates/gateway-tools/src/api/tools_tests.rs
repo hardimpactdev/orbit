@@ -53,6 +53,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
             runtimes: None,
+            station: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: Some(orbit_proto::firewall::FirewallState {
