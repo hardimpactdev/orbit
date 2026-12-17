@@ -172,13 +172,22 @@ class GateTests(unittest.TestCase):
 
     def test_the_release_jobs_need_the_verdict_and_the_verdict_needs_no_release_job(self):
         import yaml
-        jobs = yaml.safe_load((HERE.parents[1] / ".github/workflows/ci.yml").read_text())["jobs"]
+        workflow = yaml.safe_load((HERE.parents[1] / ".github/workflows/ci.yml").read_text())
+        self.assertEqual(workflow.get("permissions"), {"contents": "read"})
+        jobs = workflow["jobs"]
         self.assertEqual(set(jobs[VERDICT_JOB]["needs"]), {"plan", *CHECK_JOBS})
         self.assertIn("gate.py --checks", jobs[VERDICT_JOB]["steps"][-1]["run"])
+        parallel_builds = {"release-binaries", "release-agent-darwin"}
         for job in RELEASE_JOBS:
             with self.subTest(job):
-                self.assertIn(VERDICT_JOB, jobs[job]["needs"])
-                self.assertIn("needs.verdict.result == 'success'", jobs[job]["if"])
+                if job in parallel_builds:
+                    # Speculative read-only release builds overlap with checks via `plan` and
+                    # inherit workflow-level `contents: read`; publication stays gated on `verdict`.
+                    self.assertEqual(jobs[job]["needs"], ["plan"])
+                    self.assertIsNone(jobs[job].get("permissions"))
+                else:
+                    self.assertIn(VERDICT_JOB, jobs[job]["needs"])
+                    self.assertIn("needs.verdict.result == 'success'", jobs[job]["if"])
                 self.assertIn("github.event_name == 'push'", jobs[job]["if"])
                 self.assertIn("refs/heads/main", jobs[job]["if"])
                 self.assertIn("_changed == 'true'", jobs[job]["if"])
