@@ -18983,3 +18983,145 @@ async fn queued_fresh_context_send_closes_old_busy_session() {
         "freshContext opened a new session"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn streaming_preview_flushes_pending_drafts_before_reserving_ordinal() {
+    let db = TempDb::new("live-preview-ordinal-flush");
+    let (engine, provider) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+    let provider_thread = provider_thread_of_t1(&engine).await;
+    let events = provider
+        .last_events
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(tokio::sync::mpsc::WeakSender::upgrade)
+        .expect("the session's events");
+
+    let now = conn_support::time::now_iso();
+    // Queue a preceding tool item and the first streaming assistant chunk back-to-back in one
+    // burst so the runner drains both in the same batch. Reserving the assistant's ordinal must
+    // flush `pending_drafts` first so SQLite never assigns the assistant a lower ordinal than the
+    // preceding tool item.
+    events
+        .try_send(
+            from_json(json!({
+                "type": "turn_item.updated",
+                "turnItem": {
+                    "id": "turn-item:preceding-tool",
+                    "threadId": "t1",
+                    "runId": "run:t1:1",
+                    "nodeId": null,
+                    "providerThreadId": provider_thread,
+                    "providerTurnId": "turn:run:t1:1",
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "completed",
+                    "title": null,
+                    "startedAt": now,
+                    "completedAt": now,
+                    "updatedAt": now,
+                    "type": "command_execution",
+                    "input": "echo first",
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    events
+        .try_send(
+            from_json(json!({
+                "type": "turn_item.updated",
+                "turnItem": {
+                    "id": "turn-item:streamed-reply",
+                    "threadId": "t1",
+                    "runId": "run:t1:1",
+                    "nodeId": null,
+                    "providerThreadId": provider_thread,
+                    "providerTurnId": "turn:run:t1:1",
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "running",
+                    "title": null,
+                    "startedAt": now,
+                    "completedAt": null,
+                    "updatedAt": now,
+                    "type": "assistant_message",
+                    "messageId": "message:streamed-reply",
+                    "text": "Partial chunk",
+                    "streaming": true,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    events
+        .try_send(
+            from_json(json!({
+                "type": "turn_item.updated",
+                "turnItem": {
+                    "id": "turn-item:streamed-reply",
+                    "threadId": "t1",
+                    "runId": "run:t1:1",
+                    "nodeId": null,
+                    "providerThreadId": provider_thread,
+                    "providerTurnId": "turn:run:t1:1",
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "completed",
+                    "title": null,
+                    "startedAt": now,
+                    "completedAt": now,
+                    "updatedAt": now,
+                    "type": "assistant_message",
+                    "messageId": "message:streamed-reply",
+                    "text": "Partial chunk done.",
+                    "streaming": false,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    events
+        .try_send(
+            from_json(json!({
+                "type": "turn.terminal",
+                "providerThreadId": provider_thread,
+                "providerTurnId": "turn:run:t1:1",
+                "runOrdinal": 1,
+                "status": "completed",
+                "failure": null,
+                "threadDisposition": "reusable"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    let p = projection(&engine, "t1").await;
+    let items = p["turnItems"].as_array().unwrap();
+    let tool_ord = items
+        .iter()
+        .find(|i| i["id"] == "turn-item:preceding-tool")
+        .and_then(|i| i["ordinal"].as_i64())
+        .expect("preceding tool item in durable projection");
+    let reply_ord = items
+        .iter()
+        .find(|i| i["id"] == "turn-item:streamed-reply")
+        .and_then(|i| i["ordinal"].as_i64())
+        .expect("streamed reply item in durable projection");
+    assert!(
+        tool_ord < reply_ord,
+        "preceding tool item ordinal ({tool_ord}) must stay strictly less than streamed reply ordinal ({reply_ord})"
+    );
+}
