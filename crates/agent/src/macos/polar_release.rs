@@ -97,6 +97,10 @@ echo 'no trusted python3 (>=3.9) interpreter found on guest' >&2; \
 exit 127";
 
 const GUEST_REPORT_SCHEMA: &str = "conn-ios-guest-build-report/1";
+const MAX_GUEST_ERROR_SCAN_BYTES: usize = 64 * 1024;
+const MAX_GUEST_ERROR_CANDIDATES: usize = 64;
+const MAX_GUEST_ERROR_CODE_BYTES: usize = 64;
+const MAX_GUEST_ERROR_MESSAGE_BYTES: usize = 240;
 
 /// Anonymous public GitHub URL for `hardimpactdev/orbit` (no credentials, no redirects).
 const ORBIT_PUBLIC_GIT_URL: &str = "https://github.com/hardimpactdev/orbit.git";
@@ -2584,12 +2588,10 @@ fn run_prepare(
             }
         })?;
     if !exec_out.success {
-        return Err(ActionError::coded(
-            error_code::PREPARE_FAILED,
-            format!(
-                "guest unsigned Conn.app build failed (exit {:?})",
-                exec_out.code
-            ),
+        return Err(guest_build_failure_error(
+            &clone_name,
+            exec_out.code,
+            &exec_out.stdout,
         ));
     }
     let guest_marketing_version = validate_guest_build_report(&exec_out.stdout, &build_num_str)?;
@@ -3097,6 +3099,126 @@ fn run_deliver(
     })
 }
 
+fn guest_build_failure_error(
+    clone_name: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+) -> ActionError {
+    if let Some((guest_code, guest_message)) = extract_guest_build_error(stdout) {
+        tracing::warn!(
+            clone = %clone_name,
+            exit_code = ?exit_code,
+            guest_error_code = %guest_code,
+            guest_error = %guest_message,
+            "guest unsigned Conn.app build failed"
+        );
+        ActionError::coded(
+            error_code::PREPARE_FAILED,
+            format!(
+                "guest unsigned Conn.app build failed (exit {exit_code:?}): {guest_code}: {guest_message}"
+            ),
+        )
+    } else {
+        tracing::warn!(
+            clone = %clone_name,
+            exit_code = ?exit_code,
+            "guest unsigned Conn.app build failed without structured report"
+        );
+        ActionError::coded(
+            error_code::PREPARE_FAILED,
+            format!("guest unsigned Conn.app build failed (exit {exit_code:?})"),
+        )
+    }
+}
+
+fn extract_guest_build_error(stdout: &str) -> Option<(String, String)> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(parsed) = parse_guest_error_report(&val)
+    {
+        return Some(parsed);
+    }
+
+    let tail = if stdout.len() > MAX_GUEST_ERROR_SCAN_BYTES {
+        let mut start = stdout.len() - MAX_GUEST_ERROR_SCAN_BYTES;
+        while !stdout.is_char_boundary(start) {
+            start += 1;
+        }
+        &stdout[start..]
+    } else {
+        stdout
+    };
+
+    for (idx, _) in tail.rmatch_indices('{').take(MAX_GUEST_ERROR_CANDIDATES) {
+        let mut stream = serde_json::Deserializer::from_str(&tail[idx..]).into_iter::<Value>();
+        if let Some(Ok(val)) = stream.next()
+            && let Some(parsed) = parse_guest_error_report(&val)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn parse_guest_error_report(val: &Value) -> Option<(String, String)> {
+    let obj = val.as_object()?;
+    if obj.get("schema").and_then(Value::as_str) != Some(GUEST_REPORT_SCHEMA) {
+        return None;
+    }
+    if obj.get("status").and_then(Value::as_str) != Some("failed") {
+        return None;
+    }
+    let raw_code = obj.get("error_code").and_then(Value::as_str)?;
+    let raw_message = obj.get("message").and_then(Value::as_str)?;
+    let code = sanitize_guest_error_field(raw_code, MAX_GUEST_ERROR_CODE_BYTES);
+    let message = sanitize_guest_error_field(raw_message, MAX_GUEST_ERROR_MESSAGE_BYTES);
+    if code.is_empty() || message.is_empty() {
+        return None;
+    }
+    Some((code, message))
+}
+
+fn sanitize_guest_error_field(raw: &str, max_bytes: usize) -> String {
+    let redacted = orbit_redact::redact_credentials(raw);
+    let mut clean = String::with_capacity(redacted.len().min(max_bytes));
+    let mut last_was_space = false;
+    for ch in redacted.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !last_was_space && !clean.is_empty() {
+                clean.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            clean.push(ch);
+            last_was_space = false;
+        }
+    }
+    truncate_utf8_bytes(clean.trim(), max_bytes)
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let suffix = "...";
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    let mut out = String::with_capacity(end + suffix.len());
+    out.push_str(&text[..end]);
+    out.push_str(suffix);
+    out
+}
+
 fn validate_guest_build_report(
     stdout: &str,
     expected_build_number: &str,
@@ -3489,6 +3611,7 @@ mod tests {
         commands: RefCell<Vec<VmpalCommand>>,
         built_zip: RefCell<Vec<u8>>,
         fail_exec: bool,
+        fail_exec_stdout: Option<String>,
         fail_start_vm_limit: bool,
     }
 
@@ -3501,6 +3624,7 @@ mod tests {
                 commands: RefCell::new(Vec::new()),
                 built_zip: RefCell::new(zip),
                 fail_exec: false,
+                fail_exec_stdout: None,
                 fail_start_vm_limit: false,
             }
         }
@@ -3545,7 +3669,7 @@ mod tests {
                         return Ok(vmpal::CmdOutput {
                             success: false,
                             code: Some(1),
-                            stdout: String::new(),
+                            stdout: self.fail_exec_stdout.clone().unwrap_or_default(),
                             stderr: "xcodebuild failed".into(),
                         });
                     }
@@ -5299,6 +5423,134 @@ mod tests {
                 argv.iter().any(|a| a == PYTHON3_PATH) && argv.iter().any(|a| a == "release")
             }),
             "unverifiable equal install must never invoke ios_release.py release"
+        );
+    }
+
+    #[test]
+    fn surfaces_sanitized_structured_guest_build_error_and_falls_back_on_non_json() {
+        let _serial = serial_guard();
+
+        // 1. Pretty-printed conn-ios-guest-build-report/1 JSON with surrounding non-JSON lines.
+        let report = serde_json::to_string_pretty(&json!({
+            "schema": GUEST_REPORT_SCHEMA,
+            "status": "failed",
+            "error_code": "tool_unsafe",
+            "message": "xcodegen Cellar directory is writable by group or others"
+        }))
+        .unwrap();
+        let noisy_stdout = format!("warning: stale cache\n{report}\ntrailing diagnostic line\n");
+        let err = guest_build_failure_error("orbit-polar-test-145", Some(1), &noisy_stdout);
+        assert_eq!(err.code(), error_code::PREPARE_FAILED);
+        assert_eq!(
+            err.message(),
+            "polar.prepare_failed: guest unsigned Conn.app build failed (exit Some(1)): tool_unsafe: xcodegen Cellar directory is writable by group or others"
+        );
+
+        // 2. Sanitization: strips control chars, redacts credentials, and bounds message length.
+        let long_tail = "é".repeat(200);
+        let secret_report = json!({
+            "schema": GUEST_REPORT_SCHEMA,
+            "status": "failed",
+            "error_code": "tests_failed\n\t",
+            "message": format!(
+                "xcodebuild\r\n\x00failed with Bearer supersecrettoken1234 and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 {long_tail}"
+            )
+        })
+        .to_string();
+        let (code, msg) = extract_guest_build_error(&secret_report).expect("must extract error");
+        assert_eq!(code, "tests_failed");
+        assert!(
+            !msg.chars().any(char::is_control),
+            "message must not contain control chars: {msg:?}"
+        );
+        assert!(
+            !msg.contains("supersecrettoken1234"),
+            "Bearer token must be redacted: {msg}"
+        );
+        assert!(
+            !msg.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"),
+            "GitHub token must be redacted: {msg}"
+        );
+        assert!(msg.contains("Bearer [REDACTED]"), "{msg}");
+        assert!(
+            msg.len() <= MAX_GUEST_ERROR_MESSAGE_BYTES,
+            "message length {} exceeded cap {}",
+            msg.len(),
+            MAX_GUEST_ERROR_MESSAGE_BYTES
+        );
+        assert!(
+            msg.ends_with("..."),
+            "truncated message should end with ...: {msg}"
+        );
+
+        // 3. Fallback when stdout is empty, non-JSON, or wrong schema/status.
+        for bad_stdout in [
+            "",
+            "plain text failure without json\n",
+            r#"{"schema":"other/1","status":"failed","error_code":"x","message":"y"}"#,
+            r#"{"schema":"conn-ios-guest-build-report/1","status":"ok","error_code":"x","message":"y"}"#,
+        ] {
+            let fallback = guest_build_failure_error("orbit-polar-test-145", Some(1), bad_stdout);
+            assert_eq!(fallback.code(), error_code::PREPARE_FAILED);
+            assert_eq!(
+                fallback.message(),
+                "polar.prepare_failed: guest unsigned Conn.app build failed (exit Some(1))"
+            );
+        }
+
+        // 4. End-to-end prepare surfaces structured error in ActionError and still deletes clone.
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        let host = nick_root_host(home_dir);
+        let release_id = release_id_for_commit(SAMPLE_COMMIT).unwrap();
+        let params = serde_json::to_value(PolarOrder::Prepare {
+            release_id,
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 301,
+            ci_run_attempt: 1,
+        })
+        .unwrap();
+        let tools = FakePolarTools::new(ToolFaults::default());
+        let mut vmpal_fail = FakeVmpal::with_stopped_nick_vm(Vec::new());
+        vmpal_fail.fail_exec = true;
+        vmpal_fail.fail_exec_stdout = Some(format!(
+            "preface\n{}",
+            serde_json::to_string_pretty(&json!({
+                "schema": GUEST_REPORT_SCHEMA,
+                "status": "failed",
+                "error_code": "simulator_create_failed",
+                "message": "xcrun simctl create failed\nfor Bearer supersecrettoken1234"
+            }))
+            .unwrap()
+        ));
+        let err = run_with_controls(
+            &host,
+            &state_dir,
+            &tools,
+            &vmpal_fail,
+            &params,
+            &RunControls::default(),
+        )
+        .expect_err("structured guest build failure must fail prepare");
+        assert_eq!(err.code(), error_code::PREPARE_FAILED);
+        assert!(
+            err.message().contains(
+                "simulator_create_failed: xcrun simctl create failed for Bearer [REDACTED]"
+            ),
+            "unexpected error message: {}",
+            err.message()
+        );
+        assert!(!err.message().contains("supersecrettoken1234"));
+        assert!(
+            vmpal_fail
+                .commands
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, VmpalCommand::Delete { .. })),
+            "disposable clone must still be deleted on structured guest build failure"
         );
     }
 }

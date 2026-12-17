@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+import grp
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -61,6 +62,9 @@ SAFE_HOME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 BUILD_INT_RE = re.compile(r"^[1-9][0-9]*$")
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")
 BREW_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9A-Za-z._-]+)*$")
+CANONICAL_IOS_RUNTIME_RE = re.compile(r"^com\.apple\.CoreSimulator\.SimRuntime\.iOS-\d+(?:-\d+)+$")
+TRUSTED_CELLAR_GROUPS = frozenset(("admin", "wheel"))
+MACOS_ADMIN_GID = 80
 
 # Thin arm64 iOS Mach-O constants
 MH_MAGIC_64 = 0xFEEDFACF
@@ -177,13 +181,27 @@ def _validate_home_rel_name(name: str, label: str) -> Path:
     return Path(name)
 
 
+def _is_trusted_cellar_group_writable(st: os.stat_result) -> bool:
+    """Allow standard macOS Homebrew 0775 Cellar root owned by current user/root and admin/wheel."""
+    if st.st_uid not in (0, os.geteuid()):
+        return False
+    if st.st_gid == MACOS_ADMIN_GID:
+        return True
+    try:
+        return grp.getgrgid(st.st_gid).gr_name in TRUSTED_CELLAR_GROUPS
+    except KeyError:
+        return False
+
+
 def _validate_xcodegen_candidate(cand: Path) -> Optional[Path]:
     """Validate a fixed xcodegen install path.
 
     Accepts either a non-writable regular executable directly at `cand` OR a Homebrew
     symlink `<prefix>/bin/xcodegen` resolving strictly to
     `<prefix>/Cellar/xcodegen/<version>/bin/xcodegen` (regular executable, no group/other
-    write bits on the binary or its Cellar path). Arbitrary symlinks are refused.
+    write bits on the binary or its `xcodegen/<version>/bin` directories; Homebrew's
+    shared `Cellar` root may be `0775` only when owned by current UID or root and group
+    `admin`/`wheel`, never world-writable). Arbitrary symlinks are refused.
     """
     try:
         lstat = os.lstat(cand)
@@ -224,13 +242,16 @@ def _validate_xcodegen_candidate(cand: Path) -> Optional[Path]:
         raise GuestBuildError("tool_unsafe", "refusing xcodegen symlink outside validated Cellar/xcodegen/<ver>/bin/xcodegen")
 
     cur = prefix
-    for part in rel.parts[:-1]:
+    for idx, part in enumerate(rel.parts[:-1]):
         cur = cur / part
         dst = os.lstat(cur)
         if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
             raise GuestBuildError("tool_unsafe", "xcodegen Cellar path contains unexpected symlink")
-        if (dst.st_mode & 0o022) != 0:
-            raise GuestBuildError("tool_unsafe", "xcodegen Cellar directory is writable by group or others")
+        if (dst.st_mode & 0o002) != 0:
+            raise GuestBuildError("tool_unsafe", "xcodegen Cellar directory is writable by others")
+        if (dst.st_mode & 0o020) != 0:
+            if not (idx == 0 and part == "Cellar" and _is_trusted_cellar_group_writable(dst)):
+                raise GuestBuildError("tool_unsafe", "xcodegen Cellar directory is writable by group or others")
 
     tst = os.lstat(resolved)
     if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode) or not os.access(resolved, os.X_OK):
@@ -385,7 +406,36 @@ def _parse_version_tuple(raw: str) -> Tuple[int, ...]:
     return tuple(parts) if parts else (0,)
 
 
-def _find_matching_ios_runtime(deployment_target: str, rt: GuestRuntime, tmpdir: Path) -> Optional[str]:
+def _list_iphone_devicetypes(rt: GuestRuntime, tmpdir: Path) -> Dict[str, Tuple[int, str]]:
+    dt_res = run_cmd([str(rt.xcrun_bin), "simctl", "list", "devicetypes", "--json"], rt, tmpdir=tmpdir)
+    if dt_res.returncode != 0:
+        raise GuestBuildError("simctl_failed", "xcrun simctl list devicetypes failed")
+    try:
+        devicetypes = json.loads(dt_res.stdout.decode("utf-8")).get("devicetypes", [])
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        raise GuestBuildError("simctl_failed", "simctl list devicetypes returned malformed JSON")
+    if not isinstance(devicetypes, list):
+        raise GuestBuildError("simctl_failed", "simctl list devicetypes returned malformed JSON")
+
+    iphones: Dict[str, Tuple[int, str]] = {}
+    for item in devicetypes:
+        if not isinstance(item, dict):
+            continue
+        ident = item.get("identifier", "")
+        name = str(item.get("name", ""))
+        family = item.get("productFamily", "")
+        if not isinstance(ident, str) or not ident or ("iPhone" not in ident and family != "iPhone"):
+            continue
+        priority = 2 if "Pro" in name and "Max" not in name else 1
+        iphones[ident] = (priority, ident)
+    return iphones
+
+
+def _find_matching_ios_target(
+    deployment_target: str,
+    rt: GuestRuntime,
+    tmpdir: Path,
+) -> Optional[Tuple[str, str]]:
     rt_res = run_cmd([str(rt.xcrun_bin), "simctl", "list", "runtimes", "--json"], rt, tmpdir=tmpdir)
     if rt_res.returncode != 0:
         raise GuestBuildError("simctl_failed", "xcrun simctl list runtimes failed")
@@ -393,9 +443,11 @@ def _find_matching_ios_runtime(deployment_target: str, rt: GuestRuntime, tmpdir:
         runtimes = json.loads(rt_res.stdout.decode("utf-8")).get("runtimes", [])
     except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
         raise GuestBuildError("simctl_failed", "simctl list runtimes returned malformed JSON")
+    if not isinstance(runtimes, list):
+        raise GuestBuildError("simctl_failed", "simctl list runtimes returned malformed JSON")
 
     min_ver = _parse_version_tuple(deployment_target)
-    ios_runtimes: List[Tuple[Tuple[int, ...], str]] = []
+    candidate_runtimes: List[Tuple[Tuple[int, ...], str, Optional[List[Any]]]] = []
     for item in runtimes:
         if not isinstance(item, dict):
             continue
@@ -408,23 +460,56 @@ def _find_matching_ios_runtime(deployment_target: str, rt: GuestRuntime, tmpdir:
             continue
         vt = _parse_version_tuple(ver)
         if vt >= min_ver:
-            ios_runtimes.append((vt, ident))
-    if not ios_runtimes:
+            if "supportedDeviceTypes" in item and item.get("supportedDeviceTypes") is not None:
+                raw_supported = item.get("supportedDeviceTypes")
+                supported: Optional[List[Any]] = raw_supported if isinstance(raw_supported, list) else []
+            else:
+                supported = None
+            candidate_runtimes.append((vt, ident, supported))
+    if not candidate_runtimes:
         return None
-    ios_runtimes.sort(key=lambda pair: pair[0], reverse=True)
-    return ios_runtimes[0][1]
+
+    all_iphones = _list_iphone_devicetypes(rt, tmpdir)
+    if not all_iphones:
+        return None
+
+    ranked: List[Tuple[Tuple[int, ...], bool, int, str, List[Tuple[int, str]]]] = []
+    for vt, ident, supported in candidate_runtimes:
+        if supported is None:
+            compat = list(all_iphones.values())
+        else:
+            compat_map: Dict[str, Tuple[int, str]] = {}
+            for dt in supported:
+                if not isinstance(dt, dict):
+                    continue
+                dt_ident = dt.get("identifier", "")
+                if isinstance(dt_ident, str) and dt_ident in all_iphones:
+                    compat_map[dt_ident] = all_iphones[dt_ident]
+            compat = list(compat_map.values())
+        if not compat:
+            continue
+        is_canonical = bool(CANONICAL_IOS_RUNTIME_RE.match(ident))
+        ranked.append((vt, is_canonical, len(compat), ident, compat))
+
+    if not ranked:
+        return None
+
+    ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]), reverse=True)
+    _, _, _, chosen_runtime, compat_iphones = ranked[0]
+    compat_iphones.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+    return compat_iphones[0][1], chosen_runtime
 
 
 def select_simulator_target(deployment_target: str, rt: GuestRuntime, tmpdir: Path) -> Tuple[str, str, bool]:
-    """Select an available iOS simulator runtime >= deployment_target and an iPhone device type.
+    """Select an available iOS simulator runtime >= deployment_target and a compatible iPhone device type.
 
     On a freshly cloned disposable `nick-vm` guest, CoreSimulator may not have registered
     pre-installed local runtime disk images yet. Perform at most one guest-only local
     `xcrun simctl runtime rescan` (never downloads) before failing closed.
     """
     rescanned = False
-    runtime_id = _find_matching_ios_runtime(deployment_target, rt, tmpdir)
-    if runtime_id is None:
+    target = _find_matching_ios_target(deployment_target, rt, tmpdir)
+    if target is None:
         rescan = run_cmd([str(rt.xcrun_bin), "simctl", "runtime", "rescan"], rt, tmpdir=tmpdir)
         if rescan.returncode != 0:
             raise GuestBuildError(
@@ -432,33 +517,14 @@ def select_simulator_target(deployment_target: str, rt: GuestRuntime, tmpdir: Pa
                 f"no available iOS simulator runtime >= {deployment_target} and simctl runtime rescan failed",
             )
         rescanned = True
-        runtime_id = _find_matching_ios_runtime(deployment_target, rt, tmpdir)
-    if runtime_id is None:
-        raise GuestBuildError("simulator_unavailable", f"no available iOS simulator runtime >= {deployment_target}")
-
-    dt_res = run_cmd([str(rt.xcrun_bin), "simctl", "list", "devicetypes", "--json"], rt, tmpdir=tmpdir)
-    if dt_res.returncode != 0:
-        raise GuestBuildError("simctl_failed", "xcrun simctl list devicetypes failed")
-    try:
-        devicetypes = json.loads(dt_res.stdout.decode("utf-8")).get("devicetypes", [])
-    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-        raise GuestBuildError("simctl_failed", "simctl list devicetypes returned malformed JSON")
-
-    iphone_types: List[Tuple[int, str]] = []
-    for item in devicetypes:
-        if not isinstance(item, dict):
-            continue
-        ident = item.get("identifier", "")
-        name = item.get("name", "")
-        family = item.get("productFamily", "")
-        if not isinstance(ident, str) or ("iPhone" not in ident and family != "iPhone"):
-            continue
-        priority = 2 if "Pro" in str(name) and "Max" not in str(name) else 1
-        iphone_types.append((priority, ident))
-    if not iphone_types:
-        raise GuestBuildError("simulator_unavailable", "no available iPhone simulator device type found")
-    iphone_types.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
-    return iphone_types[0][1], runtime_id, rescanned
+        target = _find_matching_ios_target(deployment_target, rt, tmpdir)
+    if target is None:
+        raise GuestBuildError(
+            "simulator_unavailable",
+            f"no compatible iOS simulator runtime >= {deployment_target} and iPhone device type found",
+        )
+    device_type, runtime_id = target
+    return device_type, runtime_id, rescanned
 
 
 def verify_xcresult_tests(
