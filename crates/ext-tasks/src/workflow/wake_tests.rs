@@ -79,6 +79,8 @@ pub(super) struct Fake {
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
     /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
+    pub(super) task_lock_barriers: Mutex<HashMap<String, Arc<tokio::sync::Barrier>>>,
     operations: Mutex<Vec<Run>>,
     /// How GitHub refuses the next pull request publications, while set.
     publish_refusal: Mutex<Option<Refusal>>,
@@ -151,6 +153,16 @@ impl Fake {
     /// The steps in the order they were called.
     pub(super) fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().unwrap().clone()
+    }
+
+    pub(super) fn check_operations(&self) -> Vec<Uuid> {
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.facts.kind == "tasks.check")
+            .map(|run| run.facts.id)
+            .collect()
     }
 
     fn find(&self, id: Uuid) -> Option<OperationFacts> {
@@ -948,6 +960,7 @@ impl Host for Fake {
         _extension: &'static str,
         key: &str,
     ) -> BoxFuture<'a, HostResult<HostLock>> {
+        let barrier = self.task_lock_barriers.lock().unwrap().remove(key);
         // Only a task's wake lock is real here: one wake runs per task at a time.
         let wake = key.starts_with("wake:").then(|| {
             Arc::clone(
@@ -960,6 +973,9 @@ impl Host for Fake {
         });
         let locks = Arc::clone(&self.task_locks);
         Box::pin(async move {
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
             Ok(match wake {
                 Some(lock) => HostLock::new(lock.lock_owned().await),
                 None => HostLock::new(TaskLock::held(locks)),

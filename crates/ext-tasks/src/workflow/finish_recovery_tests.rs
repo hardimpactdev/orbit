@@ -874,12 +874,13 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
     let (task, pending_request_id) = dispatch_failed_task(&fake).await;
     let input = recovery_input(HEAD, pending_request_id);
 
-    // Pause the `tasks.check` call so we can test concurrent/repeat retries while checking runs.
-    let check_entered = Arc::new(Notify::new());
-    let check_gate = Arc::new(Notify::new());
-    // Call #1 (recovery verify) runs un-gated, call #2 (`tasks.check`) waits on gate.
-    // Implement by letting recovery finish commit, then gating check? Simpler: fail call #2 once
-    // with transport error to simulate interrupted check, then retry!
+    // The node fails immediately. As in the Gateway, check_finished must wait for
+    // Finish to record and return the operation ID before it can clear that ID.
+    let settlement = Arc::new(tokio::sync::Barrier::new(2));
+    fake.task_lock_barriers
+        .lock()
+        .unwrap()
+        .insert(task.id.to_string(), Arc::clone(&settlement));
     fake.check_results.lock().unwrap().push_back(Ok(Checked {
         exit_code: 0,
         output: String::new(),
@@ -898,10 +899,26 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
         .unwrap();
     assert!(!first.already_finishing);
     let op1 = first.check_operation_id.unwrap();
+    assert_eq!(fake.check_operations(), [op1]);
+    assert_eq!(
+        pending_check(task.id).await.unwrap().unwrap().operation,
+        Some(op1)
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), settlement.wait())
+        .await
+        .expect("failed check reached the task lock");
     let settled1 = fake.settle(op1).await.unwrap();
     assert_eq!(settled1.status, OperationStatus::Failed);
 
     // Task is now in Step::Checking { operation: None } with AttentionReason::CheckFailed.
+    assert!(
+        pending_check(task.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .operation
+            .is_none()
+    );
     let after_fail = tasks::find(task.id).await.unwrap();
     assert_eq!(
         after_fail.attention.as_ref().unwrap().reason,
@@ -924,6 +941,8 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
     assert_eq!(err.code, "tasks.already_finishing");
 
     // Gate the retried `tasks.check` so we can verify in-flight idempotent retries.
+    let check_entered = Arc::new(Notify::new());
+    let check_gate = Arc::new(Notify::new());
     *fake.check_entered.lock().unwrap() = Some(Arc::clone(&check_entered));
     fake.check_gates
         .lock()
@@ -963,10 +982,13 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
         1
     );
 
+    assert_eq!(fake.check_operations(), [op1, op2]);
+
     // Release check -> succeeds -> Reviewer launches once.
     check_gate.notify_one();
     let settled2 = fake.settle(op2).await.unwrap();
     assert_eq!(settled2.status, OperationStatus::Succeeded);
+    assert_eq!(fake.check_operations(), [op1, op2]);
     assert_eq!(
         tasks::status_of(&tasks::find(task.id).await.unwrap()).unwrap(),
         TaskStatus::Reviewing
