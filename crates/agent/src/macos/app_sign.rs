@@ -3547,10 +3547,10 @@ fn verify_signed_executables(
 }
 
 /// Parsed top-level keys plus `<string>` and `<integer>` values from an XML property list.
-struct TopLevelPlistValues {
-    all_keys: BTreeSet<String>,
-    strings: BTreeMap<String, String>,
-    integers: BTreeMap<String, i64>,
+pub(crate) struct TopLevelPlistValues {
+    pub(crate) all_keys: BTreeSet<String>,
+    pub(crate) strings: BTreeMap<String, String>,
+    pub(crate) integers: BTreeMap<String, i64>,
 }
 
 /// Parses top-level `<key>...</key><string>...</string>` pairs from an XML property list while
@@ -3561,7 +3561,7 @@ pub(crate) fn parse_top_level_plist_strings(
     parse_top_level_plist_values(xml).map(|values| values.strings)
 }
 
-fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistValues, ActionError> {
+pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistValues, ActionError> {
     let mut s = xml.trim();
     let Some(plist_start) = s.find("<plist") else {
         return Err(ActionError::coded(
@@ -3814,7 +3814,10 @@ fn unescape_xml(text: &str) -> Result<String, ActionError> {
 
 /// Verifies `codesign -dvv` output for trusted team `9SVJ4SYB9B`, Developer ID Application chain,
 /// hardened runtime, secure timestamp, and exact `Identifier`.
-fn verify_signature_details(details: &str, expected_identifier: &str) -> Result<(), ActionError> {
+pub(crate) fn verify_signature_details(
+    details: &str,
+    expected_identifier: &str,
+) -> Result<(), ActionError> {
     let mut identifiers = Vec::new();
     let mut teams = Vec::new();
     let mut authorities = Vec::new();

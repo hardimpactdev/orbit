@@ -542,7 +542,8 @@
               "api/github/app-adopt",
               "api/github/app-destroy",
               "api/github/webhook",
-              "api/github/token"
+              "api/github/token",
+              "api/github/ci-inventory"
             ]
           }
         ]

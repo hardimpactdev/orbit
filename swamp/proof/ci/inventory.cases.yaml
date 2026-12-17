@@ -1,0 +1,73 @@
+# Swamp proof cases for `ci:inventory` (`GET /api/v1/ci/inventory`): the read-only fleet CI runner inventory.
+command: ci:inventory
+chart: ci/inventory
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: without-app-answers-stored-records
+    batch: fresh-fleet
+    covers: [main, no-app, read-only, mcp]
+    summary: >-
+      On a Gateway with no GitHub App, GET /api/v1/ci/inventory and MCP ci-inventory answer 200 with
+      github_app_configured false, no organizations or repositories, and the stored Scale Set and Actions parts, with
+      Cache-Control no-store and no Operation.
+    act:
+      - api:
+          method: GET
+          path: ci/inventory
+          expect:
+            status: 200
+            request: none
+            headers: {cache-control: no-store}
+            json:
+              - {path: data.github_app_configured, equals: false}
+              - {path: data.organizations, len: 0}
+              - {path: data.repositories, len: 0}
+              - {path: data.scalesets, has_keys: [linux_proofs, macos_sets, macos_assignments]}
+              - {path: data.actions.window_hours, equals: 24}
+              - {path: data.actions, has_keys: [sources, jobs]}
+              - {path: data.generated_at, not_null: true}
+      - mcp:
+          tool: ci-inventory
+          arguments: {}
+          is_error: false
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.github_app_configured, equals: false}
+              - {path: data.organizations, len: 0}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: access-required
+    batch: fresh-fleet
+    covers: [auth, refused]
+    summary: GET /api/v1/ci/inventory from app-prod without a Gateway grant returns 403 node_access.required.
+    act:
+      - api:
+          method: GET
+          path: ci/inventory
+          as: app-prod
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+            json:
+              - {path: data, absent: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: installed-app-lists-organization-and-repository-runners
+    batch: fresh-fleet
+    covers: [organizations, repositories, read-only-grants, failure-isolation]
+    summary: >-
+      With an installed GitHub App, each organization lists its self-hosted runners through an
+      organization_self_hosted_runners read token, each observed repository through an administration read token,
+      and an installation without the grant reports forbidden without failing the read.
+    pending: Live proof requires a real GitHub App installed on an organization with organization_self_hosted_runners read.
+    act: []
+    expect: []

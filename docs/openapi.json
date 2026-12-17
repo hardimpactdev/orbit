@@ -19890,6 +19890,581 @@
         }
       }
     },
+    "/api/v1/ci/inventory": {
+      "get": {
+        "operationId": "ci-inventory",
+        "summary": "Show the fleet's CI runner inventory",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Returns the self-hosted runners GitHub lists for each organization installation of the Gateway's GitHub App and for each observed Actions repository, the Scale Set records that are not cleaned, and the observed Actions sources and jobs. Each GitHub listing uses a fresh read-only installation token (`organization_self_hosted_runners: read` or `administration: read`) that is never stored or returned, is kept for 20 seconds, and fails on its own without failing the read. Listings run four at a time; one still unfinished after 12 seconds is reported `unavailable`, and the rest of the read is answered. Answered with `Cache-Control: no-store`. This read starts no Operation and changes nothing; Factory's places are `ci:runners`.",
+        "responses": {
+          "200": {
+            "description": "The inventory. It never holds a token, a key, a session or a runner configuration.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "generated_at",
+                        "github_app_configured",
+                        "organizations",
+                        "repositories",
+                        "scalesets",
+                        "actions"
+                      ],
+                      "properties": {
+                        "generated_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "github_app_configured": {
+                          "type": "boolean",
+                          "description": "Whether the Gateway has a GitHub App. Without one, `organizations` and `repositories` are empty."
+                        },
+                        "organizations": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "account",
+                              "installation_id",
+                              "status",
+                              "error_code",
+                              "runners"
+                            ],
+                            "properties": {
+                              "account": {
+                                "type": "string",
+                                "description": "The organization login."
+                              },
+                              "installation_id": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "status": {
+                                "type": "string",
+                                "enum": [
+                                  "ok",
+                                  "forbidden",
+                                  "rate_limited",
+                                  "suspended",
+                                  "unavailable"
+                                ],
+                                "description": "How the listing ended. A `suspended` installation is not read."
+                              },
+                              "error_code": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "enum": [
+                                  "github.permission_missing",
+                                  "github.rate_limited",
+                                  "github.unavailable",
+                                  null
+                                ],
+                                "description": "Why the listing failed: `github.permission_missing` for a missing grant or an installation that does not cover the target (GitHub `403`, `404` or `422`), `github.rate_limited` for GitHub's rate limits, `github.unavailable` for any other failure. `null` when `ok` or `suspended`."
+                              },
+                              "runners": {
+                                "type": "array",
+                                "items": {
+                                  "$ref": "#/components/schemas/CiInventoryRunner"
+                                },
+                                "description": "The organization's runners, up to 500; empty unless `ok`."
+                              }
+                            }
+                          },
+                          "description": "One entry per stored organization installation of the App."
+                        },
+                        "repositories": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "repository",
+                              "repository_id",
+                              "installation_id",
+                              "status",
+                              "error_code",
+                              "runners"
+                            ],
+                            "properties": {
+                              "repository": {
+                                "type": "string",
+                                "description": "`owner/name`."
+                              },
+                              "repository_id": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "installation_id": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "status": {
+                                "type": "string",
+                                "enum": [
+                                  "ok",
+                                  "forbidden",
+                                  "rate_limited",
+                                  "suspended",
+                                  "unavailable"
+                                ],
+                                "description": "How the listing ended. A repository whose installation is suspended is not read."
+                              },
+                              "error_code": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "enum": [
+                                  "github.permission_missing",
+                                  "github.rate_limited",
+                                  "github.unavailable",
+                                  null
+                                ],
+                                "description": "Why the listing failed: `github.permission_missing` for a missing grant or an installation that does not cover the target (GitHub `403`, `404` or `422`), `github.rate_limited` for GitHub's rate limits, `github.unavailable` for any other failure. `null` when `ok` or `suspended`."
+                              },
+                              "runners": {
+                                "type": "array",
+                                "items": {
+                                  "$ref": "#/components/schemas/CiInventoryRunner"
+                                },
+                                "description": "The repository's runners, up to 500; empty unless `ok`."
+                              }
+                            }
+                          },
+                          "description": "One entry per observed Actions source whose `owner/name` the Gateway knows."
+                        },
+                        "scalesets": {
+                          "type": "object",
+                          "required": [
+                            "linux_proofs",
+                            "macos_sets",
+                            "macos_assignments"
+                          ],
+                          "properties": {
+                            "linux_proofs": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "operation_id",
+                                  "node",
+                                  "organization",
+                                  "repository",
+                                  "scale_set_name",
+                                  "runner_name",
+                                  "job_name",
+                                  "phase",
+                                  "quarantine_reason",
+                                  "created_at",
+                                  "updated_at"
+                                ],
+                                "properties": {
+                                  "operation_id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "node": {
+                                    "type": "string"
+                                  },
+                                  "organization": {
+                                    "type": "string"
+                                  },
+                                  "repository": {
+                                    "type": "string"
+                                  },
+                                  "scale_set_name": {
+                                    "type": "string"
+                                  },
+                                  "runner_name": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
+                                  "job_name": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "description": "The job the proof was admitted for, from its Operation."
+                                  },
+                                  "phase": {
+                                    "type": "string"
+                                  },
+                                  "quarantine_reason": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "description": "Why the record is quarantined. Credentials, and identifiers such as UUIDs, long hexadecimal IDs and dotted IDs (order IDs, JWTs), are replaced by `[REDACTED]`."
+                                  },
+                                  "created_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "updated_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  }
+                                }
+                              },
+                              "description": "Linux Scale Set proofs that are not `cleaned`, most recently updated first."
+                            },
+                            "macos_sets": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "id",
+                                  "node",
+                                  "organization",
+                                  "repository",
+                                  "scale_set_name",
+                                  "scale_set_id",
+                                  "phase",
+                                  "quarantine_reason",
+                                  "created_at",
+                                  "updated_at"
+                                ],
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "node": {
+                                    "type": "string"
+                                  },
+                                  "organization": {
+                                    "type": "string"
+                                  },
+                                  "repository": {
+                                    "type": "string"
+                                  },
+                                  "scale_set_name": {
+                                    "type": "string"
+                                  },
+                                  "scale_set_id": {
+                                    "type": [
+                                      "integer",
+                                      "null"
+                                    ]
+                                  },
+                                  "phase": {
+                                    "type": "string"
+                                  },
+                                  "quarantine_reason": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "description": "Why the record is quarantined. Credentials, and identifiers such as UUIDs, long hexadecimal IDs and dotted IDs (order IDs, JWTs), are replaced by `[REDACTED]`."
+                                  },
+                                  "created_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "updated_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  }
+                                }
+                              },
+                              "description": "Native macOS Scale Sets that are not `cleaned`, most recently updated first."
+                            },
+                            "macos_assignments": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "operation_id",
+                                  "node",
+                                  "host_slot",
+                                  "organization",
+                                  "repository",
+                                  "scale_set_name",
+                                  "runner_name",
+                                  "job_name",
+                                  "job_id",
+                                  "phase",
+                                  "quarantine_reason",
+                                  "created_at",
+                                  "updated_at"
+                                ],
+                                "properties": {
+                                  "operation_id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "node": {
+                                    "type": "string"
+                                  },
+                                  "host_slot": {
+                                    "type": [
+                                      "integer",
+                                      "null"
+                                    ],
+                                    "minimum": 0
+                                  },
+                                  "organization": {
+                                    "type": "string"
+                                  },
+                                  "repository": {
+                                    "type": "string"
+                                  },
+                                  "scale_set_name": {
+                                    "type": "string"
+                                  },
+                                  "runner_name": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
+                                  "job_name": {
+                                    "type": "string"
+                                  },
+                                  "job_id": {
+                                    "type": "integer"
+                                  },
+                                  "phase": {
+                                    "type": "string"
+                                  },
+                                  "quarantine_reason": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "description": "Why the record is quarantined. Credentials, and identifiers such as UUIDs, long hexadecimal IDs and dotted IDs (order IDs, JWTs), are replaced by `[REDACTED]`."
+                                  },
+                                  "created_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "updated_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  }
+                                }
+                              },
+                              "description": "Native macOS assignments that are not `cleaned`, most recently updated first."
+                            }
+                          }
+                        },
+                        "actions": {
+                          "type": "object",
+                          "required": [
+                            "window_hours",
+                            "sources",
+                            "jobs"
+                          ],
+                          "properties": {
+                            "window_hours": {
+                              "type": "integer",
+                              "description": "How far back completed jobs are listed, by completion time, in hours."
+                            },
+                            "sources": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "repository_id",
+                                  "installation_id",
+                                  "repository",
+                                  "state",
+                                  "last_reconciled_at",
+                                  "active_attempts",
+                                  "last_refusal_code"
+                                ],
+                                "properties": {
+                                  "repository_id": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "installation_id": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "repository": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "description": "`owner/name` when the Gateway knows it."
+                                  },
+                                  "state": {
+                                    "type": "string",
+                                    "enum": [
+                                      "current",
+                                      "unknown",
+                                      "rate_limited"
+                                    ]
+                                  },
+                                  "last_reconciled_at": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "format": "date-time"
+                                  },
+                                  "active_attempts": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  },
+                                  "last_refusal_code": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  }
+                                }
+                              }
+                            },
+                            "jobs": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "repository_id",
+                                  "repository",
+                                  "run_id",
+                                  "run_attempt",
+                                  "job_id",
+                                  "workflow",
+                                  "head_sha",
+                                  "event",
+                                  "pull_request",
+                                  "labels",
+                                  "status",
+                                  "conclusion",
+                                  "runner_id",
+                                  "runner_name",
+                                  "created_at",
+                                  "started_at",
+                                  "completed_at",
+                                  "read_at"
+                                ],
+                                "properties": {
+                                  "repository_id": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "repository": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "description": "`owner/name` when the Gateway knows it."
+                                  },
+                                  "run_id": {
+                                    "type": "integer"
+                                  },
+                                  "run_attempt": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "job_id": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "workflow": {
+                                    "type": "string"
+                                  },
+                                  "head_sha": {
+                                    "type": "string"
+                                  },
+                                  "event": {
+                                    "type": "string"
+                                  },
+                                  "pull_request": {
+                                    "type": [
+                                      "integer",
+                                      "null"
+                                    ]
+                                  },
+                                  "labels": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "status": {
+                                    "type": "string",
+                                    "enum": [
+                                      "queued",
+                                      "in_progress",
+                                      "completed"
+                                    ]
+                                  },
+                                  "conclusion": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
+                                  "runner_id": {
+                                    "type": [
+                                      "integer",
+                                      "null"
+                                    ]
+                                  },
+                                  "runner_name": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
+                                  "created_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "started_at": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "format": "date-time"
+                                  },
+                                  "completed_at": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "format": "date-time"
+                                  },
+                                  "read_at": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "description": "When the Gateway read the job from GitHub."
+                                  }
+                                }
+                              },
+                              "description": "Jobs GitHub has not reported `completed`, however old, and jobs completed within `window_hours`; active jobs first, then by latest activity, newest first; at most 200."
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/api/v1/ci/scaleset/proof": {
       "post": {
         "operationId": "ci-scaleset-proof",
@@ -31684,6 +32259,59 @@
             "description": "The private preview of an interactive Linux task's copy, present once the copy is active and its Route is live; null before then, after cancellation, or on a macOS runner."
           }
         }
+      },
+      "CiInventoryRunner": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "os",
+          "status",
+          "busy",
+          "ephemeral",
+          "runner_group_id",
+          "labels"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string"
+          },
+          "os": {
+            "type": "string",
+            "description": "The runner's operating system as GitHub reports it, such as `linux` or `macOS`."
+          },
+          "status": {
+            "type": "string",
+            "description": "`online` or `offline`, as GitHub reports it."
+          },
+          "busy": {
+            "type": "boolean",
+            "description": "Whether the runner is running a job."
+          },
+          "ephemeral": {
+            "type": "boolean",
+            "description": "Whether the runner takes one job only; `false` when GitHub omits it."
+          },
+          "runner_group_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The runner group, when GitHub names one."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The runner's label names."
+          }
+        },
+        "description": "One self-hosted runner as GitHub lists it."
       }
     }
   }

@@ -46,6 +46,7 @@ fn build(change: fn(&mut AppState), observer: bool) -> Application {
             crate::api::github::routes(api);
             crate::api::github::public_routes(api);
             crate::api::github_token::routes(api);
+            crate::api::ci_inventory::routes(api);
         },
     )
     .create()
